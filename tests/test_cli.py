@@ -12,7 +12,7 @@ def _args(**overrides: object) -> argparse.Namespace:
     data = {
         "backend": "auto",
         "model": None,
-        "preset": "balanced",
+        "preset": "best",
         "quality": None,
         "timestamps": "chunk",
         "diarize": False,
@@ -53,7 +53,7 @@ def test_openrouter_rejects_exact_timestamps(monkeypatch: pytest.MonkeyPatch) ->
 def test_best_prefers_openrouter_mai_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("YT_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
     monkeypatch.setenv("YT_TRANSCRIBE_OPENAI_API_KEY", "sk-openai")
-    route = _select_route(_args(preset="best"), "json")
+    route = _select_route(_args(), "json")
 
     assert route.backend == "openrouter"
     assert route.model == "microsoft/mai-transcribe-1.5"
@@ -78,6 +78,14 @@ def test_quality_best_alias_selects_best_preset(monkeypatch: pytest.MonkeyPatch)
 
     assert route.preset == "best"
     assert route.model == "microsoft/mai-transcribe-1.5"
+
+
+def test_quality_fast_alias_selects_fast_preset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("YT_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    route = _select_route(_args(quality="fast"), "json")
+
+    assert route.preset == "fast"
+    assert route.model == "nvidia/parakeet-tdt-0.6b-v3"
 
 
 def test_explicit_slash_model_infers_openrouter(monkeypatch: pytest.MonkeyPatch) -> None:

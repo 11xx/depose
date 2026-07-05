@@ -30,7 +30,7 @@ ffmpeg -version
 uv run yt-transcribe 'https://www.youtube.com/watch?v=...'
 ```
 
-The default backend is `auto` with the `balanced` preset. It chooses the first
+The default backend is `auto` with the `best` preset. It chooses the first
 configured provider/model from the preset list. See
 [docs/stt-presets-2026-07-05.md](docs/stt-presets-2026-07-05.md) for the dated
 model table and rationale.
@@ -56,7 +56,7 @@ uv run yt-transcribe --backend openrouter --preset best URL
 ```
 
 `--quality best` is kept as a compatibility alias for `--preset best`.
-`--quality fast` is kept as a compatibility alias for `--preset balanced`.
+`--quality fast` is kept as a compatibility alias for `--preset fast`.
 
 ## API Keys
 

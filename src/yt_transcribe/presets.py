@@ -108,7 +108,7 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
 PRESETS: dict[str, Preset] = {
     "balanced": Preset(
         name="balanced",
-        summary="Default cost/quality balance for agent-readable transcripts.",
+        summary="Cost/quality balance for agent-readable transcripts.",
         candidates=(
             OPENROUTER_VOXTRAL,
             OPENAI_GPT4O_MINI,
@@ -182,4 +182,3 @@ def format_presets() -> str:
         "(speaker labels)"
     )
     return "\n".join(lines)
-

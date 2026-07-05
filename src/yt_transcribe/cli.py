@@ -15,7 +15,7 @@ from .render import TranscriptSegment, write_segments_jsonl, write_transcript, w
 
 
 DEFAULT_CHUNK_SECONDS = 1200
-DEFAULT_PRESET = "balanced"
+DEFAULT_PRESET = "best"
 
 
 @dataclass(frozen=True)
@@ -161,7 +161,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--quality",
         choices=("fast", "best"),
-        help="Compatibility alias: fast=--preset balanced, best=--preset best",
+        help="Compatibility alias: fast=--preset fast, best=--preset best",
     )
     parser.add_argument(
         "--timestamps",
@@ -299,7 +299,7 @@ def _candidate_for_explicit_model(args: argparse.Namespace) -> ModelCandidate:
 def _preset_name(args: argparse.Namespace) -> str:
     if args.quality is None:
         return args.preset
-    alias = "best" if args.quality == "best" else DEFAULT_PRESET
+    alias = args.quality
     if args.preset != DEFAULT_PRESET and args.preset != alias:
         raise TranscriptionError("--quality is a compatibility alias and cannot conflict with --preset")
     return alias

@@ -8,9 +8,13 @@ this as a versioned implementation note, not a permanent buying guide.
 
 ## Presets
 
-`balanced` is the default. It prefers a low-cost, better-than-GPT-4o benchmarked
-OpenRouter model when an OpenRouter key is configured, then falls back to the
-best economical OpenAI direct model.
+`best` is the default. For this personal tool, the expected workload is ad hoc
+agent input rather than high-volume production transcription, so the default
+should optimize transcript quality unless explicitly told otherwise.
+
+`balanced` prefers a low-cost, better-than-GPT-4o benchmarked OpenRouter model
+when an OpenRouter key is configured, then falls back to the best economical
+OpenAI direct model.
 
 `best` optimizes plain transcript quality. It prefers Microsoft
 MAI-Transcribe 1.5 through OpenRouter, then falls back to OpenAI
@@ -43,7 +47,7 @@ yt-transcribe --backend openrouter --preset best URL
 ```
 
 `--quality best` remains as a compatibility alias for `--preset best`.
-`--quality fast` remains as a compatibility alias for `--preset balanced`.
+`--quality fast` remains as a compatibility alias for `--preset fast`.
 
 ## Model Table
 
@@ -80,4 +84,3 @@ audio seconds transcribed per wall-clock second. Higher is better.
   `https://developers.openai.com/api/docs/models/whisper-1`
 - Artificial Analysis STT leaderboard:
   `https://artificialanalysis.ai/speech-to-text`
-
