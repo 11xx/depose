@@ -32,6 +32,13 @@ uv run yt-transcribe 'https://www.youtube.com/watch?v=...'
 
 The default backend is OpenAI with `gpt-4o-mini-transcribe-2025-12-15`.
 
+Check credential lookup without touching YouTube or calling a paid API:
+
+```bash
+uv run yt-transcribe --check-auth
+uv run yt-transcribe --backend openrouter --check-auth
+```
+
 Useful variants:
 
 ```bash

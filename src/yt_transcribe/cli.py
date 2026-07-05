@@ -32,6 +32,17 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    model = _select_model(args)
+    response_kind = _response_kind(args)
+
+    if args.check_auth:
+        secret = resolve_api_key(args.backend, args.authinfo)
+        print(f"{args.backend}: {secret.source}")
+        return 0
+
+    if not args.url:
+        raise MediaError("URL is required unless --check-auth is used")
+
     yt_dlp_args = _yt_dlp_args(args)
     metadata = fetch_metadata(args.url, yt_dlp_args=yt_dlp_args)
     base_dir = args.output_dir.expanduser()
@@ -42,13 +53,7 @@ def _run(args: argparse.Namespace) -> int:
         print(transcript_path)
         return 0
 
-    model = _select_model(args)
-    response_kind = _response_kind(args)
-
     secret = resolve_api_key(args.backend, args.authinfo)
-    if args.check_auth:
-        print(f"{args.backend}: {secret.source}")
-        return 0
 
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "meta.json").write_text(
@@ -118,7 +123,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="yt-transcribe",
         description="Download YouTube audio and transcribe it through a cloud STT backend.",
     )
-    parser.add_argument("url", help="YouTube or yt-dlp-compatible URL")
+    parser.add_argument("url", nargs="?", help="YouTube or yt-dlp-compatible URL")
     parser.add_argument(
         "--backend",
         choices=("openai", "openrouter"),
@@ -280,4 +285,3 @@ def _float_or_none(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
-
