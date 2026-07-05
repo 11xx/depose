@@ -85,3 +85,11 @@ Good options:
 Plain `~/.authinfo` with `0600` permissions is acceptable for local-only use, but
 it is not the best long-term home for paid API credentials.
 
+Store a Secret Service item like this:
+
+```bash
+secret-tool store --label='yt-transcribe OpenAI API key' \
+  service yt-transcribe provider openai
+```
+
+For OpenRouter, use `provider openrouter`.

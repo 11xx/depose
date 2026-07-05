@@ -146,6 +146,7 @@ def _default_authinfo_paths() -> list[Path]:
 def _read_authinfo(path: Path) -> str:
     if path.suffix == ".gpg":
         return _decrypt_gpg(path)
+    _validate_private_file(path)
     return path.read_text(encoding="utf-8")
 
 
@@ -162,6 +163,15 @@ def _decrypt_gpg(path: Path) -> str:
     except (OSError, subprocess.CalledProcessError) as exc:
         raise AuthError(f"Could not decrypt {path}: {exc}") from exc
     return result.stdout
+
+
+def _validate_private_file(path: Path) -> None:
+    mode = path.stat().st_mode & 0o777
+    if mode & 0o077:
+        raise AuthError(
+            f"Refusing to read {path}: permissions must not allow group/other access "
+            f"(current mode {mode:03o})"
+        )
 
 
 def _find_password(content: str, machines: tuple[str, ...]) -> str | None:
@@ -201,4 +211,3 @@ def _token_pairs(tokens: list[str]) -> dict[str, str]:
         entry[key] = value
         index += 2
     return entry
-
