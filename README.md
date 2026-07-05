@@ -30,23 +30,33 @@ ffmpeg -version
 uv run yt-transcribe 'https://www.youtube.com/watch?v=...'
 ```
 
-The default backend is OpenAI with `gpt-4o-mini-transcribe-2025-12-15`.
+The default backend is `auto` with the `balanced` preset. It chooses the first
+configured provider/model from the preset list. See
+[docs/stt-presets-2026-07-05.md](docs/stt-presets-2026-07-05.md) for the dated
+model table and rationale.
 
 Check credential lookup without touching YouTube or calling a paid API:
 
 ```bash
 uv run yt-transcribe --check-auth
 uv run yt-transcribe --backend openrouter --check-auth
+uv run yt-transcribe --list-presets
 ```
 
 Useful variants:
 
 ```bash
-uv run yt-transcribe --quality best URL
+uv run yt-transcribe --preset best URL
+uv run yt-transcribe --preset cheap URL
+uv run yt-transcribe --preset fast URL
 uv run yt-transcribe --timestamps exact URL
 uv run yt-transcribe --diarize URL
-uv run yt-transcribe --backend openrouter URL
+uv run yt-transcribe --backend openai --preset best URL
+uv run yt-transcribe --backend openrouter --preset best URL
 ```
+
+`--quality best` is kept as a compatibility alias for `--preset best`.
+`--quality fast` is kept as a compatibility alias for `--preset balanced`.
 
 ## API Keys
 

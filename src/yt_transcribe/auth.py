@@ -12,6 +12,10 @@ class AuthError(RuntimeError):
     pass
 
 
+class MissingCredentialError(AuthError):
+    pass
+
+
 @dataclass(frozen=True)
 class Secret:
     value: str = field(repr=False)
@@ -79,12 +83,19 @@ def resolve_api_key(provider: str, authinfo_path: Path | None = None) -> Secret:
 
     names = ", ".join(config.env_names)
     machines = ", ".join(config.authinfo_machines[:2])
-    raise AuthError(
+    raise MissingCredentialError(
         f"No API key found for {provider}. Set one of {names}, configure "
         f"{config.command_env_name}, store a secret-tool item with service "
         f"yt-transcribe/provider {provider}, or add an authinfo entry for "
         f"{machines}."
     )
+
+
+def try_resolve_api_key(provider: str, authinfo_path: Path | None = None) -> Secret | None:
+    try:
+        return resolve_api_key(provider, authinfo_path)
+    except MissingCredentialError:
+        return None
 
 
 def _run_key_command(command: str) -> str | None:

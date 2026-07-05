@@ -1,0 +1,83 @@
+# STT Presets Snapshot
+
+Snapshot date: 2026-07-05
+
+This document explains the built-in `yt-transcribe` preset choices as of this
+date. Speech-to-text pricing, routing, and benchmark results change often; treat
+this as a versioned implementation note, not a permanent buying guide.
+
+## Presets
+
+`balanced` is the default. It prefers a low-cost, better-than-GPT-4o benchmarked
+OpenRouter model when an OpenRouter key is configured, then falls back to the
+best economical OpenAI direct model.
+
+`best` optimizes plain transcript quality. It prefers Microsoft
+MAI-Transcribe 1.5 through OpenRouter, then falls back to OpenAI
+`gpt-4o-transcribe`.
+
+`cheap` optimizes cost while keeping general-purpose transcript quality in a
+usable range. It prefers OpenRouter-hosted Whisper Large V3 Turbo.
+
+`fast` optimizes throughput. It prefers NVIDIA Parakeet through OpenRouter.
+
+`--timestamps exact` and `--diarize` are explicit feature modes rather than
+presets. They currently force OpenAI direct because the implemented OpenRouter
+backend only consumes simple JSON transcript output.
+
+## Runtime Selection
+
+When `--backend auto` is used, the CLI walks the selected preset's ordered
+candidate list and chooses the first model whose provider key is available. It
+does not silently ignore broken credential configuration, such as unreadable
+authinfo files or failing key commands.
+
+Examples:
+
+```bash
+yt-transcribe --preset best URL
+yt-transcribe --preset cheap URL
+yt-transcribe --preset fast URL
+yt-transcribe --backend openai --preset best URL
+yt-transcribe --backend openrouter --preset best URL
+```
+
+`--quality best` remains as a compatibility alias for `--preset best`.
+`--quality fast` remains as a compatibility alias for `--preset balanced`.
+
+## Model Table
+
+AA-WER is Artificial Analysis' Word Error Rate index. Lower is better. Speed is
+audio seconds transcribed per wall-clock second. Higher is better.
+
+| Model | Route | Price snapshot | AA-WER | Speed | Preset role |
+|---|---|---:|---:|---:|---|
+| `microsoft/mai-transcribe-1.5` | OpenRouter | `$0.36/hour`, `$6/1000 min` | `2.4%` | `~262x` | First choice for `best`, second for `fast` |
+| `mistralai/voxtral-mini-transcribe` | OpenRouter | `$0.003/min` on OpenRouter; `$2/1000 min` on AA | `3.5%` | `~69x` | First choice for `balanced` |
+| `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | `$0.0015/min`, `$1.50/1000 min` | `~4.1%` | `~918x` | First choice for `fast`, second for `cheap` |
+| `openai/whisper-large-v3-turbo` | OpenRouter | `$0.04/hour`, `~$0.67/1000 min` | `~4.6%` | `~149x` benchmark, provider says up to `216x` | First choice for `cheap` |
+| `gpt-4o-transcribe` | OpenAI direct | `$2.50/$10 per 1M input/output tokens`; AA estimates `$6/1000 min` | `4.0%` | `~32.5x` | OpenAI fallback for `best` |
+| `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | `$1.25/$5 per 1M input/output tokens`; AA estimates `$3/1000 min` | `4.5%` | `~48.5x` | OpenAI fallback for `balanced`, `cheap`, and `fast` |
+| `whisper-1` | OpenAI direct | `$0.006/min`, `$6/1000 min` | not preferred for quality | medium | Forced by `--timestamps exact` |
+| `gpt-4o-transcribe-diarize` | OpenAI direct | `$2.50/$10 per 1M input/output tokens` | 4o family | medium | Forced by `--diarize` |
+
+## Sources
+
+- OpenRouter STT model discovery API:
+  `https://openrouter.ai/api/v1/models?output_modalities=transcription`
+- OpenRouter STT docs:
+  `https://openrouter.ai/docs/guides/overview/multimodal/stt`
+- OpenRouter model pages:
+  `https://openrouter.ai/microsoft/mai-transcribe-1.5`
+  `https://openrouter.ai/mistralai/voxtral-mini-transcribe`
+  `https://openrouter.ai/nvidia/parakeet-tdt-0.6b-v3`
+  `https://openrouter.ai/openai/whisper-large-v3-turbo`
+  `https://openrouter.ai/openai/gpt-4o-transcribe`
+  `https://openrouter.ai/openai/gpt-4o-mini-transcribe`
+- OpenAI model pages:
+  `https://developers.openai.com/api/docs/models/gpt-4o-transcribe`
+  `https://developers.openai.com/api/docs/models/gpt-4o-mini-transcribe`
+  `https://developers.openai.com/api/docs/models/whisper-1`
+- Artificial Analysis STT leaderboard:
+  `https://artificialanalysis.ai/speech-to-text`
+

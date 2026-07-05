@@ -63,11 +63,15 @@ def write_usage(
     backend: str,
     model: str,
     chunk_usages: list[dict[str, Any] | None],
+    preset: str | None = None,
+    selection_reason: str | None = None,
 ) -> Path:
     path = output_dir / "usage.json"
     usage = {
         "backend": backend,
         "model": model,
+        "preset": preset,
+        "selection_reason": selection_reason,
         "chunks": chunk_usages,
         "total_cost": _sum_costs(chunk_usages),
     }
@@ -95,4 +99,3 @@ def _sum_costs(chunk_usages: list[dict[str, Any] | None]) -> float | None:
             total += float(cost)
             found = True
     return total if found else None
-

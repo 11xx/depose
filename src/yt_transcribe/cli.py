@@ -3,22 +3,29 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .auth import AuthError, resolve_api_key
+from .auth import AuthError, MissingCredentialError, Secret, resolve_api_key, try_resolve_api_key
 from .media import MediaError, download_audio, fetch_metadata, make_chunks, output_directory
 from .providers import ProviderResult, TranscriptionError, client_for_backend
+from .presets import ModelCandidate, SPECIAL_CANDIDATES, format_presets, get_preset, preset_names
 from .render import TranscriptSegment, write_segments_jsonl, write_transcript, write_usage
 
 
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini-transcribe-2025-12-15"
-DEFAULT_OPENAI_BEST_MODEL = "gpt-4o-transcribe"
-DEFAULT_OPENAI_EXACT_MODEL = "whisper-1"
-DEFAULT_OPENAI_DIARIZE_MODEL = "gpt-4o-transcribe-diarize"
-DEFAULT_OPENROUTER_MODEL = "openai/gpt-4o-mini-transcribe"
-DEFAULT_OPENROUTER_BEST_MODEL = "openai/gpt-4o-transcribe"
 DEFAULT_CHUNK_SECONDS = 1200
+DEFAULT_PRESET = "balanced"
+
+
+@dataclass(frozen=True)
+class SelectedRoute:
+    backend: str
+    model: str
+    preset: str
+    candidate: ModelCandidate
+    secret: Secret
+    reason: str
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,16 +38,24 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
-    model = _select_model(args)
     response_kind = _response_kind(args)
 
-    if args.check_auth:
-        secret = resolve_api_key(args.backend, args.authinfo)
-        print(f"{args.backend}: {secret.source}")
+    if args.list_presets:
+        print(format_presets())
         return 0
 
+    if args.check_auth:
+        return _check_auth(args)
+
     if not args.url:
-        raise MediaError("URL is required unless --check-auth is used")
+        raise MediaError("URL is required unless --check-auth or --list-presets is used")
+
+    route = _select_route(args, response_kind)
+    print(
+        f"Using {route.backend}:{route.model} "
+        f"(preset={route.preset}, credential={route.secret.source}; {route.reason})",
+        file=sys.stderr,
+    )
 
     yt_dlp_args = _yt_dlp_args(args)
     metadata = fetch_metadata(args.url, yt_dlp_args=yt_dlp_args)
@@ -51,8 +66,6 @@ def _run(args: argparse.Namespace) -> int:
     if transcript_path.exists() and not args.force:
         print(transcript_path)
         return 0
-
-    secret = resolve_api_key(args.backend, args.authinfo)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "meta.json").write_text(
@@ -73,7 +86,7 @@ def _run(args: argparse.Namespace) -> int:
         force=args.force,
     )
 
-    provider = client_for_backend(args.backend, secret.value)
+    provider = client_for_backend(route.backend, route.secret.value)
     responses_dir = output_dir / "responses"
     responses_dir.mkdir(exist_ok=True)
 
@@ -87,7 +100,7 @@ def _run(args: argparse.Namespace) -> int:
             print(f"Transcribing chunk {index + 1}/{len(chunks)}", file=sys.stderr)
             result = provider.transcribe(
                 chunk,
-                model=model,
+                model=route.model,
                 response_kind=response_kind,
                 language=args.language,
                 prompt=args.prompt,
@@ -95,8 +108,10 @@ def _run(args: argparse.Namespace) -> int:
             response_path.write_text(
                 json.dumps(
                     {
-                        "backend": args.backend,
-                        "model": model,
+                        "backend": route.backend,
+                        "model": route.model,
+                        "preset": route.preset,
+                        "selection_reason": route.reason,
                         "chunk_index": index,
                         "chunk_file": str(chunk),
                         "result": result.to_json(),
@@ -111,8 +126,15 @@ def _run(args: argparse.Namespace) -> int:
 
     segments = _final_segments(results, chunk_seconds=args.chunk_seconds, duration=metadata.get("duration"))
     write_segments_jsonl(output_dir, segments)
-    write_usage(output_dir, args.backend, model, [result.usage for result in results])
-    final_path = write_transcript(output_dir, metadata, args.backend, model, segments)
+    write_usage(
+        output_dir,
+        route.backend,
+        route.model,
+        [result.usage for result in results],
+        preset=route.preset,
+        selection_reason=route.reason,
+    )
+    final_path = write_transcript(output_dir, metadata, route.backend, route.model, segments)
     print(final_path)
     return 0
 
@@ -125,16 +147,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("url", nargs="?", help="YouTube or yt-dlp-compatible URL")
     parser.add_argument(
         "--backend",
-        choices=("openai", "openrouter"),
-        default="openai",
-        help="Speech-to-text provider backend",
+        choices=("auto", "openai", "openrouter"),
+        default="auto",
+        help="Speech-to-text backend. auto chooses the best configured provider for the preset.",
     )
     parser.add_argument("--model", help="Provider model id")
     parser.add_argument(
+        "--preset",
+        choices=preset_names(),
+        default=DEFAULT_PRESET,
+        help="Model-selection preset used when --model is omitted",
+    )
+    parser.add_argument(
         "--quality",
         choices=("fast", "best"),
-        default="fast",
-        help="Model preset used when --model is omitted",
+        help="Compatibility alias: fast=--preset balanced, best=--preset best",
     )
     parser.add_argument(
         "--timestamps",
@@ -180,6 +207,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="Print which credential source would be used without contacting media providers",
     )
+    parser.add_argument(
+        "--list-presets",
+        action="store_true",
+        help="Print model preset ordering, prices, and benchmark notes",
+    )
     return parser.parse_args(argv)
 
 
@@ -189,19 +221,109 @@ def _yt_dlp_args(args: argparse.Namespace) -> list[str]:
     return ["--cookies-from-browser", args.cookies_from_browser]
 
 
-def _select_model(args: argparse.Namespace) -> str:
+def _select_route(args: argparse.Namespace, response_kind: str) -> SelectedRoute:
+    preset_name = _preset_name(args)
     if args.model:
-        return args.model
-    if args.backend == "openrouter":
-        if args.diarize or args.timestamps == "exact":
-            raise TranscriptionError("OpenRouter backend does not support --diarize or --timestamps exact")
-        return DEFAULT_OPENROUTER_BEST_MODEL if args.quality == "best" else DEFAULT_OPENROUTER_MODEL
+        candidate = _candidate_for_explicit_model(args)
+        return _route_for_candidate(args, candidate, preset_name, "explicit --model")
 
-    if args.diarize:
-        return DEFAULT_OPENAI_DIARIZE_MODEL
-    if args.timestamps == "exact":
-        return DEFAULT_OPENAI_EXACT_MODEL
-    return DEFAULT_OPENAI_BEST_MODEL if args.quality == "best" else DEFAULT_OPENAI_MODEL
+    if response_kind in SPECIAL_CANDIDATES_FOR_RESPONSE:
+        candidate = SPECIAL_CANDIDATES_FOR_RESPONSE[response_kind]
+        return _route_for_candidate(args, candidate, preset_name, f"--{_special_flag(response_kind)} requires this model")
+
+    candidates = get_preset(preset_name).candidates
+    if args.backend != "auto":
+        candidates = tuple(candidate for candidate in candidates if candidate.backend == args.backend)
+        if not candidates:
+            raise TranscriptionError(f"Preset {preset_name!r} has no candidates for backend {args.backend!r}")
+
+    missing: list[str] = []
+    for candidate in candidates:
+        secret = try_resolve_api_key(candidate.backend, args.authinfo)
+        if secret is None:
+            missing.append(candidate.backend)
+            continue
+        return SelectedRoute(
+            backend=candidate.backend,
+            model=candidate.model,
+            preset=preset_name,
+            candidate=candidate,
+            secret=secret,
+            reason=f"{candidate.label}; {candidate.note}",
+        )
+
+    wanted = ", ".join(dict.fromkeys(candidate.backend for candidate in candidates))
+    missing_detail = ", ".join(dict.fromkeys(missing)) or wanted
+    raise MissingCredentialError(
+        f"No API key found for preset {preset_name!r}. Tried provider(s): {missing_detail}."
+    )
+
+
+SPECIAL_CANDIDATES_FOR_RESPONSE = {
+    "verbose": SPECIAL_CANDIDATES["exact"],
+    "diarized": SPECIAL_CANDIDATES["diarized"],
+}
+
+
+def _route_for_candidate(args: argparse.Namespace, candidate: ModelCandidate, preset_name: str, reason: str) -> SelectedRoute:
+    if args.backend != "auto" and args.backend != candidate.backend:
+        raise TranscriptionError(
+            f"{reason} uses backend {candidate.backend!r}, but --backend {args.backend!r} was requested"
+        )
+    secret = resolve_api_key(candidate.backend, args.authinfo)
+    return SelectedRoute(
+        backend=candidate.backend,
+        model=candidate.model,
+        preset=preset_name,
+        candidate=candidate,
+        secret=secret,
+        reason=f"{reason}; {candidate.label}; {candidate.note}",
+    )
+
+
+def _candidate_for_explicit_model(args: argparse.Namespace) -> ModelCandidate:
+    backend = args.backend
+    if backend == "auto":
+        backend = "openrouter" if "/" in args.model else "openai"
+    return ModelCandidate(
+        backend=backend,
+        model=args.model,
+        label=f"Explicit model {args.model}",
+        price="user-selected",
+        aa_wer="user-selected",
+        speed="user-selected",
+        note="No preset benchmark assumption applies.",
+    )
+
+
+def _preset_name(args: argparse.Namespace) -> str:
+    if args.quality is None:
+        return args.preset
+    alias = "best" if args.quality == "best" else DEFAULT_PRESET
+    if args.preset != DEFAULT_PRESET and args.preset != alias:
+        raise TranscriptionError("--quality is a compatibility alias and cannot conflict with --preset")
+    return alias
+
+
+def _special_flag(response_kind: str) -> str:
+    if response_kind == "verbose":
+        return "timestamps exact"
+    if response_kind == "diarized":
+        return "diarize"
+    return response_kind
+
+
+def _check_auth(args: argparse.Namespace) -> int:
+    providers = ("openai", "openrouter") if args.backend == "auto" else (args.backend,)
+    found = False
+    for provider in providers:
+        secret = try_resolve_api_key(provider, args.authinfo)
+        if secret:
+            print(f"{provider}: {secret.source}")
+            found = True
+        else:
+            print(f"{provider}: missing")
+    return 0 if found else 1
 
 
 def _response_kind(args: argparse.Namespace) -> str:
