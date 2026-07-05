@@ -1,0 +1,87 @@
+# yt-transcribe
+
+Cloud-first YouTube transcription CLI for agent workflows.
+
+The command downloads audio with `yt-dlp`, chunks it with `ffmpeg`, sends the
+chunks to a speech-to-text provider, and writes deterministic local artifacts:
+
+- `transcript.md`
+- `segments.jsonl`
+- `meta.json`
+- `usage.json`
+
+## Install
+
+```bash
+uv sync
+uv run yt-transcribe --help
+```
+
+System commands required:
+
+```bash
+yt-dlp --version
+ffmpeg -version
+```
+
+## Quick Start
+
+```bash
+uv run yt-transcribe 'https://www.youtube.com/watch?v=...'
+```
+
+The default backend is OpenAI with `gpt-4o-mini-transcribe-2025-12-15`.
+
+Useful variants:
+
+```bash
+uv run yt-transcribe --quality best URL
+uv run yt-transcribe --timestamps exact URL
+uv run yt-transcribe --diarize URL
+uv run yt-transcribe --backend openrouter URL
+```
+
+## API Keys
+
+Secret lookup order is:
+
+1. Command-specific environment variable:
+   - `YT_TRANSCRIBE_OPENAI_API_KEY`
+   - `YT_TRANSCRIBE_OPENROUTER_API_KEY`
+2. Provider environment variable:
+   - `OPENAI_API_KEY`
+   - `OPENROUTER_API_KEY`
+3. Command-specific key command:
+   - `YT_TRANSCRIBE_OPENAI_API_KEY_CMD`
+   - `YT_TRANSCRIBE_OPENROUTER_API_KEY_CMD`
+4. Freedesktop Secret Service through `secret-tool`
+5. Netrc/authinfo files:
+   - `~/.authinfo.gpg`
+   - `~/.authinfo`
+   - `~/.netrc`
+
+For `.authinfo`, use one of these entries:
+
+```netrc
+machine api.openai.com login apikey password sk-...
+machine openrouter.ai login apikey password sk-or-...
+```
+
+The unencrypted file must be readable only by your user, for example `0600`.
+
+## Secret Recommendations
+
+For this kind of programmatic CLI usage on Linux, prefer an encrypted secret
+source over a plaintext shell startup file or a project `.env`.
+
+Good options:
+
+- `pass` or another GPG-backed password-store, called via
+  `YT_TRANSCRIBE_OPENAI_API_KEY_CMD='pass show api/openai'`
+- Freedesktop Secret Service with `secret-tool`, if your graphical session keeps
+  it unlocked
+- `~/.authinfo.gpg` if you want compatibility with Emacs tooling
+
+Plain `~/.authinfo` with `0600` permissions is acceptable for local-only use, but
+it is not the best long-term home for paid API credentials.
+

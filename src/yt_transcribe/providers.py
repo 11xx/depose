@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+
+class TranscriptionError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class ProviderSegment:
+    start: float | None
+    end: float | None
+    text: str
+    speaker: str | None = None
+
+
+@dataclass(frozen=True)
+class ProviderResult:
+    text: str
+    segments: list[ProviderSegment]
+    usage: dict[str, Any] | None
+    raw: dict[str, Any]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "text": self.text,
+            "segments": [asdict(segment) for segment in self.segments],
+            "usage": self.usage,
+            "raw": self.raw,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "ProviderResult":
+        return cls(
+            text=str(data.get("text") or ""),
+            segments=[
+                ProviderSegment(
+                    start=segment.get("start"),
+                    end=segment.get("end"),
+                    text=str(segment.get("text") or ""),
+                    speaker=segment.get("speaker"),
+                )
+                for segment in data.get("segments", [])
+            ],
+            usage=data.get("usage"),
+            raw=data.get("raw") or {},
+        )
+
+
+class OpenAITranscriber:
+    endpoint = "https://api.openai.com/v1/audio/transcriptions"
+
+    def __init__(self, api_key: str) -> None:
+        self.api_key = api_key
+
+    def transcribe(
+        self,
+        audio_path: Path,
+        model: str,
+        response_kind: str,
+        language: str | None,
+        prompt: str | None,
+    ) -> ProviderResult:
+        data: list[tuple[str, str]] = [
+            ("model", model),
+            ("temperature", "0"),
+        ]
+
+        if response_kind == "diarized":
+            if prompt:
+                raise TranscriptionError("OpenAI diarized transcription does not accept prompt")
+            data.extend(
+                [
+                    ("response_format", "diarized_json"),
+                    ("chunking_strategy", "auto"),
+                ]
+            )
+        elif response_kind == "verbose":
+            data.extend(
+                [
+                    ("response_format", "verbose_json"),
+                    ("timestamp_granularities[]", "segment"),
+                ]
+            )
+        else:
+            data.append(("response_format", "json"))
+
+        if language:
+            data.append(("language", language))
+        if prompt:
+            data.append(("prompt", prompt))
+
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        with audio_path.open("rb") as audio_file:
+            files = {"file": (audio_path.name, audio_file, "audio/mpeg")}
+            with httpx.Client(timeout=None) as client:
+                response = client.post(
+                    self.endpoint,
+                    headers=headers,
+                    data=data,
+                    files=files,
+                )
+        _raise_for_status(response, "OpenAI transcription failed")
+        raw = response.json()
+        return _result_from_raw(raw)
+
+
+class OpenRouterTranscriber:
+    endpoint = "https://openrouter.ai/api/v1/audio/transcriptions"
+
+    def __init__(self, api_key: str) -> None:
+        self.api_key = api_key
+
+    def transcribe(
+        self,
+        audio_path: Path,
+        model: str,
+        response_kind: str,
+        language: str | None,
+        prompt: str | None,
+    ) -> ProviderResult:
+        if response_kind != "json":
+            raise TranscriptionError(
+                "OpenRouter backend currently supports chunk-level transcript output only"
+            )
+
+        audio_bytes = audio_path.read_bytes()
+        payload: dict[str, Any] = {
+            "model": model,
+            "input_audio": {
+                "data": base64.b64encode(audio_bytes).decode("ascii"),
+                "format": audio_path.suffix.lstrip(".") or "mp3",
+            },
+            "temperature": 0,
+        }
+        if language:
+            payload["language"] = language
+        if prompt and model.startswith("openai/"):
+            payload["provider"] = {"options": {"openai": {"prompt": prompt}}}
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        with httpx.Client(timeout=None) as client:
+            response = client.post(self.endpoint, headers=headers, json=payload)
+        _raise_for_status(response, "OpenRouter transcription failed")
+        raw = response.json()
+        return _result_from_raw(raw)
+
+
+def client_for_backend(backend: str, api_key: str) -> OpenAITranscriber | OpenRouterTranscriber:
+    if backend == "openai":
+        return OpenAITranscriber(api_key)
+    if backend == "openrouter":
+        return OpenRouterTranscriber(api_key)
+    raise TranscriptionError(f"Unsupported backend: {backend}")
+
+
+def _result_from_raw(raw: dict[str, Any]) -> ProviderResult:
+    text = str(raw.get("text") or "").strip()
+    segments = _segments_from_raw(raw)
+    usage = raw.get("usage")
+    return ProviderResult(text=text, segments=segments, usage=usage, raw=raw)
+
+
+def _segments_from_raw(raw: dict[str, Any]) -> list[ProviderSegment]:
+    segments: list[ProviderSegment] = []
+    for segment in raw.get("segments", []) or []:
+        text = str(segment.get("text") or "").strip()
+        if not text:
+            continue
+        segments.append(
+            ProviderSegment(
+                start=_float_or_none(segment.get("start")),
+                end=_float_or_none(segment.get("end")),
+                text=text,
+                speaker=segment.get("speaker"),
+            )
+        )
+    return segments
+
+
+def _float_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _raise_for_status(response: httpx.Response, prefix: str) -> None:
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        body = response.text[:1200]
+        try:
+            parsed = response.json()
+            body = json.dumps(parsed, ensure_ascii=False)[:1200]
+        except ValueError:
+            pass
+        raise TranscriptionError(f"{prefix}: HTTP {response.status_code}: {body}") from exc
+
