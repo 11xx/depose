@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -179,7 +178,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--check-auth",
         action="store_true",
-        help="Print which credential source would be used and exit after metadata lookup",
+        help="Print which credential source would be used without contacting media providers",
     )
     return parser.parse_args(argv)
 
