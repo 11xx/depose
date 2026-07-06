@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+import textwrap
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,17 +37,23 @@ def write_transcript(
             handle.write(f"- Source: {source_url}\n")
         handle.write(f"- Provider: {backend}\n")
         handle.write(f"- Model: {model}\n")
+        handle.write(f"- Timestamp detail: {_timestamp_detail(segments)}\n")
         handle.write(f"- Generated: {generated_at}\n\n")
+        handle.write("## Transcript\n\n")
 
         for segment in segments:
             stamp = format_timestamp(segment.start)
+            end_stamp = format_timestamp(segment.end) if segment.end is not None else None
             text = segment.text.strip()
             if not text:
                 continue
+            heading = f"### [{stamp}{f'-{end_stamp}' if end_stamp else ''}]"
             if segment.speaker:
-                handle.write(f"[{stamp}] {segment.speaker}: {text}\n\n")
-            else:
-                handle.write(f"[{stamp}] {text}\n\n")
+                heading = f"{heading} {segment.speaker}"
+            handle.write(f"{heading}\n\n")
+            for paragraph in _paragraphs(text):
+                handle.write(textwrap.fill(paragraph, width=100, break_long_words=False))
+                handle.write("\n\n")
 
     return path
 
@@ -99,3 +107,45 @@ def _sum_costs(chunk_usages: list[dict[str, Any] | None]) -> float | None:
             total += float(cost)
             found = True
     return total if found else None
+
+
+def _timestamp_detail(segments: list[TranscriptSegment]) -> str:
+    if not segments:
+        return "none"
+    if any(segment.source == "provider" for segment in segments):
+        return "provider segments"
+    if len(segments) == 1:
+        return "single chunk only; provider returned no segment timestamps"
+    return "chunk-level only; provider returned no segment timestamps"
+
+
+def _paragraphs(text: str, target_chars: int = 900) -> list[str]:
+    source_paragraphs = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
+    output: list[str] = []
+    for paragraph in source_paragraphs or [text.strip()]:
+        if len(paragraph) <= target_chars:
+            output.append(paragraph)
+            continue
+        output.extend(_split_long_paragraph(paragraph, target_chars))
+    return output
+
+
+def _split_long_paragraph(paragraph: str, target_chars: int) -> list[str]:
+    sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if current and current_len + len(sentence) + 1 > target_chars:
+            chunks.append(" ".join(current))
+            current = [sentence]
+            current_len = len(sentence)
+        else:
+            current.append(sentence)
+            current_len += len(sentence) + 1
+    if current:
+        chunks.append(" ".join(current))
+    return chunks

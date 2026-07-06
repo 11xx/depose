@@ -5,12 +5,33 @@ import json
 import re
 import shutil
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 class MediaError(RuntimeError):
     pass
+
+
+MEDIA_EXTENSIONS = {
+    ".aac",
+    ".aiff",
+    ".alac",
+    ".flac",
+    ".m4a",
+    ".mkv",
+    ".mov",
+    ".mp3",
+    ".mp4",
+    ".mpeg",
+    ".mpga",
+    ".ogg",
+    ".opus",
+    ".wav",
+    ".webm",
+}
 
 
 def require_command(command: str) -> None:
@@ -36,11 +57,67 @@ def fetch_metadata(url: str, yt_dlp_args: list[str] | None = None) -> dict[str, 
 
 
 def output_directory(base_dir: Path, metadata: dict[str, Any]) -> Path:
-    source = metadata.get("extractor_key") or metadata.get("extractor") or "media"
-    media_id = str(metadata.get("id") or _hash_url(str(metadata.get("webpage_url", ""))))
-    title = str(metadata.get("title") or media_id)
-    name = f"{_safe_name(title)} [{_safe_name(media_id)}]"
-    return base_dir.expanduser() / _safe_name(source.lower()) / name
+    domain = _domain(metadata)
+    uploader = _first_text(metadata, "uploader", "channel", "uploader_id") or "unknown-uploader"
+    upload_date = _upload_date(metadata)
+    media_id = str(
+        metadata.get("id")
+        or _hash_url(str(metadata.get("webpage_url") or metadata.get("local_media_path") or ""))
+    )
+    title = str(metadata.get("title") or metadata.get("fulltitle") or media_id)
+    name = (
+        f"{_safe_name(uploader, limit=40)} __ "
+        f"{_safe_name(upload_date)} __ "
+        f"{_safe_name(title, limit=150)} [{_safe_name(media_id, limit=45)}]"
+    )
+    return base_dir.expanduser() / _safe_name(domain.lower()) / name
+
+
+def is_local_source(source: str) -> bool:
+    path = _local_path(source)
+    return path.exists()
+
+
+def resolve_local_source(
+    source: str,
+    info_json_path: Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    source_path = _local_path(source)
+    if not source_path.exists():
+        raise MediaError(f"Local input does not exist: {source_path}")
+
+    explicit_info = info_json_path.expanduser() if info_json_path else None
+    if explicit_info and not explicit_info.exists():
+        raise MediaError(f"Info JSON does not exist: {explicit_info}")
+
+    if _is_info_json(source_path):
+        info_path = explicit_info or source_path
+        media_path = _find_media_for_info_json(info_path)
+    else:
+        media_path = source_path
+        info_path = explicit_info or _find_info_json(media_path)
+
+    metadata: dict[str, Any] = {}
+    if info_path:
+        try:
+            metadata = json.loads(info_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise MediaError(f"Invalid info JSON: {info_path}") from exc
+
+    stat = media_path.stat()
+    metadata.setdefault("id", _hash_url(str(media_path.resolve())))
+    metadata.setdefault("title", _title_from_local_media(media_path))
+    metadata.setdefault("extractor", "local")
+    metadata.setdefault("extractor_key", "Local")
+    metadata.setdefault("local_media_path", str(media_path))
+    metadata.setdefault("source_type", "local")
+    metadata.setdefault("timestamp", stat.st_mtime)
+    duration = _probe_duration(media_path)
+    if duration is not None:
+        metadata.setdefault("duration", duration)
+    if info_path:
+        metadata.setdefault("info_json_path", str(info_path))
+    return media_path, metadata
 
 
 def download_audio(
@@ -150,12 +227,112 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         raise MediaError(f"Command failed: {cmd[0]}: {detail}") from exc
 
 
-def _safe_name(value: str) -> str:
+def _probe_duration(media_path: Path) -> float | None:
+    if shutil.which("ffprobe") is None:
+        return None
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(media_path),
+    ]
+    try:
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError:
+        return None
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError:
+        return None
+    return duration if duration > 0 else None
+
+
+def _safe_name(value: str, limit: int = 150) -> str:
     value = re.sub(r"[\\/:*?\"<>|]+", " ", value)
     value = re.sub(r"\s+", " ", value).strip()
-    return value[:150] or "untitled"
+    return value[:limit] or "untitled"
 
 
 def _hash_url(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
 
+
+def _domain(metadata: dict[str, Any]) -> str:
+    explicit = metadata.get("webpage_url_domain") or metadata.get("domain")
+    if explicit:
+        return str(explicit)
+    for key in ("webpage_url", "original_url", "url"):
+        value = metadata.get(key)
+        if not value:
+            continue
+        parsed = urlparse(str(value))
+        if parsed.netloc:
+            return parsed.netloc.removeprefix("www.")
+    return str(metadata.get("extractor_key") or metadata.get("extractor") or "local").lower()
+
+
+def _first_text(metadata: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        value = metadata.get(key)
+        if value:
+            return str(value)
+    return None
+
+
+def _upload_date(metadata: dict[str, Any]) -> str:
+    raw = metadata.get("upload_date")
+    if raw:
+        value = str(raw)
+        if re.fullmatch(r"\d{8}", value):
+            return f"{value[0:4]}-{value[4:6]}-{value[6:8]}"
+        return value
+    timestamp = metadata.get("timestamp")
+    if isinstance(timestamp, int | float):
+        return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%d")
+    return "unknown-date"
+
+
+def _local_path(source: str) -> Path:
+    if source.startswith("file://"):
+        parsed = urlparse(source)
+        return Path(parsed.path).expanduser()
+    return Path(source).expanduser()
+
+
+def _is_info_json(path: Path) -> bool:
+    return path.name.endswith(".info.json")
+
+
+def _find_info_json(media_path: Path) -> Path | None:
+    candidates = [
+        media_path.with_suffix(".info.json"),
+        media_path.parent / f"{media_path.stem}.info.json",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _find_media_for_info_json(info_path: Path) -> Path:
+    base_name = info_path.name.removesuffix(".info.json")
+    prefix = f"{base_name}."
+    matches = [
+        path
+        for path in info_path.parent.iterdir()
+        if path.is_file()
+        and path.name.startswith(prefix)
+        and path.suffix.lower() in MEDIA_EXTENSIONS
+    ]
+    if not matches:
+        raise MediaError(f"Could not find a media file beside {info_path}")
+    return sorted(matches)[0]
+
+
+def _title_from_local_media(media_path: Path) -> str:
+    stem = media_path.stem
+    return re.sub(r"\s+\[[^\]]+\]$", "", stem).strip() or stem

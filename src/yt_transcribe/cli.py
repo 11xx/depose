@@ -3,12 +3,22 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any
 
 from .auth import AuthError, MissingCredentialError, Secret, resolve_api_key, try_resolve_api_key
-from .media import MediaError, download_audio, fetch_metadata, make_chunks, output_directory
+from .media import (
+    MediaError,
+    download_audio,
+    fetch_metadata,
+    is_local_source,
+    make_chunks,
+    output_directory,
+    resolve_local_source,
+)
 from .providers import ProviderResult, TranscriptionError, client_for_backend
 from .presets import ModelCandidate, SPECIAL_CANDIDATES, format_presets, get_preset, preset_names
 from .render import TranscriptSegment, write_segments_jsonl, write_transcript, write_usage
@@ -47,8 +57,8 @@ def _run(args: argparse.Namespace) -> int:
     if args.check_auth:
         return _check_auth(args)
 
-    if not args.url:
-        raise MediaError("URL is required unless --check-auth or --list-presets is used")
+    if not args.source:
+        raise MediaError("URL or local media path is required unless --check-auth or --list-presets is used")
 
     route = _select_route(args, response_kind)
     print(
@@ -58,7 +68,14 @@ def _run(args: argparse.Namespace) -> int:
     )
 
     yt_dlp_args = _yt_dlp_args(args)
-    metadata = fetch_metadata(args.url, yt_dlp_args=yt_dlp_args)
+    local_media_path: Path | None = None
+    if is_local_source(args.source):
+        local_media_path, metadata = resolve_local_source(args.source, args.info_json)
+    else:
+        if args.info_json:
+            raise MediaError("--info-json can only be used with local media inputs")
+        metadata = fetch_metadata(args.source, yt_dlp_args=yt_dlp_args)
+
     base_dir = args.output_dir.expanduser()
     output_dir = output_directory(base_dir, metadata)
     transcript_path = output_dir / "transcript.md"
@@ -73,56 +90,60 @@ def _run(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
 
-    audio_path = download_audio(
-        args.url,
-        output_dir,
-        force=args.force,
-        yt_dlp_args=yt_dlp_args,
-    )
-    chunks = make_chunks(
-        audio_path,
-        output_dir / "chunks",
-        chunk_seconds=args.chunk_seconds,
-        force=args.force,
-    )
-
-    provider = client_for_backend(route.backend, route.secret.value)
-    responses_dir = output_dir / "responses"
-    responses_dir.mkdir(exist_ok=True)
-
-    results: list[ProviderResult] = []
-    for index, chunk in enumerate(chunks):
-        response_path = responses_dir / f"chunk_{index:04d}.json"
-        if response_path.exists() and not args.force:
-            payload = json.loads(response_path.read_text(encoding="utf-8"))
-            result = ProviderResult.from_json(payload["result"])
+    with _media_work_dir(keep_temp_media=args.keep_temp_media) as media_work_dir:
+        if local_media_path:
+            audio_path = local_media_path
         else:
-            print(f"Transcribing chunk {index + 1}/{len(chunks)}", file=sys.stderr)
-            result = provider.transcribe(
-                chunk,
-                model=route.model,
-                response_kind=response_kind,
-                language=args.language,
-                prompt=args.prompt,
+            audio_path = download_audio(
+                args.source,
+                media_work_dir,
+                force=args.force,
+                yt_dlp_args=yt_dlp_args,
             )
-            response_path.write_text(
-                json.dumps(
-                    {
-                        "backend": route.backend,
-                        "model": route.model,
-                        "preset": route.preset,
-                        "selection_reason": route.reason,
-                        "chunk_index": index,
-                        "chunk_file": str(chunk),
-                        "result": result.to_json(),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
+        chunks = make_chunks(
+            audio_path,
+            media_work_dir / "chunks",
+            chunk_seconds=args.chunk_seconds,
+            force=args.force,
+        )
+
+        provider = client_for_backend(route.backend, route.secret.value)
+        responses_dir = output_dir / "responses"
+        responses_dir.mkdir(exist_ok=True)
+
+        results: list[ProviderResult] = []
+        for index, chunk in enumerate(chunks):
+            response_path = responses_dir / f"chunk_{index:04d}.json"
+            if response_path.exists() and not args.force:
+                payload = json.loads(response_path.read_text(encoding="utf-8"))
+                result = ProviderResult.from_json(payload["result"])
+            else:
+                print(f"Transcribing chunk {index + 1}/{len(chunks)}", file=sys.stderr)
+                result = provider.transcribe(
+                    chunk,
+                    model=route.model,
+                    response_kind=response_kind,
+                    language=args.language,
+                    prompt=args.prompt,
                 )
-                + "\n",
-                encoding="utf-8",
-            )
-        results.append(result)
+                response_path.write_text(
+                    json.dumps(
+                        {
+                            "backend": route.backend,
+                            "model": route.model,
+                            "preset": route.preset,
+                            "selection_reason": route.reason,
+                            "chunk_index": index,
+                            "chunk_file": chunk.name,
+                            "result": result.to_json(),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            results.append(result)
 
     segments = _final_segments(results, chunk_seconds=args.chunk_seconds, duration=metadata.get("duration"))
     write_segments_jsonl(output_dir, segments)
@@ -142,9 +163,9 @@ def _run(args: argparse.Namespace) -> int:
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="yt-transcribe",
-        description="Download YouTube audio and transcribe it through a cloud STT backend.",
+        description="Transcribe a URL or local media file through a cloud STT backend.",
     )
-    parser.add_argument("url", nargs="?", help="YouTube or yt-dlp-compatible URL")
+    parser.add_argument("source", nargs="?", help="YouTube/yt-dlp URL or local media file")
     parser.add_argument(
         "--backend",
         choices=("auto", "openai", "openrouter"),
@@ -188,6 +209,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Read this authinfo/netrc file instead of the default authinfo locations",
     )
     parser.add_argument(
+        "--info-json",
+        type=Path,
+        help="yt-dlp .info.json sidecar to use with a local media input",
+    )
+    parser.add_argument(
         "--chunk-seconds",
         type=int,
         default=DEFAULT_CHUNK_SECONDS,
@@ -203,6 +229,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Redownload, rechunk, retranscribe, and overwrite cached outputs",
     )
     parser.add_argument(
+        "--keep-temp-media",
+        action="store_true",
+        help="Keep the temporary downloaded audio and generated chunks for debugging",
+    )
+    parser.add_argument(
         "--check-auth",
         action="store_true",
         help="Print which credential source would be used without contacting media providers",
@@ -213,6 +244,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Print model preset ordering, prices, and benchmark notes",
     )
     return parser.parse_args(argv)
+
+
+@contextmanager
+def _media_work_dir(keep_temp_media: bool):
+    if keep_temp_media:
+        media_dir = Path(mkdtemp(prefix="yt-transcribe-"))
+        print(f"Keeping temporary media work dir: {media_dir}", file=sys.stderr)
+        yield media_dir
+        return
+    with TemporaryDirectory(prefix="yt-transcribe-") as temp_dir:
+        yield Path(temp_dir)
 
 
 def _yt_dlp_args(args: argparse.Namespace) -> list[str]:
@@ -347,6 +389,10 @@ def _metadata_snapshot(metadata: dict[str, Any]) -> dict[str, Any]:
         "upload_date",
         "extractor",
         "extractor_key",
+        "webpage_url_domain",
+        "source_type",
+        "local_media_path",
+        "info_json_path",
     ]
     return {key: metadata[key] for key in keys if key in metadata}
 

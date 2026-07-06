@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from yt_transcribe.render import format_timestamp
+from yt_transcribe.render import TranscriptSegment, format_timestamp, write_transcript
 
 
 def test_format_timestamp_minutes() -> None:
@@ -10,3 +10,49 @@ def test_format_timestamp_minutes() -> None:
 def test_format_timestamp_hours() -> None:
     assert format_timestamp(3661) == "01:01:01"
 
+
+def test_write_transcript_documents_chunk_timestamp_detail(tmp_path) -> None:
+    write_transcript(
+        tmp_path,
+        {"title": "Example", "webpage_url": "https://www.youtube.com/watch?v=abc"},
+        "openrouter",
+        "microsoft/mai-transcribe-1.5",
+        [
+            TranscriptSegment(
+                start=0,
+                end=839,
+                text="One sentence. Another sentence.",
+                chunk_index=0,
+                source="chunk",
+            )
+        ],
+    )
+
+    text = (tmp_path / "transcript.md").read_text(encoding="utf-8")
+
+    assert "- Timestamp detail: single chunk only; provider returned no segment timestamps" in text
+    assert "### [00:00-13:59]" in text
+    assert "One sentence. Another sentence." in text
+
+
+def test_write_transcript_marks_provider_segments(tmp_path) -> None:
+    write_transcript(
+        tmp_path,
+        {"title": "Example"},
+        "openai",
+        "whisper-1",
+        [
+            TranscriptSegment(
+                start=12.3,
+                end=45.6,
+                text="Provider timed text.",
+                chunk_index=0,
+                source="provider",
+            )
+        ],
+    )
+
+    text = (tmp_path / "transcript.md").read_text(encoding="utf-8")
+
+    assert "- Timestamp detail: provider segments" in text
+    assert "### [00:12-00:45]" in text

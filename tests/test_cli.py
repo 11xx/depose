@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 
 import pytest
 
-from yt_transcribe.cli import _response_kind, _run, _select_route
+from yt_transcribe.cli import _media_work_dir, _response_kind, _run, _select_route
 from yt_transcribe.providers import TranscriptionError
 
 
 def _args(**overrides: object) -> argparse.Namespace:
     data = {
+        "source": None,
         "backend": "auto",
         "model": None,
         "preset": "best",
@@ -17,8 +19,16 @@ def _args(**overrides: object) -> argparse.Namespace:
         "timestamps": "chunk",
         "diarize": False,
         "authinfo": None,
+        "info_json": None,
         "check_auth": False,
         "list_presets": False,
+        "prompt": None,
+        "language": None,
+        "output_dir": None,
+        "chunk_seconds": 1200,
+        "cookies_from_browser": None,
+        "force": False,
+        "keep_temp_media": False,
     }
     data.update(overrides)
     return argparse.Namespace(**data)
@@ -103,19 +113,34 @@ def test_check_auth_does_not_require_url(
     monkeypatch.setenv("YT_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
     status = _run(
         _args(
-            url=None,
             backend="openai",
-            authinfo=None,
             check_auth=True,
-            list_presets=False,
-            prompt=None,
-            language=None,
-            output_dir=None,
-            chunk_seconds=1200,
-            cookies_from_browser=None,
-            force=False,
         )
     )
 
     assert status == 0
     assert capsys.readouterr().out.strip() == "openai: env:YT_TRANSCRIBE_OPENAI_API_KEY"
+
+
+def test_media_work_dir_removes_temp_files_by_default() -> None:
+    with _media_work_dir(keep_temp_media=False) as work_dir:
+        marker = work_dir / "chunks" / "chunk_0000.mp3"
+        marker.parent.mkdir()
+        marker.write_bytes(b"chunk")
+        saved = work_dir
+
+    assert not saved.exists()
+
+
+def test_media_work_dir_can_keep_temp_files() -> None:
+    with _media_work_dir(keep_temp_media=True) as work_dir:
+        marker = work_dir / "chunks" / "chunk_0000.mp3"
+        marker.parent.mkdir()
+        marker.write_bytes(b"chunk")
+        saved = work_dir
+
+    try:
+        assert saved.exists()
+        assert marker.exists()
+    finally:
+        shutil.rmtree(saved)

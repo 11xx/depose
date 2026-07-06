@@ -29,6 +29,19 @@ usable range. It prefers OpenRouter-hosted Whisper Large V3 Turbo.
 presets. They currently force OpenAI direct because the implemented OpenRouter
 backend only consumes simple JSON transcript output.
 
+## Timestamp and Formatting Notes
+
+Plain OpenRouter transcription routes, including MAI-Transcribe 1.5, are used as
+text-output models by this CLI. That is good for word accuracy, cost, and speed,
+but it does not provide sentence-level or word-level timestamps. The transcript
+therefore uses chunk-level timestamp blocks for those routes. With the default
+20-minute chunks, a 14-minute video can legitimately produce one block such as
+`[00:00-13:59]`.
+
+For more navigation points while staying on a text-output model, reduce
+`--chunk-seconds`. For provider segment timestamps, use `--timestamps exact`,
+which currently forces OpenAI `whisper-1`.
+
 ## Runtime Selection
 
 When `--backend auto` is used, the CLI walks the selected preset's ordered
