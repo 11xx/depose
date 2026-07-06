@@ -51,7 +51,8 @@ Useful variants:
 uv run ai-transcribe --preset best URL
 uv run ai-transcribe --preset cheap URL
 uv run ai-transcribe --preset fast URL
-uv run ai-transcribe --timestamps exact URL
+uv run ai-transcribe --timestamps segment URL
+uv run ai-transcribe --timestamps word URL
 uv run ai-transcribe --diarize URL
 uv run ai-transcribe --backend openai --preset best URL
 uv run ai-transcribe --backend openrouter --preset best URL
@@ -96,9 +97,11 @@ so their timestamps are chunk-level only. With the default 20-minute chunk size,
 a short video may produce one transcript block such as `[00:00-13:59]`, not
 sentence-level timestamps. Lower `--chunk-seconds` for coarser navigation points.
 
-Use `--timestamps exact` when segment timestamps matter more than model choice.
-That mode forces OpenAI `whisper-1` because it can return provider segment
-timestamps. Use `--diarize` when speaker labels matter.
+Use `--timestamps segment` or `--timestamps word` when timestamp precision
+matters. Those modes keep the selected accuracy preset and add an OpenAI
+`whisper-1` timestamp pass because Whisper can return provider segment/word
+timestamps. Use `--diarize` when speaker labels matter; diarization is currently
+separate from the extra timestamp pass modes.
 
 ## API Keys
 

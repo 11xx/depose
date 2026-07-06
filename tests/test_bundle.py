@@ -19,6 +19,7 @@ def test_bundle_keeps_raw_response_without_views(tmp_path) -> None:
     result = ProviderResult(
         text="Accurate text",
         segments=[],
+        words=[],
         usage={"cost": 0.01},
         raw={"text": "Accurate text", "provider_specific": True},
     )
@@ -72,6 +73,7 @@ def test_bundle_helpers_read_canonical_segments_and_usage(tmp_path) -> None:
     result = ProviderResult(
         text="Text",
         segments=[],
+        words=[],
         usage={"cost": 0.02},
         raw={"text": "Text"},
     )

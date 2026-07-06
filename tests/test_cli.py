@@ -5,8 +5,17 @@ import shutil
 
 import pytest
 
-from ai_transcribe.cli import _media_work_dir, _response_kind, _run, _select_route
-from ai_transcribe.providers import TranscriptionError
+from ai_transcribe.cli import (
+    _media_work_dir,
+    _response_kind,
+    _run,
+    _select_route,
+    _select_timestamp_route,
+    _timestamp_response_kind,
+    _timestamp_track,
+    _validate_transcription_args,
+)
+from ai_transcribe.providers import ProviderResult, ProviderWord, TranscriptionError
 
 
 def _args(**overrides: object) -> argparse.Namespace:
@@ -33,14 +42,19 @@ def _args(**overrides: object) -> argparse.Namespace:
     return argparse.Namespace(**data)
 
 
-def test_exact_timestamps_selects_whisper(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_segment_timestamps_keep_accuracy_route_and_add_whisper_route(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
-    args = _args(timestamps="exact")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    args = _args(timestamps="segment")
 
-    route = _select_route(args, _response_kind(args))
+    accuracy_route = _select_route(args, _response_kind(args))
+    timestamp_route = _select_timestamp_route(args)
 
-    assert route.backend == "openai"
-    assert route.model == "whisper-1"
+    assert accuracy_route.backend == "openrouter"
+    assert accuracy_route.model == "mistralai/voxtral-mini-transcribe"
+    assert timestamp_route.backend == "openai"
+    assert timestamp_route.model == "whisper-1"
+    assert _timestamp_response_kind("segment") == "verbose_segment"
 
 
 def test_diarize_selects_diarize_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -53,10 +67,13 @@ def test_diarize_selects_diarize_model(monkeypatch: pytest.MonkeyPatch) -> None:
     assert route.model == "gpt-4o-transcribe-diarize"
 
 
-def test_openrouter_rejects_exact_timestamps(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+def test_word_timestamp_response_kind() -> None:
+    assert _timestamp_response_kind("word") == "verbose_word"
+
+
+def test_diarize_rejects_extra_timestamp_passes() -> None:
     with pytest.raises(TranscriptionError):
-        _select_route(_args(backend="openrouter", timestamps="exact"), "verbose")
+        _validate_transcription_args(_args(diarize=True, timestamps="word"))
 
 
 def test_best_prefers_openrouter_mai_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -143,3 +160,31 @@ def test_media_work_dir_can_keep_temp_files() -> None:
         assert marker.exists()
     finally:
         shutil.rmtree(saved)
+
+
+def test_timestamp_track_includes_word_timestamps() -> None:
+    track = _timestamp_track(
+        "timestamps-pass",
+        "word",
+        [
+            ProviderResult(
+                text="hello world",
+                segments=[],
+                words=[
+                    ProviderWord(start=0, end=0.5, text="hello"),
+                    ProviderWord(start=0.6, end=1.2, text="world"),
+                ],
+                usage=None,
+                raw={},
+            )
+        ],
+        chunk_seconds=1200,
+        duration=10,
+    )
+
+    assert track["source_pass_id"] == "timestamps-pass"
+    assert track["mode"] == "word"
+    assert track["words"] == [
+        {"start": 0.0, "end": 0.5, "text": "hello", "chunk_index": 0},
+        {"start": 0.6, "end": 1.2, "text": "world", "chunk_index": 0},
+    ]

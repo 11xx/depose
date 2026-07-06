@@ -24,8 +24,21 @@ def build_bundle(
     passes: list[dict[str, Any]],
     canonical_segments: list[TranscriptSegment],
     canonical_pass_id: str,
+    extra_tracks: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     now = _now()
+    tracks: dict[str, dict[str, Any]] = {
+        "canonical": {
+            "source_pass_id": canonical_pass_id,
+            "segments": [asdict(segment) for segment in canonical_segments],
+        },
+        "accuracy": {
+            "source_pass_id": canonical_pass_id,
+            "segments": [asdict(segment) for segment in canonical_segments],
+        },
+    }
+    if extra_tracks:
+        tracks.update(extra_tracks)
     return {
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
@@ -38,16 +51,7 @@ def build_bundle(
         "media": _media_snapshot(metadata),
         "config": config,
         "passes": passes,
-        "tracks": {
-            "canonical": {
-                "source_pass_id": canonical_pass_id,
-                "segments": [asdict(segment) for segment in canonical_segments],
-            },
-            "accuracy": {
-                "source_pass_id": canonical_pass_id,
-                "segments": [asdict(segment) for segment in canonical_segments],
-            },
-        },
+        "tracks": tracks,
         "artifacts": {
             "derived": [
                 "transcript.md",

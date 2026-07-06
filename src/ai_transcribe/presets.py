@@ -51,7 +51,7 @@ OPENAI_WHISPER_1 = ModelCandidate(
     price="$0.006/min",
     aa_wer="not preferred for quality",
     speed="medium",
-    note="Used only when exact segment timestamp formats are requested.",
+    note="Used only for segment or word timestamp passes.",
 )
 
 OPENAI_GPT4O_DIARIZE = ModelCandidate(
@@ -148,7 +148,7 @@ PRESETS: dict[str, Preset] = {
 
 
 SPECIAL_CANDIDATES: dict[str, ModelCandidate] = {
-    "exact": OPENAI_WHISPER_1,
+    "timestamps": OPENAI_WHISPER_1,
     "diarized": OPENAI_GPT4O_DIARIZE,
 }
 
@@ -174,8 +174,8 @@ def format_presets() -> str:
         lines.append("")
     lines.append("Special modes:")
     lines.append(
-        f"  --timestamps exact -> openai:{SPECIAL_CANDIDATES['exact'].model} "
-        "(provider segment timestamps)"
+        f"  --timestamps segment|word -> openai:{SPECIAL_CANDIDATES['timestamps'].model} "
+        "(separate timestamp pass)"
     )
     lines.append(
         f"  --diarize -> openai:{SPECIAL_CANDIDATES['diarized'].model} "

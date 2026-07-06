@@ -22,9 +22,17 @@ class ProviderSegment:
 
 
 @dataclass(frozen=True)
+class ProviderWord:
+    start: float | None
+    end: float | None
+    text: str
+
+
+@dataclass(frozen=True)
 class ProviderResult:
     text: str
     segments: list[ProviderSegment]
+    words: list[ProviderWord]
     usage: dict[str, Any] | None
     raw: dict[str, Any]
 
@@ -32,6 +40,7 @@ class ProviderResult:
         return {
             "text": self.text,
             "segments": [asdict(segment) for segment in self.segments],
+            "words": [asdict(word) for word in self.words],
             "usage": self.usage,
             "raw": self.raw,
         }
@@ -48,6 +57,14 @@ class ProviderResult:
                     speaker=segment.get("speaker"),
                 )
                 for segment in data.get("segments", [])
+            ],
+            words=[
+                ProviderWord(
+                    start=word.get("start"),
+                    end=word.get("end"),
+                    text=str(word.get("text") or ""),
+                )
+                for word in data.get("words", [])
             ],
             usage=data.get("usage"),
             raw=data.get("raw") or {},
@@ -82,11 +99,19 @@ class OpenAITranscriber:
                     ("chunking_strategy", "auto"),
                 ]
             )
-        elif response_kind == "verbose":
+        elif response_kind == "verbose_segment":
             data.extend(
                 [
                     ("response_format", "verbose_json"),
                     ("timestamp_granularities[]", "segment"),
+                ]
+            )
+        elif response_kind == "verbose_word":
+            data.extend(
+                [
+                    ("response_format", "verbose_json"),
+                    ("timestamp_granularities[]", "segment"),
+                    ("timestamp_granularities[]", "word"),
                 ]
             )
         else:
@@ -167,8 +192,9 @@ def client_for_backend(backend: str, api_key: str) -> OpenAITranscriber | OpenRo
 def _result_from_raw(raw: dict[str, Any]) -> ProviderResult:
     text = str(raw.get("text") or "").strip()
     segments = _segments_from_raw(raw)
+    words = _words_from_raw(raw)
     usage = raw.get("usage")
-    return ProviderResult(text=text, segments=segments, usage=usage, raw=raw)
+    return ProviderResult(text=text, segments=segments, words=words, usage=usage, raw=raw)
 
 
 def _segments_from_raw(raw: dict[str, Any]) -> list[ProviderSegment]:
@@ -186,6 +212,22 @@ def _segments_from_raw(raw: dict[str, Any]) -> list[ProviderSegment]:
             )
         )
     return segments
+
+
+def _words_from_raw(raw: dict[str, Any]) -> list[ProviderWord]:
+    words: list[ProviderWord] = []
+    for word in raw.get("words", []) or []:
+        text = str(word.get("word") or word.get("text") or "").strip()
+        if not text:
+            continue
+        words.append(
+            ProviderWord(
+                start=_float_or_none(word.get("start")),
+                end=_float_or_none(word.get("end")),
+                text=text,
+            )
+        )
+    return words
 
 
 def _float_or_none(value: Any) -> float | None:
@@ -208,4 +250,3 @@ def _raise_for_status(response: httpx.Response, prefix: str) -> None:
         except ValueError:
             pass
         raise TranscriptionError(f"{prefix}: HTTP {response.status_code}: {body}") from exc
-

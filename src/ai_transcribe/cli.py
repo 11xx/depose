@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any
@@ -57,14 +57,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
-    response_kind = _response_kind(args)
-
     if args.list_presets:
         print(format_presets())
         return 0
 
     if args.check_auth:
         return _check_auth(args)
+
+    _validate_transcription_args(args)
+    response_kind = _response_kind(args)
 
     if not args.source:
         raise MediaError("URL or local media path is required unless --check-auth or --list-presets is used")
@@ -96,6 +97,14 @@ def _run(args: argparse.Namespace) -> int:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     metadata_snapshot = _metadata_snapshot(metadata)
+    timestamp_route: SelectedRoute | None = None
+    if args.timestamps != "chunk":
+        timestamp_route = _select_timestamp_route(args)
+        print(
+            f"Using {timestamp_route.backend}:{timestamp_route.model} for {args.timestamps} timestamps "
+            f"(credential={timestamp_route.secret.source}; {timestamp_route.reason})",
+            file=sys.stderr,
+        )
 
     with _media_work_dir(keep_temp_media=args.keep_temp_media) as media_work_dir:
         if local_media_path:
@@ -114,41 +123,44 @@ def _run(args: argparse.Namespace) -> int:
             force=args.force,
         )
 
-        provider = client_for_backend(route.backend, route.secret.value)
-        results: list[ProviderResult] = []
-        for index, chunk in enumerate(chunks):
-            print(f"Transcribing chunk {index + 1}/{len(chunks)}", file=sys.stderr)
-            result = provider.transcribe(
-                chunk,
-                model=route.model,
-                response_kind=response_kind,
-                language=args.language,
-                prompt=args.prompt,
-            )
-            results.append(result)
-
-        pass_data = build_transcription_pass(
+        pass_data, results = _run_provider_pass(
+            route=route,
             kind="accuracy",
-            backend=route.backend,
-            model=route.model,
-            preset=route.preset,
-            selection_reason=route.reason,
-            credential_source=route.secret.source,
             response_kind=response_kind,
             chunks=chunks,
-            results=results,
-            chunk_seconds=args.chunk_seconds,
+            args=args,
             duration=metadata.get("duration"),
         )
+
+        passes = [pass_data]
+        extra_tracks: dict[str, dict[str, Any]] = {}
+        if timestamp_route:
+            timestamp_pass, timestamp_results = _run_provider_pass(
+                route=timestamp_route,
+                kind="timestamps",
+                response_kind=_timestamp_response_kind(args.timestamps),
+                chunks=chunks,
+                args=args,
+                duration=metadata.get("duration"),
+            )
+            passes.append(timestamp_pass)
+            extra_tracks["timestamps"] = _timestamp_track(
+                timestamp_pass["id"],
+                args.timestamps,
+                timestamp_results,
+                chunk_seconds=args.chunk_seconds,
+                duration=metadata.get("duration"),
+            )
 
     segments = _final_segments(results, chunk_seconds=args.chunk_seconds, duration=metadata.get("duration"))
     bundle = build_bundle(
         source_input=args.source,
         metadata=metadata_snapshot,
         config=_run_config(args, route, response_kind),
-        passes=[pass_data],
+        passes=passes,
         canonical_segments=segments,
         canonical_pass_id=pass_data["id"],
+        extra_tracks=extra_tracks,
     )
     write_bundle(output_dir, bundle)
     final_path = _write_derived_outputs(output_dir, bundle)
@@ -177,9 +189,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--timestamps",
-        choices=("chunk", "exact"),
+        choices=("chunk", "segment", "word"),
         default="chunk",
-        help="Use chunk-level timestamps or provider segment timestamps when available",
+        help="chunk=single STT pass; segment/word=add OpenAI Whisper timestamp pass",
     )
     parser.add_argument(
         "--diarize",
@@ -268,6 +280,43 @@ def _run_config(args: argparse.Namespace, route: SelectedRoute, response_kind: s
     }
 
 
+def _run_provider_pass(
+    *,
+    route: SelectedRoute,
+    kind: str,
+    response_kind: str,
+    chunks: list[Path],
+    args: argparse.Namespace,
+    duration: Any,
+) -> tuple[dict[str, Any], list[ProviderResult]]:
+    provider = client_for_backend(route.backend, route.secret.value)
+    results: list[ProviderResult] = []
+    for index, chunk in enumerate(chunks):
+        print(f"Transcribing {kind} chunk {index + 1}/{len(chunks)}", file=sys.stderr)
+        result = provider.transcribe(
+            chunk,
+            model=route.model,
+            response_kind=response_kind,
+            language=args.language,
+            prompt=args.prompt,
+        )
+        results.append(result)
+    pass_data = build_transcription_pass(
+        kind=kind,
+        backend=route.backend,
+        model=route.model,
+        preset=route.preset,
+        selection_reason=route.reason,
+        credential_source=route.secret.source,
+        response_kind=response_kind,
+        chunks=chunks,
+        results=results,
+        chunk_seconds=args.chunk_seconds,
+        duration=duration,
+    )
+    return pass_data, results
+
+
 def _write_derived_outputs(output_dir: Path, bundle: dict[str, Any]) -> Path:
     metadata = bundle["source"]["metadata"]
     segments = bundle_segments(bundle)
@@ -333,9 +382,21 @@ def _select_route(args: argparse.Namespace, response_kind: str) -> SelectedRoute
 
 
 SPECIAL_CANDIDATES_FOR_RESPONSE = {
-    "verbose": SPECIAL_CANDIDATES["exact"],
     "diarized": SPECIAL_CANDIDATES["diarized"],
 }
+
+
+def _select_timestamp_route(args: argparse.Namespace) -> SelectedRoute:
+    candidate = SPECIAL_CANDIDATES["timestamps"]
+    secret = resolve_api_key(candidate.backend, args.authinfo)
+    return SelectedRoute(
+        backend=candidate.backend,
+        model=candidate.model,
+        preset=args.preset,
+        candidate=candidate,
+        secret=secret,
+        reason=f"{args.timestamps} timestamp pass; {candidate.label}; {candidate.note}",
+    )
 
 
 def _route_for_candidate(args: argparse.Namespace, candidate: ModelCandidate, preset_name: str, reason: str) -> SelectedRoute:
@@ -374,8 +435,6 @@ def _preset_name(args: argparse.Namespace) -> str:
 
 
 def _special_flag(response_kind: str) -> str:
-    if response_kind == "verbose":
-        return "timestamps exact"
     if response_kind == "diarized":
         return "diarize"
     return response_kind
@@ -397,9 +456,20 @@ def _check_auth(args: argparse.Namespace) -> int:
 def _response_kind(args: argparse.Namespace) -> str:
     if args.diarize:
         return "diarized"
-    if args.timestamps == "exact":
-        return "verbose"
     return "json"
+
+
+def _timestamp_response_kind(timestamps: str) -> str:
+    if timestamps == "segment":
+        return "verbose_segment"
+    if timestamps == "word":
+        return "verbose_word"
+    raise TranscriptionError(f"No timestamp pass response kind for {timestamps!r}")
+
+
+def _validate_transcription_args(args: argparse.Namespace) -> None:
+    if args.diarize and args.timestamps != "chunk":
+        raise TranscriptionError("--diarize cannot be combined with --timestamps segment or --timestamps word yet")
 
 
 def _metadata_snapshot(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -469,6 +539,47 @@ def _final_segments(
         )
 
     return final
+
+
+def _timestamp_track(
+    pass_id: str,
+    mode: str,
+    results: list[ProviderResult],
+    chunk_seconds: int,
+    duration: Any,
+) -> dict[str, Any]:
+    track: dict[str, Any] = {
+        "source_pass_id": pass_id,
+        "mode": mode,
+        "segments": [
+            asdict(segment)
+            for segment in _final_segments(results, chunk_seconds=chunk_seconds, duration=duration)
+        ],
+    }
+    if mode == "word":
+        track["words"] = _final_words(results, chunk_seconds=chunk_seconds)
+    return track
+
+
+def _final_words(results: list[ProviderResult], chunk_seconds: int) -> list[dict[str, Any]]:
+    words: list[dict[str, Any]] = []
+    for chunk_index, result in enumerate(results):
+        chunk_start = float(chunk_index * chunk_seconds)
+        for word in result.words:
+            text = word.text.strip()
+            if not text:
+                continue
+            start = chunk_start + (word.start or 0)
+            end = chunk_start + word.end if word.end is not None else None
+            words.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "text": text,
+                    "chunk_index": chunk_index,
+                }
+            )
+    return words
 
 
 def _float_or_none(value: Any) -> float | None:

@@ -25,9 +25,11 @@ usable range. It prefers OpenRouter-hosted Whisper Large V3 Turbo.
 
 `fast` optimizes throughput. It prefers NVIDIA Parakeet through OpenRouter.
 
-`--timestamps exact` and `--diarize` are explicit feature modes rather than
-presets. They currently force OpenAI direct because the implemented OpenRouter
-backend only consumes simple JSON transcript output.
+`--timestamps segment`, `--timestamps word`, and `--diarize` are explicit
+feature modes rather than presets. Segment and word timestamp modes add an
+OpenAI Whisper timestamp pass while the selected preset still controls the
+accuracy pass. Diarization currently forces OpenAI direct because it changes the
+main transcription response shape.
 
 ## Timestamp and Formatting Notes
 
@@ -39,8 +41,9 @@ therefore uses chunk-level timestamp blocks for those routes. With the default
 `[00:00-13:59]`.
 
 For more navigation points while staying on a text-output model, reduce
-`--chunk-seconds`. For provider segment timestamps, use `--timestamps exact`,
-which currently forces OpenAI `whisper-1`.
+`--chunk-seconds`. For provider segment or word timestamps, use
+`--timestamps segment` or `--timestamps word`, which currently adds an OpenAI
+`whisper-1` timestamp pass.
 
 ## Runtime Selection
 
@@ -79,7 +82,7 @@ audio seconds transcribed per wall-clock second. Higher is better.
 | `openai/whisper-large-v3-turbo` | OpenRouter | `$0.04/hour`, `~$0.67/1000 min` | `~4.6%` | `~149x` benchmark, provider says up to `216x` | First choice for `cheap` |
 | `gpt-4o-transcribe` | OpenAI direct | `$2.50/$10 per 1M input/output tokens`; AA estimates `$6/1000 min` | `4.0%` | `~32.5x` | OpenAI fallback for `best` |
 | `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | `$1.25/$5 per 1M input/output tokens`; AA estimates `$3/1000 min` | `4.5%` | `~48.5x` | OpenAI fallback for `balanced`, `cheap`, and `fast` |
-| `whisper-1` | OpenAI direct | `$0.006/min`, `$6/1000 min` | not preferred for quality | medium | Forced by `--timestamps exact` |
+| `whisper-1` | OpenAI direct | `$0.006/min`, `$6/1000 min` | not preferred for quality | medium | Added by `--timestamps segment` and `--timestamps word` |
 | `gpt-4o-transcribe-diarize` | OpenAI direct | `$2.50/$10 per 1M input/output tokens` | 4o family | medium | Forced by `--diarize` |
 
 ## Sources
