@@ -6,6 +6,7 @@ through `yt-dlp`, but local media files are first-class inputs too.
 The command downloads audio with `yt-dlp`, chunks it with `ffmpeg`, sends the
 chunks to a speech-to-text provider, and writes deterministic local artifacts:
 
+- `transcript.bundle.json`
 - `transcript.md`
 - `segments.jsonl`
 - `meta.json`
@@ -82,9 +83,11 @@ for transcript artifacts:
 ~/.local/share/ai-transcribe/<domain>/<uploader> __ <date> __ <title> [<id>]/
 ```
 
-`responses/` is intentionally persistent so retries do not repay for chunks that
-were already transcribed. Downloaded audio and generated media chunks are
-temporary by default.
+`transcript.bundle.json` is the canonical programmatic file. It stores source
+metadata, run config, pass records, raw provider responses, usage, and canonical
+tracks. The human/export files are deterministic renders derived from the
+bundle, so they can be deleted and regenerated without losing transcript state.
+Downloaded audio and generated media chunks are temporary by default.
 
 ## Timestamp Detail
 

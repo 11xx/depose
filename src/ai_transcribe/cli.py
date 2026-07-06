@@ -10,6 +10,15 @@ from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any
 
 from .auth import AuthError, MissingCredentialError, Secret, resolve_api_key, try_resolve_api_key
+from .bundle import (
+    BUNDLE_FILENAME,
+    build_bundle,
+    build_transcription_pass,
+    bundle_primary_usage,
+    bundle_segments,
+    read_bundle,
+    write_bundle,
+)
 from .media import (
     MediaError,
     download_audio,
@@ -78,17 +87,15 @@ def _run(args: argparse.Namespace) -> int:
 
     base_dir = args.output_dir.expanduser()
     output_dir = output_directory(base_dir, metadata)
-    transcript_path = output_dir / "transcript.md"
+    bundle_path = output_dir / BUNDLE_FILENAME
 
-    if transcript_path.exists() and not args.force:
-        print(transcript_path)
+    if bundle_path.exists() and not args.force:
+        final_path = _write_derived_outputs(output_dir, read_bundle(bundle_path))
+        print(final_path)
         return 0
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "meta.json").write_text(
-        json.dumps(_metadata_snapshot(metadata), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    metadata_snapshot = _metadata_snapshot(metadata)
 
     with _media_work_dir(keep_temp_media=args.keep_temp_media) as media_work_dir:
         if local_media_path:
@@ -108,54 +115,43 @@ def _run(args: argparse.Namespace) -> int:
         )
 
         provider = client_for_backend(route.backend, route.secret.value)
-        responses_dir = output_dir / "responses"
-        responses_dir.mkdir(exist_ok=True)
-
         results: list[ProviderResult] = []
         for index, chunk in enumerate(chunks):
-            response_path = responses_dir / f"chunk_{index:04d}.json"
-            if response_path.exists() and not args.force:
-                payload = json.loads(response_path.read_text(encoding="utf-8"))
-                result = ProviderResult.from_json(payload["result"])
-            else:
-                print(f"Transcribing chunk {index + 1}/{len(chunks)}", file=sys.stderr)
-                result = provider.transcribe(
-                    chunk,
-                    model=route.model,
-                    response_kind=response_kind,
-                    language=args.language,
-                    prompt=args.prompt,
-                )
-                response_path.write_text(
-                    json.dumps(
-                        {
-                            "backend": route.backend,
-                            "model": route.model,
-                            "preset": route.preset,
-                            "selection_reason": route.reason,
-                            "chunk_index": index,
-                            "chunk_file": chunk.name,
-                            "result": result.to_json(),
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
+            print(f"Transcribing chunk {index + 1}/{len(chunks)}", file=sys.stderr)
+            result = provider.transcribe(
+                chunk,
+                model=route.model,
+                response_kind=response_kind,
+                language=args.language,
+                prompt=args.prompt,
+            )
             results.append(result)
 
+        pass_data = build_transcription_pass(
+            kind="accuracy",
+            backend=route.backend,
+            model=route.model,
+            preset=route.preset,
+            selection_reason=route.reason,
+            credential_source=route.secret.source,
+            response_kind=response_kind,
+            chunks=chunks,
+            results=results,
+            chunk_seconds=args.chunk_seconds,
+            duration=metadata.get("duration"),
+        )
+
     segments = _final_segments(results, chunk_seconds=args.chunk_seconds, duration=metadata.get("duration"))
-    write_segments_jsonl(output_dir, segments)
-    write_usage(
-        output_dir,
-        route.backend,
-        route.model,
-        [result.usage for result in results],
-        preset=route.preset,
-        selection_reason=route.reason,
+    bundle = build_bundle(
+        source_input=args.source,
+        metadata=metadata_snapshot,
+        config=_run_config(args, route, response_kind),
+        passes=[pass_data],
+        canonical_segments=segments,
+        canonical_pass_id=pass_data["id"],
     )
-    final_path = write_transcript(output_dir, metadata, route.backend, route.model, segments)
+    write_bundle(output_dir, bundle)
+    final_path = _write_derived_outputs(output_dir, bundle)
     print(final_path)
     return 0
 
@@ -256,6 +252,46 @@ def _yt_dlp_args(args: argparse.Namespace) -> list[str]:
     if not args.cookies_from_browser:
         return []
     return ["--cookies-from-browser", args.cookies_from_browser]
+
+
+def _run_config(args: argparse.Namespace, route: SelectedRoute, response_kind: str) -> dict[str, Any]:
+    return {
+        "backend": route.backend,
+        "model": route.model,
+        "preset": route.preset,
+        "timestamps": args.timestamps,
+        "diarize": args.diarize,
+        "response_kind": response_kind,
+        "language": args.language,
+        "prompt": args.prompt,
+        "chunk_seconds": args.chunk_seconds,
+    }
+
+
+def _write_derived_outputs(output_dir: Path, bundle: dict[str, Any]) -> Path:
+    metadata = bundle["source"]["metadata"]
+    segments = bundle_segments(bundle)
+    usage = bundle_primary_usage(bundle)
+    write_segments_jsonl(output_dir, segments)
+    write_usage(
+        output_dir,
+        str(usage["backend"] or ""),
+        str(usage["model"] or ""),
+        usage["chunks"],
+        preset=usage["preset"],
+        selection_reason=usage["selection_reason"],
+    )
+    (output_dir / "meta.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return write_transcript(
+        output_dir,
+        metadata,
+        str(usage["backend"] or ""),
+        str(usage["model"] or ""),
+        segments,
+    )
 
 
 def _select_route(args: argparse.Namespace, response_kind: str) -> SelectedRoute:

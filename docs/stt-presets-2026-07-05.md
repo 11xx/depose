@@ -59,6 +59,13 @@ ai-transcribe --backend openai --preset best URL
 ai-transcribe --backend openrouter --preset best URL
 ```
 
+## Bundle Output
+
+The canonical programmatic artifact is `transcript.bundle.json`. It stores the
+source metadata, selected config, transcription pass records, raw provider
+responses, usage, and canonical transcript tracks. Human-readable files such as
+`transcript.md` are deterministic renders and are not embedded in the bundle.
+
 ## Model Table
 
 AA-WER is Artificial Analysis' Word Error Rate index. Lower is better. Speed is
