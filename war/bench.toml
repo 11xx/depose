@@ -1,0 +1,53 @@
+[settings]
+# The runner defaults to dry-run. Pass --run to execute.
+command = "uv run ai-transcribe"
+output_root = "war/runs"
+profile = "balanced-best"
+max_new_passes = 4
+default_timestamps = "chunk"
+
+# Built-in profiles:
+# - balanced-best: compare the default/economical choice against best
+# - preset-sweep: balanced, best, cheap, fast
+# - timestamp-sanity: balanced chunk vs balanced segment
+
+[[videos]]
+id = "example-url"
+enabled = false
+source = "https://example.com/path/to/media"
+
+[[videos]]
+id = "example-local-file"
+enabled = false
+source = "/path/to/example-audio-or-video.mp4"
+
+# Keep this unset to use [settings].profile, or set one of:
+# profile = "balanced-best"
+# profile = "preset-sweep"
+# profile = "timestamp-sanity"
+
+# Per-video tuned variants. If this list is present and non-empty, it replaces
+# the profile for this video. This is the best way to test mostly best vs
+# balanced without paying for every preset.
+#
+# [[videos.variants]]
+# name = "balanced"
+# preset = "balanced"
+# timestamps = "chunk"
+#
+# [[videos.variants]]
+# name = "best"
+# preset = "best"
+# timestamps = "chunk"
+#
+# [[videos.variants]]
+# name = "balanced-segment"
+# preset = "balanced"
+# timestamps = "segment"
+#
+# [[videos.variants]]
+# name = "best-openai-5m"
+# backend = "openai"
+# preset = "best"
+# timestamps = "chunk"
+# chunk_seconds = 300

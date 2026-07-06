@@ -7,3 +7,7 @@ dist/
 build/
 *.egg-info/
 
+# WAR benchmark local inputs and generated artifacts.
+war/runs/
+war/bench-*.toml
+war/*.local.toml
