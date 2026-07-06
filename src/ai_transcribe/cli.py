@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any
 
+from .alignment import align_accuracy_to_timestamps
 from .auth import AuthError, MissingCredentialError, Secret, resolve_api_key, try_resolve_api_key
 from .bundle import (
     BUNDLE_FILENAME,
@@ -134,6 +135,7 @@ def _run(args: argparse.Namespace) -> int:
 
         passes = [pass_data]
         extra_tracks: dict[str, dict[str, Any]] = {}
+        alignment_track: dict[str, Any] | None = None
         if timestamp_route:
             timestamp_pass, timestamp_results = _run_provider_pass(
                 route=timestamp_route,
@@ -144,15 +146,38 @@ def _run(args: argparse.Namespace) -> int:
                 duration=metadata.get("duration"),
             )
             passes.append(timestamp_pass)
-            extra_tracks["timestamps"] = _timestamp_track(
+            timestamp_track = _timestamp_track(
                 timestamp_pass["id"],
                 args.timestamps,
                 timestamp_results,
                 chunk_seconds=args.chunk_seconds,
                 duration=metadata.get("duration"),
             )
+            extra_tracks["timestamps"] = timestamp_track
+            alignment = align_accuracy_to_timestamps(
+                _final_segments(results, chunk_seconds=args.chunk_seconds, duration=metadata.get("duration")),
+                timestamp_track,
+            )
+            alignment_track = alignment.track(
+                accuracy_pass_id=pass_data["id"],
+                timestamp_pass_id=timestamp_pass["id"],
+                mode=args.timestamps,
+            )
+            extra_tracks["alignment"] = alignment_track
 
     segments = _final_segments(results, chunk_seconds=args.chunk_seconds, duration=metadata.get("duration"))
+    if alignment_track:
+        segments = [
+            TranscriptSegment(
+                start=float(segment["start"]),
+                end=_float_or_none(segment.get("end")),
+                text=str(segment.get("text") or ""),
+                chunk_index=int(segment.get("chunk_index") or 0),
+                speaker=segment.get("speaker"),
+                source=str(segment.get("source") or "aligned"),
+            )
+            for segment in alignment_track["segments"]
+        ]
     bundle = build_bundle(
         source_input=args.source,
         metadata=metadata_snapshot,

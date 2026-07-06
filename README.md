@@ -100,8 +100,10 @@ sentence-level timestamps. Lower `--chunk-seconds` for coarser navigation points
 Use `--timestamps segment` or `--timestamps word` when timestamp precision
 matters. Those modes keep the selected accuracy preset and add an OpenAI
 `whisper-1` timestamp pass because Whisper can return provider segment/word
-timestamps. Use `--diarize` when speaker labels matter; diarization is currently
-separate from the extra timestamp pass modes.
+timestamps. The canonical transcript keeps the accuracy-pass text and
+deterministically aligns it to the timestamp pass; no LLM rewriting is used.
+Use `--diarize` when speaker labels matter; diarization is currently separate
+from the extra timestamp pass modes.
 
 ## API Keys
 

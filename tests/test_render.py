@@ -56,3 +56,25 @@ def test_write_transcript_marks_provider_segments(tmp_path) -> None:
 
     assert "- Timestamp detail: provider segments" in text
     assert "### [00:12-00:45]" in text
+
+
+def test_write_transcript_marks_aligned_segments(tmp_path) -> None:
+    write_transcript(
+        tmp_path,
+        {"title": "Example"},
+        "openrouter",
+        "mistralai/voxtral-mini-transcribe",
+        [
+            TranscriptSegment(
+                start=12.3,
+                end=45.6,
+                text="Aligned accurate text.",
+                chunk_index=0,
+                source="aligned",
+            )
+        ],
+    )
+
+    text = (tmp_path / "transcript.md").read_text(encoding="utf-8")
+
+    assert "- Timestamp detail: aligned to timestamp pass" in text

@@ -43,7 +43,9 @@ therefore uses chunk-level timestamp blocks for those routes. With the default
 For more navigation points while staying on a text-output model, reduce
 `--chunk-seconds`. For provider segment or word timestamps, use
 `--timestamps segment` or `--timestamps word`, which currently adds an OpenAI
-`whisper-1` timestamp pass.
+`whisper-1` timestamp pass. The canonical transcript keeps the accuracy-pass
+text and deterministically aligns it to the timestamp pass using token matching;
+LLM cleanup is intentionally outside this command.
 
 ## Runtime Selection
 

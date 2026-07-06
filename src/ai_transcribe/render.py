@@ -112,6 +112,8 @@ def _sum_costs(chunk_usages: list[dict[str, Any] | None]) -> float | None:
 def _timestamp_detail(segments: list[TranscriptSegment]) -> str:
     if not segments:
         return "none"
+    if any(segment.source == "aligned" for segment in segments):
+        return "aligned to timestamp pass"
     if any(segment.source == "provider" for segment in segments):
         return "provider segments"
     if len(segments) == 1:
