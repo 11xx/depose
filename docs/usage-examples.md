@@ -8,7 +8,7 @@ local values.
 Run from a checkout without installing:
 
 ```bash
-cd ~/code/ai-transcribe
+cd /path/to/ai-transcribe
 uv sync
 uv run ai-transcribe --help
 ```
@@ -16,7 +16,7 @@ uv run ai-transcribe --help
 Install the `ai-transcribe` command on `PATH` with uv:
 
 ```bash
-uv tool install -e ~/code/ai-transcribe
+uv tool install -e /path/to/ai-transcribe
 ai-transcribe --help
 ```
 

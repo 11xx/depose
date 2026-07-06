@@ -24,7 +24,7 @@ uv run ai-transcribe --help
 Install the command on `PATH` with uv:
 
 ```bash
-uv tool install -e ~/code/ai-transcribe
+uv tool install -e /path/to/ai-transcribe
 ai-transcribe --help
 ```
 
@@ -86,12 +86,9 @@ removes the temporary media files after the transcript is written. Use
 
 For local inputs, pass either a media file or a yt-dlp `.info.json` sidecar. When
 the sidecar exists beside the media file, the CLI uses it automatically. This is
-meant to work with files downloaded by `yt-dlp --write-info-json`, including the
-local `--archiver` preset shape:
-
-```text
-%(webpage_url_domain)s/%(uploader,channel,uploader_id).40B __ %(upload_date>%Y-%m-%d,epoch>%Y-%m-%d)s __ %(title).150B [%(id).45B].%(ext)s
-```
+meant to work with files downloaded by `yt-dlp --write-info-json`, including
+custom yt-dlp output templates that include source identity fields such as
+domain, uploader, upload date, title, and id.
 
 Transcript output directories use the same identity fields, but as a directory
 for transcript artifacts:
@@ -160,7 +157,7 @@ Good options:
   `AI_TRANSCRIBE_OPENAI_API_KEY_CMD='pass show api/openai'`
 - Freedesktop Secret Service with `secret-tool`, if your graphical session keeps
   it unlocked
-- `~/.authinfo.gpg` if you want compatibility with Emacs tooling
+- `~/.authinfo.gpg` if you want compatibility with tools that read authinfo
 
 Plain `~/.authinfo` with `0600` permissions is acceptable for local-only use, but
 it is not the best long-term home for paid API credentials.
