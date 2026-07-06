@@ -91,6 +91,8 @@ def test_best_falls_back_to_openai(monkeypatch: pytest.MonkeyPatch, tmp_path) ->
     authinfo.chmod(0o600)
     monkeypatch.delenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD", raising=False)
+    monkeypatch.setattr("ai_transcribe.auth._lookup_secret_tool", lambda attrs: None)
     monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-openai")
     route = _select_route(_args(preset="best", authinfo=authinfo), "json")
 

@@ -85,42 +85,12 @@ class OpenAITranscriber:
         language: str | None,
         prompt: str | None,
     ) -> ProviderResult:
-        data: list[tuple[str, str]] = [
-            ("model", model),
-            ("temperature", "0"),
-        ]
-
-        if response_kind == "diarized":
-            if prompt:
-                raise TranscriptionError("OpenAI diarized transcription does not accept prompt")
-            data.extend(
-                [
-                    ("response_format", "diarized_json"),
-                    ("chunking_strategy", "auto"),
-                ]
-            )
-        elif response_kind == "verbose_segment":
-            data.extend(
-                [
-                    ("response_format", "verbose_json"),
-                    ("timestamp_granularities[]", "segment"),
-                ]
-            )
-        elif response_kind == "verbose_word":
-            data.extend(
-                [
-                    ("response_format", "verbose_json"),
-                    ("timestamp_granularities[]", "segment"),
-                    ("timestamp_granularities[]", "word"),
-                ]
-            )
-        else:
-            data.append(("response_format", "json"))
-
-        if language:
-            data.append(("language", language))
-        if prompt:
-            data.append(("prompt", prompt))
+        data = _openai_form_data(
+            model=model,
+            response_kind=response_kind,
+            language=language,
+            prompt=prompt,
+        )
 
         headers = {"Authorization": f"Bearer {self.api_key}"}
         with audio_path.open("rb") as audio_file:
@@ -187,6 +157,39 @@ def client_for_backend(backend: str, api_key: str) -> OpenAITranscriber | OpenRo
     if backend == "openrouter":
         return OpenRouterTranscriber(api_key)
     raise TranscriptionError(f"Unsupported backend: {backend}")
+
+
+def _openai_form_data(
+    *,
+    model: str,
+    response_kind: str,
+    language: str | None,
+    prompt: str | None,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "model": model,
+        "temperature": "0",
+    }
+
+    if response_kind == "diarized":
+        if prompt:
+            raise TranscriptionError("OpenAI diarized transcription does not accept prompt")
+        data["response_format"] = "diarized_json"
+        data["chunking_strategy"] = "auto"
+    elif response_kind == "verbose_segment":
+        data["response_format"] = "verbose_json"
+        data["timestamp_granularities[]"] = ["segment"]
+    elif response_kind == "verbose_word":
+        data["response_format"] = "verbose_json"
+        data["timestamp_granularities[]"] = ["segment", "word"]
+    else:
+        data["response_format"] = "json"
+
+    if language:
+        data["language"] = language
+    if prompt:
+        data["prompt"] = prompt
+    return data
 
 
 def _result_from_raw(raw: dict[str, Any]) -> ProviderResult:
