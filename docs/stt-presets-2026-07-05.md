@@ -6,6 +6,9 @@ This document explains the built-in `ai-transcribe` preset choices as of this
 date. Speech-to-text pricing, routing, and benchmark results change often; treat
 this as a versioned implementation note, not a permanent buying guide.
 
+For install commands, environment setup, local-file usage, timestamp examples,
+and LLM-ingest recommendations, see [usage-examples.md](usage-examples.md).
+
 ## Presets
 
 `balanced` is the default. It keeps ad hoc transcription costs lower while still

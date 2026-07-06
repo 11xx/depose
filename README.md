@@ -14,10 +14,23 @@ chunks to a speech-to-text provider, and writes deterministic local artifacts:
 
 ## Install
 
+Run from a checkout:
+
 ```bash
 uv sync
 uv run ai-transcribe --help
 ```
+
+Install the command on `PATH` with uv:
+
+```bash
+uv tool install -e ~/code/ai-transcribe
+ai-transcribe --help
+```
+
+Use `-e` for a local checkout so code changes are reflected without reinstalling
+the tool. `uv tool update-shell` can add the uv tool executable directory to
+`PATH` when it is not already present.
 
 System commands required:
 
@@ -44,6 +57,9 @@ uv run ai-transcribe --check-auth
 uv run ai-transcribe --backend openrouter --check-auth
 uv run ai-transcribe --list-presets
 ```
+
+See [docs/usage-examples.md](docs/usage-examples.md) for install, environment,
+timestamp, local-file, and LLM-ingest examples.
 
 Useful variants:
 
@@ -157,3 +173,34 @@ secret-tool store --label='ai-transcribe OpenAI API key' \
 ```
 
 For OpenRouter, use `provider openrouter`.
+
+For private per-user shell/session setup, an `environment.d` entry works well:
+
+```conf
+AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD='pass show api/openrouter'
+```
+
+New shells or user services that import `environment.d` can then use
+`ai-transcribe` without setting the command variable each time.
+
+## LLM Ingest
+
+Use `transcript.md` as the default context file for chat or coding agents. It is
+compact, timestamped, and deterministic.
+
+Use `segments.jsonl` when an agent or script needs structured timestamp blocks.
+Use `transcript.bundle.json` only when the consumer needs audit data, raw
+provider responses, usage, or pass history. The bundle is intentionally more
+verbose than normal LLM context.
+
+Common choices:
+
+```bash
+ai-transcribe --timestamps segment URL
+ai-transcribe --preset best --timestamps segment URL
+ai-transcribe --timestamps word URL
+```
+
+Prefer `--timestamps segment` for general LLM context. Use `--preset best` only
+when quality is worth the extra cost. Use `--timestamps word` only for precise
+quote or clip alignment.
