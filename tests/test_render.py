@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from yt_transcribe.render import TranscriptSegment, format_timestamp, write_transcript
+from ai_transcribe.render import TranscriptSegment, format_timestamp, write_transcript
 
 
 def test_format_timestamp_minutes() -> None:

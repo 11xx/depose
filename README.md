@@ -1,6 +1,7 @@
-# yt-transcribe
+# ai-transcribe
 
-Cloud-first YouTube transcription CLI for agent workflows.
+Cloud-first transcription CLI for agent workflows. YouTube support is included
+through `yt-dlp`, but local media files are first-class inputs too.
 
 The command downloads audio with `yt-dlp`, chunks it with `ffmpeg`, sends the
 chunks to a speech-to-text provider, and writes deterministic local artifacts:
@@ -14,7 +15,7 @@ chunks to a speech-to-text provider, and writes deterministic local artifacts:
 
 ```bash
 uv sync
-uv run yt-transcribe --help
+uv run ai-transcribe --help
 ```
 
 System commands required:
@@ -27,10 +28,10 @@ ffmpeg -version
 ## Quick Start
 
 ```bash
-uv run yt-transcribe 'https://www.youtube.com/watch?v=...'
+uv run ai-transcribe 'https://www.youtube.com/watch?v=...'
 ```
 
-The default backend is `auto` with the `best` preset. It chooses the first
+The default backend is `auto` with the `balanced` preset. It chooses the first
 configured provider/model from the preset list. See
 [docs/stt-presets-2026-07-05.md](docs/stt-presets-2026-07-05.md) for the dated
 model table and rationale.
@@ -38,32 +39,29 @@ model table and rationale.
 Check credential lookup without touching YouTube or calling a paid API:
 
 ```bash
-uv run yt-transcribe --check-auth
-uv run yt-transcribe --backend openrouter --check-auth
-uv run yt-transcribe --list-presets
+uv run ai-transcribe --check-auth
+uv run ai-transcribe --backend openrouter --check-auth
+uv run ai-transcribe --list-presets
 ```
 
 Useful variants:
 
 ```bash
-uv run yt-transcribe --preset best URL
-uv run yt-transcribe --preset cheap URL
-uv run yt-transcribe --preset fast URL
-uv run yt-transcribe --timestamps exact URL
-uv run yt-transcribe --diarize URL
-uv run yt-transcribe --backend openai --preset best URL
-uv run yt-transcribe --backend openrouter --preset best URL
-uv run yt-transcribe '/path/to/already-downloaded-video.m4a'
-uv run yt-transcribe '/path/to/video.info.json'
-uv run yt-transcribe --info-json '/path/to/video.info.json' '/path/to/video.m4a'
+uv run ai-transcribe --preset best URL
+uv run ai-transcribe --preset cheap URL
+uv run ai-transcribe --preset fast URL
+uv run ai-transcribe --timestamps exact URL
+uv run ai-transcribe --diarize URL
+uv run ai-transcribe --backend openai --preset best URL
+uv run ai-transcribe --backend openrouter --preset best URL
+uv run ai-transcribe '/path/to/already-downloaded-video.m4a'
+uv run ai-transcribe '/path/to/video.info.json'
+uv run ai-transcribe --info-json '/path/to/video.info.json' '/path/to/video.m4a'
 ```
-
-`--quality best` is kept as a compatibility alias for `--preset best`.
-`--quality fast` is kept as a compatibility alias for `--preset fast`.
 
 ## Inputs and Outputs
 
-For URL inputs, `yt-transcribe` asks `yt-dlp` for metadata, downloads a temporary
+For URL inputs, `ai-transcribe` asks `yt-dlp` for metadata, downloads a temporary
 audio file, chunks it under a temporary directory, uploads each chunk, and then
 removes the temporary media files after the transcript is written. Use
 `--keep-temp-media` to leave that temporary directory in `/tmp` for debugging.
@@ -81,7 +79,7 @@ Transcript output directories use the same identity fields, but as a directory
 for transcript artifacts:
 
 ```text
-~/.local/share/yt-transcribe/<domain>/<uploader> __ <date> __ <title> [<id>]/
+~/.local/share/ai-transcribe/<domain>/<uploader> __ <date> __ <title> [<id>]/
 ```
 
 `responses/` is intentionally persistent so retries do not repay for chunks that
@@ -104,14 +102,14 @@ timestamps. Use `--diarize` when speaker labels matter.
 Secret lookup order is:
 
 1. Command-specific environment variable:
-   - `YT_TRANSCRIBE_OPENAI_API_KEY`
-   - `YT_TRANSCRIBE_OPENROUTER_API_KEY`
+   - `AI_TRANSCRIBE_OPENAI_API_KEY`
+   - `AI_TRANSCRIBE_OPENROUTER_API_KEY`
 2. Provider environment variable:
    - `OPENAI_API_KEY`
    - `OPENROUTER_API_KEY`
 3. Command-specific key command:
-   - `YT_TRANSCRIBE_OPENAI_API_KEY_CMD`
-   - `YT_TRANSCRIBE_OPENROUTER_API_KEY_CMD`
+   - `AI_TRANSCRIBE_OPENAI_API_KEY_CMD`
+   - `AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD`
 4. Freedesktop Secret Service through `secret-tool`
 5. Netrc/authinfo files:
    - `~/.authinfo.gpg`
@@ -135,7 +133,7 @@ source over a plaintext shell startup file or a project `.env`.
 Good options:
 
 - `pass` or another GPG-backed password-store, called via
-  `YT_TRANSCRIBE_OPENAI_API_KEY_CMD='pass show api/openai'`
+  `AI_TRANSCRIBE_OPENAI_API_KEY_CMD='pass show api/openai'`
 - Freedesktop Secret Service with `secret-tool`, if your graphical session keeps
   it unlocked
 - `~/.authinfo.gpg` if you want compatibility with Emacs tooling
@@ -146,8 +144,8 @@ it is not the best long-term home for paid API credentials.
 Store a Secret Service item like this:
 
 ```bash
-secret-tool store --label='yt-transcribe OpenAI API key' \
-  service yt-transcribe provider openai
+secret-tool store --label='ai-transcribe OpenAI API key' \
+  service ai-transcribe provider openai
 ```
 
 For OpenRouter, use `provider openrouter`.

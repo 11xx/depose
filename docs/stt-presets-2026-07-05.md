@@ -2,15 +2,15 @@
 
 Snapshot date: 2026-07-05
 
-This document explains the built-in `yt-transcribe` preset choices as of this
+This document explains the built-in `ai-transcribe` preset choices as of this
 date. Speech-to-text pricing, routing, and benchmark results change often; treat
 this as a versioned implementation note, not a permanent buying guide.
 
 ## Presets
 
-`best` is the default. For this personal tool, the expected workload is ad hoc
-agent input rather than high-volume production transcription, so the default
-should optimize transcript quality unless explicitly told otherwise.
+`balanced` is the default. It keeps ad hoc transcription costs lower while still
+favoring better-than-baseline quality. Use `best` explicitly when the transcript
+is important enough to pay for the strongest plain-text model.
 
 `balanced` prefers a low-cost, better-than-GPT-4o benchmarked OpenRouter model
 when an OpenRouter key is configured, then falls back to the best economical
@@ -52,15 +52,12 @@ authinfo files or failing key commands.
 Examples:
 
 ```bash
-yt-transcribe --preset best URL
-yt-transcribe --preset cheap URL
-yt-transcribe --preset fast URL
-yt-transcribe --backend openai --preset best URL
-yt-transcribe --backend openrouter --preset best URL
+ai-transcribe --preset best URL
+ai-transcribe --preset cheap URL
+ai-transcribe --preset fast URL
+ai-transcribe --backend openai --preset best URL
+ai-transcribe --backend openrouter --preset best URL
 ```
-
-`--quality best` remains as a compatibility alias for `--preset best`.
-`--quality fast` remains as a compatibility alias for `--preset fast`.
 
 ## Model Table
 

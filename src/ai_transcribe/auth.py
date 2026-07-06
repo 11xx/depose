@@ -32,26 +32,26 @@ class ProviderAuthConfig:
 
 PROVIDERS: dict[str, ProviderAuthConfig] = {
     "openai": ProviderAuthConfig(
-        env_names=("YT_TRANSCRIBE_OPENAI_API_KEY", "OPENAI_API_KEY"),
-        command_env_name="YT_TRANSCRIBE_OPENAI_API_KEY_CMD",
+        env_names=("AI_TRANSCRIBE_OPENAI_API_KEY", "OPENAI_API_KEY"),
+        command_env_name="AI_TRANSCRIBE_OPENAI_API_KEY_CMD",
         authinfo_machines=(
             "api.openai.com",
             "openai.com",
             "openai",
-            "yt-transcribe-openai",
+            "ai-transcribe-openai",
         ),
-        secret_tool_attrs=("service", "yt-transcribe", "provider", "openai"),
+        secret_tool_attrs=("service", "ai-transcribe", "provider", "openai"),
     ),
     "openrouter": ProviderAuthConfig(
-        env_names=("YT_TRANSCRIBE_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
-        command_env_name="YT_TRANSCRIBE_OPENROUTER_API_KEY_CMD",
+        env_names=("AI_TRANSCRIBE_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
+        command_env_name="AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD",
         authinfo_machines=(
             "openrouter.ai",
             "api.openrouter.ai",
             "openrouter",
-            "yt-transcribe-openrouter",
+            "ai-transcribe-openrouter",
         ),
-        secret_tool_attrs=("service", "yt-transcribe", "provider", "openrouter"),
+        secret_tool_attrs=("service", "ai-transcribe", "provider", "openrouter"),
     ),
 }
 
@@ -86,7 +86,7 @@ def resolve_api_key(provider: str, authinfo_path: Path | None = None) -> Secret:
     raise MissingCredentialError(
         f"No API key found for {provider}. Set one of {names}, configure "
         f"{config.command_env_name}, store a secret-tool item with service "
-        f"yt-transcribe/provider {provider}, or add an authinfo entry for "
+        f"ai-transcribe/provider {provider}, or add an authinfo entry for "
         f"{machines}."
     )
 

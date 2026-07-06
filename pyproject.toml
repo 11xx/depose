@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "yt-transcribe"
+name = "ai-transcribe"
 version = "0.1.0"
-description = "Cloud-first YouTube transcription CLI with cached transcript outputs."
+description = "Cloud-first transcription CLI with cached transcript outputs."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-yt-transcribe = "yt_transcribe.cli:main"
+ai-transcribe = "ai_transcribe.cli:main"
 
 [dependency-groups]
 dev = [
@@ -22,4 +22,3 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-

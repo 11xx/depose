@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from yt_transcribe.media import output_directory, resolve_local_source
+from ai_transcribe.media import output_directory, resolve_local_source
 
 
 def test_output_directory_matches_archiver_identity_shape(tmp_path) -> None:

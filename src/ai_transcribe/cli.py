@@ -25,7 +25,7 @@ from .render import TranscriptSegment, write_segments_jsonl, write_transcript, w
 
 
 DEFAULT_CHUNK_SECONDS = 1200
-DEFAULT_PRESET = "best"
+DEFAULT_PRESET = "balanced"
 
 
 @dataclass(frozen=True)
@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except (AuthError, MediaError, TranscriptionError, OSError) as exc:
-        print(f"yt-transcribe: error: {exc}", file=sys.stderr)
+        print(f"ai-transcribe: error: {exc}", file=sys.stderr)
         return 1
 
 
@@ -162,7 +162,7 @@ def _run(args: argparse.Namespace) -> int:
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="yt-transcribe",
+        prog="ai-transcribe",
         description="Transcribe a URL or local media file through a cloud STT backend.",
     )
     parser.add_argument("source", nargs="?", help="YouTube/yt-dlp URL or local media file")
@@ -180,11 +180,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Model-selection preset used when --model is omitted",
     )
     parser.add_argument(
-        "--quality",
-        choices=("fast", "best"),
-        help="Compatibility alias: fast=--preset fast, best=--preset best",
-    )
-    parser.add_argument(
         "--timestamps",
         choices=("chunk", "exact"),
         default="chunk",
@@ -200,7 +195,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("~/.local/share/yt-transcribe"),
+        default=Path("~/.local/share/ai-transcribe"),
         help="Base output directory",
     )
     parser.add_argument(
@@ -249,11 +244,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 @contextmanager
 def _media_work_dir(keep_temp_media: bool):
     if keep_temp_media:
-        media_dir = Path(mkdtemp(prefix="yt-transcribe-"))
+        media_dir = Path(mkdtemp(prefix="ai-transcribe-"))
         print(f"Keeping temporary media work dir: {media_dir}", file=sys.stderr)
         yield media_dir
         return
-    with TemporaryDirectory(prefix="yt-transcribe-") as temp_dir:
+    with TemporaryDirectory(prefix="ai-transcribe-") as temp_dir:
         yield Path(temp_dir)
 
 
@@ -339,12 +334,7 @@ def _candidate_for_explicit_model(args: argparse.Namespace) -> ModelCandidate:
 
 
 def _preset_name(args: argparse.Namespace) -> str:
-    if args.quality is None:
-        return args.preset
-    alias = args.quality
-    if args.preset != DEFAULT_PRESET and args.preset != alias:
-        raise TranscriptionError("--quality is a compatibility alias and cannot conflict with --preset")
-    return alias
+    return args.preset
 
 
 def _special_flag(response_kind: str) -> str:
