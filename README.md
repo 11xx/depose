@@ -65,6 +65,9 @@ Useful variants:
 
 ```bash
 uv run ai-transcribe --preset best URL
+uv run ai-transcribe --backend openai --preset best --chunk-seconds 300 URL
+uv run ai-transcribe --backend openai --preset balanced URL
+uv run ai-transcribe --backend openrouter --preset cheap URL
 uv run ai-transcribe --preset cheap URL
 uv run ai-transcribe --preset fast URL
 uv run ai-transcribe --timestamps segment URL
@@ -76,6 +79,29 @@ uv run ai-transcribe '/path/to/already-downloaded-video.m4a'
 uv run ai-transcribe '/path/to/video.info.json'
 uv run ai-transcribe --info-json '/path/to/video.info.json' '/path/to/video.m4a'
 ```
+
+## Practical Preset Choices
+
+Use these as starting points for direct CLI usage:
+
+- Final/high-accuracy transcript:
+  `ai-transcribe --backend openai --preset best --chunk-seconds 300 URL`
+- Everyday quality/speed:
+  `ai-transcribe --backend openai --preset balanced URL`
+- Cheap bulk context:
+  `ai-transcribe --backend openrouter --preset cheap URL`
+- OpenRouter-only quality baseline:
+  `ai-transcribe --backend openrouter --preset best URL`
+
+Avoid using OpenAI `--preset best` with the default 20-minute chunks for
+medium/long content. In benchmark runs, `gpt-4o-transcribe` could finish
+successfully while hitting a `2048` output-token ceiling on a chunk, which
+produced a truncated transcript. Use shorter chunks, such as
+`--chunk-seconds 300`, for final transcripts.
+
+The `fast` preset is worth re-testing in your environment, but in the current
+benchmark it was not faster than the cheap OpenRouter route and produced weaker
+domain-term handling.
 
 ## Inputs and Outputs
 
@@ -194,10 +220,11 @@ Common choices:
 
 ```bash
 ai-transcribe --timestamps segment URL
-ai-transcribe --preset best --timestamps segment URL
+ai-transcribe --backend openai --preset best --chunk-seconds 300 --timestamps segment URL
 ai-transcribe --timestamps word URL
 ```
 
 Prefer `--timestamps segment` for general LLM context. Use `--preset best` only
-when quality is worth the extra cost. Use `--timestamps word` only for precise
+when quality is worth the extra cost, and use shorter chunks with OpenAI best to
+avoid long-chunk output truncation. Use `--timestamps word` only for precise
 quote or clip alignment.

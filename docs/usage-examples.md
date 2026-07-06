@@ -50,24 +50,40 @@ without repeating those variables.
 
 ## Transcription
 
-Default run. This uses `--preset balanced` and chunk-level timestamps:
+Default run. This uses `--preset balanced` and chunk-level timestamps. With
+`--backend auto`, provider choice depends on configured credentials and the
+preset's candidate order:
 
 ```bash
 ai-transcribe 'https://www.youtube.com/watch?v=VIDEO_ID'
 ```
 
-Higher-quality plain transcript:
+Recommended direct choices:
 
 ```bash
-ai-transcribe --preset best 'https://www.youtube.com/watch?v=VIDEO_ID'
+# Final/high-accuracy transcript.
+ai-transcribe --backend openai --preset best --chunk-seconds 300 URL
+
+# Everyday quality/speed.
+ai-transcribe --backend openai --preset balanced URL
+
+# Cheap bulk context.
+ai-transcribe --backend openrouter --preset cheap URL
+
+# OpenRouter-only quality baseline.
+ai-transcribe --backend openrouter --preset best URL
 ```
 
-Cheaper or faster runs:
+Cheaper or faster preset shortcuts:
 
 ```bash
 ai-transcribe --preset cheap URL
 ai-transcribe --preset fast URL
 ```
+
+The `fast` preset should be treated as environment-sensitive rather than
+automatically best for throughput. In current benchmark data, the cheap
+OpenRouter route was slightly faster, cheaper, and cleaner than the fast route.
 
 Local media and yt-dlp sidecars:
 
@@ -103,8 +119,26 @@ ai-transcribe --timestamps word URL
 For important material where quality is worth the extra cost:
 
 ```bash
-ai-transcribe --preset best --timestamps segment URL
+ai-transcribe --backend openai --preset best --chunk-seconds 300 --timestamps segment URL
 ```
+
+## Chunk Length Notes
+
+The default chunk size is 20 minutes. That is efficient for many providers, but
+it can be too large for OpenAI `gpt-4o-transcribe` on dense speech. Benchmark
+runs showed the API returning successful responses that hit exactly `2048`
+output tokens for a chunk, leaving the transcript truncated even though the
+command exited successfully.
+
+For final OpenAI `best` transcripts, prefer:
+
+```bash
+ai-transcribe --backend openai --preset best --chunk-seconds 300 URL
+```
+
+Use `usage.json` as a sanity check. If an OpenAI best run shows a chunk with
+`"output_tokens": 2048`, treat that transcript as suspect and rerun with a
+shorter `--chunk-seconds` value.
 
 ## Output Files
 
@@ -141,7 +175,8 @@ Recommended ingestion patterns:
 
 ```text
 Summarization, Q&A, notes:
-  transcript.md
+  transcript.md from --backend openai --preset balanced
+  or --backend openai --preset best --chunk-seconds 300
 
 Timestamped citations or retrieval:
   transcript.md + segments.jsonl

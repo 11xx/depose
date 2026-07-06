@@ -34,6 +34,25 @@ OpenAI Whisper timestamp pass while the selected preset still controls the
 accuracy pass. Diarization currently forces OpenAI direct because it changes the
 main transcription response shape.
 
+## Practical Recommendations
+
+Use explicit backends when you care about predictable behavior:
+
+| Use case | Recommended command shape | Notes |
+|---|---|---|
+| Final/high-accuracy transcript | `ai-transcribe --backend openai --preset best --chunk-seconds 300 URL` | Best current quality result. Shorter chunks avoid long-chunk output truncation. |
+| Everyday quality/speed | `ai-transcribe --backend openai --preset balanced URL` | Complete and high quality with better runtime than OpenAI best on shorter chunks. |
+| Cheap bulk context | `ai-transcribe --backend openrouter --preset cheap URL` | Strong speed/cost tradeoff for rough LLM context. |
+| OpenRouter-only quality baseline | `ai-transcribe --backend openrouter --preset best URL` | Useful when you want OpenRouter routing and explicit cost estimates. |
+
+Treat `fast` as a candidate to re-benchmark rather than a guaranteed best
+throughput choice. In current benchmark runs, the cheap OpenRouter route
+was slightly faster, cheaper, and cleaner than the fast route.
+
+Be careful with `--backend auto` for benchmarking. It chooses the first
+configured candidate, so provider account policy, routing availability, or
+credential presence can change the effective model without changing the command.
+
 ## Timestamp and Formatting Notes
 
 Plain OpenRouter transcription routes, including MAI-Transcribe 1.5, are used as
@@ -50,6 +69,13 @@ For more navigation points while staying on a text-output model, reduce
 text and deterministically aligns it to the timestamp pass using token matching;
 LLM cleanup is intentionally outside this command.
 
+OpenAI `gpt-4o-transcribe` needs special care on longer chunks. Benchmark runs
+showed successful responses with `output_tokens` exactly `2048`, accompanied by
+visibly truncated transcript text. For final `--backend openai --preset best`
+outputs, prefer `--chunk-seconds 300` and inspect `usage.json` for any chunk
+that reports `"output_tokens": 2048`. If you see that value, rerun with shorter
+chunks before using the transcript as final context.
+
 ## Runtime Selection
 
 When `--backend auto` is used, the CLI walks the selected preset's ordered
@@ -63,6 +89,8 @@ Examples:
 ai-transcribe --preset best URL
 ai-transcribe --preset cheap URL
 ai-transcribe --preset fast URL
+ai-transcribe --backend openai --preset balanced URL
+ai-transcribe --backend openai --preset best --chunk-seconds 300 URL
 ai-transcribe --backend openai --preset best URL
 ai-transcribe --backend openrouter --preset best URL
 ```
