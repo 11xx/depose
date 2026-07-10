@@ -13,6 +13,12 @@ class TranscriptionError(RuntimeError):
     pass
 
 
+class ModelUnavailableError(TranscriptionError):
+    """The route rejected this model for this account (missing model, or no
+    endpoint satisfies the account's provider/data-policy settings, such as
+    OpenRouter workspace ZDR). Callers may fall back to another candidate."""
+
+
 @dataclass(frozen=True)
 class ProviderSegment:
     start: float | None
@@ -252,4 +258,5 @@ def _raise_for_status(response: httpx.Response, prefix: str) -> None:
             body = json.dumps(parsed, ensure_ascii=False)[:1200]
         except ValueError:
             pass
-        raise TranscriptionError(f"{prefix}: HTTP {response.status_code}: {body}") from exc
+        error_class = ModelUnavailableError if response.status_code == 404 else TranscriptionError
+        raise error_class(f"{prefix}: HTTP {response.status_code}: {body}") from exc

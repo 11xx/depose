@@ -29,7 +29,7 @@ from .media import (
     output_directory,
     resolve_local_source,
 )
-from .providers import ProviderResult, TranscriptionError, client_for_backend
+from .providers import ModelUnavailableError, ProviderResult, TranscriptionError, client_for_backend
 from .presets import ModelCandidate, SPECIAL_CANDIDATES, format_presets, get_preset, preset_names
 from .render import TranscriptSegment, write_segments_jsonl, write_transcript, write_usage
 
@@ -71,12 +71,9 @@ def _run(args: argparse.Namespace) -> int:
     if not args.source:
         raise MediaError("URL or local media path is required unless --check-auth or --list-presets is used")
 
-    route = _select_route(args, response_kind)
-    print(
-        f"Using {route.backend}:{route.model} "
-        f"(preset={route.preset}, credential={route.secret.source}; {route.reason})",
-        file=sys.stderr,
-    )
+    routes = _select_routes(args, response_kind)
+    route = routes[0]
+    _print_route(route)
 
     yt_dlp_args = _yt_dlp_args(args)
     local_media_path: Path | None = None
@@ -124,9 +121,8 @@ def _run(args: argparse.Namespace) -> int:
             force=args.force,
         )
 
-        pass_data, results = _run_provider_pass(
-            route=route,
-            kind="accuracy",
+        route, pass_data, results = _run_accuracy_pass_with_fallback(
+            routes,
             response_kind=response_kind,
             chunks=chunks,
             args=args,
@@ -305,6 +301,44 @@ def _run_config(args: argparse.Namespace, route: SelectedRoute, response_kind: s
     }
 
 
+def _print_route(route: SelectedRoute) -> None:
+    print(
+        f"Using {route.backend}:{route.model} "
+        f"(preset={route.preset}, credential={route.secret.source}; {route.reason})",
+        file=sys.stderr,
+    )
+
+
+def _run_accuracy_pass_with_fallback(
+    routes: tuple[SelectedRoute, ...],
+    *,
+    response_kind: str,
+    chunks: list[Path],
+    args: argparse.Namespace,
+    duration: Any,
+) -> tuple[SelectedRoute, dict[str, Any], list[ProviderResult]]:
+    for index, route in enumerate(routes):
+        if index:
+            _print_route(route)
+        try:
+            pass_data, results = _run_provider_pass(
+                route=route,
+                kind="accuracy",
+                response_kind=response_kind,
+                chunks=chunks,
+                args=args,
+                duration=duration,
+            )
+        except ModelUnavailableError as exc:
+            if index + 1 == len(routes):
+                raise
+            print(f"ai-transcribe: {route.backend}:{route.model} unavailable: {exc}", file=sys.stderr)
+            print("Falling back to the next preset candidate", file=sys.stderr)
+            continue
+        return route, pass_data, results
+    raise TranscriptionError("No preset candidate produced a transcription route")
+
+
 def _run_provider_pass(
     *,
     route: SelectedRoute,
@@ -369,14 +403,18 @@ def _write_derived_outputs(output_dir: Path, bundle: dict[str, Any]) -> Path:
 
 
 def _select_route(args: argparse.Namespace, response_kind: str) -> SelectedRoute:
+    return _select_routes(args, response_kind)[0]
+
+
+def _select_routes(args: argparse.Namespace, response_kind: str) -> tuple[SelectedRoute, ...]:
     preset_name = _preset_name(args)
     if args.model:
         candidate = _candidate_for_explicit_model(args)
-        return _route_for_candidate(args, candidate, preset_name, "explicit --model")
+        return (_route_for_candidate(args, candidate, preset_name, "explicit --model"),)
 
     if response_kind in SPECIAL_CANDIDATES_FOR_RESPONSE:
         candidate = SPECIAL_CANDIDATES_FOR_RESPONSE[response_kind]
-        return _route_for_candidate(args, candidate, preset_name, f"--{_special_flag(response_kind)} requires this model")
+        return (_route_for_candidate(args, candidate, preset_name, f"--{_special_flag(response_kind)} requires this model"),)
 
     candidates = get_preset(preset_name).candidates
     if args.backend != "auto":
@@ -384,20 +422,25 @@ def _select_route(args: argparse.Namespace, response_kind: str) -> SelectedRoute
         if not candidates:
             raise TranscriptionError(f"Preset {preset_name!r} has no candidates for backend {args.backend!r}")
 
+    routes: list[SelectedRoute] = []
     missing: list[str] = []
     for candidate in candidates:
         secret = try_resolve_api_key(candidate.backend, args.authinfo)
         if secret is None:
             missing.append(candidate.backend)
             continue
-        return SelectedRoute(
-            backend=candidate.backend,
-            model=candidate.model,
-            preset=preset_name,
-            candidate=candidate,
-            secret=secret,
-            reason=f"{candidate.label}; {candidate.note}",
+        routes.append(
+            SelectedRoute(
+                backend=candidate.backend,
+                model=candidate.model,
+                preset=preset_name,
+                candidate=candidate,
+                secret=secret,
+                reason=f"{candidate.label}; {candidate.note}",
+            )
         )
+    if routes:
+        return tuple(routes)
 
     wanted = ", ".join(dict.fromkeys(candidate.backend for candidate in candidates))
     missing_detail = ", ".join(dict.fromkeys(missing)) or wanted

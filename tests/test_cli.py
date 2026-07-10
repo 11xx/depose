@@ -5,17 +5,27 @@ import shutil
 
 import pytest
 
+from ai_transcribe.auth import Secret
 from ai_transcribe.cli import (
+    SelectedRoute,
     _media_work_dir,
     _response_kind,
     _run,
+    _run_accuracy_pass_with_fallback,
     _select_route,
+    _select_routes,
     _select_timestamp_route,
     _timestamp_response_kind,
     _timestamp_track,
     _validate_transcription_args,
 )
-from ai_transcribe.providers import ProviderResult, ProviderWord, TranscriptionError
+from ai_transcribe.presets import OPENROUTER_MAI, OPENROUTER_VOXTRAL
+from ai_transcribe.providers import (
+    ModelUnavailableError,
+    ProviderResult,
+    ProviderWord,
+    TranscriptionError,
+)
 
 
 def _args(**overrides: object) -> argparse.Namespace:
@@ -114,6 +124,106 @@ def test_default_preset_is_balanced(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert route.preset == "balanced"
     assert route.model == "mistralai/voxtral-mini-transcribe"
+
+
+def test_balanced_routes_keep_all_configured_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-openai")
+    routes = _select_routes(_args(), "json")
+
+    assert [route.model for route in routes] == [
+        "mistralai/voxtral-mini-transcribe",
+        "microsoft/mai-transcribe-1.5",
+        "gpt-4o-mini-transcribe-2025-12-15",
+        "gpt-4o-transcribe",
+    ]
+
+
+def _route_for(candidate) -> SelectedRoute:
+    return SelectedRoute(
+        backend=candidate.backend,
+        model=candidate.model,
+        preset="balanced",
+        candidate=candidate,
+        secret=Secret(value="sk-or", source="test"),
+        reason=candidate.label,
+    )
+
+
+class _FakeProvider:
+    def __init__(self, outcomes: dict[str, Exception | str]) -> None:
+        self.outcomes = outcomes
+        self.calls: list[str] = []
+
+    def transcribe(self, chunk, *, model, response_kind, language, prompt) -> ProviderResult:
+        self.calls.append(model)
+        outcome = self.outcomes[model]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return ProviderResult(text=outcome, segments=[], words=[], usage=None, raw={})
+
+
+def _fallback_run(monkeypatch: pytest.MonkeyPatch, tmp_path, provider: _FakeProvider, routes):
+    monkeypatch.setattr("ai_transcribe.cli.client_for_backend", lambda backend, api_key: provider)
+    chunk = tmp_path / "chunk_0000.mp3"
+    chunk.write_bytes(b"audio")
+    return _run_accuracy_pass_with_fallback(
+        routes,
+        response_kind="json",
+        chunks=[chunk],
+        args=_args(),
+        duration=10,
+    )
+
+
+def test_fallback_moves_to_next_candidate_when_model_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    provider = _FakeProvider(
+        {
+            OPENROUTER_VOXTRAL.model: ModelUnavailableError("HTTP 404: no endpoints for data policy"),
+            OPENROUTER_MAI.model: "hello from mai",
+        }
+    )
+    routes = (_route_for(OPENROUTER_VOXTRAL), _route_for(OPENROUTER_MAI))
+
+    route, pass_data, results = _fallback_run(monkeypatch, tmp_path, provider, routes)
+
+    assert route.model == OPENROUTER_MAI.model
+    assert pass_data["model"] == OPENROUTER_MAI.model
+    assert results[0].text == "hello from mai"
+    assert provider.calls == [OPENROUTER_VOXTRAL.model, OPENROUTER_MAI.model]
+
+
+def test_fallback_reraises_when_all_candidates_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    provider = _FakeProvider(
+        {
+            OPENROUTER_VOXTRAL.model: ModelUnavailableError("HTTP 404"),
+            OPENROUTER_MAI.model: ModelUnavailableError("HTTP 404"),
+        }
+    )
+    routes = (_route_for(OPENROUTER_VOXTRAL), _route_for(OPENROUTER_MAI))
+
+    with pytest.raises(ModelUnavailableError):
+        _fallback_run(monkeypatch, tmp_path, provider, routes)
+
+
+def test_fallback_does_not_swallow_other_transcription_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    provider = _FakeProvider(
+        {
+            OPENROUTER_VOXTRAL.model: TranscriptionError("HTTP 429: rate limited"),
+            OPENROUTER_MAI.model: "should not be reached",
+        }
+    )
+    routes = (_route_for(OPENROUTER_VOXTRAL), _route_for(OPENROUTER_MAI))
+
+    with pytest.raises(TranscriptionError):
+        _fallback_run(monkeypatch, tmp_path, provider, routes)
+    assert provider.calls == [OPENROUTER_VOXTRAL.model]
 
 
 def test_explicit_slash_model_infers_openrouter(monkeypatch: pytest.MonkeyPatch) -> None:

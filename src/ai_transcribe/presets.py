@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-PRESET_SNAPSHOT_DATE = "2026-07-05"
+PRESET_SNAPSHOT_DATE = "2026-07-10"
 
 
 @dataclass(frozen=True)
@@ -15,6 +15,11 @@ class ModelCandidate:
     aa_wer: str
     speed: str
     note: str
+    # OpenRouter routes only: whether the model has a ZDR-flagged endpoint per
+    # https://openrouter.ai/api/v1/endpoints/zdr. None means not applicable
+    # (OpenAI direct). Workspaces with ZDR enforcement get HTTP 404 from
+    # non-ZDR routes; the CLI then falls back to the next candidate.
+    zdr: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -70,8 +75,9 @@ OPENROUTER_MAI = ModelCandidate(
     label="Microsoft MAI-Transcribe 1.5",
     price="$0.36/hour; $6/1000 min",
     aa_wer="2.4%",
-    speed="~262x",
-    note="Best quality/speed tradeoff currently exposed through OpenRouter.",
+    speed="~264x",
+    note="Best quality/speed tradeoff currently exposed through OpenRouter; ZDR-eligible (Azure).",
+    zdr=True,
 )
 
 OPENROUTER_VOXTRAL = ModelCandidate(
@@ -80,8 +86,9 @@ OPENROUTER_VOXTRAL = ModelCandidate(
     label="Mistral Voxtral Mini Transcribe",
     price="$0.003/min; $3/1000 min on OpenRouter, $2/1000 min in AA benchmark",
     aa_wer="3.5%",
-    speed="~69x",
-    note="Balanced low-cost OpenRouter model with better benchmark WER than GPT-4o.",
+    speed="~74x",
+    note="Best cost/quality when reachable; sole Mistral endpoint is NOT ZDR-eligible, so ZDR workspaces fall through to the next candidate.",
+    zdr=False,
 )
 
 OPENROUTER_PARAKEET = ModelCandidate(
@@ -89,9 +96,10 @@ OPENROUTER_PARAKEET = ModelCandidate(
     model="nvidia/parakeet-tdt-0.6b-v3",
     label="NVIDIA Parakeet TDT 0.6B v3",
     price="$0.0015/min; $1.50/1000 min",
-    aa_wer="4.1%",
-    speed="~918x",
-    note="Fastest OpenRouter-accessible option in the benchmark set.",
+    aa_wer="4.5%",
+    speed="~964x",
+    note="Fastest OpenRouter-accessible option in the benchmark set; ZDR-eligible (Together).",
+    zdr=True,
 )
 
 OPENROUTER_WHISPER_TURBO = ModelCandidate(
@@ -100,8 +108,9 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
     label="OpenAI Whisper Large V3 Turbo via OpenRouter",
     price="$0.04/hour; ~$0.67/1000 min",
     aa_wer="4.6%",
-    speed="~149x benchmark; provider page says up to 216x",
-    note="Cheapest broadly usable OpenRouter option in this snapshot.",
+    speed="~133x benchmark; provider page says up to 216x",
+    note="Cheapest broadly usable OpenRouter option in this snapshot; ZDR-eligible (Groq).",
+    zdr=True,
 )
 
 
@@ -111,8 +120,8 @@ PRESETS: dict[str, Preset] = {
         summary="Cost/quality balance for agent-readable transcripts.",
         candidates=(
             OPENROUTER_VOXTRAL,
-            OPENAI_GPT4O_MINI,
             OPENROUTER_MAI,
+            OPENAI_GPT4O_MINI,
             OPENAI_GPT4O,
         ),
     ),
@@ -166,10 +175,13 @@ def format_presets() -> str:
     for preset in PRESETS.values():
         lines.append(f"{preset.name}: {preset.summary}")
         for index, candidate in enumerate(preset.candidates, start=1):
+            zdr = ""
+            if candidate.zdr is not None:
+                zdr = "; ZDR" if candidate.zdr else "; non-ZDR"
             lines.append(
                 f"  {index}. {candidate.backend}:{candidate.model} "
                 f"({candidate.label}; {candidate.price}; AA-WER {candidate.aa_wer}; "
-                f"speed {candidate.speed})"
+                f"speed {candidate.speed}{zdr})"
             )
         lines.append("")
     lines.append("Special modes:")
