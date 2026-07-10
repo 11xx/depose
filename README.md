@@ -46,8 +46,10 @@ uv run ai-transcribe 'https://www.youtube.com/watch?v=...'
 ```
 
 The default backend is `auto` with the `balanced` preset. It chooses the first
-configured provider/model from the preset list. See
-[docs/stt-presets-2026-07-05.md](docs/stt-presets-2026-07-05.md) for the dated
+configured provider/model from the preset list, and falls back to the next
+candidate when the provider rejects the model for the account (for example
+OpenRouter workspaces with zero-data-retention enforcement). See
+[docs/stt-presets-2026-07-10.md](docs/stt-presets-2026-07-10.md) for the dated
 model table and rationale.
 
 Check credential lookup without touching YouTube or calling a paid API:

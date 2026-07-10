@@ -1,6 +1,6 @@
 # STT Presets Snapshot
 
-Snapshot date: 2026-07-05
+Snapshot date: 2026-07-10
 
 This document explains the built-in `ai-transcribe` preset choices as of this
 date. Speech-to-text pricing, routing, and benchmark results change often; treat
@@ -16,8 +16,10 @@ favoring better-than-baseline quality. Use `best` explicitly when the transcript
 is important enough to pay for the strongest plain-text model.
 
 `balanced` prefers a low-cost, better-than-GPT-4o benchmarked OpenRouter model
-when an OpenRouter key is configured, then falls back to the best economical
-OpenAI direct model.
+when an OpenRouter key is configured. Its second candidate is MAI-Transcribe
+1.5, so accounts that cannot reach Voxtral (see the ZDR section below) stay on
+OpenRouter with strictly better quality and speed at a still-small absolute
+cost, before falling back to the best economical OpenAI direct model.
 
 `best` optimizes plain transcript quality. It prefers Microsoft
 MAI-Transcribe 1.5 through OpenRouter, then falls back to OpenAI
@@ -76,12 +78,35 @@ outputs, prefer `--chunk-seconds 300` and inspect `usage.json` for any chunk
 that reports `"output_tokens": 2048`. If you see that value, rerun with shorter
 chunks before using the transcript as final context.
 
+## OpenRouter ZDR and Data Policies
+
+OpenRouter enforces workspace privacy settings (zero data retention, training
+opt-outs) server-side: a request for a model whose only endpoint violates the
+workspace policy fails with HTTP 404 `No endpoints available matching your
+guardrail restrictions and data policy`. The CLI never overrides or loosens
+those settings — for ZDR workspaces they are the reason to route through
+OpenRouter at all. Instead, preset selection treats such a 404 as
+model-unavailable and falls back to the next preset candidate, printing the
+switch on stderr.
+
+Per the OpenRouter ZDR endpoint list (`/api/v1/endpoints/zdr`) at this
+snapshot, `microsoft/mai-transcribe-1.5` (Azure), `nvidia/parakeet-tdt-0.6b-v3`
+(Together), and `openai/whisper-large-v3-turbo` (Groq) have ZDR endpoints;
+`mistralai/voxtral-mini-transcribe` (Mistral, its sole endpoint) does not. A
+ZDR-enforcing workspace running `--preset balanced` therefore lands on
+MAI-Transcribe 1.5, and `cheap` and `fast` work unchanged. Explicit `--model`
+requests do not fall back; the 404 is reported as-is.
+
 ## Runtime Selection
 
 When `--backend auto` is used, the CLI walks the selected preset's ordered
-candidate list and chooses the first model whose provider key is available. It
-does not silently ignore broken credential configuration, such as unreadable
-authinfo files or failing key commands.
+candidate list, skipping models whose provider key is missing, and starts with
+the first remaining candidate. If a provider rejects the model for the account
+(HTTP 404, including the ZDR/data-policy case above), the CLI retries the run
+with the next candidate instead of failing. Other errors, such as auth failures
+or rate limits, still fail immediately. It does not silently ignore broken
+credential configuration, such as unreadable authinfo files or failing key
+commands.
 
 Examples:
 
@@ -107,21 +132,28 @@ responses, usage, and canonical transcript tracks. Human-readable files such as
 AA-WER is Artificial Analysis' Word Error Rate index. Lower is better. Speed is
 audio seconds transcribed per wall-clock second. Higher is better.
 
-| Model | Route | Price snapshot | AA-WER | Speed | Preset role |
-|---|---|---:|---:|---:|---|
-| `microsoft/mai-transcribe-1.5` | OpenRouter | `$0.36/hour`, `$6/1000 min` | `2.4%` | `~262x` | First choice for `best`, second for `fast` |
-| `mistralai/voxtral-mini-transcribe` | OpenRouter | `$0.003/min` on OpenRouter; `$2/1000 min` on AA | `3.5%` | `~69x` | First choice for `balanced` |
-| `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | `$0.0015/min`, `$1.50/1000 min` | `~4.1%` | `~918x` | First choice for `fast`, second for `cheap` |
-| `openai/whisper-large-v3-turbo` | OpenRouter | `$0.04/hour`, `~$0.67/1000 min` | `~4.6%` | `~149x` benchmark, provider says up to `216x` | First choice for `cheap` |
-| `gpt-4o-transcribe` | OpenAI direct | `$2.50/$10 per 1M input/output tokens`; AA estimates `$6/1000 min` | `4.0%` | `~32.5x` | OpenAI fallback for `best` |
-| `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | `$1.25/$5 per 1M input/output tokens`; AA estimates `$3/1000 min` | `4.5%` | `~48.5x` | OpenAI fallback for `balanced`, `cheap`, and `fast` |
-| `whisper-1` | OpenAI direct | `$0.006/min`, `$6/1000 min` | not preferred for quality | medium | Added by `--timestamps segment` and `--timestamps word` |
-| `gpt-4o-transcribe-diarize` | OpenAI direct | `$2.50/$10 per 1M input/output tokens` | 4o family | medium | Forced by `--diarize` |
+| Model | Route | Price snapshot | AA-WER | Speed | ZDR | Preset role |
+|---|---|---:|---:|---:|---|---|
+| `microsoft/mai-transcribe-1.5` | OpenRouter | `$0.36/hour`, `$6/1000 min` | `2.4%` | `~264x` | yes (Azure) | First choice for `best`, second for `balanced` and `fast` |
+| `mistralai/voxtral-mini-transcribe` | OpenRouter | `$0.003/min` on OpenRouter; `$2/1000 min` on AA | `3.5%` | `~74x` | no | First choice for `balanced` |
+| `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | `$0.0015/min`, `$1.50/1000 min` | `~4.5%` | `~964x` | yes (Together) | First choice for `fast`, second for `cheap` |
+| `openai/whisper-large-v3-turbo` | OpenRouter | `$0.04/hour`, `~$0.67/1000 min` | `~4.6%` | `~133x` benchmark, provider says up to `216x` | yes (Groq) | First choice for `cheap` |
+| `gpt-4o-transcribe` | OpenAI direct | `$2.50/$10 per 1M input/output tokens`; AA estimates `$6/1000 min` | `4.0%` | `~32x` | n/a | OpenAI fallback for `best` |
+| `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | `$1.25/$5 per 1M input/output tokens`; AA estimates `$3/1000 min` | `4.5%` | `~48x` | n/a | OpenAI fallback for `balanced`, `cheap`, and `fast` |
+| `whisper-1` | OpenAI direct | `$0.006/min`, `$6/1000 min` | not preferred for quality | medium | n/a | Added by `--timestamps segment` and `--timestamps word` |
+| `gpt-4o-transcribe-diarize` | OpenAI direct | `$2.50/$10 per 1M input/output tokens` | 4o family | medium | n/a | Forced by `--diarize` |
+
+Evaluated and rejected in this snapshot: `qwen/qwen3-asr-flash` (new on
+OpenRouter, near-free via Alibaba) benchmarks at `13.5%` AA-WER on the
+English-weighted index — unusable for these presets despite the price.
+`google/chirp-3` is priced above Whisper Turbo without a benchmark advantage.
 
 ## Sources
 
 - OpenRouter STT model discovery API:
   `https://openrouter.ai/api/v1/models?output_modalities=transcription`
+- OpenRouter ZDR endpoint list:
+  `https://openrouter.ai/api/v1/endpoints/zdr`
 - OpenRouter STT docs:
   `https://openrouter.ai/docs/guides/overview/multimodal/stt`
 - OpenRouter model pages:
