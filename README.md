@@ -52,6 +52,13 @@ OpenRouter workspaces with zero-data-retention enforcement). See
 [docs/stt-presets-2026-07-10.md](docs/stt-presets-2026-07-10.md) for the dated
 model table and rationale.
 
+`--sort speed` reorders the preset's candidates by benchmark speed factor
+(fastest first) instead of the curated cost/quality order; set
+`AI_TRANSCRIBE_SORT=speed` to make it the default. Audio is downloaded in its
+native codec and chunked with ffmpeg stream copy (no transcoding) whenever the
+providers accept the format, shortening chunks as needed to keep uploads under
+the provider size budget.
+
 Check credential lookup without touching YouTube or calling a paid API:
 
 ```bash

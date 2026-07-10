@@ -97,6 +97,33 @@ ZDR-enforcing workspace running `--preset balanced` therefore lands on
 MAI-Transcribe 1.5, and `cheap` and `fast` work unchanged. Explicit `--model`
 requests do not fall back; the 404 is reported as-is.
 
+## Speed-First Selection
+
+`--sort speed` (or `AI_TRANSCRIBE_SORT=speed`) reorders the selected preset's
+candidates by their benchmark speed factor, fastest first, before credential
+filtering and fallback. With `balanced` that promotes MAI-Transcribe 1.5
+(~264x) over Voxtral (~74x) — which also skips the doomed Voxtral attempt on
+ZDR workspaces. Note that OpenRouter's transcription endpoint does not support
+`:nitro`/throughput routing preferences, and every STT model in this snapshot
+has exactly one endpoint anyway, so candidate reordering is the whole
+mechanism; revisit if OpenRouter grows multi-provider STT routing.
+
+## Media Pipeline
+
+yt-dlp downloads bestaudio in its native codec (`-x` without `--audio-format`,
+so no re-encode), and ffmpeg segments it with `-c:a copy` when the codec is one
+both backends accept (opus/vorbis → `.ogg`, aac → `.m4a`, mp3, flac). Only
+unsupported codecs (for example PCM from local video files) are transcoded,
+once, to mono 16 kHz 32 kbps Opus. This removes the double transcode that
+previously dominated wall-clock time on long videos.
+
+Because stream copy keeps the source bitrate, a 20-minute chunk of ~150 kbps
+YouTube Opus would exceed provider input limits (MAI-Transcribe rejects it with
+HTTP 400 `The selected model does not support large audio inputs`). The
+chunker therefore shrinks the segment length so each copied chunk stays under a
+10 MiB budget; the effective chunk seconds are announced on stderr and recorded
+in the bundle/usage output. `--chunk-seconds` still sets the upper bound.
+
 ## Runtime Selection
 
 When `--backend auto` is used, the CLI walks the selected preset's ordered
