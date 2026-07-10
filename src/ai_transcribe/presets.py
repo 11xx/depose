@@ -14,6 +14,9 @@ class ModelCandidate:
     price: str
     aa_wer: str
     speed: str
+    # Benchmark speed factor (audio seconds per wall-clock second) used by
+    # --sort speed; None means unranked and sorts last.
+    speed_factor: float | None
     note: str
     # OpenRouter routes only: whether the model has a ZDR-flagged endpoint per
     # https://openrouter.ai/api/v1/endpoints/zdr. None means not applicable
@@ -36,6 +39,7 @@ OPENAI_GPT4O_MINI = ModelCandidate(
     price="~$3/1000 min benchmark estimate; $1.25/$5 per 1M input/output tokens",
     aa_wer="4.5%",
     speed="~48.5x",
+    speed_factor=48.5,
     note="OpenAI direct fallback with the best cost/speed balance in the 4o family.",
 )
 
@@ -46,6 +50,7 @@ OPENAI_GPT4O = ModelCandidate(
     price="~$6/1000 min benchmark estimate; $2.50/$10 per 1M input/output tokens",
     aa_wer="4.0%",
     speed="~32.5x",
+    speed_factor=32.5,
     note="Best OpenAI direct plain-transcription fallback.",
 )
 
@@ -56,6 +61,7 @@ OPENAI_WHISPER_1 = ModelCandidate(
     price="$0.006/min",
     aa_wer="not preferred for quality",
     speed="medium",
+    speed_factor=None,
     note="Used only for segment or word timestamp passes.",
 )
 
@@ -66,6 +72,7 @@ OPENAI_GPT4O_DIARIZE = ModelCandidate(
     price="$2.50/$10 per 1M input/output tokens",
     aa_wer="4o-family",
     speed="medium",
+    speed_factor=None,
     note="Used only when speaker diarization is requested.",
 )
 
@@ -76,6 +83,7 @@ OPENROUTER_MAI = ModelCandidate(
     price="$0.36/hour; $6/1000 min",
     aa_wer="2.4%",
     speed="~264x",
+    speed_factor=264.0,
     note="Best quality/speed tradeoff currently exposed through OpenRouter; ZDR-eligible (Azure).",
     zdr=True,
 )
@@ -87,6 +95,7 @@ OPENROUTER_VOXTRAL = ModelCandidate(
     price="$0.003/min; $3/1000 min on OpenRouter, $2/1000 min in AA benchmark",
     aa_wer="3.5%",
     speed="~74x",
+    speed_factor=74.0,
     note="Best cost/quality when reachable; sole Mistral endpoint is NOT ZDR-eligible, so ZDR workspaces fall through to the next candidate.",
     zdr=False,
 )
@@ -98,6 +107,7 @@ OPENROUTER_PARAKEET = ModelCandidate(
     price="$0.0015/min; $1.50/1000 min",
     aa_wer="4.5%",
     speed="~964x",
+    speed_factor=964.0,
     note="Fastest OpenRouter-accessible option in the benchmark set; ZDR-eligible (Together).",
     zdr=True,
 )
@@ -109,6 +119,7 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
     price="$0.04/hour; ~$0.67/1000 min",
     aa_wer="4.6%",
     speed="~133x benchmark; provider page says up to 216x",
+    speed_factor=133.0,
     note="Cheapest broadly usable OpenRouter option in this snapshot; ZDR-eligible (Groq).",
     zdr=True,
 )

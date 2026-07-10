@@ -100,7 +100,7 @@ class OpenAITranscriber:
 
         headers = {"Authorization": f"Bearer {self.api_key}"}
         with audio_path.open("rb") as audio_file:
-            files = {"file": (audio_path.name, audio_file, "audio/mpeg")}
+            files = {"file": (audio_path.name, audio_file, _audio_mime_type(audio_path))}
             with httpx.Client(timeout=None) as client:
                 response = client.post(
                     self.endpoint,
@@ -196,6 +196,21 @@ def _openai_form_data(
     if prompt:
         data["prompt"] = prompt
     return data
+
+
+AUDIO_MIME_TYPES = {
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".wav": "audio/wav",
+    ".webm": "audio/webm",
+}
+
+
+def _audio_mime_type(audio_path: Path) -> str:
+    return AUDIO_MIME_TYPES.get(audio_path.suffix.lower(), "application/octet-stream")
 
 
 def _result_from_raw(raw: dict[str, Any]) -> ProviderResult:

@@ -61,3 +61,76 @@ def test_resolve_info_json_source_finds_sibling_media(tmp_path) -> None:
     assert media_path == media
     assert metadata["id"] == "id"
     assert metadata["title"] == "Video"
+
+
+import shutil
+import subprocess
+
+import pytest
+
+from ai_transcribe.media import chunk_codec_args, effective_copy_chunk_seconds, make_chunks
+
+_HAS_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+def _make_tone(tmp_path, name: str, codec_args: list[str]):
+    path = tmp_path / name
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+            *codec_args, str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_chunk_codec_args_copies_provider_accepted_codecs(tmp_path) -> None:
+    opus = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+    aac = _make_tone(tmp_path, "src.m4a", ["-c:a", "aac", "-b:a", "64k"])
+    wav = _make_tone(tmp_path, "src.wav", ["-c:a", "pcm_s16le"])
+
+    assert chunk_codec_args(opus) == ("ogg", "ogg", ["-c:a", "copy"])
+    assert chunk_codec_args(aac) == ("m4a", "mp4", ["-c:a", "copy"])
+    extension, segment_format, codec_args = chunk_codec_args(wav)
+    assert (extension, segment_format) == ("ogg", "ogg")
+    assert "copy" not in codec_args
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+@pytest.mark.parametrize(
+    ("name", "codec_args", "chunk_suffix"),
+    [
+        ("src.opus", ["-c:a", "libopus", "-b:a", "32k"], ".ogg"),
+        ("src.m4a", ["-c:a", "aac", "-b:a", "64k"], ".m4a"),
+        ("src.wav", ["-c:a", "pcm_s16le"], ".ogg"),
+    ],
+)
+def test_make_chunks_segments_without_reencoding_when_possible(
+    tmp_path, name: str, codec_args: list[str], chunk_suffix: str
+) -> None:
+    source = _make_tone(tmp_path, name, codec_args)
+
+    chunks, effective_seconds = make_chunks(source, tmp_path / "chunks", chunk_seconds=1, force=False)
+
+    assert len(chunks) >= 2
+    assert effective_seconds >= 1
+    assert all(chunk.suffix == chunk_suffix for chunk in chunks)
+    assert all(chunk.stat().st_size > 0 for chunk in chunks)
+    # cached on second call
+    cached, _ = make_chunks(source, tmp_path / "chunks", chunk_seconds=1, force=False)
+    assert cached == chunks
+
+
+def test_effective_copy_chunk_seconds_caps_by_size_budget() -> None:
+    # 150 kbps source: 10 MiB budget allows ~559 seconds per chunk
+    size = 30 * 60 * (150_000 // 8)
+    assert effective_copy_chunk_seconds(size, 30 * 60, 1200) == 559
+    # small/cheap sources keep the requested chunk length
+    assert effective_copy_chunk_seconds(4_000_000, 30 * 60, 1200) == 1200
+    # unknown duration falls back to the requested length
+    assert effective_copy_chunk_seconds(size, None, 1200) == 1200
+    # never goes below the minimum chunk length
+    assert effective_copy_chunk_seconds(10**12, 3600, 1200) == 60

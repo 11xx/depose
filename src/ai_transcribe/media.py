@@ -136,17 +136,15 @@ def download_audio(
         path.unlink()
 
     template = str(work_dir / "source.%(ext)s")
+    # -x without --audio-format keeps the native audio codec (no re-encode);
+    # transcoding, when needed at all, happens once in make_chunks.
     cmd = [
         "yt-dlp",
         "--no-playlist",
         "--no-warnings",
         "-f",
-        "ba/bestaudio",
+        "ba/b",
         "-x",
-        "--audio-format",
-        "m4a",
-        "--audio-quality",
-        "0",
         "-o",
         template,
         "--print",
@@ -166,22 +164,73 @@ def download_audio(
     raise MediaError("yt-dlp completed but no audio file was produced")
 
 
+# Providers cap per-request audio input size (observed: MAI-Transcribe rejects
+# 20-minute native-bitrate chunks). Stream-copied chunks keep the source
+# bitrate, so the segment length shrinks as needed to stay under this budget
+# instead of transcoding to a lower bitrate.
+MAX_COPY_CHUNK_BYTES = 10 * 1024 * 1024
+MIN_CHUNK_SECONDS = 60
+
+# Audio codecs both backends accept (OpenAI: flac/m4a/mp3/ogg/webm/...;
+# OpenRouter STT: wav/mp3/flac/m4a/ogg/webm/aac), mapped to the chunk file
+# extension and ffmpeg segment format that carries them without re-encoding.
+COPY_CHUNK_FORMATS: dict[str, tuple[str, str]] = {
+    "opus": ("ogg", "ogg"),
+    "vorbis": ("ogg", "ogg"),
+    "aac": ("m4a", "mp4"),
+    "mp3": ("mp3", "mp3"),
+    "flac": ("flac", "flac"),
+}
+
+
+def chunk_codec_args(audio_path: Path) -> tuple[str, str, list[str]]:
+    """Return (extension, segment_format, codec ffmpeg args) for chunking.
+
+    Stream-copies whenever the source audio codec is accepted by the
+    transcription backends; otherwise transcodes once to mono 16 kHz Opus.
+    """
+    codec = _probe_audio_codec(audio_path)
+    copy_format = COPY_CHUNK_FORMATS.get(codec or "")
+    if copy_format:
+        extension, segment_format = copy_format
+        return extension, segment_format, ["-c:a", "copy"]
+    return "ogg", "ogg", ["-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k"]
+
+
+def effective_copy_chunk_seconds(size_bytes: int, duration: float | None, requested_seconds: int) -> int:
+    if not duration or duration <= 0 or size_bytes <= 0:
+        return requested_seconds
+    bytes_per_second = size_bytes / duration
+    max_seconds = int(MAX_COPY_CHUNK_BYTES / bytes_per_second)
+    if max_seconds >= requested_seconds:
+        return requested_seconds
+    return max(MIN_CHUNK_SECONDS, max_seconds)
+
+
 def make_chunks(
     audio_path: Path,
     chunks_dir: Path,
     chunk_seconds: int,
     force: bool,
-) -> list[Path]:
+) -> tuple[list[Path], int]:
     require_command("ffmpeg")
     chunks_dir.mkdir(parents=True, exist_ok=True)
 
-    existing = sorted(chunks_dir.glob("chunk_*.mp3"))
+    extension, segment_format, codec_args = chunk_codec_args(audio_path)
+    if codec_args == ["-c:a", "copy"]:
+        chunk_seconds = effective_copy_chunk_seconds(
+            audio_path.stat().st_size,
+            _probe_duration(audio_path),
+            chunk_seconds,
+        )
+
+    existing = sorted(chunks_dir.glob("chunk_*.*"))
     if existing and not force:
-        return existing
+        return existing, chunk_seconds
     for path in existing:
         path.unlink()
 
-    output_pattern = str(chunks_dir / "chunk_%04d.mp3")
+    output_pattern = str(chunks_dir / f"chunk_%04d.{extension}")
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -191,14 +240,11 @@ def make_chunks(
         "-i",
         str(audio_path),
         "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-b:a",
-        "64k",
+        *codec_args,
         "-f",
         "segment",
+        "-segment_format",
+        segment_format,
         "-segment_time",
         str(chunk_seconds),
         "-reset_timestamps",
@@ -206,10 +252,10 @@ def make_chunks(
         output_pattern,
     ]
     _run(cmd)
-    chunks = sorted(chunks_dir.glob("chunk_*.mp3"))
+    chunks = sorted(chunks_dir.glob(f"chunk_*.{extension}"))
     if not chunks:
         raise MediaError("ffmpeg completed but no chunks were produced")
-    return chunks
+    return chunks, chunk_seconds
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -225,6 +271,29 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         stdout = (exc.stdout or "").strip()
         detail = stderr or stdout or str(exc)
         raise MediaError(f"Command failed: {cmd[0]}: {detail}") from exc
+
+
+def _probe_audio_codec(media_path: Path) -> str | None:
+    if shutil.which("ffprobe") is None:
+        return None
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=codec_name",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(media_path),
+    ]
+    try:
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError:
+        return None
+    codec = result.stdout.strip().splitlines()
+    return codec[0].strip().lower() if codec else None
 
 
 def _probe_duration(media_path: Path) -> float | None:

@@ -34,6 +34,7 @@ def _args(**overrides: object) -> argparse.Namespace:
         "backend": "auto",
         "model": None,
         "preset": "balanced",
+        "sort": "preset",
         "timestamps": "chunk",
         "diarize": False,
         "authinfo": None,
@@ -137,6 +138,36 @@ def test_balanced_routes_keep_all_configured_candidates(monkeypatch: pytest.Monk
         "gpt-4o-mini-transcribe-2025-12-15",
         "gpt-4o-transcribe",
     ]
+
+
+def test_sort_speed_reorders_preset_by_benchmark_speed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-openai")
+    routes = _select_routes(_args(sort="speed"), "json")
+
+    assert [route.model for route in routes] == [
+        "microsoft/mai-transcribe-1.5",
+        "mistralai/voxtral-mini-transcribe",
+        "gpt-4o-mini-transcribe-2025-12-15",
+        "gpt-4o-transcribe",
+    ]
+    assert routes[0].reason.startswith("sort=speed; ")
+
+
+def test_sort_env_var_sets_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_transcribe.cli import _parse_args
+
+    monkeypatch.setenv("AI_TRANSCRIBE_SORT", "speed")
+    args = _parse_args(["--check-auth"])
+    assert args.sort == "speed"
+
+    monkeypatch.setenv("AI_TRANSCRIBE_SORT", "bogus")
+    with pytest.raises(SystemExit):
+        _parse_args(["--check-auth"])
+
+    monkeypatch.delenv("AI_TRANSCRIBE_SORT")
+    assert _parse_args(["--check-auth"]).sort == "preset"
+    assert _parse_args(["--check-auth", "--sort", "speed"]).sort == "speed"
 
 
 def _route_for(candidate) -> SelectedRoute:

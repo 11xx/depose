@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -36,6 +37,8 @@ from .render import TranscriptSegment, write_segments_jsonl, write_transcript, w
 
 DEFAULT_CHUNK_SECONDS = 1200
 DEFAULT_PRESET = "balanced"
+SORT_CHOICES = ("preset", "speed")
+SORT_ENV_VAR = "AI_TRANSCRIBE_SORT"
 
 
 @dataclass(frozen=True)
@@ -114,12 +117,21 @@ def _run(args: argparse.Namespace) -> int:
                 force=args.force,
                 yt_dlp_args=yt_dlp_args,
             )
-        chunks = make_chunks(
+        chunks, effective_chunk_seconds = make_chunks(
             audio_path,
             media_work_dir / "chunks",
             chunk_seconds=args.chunk_seconds,
             force=args.force,
         )
+        if effective_chunk_seconds != args.chunk_seconds:
+            print(
+                f"Using {effective_chunk_seconds}s chunks to keep stream-copied "
+                "uploads under the provider size budget",
+                file=sys.stderr,
+            )
+            # All downstream timestamp math and the recorded run config read
+            # args.chunk_seconds, so rebind it to the value actually used.
+            args.chunk_seconds = effective_chunk_seconds
 
         route, pass_data, results = _run_accuracy_pass_with_fallback(
             routes,
@@ -209,6 +221,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Model-selection preset used when --model is omitted",
     )
     parser.add_argument(
+        "--sort",
+        choices=SORT_CHOICES,
+        help=(
+            "Candidate ordering within the preset: preset=curated order, "
+            f"speed=fastest benchmark speed first. Defaults to ${SORT_ENV_VAR} or preset."
+        ),
+    )
+    parser.add_argument(
         "--timestamps",
         choices=("chunk", "segment", "word"),
         default="chunk",
@@ -267,7 +287,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="Print model preset ordering, prices, and benchmark notes",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.sort is None:
+        env_sort = os.environ.get(SORT_ENV_VAR)
+        if env_sort and env_sort not in SORT_CHOICES:
+            parser.error(f"{SORT_ENV_VAR} must be one of: {', '.join(SORT_CHOICES)} (got {env_sort!r})")
+        args.sort = env_sort or "preset"
+    return args
 
 
 @contextmanager
@@ -292,6 +318,7 @@ def _run_config(args: argparse.Namespace, route: SelectedRoute, response_kind: s
         "backend": route.backend,
         "model": route.model,
         "preset": route.preset,
+        "sort": getattr(args, "sort", "preset"),
         "timestamps": args.timestamps,
         "diarize": args.diarize,
         "response_kind": response_kind,
@@ -421,6 +448,10 @@ def _select_routes(args: argparse.Namespace, response_kind: str) -> tuple[Select
         candidates = tuple(candidate for candidate in candidates if candidate.backend == args.backend)
         if not candidates:
             raise TranscriptionError(f"Preset {preset_name!r} has no candidates for backend {args.backend!r}")
+    reason_prefix = ""
+    if getattr(args, "sort", "preset") == "speed":
+        candidates = tuple(sorted(candidates, key=lambda c: c.speed_factor or 0.0, reverse=True))
+        reason_prefix = "sort=speed; "
 
     routes: list[SelectedRoute] = []
     missing: list[str] = []
@@ -436,7 +467,7 @@ def _select_routes(args: argparse.Namespace, response_kind: str) -> tuple[Select
                 preset=preset_name,
                 candidate=candidate,
                 secret=secret,
-                reason=f"{candidate.label}; {candidate.note}",
+                reason=f"{reason_prefix}{candidate.label}; {candidate.note}",
             )
         )
     if routes:
@@ -494,6 +525,7 @@ def _candidate_for_explicit_model(args: argparse.Namespace) -> ModelCandidate:
         price="user-selected",
         aa_wer="user-selected",
         speed="user-selected",
+        speed_factor=None,
         note="No preset benchmark assumption applies.",
     )
 
