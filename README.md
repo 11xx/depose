@@ -14,14 +14,26 @@ chunks to a speech-to-text provider, and writes deterministic local artifacts:
 
 ## Install
 
-Run from a checkout:
+From a checkout, the toolchain-independent path:
+
+```bash
+make install
+ai-transcribe --help
+```
+
+`make install` verifies the system dependencies, then performs an editable
+install with the best available installer (`uv`, `pipx`, or `pip --user`);
+override with `make install INSTALLER=pipx`. `make uninstall`, `make dev`, and
+`make test` cover the rest of the loop.
+
+Run from a checkout without installing:
 
 ```bash
 uv sync
 uv run ai-transcribe --help
 ```
 
-Install the command on `PATH` with uv:
+Or install the command on `PATH` with uv directly:
 
 ```bash
 uv tool install -e /path/to/ai-transcribe
