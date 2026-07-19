@@ -1,0 +1,46 @@
+from __future__ import annotations
+
+from ai_transcribe.presets import (
+    PRESETS,
+    _model_preset_roles,
+    _unique_preset_candidates,
+    _wer_value,
+    format_presets,
+)
+
+
+def test_wer_value_parses_leading_percentage() -> None:
+    assert _wer_value("2.4%") == 2.4
+    assert _wer_value("~4.5%") == 4.5
+    assert _wer_value("not preferred for quality") == float("inf")
+
+
+def test_model_preset_roles_records_rank_per_preset() -> None:
+    roles = _model_preset_roles()
+    assert "best·1" in roles["microsoft/mai-transcribe-1.5"]
+    assert "balanced·1" in roles["mistralai/voxtral-mini-transcribe"]
+
+
+def test_unique_candidates_sorted_best_wer_first_without_duplicates() -> None:
+    candidates = _unique_preset_candidates()
+    models = [c.model for c in candidates]
+    assert len(models) == len(set(models))  # each model listed once
+    assert models[0] == "microsoft/mai-transcribe-1.5"  # lowest WER
+    wers = [_wer_value(c.aa_wer) for c in candidates]
+    assert wers == sorted(wers)
+
+
+def test_format_presets_shows_scannable_table_and_force_provider_usage() -> None:
+    text = format_presets()
+    assert "MODELS" in text and "PRESETS" in text and "USAGE" in text
+    # The models table exposes a comparable price and every preset model.
+    assert "$6.00" in text and "$0.67" in text
+    for candidate in _unique_preset_candidates():
+        assert candidate.model in text
+    # The two-flag "force a provider at a tier" affordance is surfaced.
+    assert "--backend openai --preset best" in text
+
+
+def test_every_preset_model_has_a_comparable_price() -> None:
+    for candidate in _unique_preset_candidates():
+        assert candidate.usd_per_1000min is not None, candidate.model

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 
@@ -18,6 +19,10 @@ class ModelCandidate:
     # --sort speed; None means unranked and sorts last.
     speed_factor: float | None
     note: str
+    # Comparable price in USD per 1000 audio minutes, for the --list-presets
+    # table. None when the model bills per token with no clean per-minute
+    # figure (e.g. diarization). The verbose `price` field keeps provenance.
+    usd_per_1000min: float | None = None
     # OpenRouter routes only: whether the model has a ZDR-flagged endpoint per
     # https://openrouter.ai/api/v1/endpoints/zdr. None means not applicable
     # (OpenAI direct). Workspaces with ZDR enforcement get HTTP 404 from
@@ -41,6 +46,7 @@ OPENAI_GPT4O_MINI = ModelCandidate(
     speed="~48.5x",
     speed_factor=48.5,
     note="OpenAI direct fallback with the best cost/speed balance in the 4o family.",
+    usd_per_1000min=3.0,
 )
 
 OPENAI_GPT4O = ModelCandidate(
@@ -52,6 +58,7 @@ OPENAI_GPT4O = ModelCandidate(
     speed="~32.5x",
     speed_factor=32.5,
     note="Best OpenAI direct plain-transcription fallback.",
+    usd_per_1000min=6.0,
 )
 
 OPENAI_WHISPER_1 = ModelCandidate(
@@ -63,6 +70,7 @@ OPENAI_WHISPER_1 = ModelCandidate(
     speed="medium",
     speed_factor=None,
     note="Used only for segment or word timestamp passes.",
+    usd_per_1000min=6.0,
 )
 
 OPENAI_GPT4O_DIARIZE = ModelCandidate(
@@ -86,6 +94,7 @@ OPENROUTER_MAI = ModelCandidate(
     speed_factor=264.0,
     note="Best quality/speed tradeoff currently exposed through OpenRouter; ZDR-eligible (Azure).",
     zdr=True,
+    usd_per_1000min=6.0,
 )
 
 OPENROUTER_VOXTRAL = ModelCandidate(
@@ -98,6 +107,7 @@ OPENROUTER_VOXTRAL = ModelCandidate(
     speed_factor=74.0,
     note="Best cost/quality when reachable; sole Mistral endpoint is NOT ZDR-eligible, so ZDR workspaces fall through to the next candidate.",
     zdr=False,
+    usd_per_1000min=3.0,
 )
 
 OPENROUTER_PARAKEET = ModelCandidate(
@@ -110,6 +120,7 @@ OPENROUTER_PARAKEET = ModelCandidate(
     speed_factor=964.0,
     note="Fastest OpenRouter-accessible option in the benchmark set; ZDR-eligible (Together).",
     zdr=True,
+    usd_per_1000min=1.5,
 )
 
 OPENROUTER_WHISPER_TURBO = ModelCandidate(
@@ -122,6 +133,7 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
     speed_factor=133.0,
     note="Cheapest broadly usable OpenRouter option in this snapshot; ZDR-eligible (Groq).",
     zdr=True,
+    usd_per_1000min=0.67,
 )
 
 
@@ -181,27 +193,87 @@ def get_preset(name: str) -> Preset:
     return PRESETS[name]
 
 
-def format_presets() -> str:
-    lines = [f"Preset snapshot date: {PRESET_SNAPSHOT_DATE}", ""]
+def _wer_value(aa_wer: str) -> float:
+    """Leading percentage in an AA-WER string, for sorting; unranked sorts last."""
+    match = re.search(r"\d+(?:\.\d+)?", aa_wer)
+    return float(match.group()) if match else float("inf")
+
+
+def _model_preset_roles() -> dict[str, list[str]]:
+    """model id -> ["best·1", "balanced·2", ...] across every preset it is in."""
+    roles: dict[str, list[str]] = {}
     for preset in PRESETS.values():
-        lines.append(f"{preset.name}: {preset.summary}")
-        for index, candidate in enumerate(preset.candidates, start=1):
-            zdr = ""
-            if candidate.zdr is not None:
-                zdr = "; ZDR" if candidate.zdr else "; non-ZDR"
-            lines.append(
-                f"  {index}. {candidate.backend}:{candidate.model} "
-                f"({candidate.label}; {candidate.price}; AA-WER {candidate.aa_wer}; "
-                f"speed {candidate.speed}{zdr})"
-            )
-        lines.append("")
-    lines.append("Special modes:")
-    lines.append(
-        f"  --timestamps segment|word -> openai:{SPECIAL_CANDIDATES['timestamps'].model} "
-        "(separate timestamp pass)"
-    )
-    lines.append(
-        f"  --diarize -> openai:{SPECIAL_CANDIDATES['diarized'].model} "
-        "(speaker labels)"
-    )
+        for rank, candidate in enumerate(preset.candidates, start=1):
+            roles.setdefault(candidate.model, []).append(f"{preset.name}·{rank}")
+    return roles
+
+
+def _unique_preset_candidates() -> list[ModelCandidate]:
+    seen: dict[str, ModelCandidate] = {}
+    for preset in PRESETS.values():
+        for candidate in preset.candidates:
+            seen.setdefault(candidate.model, candidate)
+    return sorted(seen.values(), key=lambda c: (_wer_value(c.aa_wer), c.model))
+
+
+def _render_table(headers: list[str], rows: list[list[str]], indent: str = "  ") -> list[str]:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    # Right-align the numeric score columns; left-align identifiers and notes.
+    right = {"WER", "SPEED", "PRICE"}
+
+    def fmt(cells: list[str]) -> str:
+        parts = [
+            cell.rjust(widths[i]) if headers[i] in right else cell.ljust(widths[i])
+            for i, cell in enumerate(cells)
+        ]
+        return (indent + "  ".join(parts)).rstrip()
+
+    out = [fmt(headers), fmt(["-" * w for w in widths])]
+    out.extend(fmt(row) for row in rows)
+    return out
+
+
+def format_presets() -> str:
+    lines = [f"STT preset snapshot: {PRESET_SNAPSHOT_DATE}", ""]
+
+    lines.append("PRESETS (each --preset picks the first reachable model in its list)")
+    for preset in PRESETS.values():
+        lines.append(f"  {preset.name:<9} {preset.summary}")
+    lines.append("")
+
+    roles = _model_preset_roles()
+    headers = ["MODEL", "BACKEND", "WER", "SPEED", "PRICE", "ZDR", "PRESETS"]
+    rows: list[list[str]] = []
+    for candidate in _unique_preset_candidates():
+        speed = f"{candidate.speed_factor:g}x" if candidate.speed_factor else "—"
+        price = f"${candidate.usd_per_1000min:.2f}" if candidate.usd_per_1000min is not None else "—"
+        zdr = "—" if candidate.zdr is None else ("yes" if candidate.zdr else "no")
+        rows.append(
+            [
+                candidate.model,
+                candidate.backend,
+                candidate.aa_wer,
+                speed,
+                price,
+                zdr,
+                " ".join(roles.get(candidate.model, [])),
+            ]
+        )
+    lines.append("MODELS (sorted best WER first; WER=word error rate, speed=xRT, price=USD/1000min)")
+    lines.extend(_render_table(headers, rows))
+    lines.append("")
+
+    lines.append("SPECIAL MODES")
+    lines.append(f"  --timestamps segment|word   adds openai:{SPECIAL_CANDIDATES['timestamps'].model} timestamp pass")
+    lines.append(f"  --diarize                   forces openai:{SPECIAL_CANDIDATES['diarized'].model} for speaker labels")
+    lines.append("")
+
+    lines.append("USAGE")
+    lines.append("  Auto provider, balanced quality   ai-transcribe URL")
+    lines.append("  Force a provider within a preset  ai-transcribe --backend openai --preset best URL")
+    lines.append("  Pick one exact model              ai-transcribe --model gpt-4o-transcribe URL")
+    lines.append("  Fastest reachable in a preset     ai-transcribe --preset best --sort speed URL")
     return "\n".join(lines)

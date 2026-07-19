@@ -219,7 +219,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--backend",
         choices=("auto", "openai", "openrouter"),
         default="auto",
-        help="Speech-to-text backend. auto chooses the best configured provider for the preset.",
+        help=(
+            "Speech-to-text backend. auto chooses the best configured provider for the preset. "
+            "Combine with --preset to force a provider at a quality tier, e.g. "
+            "--backend openai --preset best. See --list-presets."
+        ),
     )
     parser.add_argument("--model", help="Provider model id")
     parser.add_argument(
