@@ -171,9 +171,13 @@ def download_audio(
 MAX_COPY_CHUNK_BYTES = 10 * 1024 * 1024
 MIN_CHUNK_SECONDS = 60
 
-# Audio codecs both backends accept (OpenAI: flac/m4a/mp3/ogg/webm/...;
-# OpenRouter STT: wav/mp3/flac/m4a/ogg/webm/aac), mapped to the chunk file
+# Audio codecs the backends' routers accept (OpenAI: flac/m4a/mp3/ogg/webm/...;
+# OpenRouter router: wav/mp3/flac/m4a/ogg/webm/aac), mapped to the chunk file
 # extension and ffmpeg segment format that carries them without re-encoding.
+# NOTE: OpenRouter's router accepting a container does not guarantee every model
+# behind it does — an Azure-backed model rejects m4a with a 422. That mismatch
+# is recovered per-chunk by transcode_chunk_to_safe rather than pruned here, so
+# the transcode-free fast path still applies to providers that do accept it.
 COPY_CHUNK_FORMATS: dict[str, tuple[str, str]] = {
     "opus": ("ogg", "ogg"),
     "vorbis": ("ogg", "ogg"),
@@ -181,6 +185,16 @@ COPY_CHUNK_FORMATS: dict[str, tuple[str, str]] = {
     "mp3": ("mp3", "mp3"),
     "flac": ("flac", "flac"),
 }
+
+
+# Universal re-encode target: mono 16 kHz Opus in an Ogg container. Every
+# backend and every provider behind them accepts it, so it doubles as both the
+# fallback for unknown source codecs and the recovery format when a provider
+# rejects a stream-copied container it nominally supports (see transcode_chunk_to_safe).
+SAFE_CHUNK_EXTENSION = "ogg"
+SAFE_CHUNK_CODEC_ARGS = ["-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k"]
+# Marker in a re-encoded chunk's filename so a single retry never loops.
+REENCODED_MARKER = ".reencoded"
 
 
 def chunk_codec_args(audio_path: Path) -> tuple[str, str, list[str]]:
@@ -194,7 +208,38 @@ def chunk_codec_args(audio_path: Path) -> tuple[str, str, list[str]]:
     if copy_format:
         extension, segment_format = copy_format
         return extension, segment_format, ["-c:a", "copy"]
-    return "ogg", "ogg", ["-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k"]
+    return SAFE_CHUNK_EXTENSION, SAFE_CHUNK_EXTENSION, list(SAFE_CHUNK_CODEC_ARGS)
+
+
+def is_reencoded_chunk(chunk_path: Path) -> bool:
+    return REENCODED_MARKER in chunk_path.suffixes
+
+
+def transcode_chunk_to_safe(chunk_path: Path) -> Path:
+    """Re-encode a single chunk to the universal Opus/Ogg format, beside it.
+
+    Used to recover when a provider rejects a stream-copied chunk (HTTP 422)
+    even though OpenRouter's router accepts that container. Returns the new
+    chunk path; the ``.reencoded`` marker in the name stops a second retry.
+    """
+    require_command("ffmpeg")
+    dest = chunk_path.with_suffix(f"{REENCODED_MARKER}.{SAFE_CHUNK_EXTENSION}")
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(chunk_path),
+        "-vn",
+        *SAFE_CHUNK_CODEC_ARGS,
+        str(dest),
+    ]
+    _run(cmd)
+    if not dest.exists():
+        raise MediaError(f"ffmpeg completed but produced no re-encoded chunk: {dest}")
+    return dest
 
 
 def effective_copy_chunk_seconds(size_bytes: int, duration: float | None, requested_seconds: int) -> int:

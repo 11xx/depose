@@ -1,8 +1,36 @@
 from __future__ import annotations
 
+import httpx
 import pytest
 
-from ai_transcribe.providers import ProviderResult, TranscriptionError, _openai_form_data
+from ai_transcribe.providers import (
+    ModelUnavailableError,
+    ProviderResult,
+    TranscriptionError,
+    UnsupportedMediaError,
+    _openai_form_data,
+    _raise_for_status,
+)
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (404, ModelUnavailableError),
+        (422, UnsupportedMediaError),
+        (429, TranscriptionError),
+        (500, TranscriptionError),
+    ],
+)
+def test_raise_for_status_maps_status_to_error_class(status, expected) -> None:
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/audio/transcriptions")
+    response = httpx.Response(
+        status,
+        request=request,
+        json={"error": {"message": f"Provider returned {status}", "code": status}},
+    )
+    with pytest.raises(expected):
+        _raise_for_status(response, "OpenRouter transcription failed")
 
 
 def test_provider_result_round_trips_word_timestamps() -> None:

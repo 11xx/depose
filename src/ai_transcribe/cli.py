@@ -26,11 +26,19 @@ from .media import (
     download_audio,
     fetch_metadata,
     is_local_source,
+    is_reencoded_chunk,
     make_chunks,
     output_directory,
     resolve_local_source,
+    transcode_chunk_to_safe,
 )
-from .providers import ModelUnavailableError, ProviderResult, TranscriptionError, client_for_backend
+from .providers import (
+    ModelUnavailableError,
+    ProviderResult,
+    TranscriptionError,
+    UnsupportedMediaError,
+    client_for_backend,
+)
 from .presets import ModelCandidate, SPECIAL_CANDIDATES, format_presets, get_preset, preset_names
 from .render import TranscriptSegment, write_segments_jsonl, write_transcript, write_usage
 
@@ -379,9 +387,10 @@ def _run_provider_pass(
     results: list[ProviderResult] = []
     for index, chunk in enumerate(chunks):
         print(f"Transcribing {kind} chunk {index + 1}/{len(chunks)}", file=sys.stderr)
-        result = provider.transcribe(
+        result = _transcribe_chunk(
+            provider,
             chunk,
-            model=route.model,
+            route=route,
             response_kind=response_kind,
             language=args.language,
             prompt=args.prompt,
@@ -401,6 +410,46 @@ def _run_provider_pass(
         duration=duration,
     )
     return pass_data, results
+
+
+def _transcribe_chunk(
+    provider: Any,
+    chunk: Path,
+    *,
+    route: SelectedRoute,
+    response_kind: str,
+    language: str | None,
+    prompt: str | None,
+) -> ProviderResult:
+    try:
+        return provider.transcribe(
+            chunk,
+            model=route.model,
+            response_kind=response_kind,
+            language=language,
+            prompt=prompt,
+        )
+    except UnsupportedMediaError as exc:
+        # OpenRouter's router accepts more containers than some models behind it
+        # (e.g. Azure MAI-Transcribe rejecting stream-copied AAC-in-m4a with a
+        # 422). Re-encode this one chunk to the universal Opus/Ogg format and
+        # retry the same model once, rather than abandoning the preset. If the
+        # chunk was already re-encoded, the provider genuinely cannot take it.
+        if is_reencoded_chunk(chunk):
+            raise
+        print(
+            f"ai-transcribe: {route.backend}:{route.model} rejected {chunk.suffix} chunk "
+            f"({exc}); re-encoding to opus/ogg and retrying",
+            file=sys.stderr,
+        )
+        safe_chunk = transcode_chunk_to_safe(chunk)
+        return provider.transcribe(
+            safe_chunk,
+            model=route.model,
+            response_kind=response_kind,
+            language=language,
+            prompt=prompt,
+        )
 
 
 def _write_derived_outputs(output_dir: Path, bundle: dict[str, Any]) -> Path:

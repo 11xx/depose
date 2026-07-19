@@ -25,6 +25,7 @@ from ai_transcribe.providers import (
     ProviderResult,
     ProviderWord,
     TranscriptionError,
+    UnsupportedMediaError,
 )
 
 
@@ -255,6 +256,78 @@ def test_fallback_does_not_swallow_other_transcription_errors(
     with pytest.raises(TranscriptionError):
         _fallback_run(monkeypatch, tmp_path, provider, routes)
     assert provider.calls == [OPENROUTER_VOXTRAL.model]
+
+
+class _FormatFakeProvider:
+    """Rejects any chunk that is not the re-encoded opus/ogg with HTTP 422."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.seen: list[str] = []
+
+    def transcribe(self, chunk, *, model, response_kind, language, prompt) -> ProviderResult:
+        self.seen.append(chunk.name)
+        if chunk.suffix != ".ogg":
+            raise UnsupportedMediaError("OpenRouter transcription failed: HTTP 422: Provider returned 422")
+        return ProviderResult(text=self.text, segments=[], words=[], usage=None, raw={})
+
+
+def test_provider_422_reencodes_chunk_and_retries_same_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from ai_transcribe.cli import _transcribe_chunk
+
+    provider = _FormatFakeProvider("recovered")
+    chunk = tmp_path / "chunk_0000.m4a"
+    chunk.write_bytes(b"aac")
+
+    def fake_transcode(path):
+        safe = path.with_suffix(".reencoded.ogg")
+        safe.write_bytes(b"opus")
+        return safe
+
+    monkeypatch.setattr("ai_transcribe.cli.transcode_chunk_to_safe", fake_transcode)
+
+    result = _transcribe_chunk(
+        provider,
+        chunk,
+        route=_route_for(OPENROUTER_MAI),
+        response_kind="json",
+        language=None,
+        prompt=None,
+    )
+
+    assert result.text == "recovered"
+    assert provider.seen == ["chunk_0000.m4a", "chunk_0000.reencoded.ogg"]
+
+
+def test_provider_422_on_already_reencoded_chunk_reraises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from ai_transcribe.cli import _transcribe_chunk
+
+    # A provider that rejects everything, even the re-encoded chunk.
+    class _AlwaysReject:
+        def transcribe(self, chunk, *, model, response_kind, language, prompt):
+            raise UnsupportedMediaError("HTTP 422: Provider returned 422")
+
+    chunk = tmp_path / "chunk_0000.reencoded.ogg"
+    chunk.write_bytes(b"opus")
+
+    def fail_if_called(path):  # pragma: no cover - must not run
+        raise AssertionError("should not re-encode an already re-encoded chunk")
+
+    monkeypatch.setattr("ai_transcribe.cli.transcode_chunk_to_safe", fail_if_called)
+
+    with pytest.raises(UnsupportedMediaError):
+        _transcribe_chunk(
+            _AlwaysReject(),
+            chunk,
+            route=_route_for(OPENROUTER_MAI),
+            response_kind="json",
+            language=None,
+            prompt=None,
+        )
 
 
 def test_explicit_slash_model_infers_openrouter(monkeypatch: pytest.MonkeyPatch) -> None:

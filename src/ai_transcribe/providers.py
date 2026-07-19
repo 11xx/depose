@@ -19,6 +19,14 @@ class ModelUnavailableError(TranscriptionError):
     OpenRouter workspace ZDR). Callers may fall back to another candidate."""
 
 
+class UnsupportedMediaError(TranscriptionError):
+    """The provider understood the request but rejected the audio payload
+    (HTTP 422). OpenRouter's router accepts more containers than every model
+    behind it does — e.g. an Azure-backed model rejecting stream-copied
+    AAC-in-m4a. Callers may re-encode the chunk to a universal format and
+    retry the same model rather than switching presets."""
+
+
 @dataclass(frozen=True)
 class ProviderSegment:
     start: float | None
@@ -273,5 +281,10 @@ def _raise_for_status(response: httpx.Response, prefix: str) -> None:
             body = json.dumps(parsed, ensure_ascii=False)[:1200]
         except ValueError:
             pass
-        error_class = ModelUnavailableError if response.status_code == 404 else TranscriptionError
+        if response.status_code == 404:
+            error_class: type[TranscriptionError] = ModelUnavailableError
+        elif response.status_code == 422:
+            error_class = UnsupportedMediaError
+        else:
+            error_class = TranscriptionError
         raise error_class(f"{prefix}: HTTP {response.status_code}: {body}") from exc
