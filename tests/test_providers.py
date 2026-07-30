@@ -56,8 +56,9 @@ def test_openai_form_data_uses_mapping_for_multipart_fields() -> None:
     data = _openai_form_data(
         model="gpt-4o-transcribe",
         response_kind="json",
-        language="en",
+        language=("en",),
         prompt="technical names",
+        keywords=(),
     )
 
     assert data == {
@@ -73,11 +74,13 @@ def test_gpt_transcribe_uses_its_languages_field() -> None:
     data = _openai_form_data(
         model="gpt-transcribe",
         response_kind="json",
-        language="en",
+        language=("en", "fr"),
         prompt=None,
+        keywords=("AC-42",),
     )
 
-    assert data["languages[]"] == ["en"]
+    assert data["languages[]"] == ["en", "fr"]
+    assert data["keywords[]"] == ["AC-42"]
     assert "language" not in data
 
 
@@ -85,8 +88,9 @@ def test_openai_form_data_keeps_duplicate_timestamp_granularities() -> None:
     data = _openai_form_data(
         model="whisper-1",
         response_kind="verbose_word",
-        language=None,
+        language=(),
         prompt=None,
+        keywords=(),
     )
 
     assert data["response_format"] == "verbose_json"
@@ -98,6 +102,7 @@ def test_openai_diarized_form_data_rejects_prompt() -> None:
         _openai_form_data(
             model="gpt-4o-transcribe-diarize",
             response_kind="diarized",
-            language=None,
+            language=(),
             prompt="names",
+            keywords=(),
         )

@@ -30,6 +30,13 @@ usable range. It prefers OpenRouter-hosted Whisper Large V3 Turbo.
 
 `fast` optimizes throughput. It prefers NVIDIA Parakeet through OpenRouter.
 
+The preset order is for plain transcription. When `--prompt`, `--keyword`, or
+multiple `--language` values request a verified capability, the CLI filters that
+order rather than sending a field a candidate might ignore. GPT Transcribe is
+the built-in route for keywords and multilingual context; its prompt can guide
+transcription formatting, but it is not structured-output rewriting. The generic
+OpenRouter prompt field is not used because the router documents it as ignored.
+
 `--timestamps segment`, `--timestamps word`, and `--diarize` are explicit
 feature modes rather than presets. Segment and word timestamp modes add an
 OpenAI Whisper timestamp pass while the selected preset still controls the
@@ -46,6 +53,7 @@ Use explicit backends when you care about predictable behavior:
 | Everyday quality/speed | `ai-transcribe --backend openai --preset balanced URL` | Also uses GPT Transcribe when OpenAI is the selected provider. |
 | Cheap bulk context | `ai-transcribe --backend openrouter --preset cheap URL` | Strong speed/cost tradeoff for rough LLM context. |
 | OpenRouter-only quality baseline | `ai-transcribe --backend openrouter --preset best URL` | Useful when you want OpenRouter routing and explicit cost estimates. |
+| Vocabulary, code-switching, or style guidance | `ai-transcribe --backend openai --preset best --prompt '…' --keyword TERM --language en --language fr URL` | GPT Transcribe receives documented context fields. |
 
 Treat `fast` as a candidate to re-benchmark rather than a guaranteed best
 throughput choice. In current benchmark runs, the cheap OpenRouter route
@@ -59,7 +67,8 @@ credential presence can change the effective model without changing the command.
 
 Plain OpenRouter transcription routes, including MAI-Transcribe 1.5, are used as
 text-output models by this CLI. That is good for word accuracy, cost, and speed,
-but it does not provide sentence-level or word-level timestamps. The transcript
+but it does not establish a provider-specific context, formatting, or timestamp
+contract. The transcript
 therefore uses chunk-level timestamp blocks for those routes. With the default
 20-minute chunks, a 14-minute video can legitimately produce one block such as
 `[00:00-13:59]`.
@@ -67,9 +76,10 @@ therefore uses chunk-level timestamp blocks for those routes. With the default
 For more navigation points while staying on a text-output model, reduce
 `--chunk-seconds`. For provider segment or word timestamps, use
 `--timestamps segment` or `--timestamps word`, which currently adds an OpenAI
-`whisper-1` timestamp pass. The canonical transcript keeps the accuracy-pass
-text and deterministically aligns it to the timestamp pass using token matching;
-LLM cleanup is intentionally outside this command.
+`whisper-1` timestamp pass. The timing pass intentionally receives no accuracy
+prompt, keyword, or language context; the canonical transcript keeps the
+accuracy-pass text and deterministically aligns it to the timestamp pass using
+token matching. LLM cleanup is intentionally outside this command.
 
 OpenAI `gpt-4o-transcribe` needs special care on longer chunks. Benchmark runs
 showed successful responses with `output_tokens` exactly `2048`, accompanied by
@@ -119,11 +129,14 @@ once, to mono 16 kHz 32 kbps Opus. This removes the double transcode that
 previously dominated wall-clock time on long videos.
 
 Because stream copy keeps the source bitrate, a 20-minute chunk of ~150 kbps
-YouTube Opus would exceed provider input limits (MAI-Transcribe rejects it with
-HTTP 400 `The selected model does not support large audio inputs`). The
-chunker therefore shrinks the segment length so each copied chunk stays under a
-10 MiB budget; the effective chunk seconds are announced on stderr and recorded
-in the bundle/usage output. `--chunk-seconds` still sets the upper bound.
+YouTube Opus can exceed an upstream provider's input limit. The chunker selects
+a common policy before processing media: OpenAI-only routes, including the
+Whisper timestamp pass, use the documented 25 MiB ceiling and MP4/AAC recovery
+encoding; OpenRouter-only routes use the existing conservative 10 MiB cap; a
+mixed fallback set uses its strictest cap and MP4/AAC. The latter preserves the
+observed MAI container-recovery path but is not presented as a published MAI
+limit. `--chunk-seconds` remains the upper bound, and the effective chunk length
+is recorded in the bundle.
 
 ## Runtime Selection
 
@@ -154,22 +167,24 @@ source metadata, selected config, transcription pass records, raw provider
 responses, usage, and canonical transcript tracks. Human-readable files such as
 `transcript.md` are deterministic renders and are not embedded in the bundle.
 
-## Model Table
+## Capability Table
 
-AA-WER is Artificial Analysis' Word Error Rate index. Lower is better. Speed is
-audio seconds transcribed per wall-clock second. Higher is better.
+`ai-transcribe --list-presets` renders the current AA-WER, speed, and price
+snapshot. This table records the independently verified request fields that
+shape CLI routing; it does not turn provider behavior that is merely observed
+into a capability guarantee.
 
-| Model | Route | Price snapshot | AA-WER | Speed | ZDR | Preset role |
-|---|---|---:|---:|---:|---|---|
-| `microsoft/mai-transcribe-1.5` | OpenRouter | `$0.36/hour`, `$6/1000 min` | `2.4%` | `~264x` | yes (Azure) | First choice for `best`, second for `balanced` and `fast` |
-| `gpt-transcribe` | OpenAI direct | `$0.0045/min`, `$4.50/1000 min` | `3.31%` | `~33x` | n/a | Second choice for `best`, third for `balanced`; supports context, keyword, and language hints |
-| `mistralai/voxtral-mini-transcribe` | OpenRouter | `$0.003/min` on OpenRouter; `$2/1000 min` on AA | `3.5%` | `~74x` | no | First choice for `balanced` |
-| `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | `$0.0015/min`, `$1.50/1000 min` | `~4.5%` | `~964x` | yes (Together) | First choice for `fast`, second for `cheap` |
-| `openai/whisper-large-v3-turbo` | OpenRouter | `$0.04/hour`, `~$0.67/1000 min` | `~4.6%` | `~133x` benchmark, provider says up to `216x` | yes (Groq) | First choice for `cheap` |
-| `gpt-4o-transcribe` | OpenAI direct | `$2.50/$10 per 1M input/output tokens`; AA estimates `$6/1000 min` | `4.0%` | `~32x` | n/a | Fallback after GPT Transcribe for `best` |
-| `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | `$1.25/$5 per 1M input/output tokens`; AA estimates `$3/1000 min` | `4.5%` | `~48x` | n/a | OpenAI fallback after GPT Transcribe for `balanced`, `cheap`, and `fast` |
-| `whisper-1` | OpenAI direct | `$0.006/min`, `$6/1000 min` | not preferred for quality | medium | n/a | Added by `--timestamps segment` and `--timestamps word` |
-| `gpt-4o-transcribe-diarize` | OpenAI direct | `$2.50/$10 per 1M input/output tokens` | 4o family | medium | n/a | Forced by `--diarize` |
+| Model | Route | Verified CLI request features | Preset role |
+|---|---|---|---|
+| `microsoft/mai-transcribe-1.5` | OpenRouter | One generic language hint; no documented context-field passthrough | First choice for raw-WER `best`, second for `balanced` and `fast` |
+| `gpt-transcribe` | OpenAI direct | Prompt, repeatable `keywords[]`, repeatable `languages[]`, prompt-guided formatting | Context-aware route; second raw-WER `best`, third `balanced` |
+| `mistralai/voxtral-mini-transcribe` | OpenRouter | One generic language hint | First choice for raw cost/quality `balanced` |
+| `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | One generic language hint | First choice for `fast`, second for `cheap` |
+| `openai/whisper-large-v3-turbo` | OpenRouter | One generic language hint | First choice for `cheap` |
+| `gpt-4o-transcribe` | OpenAI direct | Prompt, one language hint, prompt-guided formatting | Fallback after GPT Transcribe for `best` |
+| `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | Prompt, one language hint, prompt-guided formatting | OpenAI fallback after GPT Transcribe for `balanced`, `cheap`, and `fast` |
+| `whisper-1` | OpenAI direct | Prompt, one language hint, segment/word timestamps | Added by `--timestamps segment` and `--timestamps word` |
+| `gpt-4o-transcribe-diarize` | OpenAI direct | Speaker diarization; no prompt | Forced by `--diarize` |
 
 Evaluated and rejected in this snapshot: `qwen/qwen3-asr-flash` (new on
 OpenRouter, near-free via Alibaba) benchmarks at `13.5%` AA-WER on the
@@ -191,6 +206,8 @@ English-weighted index — unusable for these presets despite the price.
   `https://openrouter.ai/openai/whisper-large-v3-turbo`
   `https://openrouter.ai/openai/gpt-4o-transcribe`
   `https://openrouter.ai/openai/gpt-4o-mini-transcribe`
+- OpenAI file-transcription guide:
+  `https://developers.openai.com/api/docs/guides/speech-to-text`
 - OpenAI model pages:
   `https://developers.openai.com/api/docs/models/gpt-transcribe`
   `https://developers.openai.com/api/docs/models/gpt-4o-transcribe`

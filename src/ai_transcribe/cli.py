@@ -23,6 +23,7 @@ from .bundle import (
 )
 from .media import (
     MediaError,
+    common_media_policy,
     download_audio,
     fetch_metadata,
     is_local_source,
@@ -39,7 +40,16 @@ from .providers import (
     UnsupportedMediaError,
     client_for_backend,
 )
-from .presets import ModelCandidate, SPECIAL_CANDIDATES, format_presets, get_preset, preset_names
+from .presets import (
+    ModelCandidate,
+    ModelCapabilities,
+    OPENAI_MEDIA_POLICY,
+    OPENROUTER_MEDIA_POLICY,
+    SPECIAL_CANDIDATES,
+    format_presets,
+    get_preset,
+    preset_names,
+)
 from .render import TranscriptSegment, write_segments_jsonl, write_transcript, write_usage
 
 
@@ -115,6 +125,9 @@ def _run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
+    media_routes = routes + ((timestamp_route,) if timestamp_route else ())
+    media_policy = common_media_policy(tuple(item.candidate.media_policy for item in media_routes))
+
     with _media_work_dir(keep_temp_media=args.keep_temp_media) as media_work_dir:
         if local_media_path:
             audio_path = local_media_path
@@ -130,6 +143,7 @@ def _run(args: argparse.Namespace) -> int:
             media_work_dir / "chunks",
             chunk_seconds=args.chunk_seconds,
             force=args.force,
+            policy=media_policy,
         )
         if effective_chunk_seconds != args.chunk_seconds:
             print(
@@ -160,6 +174,7 @@ def _run(args: argparse.Namespace) -> int:
                 chunks=chunks,
                 args=args,
                 duration=metadata.get("duration"),
+                use_context=False,
             )
             passes.append(timestamp_pass)
             timestamp_track = _timestamp_track(
@@ -251,8 +266,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="Use OpenAI diarized transcription with speaker labels",
     )
-    parser.add_argument("--language", help="ISO-639-1 language hint, such as en, pt, or ja")
-    parser.add_argument("--prompt", help="Provider prompt/vocabulary hint")
+    parser.add_argument(
+        "--language",
+        action="append",
+        help="Expected input language; repeat for multilingual GPT Transcribe audio",
+    )
+    parser.add_argument("--keyword", action="append", help="Expected literal term; repeat as needed (GPT Transcribe only)")
+    parser.add_argument("--prompt", help="Recording context or transcription-formatting guidance")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -334,7 +354,8 @@ def _run_config(args: argparse.Namespace, route: SelectedRoute, response_kind: s
         "timestamps": args.timestamps,
         "diarize": args.diarize,
         "response_kind": response_kind,
-        "language": args.language,
+        "language": list(_language_hints(args)),
+        "keywords": list(getattr(args, "keyword", ()) or ()),
         "prompt": args.prompt,
         "chunk_seconds": args.chunk_seconds,
     }
@@ -386,6 +407,7 @@ def _run_provider_pass(
     chunks: list[Path],
     args: argparse.Namespace,
     duration: Any,
+    use_context: bool = True,
 ) -> tuple[dict[str, Any], list[ProviderResult]]:
     provider = client_for_backend(route.backend, route.secret.value)
     results: list[ProviderResult] = []
@@ -396,8 +418,9 @@ def _run_provider_pass(
             chunk,
             route=route,
             response_kind=response_kind,
-            language=args.language,
-            prompt=args.prompt,
+            language=_language_hints(args) if use_context else (),
+            prompt=args.prompt if use_context else None,
+            keywords=tuple(getattr(args, "keyword", ()) or ()) if use_context else (),
         )
         results.append(result)
     pass_data = build_transcription_pass(
@@ -422,8 +445,9 @@ def _transcribe_chunk(
     *,
     route: SelectedRoute,
     response_kind: str,
-    language: str | None,
+    language: tuple[str, ...],
     prompt: str | None,
+    keywords: tuple[str, ...],
 ) -> ProviderResult:
     try:
         return provider.transcribe(
@@ -432,6 +456,7 @@ def _transcribe_chunk(
             response_kind=response_kind,
             language=language,
             prompt=prompt,
+            keywords=keywords,
         )
     except UnsupportedMediaError as exc:
         # OpenRouter's router accepts more containers than some models behind it
@@ -443,16 +468,17 @@ def _transcribe_chunk(
             raise
         print(
             f"ai-transcribe: {route.backend}:{route.model} rejected {chunk.suffix} chunk "
-            f"({exc}); re-encoding to opus/ogg and retrying",
+            f"({exc}); re-encoding to {route.candidate.media_policy.safe_extension} and retrying",
             file=sys.stderr,
         )
-        safe_chunk = transcode_chunk_to_safe(chunk)
+        safe_chunk = transcode_chunk_to_safe(chunk, route.candidate.media_policy)
         return provider.transcribe(
             safe_chunk,
             model=route.model,
             response_kind=response_kind,
             language=language,
             prompt=prompt,
+            keywords=keywords,
         )
 
 
@@ -490,10 +516,12 @@ def _select_routes(args: argparse.Namespace, response_kind: str) -> tuple[Select
     preset_name = _preset_name(args)
     if args.model:
         candidate = _candidate_for_explicit_model(args)
+        _validate_candidate_requests(candidate, args)
         return (_route_for_candidate(args, candidate, preset_name, "explicit --model"),)
 
     if response_kind in SPECIAL_CANDIDATES_FOR_RESPONSE:
         candidate = SPECIAL_CANDIDATES_FOR_RESPONSE[response_kind]
+        _validate_candidate_requests(candidate, args)
         return (_route_for_candidate(args, candidate, preset_name, f"--{_special_flag(response_kind)} requires this model"),)
 
     candidates = get_preset(preset_name).candidates
@@ -501,6 +529,7 @@ def _select_routes(args: argparse.Namespace, response_kind: str) -> tuple[Select
         candidates = tuple(candidate for candidate in candidates if candidate.backend == args.backend)
         if not candidates:
             raise TranscriptionError(f"Preset {preset_name!r} has no candidates for backend {args.backend!r}")
+    candidates = _filter_candidates_for_requests(candidates, args, preset_name)
     reason_prefix = ""
     if getattr(args, "sort", "preset") == "speed":
         candidates = tuple(sorted(candidates, key=lambda c: c.speed_factor or 0.0, reverse=True))
@@ -579,8 +608,55 @@ def _candidate_for_explicit_model(args: argparse.Namespace) -> ModelCandidate:
         aa_wer="user-selected",
         speed="user-selected",
         speed_factor=None,
-        note="No preset benchmark assumption applies.",
+        note="No preset capability assumption applies.",
+        capabilities=ModelCapabilities(),
+        media_policy=OPENROUTER_MEDIA_POLICY if backend == "openrouter" else OPENAI_MEDIA_POLICY,
     )
+
+
+def _language_hints(args: argparse.Namespace) -> tuple[str, ...]:
+    raw = getattr(args, "language", None)
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return (raw,)
+    return tuple(raw)
+
+
+def _candidate_request_error(candidate: ModelCandidate, args: argparse.Namespace) -> str | None:
+    capabilities = candidate.capabilities
+    if args.prompt and not capabilities.prompt:
+        return "--prompt"
+    if getattr(args, "keyword", None) and not capabilities.keywords:
+        return "--keyword"
+    language_count = len(_language_hints(args))
+    if capabilities.language_hints is not None and language_count > capabilities.language_hints:
+        return "--language"
+    return None
+
+
+def _validate_candidate_requests(candidate: ModelCandidate, args: argparse.Namespace) -> None:
+    request = _candidate_request_error(candidate, args)
+    if request:
+        raise TranscriptionError(f"{candidate.model} does not support {request} in this CLI")
+
+
+def _filter_candidates_for_requests(
+    candidates: tuple[ModelCandidate, ...], args: argparse.Namespace, preset_name: str
+) -> tuple[ModelCandidate, ...]:
+    filtered = tuple(candidate for candidate in candidates if _candidate_request_error(candidate, args) is None)
+    if filtered:
+        return filtered
+    requested = ", ".join(
+        flag
+        for flag, enabled in (
+            ("--prompt", bool(args.prompt)),
+            ("--keyword", bool(getattr(args, "keyword", None))),
+            ("--language", bool(_language_hints(args))),
+        )
+        if enabled
+    )
+    raise TranscriptionError(f"Preset {preset_name!r} has no candidate that supports {requested}")
 
 
 def _preset_name(args: argparse.Namespace) -> str:

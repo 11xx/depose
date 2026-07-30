@@ -67,6 +67,12 @@ ai-transcribe --backend openai --preset best URL
 # Everyday quality/speed.
 ai-transcribe --backend openai --preset balanced URL
 
+# Domain vocabulary, code-switching, or prompt-guided formatting.
+ai-transcribe --backend openai --preset best \
+  --prompt 'Customer-support call about account AC-42.' \
+  --keyword AC-42 --keyword 'premium plan' \
+  --language en --language fr URL
+
 # Cheap bulk context.
 ai-transcribe --backend openrouter --preset cheap URL
 
@@ -84,6 +90,19 @@ ai-transcribe --preset fast URL
 The `fast` preset should be treated as environment-sensitive rather than
 automatically best for throughput. In current benchmark data, the cheap
 OpenRouter route was slightly faster, cheaper, and cleaner than the fast route.
+
+## Context Hints
+
+`--prompt` is recording context or transcription-formatting guidance, not an
+instruction to rewrite the speaker. It selects only candidates with a verified
+prompt contract. `--keyword` is repeatable and uses GPT Transcribe's documented
+literal-term biasing. `--language` is repeatable; multiple values select GPT
+Transcribe's `languages[]` API field. A single language hint can use the
+OpenRouter routes, but their provider-specific context behavior is not assumed.
+
+An explicit `--model` is plain-transcription-only unless it is in the built-in
+roster. This prevents an unknown model from silently accepting then ignoring
+advanced context fields.
 
 Local media and yt-dlp sidecars:
 
@@ -131,6 +150,13 @@ hit exactly `2048` output tokens for a chunk, leaving the transcript truncated
 even though the command exited successfully. `--backend openai --preset best`
 now selects `gpt-transcribe`, so this warning applies only when the older model
 is selected explicitly or reached as a fallback.
+
+Chunk preparation is route-aware. OpenAI-only routes use MP4/AAC recovery and
+the documented 25 MiB cap. OpenRouter-only runs retain the conservative 10 MiB
+stream-copy cap and retry a 422 container rejection once with Opus/Ogg. A mixed
+fallback set uses a shared MP4/AAC encoding with the strictest applicable cap.
+The retry is observed recovery behavior, not a claim that every OpenRouter
+upstream accepts that format.
 
 Use `usage.json` as a sanity check. If a `gpt-4o-transcribe` run shows a chunk
 with `"output_tokens": 2048`, treat that transcript as suspect and rerun with a
@@ -182,4 +208,6 @@ Audit, rerendering, debugging, or future passes:
 ```
 
 The bundle should be treated as the canonical state file. Human-readable files
-are disposable derived artifacts.
+are disposable derived artifacts. In timestamp modes, context hints are used by
+the accuracy pass only; the Whisper timing pass stays context-free so it uses
+only fields supported by that specialized route.

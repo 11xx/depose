@@ -68,7 +68,8 @@ import subprocess
 
 import pytest
 
-from ai_transcribe.media import chunk_codec_args, effective_copy_chunk_seconds, make_chunks
+from ai_transcribe.media import common_media_policy, chunk_codec_args, effective_copy_chunk_seconds, make_chunks
+from ai_transcribe.presets import OPENAI_MEDIA_POLICY, OPENROUTER_MEDIA_POLICY
 
 _HAS_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 
@@ -92,9 +93,9 @@ def test_chunk_codec_args_copies_provider_accepted_codecs(tmp_path) -> None:
     aac = _make_tone(tmp_path, "src.m4a", ["-c:a", "aac", "-b:a", "64k"])
     wav = _make_tone(tmp_path, "src.wav", ["-c:a", "pcm_s16le"])
 
-    assert chunk_codec_args(opus) == ("ogg", "ogg", ["-c:a", "copy"])
-    assert chunk_codec_args(aac) == ("m4a", "mp4", ["-c:a", "copy"])
-    extension, segment_format, codec_args = chunk_codec_args(wav)
+    assert chunk_codec_args(opus, OPENROUTER_MEDIA_POLICY) == ("ogg", "ogg", ["-c:a", "copy"])
+    assert chunk_codec_args(aac, OPENAI_MEDIA_POLICY) == ("m4a", "mp4", ["-c:a", "copy"])
+    extension, segment_format, codec_args = chunk_codec_args(wav, OPENROUTER_MEDIA_POLICY)
     assert (extension, segment_format) == ("ogg", "ogg")
     assert "copy" not in codec_args
 
@@ -113,24 +114,36 @@ def test_make_chunks_segments_without_reencoding_when_possible(
 ) -> None:
     source = _make_tone(tmp_path, name, codec_args)
 
-    chunks, effective_seconds = make_chunks(source, tmp_path / "chunks", chunk_seconds=1, force=False)
+    chunks, effective_seconds = make_chunks(
+        source, tmp_path / "chunks", chunk_seconds=1, force=False, policy=OPENROUTER_MEDIA_POLICY
+    )
 
     assert len(chunks) >= 2
     assert effective_seconds >= 1
     assert all(chunk.suffix == chunk_suffix for chunk in chunks)
     assert all(chunk.stat().st_size > 0 for chunk in chunks)
     # cached on second call
-    cached, _ = make_chunks(source, tmp_path / "chunks", chunk_seconds=1, force=False)
+    cached, _ = make_chunks(
+        source, tmp_path / "chunks", chunk_seconds=1, force=False, policy=OPENROUTER_MEDIA_POLICY
+    )
     assert cached == chunks
 
 
 def test_effective_copy_chunk_seconds_caps_by_size_budget() -> None:
-    # 150 kbps source: 10 MiB budget allows ~559 seconds per chunk
+    # 150 kbps source: the OpenRouter 10 MiB budget allows ~559 seconds per chunk.
     size = 30 * 60 * (150_000 // 8)
-    assert effective_copy_chunk_seconds(size, 30 * 60, 1200) == 559
-    # small/cheap sources keep the requested chunk length
-    assert effective_copy_chunk_seconds(4_000_000, 30 * 60, 1200) == 1200
-    # unknown duration falls back to the requested length
-    assert effective_copy_chunk_seconds(size, None, 1200) == 1200
-    # never goes below the minimum chunk length
-    assert effective_copy_chunk_seconds(10**12, 3600, 1200) == 60
+    assert effective_copy_chunk_seconds(size, 30 * 60, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 559
+    # The documented OpenAI 25 MiB budget preserves the requested 20-minute chunk.
+    assert effective_copy_chunk_seconds(size, 30 * 60, 1200, OPENAI_MEDIA_POLICY.max_copy_chunk_bytes) == 1200
+    # Unknown duration falls back to the requested length.
+    assert effective_copy_chunk_seconds(size, None, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 1200
+    # The calculation never goes below the minimum chunk length.
+    assert effective_copy_chunk_seconds(10**12, 3600, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 60
+
+
+def test_common_media_policy_uses_aac_for_openai_fallbacks() -> None:
+    policy = common_media_policy((OPENROUTER_MEDIA_POLICY, OPENAI_MEDIA_POLICY))
+
+    assert policy.copy_codecs == frozenset({"aac", "mp3"})
+    assert policy.max_copy_chunk_bytes == OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes
+    assert policy.safe_extension == "m4a"

@@ -8,6 +8,49 @@ PRESET_SNAPSHOT_DATE = "2026-07-30"
 
 
 @dataclass(frozen=True)
+class ModelCapabilities:
+    """Verified request features; false or zero means unsupported or unknown."""
+
+    prompt: bool = False
+    keywords: bool = False
+    language_hints: int | None = 0
+    formatting_prompt: bool = False
+    timestamps: bool = False
+    diarization: bool = False
+
+
+@dataclass(frozen=True)
+class MediaPolicy:
+    """Declared media contract plus a conservative recovery encoding."""
+
+    copy_codecs: frozenset[str]
+    max_copy_chunk_bytes: int
+    safe_codec: str
+    safe_extension: str
+    safe_segment_format: str
+    safe_codec_args: tuple[str, ...]
+
+
+MIB = 1024 * 1024
+OPENAI_MEDIA_POLICY = MediaPolicy(
+    copy_codecs=frozenset({"aac", "mp3"}),
+    max_copy_chunk_bytes=25 * MIB,
+    safe_codec="aac",
+    safe_extension="m4a",
+    safe_segment_format="mp4",
+    safe_codec_args=("-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "64k"),
+)
+OPENROUTER_MEDIA_POLICY = MediaPolicy(
+    copy_codecs=frozenset({"opus", "vorbis", "aac", "mp3", "flac"}),
+    max_copy_chunk_bytes=10 * MIB,
+    safe_codec="opus",
+    safe_extension="ogg",
+    safe_segment_format="ogg",
+    safe_codec_args=("-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k"),
+)
+
+
+@dataclass(frozen=True)
 class ModelCandidate:
     backend: str
     model: str
@@ -19,6 +62,8 @@ class ModelCandidate:
     # --sort speed; None means unranked and sorts last.
     speed_factor: float | None
     note: str
+    capabilities: ModelCapabilities
+    media_policy: MediaPolicy
     # Comparable price in USD per 1000 audio minutes, for the --list-presets
     # table. None when the model bills per token with no clean per-minute
     # figure (e.g. diarization). The verbose `price` field keeps provenance.
@@ -46,6 +91,8 @@ OPENAI_GPT_TRANSCRIBE = ModelCandidate(
     speed="~33x",
     speed_factor=33.3,
     note="High-accuracy OpenAI direct transcription with context, keyword, and language hints.",
+    capabilities=ModelCapabilities(prompt=True, keywords=True, language_hints=None, formatting_prompt=True),
+    media_policy=OPENAI_MEDIA_POLICY,
     usd_per_1000min=4.5,
 )
 
@@ -58,6 +105,8 @@ OPENAI_GPT4O_MINI = ModelCandidate(
     speed="~48.5x",
     speed_factor=48.5,
     note="OpenAI direct fallback with the best cost/speed balance in the 4o family.",
+    capabilities=ModelCapabilities(prompt=True, language_hints=1, formatting_prompt=True),
+    media_policy=OPENAI_MEDIA_POLICY,
     usd_per_1000min=3.0,
 )
 
@@ -70,6 +119,8 @@ OPENAI_GPT4O = ModelCandidate(
     speed="~32.5x",
     speed_factor=32.5,
     note="Best OpenAI direct plain-transcription fallback.",
+    capabilities=ModelCapabilities(prompt=True, language_hints=1, formatting_prompt=True),
+    media_policy=OPENAI_MEDIA_POLICY,
     usd_per_1000min=6.0,
 )
 
@@ -82,6 +133,8 @@ OPENAI_WHISPER_1 = ModelCandidate(
     speed="medium",
     speed_factor=None,
     note="Used only for segment or word timestamp passes.",
+    capabilities=ModelCapabilities(prompt=True, language_hints=1, timestamps=True),
+    media_policy=OPENAI_MEDIA_POLICY,
     usd_per_1000min=6.0,
 )
 
@@ -94,6 +147,8 @@ OPENAI_GPT4O_DIARIZE = ModelCandidate(
     speed="medium",
     speed_factor=None,
     note="Used only when speaker diarization is requested.",
+    capabilities=ModelCapabilities(diarization=True),
+    media_policy=OPENAI_MEDIA_POLICY,
 )
 
 OPENROUTER_MAI = ModelCandidate(
@@ -105,6 +160,8 @@ OPENROUTER_MAI = ModelCandidate(
     speed="~264x",
     speed_factor=264.0,
     note="Best quality/speed tradeoff currently exposed through OpenRouter; ZDR-eligible (Azure).",
+    capabilities=ModelCapabilities(language_hints=1),
+    media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
     usd_per_1000min=6.0,
 )
@@ -118,6 +175,8 @@ OPENROUTER_VOXTRAL = ModelCandidate(
     speed="~74x",
     speed_factor=74.0,
     note="Best cost/quality when reachable; sole Mistral endpoint is NOT ZDR-eligible, so ZDR workspaces fall through to the next candidate.",
+    capabilities=ModelCapabilities(language_hints=1),
+    media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=False,
     usd_per_1000min=3.0,
 )
@@ -131,6 +190,8 @@ OPENROUTER_PARAKEET = ModelCandidate(
     speed="~964x",
     speed_factor=964.0,
     note="Fastest OpenRouter-accessible option in the benchmark set; ZDR-eligible (Together).",
+    capabilities=ModelCapabilities(language_hints=1),
+    media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
     usd_per_1000min=1.5,
 )
@@ -144,6 +205,8 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
     speed="~133x benchmark; provider page says up to 216x",
     speed_factor=133.0,
     note="Cheapest broadly usable OpenRouter option in this snapshot; ZDR-eligible (Groq).",
+    capabilities=ModelCapabilities(language_hints=1),
+    media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
     usd_per_1000min=0.67,
 )
@@ -230,6 +293,26 @@ def _unique_preset_candidates() -> list[ModelCandidate]:
     return sorted(seen.values(), key=lambda c: (_wer_value(c.aa_wer), c.model))
 
 
+def _capability_tags(candidate: ModelCandidate) -> str:
+    capabilities = candidate.capabilities
+    tags: list[str] = []
+    if capabilities.prompt:
+        tags.append("prompt")
+    if capabilities.keywords:
+        tags.append("keywords")
+    if capabilities.language_hints is None:
+        tags.append("languages")
+    elif capabilities.language_hints:
+        tags.append("language")
+    if capabilities.formatting_prompt:
+        tags.append("format")
+    if capabilities.timestamps:
+        tags.append("timestamps")
+    if capabilities.diarization:
+        tags.append("diarize")
+    return ",".join(tags) or "plain"
+
+
 def _render_table(headers: list[str], rows: list[list[str]], indent: str = "  ") -> list[str]:
     widths = [len(h) for h in headers]
     for row in rows:
@@ -259,7 +342,7 @@ def format_presets() -> str:
     lines.append("")
 
     roles = _model_preset_roles()
-    headers = ["MODEL", "BACKEND", "WER", "SPEED", "PRICE", "ZDR", "PRESETS"]
+    headers = ["MODEL", "BACKEND", "WER", "SPEED", "PRICE", "ZDR", "FEATURES", "PRESETS"]
     rows: list[list[str]] = []
     for candidate in _unique_preset_candidates():
         speed = f"{candidate.speed_factor:g}x" if candidate.speed_factor else "—"
@@ -273,6 +356,7 @@ def format_presets() -> str:
                 speed,
                 price,
                 zdr,
+                _capability_tags(candidate),
                 " ".join(roles.get(candidate.model, [])),
             ]
         )
@@ -289,5 +373,6 @@ def format_presets() -> str:
     lines.append("  Auto provider, balanced quality   ai-transcribe URL")
     lines.append("  Force a provider within a preset  ai-transcribe --backend openai --preset best URL")
     lines.append("  Pick one exact model              ai-transcribe --model gpt-transcribe URL")
+    lines.append("  Context-aware transcript          ai-transcribe --prompt '…' --keyword TERM URL")
     lines.append("  Fastest reachable in a preset     ai-transcribe --preset best --sort speed URL")
     return "\n".join(lines)
