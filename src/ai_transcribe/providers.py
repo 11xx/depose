@@ -96,14 +96,16 @@ class OpenAITranscriber:
         audio_path: Path,
         model: str,
         response_kind: str,
-        language: str | None,
+        language: tuple[str, ...],
         prompt: str | None,
+        keywords: tuple[str, ...],
     ) -> ProviderResult:
         data = _openai_form_data(
             model=model,
             response_kind=response_kind,
             language=language,
             prompt=prompt,
+            keywords=keywords,
         )
 
         headers = {"Authorization": f"Bearer {self.api_key}"}
@@ -132,8 +134,9 @@ class OpenRouterTranscriber:
         audio_path: Path,
         model: str,
         response_kind: str,
-        language: str | None,
+        language: tuple[str, ...],
         prompt: str | None,
+        keywords: tuple[str, ...],
     ) -> ProviderResult:
         if response_kind != "json":
             raise TranscriptionError(
@@ -149,10 +152,12 @@ class OpenRouterTranscriber:
             },
             "temperature": 0,
         }
+        if len(language) > 1:
+            raise TranscriptionError("OpenRouter routes accept one --language hint")
         if language:
-            payload["language"] = language
-        if prompt and model.startswith("openai/"):
-            payload["provider"] = {"options": {"openai": {"prompt": prompt}}}
+            payload["language"] = language[0]
+        if prompt or keywords:
+            raise TranscriptionError("This OpenRouter route has no verified context-field contract")
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -177,8 +182,9 @@ def _openai_form_data(
     *,
     model: str,
     response_kind: str,
-    language: str | None,
+    language: tuple[str, ...],
     prompt: str | None,
+    keywords: tuple[str, ...],
 ) -> dict[str, Any]:
     data: dict[str, Any] = {
         "model": model,
@@ -199,13 +205,18 @@ def _openai_form_data(
     else:
         data["response_format"] = "json"
 
-    if language:
-        # GPT Transcribe replaced the legacy singular `language` field with
-        # the multipart `languages[]` field.
-        if model == "gpt-transcribe":
-            data["languages[]"] = [language]
-        else:
-            data["language"] = language
+    if model == "gpt-transcribe":
+        if language:
+            data["languages[]"] = list(language)
+        if keywords:
+            data["keywords[]"] = list(keywords)
+    else:
+        if len(language) > 1:
+            raise TranscriptionError(f"{model} accepts one --language hint")
+        if language:
+            data["language"] = language[0]
+        if keywords:
+            raise TranscriptionError(f"{model} does not accept --keyword")
     if prompt:
         data["prompt"] = prompt
     return data

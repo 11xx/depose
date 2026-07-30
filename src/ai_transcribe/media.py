@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .presets import MediaPolicy
+
 
 class MediaError(RuntimeError):
     pass
@@ -164,20 +166,11 @@ def download_audio(
     raise MediaError("yt-dlp completed but no audio file was produced")
 
 
-# Providers cap per-request audio input size (observed: MAI-Transcribe rejects
-# 20-minute native-bitrate chunks). Stream-copied chunks keep the source
-# bitrate, so the segment length shrinks as needed to stay under this budget
-# instead of transcoding to a lower bitrate.
-MAX_COPY_CHUNK_BYTES = 10 * 1024 * 1024
 MIN_CHUNK_SECONDS = 60
 
-# Audio codecs the backends' routers accept (OpenAI: flac/m4a/mp3/ogg/webm/...;
-# OpenRouter router: wav/mp3/flac/m4a/ogg/webm/aac), mapped to the chunk file
-# extension and ffmpeg segment format that carries them without re-encoding.
-# NOTE: OpenRouter's router accepting a container does not guarantee every model
-# behind it does — an Azure-backed model rejects m4a with a 422. That mismatch
-# is recovered per-chunk by transcode_chunk_to_safe rather than pruned here, so
-# the transcode-free fast path still applies to providers that do accept it.
+# ffmpeg segment/container pairs for audio codecs that can be copied without
+# re-encoding. Model policies decide which of these formats are valid for a
+# particular route or a shared fallback set.
 COPY_CHUNK_FORMATS: dict[str, tuple[str, str]] = {
     "opus": ("ogg", "ogg"),
     "vorbis": ("ogg", "ogg"),
@@ -185,45 +178,56 @@ COPY_CHUNK_FORMATS: dict[str, tuple[str, str]] = {
     "mp3": ("mp3", "mp3"),
     "flac": ("flac", "flac"),
 }
-
-
-# Universal re-encode target: mono 16 kHz Opus in an Ogg container. Every
-# backend and every provider behind them accepts it, so it doubles as both the
-# fallback for unknown source codecs and the recovery format when a provider
-# rejects a stream-copied container it nominally supports (see transcode_chunk_to_safe).
-SAFE_CHUNK_EXTENSION = "ogg"
-SAFE_CHUNK_CODEC_ARGS = ["-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k"]
 # Marker in a re-encoded chunk's filename so a single retry never loops.
 REENCODED_MARKER = ".reencoded"
 
 
-def chunk_codec_args(audio_path: Path) -> tuple[str, str, list[str]]:
-    """Return (extension, segment_format, codec ffmpeg args) for chunking.
+def common_media_policy(policies: tuple[MediaPolicy, ...]) -> MediaPolicy:
+    """Return a conservative policy accepted by every possible route."""
+    if not policies:
+        raise MediaError("No media policies were supplied")
+    copy_codecs = policies[0].copy_codecs
+    for policy in policies[1:]:
+        copy_codecs = copy_codecs & policy.copy_codecs
+    max_copy_chunk_bytes = min(policy.max_copy_chunk_bytes for policy in policies)
+    safe_policy = next(
+        (
+            policy
+            for policy in policies
+            if all(policy.safe_codec in other.copy_codecs for other in policies)
+        ),
+        None,
+    )
+    if safe_policy is None:
+        raise MediaError("Configured transcription routes have no common safe audio encoding")
+    return MediaPolicy(
+        copy_codecs=copy_codecs,
+        max_copy_chunk_bytes=max_copy_chunk_bytes,
+        safe_codec=safe_policy.safe_codec,
+        safe_extension=safe_policy.safe_extension,
+        safe_segment_format=safe_policy.safe_segment_format,
+        safe_codec_args=safe_policy.safe_codec_args,
+    )
 
-    Stream-copies whenever the source audio codec is accepted by the
-    transcription backends; otherwise transcodes once to mono 16 kHz Opus.
-    """
+
+def chunk_codec_args(audio_path: Path, policy: MediaPolicy) -> tuple[str, str, list[str]]:
+    """Return a route-compatible ffmpeg segment policy for an input file."""
     codec = _probe_audio_codec(audio_path)
-    copy_format = COPY_CHUNK_FORMATS.get(codec or "")
+    copy_format = COPY_CHUNK_FORMATS.get(codec or "") if codec in policy.copy_codecs else None
     if copy_format:
         extension, segment_format = copy_format
         return extension, segment_format, ["-c:a", "copy"]
-    return SAFE_CHUNK_EXTENSION, SAFE_CHUNK_EXTENSION, list(SAFE_CHUNK_CODEC_ARGS)
+    return policy.safe_extension, policy.safe_segment_format, list(policy.safe_codec_args)
 
 
 def is_reencoded_chunk(chunk_path: Path) -> bool:
     return REENCODED_MARKER in chunk_path.suffixes
 
 
-def transcode_chunk_to_safe(chunk_path: Path) -> Path:
-    """Re-encode a single chunk to the universal Opus/Ogg format, beside it.
-
-    Used to recover when a provider rejects a stream-copied chunk (HTTP 422)
-    even though OpenRouter's router accepts that container. Returns the new
-    chunk path; the ``.reencoded`` marker in the name stops a second retry.
-    """
+def transcode_chunk_to_safe(chunk_path: Path, policy: MediaPolicy) -> Path:
+    """Re-encode one rejected chunk to the selected route's safe encoding."""
     require_command("ffmpeg")
-    dest = chunk_path.with_suffix(f"{REENCODED_MARKER}.{SAFE_CHUNK_EXTENSION}")
+    dest = chunk_path.with_suffix(f"{REENCODED_MARKER}.{policy.safe_extension}")
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -233,7 +237,7 @@ def transcode_chunk_to_safe(chunk_path: Path) -> Path:
         "-i",
         str(chunk_path),
         "-vn",
-        *SAFE_CHUNK_CODEC_ARGS,
+        *policy.safe_codec_args,
         str(dest),
     ]
     _run(cmd)
@@ -242,11 +246,16 @@ def transcode_chunk_to_safe(chunk_path: Path) -> Path:
     return dest
 
 
-def effective_copy_chunk_seconds(size_bytes: int, duration: float | None, requested_seconds: int) -> int:
+def effective_copy_chunk_seconds(
+    size_bytes: int,
+    duration: float | None,
+    requested_seconds: int,
+    max_copy_chunk_bytes: int,
+) -> int:
     if not duration or duration <= 0 or size_bytes <= 0:
         return requested_seconds
     bytes_per_second = size_bytes / duration
-    max_seconds = int(MAX_COPY_CHUNK_BYTES / bytes_per_second)
+    max_seconds = int(max_copy_chunk_bytes / bytes_per_second)
     if max_seconds >= requested_seconds:
         return requested_seconds
     return max(MIN_CHUNK_SECONDS, max_seconds)
@@ -257,16 +266,18 @@ def make_chunks(
     chunks_dir: Path,
     chunk_seconds: int,
     force: bool,
+    policy: MediaPolicy,
 ) -> tuple[list[Path], int]:
     require_command("ffmpeg")
     chunks_dir.mkdir(parents=True, exist_ok=True)
 
-    extension, segment_format, codec_args = chunk_codec_args(audio_path)
+    extension, segment_format, codec_args = chunk_codec_args(audio_path, policy)
     if codec_args == ["-c:a", "copy"]:
         chunk_seconds = effective_copy_chunk_seconds(
             audio_path.stat().st_size,
             _probe_duration(audio_path),
             chunk_seconds,
+            policy.max_copy_chunk_bytes,
         )
 
     existing = sorted(chunks_dir.glob("chunk_*.*"))

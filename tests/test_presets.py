@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from ai_transcribe.presets import (
     PRESETS,
+    SPECIAL_CANDIDATES,
     _model_preset_roles,
     _unique_preset_candidates,
     _wer_value,
@@ -35,13 +36,23 @@ def test_unique_candidates_sorted_best_wer_first_without_duplicates() -> None:
 
 def test_format_presets_shows_scannable_table_and_force_provider_usage() -> None:
     text = format_presets()
-    assert "MODELS" in text and "PRESETS" in text and "USAGE" in text
+    assert "MODELS" in text and "PRESETS" in text and "FEATURES" in text and "USAGE" in text
     # The models table exposes a comparable price and every preset model.
     assert "$6.00" in text and "$0.67" in text
     for candidate in _unique_preset_candidates():
         assert candidate.model in text
     # The two-flag "force a provider at a tier" affordance is surfaced.
     assert "--backend openai --preset best" in text
+
+
+def test_every_builtin_model_declares_capabilities_and_media_policy() -> None:
+    candidates = [candidate for preset in PRESETS.values() for candidate in preset.candidates]
+    candidates.extend(SPECIAL_CANDIDATES.values())
+
+    for candidate in candidates:
+        assert candidate.capabilities is not None
+        assert candidate.media_policy.max_copy_chunk_bytes > 0
+        assert candidate.media_policy.safe_codec in candidate.media_policy.copy_codecs
 
 
 def test_every_preset_model_has_a_comparable_price() -> None:

@@ -12,6 +12,8 @@ from ai_transcribe.cli import (
     _response_kind,
     _run,
     _run_accuracy_pass_with_fallback,
+    _run_provider_pass,
+    _run_config,
     _select_route,
     _select_routes,
     _select_timestamp_route,
@@ -19,7 +21,7 @@ from ai_transcribe.cli import (
     _timestamp_track,
     _validate_transcription_args,
 )
-from ai_transcribe.presets import OPENROUTER_MAI, OPENROUTER_VOXTRAL
+from ai_transcribe.presets import OPENAI_GPT4O, OPENAI_GPT_TRANSCRIBE, OPENAI_WHISPER_1, OPENROUTER_MAI, OPENROUTER_VOXTRAL
 from ai_transcribe.providers import (
     ModelUnavailableError,
     ProviderResult,
@@ -43,6 +45,7 @@ def _args(**overrides: object) -> argparse.Namespace:
         "check_auth": False,
         "list_presets": False,
         "prompt": None,
+        "keyword": [],
         "language": None,
         "output_dir": None,
         "chunk_seconds": 1200,
@@ -112,6 +115,39 @@ def test_best_uses_gpt_transcribe_with_only_openai(monkeypatch: pytest.MonkeyPat
     assert route.model == "gpt-transcribe"
 
 
+def test_contextual_requests_filter_to_gpt_transcribe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-openai")
+
+    prompt_route = _select_route(_args(prompt="A call about account AC-42"), "json")
+    keyword_route = _select_route(_args(keyword=["AC-42"]), "json")
+    multilingual_route = _select_route(_args(language=["en", "fr"]), "json")
+
+    assert prompt_route.model == OPENAI_GPT_TRANSCRIBE.model
+    assert keyword_route.model == OPENAI_GPT_TRANSCRIBE.model
+    assert multilingual_route.model == OPENAI_GPT_TRANSCRIBE.model
+
+
+def test_explicit_builtin_model_keeps_declared_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-openai")
+
+    route = _select_route(
+        _args(model=OPENAI_GPT_TRANSCRIBE.model, keyword=["AC-42"], language=["en", "fr"]),
+        "json",
+    )
+
+    assert route.model == OPENAI_GPT_TRANSCRIBE.model
+
+
+def test_explicit_legacy_model_rejects_unsupported_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-openai")
+
+    with pytest.raises(TranscriptionError, match="gpt-4o-transcribe does not support --keyword"):
+        _select_route(_args(model=OPENAI_GPT4O.model, keyword=["AC-42"]), "json")
+    with pytest.raises(TranscriptionError, match="gpt-4o-transcribe does not support --language"):
+        _select_route(_args(model=OPENAI_GPT4O.model, language=["en", "fr"]), "json")
+
+
 def test_fast_preset_selects_fast_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
     route = _select_route(_args(preset="fast"), "json")
@@ -157,6 +193,27 @@ def test_sort_speed_reorders_preset_by_benchmark_speed(monkeypatch: pytest.Monke
     assert routes[0].reason.startswith("sort=speed; ")
 
 
+def test_run_config_preserves_legacy_language_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _run_config(
+        _args(language=["en", "fr"], keyword=["AC-42"]),
+        _route_for(OPENAI_GPT_TRANSCRIBE),
+        "json",
+    )
+
+    assert config["language"] == "en"
+    assert config["languages"] == ["en", "fr"]
+    assert config["keywords"] == ["AC-42"]
+
+
+def test_parse_args_collects_repeated_context_hints(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_transcribe.cli import _parse_args
+
+    args = _parse_args(["--check-auth", "--language", "en", "--language", "fr", "--keyword", "AC-42", "--keyword", "pi"])
+
+    assert args.language == ["en", "fr"]
+    assert args.keyword == ["AC-42", "pi"]
+
+
 def test_sort_env_var_sets_default(monkeypatch: pytest.MonkeyPatch) -> None:
     from ai_transcribe.cli import _parse_args
 
@@ -189,7 +246,7 @@ class _FakeProvider:
         self.outcomes = outcomes
         self.calls: list[str] = []
 
-    def transcribe(self, chunk, *, model, response_kind, language, prompt) -> ProviderResult:
+    def transcribe(self, chunk, *, model, response_kind, language, prompt, keywords) -> ProviderResult:
         self.calls.append(model)
         outcome = self.outcomes[model]
         if isinstance(outcome, Exception):
@@ -208,6 +265,32 @@ def _fallback_run(monkeypatch: pytest.MonkeyPatch, tmp_path, provider: _FakeProv
         args=_args(),
         duration=10,
     )
+
+
+def test_timestamp_pass_does_not_inherit_accuracy_context(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    class CapturingProvider:
+        calls: list[tuple[tuple[str, ...], str | None, tuple[str, ...]]] = []
+
+        def transcribe(self, chunk, *, model, response_kind, language, prompt, keywords) -> ProviderResult:
+            self.calls.append((language, prompt, keywords))
+            return ProviderResult(text="timed", segments=[], words=[], usage=None, raw={})
+
+    provider = CapturingProvider()
+    monkeypatch.setattr("ai_transcribe.cli.client_for_backend", lambda backend, api_key: provider)
+    chunk = tmp_path / "chunk_0000.m4a"
+    chunk.write_bytes(b"audio")
+
+    _run_provider_pass(
+        route=_route_for(OPENAI_WHISPER_1),
+        kind="timestamps",
+        response_kind="verbose_segment",
+        chunks=[chunk],
+        args=_args(language=["en"], prompt="format this", keyword=["AC-42"]),
+        duration=1,
+        use_context=False,
+    )
+
+    assert provider.calls == [((), None, ())]
 
 
 def test_fallback_moves_to_next_candidate_when_model_unavailable(
@@ -267,7 +350,7 @@ class _FormatFakeProvider:
         self.text = text
         self.seen: list[str] = []
 
-    def transcribe(self, chunk, *, model, response_kind, language, prompt) -> ProviderResult:
+    def transcribe(self, chunk, *, model, response_kind, language, prompt, keywords) -> ProviderResult:
         self.seen.append(chunk.name)
         if chunk.suffix != ".ogg":
             raise UnsupportedMediaError("OpenRouter transcription failed: HTTP 422: Provider returned 422")
@@ -283,8 +366,8 @@ def test_provider_422_reencodes_chunk_and_retries_same_model(
     chunk = tmp_path / "chunk_0000.m4a"
     chunk.write_bytes(b"aac")
 
-    def fake_transcode(path):
-        safe = path.with_suffix(".reencoded.ogg")
+    def fake_transcode(path, policy):
+        safe = path.with_suffix(f".reencoded.{policy.safe_extension}")
         safe.write_bytes(b"opus")
         return safe
 
@@ -295,8 +378,9 @@ def test_provider_422_reencodes_chunk_and_retries_same_model(
         chunk,
         route=_route_for(OPENROUTER_MAI),
         response_kind="json",
-        language=None,
+        language=(),
         prompt=None,
+        keywords=(),
     )
 
     assert result.text == "recovered"
@@ -310,13 +394,13 @@ def test_provider_422_on_already_reencoded_chunk_reraises(
 
     # A provider that rejects everything, even the re-encoded chunk.
     class _AlwaysReject:
-        def transcribe(self, chunk, *, model, response_kind, language, prompt):
+        def transcribe(self, chunk, *, model, response_kind, language, prompt, keywords):
             raise UnsupportedMediaError("HTTP 422: Provider returned 422")
 
     chunk = tmp_path / "chunk_0000.reencoded.ogg"
     chunk.write_bytes(b"opus")
 
-    def fail_if_called(path):  # pragma: no cover - must not run
+    def fail_if_called(path, policy):  # pragma: no cover - must not run
         raise AssertionError("should not re-encode an already re-encoded chunk")
 
     monkeypatch.setattr("ai_transcribe.cli.transcode_chunk_to_safe", fail_if_called)
@@ -327,8 +411,9 @@ def test_provider_422_on_already_reencoded_chunk_reraises(
             chunk,
             route=_route_for(OPENROUTER_MAI),
             response_kind="json",
-            language=None,
+            language=(),
             prompt=None,
+            keywords=(),
         )
 
 

@@ -66,10 +66,13 @@ model table and rationale.
 
 `--sort speed` reorders the preset's candidates by benchmark speed factor
 (fastest first) instead of the curated cost/quality order; set
-`AI_TRANSCRIBE_SORT=speed` to make it the default. Audio is downloaded in its
-native codec and chunked with ffmpeg stream copy (no transcoding) whenever the
-providers accept the format, shortening chunks as needed to keep uploads under
-the provider size budget.
+`AI_TRANSCRIBE_SORT=speed` to make it the default. A prompt, keyword, or
+multilingual request filters preset candidates to models with a verified request
+contract, so the command does not silently discard those hints. Audio policy is
+also route-aware: OpenAI-only routes use documented MP4/AAC recovery and the
+25 MiB upload limit, while OpenRouter-only routes retain a conservative 10 MiB
+stream-copy cap and the observed one-time Opus/Ogg recovery retry. A mixed
+fallback set uses a common encoding and its strictest size cap.
 
 Check credential lookup without touching YouTube or calling a paid API:
 
@@ -91,6 +94,8 @@ uv run ai-transcribe --backend openai --preset balanced URL
 uv run ai-transcribe --backend openrouter --preset cheap URL
 uv run ai-transcribe --preset cheap URL
 uv run ai-transcribe --preset fast URL
+uv run ai-transcribe --preset best --prompt 'Customer-support call about account AC-42' --keyword AC-42 URL
+uv run ai-transcribe --preset best --language en --language fr URL
 uv run ai-transcribe --timestamps segment URL
 uv run ai-transcribe --timestamps word URL
 uv run ai-transcribe --diarize URL
@@ -113,12 +118,20 @@ Use these as starting points for direct CLI usage:
   `ai-transcribe --backend openrouter --preset cheap URL`
 - OpenRouter-only quality baseline:
   `ai-transcribe --backend openrouter --preset best URL`
+- Domain vocabulary, code-switching, or prompt-guided formatting:
+  `ai-transcribe --backend openai --preset best --prompt '…' --keyword TERM --language en --language fr URL`
 
 OpenAI `--preset best` now selects `gpt-transcribe`. The older
 `gpt-4o-transcribe` remains a fallback and can finish a 20-minute chunk while
 hitting its `2048` output-token ceiling, producing a truncated transcript. When
 selecting that fallback explicitly, use shorter chunks such as
 `--chunk-seconds 300`.
+
+`--prompt` selects only verified prompt-capable candidates. `--keyword` and
+repeated `--language` select GPT Transcribe, whose API accepts literal keyword
+biases and multiple expected languages. A plain `--language` hint can still use
+single-language OpenRouter routes, but this does not imply that their provider
+honors context or formatting instructions.
 
 The `fast` preset is worth re-testing in your environment, but in the current
 benchmark it was not faster than the cheap OpenRouter route and produced weaker
@@ -160,10 +173,11 @@ sentence-level timestamps. Lower `--chunk-seconds` for coarser navigation points
 Use `--timestamps segment` or `--timestamps word` when timestamp precision
 matters. Those modes keep the selected accuracy preset and add an OpenAI
 `whisper-1` timestamp pass because Whisper can return provider segment/word
-timestamps. The canonical transcript keeps the accuracy-pass text and
-deterministically aligns it to the timestamp pass; no LLM rewriting is used.
-Use `--diarize` when speaker labels matter; diarization is currently separate
-from the extra timestamp pass modes.
+timestamps. The extra pass intentionally does not inherit the accuracy pass's
+prompt, keywords, or language hints; the canonical transcript keeps the
+accuracy-pass text and deterministically aligns it to the timestamp pass. No
+LLM rewriting is used. Use `--diarize` when speaker labels matter; diarization
+is currently separate from the extra timestamp pass modes.
 
 ## API Keys
 
