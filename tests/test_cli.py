@@ -13,6 +13,7 @@ from ai_transcribe.cli import (
     _run,
     _run_accuracy_pass_with_fallback,
     _run_provider_pass,
+    _run_config,
     _select_route,
     _select_routes,
     _select_timestamp_route,
@@ -127,6 +128,17 @@ def test_contextual_requests_filter_to_gpt_transcribe(monkeypatch: pytest.Monkey
     assert multilingual_route.model == OPENAI_GPT_TRANSCRIBE.model
 
 
+def test_explicit_builtin_model_keeps_declared_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-openai")
+
+    route = _select_route(
+        _args(model=OPENAI_GPT_TRANSCRIBE.model, keyword=["AC-42"], language=["en", "fr"]),
+        "json",
+    )
+
+    assert route.model == OPENAI_GPT_TRANSCRIBE.model
+
+
 def test_explicit_legacy_model_rejects_unsupported_context(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-openai")
 
@@ -179,6 +191,18 @@ def test_sort_speed_reorders_preset_by_benchmark_speed(monkeypatch: pytest.Monke
         "gpt-4o-transcribe",
     ]
     assert routes[0].reason.startswith("sort=speed; ")
+
+
+def test_run_config_preserves_legacy_language_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _run_config(
+        _args(language=["en", "fr"], keyword=["AC-42"]),
+        _route_for(OPENAI_GPT_TRANSCRIBE),
+        "json",
+    )
+
+    assert config["language"] == "en"
+    assert config["languages"] == ["en", "fr"]
+    assert config["keywords"] == ["AC-42"]
 
 
 def test_parse_args_collects_repeated_context_hints(monkeypatch: pytest.MonkeyPatch) -> None:

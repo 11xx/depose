@@ -121,12 +121,13 @@ mechanism; revisit if OpenRouter grows multi-provider STT routing.
 
 ## Media Pipeline
 
-yt-dlp downloads bestaudio in its native codec (`-x` without `--audio-format`,
-so no re-encode), and ffmpeg segments it with `-c:a copy` when the codec is one
-both backends accept (opus/vorbis → `.ogg`, aac → `.m4a`, mp3, flac). Only
-unsupported codecs (for example PCM from local video files) are transcoded,
-once, to mono 16 kHz 32 kbps Opus. This removes the double transcode that
-previously dominated wall-clock time on long videos.
+yt-dlp downloads bestaudio in its native codec (`-x` without `--audio-format`).
+ffmpeg stream-copies only codecs accepted by every possible route: OpenRouter-
+only routes can retain Opus, Vorbis, AAC, MP3, or FLAC, while a direct OpenAI
+route restricts copying to AAC and MP3. Other inputs are encoded once to the
+selected common recovery format: Opus/Ogg for OpenRouter-only work, MP4/AAC
+when a direct OpenAI route might receive the chunk. This avoids both needless
+transcodes and container leakage across fallback routes.
 
 Because stream copy keeps the source bitrate, a 20-minute chunk of ~150 kbps
 YouTube Opus can exceed an upstream provider's input limit. The chunker selects

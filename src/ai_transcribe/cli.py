@@ -46,6 +46,7 @@ from .presets import (
     OPENAI_MEDIA_POLICY,
     OPENROUTER_MEDIA_POLICY,
     SPECIAL_CANDIDATES,
+    builtin_candidate,
     format_presets,
     get_preset,
     preset_names,
@@ -354,7 +355,8 @@ def _run_config(args: argparse.Namespace, route: SelectedRoute, response_kind: s
         "timestamps": args.timestamps,
         "diarize": args.diarize,
         "response_kind": response_kind,
-        "language": list(_language_hints(args)),
+        "language": _language_hints(args)[0] if _language_hints(args) else None,
+        "languages": list(_language_hints(args)),
         "keywords": list(getattr(args, "keyword", ()) or ()),
         "prompt": args.prompt,
         "chunk_seconds": args.chunk_seconds,
@@ -597,6 +599,9 @@ def _route_for_candidate(args: argparse.Namespace, candidate: ModelCandidate, pr
 
 
 def _candidate_for_explicit_model(args: argparse.Namespace) -> ModelCandidate:
+    known = builtin_candidate(args.model)
+    if known:
+        return known
     backend = args.backend
     if backend == "auto":
         backend = "openrouter" if "/" in args.model else "openai"

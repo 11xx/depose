@@ -266,6 +266,13 @@ def preset_names() -> tuple[str, ...]:
     return tuple(PRESETS)
 
 
+def builtin_candidate(model: str) -> ModelCandidate | None:
+    for candidate in (*_unique_preset_candidates(), *SPECIAL_CANDIDATES.values()):
+        if candidate.model == model:
+            return candidate
+    return None
+
+
 def get_preset(name: str) -> Preset:
     return PRESETS[name]
 
