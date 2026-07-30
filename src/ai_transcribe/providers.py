@@ -200,7 +200,12 @@ def _openai_form_data(
         data["response_format"] = "json"
 
     if language:
-        data["language"] = language
+        # GPT Transcribe replaced the legacy singular `language` field with
+        # the multipart `languages[]` field.
+        if model == "gpt-transcribe":
+            data["languages[]"] = [language]
+        else:
+            data["language"] = language
     if prompt:
         data["prompt"] = prompt
     return data

@@ -18,6 +18,8 @@ def test_wer_value_parses_leading_percentage() -> None:
 def test_model_preset_roles_records_rank_per_preset() -> None:
     roles = _model_preset_roles()
     assert "best·1" in roles["microsoft/mai-transcribe-1.5"]
+    assert "best·2" in roles["gpt-transcribe"]
+    assert "balanced·3" in roles["gpt-transcribe"]
     assert "balanced·1" in roles["mistralai/voxtral-mini-transcribe"]
 
 
@@ -26,6 +28,7 @@ def test_unique_candidates_sorted_best_wer_first_without_duplicates() -> None:
     models = [c.model for c in candidates]
     assert len(models) == len(set(models))  # each model listed once
     assert models[0] == "microsoft/mai-transcribe-1.5"  # lowest WER
+    assert models.index("gpt-transcribe") < models.index("mistralai/voxtral-mini-transcribe")
     wers = [_wer_value(c.aa_wer) for c in candidates]
     assert wers == sorted(wers)
 

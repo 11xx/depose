@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 
 
-PRESET_SNAPSHOT_DATE = "2026-07-10"
+PRESET_SNAPSHOT_DATE = "2026-07-30"
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,18 @@ class Preset:
     summary: str
     candidates: tuple[ModelCandidate, ...]
 
+
+OPENAI_GPT_TRANSCRIBE = ModelCandidate(
+    backend="openai",
+    model="gpt-transcribe",
+    label="OpenAI GPT Transcribe",
+    price="$0.0045/min; $4.50/1000 min",
+    aa_wer="3.31%",
+    speed="~33x",
+    speed_factor=33.3,
+    note="High-accuracy OpenAI direct transcription with context, keyword, and language hints.",
+    usd_per_1000min=4.5,
+)
 
 OPENAI_GPT4O_MINI = ModelCandidate(
     backend="openai",
@@ -144,6 +156,7 @@ PRESETS: dict[str, Preset] = {
         candidates=(
             OPENROUTER_VOXTRAL,
             OPENROUTER_MAI,
+            OPENAI_GPT_TRANSCRIBE,
             OPENAI_GPT4O_MINI,
             OPENAI_GPT4O,
         ),
@@ -153,6 +166,7 @@ PRESETS: dict[str, Preset] = {
         summary="Best plain transcript quality available to configured providers.",
         candidates=(
             OPENROUTER_MAI,
+            OPENAI_GPT_TRANSCRIBE,
             OPENAI_GPT4O,
             OPENROUTER_VOXTRAL,
             OPENAI_GPT4O_MINI,
@@ -274,6 +288,6 @@ def format_presets() -> str:
     lines.append("USAGE")
     lines.append("  Auto provider, balanced quality   ai-transcribe URL")
     lines.append("  Force a provider within a preset  ai-transcribe --backend openai --preset best URL")
-    lines.append("  Pick one exact model              ai-transcribe --model gpt-4o-transcribe URL")
+    lines.append("  Pick one exact model              ai-transcribe --model gpt-transcribe URL")
     lines.append("  Fastest reachable in a preset     ai-transcribe --preset best --sort speed URL")
     return "\n".join(lines)

@@ -97,7 +97,7 @@ def test_best_prefers_openrouter_mai_when_available(monkeypatch: pytest.MonkeyPa
     assert route.model == "microsoft/mai-transcribe-1.5"
 
 
-def test_best_falls_back_to_openai(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_best_uses_gpt_transcribe_with_only_openai(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     authinfo = tmp_path / ".authinfo"
     authinfo.write_text("", encoding="utf-8")
     authinfo.chmod(0o600)
@@ -109,7 +109,7 @@ def test_best_falls_back_to_openai(monkeypatch: pytest.MonkeyPatch, tmp_path) ->
     route = _select_route(_args(preset="best", authinfo=authinfo), "json")
 
     assert route.backend == "openai"
-    assert route.model == "gpt-4o-transcribe"
+    assert route.model == "gpt-transcribe"
 
 
 def test_fast_preset_selects_fast_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,6 +136,7 @@ def test_balanced_routes_keep_all_configured_candidates(monkeypatch: pytest.Monk
     assert [route.model for route in routes] == [
         "mistralai/voxtral-mini-transcribe",
         "microsoft/mai-transcribe-1.5",
+        "gpt-transcribe",
         "gpt-4o-mini-transcribe-2025-12-15",
         "gpt-4o-transcribe",
     ]
@@ -150,6 +151,7 @@ def test_sort_speed_reorders_preset_by_benchmark_speed(monkeypatch: pytest.Monke
         "microsoft/mai-transcribe-1.5",
         "mistralai/voxtral-mini-transcribe",
         "gpt-4o-mini-transcribe-2025-12-15",
+        "gpt-transcribe",
         "gpt-4o-transcribe",
     ]
     assert routes[0].reason.startswith("sort=speed; ")

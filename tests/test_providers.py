@@ -69,6 +69,18 @@ def test_openai_form_data_uses_mapping_for_multipart_fields() -> None:
     }
 
 
+def test_gpt_transcribe_uses_its_languages_field() -> None:
+    data = _openai_form_data(
+        model="gpt-transcribe",
+        response_kind="json",
+        language="en",
+        prompt=None,
+    )
+
+    assert data["languages[]"] == ["en"]
+    assert "language" not in data
+
+
 def test_openai_form_data_keeps_duplicate_timestamp_granularities() -> None:
     data = _openai_form_data(
         model="whisper-1",

@@ -1,6 +1,6 @@
 # STT Presets Snapshot
 
-Snapshot date: 2026-07-10
+Snapshot date: 2026-07-30
 
 This document explains the built-in `ai-transcribe` preset choices as of this
 date. Speech-to-text pricing, routing, and benchmark results change often; treat
@@ -22,8 +22,8 @@ OpenRouter with strictly better quality and speed at a still-small absolute
 cost, before falling back to the best economical OpenAI direct model.
 
 `best` optimizes plain transcript quality. It prefers Microsoft
-MAI-Transcribe 1.5 through OpenRouter, then falls back to OpenAI
-`gpt-4o-transcribe`.
+MAI-Transcribe 1.5 through OpenRouter, then uses OpenAI `gpt-transcribe`.
+The older `gpt-4o-transcribe` remains a fallback.
 
 `cheap` optimizes cost while keeping general-purpose transcript quality in a
 usable range. It prefers OpenRouter-hosted Whisper Large V3 Turbo.
@@ -42,8 +42,8 @@ Use explicit backends when you care about predictable behavior:
 
 | Use case | Recommended command shape | Notes |
 |---|---|---|
-| Final/high-accuracy transcript | `ai-transcribe --backend openai --preset best --chunk-seconds 300 URL` | Best current quality result. Shorter chunks avoid long-chunk output truncation. |
-| Everyday quality/speed | `ai-transcribe --backend openai --preset balanced URL` | Complete and high quality with better runtime than OpenAI best on shorter chunks. |
+| Final/high-accuracy transcript | `ai-transcribe --backend openai --preset best URL` | Uses GPT Transcribe, the strongest available OpenAI direct candidate. |
+| Everyday quality/speed | `ai-transcribe --backend openai --preset balanced URL` | Also uses GPT Transcribe when OpenAI is the selected provider. |
 | Cheap bulk context | `ai-transcribe --backend openrouter --preset cheap URL` | Strong speed/cost tradeoff for rough LLM context. |
 | OpenRouter-only quality baseline | `ai-transcribe --backend openrouter --preset best URL` | Useful when you want OpenRouter routing and explicit cost estimates. |
 
@@ -73,10 +73,11 @@ LLM cleanup is intentionally outside this command.
 
 OpenAI `gpt-4o-transcribe` needs special care on longer chunks. Benchmark runs
 showed successful responses with `output_tokens` exactly `2048`, accompanied by
-visibly truncated transcript text. For final `--backend openai --preset best`
-outputs, prefer `--chunk-seconds 300` and inspect `usage.json` for any chunk
-that reports `"output_tokens": 2048`. If you see that value, rerun with shorter
-chunks before using the transcript as final context.
+visibly truncated transcript text. It is now only a fallback behind
+`gpt-transcribe`; when selecting it explicitly, prefer `--chunk-seconds 300`
+and inspect `usage.json` for any chunk that reports `"output_tokens": 2048`.
+If you see that value, rerun with shorter chunks before using the transcript as
+final context.
 
 ## OpenRouter ZDR and Data Policies
 
@@ -142,7 +143,6 @@ ai-transcribe --preset best URL
 ai-transcribe --preset cheap URL
 ai-transcribe --preset fast URL
 ai-transcribe --backend openai --preset balanced URL
-ai-transcribe --backend openai --preset best --chunk-seconds 300 URL
 ai-transcribe --backend openai --preset best URL
 ai-transcribe --backend openrouter --preset best URL
 ```
@@ -162,11 +162,12 @@ audio seconds transcribed per wall-clock second. Higher is better.
 | Model | Route | Price snapshot | AA-WER | Speed | ZDR | Preset role |
 |---|---|---:|---:|---:|---|---|
 | `microsoft/mai-transcribe-1.5` | OpenRouter | `$0.36/hour`, `$6/1000 min` | `2.4%` | `~264x` | yes (Azure) | First choice for `best`, second for `balanced` and `fast` |
+| `gpt-transcribe` | OpenAI direct | `$0.0045/min`, `$4.50/1000 min` | `3.31%` | `~33x` | n/a | Second choice for `best`, third for `balanced`; supports context, keyword, and language hints |
 | `mistralai/voxtral-mini-transcribe` | OpenRouter | `$0.003/min` on OpenRouter; `$2/1000 min` on AA | `3.5%` | `~74x` | no | First choice for `balanced` |
 | `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | `$0.0015/min`, `$1.50/1000 min` | `~4.5%` | `~964x` | yes (Together) | First choice for `fast`, second for `cheap` |
 | `openai/whisper-large-v3-turbo` | OpenRouter | `$0.04/hour`, `~$0.67/1000 min` | `~4.6%` | `~133x` benchmark, provider says up to `216x` | yes (Groq) | First choice for `cheap` |
-| `gpt-4o-transcribe` | OpenAI direct | `$2.50/$10 per 1M input/output tokens`; AA estimates `$6/1000 min` | `4.0%` | `~32x` | n/a | OpenAI fallback for `best` |
-| `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | `$1.25/$5 per 1M input/output tokens`; AA estimates `$3/1000 min` | `4.5%` | `~48x` | n/a | OpenAI fallback for `balanced`, `cheap`, and `fast` |
+| `gpt-4o-transcribe` | OpenAI direct | `$2.50/$10 per 1M input/output tokens`; AA estimates `$6/1000 min` | `4.0%` | `~32x` | n/a | Fallback after GPT Transcribe for `best` |
+| `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | `$1.25/$5 per 1M input/output tokens`; AA estimates `$3/1000 min` | `4.5%` | `~48x` | n/a | OpenAI fallback after GPT Transcribe for `balanced`, `cheap`, and `fast` |
 | `whisper-1` | OpenAI direct | `$0.006/min`, `$6/1000 min` | not preferred for quality | medium | n/a | Added by `--timestamps segment` and `--timestamps word` |
 | `gpt-4o-transcribe-diarize` | OpenAI direct | `$2.50/$10 per 1M input/output tokens` | 4o family | medium | n/a | Forced by `--diarize` |
 
@@ -191,6 +192,7 @@ English-weighted index — unusable for these presets despite the price.
   `https://openrouter.ai/openai/gpt-4o-transcribe`
   `https://openrouter.ai/openai/gpt-4o-mini-transcribe`
 - OpenAI model pages:
+  `https://developers.openai.com/api/docs/models/gpt-transcribe`
   `https://developers.openai.com/api/docs/models/gpt-4o-transcribe`
   `https://developers.openai.com/api/docs/models/gpt-4o-mini-transcribe`
   `https://developers.openai.com/api/docs/models/whisper-1`

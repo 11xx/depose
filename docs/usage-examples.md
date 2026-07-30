@@ -62,7 +62,7 @@ Recommended direct choices:
 
 ```bash
 # Final/high-accuracy transcript.
-ai-transcribe --backend openai --preset best --chunk-seconds 300 URL
+ai-transcribe --backend openai --preset best URL
 
 # Everyday quality/speed.
 ai-transcribe --backend openai --preset balanced URL
@@ -119,25 +119,21 @@ ai-transcribe --timestamps word URL
 For important material where quality is worth the extra cost:
 
 ```bash
-ai-transcribe --backend openai --preset best --chunk-seconds 300 --timestamps segment URL
+ai-transcribe --backend openai --preset best --timestamps segment URL
 ```
 
 ## Chunk Length Notes
 
 The default chunk size is 20 minutes. That is efficient for many providers, but
-it can be too large for OpenAI `gpt-4o-transcribe` on dense speech. Benchmark
-runs showed the API returning successful responses that hit exactly `2048`
-output tokens for a chunk, leaving the transcript truncated even though the
-command exited successfully.
+it can be too large for the legacy OpenAI `gpt-4o-transcribe` model on dense
+speech. Benchmark runs showed that model returning successful responses that
+hit exactly `2048` output tokens for a chunk, leaving the transcript truncated
+even though the command exited successfully. `--backend openai --preset best`
+now selects `gpt-transcribe`, so this warning applies only when the older model
+is selected explicitly or reached as a fallback.
 
-For final OpenAI `best` transcripts, prefer:
-
-```bash
-ai-transcribe --backend openai --preset best --chunk-seconds 300 URL
-```
-
-Use `usage.json` as a sanity check. If an OpenAI best run shows a chunk with
-`"output_tokens": 2048`, treat that transcript as suspect and rerun with a
+Use `usage.json` as a sanity check. If a `gpt-4o-transcribe` run shows a chunk
+with `"output_tokens": 2048`, treat that transcript as suspect and rerun with a
 shorter `--chunk-seconds` value.
 
 ## Output Files
@@ -176,7 +172,7 @@ Recommended ingestion patterns:
 ```text
 Summarization, Q&A, notes:
   transcript.md from --backend openai --preset balanced
-  or --backend openai --preset best --chunk-seconds 300
+  or --backend openai --preset best
 
 Timestamped citations or retrieval:
   transcript.md + segments.jsonl

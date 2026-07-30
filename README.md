@@ -61,7 +61,7 @@ The default backend is `auto` with the `balanced` preset. It chooses the first
 configured provider/model from the preset list, and falls back to the next
 candidate when the provider rejects the model for the account (for example
 OpenRouter workspaces with zero-data-retention enforcement). See
-[docs/stt-presets-2026-07-10.md](docs/stt-presets-2026-07-10.md) for the dated
+[docs/stt-presets-2026-07-30.md](docs/stt-presets-2026-07-30.md) for the dated
 model table and rationale.
 
 `--sort speed` reorders the preset's candidates by benchmark speed factor
@@ -86,7 +86,7 @@ Useful variants:
 
 ```bash
 uv run ai-transcribe --preset best URL
-uv run ai-transcribe --backend openai --preset best --chunk-seconds 300 URL
+uv run ai-transcribe --backend openai --preset best URL
 uv run ai-transcribe --backend openai --preset balanced URL
 uv run ai-transcribe --backend openrouter --preset cheap URL
 uv run ai-transcribe --preset cheap URL
@@ -106,7 +106,7 @@ uv run ai-transcribe --info-json '/path/to/video.info.json' '/path/to/video.m4a'
 Use these as starting points for direct CLI usage:
 
 - Final/high-accuracy transcript:
-  `ai-transcribe --backend openai --preset best --chunk-seconds 300 URL`
+  `ai-transcribe --backend openai --preset best URL`
 - Everyday quality/speed:
   `ai-transcribe --backend openai --preset balanced URL`
 - Cheap bulk context:
@@ -114,11 +114,11 @@ Use these as starting points for direct CLI usage:
 - OpenRouter-only quality baseline:
   `ai-transcribe --backend openrouter --preset best URL`
 
-Avoid using OpenAI `--preset best` with the default 20-minute chunks for
-medium/long content. In benchmark runs, `gpt-4o-transcribe` could finish
-successfully while hitting a `2048` output-token ceiling on a chunk, which
-produced a truncated transcript. Use shorter chunks, such as
-`--chunk-seconds 300`, for final transcripts.
+OpenAI `--preset best` now selects `gpt-transcribe`. The older
+`gpt-4o-transcribe` remains a fallback and can finish a 20-minute chunk while
+hitting its `2048` output-token ceiling, producing a truncated transcript. When
+selecting that fallback explicitly, use shorter chunks such as
+`--chunk-seconds 300`.
 
 The `fast` preset is worth re-testing in your environment, but in the current
 benchmark it was not faster than the cheap OpenRouter route and produced weaker
@@ -241,11 +241,12 @@ Common choices:
 
 ```bash
 ai-transcribe --timestamps segment URL
-ai-transcribe --backend openai --preset best --chunk-seconds 300 --timestamps segment URL
+ai-transcribe --backend openai --preset best --timestamps segment URL
 ai-transcribe --timestamps word URL
 ```
 
 Prefer `--timestamps segment` for general LLM context. Use `--preset best` only
-when quality is worth the extra cost, and use shorter chunks with OpenAI best to
-avoid long-chunk output truncation. Use `--timestamps word` only for precise
-quote or clip alignment.
+when quality is worth the extra cost. If selecting legacy OpenAI
+`gpt-4o-transcribe` explicitly, use shorter chunks to avoid its long-chunk
+output truncation. Use `--timestamps word` only for precise quote or clip
+alignment.
