@@ -300,7 +300,7 @@ def make_chunks(
 
     manifest = _chunk_manifest(audio_path, requested_chunk_seconds, chunk_seconds, policy)
     existing = _canonical_chunks(chunks_dir)
-    if existing and _read_chunk_manifest(chunks_dir) == manifest:
+    if existing and _chunk_cache_matches(existing, _read_chunk_manifest(chunks_dir), manifest):
         return existing, chunk_seconds
     if any(chunks_dir.iterdir()):
         shutil.rmtree(chunks_dir)
@@ -331,6 +331,7 @@ def make_chunks(
     chunks = _canonical_chunks(chunks_dir)
     if not chunks:
         raise MediaError("ffmpeg completed but no chunks were produced")
+    manifest["chunks"] = _chunk_inventory(chunks)
     (chunks_dir / CHUNK_MANIFEST).write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -377,6 +378,35 @@ def _read_chunk_manifest(chunks_dir: Path) -> dict[str, Any] | None:
         return json.loads((chunks_dir / CHUNK_MANIFEST).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _chunk_cache_matches(
+    chunks: list[Path],
+    stored_manifest: dict[str, Any] | None,
+    expected_manifest: dict[str, Any],
+) -> bool:
+    if not stored_manifest:
+        return False
+    if any(stored_manifest.get(key) != value for key, value in expected_manifest.items()):
+        return False
+    return stored_manifest.get("chunks") == _chunk_inventory(chunks)
+
+
+def _chunk_inventory(chunks: list[Path]) -> list[dict[str, Any]]:
+    inventory = []
+    for path in chunks:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        inventory.append(
+            {
+                "name": path.name,
+                "size": path.stat().st_size,
+                "sha256": digest.hexdigest(),
+            }
+        )
+    return inventory
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:

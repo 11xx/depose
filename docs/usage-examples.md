@@ -160,9 +160,10 @@ recovery is observed behavior, not a published MAI capability.
 
 Incomplete runs retain `.retry-media` under the output directory: downloaded
 audio for URL inputs, plus canonical chunks and route adaptations for every
-input. Re-running the same command reuses valid media. The source/policy manifest
-prevents plausible stale chunks from surviving an input or policy change. The
-cache is deleted after successful output unless `--keep-temp-media` is set;
+input. Re-running the same command reuses valid media. The manifest records the
+source, policy, and chunk inventory hashes, so changed, missing, or truncated
+chunks rebuild instead of silently omitting audio. The cache is deleted after
+successful output unless `--keep-temp-media` is set;
 `--force` discards it before a new attempt.
 
 Use `usage.json` as a sanity check. If a `gpt-4o-transcribe` run shows a chunk

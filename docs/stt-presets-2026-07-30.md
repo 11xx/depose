@@ -139,9 +139,10 @@ for that model; neither the cap nor recovery format is presented as a published
 MAI contract. `--chunk-seconds` remains the upper bound.
 
 Incomplete runs retain downloaded source audio for URL inputs, canonical chunks,
-a source/policy manifest, and route adaptations under the output directory's
-hidden `.retry-media` cache. The next run reuses valid files; a successful
-bundle/render removes them unless `--keep-temp-media` is set.
+a source/policy/chunk-inventory manifest, and route adaptations under the output
+directory's hidden `.retry-media` cache. Inventory hashes reject missing or
+truncated chunks. A successful bundle/render removes the cache unless
+`--keep-temp-media` is set.
 
 ## Runtime Selection
 

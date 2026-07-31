@@ -158,6 +158,29 @@ def test_make_chunks_segments_without_reencoding_when_possible(
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_chunk_manifest_rebuilds_missing_and_truncated_chunks(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+    chunks_dir = tmp_path / "chunks"
+    chunks, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
+    )
+    expected_names = [chunk.name for chunk in chunks]
+    expected_sizes = {chunk.name: chunk.stat().st_size for chunk in chunks}
+
+    chunks[-1].unlink()
+    rebuilt, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
+    )
+    assert [chunk.name for chunk in rebuilt] == expected_names
+
+    rebuilt[0].write_bytes(rebuilt[0].read_bytes()[:100])
+    rebuilt_again, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
+    )
+    assert {chunk.name: chunk.stat().st_size for chunk in rebuilt_again} == expected_sizes
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
 def test_chunk_manifest_rebuilds_when_media_policy_changes(tmp_path) -> None:
     source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
     chunks_dir = tmp_path / "chunks"
