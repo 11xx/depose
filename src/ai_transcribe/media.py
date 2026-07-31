@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from .presets import MediaPolicy
 
@@ -132,13 +133,7 @@ def download_audio(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     source_files = sorted(work_dir.glob("source.*"))
-    cached = [
-        path
-        for path in source_files
-        if path.is_file()
-        and not path.name.endswith(".part")
-        and path.suffix.lower() in MEDIA_EXTENSIONS
-    ]
+    cached = _complete_source_files(work_dir)
     if cached and not force:
         return cached[0]
     for path in source_files:
@@ -164,14 +159,22 @@ def download_audio(
     ]
     result = _run(cmd)
     paths = [Path(line.strip()) for line in result.stdout.splitlines() if line.strip()]
-    paths = [path for path in paths if path.exists()]
+    paths = [path for path in paths if _is_complete_source_file(path)]
     if paths:
         return paths[-1]
 
-    existing = sorted(work_dir.glob("source.*"))
-    if existing:
-        return existing[0]
-    raise MediaError("yt-dlp completed but no audio file was produced")
+    cached = _complete_source_files(work_dir)
+    if cached:
+        return cached[0]
+    raise MediaError("yt-dlp completed but no complete audio file was produced")
+
+
+def _complete_source_files(work_dir: Path) -> list[Path]:
+    return sorted(path for path in work_dir.glob("source.*") if _is_complete_source_file(path))
+
+
+def _is_complete_source_file(path: Path) -> bool:
+    return path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
 
 
 MIN_CHUNK_SECONDS = 60
@@ -221,8 +224,11 @@ def transcode_chunk_to_safe(chunk_path: Path, policy: MediaPolicy) -> Path:
 
 def _transcode_cached(chunk_path: Path, dest: Path, policy: MediaPolicy) -> Path:
     require_command("ffmpeg")
-    if dest.exists() and dest.stat().st_mtime_ns >= chunk_path.stat().st_mtime_ns:
+    if _cached_transcode_is_valid(chunk_path, dest, policy):
         return dest
+
+    dest.unlink(missing_ok=True)
+    temp_dest = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp{dest.suffix}")
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -233,12 +239,28 @@ def _transcode_cached(chunk_path: Path, dest: Path, policy: MediaPolicy) -> Path
         str(chunk_path),
         "-vn",
         *policy.safe_codec_args,
-        str(dest),
+        str(temp_dest),
     ]
-    _run(cmd)
-    if not dest.exists():
-        raise MediaError(f"ffmpeg completed but produced no re-encoded chunk: {dest}")
+    try:
+        _run(cmd)
+        if not _cached_transcode_is_valid(chunk_path, temp_dest, policy):
+            raise MediaError(f"ffmpeg produced an invalid re-encoded chunk: {dest}")
+        temp_dest.replace(dest)
+    finally:
+        temp_dest.unlink(missing_ok=True)
     return dest
+
+
+def _cached_transcode_is_valid(chunk_path: Path, dest: Path, policy: MediaPolicy) -> bool:
+    if not dest.is_file() or dest.stat().st_mtime_ns < chunk_path.stat().st_mtime_ns:
+        return False
+    if _probe_audio_codec(dest) != policy.safe_codec:
+        return False
+    source_duration = _probe_duration(chunk_path)
+    dest_duration = _probe_duration(dest)
+    if not source_duration or not dest_duration:
+        return False
+    return abs(source_duration - dest_duration) <= max(1.0, source_duration * 0.01)
 
 
 def effective_copy_chunk_seconds(

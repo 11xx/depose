@@ -228,8 +228,7 @@ def _run(args: argparse.Namespace) -> int:
     )
     write_bundle(output_dir, bundle)
     final_path = _write_derived_outputs(output_dir, bundle)
-    if not args.keep_temp_media:
-        shutil.rmtree(retry_media_dir, ignore_errors=True)
+    shutil.rmtree(retry_media_dir, ignore_errors=True)
     print(final_path)
     return 0
 

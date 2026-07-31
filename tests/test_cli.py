@@ -500,6 +500,38 @@ def test_completed_bundle_cleans_stale_retry_cache(monkeypatch: pytest.MonkeyPat
     assert not retry_file.parent.exists()
 
 
+def test_success_cleans_retry_cache_when_debug_media_is_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    retry_file = output_dir / ".retry-media" / "source.ogg"
+    retry_file.parent.mkdir(parents=True)
+    retry_file.write_bytes(b"cached audio")
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    monkeypatch.setattr("ai_transcribe.cli.mkdtemp", lambda prefix: str(tmp_path / "kept-media"))
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", lambda *args, **kwargs: ([source], 1200))
+    monkeypatch.setattr(
+        "ai_transcribe.cli._run_accuracy_pass_with_fallback",
+        lambda routes, **kwargs: (routes[0], {"id": "accuracy"}, []),
+    )
+    monkeypatch.setattr("ai_transcribe.cli._final_segments", lambda *args, **kwargs: [])
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
+    monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    status = _run(_args(source=str(source), output_dir=tmp_path, keep_temp_media=True))
+
+    assert status == 0
+    assert not retry_file.parent.exists()
+
+
 def test_media_work_dir_can_keep_temp_files(tmp_path) -> None:
     with _media_work_dir(keep_temp_media=True, retry_media_dir=tmp_path / "unused") as work_dir:
         marker = work_dir / "chunks" / "chunk_0000.mp3"

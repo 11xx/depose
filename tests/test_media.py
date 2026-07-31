@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from ai_transcribe.media import (
+    MediaError,
     adapt_chunk_to_policy,
     chunk_codec_args,
     download_audio,
@@ -70,6 +71,19 @@ def test_download_audio_reuses_complete_retry_cache(monkeypatch, tmp_path) -> No
     monkeypatch.setattr("ai_transcribe.media._run", lambda cmd: pytest.fail("yt-dlp should not run"))
 
     assert download_audio("https://example.test/video", tmp_path, force=False) == cached
+
+
+def test_download_audio_rejects_part_file_after_exit_zero(monkeypatch, tmp_path) -> None:
+    partial = tmp_path / "source.webm.part"
+    partial.write_bytes(b"partial audio")
+    monkeypatch.setattr("ai_transcribe.media.shutil.which", lambda command: f"/usr/bin/{command}")
+    monkeypatch.setattr(
+        "ai_transcribe.media._run",
+        lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=f"{partial}\n", stderr=""),
+    )
+
+    with pytest.raises(MediaError, match="no complete audio file"):
+        download_audio("https://example.test/video", tmp_path, force=False)
 
 
 def test_resolve_info_json_source_finds_sibling_media(tmp_path) -> None:
@@ -187,8 +201,10 @@ def test_failed_url_opus_uses_multiple_openrouter_chunks() -> None:
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
-def test_openai_fallback_adapts_cached_ogg_without_changing_source(tmp_path) -> None:
+def test_openai_fallback_replaces_partial_cached_adaptation(tmp_path) -> None:
     chunk = _make_tone(tmp_path, "chunk_0000.ogg", ["-c:a", "libopus", "-b:a", "32k"])
+    expected = tmp_path / "chunk_0000.adapted-aac.m4a"
+    expected.write_bytes(b"partial audio")
 
     adapted = adapt_chunk_to_policy(chunk, OPENAI_MEDIA_POLICY)
     reused = adapt_chunk_to_policy(chunk, OPENAI_MEDIA_POLICY)
