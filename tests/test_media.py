@@ -3,9 +3,13 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
 
 import pytest
 
+import ai_transcribe.media as media_module
 from ai_transcribe.media import (
     MediaError,
     adapt_chunk_to_policy,
@@ -178,6 +182,42 @@ def test_chunk_manifest_rebuilds_missing_and_truncated_chunks(tmp_path) -> None:
         source, chunks_dir, chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
     )
     assert {chunk.name: chunk.stat().st_size for chunk in rebuilt_again} == expected_sizes
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_make_chunks_serializes_concurrent_builds(monkeypatch, tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+    chunks_dir = tmp_path / "chunks"
+    build_started = Event()
+    allow_finish = Event()
+    builds = 0
+
+    def delayed_build(cmd):
+        nonlocal builds
+        builds += 1
+        pattern = cmd[-1]
+        Path(pattern.replace("%04d", "0000")).write_bytes(b"first chunk")
+        build_started.set()
+        assert allow_finish.wait(timeout=5)
+        Path(pattern.replace("%04d", "0001")).write_bytes(b"second chunk")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media_module, "_run", delayed_build)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(
+            make_chunks, source, chunks_dir, 1, OPENROUTER_MEDIA_POLICY
+        )
+        assert build_started.wait(timeout=5)
+        second = pool.submit(
+            make_chunks, source, chunks_dir, 1, OPENROUTER_MEDIA_POLICY
+        )
+        allow_finish.set()
+        first_chunks, _ = first.result(timeout=5)
+        second_chunks, _ = second.result(timeout=5)
+
+    assert builds == 1
+    assert [chunk.name for chunk in first_chunks] == ["chunk_0000.ogg", "chunk_0001.ogg"]
+    assert [chunk.name for chunk in second_chunks] == ["chunk_0000.ogg", "chunk_0001.ogg"]
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")

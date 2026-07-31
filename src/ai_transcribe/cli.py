@@ -29,6 +29,7 @@ from .media import (
     is_local_source,
     is_reencoded_chunk,
     make_chunks,
+    media_cache_lock,
     output_directory,
     resolve_local_source,
     transcode_chunk_to_safe,
@@ -108,8 +109,30 @@ def _run(args: argparse.Namespace) -> int:
 
     base_dir = args.output_dir.expanduser()
     output_dir = output_directory(base_dir, metadata)
-    bundle_path = output_dir / BUNDLE_FILENAME
+    retry_media_dir = output_dir / ".retry-media"
+    with media_cache_lock(retry_media_dir, purpose="run"):
+        return _run_for_output(
+            args=args,
+            routes=routes,
+            response_kind=response_kind,
+            yt_dlp_args=yt_dlp_args,
+            local_media_path=local_media_path,
+            metadata=metadata,
+            output_dir=output_dir,
+        )
 
+
+def _run_for_output(
+    *,
+    args: argparse.Namespace,
+    routes: tuple[SelectedRoute, ...],
+    response_kind: str,
+    yt_dlp_args: list[str],
+    local_media_path: Path | None,
+    metadata: dict[str, Any],
+    output_dir: Path,
+) -> int:
+    bundle_path = output_dir / BUNDLE_FILENAME
     retry_media_dir = output_dir / ".retry-media"
     if bundle_path.exists() and not args.force:
         final_path = _write_derived_outputs(output_dir, read_bundle(bundle_path))

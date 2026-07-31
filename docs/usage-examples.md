@@ -162,8 +162,10 @@ Incomplete runs retain `.retry-media` under the output directory: downloaded
 audio for URL inputs, plus canonical chunks and route adaptations for every
 input. Re-running the same command reuses valid media. The manifest records the
 source, policy, and chunk inventory hashes, so changed, missing, or truncated
-chunks rebuild instead of silently omitting audio. The cache is deleted after
-successful output unless `--keep-temp-media` is set;
+chunks rebuild instead of silently omitting audio. Identical concurrent commands
+serialize per output directory, so a second process reuses the first completed
+bundle instead of reading in-progress chunks or paying for a duplicate pass. The
+cache is deleted after successful output unless `--keep-temp-media` is set;
 `--force` discards it before a new attempt.
 
 Use `usage.json` as a sanity check. If a `gpt-4o-transcribe` run shows a chunk

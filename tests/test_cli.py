@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -538,6 +540,54 @@ def test_success_keeps_retry_media_when_requested(
 
     assert status == 0
     assert retry_file.exists()
+
+
+def test_identical_runs_serialize_and_reuse_completed_bundle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from ai_transcribe.bundle import BUNDLE_FILENAME
+
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    accuracy_started = Event()
+    allow_accuracy = Event()
+    accuracy_calls = 0
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", lambda *args, **kwargs: ([source], 1200))
+
+    def run_accuracy(routes, **kwargs):
+        nonlocal accuracy_calls
+        accuracy_calls += 1
+        accuracy_started.set()
+        assert allow_accuracy.wait(timeout=5)
+        return routes[0], {"id": "accuracy"}, []
+
+    monkeypatch.setattr("ai_transcribe.cli._run_accuracy_pass_with_fallback", run_accuracy)
+    monkeypatch.setattr("ai_transcribe.cli._final_segments", lambda *args, **kwargs: [])
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
+    monkeypatch.setattr(
+        "ai_transcribe.cli.write_bundle",
+        lambda output, bundle: (output / BUNDLE_FILENAME).write_text("{}", encoding="utf-8"),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.read_bundle", lambda path: {})
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+    args = _args(source=str(source), output_dir=tmp_path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(_run, args)
+        assert accuracy_started.wait(timeout=5)
+        second = pool.submit(_run, args)
+        allow_accuracy.set()
+        assert first.result(timeout=5) == 0
+        assert second.result(timeout=5) == 0
+
+    assert accuracy_calls == 1
 
 
 def test_timestamp_track_includes_word_timestamps() -> None:

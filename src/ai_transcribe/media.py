@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import re
 import shutil
 import subprocess
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -130,7 +132,15 @@ def download_audio(
 ) -> Path:
     require_command("yt-dlp")
     work_dir.mkdir(parents=True, exist_ok=True)
+    with media_cache_lock(work_dir, purpose="download"):
+        return _download_audio_locked(url, work_dir, yt_dlp_args)
 
+
+def _download_audio_locked(
+    url: str,
+    work_dir: Path,
+    yt_dlp_args: list[str] | None,
+) -> Path:
     source_files = sorted(work_dir.glob("source.*"))
     cached = _complete_source_files(work_dir)
     if cached:
@@ -174,6 +184,18 @@ def _complete_source_files(work_dir: Path) -> list[Path]:
 
 def _is_complete_source_file(path: Path) -> bool:
     return path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
+
+
+@contextmanager
+def media_cache_lock(work_dir: Path, *, purpose: str):
+    lock_path = work_dir.parent / f".{work_dir.name}.{purpose}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 MIN_CHUNK_SECONDS = 60
@@ -286,8 +308,18 @@ def make_chunks(
     policy: MediaPolicy,
 ) -> tuple[list[Path], int]:
     require_command("ffmpeg")
-    chunks_dir.mkdir(parents=True, exist_ok=True)
+    chunks_dir.parent.mkdir(parents=True, exist_ok=True)
+    with media_cache_lock(chunks_dir.parent, purpose="chunks"):
+        return _make_chunks_locked(audio_path, chunks_dir, chunk_seconds, policy)
 
+
+def _make_chunks_locked(
+    audio_path: Path,
+    chunks_dir: Path,
+    chunk_seconds: int,
+    policy: MediaPolicy,
+) -> tuple[list[Path], int]:
+    chunks_dir.mkdir(parents=True, exist_ok=True)
     requested_chunk_seconds = chunk_seconds
     extension, segment_format, codec_args = chunk_codec_args(audio_path, policy)
     if codec_args == ["-c:a", "copy"]:
