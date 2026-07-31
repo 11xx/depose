@@ -126,7 +126,6 @@ def resolve_local_source(
 def download_audio(
     url: str,
     work_dir: Path,
-    force: bool,
     yt_dlp_args: list[str] | None = None,
 ) -> Path:
     require_command("yt-dlp")
@@ -134,7 +133,7 @@ def download_audio(
 
     source_files = sorted(work_dir.glob("source.*"))
     cached = _complete_source_files(work_dir)
-    if cached and not force:
+    if cached:
         return cached[0]
     for path in source_files:
         if path.is_file():
@@ -284,7 +283,6 @@ def make_chunks(
     audio_path: Path,
     chunks_dir: Path,
     chunk_seconds: int,
-    force: bool,
     policy: MediaPolicy,
 ) -> tuple[list[Path], int]:
     require_command("ffmpeg")
@@ -302,7 +300,7 @@ def make_chunks(
 
     manifest = _chunk_manifest(audio_path, requested_chunk_seconds, chunk_seconds, policy)
     existing = _canonical_chunks(chunks_dir)
-    if existing and not force and _read_chunk_manifest(chunks_dir) == manifest:
+    if existing and _read_chunk_manifest(chunks_dir) == manifest:
         return existing, chunk_seconds
     if any(chunks_dir.iterdir()):
         shutil.rmtree(chunks_dir)

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 from pathlib import Path
 
 import pytest
@@ -446,7 +445,7 @@ def test_check_auth_does_not_require_url(
 
 def test_media_work_dir_retains_default_cache_for_retry(tmp_path) -> None:
     retry_dir = tmp_path / ".retry-media"
-    with _media_work_dir(keep_temp_media=False, retry_media_dir=retry_dir) as work_dir:
+    with _media_work_dir(retry_dir) as work_dir:
         marker = work_dir / "chunks" / "chunk_0000.mp3"
         marker.parent.mkdir()
         marker.write_bytes(b"chunk")
@@ -456,22 +455,32 @@ def test_media_work_dir_retains_default_cache_for_retry(tmp_path) -> None:
 
 def test_media_work_dir_announces_retry_cache_reuse(tmp_path, capsys) -> None:
     retry_dir = tmp_path / ".retry-media"
-    with _media_work_dir(keep_temp_media=False, retry_media_dir=retry_dir) as work_dir:
+    with _media_work_dir(retry_dir) as work_dir:
         (work_dir / "source.ogg").write_bytes(b"audio")
-    with _media_work_dir(keep_temp_media=False, retry_media_dir=retry_dir):
+    with _media_work_dir(retry_dir):
         pass
 
-    assert f"Reusing retry media cache: {retry_dir}" in capsys.readouterr().err
+    assert f"Reusing media from the previous run: {retry_dir}" in capsys.readouterr().err
 
 
-def test_media_work_dir_retains_cache_after_failure(tmp_path) -> None:
+def test_media_work_dir_retains_cache_after_failure(tmp_path, capsys) -> None:
     retry_dir = tmp_path / ".retry-media"
     with pytest.raises(TranscriptionError):
-        with _media_work_dir(keep_temp_media=False, retry_media_dir=retry_dir) as work_dir:
+        with _media_work_dir(retry_dir) as work_dir:
             (work_dir / "source.ogg").write_bytes(b"audio")
             raise TranscriptionError("provider failed")
 
     assert (retry_dir / "source.ogg").exists()
+    assert "rerun the same command to reuse, --force to discard" in capsys.readouterr().err
+
+
+def test_media_work_dir_removes_empty_cache_after_early_failure(tmp_path) -> None:
+    retry_dir = tmp_path / ".retry-media"
+    with pytest.raises(TranscriptionError):
+        with _media_work_dir(retry_dir):
+            raise TranscriptionError("setup failed")
+
+    assert not retry_dir.exists()
 
 
 def test_completed_bundle_cleans_stale_retry_cache(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -500,7 +509,7 @@ def test_completed_bundle_cleans_stale_retry_cache(monkeypatch: pytest.MonkeyPat
     assert not retry_file.parent.exists()
 
 
-def test_success_cleans_retry_cache_when_debug_media_is_kept(
+def test_success_keeps_retry_media_when_requested(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
@@ -515,7 +524,6 @@ def test_success_cleans_retry_cache_when_debug_media_is_kept(
         lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
     )
     monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
-    monkeypatch.setattr("ai_transcribe.cli.mkdtemp", lambda prefix: str(tmp_path / "kept-media"))
     monkeypatch.setattr("ai_transcribe.cli.make_chunks", lambda *args, **kwargs: ([source], 1200))
     monkeypatch.setattr(
         "ai_transcribe.cli._run_accuracy_pass_with_fallback",
@@ -529,21 +537,7 @@ def test_success_cleans_retry_cache_when_debug_media_is_kept(
     status = _run(_args(source=str(source), output_dir=tmp_path, keep_temp_media=True))
 
     assert status == 0
-    assert not retry_file.parent.exists()
-
-
-def test_media_work_dir_can_keep_temp_files(tmp_path) -> None:
-    with _media_work_dir(keep_temp_media=True, retry_media_dir=tmp_path / "unused") as work_dir:
-        marker = work_dir / "chunks" / "chunk_0000.mp3"
-        marker.parent.mkdir()
-        marker.write_bytes(b"chunk")
-        saved = work_dir
-
-    try:
-        assert saved.exists()
-        assert marker.exists()
-    finally:
-        shutil.rmtree(saved)
+    assert retry_file.exists()
 
 
 def test_timestamp_track_includes_word_timestamps() -> None:

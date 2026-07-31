@@ -151,9 +151,11 @@ OPENAI_GPT4O_DIARIZE = ModelCandidate(
     media_policy=OPENAI_MEDIA_POLICY,
 )
 
+MAI_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-1.5"
+
 OPENROUTER_MAI = ModelCandidate(
     backend="openrouter",
-    model="microsoft/mai-transcribe-1.5",
+    model=MAI_TRANSCRIBE_MODEL,
     label="Microsoft MAI-Transcribe 1.5",
     price="$0.36/hour; $6/1000 min",
     aa_wer="2.4%",

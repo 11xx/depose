@@ -5,12 +5,14 @@ import pytest
 
 from ai_transcribe.providers import (
     ModelUnavailableError,
+    OpenRouterTranscriber,
     ProviderResult,
     TranscriptionError,
     UnsupportedMediaError,
     _openai_form_data,
     _raise_for_status,
 )
+from ai_transcribe.presets import MAI_TRANSCRIBE_MODEL
 
 
 @pytest.mark.parametrize(
@@ -46,6 +48,42 @@ def test_mai_can_opt_http_400_into_bounded_media_recovery() -> None:
     with pytest.raises(TranscriptionError) as caught:
         _raise_for_status(response, "OpenRouter transcription failed")
     assert type(caught.value) is TranscriptionError
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (MAI_TRANSCRIBE_MODEL, UnsupportedMediaError),
+        ("mistralai/voxtral-mini-transcribe", TranscriptionError),
+    ],
+)
+def test_openrouter_http_400_media_recovery_is_mai_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, model: str, expected
+) -> None:
+    audio = tmp_path / "chunk.ogg"
+    audio.write_bytes(b"audio")
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/audio/transcriptions")
+    response = httpx.Response(400, request=request, json={"error": {"message": "Provider returned 400"}})
+
+    class FakeClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            pass
+
+        def post(self, *args, **kwargs) -> httpx.Response:
+            return response
+
+    monkeypatch.setattr("ai_transcribe.providers.httpx.Client", FakeClient)
+
+    with pytest.raises(expected) as caught:
+        OpenRouterTranscriber("sk-or").transcribe(audio, model, "json", (), None, ())
+    if model != MAI_TRANSCRIBE_MODEL:
+        assert type(caught.value) is TranscriptionError
 
 
 def test_provider_result_round_trips_word_timestamps() -> None:

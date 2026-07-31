@@ -158,10 +158,11 @@ the same chunk. MAI's opaque media rejection can arrive as HTTP 400 or 422, so
 both statuses get one bounded Opus/Ogg recovery retry for that model only. The
 recovery is observed behavior, not a published MAI capability.
 
-Failed URL runs retain `.retry-media` under the output directory. Re-running the
-same command reuses its downloaded source, canonical chunks, and adaptations.
-The cache has a source/policy manifest, so changed inputs or chunk policy rebuild
-instead of reusing plausible stale files. It is deleted after successful output;
+Incomplete runs retain `.retry-media` under the output directory: downloaded
+audio for URL inputs, plus canonical chunks and route adaptations for every
+input. Re-running the same command reuses valid media. The source/policy manifest
+prevents plausible stale chunks from surviving an input or policy change. The
+cache is deleted after successful output unless `--keep-temp-media` is set;
 `--force` discards it before a new attempt.
 
 Use `usage.json` as a sanity check. If a `gpt-4o-transcribe` run shows a chunk

@@ -139,13 +139,11 @@ domain-term handling.
 
 ## Inputs and Outputs
 
-For URL inputs, `ai-transcribe` asks `yt-dlp` for metadata and keeps downloaded
-audio, chunks, and route adaptations in a hidden `.retry-media` directory under
-the transcript output directory while the run is incomplete. A provider or
-output failure leaves that cache in place, and the next invocation reuses it
-instead of downloading and preprocessing the source again. Successful output
-removes the cache. `--force` discards it before rebuilding; `--keep-temp-media`
-uses a separately retained `/tmp` directory for debugging.
+Incomplete runs retain canonical chunks and route adaptations in a hidden
+`.retry-media` directory under the transcript output directory, plus downloaded
+audio for URL inputs. The next invocation reuses valid media instead of
+repeating download and preprocessing. Successful output removes the cache unless
+`--keep-temp-media` is set; `--force` discards it before rebuilding.
 
 For local inputs, pass either a media file or a yt-dlp `.info.json` sidecar. When
 the sidecar exists beside the media file, the CLI uses it automatically. This is
@@ -164,8 +162,9 @@ for transcript artifacts:
 metadata, run config, pass records, raw provider responses, usage, and canonical
 tracks. The human/export files are deterministic renders derived from the
 bundle, so they can be deleted and regenerated without losing transcript state.
-Downloaded audio and generated media chunks are failure-only cache data: retained
-for retries after an error, then removed after successful output.
+Downloaded audio and generated media chunks are failure-only cache data by
+default: retained for retries after an error, then removed after successful
+output. Use `--keep-temp-media` to retain them after success for debugging.
 
 ## Timestamp Detail
 

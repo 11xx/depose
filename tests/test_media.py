@@ -70,7 +70,7 @@ def test_download_audio_reuses_complete_retry_cache(monkeypatch, tmp_path) -> No
     (tmp_path / "source.webm.part").write_bytes(b"partial audio")
     monkeypatch.setattr("ai_transcribe.media._run", lambda cmd: pytest.fail("yt-dlp should not run"))
 
-    assert download_audio("https://example.test/video", tmp_path, force=False) == cached
+    assert download_audio("https://example.test/video", tmp_path) == cached
 
 
 def test_download_audio_rejects_part_file_after_exit_zero(monkeypatch, tmp_path) -> None:
@@ -83,7 +83,7 @@ def test_download_audio_rejects_part_file_after_exit_zero(monkeypatch, tmp_path)
     )
 
     with pytest.raises(MediaError, match="no complete audio file"):
-        download_audio("https://example.test/video", tmp_path, force=False)
+        download_audio("https://example.test/video", tmp_path)
 
 
 def test_resolve_info_json_source_finds_sibling_media(tmp_path) -> None:
@@ -143,7 +143,7 @@ def test_make_chunks_segments_without_reencoding_when_possible(
     source = _make_tone(tmp_path, name, codec_args)
 
     chunks, effective_seconds = make_chunks(
-        source, tmp_path / "chunks", chunk_seconds=1, force=False, policy=OPENROUTER_MEDIA_POLICY
+        source, tmp_path / "chunks", chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
     )
 
     assert len(chunks) >= 2
@@ -152,7 +152,7 @@ def test_make_chunks_segments_without_reencoding_when_possible(
     assert all(chunk.stat().st_size > 0 for chunk in chunks)
     # cached on second call
     cached, _ = make_chunks(
-        source, tmp_path / "chunks", chunk_seconds=1, force=False, policy=OPENROUTER_MEDIA_POLICY
+        source, tmp_path / "chunks", chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
     )
     assert cached == chunks
 
@@ -163,10 +163,10 @@ def test_chunk_manifest_rebuilds_when_media_policy_changes(tmp_path) -> None:
     chunks_dir = tmp_path / "chunks"
 
     openrouter_chunks, _ = make_chunks(
-        source, chunks_dir, chunk_seconds=1, force=False, policy=OPENROUTER_MEDIA_POLICY
+        source, chunks_dir, chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
     )
     openai_chunks, _ = make_chunks(
-        source, chunks_dir, chunk_seconds=1, force=False, policy=OPENAI_MEDIA_POLICY
+        source, chunks_dir, chunk_seconds=1, policy=OPENAI_MEDIA_POLICY
     )
 
     assert all(chunk.suffix == ".ogg" for chunk in openrouter_chunks)

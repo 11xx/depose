@@ -8,7 +8,6 @@ import sys
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from tempfile import mkdtemp
 from typing import Any
 
 from .alignment import align_accuracy_to_timestamps
@@ -114,7 +113,8 @@ def _run(args: argparse.Namespace) -> int:
     retry_media_dir = output_dir / ".retry-media"
     if bundle_path.exists() and not args.force:
         final_path = _write_derived_outputs(output_dir, read_bundle(bundle_path))
-        shutil.rmtree(retry_media_dir, ignore_errors=True)
+        if not args.keep_temp_media:
+            shutil.rmtree(retry_media_dir, ignore_errors=True)
         print(final_path)
         return 0
 
@@ -133,24 +133,19 @@ def _run(args: argparse.Namespace) -> int:
     if args.force:
         shutil.rmtree(retry_media_dir, ignore_errors=True)
 
-    with _media_work_dir(
-        keep_temp_media=args.keep_temp_media,
-        retry_media_dir=retry_media_dir,
-    ) as media_work_dir:
+    with _media_work_dir(retry_media_dir) as media_work_dir:
         if local_media_path:
             audio_path = local_media_path
         else:
             audio_path = download_audio(
                 args.source,
                 media_work_dir,
-                force=args.force,
                 yt_dlp_args=yt_dlp_args,
             )
         chunks, effective_chunk_seconds = make_chunks(
             audio_path,
             media_work_dir / "chunks",
             chunk_seconds=args.chunk_seconds,
-            force=args.force,
             policy=media_policy,
         )
         if effective_chunk_seconds != args.chunk_seconds:
@@ -228,7 +223,8 @@ def _run(args: argparse.Namespace) -> int:
     )
     write_bundle(output_dir, bundle)
     final_path = _write_derived_outputs(output_dir, bundle)
-    shutil.rmtree(retry_media_dir, ignore_errors=True)
+    if not args.keep_temp_media:
+        shutil.rmtree(retry_media_dir, ignore_errors=True)
     print(final_path)
     return 0
 
@@ -316,7 +312,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--keep-temp-media",
         action="store_true",
-        help="Keep the temporary downloaded audio and generated chunks for debugging",
+        help="Keep downloaded audio and generated chunks after a successful run",
     )
     parser.add_argument(
         "--check-auth",
@@ -338,20 +334,22 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 @contextmanager
-def _media_work_dir(keep_temp_media: bool, retry_media_dir: Path):
-    if keep_temp_media:
-        media_dir = Path(mkdtemp(prefix="ai-transcribe-"))
-        print(f"Keeping temporary media work dir: {media_dir}", file=sys.stderr)
-        yield media_dir
-        return
+def _media_work_dir(retry_media_dir: Path):
     reused = retry_media_dir.exists() and any(retry_media_dir.iterdir())
     retry_media_dir.mkdir(parents=True, exist_ok=True)
     if reused:
-        print(f"Reusing retry media cache: {retry_media_dir}", file=sys.stderr)
+        print(f"Reusing media from the previous run: {retry_media_dir}", file=sys.stderr)
     try:
         yield retry_media_dir
     except BaseException:
-        print(f"Retaining retry media cache: {retry_media_dir}", file=sys.stderr)
+        if any(retry_media_dir.iterdir()):
+            print(
+                f"Keeping media for retry: {retry_media_dir} "
+                "(rerun the same command to reuse, --force to discard)",
+                file=sys.stderr,
+            )
+        else:
+            retry_media_dir.rmdir()
         raise
 
 

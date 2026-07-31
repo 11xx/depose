@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from .presets import MAI_TRANSCRIBE_MODEL
+
 
 class TranscriptionError(RuntimeError):
     pass
@@ -166,7 +168,7 @@ class OpenRouterTranscriber:
         }
         with httpx.Client(timeout=None) as client:
             response = client.post(self.endpoint, headers=headers, json=payload)
-        media_error_statuses = {400, 422} if model == "microsoft/mai-transcribe-1.5" else {422}
+        media_error_statuses = {400, 422} if model == MAI_TRANSCRIBE_MODEL else {422}
         _raise_for_status(
             response,
             "OpenRouter transcription failed",
@@ -297,7 +299,7 @@ def _raise_for_status(
     response: httpx.Response,
     prefix: str,
     *,
-    media_error_statuses: set[int] | None = None,
+    media_error_statuses: frozenset[int] | set[int] = frozenset({422}),
 ) -> None:
     try:
         response.raise_for_status()
@@ -310,7 +312,7 @@ def _raise_for_status(
             pass
         if response.status_code == 404:
             error_class: type[TranscriptionError] = ModelUnavailableError
-        elif response.status_code in (media_error_statuses or {422}):
+        elif response.status_code in media_error_statuses:
             error_class = UnsupportedMediaError
         else:
             error_class = TranscriptionError
