@@ -168,6 +168,11 @@ Downloaded audio and generated media chunks are failure-only cache data by
 default: retained for retries after an error, then removed after successful
 output. Use `--keep-temp-media` to retain them after success for debugging.
 
+At completion, the CLI prints `Task cost` after the transcript path. It uses
+provider-reported cost when available; otherwise it labels an estimate derived
+from the selected model's listed per-minute rate. Multi-pass timestamp work is
+included, and unsupported pricing is reported as unavailable rather than guessed.
+
 ## Timestamp Detail
 
 OpenRouter STT models currently return plain transcript text through this CLI,

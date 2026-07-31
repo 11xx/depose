@@ -146,7 +146,8 @@ def _run_for_output(
             final_path = _write_derived_outputs(output_dir, existing_bundle)
             if not args.keep_temp_media:
                 shutil.rmtree(retry_media_dir, ignore_errors=True)
-            print(final_path)
+            print(final_path, flush=True)
+            _print_task_cost(existing_bundle)
             return 0
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -256,8 +257,43 @@ def _run_for_output(
     final_path = _write_derived_outputs(output_dir, bundle)
     if not args.keep_temp_media:
         shutil.rmtree(retry_media_dir, ignore_errors=True)
-    print(final_path)
+    print(final_path, flush=True)
+    _print_task_cost(bundle)
     return 0
+
+
+def _print_task_cost(bundle: dict[str, Any]) -> None:
+    duration = _float_or_none(
+        (bundle.get("media") or {}).get("duration")
+        or ((bundle.get("source") or {}).get("metadata") or {}).get("duration")
+    )
+    total = 0.0
+    reported = 0
+    estimated = 0
+    for pass_data in bundle.get("passes", []):
+        cost = ((pass_data.get("usage") or {}).get("total_cost"))
+        if isinstance(cost, int | float) and not isinstance(cost, bool):
+            total += float(cost)
+            reported += 1
+            continue
+        candidate = builtin_candidate(str(pass_data.get("model") or ""))
+        if duration is None or candidate is None or candidate.usd_per_1000min is None:
+            print("Task cost: unavailable (provider did not report complete cost data)", file=sys.stderr)
+            return
+        total += candidate.usd_per_1000min * duration / 60_000
+        estimated += 1
+
+    if not reported and not estimated:
+        print("Task cost: unavailable (no transcription passes found)", file=sys.stderr)
+        return
+    amount = f"${total:.6f}" if total < 0.01 else f"${total:.4f}"
+    if estimated and reported:
+        detail = "provider usage plus listed model-rate estimate"
+    elif estimated:
+        detail = "estimated from listed model rate"
+    else:
+        detail = "provider reported"
+    print(f"Task cost: {amount} ({detail})", file=sys.stderr)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
