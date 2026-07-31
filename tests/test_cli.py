@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
-import shutil
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -256,6 +258,7 @@ class _FakeProvider:
 
 def _fallback_run(monkeypatch: pytest.MonkeyPatch, tmp_path, provider: _FakeProvider, routes):
     monkeypatch.setattr("ai_transcribe.cli.client_for_backend", lambda backend, api_key: provider)
+    monkeypatch.setattr("ai_transcribe.cli.adapt_chunk_to_policy", lambda chunk, policy: chunk)
     chunk = tmp_path / "chunk_0000.mp3"
     chunk.write_bytes(b"audio")
     return _run_accuracy_pass_with_fallback(
@@ -277,6 +280,7 @@ def test_timestamp_pass_does_not_inherit_accuracy_context(monkeypatch: pytest.Mo
 
     provider = CapturingProvider()
     monkeypatch.setattr("ai_transcribe.cli.client_for_backend", lambda backend, api_key: provider)
+    monkeypatch.setattr("ai_transcribe.cli.adapt_chunk_to_policy", lambda chunk, policy: chunk)
     chunk = tmp_path / "chunk_0000.m4a"
     chunk.write_bytes(b"audio")
 
@@ -441,28 +445,190 @@ def test_check_auth_does_not_require_url(
     assert capsys.readouterr().out.strip() == "openai: env:AI_TRANSCRIBE_OPENAI_API_KEY"
 
 
-def test_media_work_dir_removes_temp_files_by_default() -> None:
-    with _media_work_dir(keep_temp_media=False) as work_dir:
+def test_media_work_dir_retains_default_cache_for_retry(tmp_path) -> None:
+    retry_dir = tmp_path / ".retry-media"
+    with _media_work_dir(retry_dir) as work_dir:
         marker = work_dir / "chunks" / "chunk_0000.mp3"
         marker.parent.mkdir()
         marker.write_bytes(b"chunk")
-        saved = work_dir
 
-    assert not saved.exists()
+    assert marker.exists()
 
 
-def test_media_work_dir_can_keep_temp_files() -> None:
-    with _media_work_dir(keep_temp_media=True) as work_dir:
-        marker = work_dir / "chunks" / "chunk_0000.mp3"
-        marker.parent.mkdir()
-        marker.write_bytes(b"chunk")
-        saved = work_dir
+def test_media_work_dir_announces_retry_cache_reuse(tmp_path, capsys) -> None:
+    retry_dir = tmp_path / ".retry-media"
+    with _media_work_dir(retry_dir) as work_dir:
+        (work_dir / "source.ogg").write_bytes(b"audio")
+    with _media_work_dir(retry_dir):
+        pass
 
-    try:
-        assert saved.exists()
-        assert marker.exists()
-    finally:
-        shutil.rmtree(saved)
+    assert f"Reusing media from the previous run: {retry_dir}" in capsys.readouterr().err
+
+
+def test_media_work_dir_retains_cache_after_failure(tmp_path, capsys) -> None:
+    retry_dir = tmp_path / ".retry-media"
+    with pytest.raises(TranscriptionError):
+        with _media_work_dir(retry_dir) as work_dir:
+            (work_dir / "source.ogg").write_bytes(b"audio")
+            raise TranscriptionError("provider failed")
+
+    assert (retry_dir / "source.ogg").exists()
+    assert "rerun the same command to reuse, --force to discard" in capsys.readouterr().err
+
+
+def test_media_work_dir_removes_empty_cache_after_early_failure(tmp_path) -> None:
+    retry_dir = tmp_path / ".retry-media"
+    with pytest.raises(TranscriptionError):
+        with _media_work_dir(retry_dir):
+            raise TranscriptionError("setup failed")
+
+    assert not retry_dir.exists()
+
+
+def test_completed_bundle_cleans_stale_retry_cache(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    from ai_transcribe.bundle import BUNDLE_FILENAME
+
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    (output_dir / BUNDLE_FILENAME).write_text("{}", encoding="utf-8")
+    retry_file = output_dir / ".retry-media" / "source.ogg"
+    retry_file.parent.mkdir()
+    retry_file.write_bytes(b"cached audio")
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    monkeypatch.setattr("ai_transcribe.cli.read_bundle", lambda path: {})
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    status = _run(_args(source=str(source), output_dir=tmp_path))
+
+    assert status == 0
+    assert not retry_file.parent.exists()
+
+
+def test_incomplete_bundle_resumes_retained_media(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys
+) -> None:
+    from ai_transcribe.bundle import BUNDLE_FILENAME
+
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    bundle_path = output_dir / BUNDLE_FILENAME
+    bundle_path.write_text("{", encoding="utf-8")
+    retry_file = output_dir / ".retry-media" / "source.ogg"
+    retry_file.parent.mkdir()
+    retry_file.write_bytes(b"cached audio")
+    accuracy_calls = 0
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", lambda *args, **kwargs: ([source], 1200))
+
+    def run_accuracy(routes, **kwargs):
+        nonlocal accuracy_calls
+        accuracy_calls += 1
+        return routes[0], {"id": "accuracy"}, []
+
+    monkeypatch.setattr("ai_transcribe.cli._run_accuracy_pass_with_fallback", run_accuracy)
+    monkeypatch.setattr("ai_transcribe.cli._final_segments", lambda *args, **kwargs: [])
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
+    monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    status = _run(_args(source=str(source), output_dir=tmp_path))
+
+    assert status == 0
+    assert accuracy_calls == 1
+    assert f"Ignoring incomplete bundle and resuming cached media: {bundle_path}" in capsys.readouterr().err
+
+
+def test_success_keeps_retry_media_when_requested(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    retry_file = output_dir / ".retry-media" / "source.ogg"
+    retry_file.parent.mkdir(parents=True)
+    retry_file.write_bytes(b"cached audio")
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", lambda *args, **kwargs: ([source], 1200))
+    monkeypatch.setattr(
+        "ai_transcribe.cli._run_accuracy_pass_with_fallback",
+        lambda routes, **kwargs: (routes[0], {"id": "accuracy"}, []),
+    )
+    monkeypatch.setattr("ai_transcribe.cli._final_segments", lambda *args, **kwargs: [])
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
+    monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    status = _run(_args(source=str(source), output_dir=tmp_path, keep_temp_media=True))
+
+    assert status == 0
+    assert retry_file.exists()
+
+
+def test_identical_runs_serialize_and_reuse_completed_bundle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from ai_transcribe.bundle import BUNDLE_FILENAME
+
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    accuracy_started = Event()
+    allow_accuracy = Event()
+    accuracy_calls = 0
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", lambda *args, **kwargs: ([source], 1200))
+
+    def run_accuracy(routes, **kwargs):
+        nonlocal accuracy_calls
+        accuracy_calls += 1
+        accuracy_started.set()
+        assert allow_accuracy.wait(timeout=5)
+        return routes[0], {"id": "accuracy"}, []
+
+    monkeypatch.setattr("ai_transcribe.cli._run_accuracy_pass_with_fallback", run_accuracy)
+    monkeypatch.setattr("ai_transcribe.cli._final_segments", lambda *args, **kwargs: [])
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
+    monkeypatch.setattr(
+        "ai_transcribe.cli.write_bundle",
+        lambda output, bundle: (output / BUNDLE_FILENAME).write_text("{}", encoding="utf-8"),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.read_bundle", lambda path: {})
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+    args = _args(source=str(source), output_dir=tmp_path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(_run, args)
+        assert accuracy_started.wait(timeout=5)
+        second = pool.submit(_run, args)
+        allow_accuracy.set()
+        assert first.result(timeout=5) == 0
+        assert second.result(timeout=5) == 0
+
+    assert accuracy_calls == 1
 
 
 def test_timestamp_track_includes_word_timestamps() -> None:

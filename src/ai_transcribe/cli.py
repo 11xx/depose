@@ -3,11 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any
 
 from .alignment import align_accuracy_to_timestamps
@@ -23,12 +23,13 @@ from .bundle import (
 )
 from .media import (
     MediaError,
-    common_media_policy,
+    adapt_chunk_to_policy,
     download_audio,
     fetch_metadata,
     is_local_source,
     is_reencoded_chunk,
     make_chunks,
+    media_cache_lock,
     output_directory,
     resolve_local_source,
     transcode_chunk_to_safe,
@@ -108,12 +109,45 @@ def _run(args: argparse.Namespace) -> int:
 
     base_dir = args.output_dir.expanduser()
     output_dir = output_directory(base_dir, metadata)
-    bundle_path = output_dir / BUNDLE_FILENAME
+    retry_media_dir = output_dir / ".retry-media"
+    with media_cache_lock(retry_media_dir, purpose="run"):
+        return _run_for_output(
+            args=args,
+            routes=routes,
+            response_kind=response_kind,
+            yt_dlp_args=yt_dlp_args,
+            local_media_path=local_media_path,
+            metadata=metadata,
+            output_dir=output_dir,
+        )
 
+
+def _run_for_output(
+    *,
+    args: argparse.Namespace,
+    routes: tuple[SelectedRoute, ...],
+    response_kind: str,
+    yt_dlp_args: list[str],
+    local_media_path: Path | None,
+    metadata: dict[str, Any],
+    output_dir: Path,
+) -> int:
+    bundle_path = output_dir / BUNDLE_FILENAME
+    retry_media_dir = output_dir / ".retry-media"
     if bundle_path.exists() and not args.force:
-        final_path = _write_derived_outputs(output_dir, read_bundle(bundle_path))
-        print(final_path)
-        return 0
+        try:
+            existing_bundle = read_bundle(bundle_path)
+        except json.JSONDecodeError:
+            print(
+                f"Ignoring incomplete bundle and resuming cached media: {bundle_path}",
+                file=sys.stderr,
+            )
+        else:
+            final_path = _write_derived_outputs(output_dir, existing_bundle)
+            if not args.keep_temp_media:
+                shutil.rmtree(retry_media_dir, ignore_errors=True)
+            print(final_path)
+            return 0
 
     output_dir.mkdir(parents=True, exist_ok=True)
     metadata_snapshot = _metadata_snapshot(metadata)
@@ -126,24 +160,23 @@ def _run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    media_routes = routes + ((timestamp_route,) if timestamp_route else ())
-    media_policy = common_media_policy(tuple(item.candidate.media_policy for item in media_routes))
+    media_policy = routes[0].candidate.media_policy
+    if args.force:
+        shutil.rmtree(retry_media_dir, ignore_errors=True)
 
-    with _media_work_dir(keep_temp_media=args.keep_temp_media) as media_work_dir:
+    with _media_work_dir(retry_media_dir) as media_work_dir:
         if local_media_path:
             audio_path = local_media_path
         else:
             audio_path = download_audio(
                 args.source,
                 media_work_dir,
-                force=args.force,
                 yt_dlp_args=yt_dlp_args,
             )
         chunks, effective_chunk_seconds = make_chunks(
             audio_path,
             media_work_dir / "chunks",
             chunk_seconds=args.chunk_seconds,
-            force=args.force,
             policy=media_policy,
         )
         if effective_chunk_seconds != args.chunk_seconds:
@@ -221,6 +254,8 @@ def _run(args: argparse.Namespace) -> int:
     )
     write_bundle(output_dir, bundle)
     final_path = _write_derived_outputs(output_dir, bundle)
+    if not args.keep_temp_media:
+        shutil.rmtree(retry_media_dir, ignore_errors=True)
     print(final_path)
     return 0
 
@@ -308,7 +343,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--keep-temp-media",
         action="store_true",
-        help="Keep the temporary downloaded audio and generated chunks for debugging",
+        help="Keep downloaded audio and generated chunks after a successful run",
     )
     parser.add_argument(
         "--check-auth",
@@ -330,14 +365,23 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 @contextmanager
-def _media_work_dir(keep_temp_media: bool):
-    if keep_temp_media:
-        media_dir = Path(mkdtemp(prefix="ai-transcribe-"))
-        print(f"Keeping temporary media work dir: {media_dir}", file=sys.stderr)
-        yield media_dir
-        return
-    with TemporaryDirectory(prefix="ai-transcribe-") as temp_dir:
-        yield Path(temp_dir)
+def _media_work_dir(retry_media_dir: Path):
+    reused = retry_media_dir.exists() and any(retry_media_dir.iterdir())
+    retry_media_dir.mkdir(parents=True, exist_ok=True)
+    if reused:
+        print(f"Reusing media from the previous run: {retry_media_dir}", file=sys.stderr)
+    try:
+        yield retry_media_dir
+    except BaseException:
+        if any(retry_media_dir.iterdir()):
+            print(
+                f"Keeping media for retry: {retry_media_dir} "
+                "(rerun the same command to reuse, --force to discard)",
+                file=sys.stderr,
+            )
+        else:
+            retry_media_dir.rmdir()
+        raise
 
 
 def _yt_dlp_args(args: argparse.Namespace) -> list[str]:
@@ -415,9 +459,10 @@ def _run_provider_pass(
     results: list[ProviderResult] = []
     for index, chunk in enumerate(chunks):
         print(f"Transcribing {kind} chunk {index + 1}/{len(chunks)}", file=sys.stderr)
+        route_chunk = adapt_chunk_to_policy(chunk, route.candidate.media_policy)
         result = _transcribe_chunk(
             provider,
-            chunk,
+            route_chunk,
             route=route,
             response_kind=response_kind,
             language=_language_hints(args) if use_context else (),
@@ -461,11 +506,10 @@ def _transcribe_chunk(
             keywords=keywords,
         )
     except UnsupportedMediaError as exc:
-        # OpenRouter's router accepts more containers than some models behind it
-        # (e.g. Azure MAI-Transcribe rejecting stream-copied AAC-in-m4a with a
-        # 422). Re-encode this one chunk to the universal Opus/Ogg format and
-        # retry the same model once, rather than abandoning the preset. If the
-        # chunk was already re-encoded, the provider genuinely cannot take it.
+        # A route can reject a router-accepted container or input size. Re-encode
+        # this chunk to that model's recovery format and retry exactly once. MAI
+        # reports this as either generic 400 or 422; other routes opt in only to
+        # the standard 422 media-rejection status.
         if is_reencoded_chunk(chunk):
             raise
         print(

@@ -122,22 +122,27 @@ mechanism; revisit if OpenRouter grows multi-provider STT routing.
 ## Media Pipeline
 
 yt-dlp downloads bestaudio in its native codec (`-x` without `--audio-format`).
-ffmpeg stream-copies only codecs accepted by every possible route: OpenRouter-
-only routes can retain Opus, Vorbis, AAC, MP3, or FLAC, while a direct OpenAI
-route restricts copying to AAC and MP3. Other inputs are encoded once to the
-selected common recovery format: Opus/Ogg for OpenRouter-only work, MP4/AAC
-when a direct OpenAI route might receive the chunk. This avoids both needless
-transcodes and container leakage across fallback routes.
+ffmpeg prepares canonical chunks for the first accuracy route: OpenRouter can
+retain Opus, Vorbis, AAC, MP3, or FLAC, while direct OpenAI copying is limited to
+AAC and MP3. A later route that cannot accept a canonical chunk gets its own
+cached adaptation—Opus/Ogg for OpenRouter or AAC/M4A for OpenAI—without changing
+timestamp boundaries.
 
 Because stream copy keeps the source bitrate, a 20-minute chunk of ~150 kbps
-YouTube Opus can exceed an upstream provider's input limit. The chunker selects
-a common policy before processing media: OpenAI-only routes, including the
-Whisper timestamp pass, use the documented 25 MiB ceiling and MP4/AAC recovery
-encoding; OpenRouter-only routes use the existing conservative 10 MiB cap; a
-mixed fallback set uses its strictest cap and MP4/AAC. The latter preserves the
-observed MAI container-recovery path but is not presented as a published MAI
-limit. `--chunk-seconds` remains the upper bound, and the effective chunk length
-is recorded in the bundle.
+YouTube Opus can exceed an upstream provider's input limit. Canonical chunks use
+the first accuracy route's policy: OpenRouter-first work keeps Opus/Ogg under the
+conservative 10 MiB cap, while OpenAI-first work uses its documented 25 MiB
+ceiling and AAC/M4A recovery format. Later fallback and timestamp routes get
+cached adaptations of those same boundaries. MAI's opaque media failures are
+observed as HTTP 400 or 422, so either status triggers one bounded Opus/Ogg retry
+for that model; neither the cap nor recovery format is presented as a published
+MAI contract. `--chunk-seconds` remains the upper bound.
+
+Incomplete runs retain downloaded source audio for URL inputs, canonical chunks,
+a source/policy/chunk-inventory manifest, and route adaptations under the output
+directory's hidden `.retry-media` cache. Inventory hashes reject missing or
+truncated chunks. A successful bundle/render removes the cache unless
+`--keep-temp-media` is set.
 
 ## Runtime Selection
 

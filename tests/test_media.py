@@ -1,8 +1,27 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
 
-from ai_transcribe.media import output_directory, resolve_local_source
+import pytest
+
+import ai_transcribe.media as media_module
+from ai_transcribe.media import (
+    MediaError,
+    _canonical_chunks,
+    adapt_chunk_to_policy,
+    chunk_codec_args,
+    download_audio,
+    effective_copy_chunk_seconds,
+    make_chunks,
+    output_directory,
+    resolve_local_source,
+)
+from ai_transcribe.presets import OPENAI_MEDIA_POLICY, OPENROUTER_MEDIA_POLICY
 
 
 def test_output_directory_matches_archiver_identity_shape(tmp_path) -> None:
@@ -50,6 +69,40 @@ def test_resolve_local_source_uses_yt_dlp_info_sidecar(tmp_path) -> None:
     assert metadata["info_json_path"] == str(info)
 
 
+def test_canonical_chunks_include_and_numerically_order_five_digit_indexes(tmp_path) -> None:
+    for index in (10_000, 9_999, 2):
+        (tmp_path / f"chunk_{index:04d}.ogg").write_bytes(b"audio")
+    (tmp_path / "chunk_0002.adapted-aac.m4a").write_bytes(b"adaptation")
+
+    assert [path.name for path in _canonical_chunks(tmp_path)] == [
+        "chunk_0002.ogg",
+        "chunk_9999.ogg",
+        "chunk_10000.ogg",
+    ]
+
+
+def test_download_audio_reuses_complete_retry_cache(monkeypatch, tmp_path) -> None:
+    cached = tmp_path / "source.webm"
+    cached.write_bytes(b"complete audio")
+    (tmp_path / "source.webm.part").write_bytes(b"partial audio")
+    monkeypatch.setattr("ai_transcribe.media._run", lambda cmd: pytest.fail("yt-dlp should not run"))
+
+    assert download_audio("https://example.test/video", tmp_path) == cached
+
+
+def test_download_audio_rejects_part_file_after_exit_zero(monkeypatch, tmp_path) -> None:
+    partial = tmp_path / "source.webm.part"
+    partial.write_bytes(b"partial audio")
+    monkeypatch.setattr("ai_transcribe.media.shutil.which", lambda command: f"/usr/bin/{command}")
+    monkeypatch.setattr(
+        "ai_transcribe.media._run",
+        lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=f"{partial}\n", stderr=""),
+    )
+
+    with pytest.raises(MediaError, match="no complete audio file"):
+        download_audio("https://example.test/video", tmp_path)
+
+
 def test_resolve_info_json_source_finds_sibling_media(tmp_path) -> None:
     media = tmp_path / "Video [id].webm"
     media.write_bytes(b"not really audio")
@@ -62,14 +115,6 @@ def test_resolve_info_json_source_finds_sibling_media(tmp_path) -> None:
     assert metadata["id"] == "id"
     assert metadata["title"] == "Video"
 
-
-import shutil
-import subprocess
-
-import pytest
-
-from ai_transcribe.media import common_media_policy, chunk_codec_args, effective_copy_chunk_seconds, make_chunks
-from ai_transcribe.presets import OPENAI_MEDIA_POLICY, OPENROUTER_MEDIA_POLICY
 
 _HAS_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 
@@ -115,7 +160,7 @@ def test_make_chunks_segments_without_reencoding_when_possible(
     source = _make_tone(tmp_path, name, codec_args)
 
     chunks, effective_seconds = make_chunks(
-        source, tmp_path / "chunks", chunk_seconds=1, force=False, policy=OPENROUTER_MEDIA_POLICY
+        source, tmp_path / "chunks", chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
     )
 
     assert len(chunks) >= 2
@@ -124,9 +169,85 @@ def test_make_chunks_segments_without_reencoding_when_possible(
     assert all(chunk.stat().st_size > 0 for chunk in chunks)
     # cached on second call
     cached, _ = make_chunks(
-        source, tmp_path / "chunks", chunk_seconds=1, force=False, policy=OPENROUTER_MEDIA_POLICY
+        source, tmp_path / "chunks", chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
     )
     assert cached == chunks
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_chunk_manifest_rebuilds_missing_and_truncated_chunks(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+    chunks_dir = tmp_path / "chunks"
+    chunks, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
+    )
+    expected_names = [chunk.name for chunk in chunks]
+    expected_sizes = {chunk.name: chunk.stat().st_size for chunk in chunks}
+
+    chunks[-1].unlink()
+    rebuilt, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
+    )
+    assert [chunk.name for chunk in rebuilt] == expected_names
+
+    rebuilt[0].write_bytes(rebuilt[0].read_bytes()[:100])
+    rebuilt_again, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
+    )
+    assert {chunk.name: chunk.stat().st_size for chunk in rebuilt_again} == expected_sizes
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_make_chunks_serializes_concurrent_builds(monkeypatch, tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+    chunks_dir = tmp_path / "chunks"
+    build_started = Event()
+    allow_finish = Event()
+    builds = 0
+
+    def delayed_build(cmd):
+        nonlocal builds
+        builds += 1
+        pattern = cmd[-1]
+        Path(pattern.replace("%04d", "0000")).write_bytes(b"first chunk")
+        build_started.set()
+        assert allow_finish.wait(timeout=5)
+        Path(pattern.replace("%04d", "0001")).write_bytes(b"second chunk")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media_module, "_run", delayed_build)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(
+            make_chunks, source, chunks_dir, 1, OPENROUTER_MEDIA_POLICY
+        )
+        assert build_started.wait(timeout=5)
+        second = pool.submit(
+            make_chunks, source, chunks_dir, 1, OPENROUTER_MEDIA_POLICY
+        )
+        allow_finish.set()
+        first_chunks, _ = first.result(timeout=5)
+        second_chunks, _ = second.result(timeout=5)
+
+    assert builds == 1
+    assert [chunk.name for chunk in first_chunks] == ["chunk_0000.ogg", "chunk_0001.ogg"]
+    assert [chunk.name for chunk in second_chunks] == ["chunk_0000.ogg", "chunk_0001.ogg"]
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_chunk_manifest_rebuilds_when_media_policy_changes(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+    chunks_dir = tmp_path / "chunks"
+
+    openrouter_chunks, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
+    )
+    openai_chunks, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, policy=OPENAI_MEDIA_POLICY
+    )
+
+    assert all(chunk.suffix == ".ogg" for chunk in openrouter_chunks)
+    assert all(chunk.suffix == ".m4a" for chunk in openai_chunks)
+    assert not any(chunk.exists() for chunk in openrouter_chunks)
 
 
 def test_effective_copy_chunk_seconds_caps_by_size_budget() -> None:
@@ -141,9 +262,39 @@ def test_effective_copy_chunk_seconds_caps_by_size_budget() -> None:
     assert effective_copy_chunk_seconds(10**12, 3600, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 60
 
 
-def test_common_media_policy_uses_aac_for_openai_fallbacks() -> None:
-    policy = common_media_policy((OPENROUTER_MEDIA_POLICY, OPENAI_MEDIA_POLICY))
+def test_failed_url_opus_uses_multiple_openrouter_chunks() -> None:
+    duration = 983
+    source_size = int(duration * (137_556 / 8))
 
-    assert policy.copy_codecs == frozenset({"aac", "mp3"})
-    assert policy.max_copy_chunk_bytes == OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes
-    assert policy.safe_extension == "m4a"
+    effective = effective_copy_chunk_seconds(
+        source_size,
+        duration,
+        1200,
+        OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes,
+    )
+
+    assert effective < duration
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_openai_fallback_replaces_truncated_cached_adaptation(tmp_path) -> None:
+    chunk = _make_tone(tmp_path, "chunk_0000.ogg", ["-c:a", "libopus", "-b:a", "32k"])
+    expected = tmp_path / "chunk_0000.adapted-aac.m4a"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(chunk), "-t", "2", "-ac", "1", "-ar", "16000",
+            "-c:a", "aac", "-b:a", "48k", str(expected),
+        ],
+        check=True,
+    )
+    truncated_size = expected.stat().st_size
+
+    adapted = adapt_chunk_to_policy(chunk, OPENAI_MEDIA_POLICY)
+    reused = adapt_chunk_to_policy(chunk, OPENAI_MEDIA_POLICY)
+
+    assert adapted.suffix == ".m4a"
+    assert adapted.name == "chunk_0000.adapted-aac.m4a"
+    assert adapted.stat().st_size > truncated_size
+    assert reused == adapted
+    assert chunk.exists()

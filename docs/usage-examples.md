@@ -151,12 +151,22 @@ even though the command exited successfully. `--backend openai --preset best`
 now selects `gpt-transcribe`, so this warning applies only when the older model
 is selected explicitly or reached as a fallback.
 
-Chunk preparation is route-aware. OpenAI-only routes use MP4/AAC recovery and
-the documented 25 MiB cap. OpenRouter-only runs retain the conservative 10 MiB
-stream-copy cap and retry a 422 container rejection once with Opus/Ogg. A mixed
-fallback set uses a shared MP4/AAC encoding with the strictest applicable cap.
-The retry is observed recovery behavior, not a claim that every OpenRouter
-upstream accepts that format.
+Chunk preparation starts with the first selected accuracy route. An
+OpenRouter-first run therefore preserves size-capped Opus/Ogg for MAI; a later
+OpenAI fallback or Whisper timestamp pass gets a cached AAC/M4A adaptation of
+the same chunk. MAI's opaque media rejection can arrive as HTTP 400 or 422, so
+both statuses get one bounded Opus/Ogg recovery retry for that model only. The
+recovery is observed behavior, not a published MAI capability.
+
+Incomplete runs retain `.retry-media` under the output directory: downloaded
+audio for URL inputs, plus canonical chunks and route adaptations for every
+input. Re-running the same command reuses valid media. The manifest records the
+source, policy, and chunk inventory hashes, so changed, missing, or truncated
+chunks rebuild instead of silently omitting audio. Identical concurrent commands
+serialize per output directory, so a second process reuses the first completed
+bundle instead of reading in-progress chunks or paying for a duplicate pass. The
+cache is deleted after successful output unless `--keep-temp-media` is set;
+`--force` discards it before a new attempt.
 
 Use `usage.json` as a sanity check. If a `gpt-4o-transcribe` run shows a chunk
 with `"output_tokens": 2048`, treat that transcript as suspect and rerun with a

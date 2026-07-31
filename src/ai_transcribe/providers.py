@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from .presets import MAI_TRANSCRIBE_MODEL
+
 
 class TranscriptionError(RuntimeError):
     pass
@@ -20,11 +22,12 @@ class ModelUnavailableError(TranscriptionError):
 
 
 class UnsupportedMediaError(TranscriptionError):
-    """The provider understood the request but rejected the audio payload
-    (HTTP 422). OpenRouter's router accepts more containers than every model
-    behind it does — e.g. an Azure-backed model rejecting stream-copied
-    AAC-in-m4a. Callers may re-encode the chunk to a universal format and
-    retry the same model rather than switching presets."""
+    """The provider rejected an otherwise valid route's audio payload.
+
+    HTTP 422 is the general media-rejection signal. Azure MAI also hides
+    container/size failures behind a generic HTTP 400, so that model opts into
+    the same bounded recovery path.
+    """
 
 
 @dataclass(frozen=True)
@@ -165,7 +168,12 @@ class OpenRouterTranscriber:
         }
         with httpx.Client(timeout=None) as client:
             response = client.post(self.endpoint, headers=headers, json=payload)
-        _raise_for_status(response, "OpenRouter transcription failed")
+        media_error_statuses = {400, 422} if model == MAI_TRANSCRIBE_MODEL else {422}
+        _raise_for_status(
+            response,
+            "OpenRouter transcription failed",
+            media_error_statuses=media_error_statuses,
+        )
         raw = response.json()
         return _result_from_raw(raw)
 
@@ -287,7 +295,12 @@ def _float_or_none(value: Any) -> float | None:
         return None
 
 
-def _raise_for_status(response: httpx.Response, prefix: str) -> None:
+def _raise_for_status(
+    response: httpx.Response,
+    prefix: str,
+    *,
+    media_error_statuses: frozenset[int] | set[int] = frozenset({422}),
+) -> None:
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
@@ -299,7 +312,7 @@ def _raise_for_status(response: httpx.Response, prefix: str) -> None:
             pass
         if response.status_code == 404:
             error_class: type[TranscriptionError] = ModelUnavailableError
-        elif response.status_code == 422:
+        elif response.status_code in media_error_statuses:
             error_class = UnsupportedMediaError
         else:
             error_class = TranscriptionError
