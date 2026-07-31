@@ -12,6 +12,7 @@ import pytest
 import ai_transcribe.media as media_module
 from ai_transcribe.media import (
     MediaError,
+    _canonical_chunks,
     adapt_chunk_to_policy,
     chunk_codec_args,
     download_audio,
@@ -66,6 +67,18 @@ def test_resolve_local_source_uses_yt_dlp_info_sidecar(tmp_path) -> None:
     assert metadata["source_type"] == "local"
     assert metadata["local_media_path"] == str(media)
     assert metadata["info_json_path"] == str(info)
+
+
+def test_canonical_chunks_include_and_numerically_order_five_digit_indexes(tmp_path) -> None:
+    for index in (10_000, 9_999, 2):
+        (tmp_path / f"chunk_{index:04d}.ogg").write_bytes(b"audio")
+    (tmp_path / "chunk_0002.adapted-aac.m4a").write_bytes(b"adaptation")
+
+    assert [path.name for path in _canonical_chunks(tmp_path)] == [
+        "chunk_0002.ogg",
+        "chunk_9999.ogg",
+        "chunk_10000.ogg",
+    ]
 
 
 def test_download_audio_reuses_complete_retry_cache(monkeypatch, tmp_path) -> None:

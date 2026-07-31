@@ -372,11 +372,12 @@ def _make_chunks_locked(
 
 
 def _canonical_chunks(chunks_dir: Path) -> list[Path]:
-    return sorted(
-        path
-        for path in chunks_dir.iterdir()
-        if path.is_file() and re.fullmatch(r"chunk_\d{4}\.[^.]+", path.name)
-    )
+    indexed: list[tuple[int, Path]] = []
+    for path in chunks_dir.iterdir():
+        match = re.fullmatch(r"chunk_(\d{4,})\.[^.]+", path.name)
+        if path.is_file() and match:
+            indexed.append((int(match.group(1)), path))
+    return [path for _, path in sorted(indexed, key=lambda item: (item[0], item[1].name))]
 
 
 def _chunk_manifest(
