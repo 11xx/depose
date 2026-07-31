@@ -511,6 +511,47 @@ def test_completed_bundle_cleans_stale_retry_cache(monkeypatch: pytest.MonkeyPat
     assert not retry_file.parent.exists()
 
 
+def test_incomplete_bundle_resumes_retained_media(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys
+) -> None:
+    from ai_transcribe.bundle import BUNDLE_FILENAME
+
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    bundle_path = output_dir / BUNDLE_FILENAME
+    bundle_path.write_text("{", encoding="utf-8")
+    retry_file = output_dir / ".retry-media" / "source.ogg"
+    retry_file.parent.mkdir()
+    retry_file.write_bytes(b"cached audio")
+    accuracy_calls = 0
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", lambda *args, **kwargs: ([source], 1200))
+
+    def run_accuracy(routes, **kwargs):
+        nonlocal accuracy_calls
+        accuracy_calls += 1
+        return routes[0], {"id": "accuracy"}, []
+
+    monkeypatch.setattr("ai_transcribe.cli._run_accuracy_pass_with_fallback", run_accuracy)
+    monkeypatch.setattr("ai_transcribe.cli._final_segments", lambda *args, **kwargs: [])
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
+    monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    status = _run(_args(source=str(source), output_dir=tmp_path))
+
+    assert status == 0
+    assert accuracy_calls == 1
+    assert f"Ignoring incomplete bundle and resuming cached media: {bundle_path}" in capsys.readouterr().err
+
+
 def test_success_keeps_retry_media_when_requested(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:

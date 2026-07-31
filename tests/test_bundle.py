@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from ai_transcribe.bundle import (
     BUNDLE_FILENAME,
     build_bundle,
@@ -65,6 +69,27 @@ def test_bundle_keeps_raw_response_without_views(tmp_path) -> None:
         "usage.json",
         "meta.json",
     ]
+
+
+def test_bundle_write_preserves_previous_file_when_temp_write_is_interrupted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    original_bundle = {"schema": "ai-transcribe.bundle", "schema_version": 1, "value": "old"}
+    replacement_bundle = {"schema": "ai-transcribe.bundle", "schema_version": 1, "value": "new"}
+    path = write_bundle(tmp_path, original_bundle)
+    real_write_text = Path.write_text
+
+    def interrupted_write(temp_path: Path, data: str, **kwargs):
+        real_write_text(temp_path, "{", **kwargs)
+        raise OSError("interrupted write")
+
+    monkeypatch.setattr(Path, "write_text", interrupted_write)
+
+    with pytest.raises(OSError, match="interrupted write"):
+        write_bundle(tmp_path, replacement_bundle)
+
+    assert read_bundle(path)["value"] == "old"
+    assert not list(tmp_path.glob(".*.tmp"))
 
 
 def test_bundle_helpers_read_canonical_segments_and_usage(tmp_path) -> None:

@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .providers import ProviderResult
 from .render import TranscriptSegment
@@ -127,7 +128,15 @@ def build_chunk_records(chunks: list[Path], chunk_seconds: int, duration: Any) -
 
 def write_bundle(output_dir: Path, bundle: dict[str, Any]) -> Path:
     path = output_dir / BUNDLE_FILENAME
-    path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temp_path.write_text(
+            json.dumps(bundle, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return path
 
 

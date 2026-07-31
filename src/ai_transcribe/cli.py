@@ -135,11 +135,19 @@ def _run_for_output(
     bundle_path = output_dir / BUNDLE_FILENAME
     retry_media_dir = output_dir / ".retry-media"
     if bundle_path.exists() and not args.force:
-        final_path = _write_derived_outputs(output_dir, read_bundle(bundle_path))
-        if not args.keep_temp_media:
-            shutil.rmtree(retry_media_dir, ignore_errors=True)
-        print(final_path)
-        return 0
+        try:
+            existing_bundle = read_bundle(bundle_path)
+        except json.JSONDecodeError:
+            print(
+                f"Ignoring incomplete bundle and resuming cached media: {bundle_path}",
+                file=sys.stderr,
+            )
+        else:
+            final_path = _write_derived_outputs(output_dir, existing_bundle)
+            if not args.keep_temp_media:
+                shutil.rmtree(retry_media_dir, ignore_errors=True)
+            print(final_path)
+            return 0
 
     output_dir.mkdir(parents=True, exist_ok=True)
     metadata_snapshot = _metadata_snapshot(metadata)

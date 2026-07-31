@@ -162,6 +162,8 @@ for transcript artifacts:
 metadata, run config, pass records, raw provider responses, usage, and canonical
 tracks. The human/export files are deterministic renders derived from the
 bundle, so they can be deleted and regenerated without losing transcript state.
+The bundle is published atomically; an incomplete JSON file is treated as an
+unfinished run so retained media can resume it.
 Downloaded audio and generated media chunks are failure-only cache data by
 default: retained for retries after an error, then removed after successful
 output. Use `--keep-temp-media` to retain them after success for debugging.
