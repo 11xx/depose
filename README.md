@@ -69,10 +69,10 @@ model table and rationale.
 `AI_TRANSCRIBE_SORT=speed` to make it the default. A prompt, keyword, or
 multilingual request filters preset candidates to models with a verified request
 contract, so the command does not silently discard those hints. Audio policy is
-also route-aware: OpenAI-only routes use documented MP4/AAC recovery and the
-25 MiB upload limit, while OpenRouter-only routes retain a conservative 10 MiB
-stream-copy cap and the observed one-time Opus/Ogg recovery retry. A mixed
-fallback set uses a common encoding and its strictest size cap.
+also route-aware: canonical chunks use the first selected route's policy, so an
+OpenRouter-first MAI run keeps size-capped Opus/Ogg instead of being pre-encoded
+for a possible OpenAI fallback. Later fallback and timestamp routes receive
+cached per-route adaptations without changing chunk boundaries.
 
 Check credential lookup without touching YouTube or calling a paid API:
 
@@ -139,10 +139,13 @@ domain-term handling.
 
 ## Inputs and Outputs
 
-For URL inputs, `ai-transcribe` asks `yt-dlp` for metadata, downloads a temporary
-audio file, chunks it under a temporary directory, uploads each chunk, and then
-removes the temporary media files after the transcript is written. Use
-`--keep-temp-media` to leave that temporary directory in `/tmp` for debugging.
+For URL inputs, `ai-transcribe` asks `yt-dlp` for metadata and keeps downloaded
+audio, chunks, and route adaptations in a hidden `.retry-media` directory under
+the transcript output directory while the run is incomplete. A provider or
+output failure leaves that cache in place, and the next invocation reuses it
+instead of downloading and preprocessing the source again. Successful output
+removes the cache. `--force` discards it before rebuilding; `--keep-temp-media`
+uses a separately retained `/tmp` directory for debugging.
 
 For local inputs, pass either a media file or a yt-dlp `.info.json` sidecar. When
 the sidecar exists beside the media file, the CLI uses it automatically. This is
@@ -161,7 +164,8 @@ for transcript artifacts:
 metadata, run config, pass records, raw provider responses, usage, and canonical
 tracks. The human/export files are deterministic renders derived from the
 bundle, so they can be deleted and regenerated without losing transcript state.
-Downloaded audio and generated media chunks are temporary by default.
+Downloaded audio and generated media chunks are failure-only cache data: retained
+for retries after an error, then removed after successful output.
 
 ## Timestamp Detail
 

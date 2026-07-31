@@ -3,11 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import mkdtemp
 from typing import Any
 
 from .alignment import align_accuracy_to_timestamps
@@ -23,7 +24,7 @@ from .bundle import (
 )
 from .media import (
     MediaError,
-    common_media_policy,
+    adapt_chunk_to_policy,
     download_audio,
     fetch_metadata,
     is_local_source,
@@ -110,8 +111,10 @@ def _run(args: argparse.Namespace) -> int:
     output_dir = output_directory(base_dir, metadata)
     bundle_path = output_dir / BUNDLE_FILENAME
 
+    retry_media_dir = output_dir / ".retry-media"
     if bundle_path.exists() and not args.force:
         final_path = _write_derived_outputs(output_dir, read_bundle(bundle_path))
+        shutil.rmtree(retry_media_dir, ignore_errors=True)
         print(final_path)
         return 0
 
@@ -126,10 +129,14 @@ def _run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    media_routes = routes + ((timestamp_route,) if timestamp_route else ())
-    media_policy = common_media_policy(tuple(item.candidate.media_policy for item in media_routes))
+    media_policy = routes[0].candidate.media_policy
+    if args.force:
+        shutil.rmtree(retry_media_dir, ignore_errors=True)
 
-    with _media_work_dir(keep_temp_media=args.keep_temp_media) as media_work_dir:
+    with _media_work_dir(
+        keep_temp_media=args.keep_temp_media,
+        retry_media_dir=retry_media_dir,
+    ) as media_work_dir:
         if local_media_path:
             audio_path = local_media_path
         else:
@@ -221,6 +228,8 @@ def _run(args: argparse.Namespace) -> int:
     )
     write_bundle(output_dir, bundle)
     final_path = _write_derived_outputs(output_dir, bundle)
+    if not args.keep_temp_media:
+        shutil.rmtree(retry_media_dir, ignore_errors=True)
     print(final_path)
     return 0
 
@@ -330,14 +339,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 @contextmanager
-def _media_work_dir(keep_temp_media: bool):
+def _media_work_dir(keep_temp_media: bool, retry_media_dir: Path):
     if keep_temp_media:
         media_dir = Path(mkdtemp(prefix="ai-transcribe-"))
         print(f"Keeping temporary media work dir: {media_dir}", file=sys.stderr)
         yield media_dir
         return
-    with TemporaryDirectory(prefix="ai-transcribe-") as temp_dir:
-        yield Path(temp_dir)
+    reused = retry_media_dir.exists() and any(retry_media_dir.iterdir())
+    retry_media_dir.mkdir(parents=True, exist_ok=True)
+    if reused:
+        print(f"Reusing retry media cache: {retry_media_dir}", file=sys.stderr)
+    try:
+        yield retry_media_dir
+    except BaseException:
+        print(f"Retaining retry media cache: {retry_media_dir}", file=sys.stderr)
+        raise
 
 
 def _yt_dlp_args(args: argparse.Namespace) -> list[str]:
@@ -415,9 +431,10 @@ def _run_provider_pass(
     results: list[ProviderResult] = []
     for index, chunk in enumerate(chunks):
         print(f"Transcribing {kind} chunk {index + 1}/{len(chunks)}", file=sys.stderr)
+        route_chunk = adapt_chunk_to_policy(chunk, route.candidate.media_policy)
         result = _transcribe_chunk(
             provider,
-            chunk,
+            route_chunk,
             route=route,
             response_kind=response_kind,
             language=_language_hints(args) if use_context else (),
@@ -461,11 +478,10 @@ def _transcribe_chunk(
             keywords=keywords,
         )
     except UnsupportedMediaError as exc:
-        # OpenRouter's router accepts more containers than some models behind it
-        # (e.g. Azure MAI-Transcribe rejecting stream-copied AAC-in-m4a with a
-        # 422). Re-encode this one chunk to the universal Opus/Ogg format and
-        # retry the same model once, rather than abandoning the preset. If the
-        # chunk was already re-encoded, the provider genuinely cannot take it.
+        # A route can reject a router-accepted container or input size. Re-encode
+        # this chunk to that model's recovery format and retry exactly once. MAI
+        # reports this as either generic 400 or 422; other routes opt in only to
+        # the standard 422 media-rejection status.
         if is_reencoded_chunk(chunk):
             raise
         print(

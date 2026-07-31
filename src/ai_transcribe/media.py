@@ -131,11 +131,19 @@ def download_audio(
     require_command("yt-dlp")
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    existing = sorted(work_dir.glob("source.*"))
-    if existing and not force:
-        return existing[0]
-    for path in existing:
-        path.unlink()
+    source_files = sorted(work_dir.glob("source.*"))
+    cached = [
+        path
+        for path in source_files
+        if path.is_file()
+        and not path.name.endswith(".part")
+        and path.suffix.lower() in MEDIA_EXTENSIONS
+    ]
+    if cached and not force:
+        return cached[0]
+    for path in source_files:
+        if path.is_file():
+            path.unlink()
 
     template = str(work_dir / "source.%(ext)s")
     # -x without --audio-format keeps the native audio codec (no re-encode);
@@ -180,34 +188,7 @@ COPY_CHUNK_FORMATS: dict[str, tuple[str, str]] = {
 }
 # Marker in a re-encoded chunk's filename so a single retry never loops.
 REENCODED_MARKER = ".reencoded"
-
-
-def common_media_policy(policies: tuple[MediaPolicy, ...]) -> MediaPolicy:
-    """Return a conservative policy accepted by every possible route."""
-    if not policies:
-        raise MediaError("No media policies were supplied")
-    copy_codecs = policies[0].copy_codecs
-    for policy in policies[1:]:
-        copy_codecs = copy_codecs & policy.copy_codecs
-    max_copy_chunk_bytes = min(policy.max_copy_chunk_bytes for policy in policies)
-    safe_policy = next(
-        (
-            policy
-            for policy in policies
-            if all(policy.safe_codec in other.copy_codecs for other in policies)
-        ),
-        None,
-    )
-    if safe_policy is None:
-        raise MediaError("Configured transcription routes have no common safe audio encoding")
-    return MediaPolicy(
-        copy_codecs=copy_codecs,
-        max_copy_chunk_bytes=max_copy_chunk_bytes,
-        safe_codec=safe_policy.safe_codec,
-        safe_extension=safe_policy.safe_extension,
-        safe_segment_format=safe_policy.safe_segment_format,
-        safe_codec_args=safe_policy.safe_codec_args,
-    )
+CHUNK_MANIFEST = "manifest.json"
 
 
 def chunk_codec_args(audio_path: Path, policy: MediaPolicy) -> tuple[str, str, list[str]]:
@@ -224,10 +205,24 @@ def is_reencoded_chunk(chunk_path: Path) -> bool:
     return REENCODED_MARKER in chunk_path.suffixes
 
 
+def adapt_chunk_to_policy(chunk_path: Path, policy: MediaPolicy) -> Path:
+    """Return the chunk itself or a cached route-compatible adaptation."""
+    if _probe_audio_codec(chunk_path) in policy.copy_codecs:
+        return chunk_path
+    dest = chunk_path.with_suffix(f".adapted-{policy.safe_codec}.{policy.safe_extension}")
+    return _transcode_cached(chunk_path, dest, policy)
+
+
 def transcode_chunk_to_safe(chunk_path: Path, policy: MediaPolicy) -> Path:
-    """Re-encode one rejected chunk to the selected route's safe encoding."""
-    require_command("ffmpeg")
+    """Re-encode one rejected chunk once to the selected route's safe encoding."""
     dest = chunk_path.with_suffix(f"{REENCODED_MARKER}.{policy.safe_extension}")
+    return _transcode_cached(chunk_path, dest, policy)
+
+
+def _transcode_cached(chunk_path: Path, dest: Path, policy: MediaPolicy) -> Path:
+    require_command("ffmpeg")
+    if dest.exists() and dest.stat().st_mtime_ns >= chunk_path.stat().st_mtime_ns:
+        return dest
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -271,6 +266,7 @@ def make_chunks(
     require_command("ffmpeg")
     chunks_dir.mkdir(parents=True, exist_ok=True)
 
+    requested_chunk_seconds = chunk_seconds
     extension, segment_format, codec_args = chunk_codec_args(audio_path, policy)
     if codec_args == ["-c:a", "copy"]:
         chunk_seconds = effective_copy_chunk_seconds(
@@ -280,11 +276,13 @@ def make_chunks(
             policy.max_copy_chunk_bytes,
         )
 
-    existing = sorted(chunks_dir.glob("chunk_*.*"))
-    if existing and not force:
+    manifest = _chunk_manifest(audio_path, requested_chunk_seconds, chunk_seconds, policy)
+    existing = _canonical_chunks(chunks_dir)
+    if existing and not force and _read_chunk_manifest(chunks_dir) == manifest:
         return existing, chunk_seconds
-    for path in existing:
-        path.unlink()
+    if any(chunks_dir.iterdir()):
+        shutil.rmtree(chunks_dir)
+        chunks_dir.mkdir(parents=True)
 
     output_pattern = str(chunks_dir / f"chunk_%04d.{extension}")
     cmd = [
@@ -308,10 +306,55 @@ def make_chunks(
         output_pattern,
     ]
     _run(cmd)
-    chunks = sorted(chunks_dir.glob(f"chunk_*.{extension}"))
+    chunks = _canonical_chunks(chunks_dir)
     if not chunks:
         raise MediaError("ffmpeg completed but no chunks were produced")
+    (chunks_dir / CHUNK_MANIFEST).write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     return chunks, chunk_seconds
+
+
+def _canonical_chunks(chunks_dir: Path) -> list[Path]:
+    return sorted(
+        path
+        for path in chunks_dir.iterdir()
+        if path.is_file() and re.fullmatch(r"chunk_\d{4}\.[^.]+", path.name)
+    )
+
+
+def _chunk_manifest(
+    audio_path: Path,
+    requested_chunk_seconds: int,
+    effective_chunk_seconds: int,
+    policy: MediaPolicy,
+) -> dict[str, Any]:
+    stat = audio_path.stat()
+    return {
+        "source": {
+            "path": str(audio_path.resolve()),
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        },
+        "requested_chunk_seconds": requested_chunk_seconds,
+        "effective_chunk_seconds": effective_chunk_seconds,
+        "policy": {
+            "copy_codecs": sorted(policy.copy_codecs),
+            "max_copy_chunk_bytes": policy.max_copy_chunk_bytes,
+            "safe_codec": policy.safe_codec,
+            "safe_extension": policy.safe_extension,
+            "safe_segment_format": policy.safe_segment_format,
+            "safe_codec_args": list(policy.safe_codec_args),
+        },
+    }
+
+
+def _read_chunk_manifest(chunks_dir: Path) -> dict[str, Any] | None:
+    try:
+        return json.loads((chunks_dir / CHUNK_MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:

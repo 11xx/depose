@@ -1,8 +1,21 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 
-from ai_transcribe.media import output_directory, resolve_local_source
+import pytest
+
+from ai_transcribe.media import (
+    adapt_chunk_to_policy,
+    chunk_codec_args,
+    download_audio,
+    effective_copy_chunk_seconds,
+    make_chunks,
+    output_directory,
+    resolve_local_source,
+)
+from ai_transcribe.presets import OPENAI_MEDIA_POLICY, OPENROUTER_MEDIA_POLICY
 
 
 def test_output_directory_matches_archiver_identity_shape(tmp_path) -> None:
@@ -50,6 +63,15 @@ def test_resolve_local_source_uses_yt_dlp_info_sidecar(tmp_path) -> None:
     assert metadata["info_json_path"] == str(info)
 
 
+def test_download_audio_reuses_complete_retry_cache(monkeypatch, tmp_path) -> None:
+    cached = tmp_path / "source.webm"
+    cached.write_bytes(b"complete audio")
+    (tmp_path / "source.webm.part").write_bytes(b"partial audio")
+    monkeypatch.setattr("ai_transcribe.media._run", lambda cmd: pytest.fail("yt-dlp should not run"))
+
+    assert download_audio("https://example.test/video", tmp_path, force=False) == cached
+
+
 def test_resolve_info_json_source_finds_sibling_media(tmp_path) -> None:
     media = tmp_path / "Video [id].webm"
     media.write_bytes(b"not really audio")
@@ -62,14 +84,6 @@ def test_resolve_info_json_source_finds_sibling_media(tmp_path) -> None:
     assert metadata["id"] == "id"
     assert metadata["title"] == "Video"
 
-
-import shutil
-import subprocess
-
-import pytest
-
-from ai_transcribe.media import common_media_policy, chunk_codec_args, effective_copy_chunk_seconds, make_chunks
-from ai_transcribe.presets import OPENAI_MEDIA_POLICY, OPENROUTER_MEDIA_POLICY
 
 _HAS_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 
@@ -129,6 +143,23 @@ def test_make_chunks_segments_without_reencoding_when_possible(
     assert cached == chunks
 
 
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_chunk_manifest_rebuilds_when_media_policy_changes(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+    chunks_dir = tmp_path / "chunks"
+
+    openrouter_chunks, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, force=False, policy=OPENROUTER_MEDIA_POLICY
+    )
+    openai_chunks, _ = make_chunks(
+        source, chunks_dir, chunk_seconds=1, force=False, policy=OPENAI_MEDIA_POLICY
+    )
+
+    assert all(chunk.suffix == ".ogg" for chunk in openrouter_chunks)
+    assert all(chunk.suffix == ".m4a" for chunk in openai_chunks)
+    assert not any(chunk.exists() for chunk in openrouter_chunks)
+
+
 def test_effective_copy_chunk_seconds_caps_by_size_budget() -> None:
     # 150 kbps source: the OpenRouter 10 MiB budget allows ~559 seconds per chunk.
     size = 30 * 60 * (150_000 // 8)
@@ -141,9 +172,29 @@ def test_effective_copy_chunk_seconds_caps_by_size_budget() -> None:
     assert effective_copy_chunk_seconds(10**12, 3600, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 60
 
 
-def test_common_media_policy_uses_aac_for_openai_fallbacks() -> None:
-    policy = common_media_policy((OPENROUTER_MEDIA_POLICY, OPENAI_MEDIA_POLICY))
+def test_failed_url_opus_uses_multiple_openrouter_chunks() -> None:
+    duration = 983
+    source_size = int(duration * (137_556 / 8))
 
-    assert policy.copy_codecs == frozenset({"aac", "mp3"})
-    assert policy.max_copy_chunk_bytes == OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes
-    assert policy.safe_extension == "m4a"
+    effective = effective_copy_chunk_seconds(
+        source_size,
+        duration,
+        1200,
+        OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes,
+    )
+
+    assert effective < duration
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_openai_fallback_adapts_cached_ogg_without_changing_source(tmp_path) -> None:
+    chunk = _make_tone(tmp_path, "chunk_0000.ogg", ["-c:a", "libopus", "-b:a", "32k"])
+
+    adapted = adapt_chunk_to_policy(chunk, OPENAI_MEDIA_POLICY)
+    reused = adapt_chunk_to_policy(chunk, OPENAI_MEDIA_POLICY)
+
+    assert adapted.suffix == ".m4a"
+    assert adapted.name == "chunk_0000.adapted-aac.m4a"
+    assert adapted.exists()
+    assert reused == adapted
+    assert chunk.exists()

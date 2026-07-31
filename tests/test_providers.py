@@ -33,6 +33,21 @@ def test_raise_for_status_maps_status_to_error_class(status, expected) -> None:
         _raise_for_status(response, "OpenRouter transcription failed")
 
 
+def test_mai_can_opt_http_400_into_bounded_media_recovery() -> None:
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/audio/transcriptions")
+    response = httpx.Response(400, request=request, json={"error": {"message": "Provider returned 400"}})
+
+    with pytest.raises(UnsupportedMediaError):
+        _raise_for_status(
+            response,
+            "OpenRouter transcription failed",
+            media_error_statuses={400, 422},
+        )
+    with pytest.raises(TranscriptionError) as caught:
+        _raise_for_status(response, "OpenRouter transcription failed")
+    assert type(caught.value) is TranscriptionError
+
+
 def test_provider_result_round_trips_word_timestamps() -> None:
     result = ProviderResult.from_json(
         {
