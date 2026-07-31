@@ -201,16 +201,24 @@ def test_failed_url_opus_uses_multiple_openrouter_chunks() -> None:
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
-def test_openai_fallback_replaces_partial_cached_adaptation(tmp_path) -> None:
+def test_openai_fallback_replaces_truncated_cached_adaptation(tmp_path) -> None:
     chunk = _make_tone(tmp_path, "chunk_0000.ogg", ["-c:a", "libopus", "-b:a", "32k"])
     expected = tmp_path / "chunk_0000.adapted-aac.m4a"
-    expected.write_bytes(b"partial audio")
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(chunk), "-t", "2", "-ac", "1", "-ar", "16000",
+            "-c:a", "aac", "-b:a", "48k", str(expected),
+        ],
+        check=True,
+    )
+    truncated_size = expected.stat().st_size
 
     adapted = adapt_chunk_to_policy(chunk, OPENAI_MEDIA_POLICY)
     reused = adapt_chunk_to_policy(chunk, OPENAI_MEDIA_POLICY)
 
     assert adapted.suffix == ".m4a"
     assert adapted.name == "chunk_0000.adapted-aac.m4a"
-    assert adapted.exists()
+    assert adapted.stat().st_size > truncated_size
     assert reused == adapted
     assert chunk.exists()

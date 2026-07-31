@@ -260,7 +260,9 @@ def _cached_transcode_is_valid(chunk_path: Path, dest: Path, policy: MediaPolicy
     dest_duration = _probe_duration(dest)
     if not source_duration or not dest_duration:
         return False
-    return abs(source_duration - dest_duration) <= max(1.0, source_duration * 0.01)
+    # Codec frame rounding is milliseconds, not proportional to chunk length.
+    # A percentage tolerance would accept seconds of missing audio on long chunks.
+    return abs(source_duration - dest_duration) <= 0.1
 
 
 def effective_copy_chunk_seconds(
