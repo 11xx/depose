@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from .providers import ProviderResult
-from .render import TranscriptSegment
+from .render import TranscriptSegment, sum_costs
 
 
 SCHEMA = "ai-transcribe.bundle"
@@ -185,19 +185,6 @@ def bundle_primary_usage(bundle: dict[str, Any]) -> dict[str, Any]:
         "chunks": [],
         "total_cost": None,
     }
-
-
-def sum_costs(chunk_usages: list[dict[str, Any] | None]) -> float | None:
-    total = 0.0
-    found = False
-    for usage in chunk_usages:
-        if not usage:
-            continue
-        cost = usage.get("cost")
-        if isinstance(cost, int | float):
-            total += float(cost)
-            found = True
-    return total if found else None
 
 
 def file_sha256(path: Path) -> str:

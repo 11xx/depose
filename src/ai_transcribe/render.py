@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import textwrap
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -81,7 +82,7 @@ def write_usage(
         "preset": preset,
         "selection_reason": selection_reason,
         "chunks": chunk_usages,
-        "total_cost": _sum_costs(chunk_usages),
+        "total_cost": sum_costs(chunk_usages),
     }
     path.write_text(json.dumps(usage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
@@ -96,17 +97,16 @@ def format_timestamp(seconds: float) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
-def _sum_costs(chunk_usages: list[dict[str, Any] | None]) -> float | None:
+def sum_costs(chunk_usages: list[Mapping[str, Any] | None]) -> float | None:
     total = 0.0
-    found = False
     for usage in chunk_usages:
-        if not usage:
-            continue
+        if not isinstance(usage, Mapping):
+            return None
         cost = usage.get("cost")
-        if isinstance(cost, int | float):
-            total += float(cost)
-            found = True
-    return total if found else None
+        if isinstance(cost, bool) or not isinstance(cost, int | float):
+            return None
+        total += float(cost)
+    return total if chunk_usages else None
 
 
 def _timestamp_detail(segments: list[TranscriptSegment]) -> str:

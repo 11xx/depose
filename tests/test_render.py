@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ai_transcribe.render import TranscriptSegment, format_timestamp, write_transcript
+from ai_transcribe.render import TranscriptSegment, format_timestamp, sum_costs, write_transcript
 
 
 def test_format_timestamp_minutes() -> None:
@@ -9,6 +9,14 @@ def test_format_timestamp_minutes() -> None:
 
 def test_format_timestamp_hours() -> None:
     assert format_timestamp(3661) == "01:01:01"
+
+
+def test_sum_costs_requires_numeric_cost_for_every_chunk() -> None:
+    assert sum_costs([{"cost": 0.01}, {}]) is None
+    assert sum_costs([{"cost": 0.01}, None]) is None
+    assert sum_costs([{"cost": True}]) is None
+    assert sum_costs([]) is None
+    assert sum_costs([{"cost": 0.01}, {"cost": 0.02}]) == 0.03
 
 
 def test_write_transcript_documents_chunk_timestamp_detail(tmp_path) -> None:
