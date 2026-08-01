@@ -694,7 +694,7 @@ def _candidate_for_explicit_model(args: argparse.Namespace) -> ModelCandidate:
         speed="user-selected",
         speed_factor=None,
         note="No preset capability assumption applies.",
-        capabilities=ModelCapabilities(),
+        capabilities=ModelCapabilities(language_hints=1),
         media_policy=OPENROUTER_MEDIA_POLICY if backend == "openrouter" else OPENAI_MEDIA_POLICY,
     )
 

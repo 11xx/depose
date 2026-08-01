@@ -150,6 +150,21 @@ def test_explicit_legacy_model_rejects_unsupported_context(monkeypatch: pytest.M
         _select_route(_args(model=OPENAI_GPT4O.model, language=["en", "fr"]), "json")
 
 
+def test_explicit_non_builtin_model_allows_one_language_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-openrouter")
+    model = "openrouter/some-model"
+
+    route = _select_route(_args(model=model, language=["pt"]), "json")
+
+    assert route.model == model
+    with pytest.raises(TranscriptionError, match="openrouter/some-model does not support --language"):
+        _select_route(_args(model=model, language=["pt", "en"]), "json")
+    with pytest.raises(TranscriptionError, match="openrouter/some-model does not support --prompt"):
+        _select_route(_args(model=model, prompt="Context"), "json")
+    with pytest.raises(TranscriptionError, match="openrouter/some-model does not support --keyword"):
+        _select_route(_args(model=model, keyword=["AC-42"]), "json")
+
+
 def test_fast_preset_selects_fast_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
     route = _select_route(_args(preset="fast"), "json")
