@@ -18,6 +18,7 @@ from ai_transcribe.media import (
     download_audio,
     effective_copy_chunk_seconds,
     make_chunks,
+    media_cache_lock,
     output_directory,
     resolve_local_source,
 )
@@ -101,6 +102,13 @@ def test_download_audio_rejects_part_file_after_exit_zero(monkeypatch, tmp_path)
 
     with pytest.raises(MediaError, match="no complete audio file"):
         download_audio("https://example.test/video", tmp_path)
+
+
+def test_media_cache_lock_strips_work_dir_leading_dot(tmp_path) -> None:
+    work_dir = tmp_path / ".retry-media"
+
+    with media_cache_lock(work_dir, purpose="run"):
+        assert [path.name for path in tmp_path.iterdir()] == [".retry-media.run.lock"]
 
 
 def test_resolve_info_json_source_finds_sibling_media(tmp_path) -> None:

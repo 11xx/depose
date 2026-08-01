@@ -188,7 +188,7 @@ def _is_complete_source_file(path: Path) -> bool:
 
 @contextmanager
 def media_cache_lock(work_dir: Path, *, purpose: str):
-    lock_path = work_dir.parent / f".{work_dir.name}.{purpose}.lock"
+    lock_path = work_dir.parent / f".{work_dir.name.lstrip('.')}.{purpose}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
