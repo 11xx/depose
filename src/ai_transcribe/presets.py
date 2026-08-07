@@ -341,7 +341,7 @@ def _wrap(text: str, width: int) -> list[str]:
 
 
 def _use_case_tags(candidate: ModelCandidate) -> str:
-    """Render observed use-case leanings, strongest first, weak ones parenthesized."""
+    """Render observed use-case leanings, strongest first, counted-against ones as -tag."""
     ranked = sorted(
         (use_case for use_case in USE_CASES if candidate.use_cases.get(use_case, 0) > 0),
         key=lambda use_case: candidate.use_cases[use_case],
