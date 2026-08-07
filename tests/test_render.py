@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from ai_transcribe.render import TranscriptSegment, format_timestamp, sum_costs, write_transcript
+from ai_transcribe.render import (
+    TranscriptSegment,
+    format_timestamp,
+    sum_costs,
+    transcript_variant_names,
+    write_transcript,
+)
 
 
 def test_format_timestamp_minutes() -> None:
@@ -86,3 +92,30 @@ def test_write_transcript_marks_aligned_segments(tmp_path) -> None:
     text = (tmp_path / "transcript.md").read_text(encoding="utf-8")
 
     assert "- Timestamp detail: aligned to timestamp pass" in text
+
+
+def test_variant_names_use_the_bare_model_id() -> None:
+    names = transcript_variant_names(
+        [
+            ("a", "openrouter", "microsoft/mai-transcribe-1.5"),
+            ("b", "openai", "gpt-transcribe"),
+        ]
+    )
+
+    assert names == {"a": "transcript-mai-transcribe-1.5.md", "b": "transcript-gpt-transcribe.md"}
+
+
+def test_variant_names_add_a_backend_prefix_only_where_models_collide() -> None:
+    names = transcript_variant_names(
+        [
+            ("a", "openai", "whisper-1"),
+            ("b", "openrouter", "openai/whisper-1"),
+            ("c", "openai", "gpt-transcribe"),
+        ]
+    )
+
+    assert names == {
+        "a": "transcript-openai-whisper-1.md",
+        "b": "transcript-openrouter-whisper-1.md",
+        "c": "transcript-gpt-transcribe.md",
+    }

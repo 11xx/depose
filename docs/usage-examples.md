@@ -184,6 +184,7 @@ Important files:
 
 - `transcript.bundle.json`: canonical machine-readable source of truth.
 - `transcript.md`: default human and LLM context file.
+- `transcript-<model>.md`: one render per model transcribed for this source.
 - `segments.jsonl`: structured timestamp blocks for scripts and retrieval.
 - `usage.json`: provider/model/cost summary.
 - `meta.json`: source metadata snapshot.
@@ -191,6 +192,30 @@ Important files:
 The bundle stores pass history, raw provider responses, usage, timestamp tracks,
 and alignment data. It does not embed human-readable views; those are derived
 files and can be regenerated.
+
+`segments.jsonl` and `usage.json` describe the canonical model, which is the one
+the most recent run selected. `transcript.md` is a byte copy of that model's
+`transcript-<model>.md`.
+
+## Multiple Models Over One Source
+
+Transcribe the same source with a second model to compare renders. The second
+run adds a pass rather than replacing the first:
+
+```bash
+ai-transcribe --preset best URL
+ai-transcribe --backend openai --preset best URL
+diff "$OUT/transcript-mai-transcribe-1.5.md" "$OUT/transcript-gpt-transcribe.md"
+```
+
+Rerunning a model that is already recorded costs nothing and calls no provider;
+it re-renders from the bundle and reports `Task cost: $0`. Use `--force` to
+discard the recorded passes and transcribe again.
+
+Chunk boundaries follow the selected route's media policy, so two backends may
+split the same audio differently. Pass an explicit `--chunk-seconds` to both
+runs when per-chunk timestamps need to line up, and `--keep-temp-media` on the
+first run so the second reuses the downloaded audio.
 
 ## LLM Ingest
 

@@ -65,6 +65,7 @@ def test_bundle_keeps_raw_response_without_views(tmp_path) -> None:
     assert loaded["passes"][0]["results"][0]["raw"]["provider_specific"] is True
     assert loaded["artifacts"]["derived"] == [
         "transcript.md",
+        "transcript-<model>.md",
         "segments.jsonl",
         "usage.json",
         "meta.json",

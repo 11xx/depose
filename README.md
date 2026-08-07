@@ -8,6 +8,7 @@ chunks to a speech-to-text provider, and writes deterministic local artifacts:
 
 - `transcript.bundle.json`
 - `transcript.md`
+- `transcript-<model>.md` (one per model transcribed)
 - `segments.jsonl`
 - `meta.json`
 - `usage.json`
@@ -162,16 +163,53 @@ for transcript artifacts:
 metadata, run config, pass records, raw provider responses, usage, and canonical
 tracks. The human/export files are deterministic renders derived from the
 bundle, so they can be deleted and regenerated without losing transcript state.
+`segments.jsonl` and `usage.json` describe the canonical model only; use the
+bundle's `passes` for the others.
 The bundle is published atomically; an incomplete JSON file is treated as an
 unfinished run so retained media can resume it.
 Downloaded audio and generated media chunks are failure-only cache data by
 default: retained for retries after an error, then removed after successful
 output. Use `--keep-temp-media` to retain them after success for debugging.
 
-At completion, the CLI prints `Task cost` after the transcript path. It uses
-provider-reported cost when available; otherwise it labels an estimate derived
-from the selected model's listed per-minute rate. Multi-pass timestamp work is
-included, and unsupported pricing is reported as unavailable rather than guessed.
+At completion, the CLI prints `Task cost` after the transcript path. It prices
+the passes this run actually transcribed, so reusing recorded passes reports
+`$0`. It uses provider-reported cost when available; otherwise it labels an
+estimate derived from the selected model's listed per-minute rate. Timestamp
+passes are included, and unsupported pricing is reported as unavailable rather
+than guessed.
+
+## Multiple Models Over One Source
+
+Each transcription pass is recorded in the bundle and rendered to its own
+`transcript-<model>.md`. Running a second model against the same source adds a
+pass instead of replacing one, so several models accumulate side by side:
+
+```bash
+ai-transcribe --preset best URL
+ai-transcribe --backend openai --preset best URL
+```
+
+That produces `transcript-mai-transcribe-1.5.md` and
+`transcript-gpt-transcribe.md`. The file name is the bare model id; a backend
+prefix is added only for models whose bare name would collide across backends
+(`transcript-openai-whisper-1.md` beside `transcript-openrouter-whisper-1.md`).
+
+`transcript.md` is a byte copy of the most recent run's model file, so the
+default context file always matches one of the variants exactly and the two can
+never drift.
+
+A pass is also the unit of caching. A run whose model, response kind, and
+timestamp mode are all already recorded reuses the recording: no download, no
+chunking, no provider call, and `Task cost: $0`. A run that needs a pass the
+bundle does not have transcribes only that pass and keeps the rest. `--force`
+discards the recorded passes and transcribes from scratch.
+
+Comparable passes need identical audio chunks. Chunk boundaries follow the
+selected route's media policy, so an OpenAI pass and an OpenRouter pass over the
+same source may be split differently and their per-chunk timestamps will not
+line up. Pass `--chunk-seconds` explicitly across runs when boundary-level
+comparison matters, and `--keep-temp-media` to reuse the downloaded audio for
+the next model instead of downloading it again.
 
 ## Timestamp Detail
 
@@ -274,3 +312,43 @@ when quality is worth the extra cost. If selecting legacy OpenAI
 `gpt-4o-transcribe` explicitly, use shorter chunks to avoid its long-chunk
 output truncation. Use `--timestamps word` only for precise quote or clip
 alignment.
+
+## Archival and Bulk Research
+
+Accuracy and timestamps are separate axes, and combining them is what makes a
+transcript both quotable and citable. `--preset best` chooses the model that
+gets the words right; `--timestamps segment` adds a Whisper pass whose only job
+is to say when those words were spoken. The accuracy pass keeps the text, the
+timestamp pass supplies the times, and alignment is deterministic token
+matching, so nothing is rewritten by a model in between:
+
+```bash
+ai-transcribe --preset best --timestamps segment URL
+```
+
+That is the archival default. It costs two passes over the same audio and
+produces a transcript whose every segment can be cited back to a position in the
+recording — the property that matters when the transcript outlives your memory
+of the source.
+
+For a corpus, hold chunking fixed so runs stay comparable, and keep the audio
+while a source is still being worked on:
+
+```bash
+ai-transcribe --preset best --timestamps segment --chunk-seconds 600 \
+  --keep-temp-media URL
+```
+
+The bundle is the archival artifact and the Markdown files are disposable
+renders. Back up `transcript.bundle.json`; every other file can be regenerated
+from it at no cost, since a rerun over a complete bundle only re-renders.
+
+Recommended shape per use:
+
+- Searchable archive: `--preset best --timestamps segment`, keep the bundles.
+- Cheap bulk sweep, exact times not needed: `--preset cheap` alone.
+- Quote or clip extraction: `--timestamps word`.
+- Model comparison on a sample before committing a corpus to one model: run two
+  backends over the same URLs and diff the `transcript-<model>.md` files.
+- Speaker attribution: `--diarize`, which currently cannot be combined with
+  `--timestamps segment` or `word`.

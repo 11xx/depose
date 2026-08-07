@@ -59,6 +59,29 @@ def _args(**overrides: object) -> argparse.Namespace:
     return argparse.Namespace(**data)
 
 
+def _recorded_bundle(args: argparse.Namespace, pass_id: str = "accuracy") -> dict[str, object]:
+    """A bundle that already holds the accuracy pass `args` would select."""
+    route = _select_route(args, _response_kind(args))
+    return {
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "source": {"metadata": {"id": "test", "title": "Test"}},
+        "passes": [
+            {
+                "id": pass_id,
+                "kind": "accuracy",
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "backend": route.backend,
+                "model": route.model,
+                "response_kind": _response_kind(args),
+                "chunks": [],
+                "results": [],
+                "usage": {"chunks": [], "total_cost": 0.0},
+            }
+        ],
+        "tracks": {"canonical": {"source_pass_id": pass_id, "segments": []}},
+    }
+
+
 def test_segment_timestamps_keep_accuracy_route_and_add_whisper_route(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
@@ -517,13 +540,82 @@ def test_completed_bundle_cleans_stale_retry_cache(monkeypatch: pytest.MonkeyPat
         lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
     )
     monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
-    monkeypatch.setattr("ai_transcribe.cli.read_bundle", lambda path: {})
+    args = _args(source=str(source), output_dir=tmp_path)
+    monkeypatch.setattr("ai_transcribe.cli.read_bundle", lambda path: _recorded_bundle(args))
     monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
 
-    status = _run(_args(source=str(source), output_dir=tmp_path))
+    status = _run(args)
 
     assert status == 0
     assert not retry_file.parent.exists()
+
+
+def test_recorded_pass_is_reused_without_media_or_provider_calls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys
+) -> None:
+    from ai_transcribe.bundle import BUNDLE_FILENAME
+
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    (output_dir / BUNDLE_FILENAME).write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    args = _args(source=str(source), output_dir=tmp_path)
+    monkeypatch.setattr("ai_transcribe.cli.read_bundle", lambda path: _recorded_bundle(args))
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("a recorded pass must not touch media or the provider")
+
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", fail)
+    monkeypatch.setattr("ai_transcribe.cli._run_accuracy_pass_with_fallback", fail)
+
+    assert _run(args) == 0
+    err = capsys.readouterr().err
+    assert "Reusing recorded openrouter:" in err
+    assert "Task cost: $0" in err
+
+
+def test_new_model_transcribes_and_keeps_the_recorded_pass(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from ai_transcribe.bundle import BUNDLE_FILENAME
+
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    (output_dir / BUNDLE_FILENAME).write_text("{}", encoding="utf-8")
+    recorded = _recorded_bundle(_args(backend="openrouter"), pass_id="recorded-mai")
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    monkeypatch.setattr("ai_transcribe.cli.read_bundle", lambda path: recorded)
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", lambda *args, **kwargs: ([source], 1200))
+    monkeypatch.setattr(
+        "ai_transcribe.cli._run_accuracy_pass_with_fallback",
+        lambda routes, **kwargs: (routes[0], {"id": "fresh-openai", "kind": "accuracy"}, []),
+    )
+    written: dict[str, object] = {}
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: written.update(kwargs) or {})
+    monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    assert _run(_args(source=str(source), output_dir=tmp_path, backend="openai")) == 0
+
+    assert [entry["id"] for entry in written["passes"]] == ["recorded-mai", "fresh-openai"]
+    assert written["canonical_pass_id"] == "fresh-openai"
+    assert written["created_at"] == "2026-01-01T00:00:00+00:00"
 
 
 def test_incomplete_bundle_resumes_retained_media(
@@ -555,7 +647,6 @@ def test_incomplete_bundle_resumes_retained_media(
         return routes[0], {"id": "accuracy"}, []
 
     monkeypatch.setattr("ai_transcribe.cli._run_accuracy_pass_with_fallback", run_accuracy)
-    monkeypatch.setattr("ai_transcribe.cli._final_segments", lambda *args, **kwargs: [])
     monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
     monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
     monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
@@ -587,7 +678,6 @@ def test_success_keeps_retry_media_when_requested(
         "ai_transcribe.cli._run_accuracy_pass_with_fallback",
         lambda routes, **kwargs: (routes[0], {"id": "accuracy"}, []),
     )
-    monkeypatch.setattr("ai_transcribe.cli._final_segments", lambda *args, **kwargs: [])
     monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
     monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
     monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
@@ -625,15 +715,14 @@ def test_identical_runs_serialize_and_reuse_completed_bundle(
         return routes[0], {"id": "accuracy"}, []
 
     monkeypatch.setattr("ai_transcribe.cli._run_accuracy_pass_with_fallback", run_accuracy)
-    monkeypatch.setattr("ai_transcribe.cli._final_segments", lambda *args, **kwargs: [])
     monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
     monkeypatch.setattr(
         "ai_transcribe.cli.write_bundle",
         lambda output, bundle: (output / BUNDLE_FILENAME).write_text("{}", encoding="utf-8"),
     )
-    monkeypatch.setattr("ai_transcribe.cli.read_bundle", lambda path: {})
-    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
     args = _args(source=str(source), output_dir=tmp_path)
+    monkeypatch.setattr("ai_transcribe.cli.read_bundle", lambda path: _recorded_bundle(args))
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(_run, args)
@@ -662,8 +751,7 @@ def test_timestamp_track_includes_word_timestamps() -> None:
                 raw={},
             )
         ],
-        chunk_seconds=1200,
-        duration=10,
+        [(0.0, 10.0)],
     )
 
     assert track["source_pass_id"] == "timestamps-pass"

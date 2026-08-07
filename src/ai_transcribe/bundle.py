@@ -26,6 +26,7 @@ def build_bundle(
     canonical_segments: list[TranscriptSegment],
     canonical_pass_id: str,
     extra_tracks: dict[str, dict[str, Any]] | None = None,
+    created_at: str | None = None,
 ) -> dict[str, Any]:
     now = _now()
     tracks: dict[str, dict[str, Any]] = {
@@ -43,7 +44,7 @@ def build_bundle(
     return {
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
-        "created_at": now,
+        "created_at": created_at or now,
         "updated_at": now,
         "source": {
             "input": source_input,
@@ -56,12 +57,122 @@ def build_bundle(
         "artifacts": {
             "derived": [
                 "transcript.md",
+                "transcript-<model>.md",
                 "segments.jsonl",
                 "usage.json",
                 "meta.json",
             ],
         },
     }
+
+
+def accuracy_passes(bundle: dict[str, Any]) -> list[dict[str, Any]]:
+    return [pass_data for pass_data in bundle.get("passes", []) if pass_data.get("kind") == "accuracy"]
+
+
+def find_pass(
+    bundle: dict[str, Any],
+    *,
+    kind: str,
+    backend: str,
+    model: str,
+    response_kind: str,
+) -> dict[str, Any] | None:
+    """Return a recorded pass that answers this route, or None.
+
+    A pass is the unit of reuse: it already holds the provider responses for one
+    model over one chunking of one source, so a rerun of the same route needs no
+    media and no provider call. Later matches win, so the freshest recording of
+    a repeated route is the one reused.
+    """
+    for pass_data in reversed(bundle.get("passes", [])):
+        if (
+            pass_data.get("kind") == kind
+            and pass_data.get("backend") == backend
+            and pass_data.get("model") == model
+            and pass_data.get("response_kind") == response_kind
+        ):
+            return pass_data
+    return None
+
+
+def merge_passes(existing: list[dict[str, Any]], added: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Concatenate pass lists, keeping the last recording of each pass id."""
+    merged: dict[str, dict[str, Any]] = {}
+    for pass_data in [*existing, *added]:
+        merged[str(pass_data.get("id"))] = pass_data
+    return list(merged.values())
+
+
+def pass_results(pass_data: dict[str, Any]) -> list[ProviderResult]:
+    return [ProviderResult.from_json(result) for result in pass_data.get("results") or []]
+
+
+def pass_spans(pass_data: dict[str, Any]) -> list[tuple[float, float | None]]:
+    """Return each chunk's (start, end) offsets within the full recording."""
+    records = pass_data.get("chunks") or []
+    spans: list[tuple[float, float | None]] = []
+    for index in range(len(pass_data.get("results") or [])):
+        record = records[index] if index < len(records) else {}
+        start = _float_or_none(record.get("start"))
+        spans.append((start if start is not None else 0.0, _float_or_none(record.get("end"))))
+    return spans
+
+
+def pass_chunk_seconds(pass_data: dict[str, Any]) -> int | None:
+    """Return the chunk length this pass was transcribed at."""
+    records = pass_data.get("chunks") or []
+    if not records:
+        return None
+    start = _float_or_none(records[0].get("start"))
+    end = _float_or_none(records[0].get("end"))
+    if start is None or end is None:
+        return None
+    return int(round(end - start))
+
+
+def segments_from_results(
+    results: list[ProviderResult],
+    spans: list[tuple[float, float | None]],
+) -> list[TranscriptSegment]:
+    """Lift per-chunk provider output into whole-recording transcript segments."""
+    final: list[TranscriptSegment] = []
+    for chunk_index, result in enumerate(results):
+        chunk_start, chunk_end = spans[chunk_index]
+        if result.segments:
+            for segment in result.segments:
+                text = segment.text.strip()
+                if not text:
+                    continue
+                final.append(
+                    TranscriptSegment(
+                        start=chunk_start + (segment.start or 0),
+                        end=chunk_start + segment.end if segment.end is not None else None,
+                        text=text,
+                        chunk_index=chunk_index,
+                        speaker=segment.speaker,
+                        source="provider",
+                    )
+                )
+            continue
+
+        text = result.text.strip()
+        if not text:
+            continue
+        final.append(
+            TranscriptSegment(
+                start=chunk_start,
+                end=chunk_end,
+                text=text,
+                chunk_index=chunk_index,
+                source="chunk",
+            )
+        )
+    return final
+
+
+def pass_segments(pass_data: dict[str, Any]) -> list[TranscriptSegment]:
+    return segments_from_results(pass_results(pass_data), pass_spans(pass_data))
 
 
 def build_transcription_pass(

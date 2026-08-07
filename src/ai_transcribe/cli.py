@@ -14,11 +14,19 @@ from .alignment import align_accuracy_to_timestamps
 from .auth import AuthError, MissingCredentialError, Secret, resolve_api_key, try_resolve_api_key
 from .bundle import (
     BUNDLE_FILENAME,
+    accuracy_passes,
     build_bundle,
     build_transcription_pass,
     bundle_primary_usage,
     bundle_segments,
+    find_pass,
+    merge_passes,
+    pass_chunk_seconds,
+    pass_results,
+    pass_segments,
+    pass_spans,
     read_bundle,
+    segments_from_results,
     write_bundle,
 )
 from .media import (
@@ -52,7 +60,13 @@ from .presets import (
     get_preset,
     preset_names,
 )
-from .render import TranscriptSegment, write_segments_jsonl, write_transcript, write_usage
+from .render import (
+    TranscriptSegment,
+    transcript_variant_names,
+    write_segments_jsonl,
+    write_transcript,
+    write_usage,
+)
 
 
 DEFAULT_CHUNK_SECONDS = 1200
@@ -134,6 +148,7 @@ def _run_for_output(
 ) -> int:
     bundle_path = output_dir / BUNDLE_FILENAME
     retry_media_dir = output_dir / ".retry-media"
+    existing_bundle: dict[str, Any] = {}
     if bundle_path.exists() and not args.force:
         try:
             existing_bundle = read_bundle(bundle_path)
@@ -142,16 +157,9 @@ def _run_for_output(
                 f"Ignoring incomplete bundle and resuming cached media: {bundle_path}",
                 file=sys.stderr,
             )
-        else:
-            final_path = _write_derived_outputs(output_dir, existing_bundle)
-            if not args.keep_temp_media:
-                shutil.rmtree(retry_media_dir, ignore_errors=True)
-            print(final_path, flush=True)
-            _print_task_cost(existing_bundle)
-            return 0
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    metadata_snapshot = _metadata_snapshot(metadata)
+    metadata_snapshot = _metadata_snapshot(metadata) or existing_bundle.get("source", {}).get("metadata", {})
     timestamp_route: SelectedRoute | None = None
     if args.timestamps != "chunk":
         timestamp_route = _select_timestamp_route(args)
@@ -161,78 +169,102 @@ def _run_for_output(
             file=sys.stderr,
         )
 
+    reused_route, reused_accuracy = _reusable_accuracy_pass(existing_bundle, routes, response_kind)
+    timestamp_pass: dict[str, Any] | None = None
+    if timestamp_route:
+        timestamp_pass = find_pass(
+            existing_bundle,
+            kind="timestamps",
+            backend=timestamp_route.backend,
+            model=timestamp_route.model,
+            response_kind=_timestamp_response_kind(args.timestamps),
+        )
+
     media_policy = routes[0].candidate.media_policy
     if args.force:
         shutil.rmtree(retry_media_dir, ignore_errors=True)
 
-    with _media_work_dir(retry_media_dir) as media_work_dir:
-        if local_media_path:
-            audio_path = local_media_path
-        else:
-            audio_path = download_audio(
-                args.source,
-                media_work_dir,
-                yt_dlp_args=yt_dlp_args,
-            )
-        chunks, effective_chunk_seconds = make_chunks(
-            audio_path,
-            media_work_dir / "chunks",
-            chunk_seconds=args.chunk_seconds,
-            policy=media_policy,
-        )
-        if effective_chunk_seconds != args.chunk_seconds:
-            print(
-                f"Using {effective_chunk_seconds}s chunks to keep stream-copied "
-                "uploads under the provider size budget",
-                file=sys.stderr,
-            )
-            # All downstream timestamp math and the recorded run config read
-            # args.chunk_seconds, so rebind it to the value actually used.
-            args.chunk_seconds = effective_chunk_seconds
-
-        route, pass_data, results = _run_accuracy_pass_with_fallback(
-            routes,
-            response_kind=response_kind,
-            chunks=chunks,
-            args=args,
-            duration=metadata.get("duration"),
-        )
-
-        passes = [pass_data]
-        extra_tracks: dict[str, dict[str, Any]] = {}
-        alignment_track: dict[str, Any] | None = None
-        if timestamp_route:
-            timestamp_pass, timestamp_results = _run_provider_pass(
-                route=timestamp_route,
-                kind="timestamps",
-                response_kind=_timestamp_response_kind(args.timestamps),
-                chunks=chunks,
-                args=args,
-                duration=metadata.get("duration"),
-                use_context=False,
-            )
-            passes.append(timestamp_pass)
-            timestamp_track = _timestamp_track(
-                timestamp_pass["id"],
-                args.timestamps,
-                timestamp_results,
+    route = reused_route or routes[0]
+    added_passes: list[dict[str, Any]] = []
+    if reused_accuracy is not None and (timestamp_route is None or timestamp_pass is not None):
+        _print_pass_reuse(reused_accuracy)
+        # Every pass this run needs is already recorded, so no media is fetched
+        # and no provider is called; the tracks below are recomputed locally.
+        args.chunk_seconds = pass_chunk_seconds(reused_accuracy) or args.chunk_seconds
+        accuracy_pass = reused_accuracy
+        results = pass_results(reused_accuracy)
+        accuracy_spans = pass_spans(reused_accuracy)
+    else:
+        with _media_work_dir(retry_media_dir) as media_work_dir:
+            if local_media_path:
+                audio_path = local_media_path
+            else:
+                audio_path = download_audio(
+                    args.source,
+                    media_work_dir,
+                    yt_dlp_args=yt_dlp_args,
+                )
+            chunks, effective_chunk_seconds = make_chunks(
+                audio_path,
+                media_work_dir / "chunks",
                 chunk_seconds=args.chunk_seconds,
-                duration=metadata.get("duration"),
+                policy=media_policy,
             )
-            extra_tracks["timestamps"] = timestamp_track
-            alignment = align_accuracy_to_timestamps(
-                _final_segments(results, chunk_seconds=args.chunk_seconds, duration=metadata.get("duration")),
-                timestamp_track,
-            )
-            alignment_track = alignment.track(
-                accuracy_pass_id=pass_data["id"],
-                timestamp_pass_id=timestamp_pass["id"],
-                mode=args.timestamps,
-            )
-            extra_tracks["alignment"] = alignment_track
+            if effective_chunk_seconds != args.chunk_seconds:
+                print(
+                    f"Using {effective_chunk_seconds}s chunks to keep stream-copied "
+                    "uploads under the provider size budget",
+                    file=sys.stderr,
+                )
+                # All downstream timestamp math and the recorded run config read
+                # args.chunk_seconds, so rebind it to the value actually used.
+                args.chunk_seconds = effective_chunk_seconds
 
-    segments = _final_segments(results, chunk_seconds=args.chunk_seconds, duration=metadata.get("duration"))
-    if alignment_track:
+            if reused_accuracy is not None:
+                _print_pass_reuse(reused_accuracy)
+                accuracy_pass = reused_accuracy
+                results = pass_results(reused_accuracy)
+                accuracy_spans = pass_spans(reused_accuracy)
+            else:
+                route, accuracy_pass, results = _run_accuracy_pass_with_fallback(
+                    routes,
+                    response_kind=response_kind,
+                    chunks=chunks,
+                    args=args,
+                    duration=metadata.get("duration"),
+                )
+                accuracy_spans = _chunk_spans(len(results), args.chunk_seconds, metadata.get("duration"))
+                added_passes.append(accuracy_pass)
+
+            if timestamp_route and timestamp_pass is None:
+                timestamp_pass, _ = _run_provider_pass(
+                    route=timestamp_route,
+                    kind="timestamps",
+                    response_kind=_timestamp_response_kind(args.timestamps),
+                    chunks=chunks,
+                    args=args,
+                    duration=metadata.get("duration"),
+                    use_context=False,
+                )
+                added_passes.append(timestamp_pass)
+
+    extra_tracks: dict[str, dict[str, Any]] = {}
+    segments = segments_from_results(results, accuracy_spans)
+    if timestamp_pass is not None:
+        timestamp_track = _timestamp_track(
+            timestamp_pass["id"],
+            args.timestamps,
+            pass_results(timestamp_pass),
+            pass_spans(timestamp_pass),
+        )
+        extra_tracks["timestamps"] = timestamp_track
+        alignment = align_accuracy_to_timestamps(segments, timestamp_track)
+        alignment_track = alignment.track(
+            accuracy_pass_id=accuracy_pass["id"],
+            timestamp_pass_id=timestamp_pass["id"],
+            mode=args.timestamps,
+        )
+        extra_tracks["alignment"] = alignment_track
         segments = [
             TranscriptSegment(
                 start=float(segment["start"]),
@@ -248,21 +280,25 @@ def _run_for_output(
         source_input=args.source,
         metadata=metadata_snapshot,
         config=_run_config(args, route, response_kind),
-        passes=passes,
+        passes=merge_passes(existing_bundle.get("passes", []), added_passes),
         canonical_segments=segments,
-        canonical_pass_id=pass_data["id"],
+        canonical_pass_id=accuracy_pass["id"],
         extra_tracks=extra_tracks,
+        created_at=existing_bundle.get("created_at"),
     )
     write_bundle(output_dir, bundle)
     final_path = _write_derived_outputs(output_dir, bundle)
     if not args.keep_temp_media:
         shutil.rmtree(retry_media_dir, ignore_errors=True)
     print(final_path, flush=True)
-    _print_task_cost(bundle)
+    _print_task_cost(bundle, added_passes)
     return 0
 
 
-def _print_task_cost(bundle: dict[str, Any]) -> None:
+def _print_task_cost(bundle: dict[str, Any], passes: list[dict[str, Any]]) -> None:
+    if not passes:
+        print("Task cost: $0 (every pass was already recorded; no provider calls)", file=sys.stderr)
+        return
     duration = _float_or_none(
         (bundle.get("media") or {}).get("duration")
         or ((bundle.get("source") or {}).get("metadata") or {}).get("duration")
@@ -270,7 +306,7 @@ def _print_task_cost(bundle: dict[str, Any]) -> None:
     total = 0.0
     reported = 0
     estimated = 0
-    for pass_data in bundle.get("passes", []):
+    for pass_data in passes:
         cost = ((pass_data.get("usage") or {}).get("total_cost"))
         if isinstance(cost, int | float) and not isinstance(cost, bool):
             total += float(cost)
@@ -443,6 +479,38 @@ def _run_config(args: argparse.Namespace, route: SelectedRoute, response_kind: s
     }
 
 
+def _reusable_accuracy_pass(
+    bundle: dict[str, Any],
+    routes: tuple[SelectedRoute, ...],
+    response_kind: str,
+) -> tuple[SelectedRoute | None, dict[str, Any] | None]:
+    """Find the first candidate route this bundle already has an accuracy pass for.
+
+    Routes are checked in preference order, so a rerun lands on the same model
+    the preset would have chosen rather than on whichever pass happens to be
+    newest.
+    """
+    for route in routes:
+        recorded = find_pass(
+            bundle,
+            kind="accuracy",
+            backend=route.backend,
+            model=route.model,
+            response_kind=response_kind,
+        )
+        if recorded is not None:
+            return route, recorded
+    return None, None
+
+
+def _print_pass_reuse(pass_data: dict[str, Any]) -> None:
+    print(
+        f"Reusing recorded {pass_data.get('backend')}:{pass_data.get('model')} pass "
+        f"{pass_data.get('id')} from {pass_data.get('created_at')} (--force to retranscribe)",
+        file=sys.stderr,
+    )
+
+
 def _print_route(route: SelectedRoute) -> None:
     print(
         f"Using {route.backend}:{route.model} "
@@ -581,13 +649,41 @@ def _write_derived_outputs(output_dir: Path, bundle: dict[str, Any]) -> Path:
         json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    return write_transcript(
-        output_dir,
-        metadata,
-        str(usage["backend"] or ""),
-        str(usage["model"] or ""),
-        segments,
+
+    # One transcript per recorded model, so repeated runs accumulate comparable
+    # renders instead of overwriting each other. transcript.md is a byte copy of
+    # the canonical model's file rather than a separate render, so the two never
+    # disagree.
+    canonical_id = bundle["tracks"]["canonical"]["source_pass_id"]
+    recorded = accuracy_passes(bundle)
+    names = transcript_variant_names(
+        [(str(entry["id"]), str(entry.get("backend") or ""), str(entry.get("model") or "")) for entry in recorded]
     )
+    canonical_path: Path | None = None
+    for entry in recorded:
+        is_canonical = entry["id"] == canonical_id
+        path = write_transcript(
+            output_dir,
+            metadata,
+            str(entry.get("backend") or ""),
+            str(entry.get("model") or ""),
+            segments if is_canonical else pass_segments(entry),
+            file_name=names[str(entry["id"])],
+        )
+        if is_canonical:
+            canonical_path = path
+
+    final_path = output_dir / "transcript.md"
+    if canonical_path is None:
+        return write_transcript(
+            output_dir,
+            metadata,
+            str(usage["backend"] or ""),
+            str(usage["model"] or ""),
+            segments,
+        )
+    shutil.copyfile(canonical_path, final_path)
+    return final_path
 
 
 def _select_route(args: argparse.Namespace, response_kind: str) -> SelectedRoute:
@@ -807,78 +903,41 @@ def _metadata_snapshot(metadata: dict[str, Any]) -> dict[str, Any]:
     return {key: metadata[key] for key in keys if key in metadata}
 
 
-def _final_segments(
-    results: list[ProviderResult],
-    chunk_seconds: int,
-    duration: Any,
-) -> list[TranscriptSegment]:
-    final: list[TranscriptSegment] = []
+def _chunk_spans(count: int, chunk_seconds: int, duration: Any) -> list[tuple[float, float | None]]:
     total_duration = _float_or_none(duration)
-
-    for chunk_index, result in enumerate(results):
-        chunk_start = float(chunk_index * chunk_seconds)
-        if result.segments:
-            for segment in result.segments:
-                text = segment.text.strip()
-                if not text:
-                    continue
-                start = chunk_start + (segment.start or 0)
-                end = chunk_start + segment.end if segment.end is not None else None
-                final.append(
-                    TranscriptSegment(
-                        start=start,
-                        end=end,
-                        text=text,
-                        chunk_index=chunk_index,
-                        speaker=segment.speaker,
-                        source="provider",
-                    )
-                )
-            continue
-
-        text = result.text.strip()
-        if not text:
-            continue
-        end = chunk_start + chunk_seconds
+    spans: list[tuple[float, float | None]] = []
+    for index in range(count):
+        start = float(index * chunk_seconds)
+        end = start + chunk_seconds
         if total_duration is not None:
             end = min(end, total_duration)
-        final.append(
-            TranscriptSegment(
-                start=chunk_start,
-                end=end,
-                text=text,
-                chunk_index=chunk_index,
-                source="chunk",
-            )
-        )
-
-    return final
+        spans.append((start, end))
+    return spans
 
 
 def _timestamp_track(
     pass_id: str,
     mode: str,
     results: list[ProviderResult],
-    chunk_seconds: int,
-    duration: Any,
+    spans: list[tuple[float, float | None]],
 ) -> dict[str, Any]:
     track: dict[str, Any] = {
         "source_pass_id": pass_id,
         "mode": mode,
-        "segments": [
-            asdict(segment)
-            for segment in _final_segments(results, chunk_seconds=chunk_seconds, duration=duration)
-        ],
+        "segments": [asdict(segment) for segment in segments_from_results(results, spans)],
     }
     if mode == "word":
-        track["words"] = _final_words(results, chunk_seconds=chunk_seconds)
+        track["words"] = _final_words(results, spans)
     return track
 
 
-def _final_words(results: list[ProviderResult], chunk_seconds: int) -> list[dict[str, Any]]:
+def _final_words(
+    results: list[ProviderResult],
+    spans: list[tuple[float, float | None]],
+) -> list[dict[str, Any]]:
     words: list[dict[str, Any]] = []
     for chunk_index, result in enumerate(results):
-        chunk_start = float(chunk_index * chunk_seconds)
+        chunk_start = spans[chunk_index][0]
         for word in result.words:
             text = word.text.strip()
             if not text:

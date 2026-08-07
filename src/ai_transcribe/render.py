@@ -26,8 +26,9 @@ def write_transcript(
     backend: str,
     model: str,
     segments: list[TranscriptSegment],
+    file_name: str = "transcript.md",
 ) -> Path:
-    path = output_dir / "transcript.md"
+    path = output_dir / file_name
     title = metadata.get("title") or metadata.get("id") or "Transcript"
     source_url = metadata.get("webpage_url") or metadata.get("original_url") or ""
     generated_at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -57,6 +58,26 @@ def write_transcript(
                 handle.write("\n\n")
 
     return path
+
+
+def transcript_variant_names(routes: list[tuple[str, str, str]]) -> dict[str, str]:
+    """Map pass id to its per-model transcript file name.
+
+    ``routes`` holds ``(pass_id, backend, model)``. The name is derived from the
+    model id alone; a backend prefix is added only for the models whose bare
+    name would collide across backends.
+    """
+    slugs = {pass_id: _slug(model.rsplit("/", 1)[-1]) for pass_id, _, model in routes}
+    backends_by_slug: dict[str, set[str]] = {}
+    for pass_id, backend, _ in routes:
+        backends_by_slug.setdefault(slugs[pass_id], set()).add(backend)
+    names: dict[str, str] = {}
+    for pass_id, backend, _ in routes:
+        slug = slugs[pass_id]
+        if len(backends_by_slug[slug]) > 1:
+            slug = f"{_slug(backend)}-{slug}"
+        names[pass_id] = f"transcript-{slug}.md"
+    return names
 
 
 def write_segments_jsonl(output_dir: Path, segments: list[TranscriptSegment]) -> Path:
@@ -107,6 +128,10 @@ def sum_costs(chunk_usages: list[Mapping[str, Any] | None]) -> float | None:
             return None
         total += float(cost)
     return total if chunk_usages else None
+
+
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9.]+", "-", value.lower()).strip("-.") or "model"
 
 
 def _timestamp_detail(segments: list[TranscriptSegment]) -> str:
