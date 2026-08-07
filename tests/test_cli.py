@@ -44,6 +44,7 @@ def _args(**overrides: object) -> argparse.Namespace:
         "also": [],
         "preset": "balanced",
         "sort": "preset",
+        "for_use_case": None,
         "timestamps": "chunk",
         "diarize": False,
         "authinfo": None,
@@ -980,3 +981,41 @@ def test_a_canonical_id_naming_no_accuracy_pass_still_renders(tmp_path) -> None:
     assert final.name == "transcript.md"
     assert final.exists()
     assert not (tmp_path / "transcript.diff.md").exists()
+
+
+def test_for_technical_promotes_the_model_that_keeps_proper_nouns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+
+    default = _select_routes(_args(preset="best"), "json")
+    technical = _select_routes(_args(preset="best", for_use_case="technical"), "json")
+    verbatim = _select_routes(_args(preset="best", for_use_case="verbatim"), "json")
+
+    assert default[0].model == OPENROUTER_MAI.model
+    assert technical[0].model == OPENAI_GPT_TRANSCRIBE.model
+    assert verbatim[0].model == OPENROUTER_MAI.model
+    assert "for=technical" in technical[0].reason
+
+
+def test_for_reorders_without_excluding_any_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+
+    default = _select_routes(_args(preset="best"), "json")
+    technical = _select_routes(_args(preset="best", for_use_case="technical"), "json")
+
+    # Weights are dated field observations over a small roster, so an unobserved
+    # model must stay reachable as a fallback rather than being filtered out.
+    assert sorted(route.model for route in technical) == sorted(route.model for route in default)
+
+
+def test_for_leaves_an_explicit_model_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+
+    routes = _select_routes(
+        _args(model=OPENROUTER_MAI.model, for_use_case="technical"), "json"
+    )
+
+    assert [route.model for route in routes] == [OPENROUTER_MAI.model]

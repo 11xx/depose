@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import textwrap
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 
 PRESET_SNAPSHOT_DATE = "2026-07-30"
@@ -17,6 +19,20 @@ class ModelCapabilities:
     formatting_prompt: bool = False
     timestamps: bool = False
     diarization: bool = False
+
+
+# Use cases a model can be observed to favor. These are transcription-quality
+# axes that no capability flag and no benchmark WER captures, because a single
+# error rate averages away exactly the words that carry the meaning.
+#
+#   technical  proper nouns, product and model names, acronym casing, code terms
+#   verbatim   hesitations and false starts kept rather than tidied away
+#   readable   clean sentence segmentation and normalized disfluencies
+#
+# Chunk granularity is deliberately absent: it follows the route's MediaPolicy
+# copy budget and --chunk-seconds, not the model, so attributing it to a model
+# would be wrong.
+USE_CASES = ("technical", "verbatim", "readable")
 
 
 @dataclass(frozen=True)
@@ -64,6 +80,12 @@ class ModelCandidate:
     note: str
     capabilities: ModelCapabilities
     media_policy: MediaPolicy
+    # Observed use-case leanings, keyed by USE_CASES. Positive favors the model
+    # for that use case, negative counts against it, absent means unobserved.
+    # These are field observations with a dated source in `use_case_note`, not
+    # benchmark results, so they only reorder candidates and never exclude one.
+    use_cases: Mapping[str, int] = field(default_factory=dict)
+    use_case_note: str = ""
     # Comparable price in USD per 1000 audio minutes, for the --list-presets
     # table. None when the model bills per token with no clean per-minute
     # figure (e.g. diarization). The verbose `price` field keeps provenance.
@@ -93,6 +115,12 @@ OPENAI_GPT_TRANSCRIBE = ModelCandidate(
     note="High-accuracy OpenAI direct transcription with context, keyword, and language hints.",
     capabilities=ModelCapabilities(prompt=True, keywords=True, language_hints=None, formatting_prompt=True),
     media_policy=OPENAI_MEDIA_POLICY,
+    use_cases={"technical": 2, "readable": 1, "verbatim": -1},
+    use_case_note=(
+        "2026-08-07, one tech interview against MAI: kept product and person names "
+        "(Sol, Tailscale, xAI, Theo, 'open weight') the other route lost, and "
+        "normalized disfluencies. Mis-split one sentence boundary."
+    ),
     usd_per_1000min=4.5,
 )
 
@@ -164,6 +192,12 @@ OPENROUTER_MAI = ModelCandidate(
     note="Best quality/speed tradeoff currently exposed through OpenRouter; ZDR-eligible (Azure).",
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
+    use_cases={"technical": -1, "verbatim": 2},
+    use_case_note=(
+        "2026-08-07, one tech interview against GPT Transcribe: kept hesitations and "
+        "parsed a sentence boundary the other route mis-split, but homophoned product "
+        "and person names ('Saul', 'open wait', 'tail scaled') and truncated a sentence."
+    ),
     zdr=True,
     usd_per_1000min=6.0,
 )
@@ -302,6 +336,22 @@ def _unique_preset_candidates() -> list[ModelCandidate]:
     return sorted(seen.values(), key=lambda c: (_wer_value(c.aa_wer), c.model))
 
 
+def _wrap(text: str, width: int) -> list[str]:
+    return textwrap.wrap(text, width=width) or [text]
+
+
+def _use_case_tags(candidate: ModelCandidate) -> str:
+    """Render observed use-case leanings, strongest first, weak ones parenthesized."""
+    ranked = sorted(
+        (use_case for use_case in USE_CASES if candidate.use_cases.get(use_case, 0) > 0),
+        key=lambda use_case: candidate.use_cases[use_case],
+        reverse=True,
+    )
+    against = [use_case for use_case in USE_CASES if candidate.use_cases.get(use_case, 0) < 0]
+    tags = [*ranked, *(f"-{use_case}" for use_case in against)]
+    return ",".join(tags) or "—"
+
+
 def _capability_tags(candidate: ModelCandidate) -> str:
     capabilities = candidate.capabilities
     tags: list[str] = []
@@ -351,7 +401,7 @@ def format_presets() -> str:
     lines.append("")
 
     roles = _model_preset_roles()
-    headers = ["MODEL", "BACKEND", "WER", "SPEED", "PRICE", "ZDR", "FEATURES", "PRESETS"]
+    headers = ["MODEL", "BACKEND", "WER", "SPEED", "PRICE", "ZDR", "FEATURES", "SUITS", "PRESETS"]
     rows: list[list[str]] = []
     for candidate in _unique_preset_candidates():
         speed = f"{candidate.speed_factor:g}x" if candidate.speed_factor else "—"
@@ -366,12 +416,22 @@ def format_presets() -> str:
                 price,
                 zdr,
                 _capability_tags(candidate),
+                _use_case_tags(candidate),
                 " ".join(roles.get(candidate.model, [])),
             ]
         )
     lines.append("MODELS (sorted best WER first; WER=word error rate, speed=xRT, price=USD/1000min)")
     lines.extend(_render_table(headers, rows))
     lines.append("")
+
+    observed = [c for c in _unique_preset_candidates() if c.use_case_note]
+    if observed:
+        lines.append("SUITS (dated field observations; --for reorders candidates, never excludes)")
+        for candidate in observed:
+            lines.append(f"  {candidate.model}")
+            for line in _wrap(candidate.use_case_note, 74):
+                lines.append(f"    {line}")
+        lines.append("")
 
     lines.append("SPECIAL MODES")
     lines.append(f"  --timestamps segment|word   adds openai:{SPECIAL_CANDIDATES['timestamps'].model} timestamp pass")
@@ -384,4 +444,6 @@ def format_presets() -> str:
     lines.append("  Pick one exact model              ai-transcribe --model gpt-transcribe URL")
     lines.append("  Context-aware transcript          ai-transcribe --prompt '…' --keyword TERM URL")
     lines.append("  Fastest reachable in a preset     ai-transcribe --preset best --sort speed URL")
+    lines.append("  Favor jargon and proper nouns     ai-transcribe --preset best --for technical URL")
+    lines.append("  Compare two models in one run     ai-transcribe --preset best --also openai:gpt-transcribe URL")
     return "\n".join(lines)

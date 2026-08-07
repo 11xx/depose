@@ -50,6 +50,7 @@ from .providers import (
     client_for_backend,
 )
 from .presets import (
+    USE_CASES,
     ModelCandidate,
     ModelCapabilities,
     OPENAI_MEDIA_POLICY,
@@ -430,6 +431,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help=(
             "Candidate ordering within the preset: preset=curated order, "
             f"speed=fastest benchmark speed first. Defaults to ${SORT_ENV_VAR} or preset."
+        ),
+    )
+    parser.add_argument(
+        "--for",
+        dest="for_use_case",
+        choices=USE_CASES,
+        help=(
+            "Prefer models observed to suit this material: technical=proper nouns and "
+            "jargon, verbatim=hesitations kept, readable=clean sentences. Reorders "
+            "preset candidates; never excludes one. See --list-presets."
         ),
     )
     parser.add_argument(
@@ -852,6 +863,12 @@ def _select_routes(args: argparse.Namespace, response_kind: str) -> tuple[Select
     if getattr(args, "sort", "preset") == "speed":
         candidates = tuple(sorted(candidates, key=lambda c: c.speed_factor or 0.0, reverse=True))
         reason_prefix = "sort=speed; "
+    use_case = getattr(args, "for_use_case", None)
+    if use_case:
+        # Reordering, never filtering: these weights are dated field observations
+        # over a small roster, so an unobserved model must stay reachable.
+        candidates = tuple(sorted(candidates, key=lambda c: c.use_cases.get(use_case, 0), reverse=True))
+        reason_prefix = f"for={use_case}; {reason_prefix}"
 
     routes: list[SelectedRoute] = []
     missing: list[str] = []

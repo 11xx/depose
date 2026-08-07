@@ -99,6 +99,8 @@ uv run ai-transcribe --preset cheap URL
 uv run ai-transcribe --preset fast URL
 uv run ai-transcribe --preset best --prompt 'Customer-support call about account AC-42' --keyword AC-42 URL
 uv run ai-transcribe --preset best --language en --language fr URL
+uv run ai-transcribe --preset best --for technical URL
+uv run ai-transcribe --preset best --also openai:gpt-transcribe URL
 uv run ai-transcribe --timestamps segment URL
 uv run ai-transcribe --timestamps word URL
 uv run ai-transcribe --diarize URL
@@ -123,6 +125,8 @@ Use these as starting points for direct CLI usage:
   `ai-transcribe --backend openrouter --preset best URL`
 - Domain vocabulary, code-switching, or prompt-guided formatting:
   `ai-transcribe --backend openai --preset best --prompt '…' --keyword TERM --language en --language fr URL`
+- Jargon-heavy technical material:
+  `ai-transcribe --preset best --for technical URL`
 
 OpenAI `--preset best` now selects `gpt-transcribe`. The older
 `gpt-4o-transcribe` remains a fallback and can finish a 20-minute chunk while
@@ -139,6 +143,41 @@ honors context or formatting instructions.
 The `fast` preset is worth re-testing in your environment, but in the current
 benchmark it was not faster than the cheap OpenRouter route and produced weaker
 domain-term handling.
+
+## Matching a Model to the Material
+
+Benchmark word error rate averages away the words that carry the meaning. Two
+models can score within a point of each other while one keeps `Sol`,
+`Tailscale`, and `open weight` and the other hears `Saul`, `tail scaled`, and
+`open wait` — which is the whole value of the transcript for technical
+material.
+
+`--for` reorders a preset's candidates by observed fitness:
+
+```bash
+ai-transcribe --preset best --for technical URL
+```
+
+- `technical` — proper nouns, product and model names, acronym casing, code terms
+- `verbatim` — hesitations and false starts kept rather than tidied away
+- `readable` — clean sentence segmentation and normalized disfluencies
+
+`--list-presets` shows each model's leanings in its `SUITS` column and the dated
+observation behind them. These are field observations over a small roster, not
+benchmark results, so `--for` only reorders candidates and never excludes one: a
+model with no recorded observation stays reachable as a fallback. `--for` has no
+effect on `--model`, which already names one exact model.
+
+Chunk granularity is not a model property. A route's media policy sets the copy
+budget, so an OpenRouter run may split into smaller chunks than an OpenAI one
+for reasons unrelated to model quality. Use `--chunk-seconds` to control it.
+
+When it matters which model is right, transcribe both and read the
+disagreements:
+
+```bash
+ai-transcribe --preset best --for technical --also openrouter:microsoft/mai-transcribe-1.5 URL
+```
 
 ## Inputs and Outputs
 
@@ -399,6 +438,7 @@ Recommended shape per use:
 
 - Searchable archive: `--preset best --timestamps segment`, keep the bundles.
 - Cheap bulk sweep, exact times not needed: `--preset cheap` alone.
+- Jargon-heavy or name-dense material: add `--for technical`.
 - Quote or clip extraction: `--timestamps word`.
 - Model comparison on a sample before committing a corpus to one model:
   `--also` a second backend and read `transcript.diff.md`.

@@ -112,6 +112,28 @@ ai-transcribe '/path/to/video.info.json'
 ai-transcribe --info-json '/path/to/video.info.json' '/path/to/video.m4a'
 ```
 
+## Matching a Model to the Material
+
+```bash
+ai-transcribe --preset best --for technical URL
+ai-transcribe --preset best --for verbatim URL
+```
+
+`technical` favors proper nouns, product names, and acronym casing; `verbatim`
+favors keeping hesitations; `readable` favors clean sentences and normalized
+disfluencies. `--list-presets` shows each model's leanings and the dated
+observation behind them.
+
+These are field observations, not benchmark results, so `--for` reorders a
+preset's candidates and never excludes one. It has no effect on `--model`.
+
+When the choice matters, transcribe both and read `transcript.diff.md`:
+
+```bash
+ai-transcribe --preset best --for technical \
+  --also openrouter:microsoft/mai-transcribe-1.5 URL
+```
+
 ## Timestamp Modes
 
 Chunk timestamps are cheapest because they require one STT pass:
