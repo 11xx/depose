@@ -924,3 +924,59 @@ def test_render_only_rebuilds_from_a_bundle_without_credentials(
 
 def test_render_only_reports_a_missing_bundle(tmp_path) -> None:
     assert _run_cli(["--render-only", str(tmp_path)]) == 1
+
+
+def test_also_does_not_re_run_a_model_already_being_transcribed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    output_dir = tmp_path / "output"
+    transcribed: list[str] = []
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: output_dir)
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", lambda *args, **kwargs: ([source], 1200))
+
+    def run_accuracy(routes, **kwargs):
+        transcribed.append(routes[0].model)
+        return routes[0], {"id": "primary", "kind": "accuracy"}, []
+
+    def run_pass(*, route, kind, **kwargs):
+        transcribed.append(route.model)
+        return {"id": f"extra-{route.model}", "kind": kind}, []
+
+    monkeypatch.setattr("ai_transcribe.cli._run_accuracy_pass_with_fallback", run_accuracy)
+    monkeypatch.setattr("ai_transcribe.cli._run_provider_pass", run_pass)
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
+    monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    status = _run(
+        _args(
+            source=str(source),
+            output_dir=tmp_path,
+            backend="openai",
+            preset="best",
+            # The primary route and both --also specs name the same model.
+            also=["openai:gpt-transcribe", "gpt-transcribe"],
+        )
+    )
+
+    assert status == 0
+    assert transcribed == ["gpt-transcribe"], "the same model must be transcribed once, not billed per mention"
+
+
+def test_a_canonical_id_naming_no_accuracy_pass_still_renders(tmp_path) -> None:
+    bundle = _two_model_bundle()
+    bundle["tracks"]["canonical"]["source_pass_id"] = "p-absent"
+
+    final = _write_derived_outputs(tmp_path, bundle)
+
+    assert final.name == "transcript.md"
+    assert final.exists()
+    assert not (tmp_path / "transcript.diff.md").exists()

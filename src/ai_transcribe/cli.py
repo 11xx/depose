@@ -209,6 +209,11 @@ def _run_for_output(
         )
         for extra in extra_routes
     ]
+    extra_plan = [
+        (extra, recorded)
+        for extra, recorded in extra_plan
+        if (extra.backend, extra.model) != (routes[0].backend, routes[0].model)
+    ]
     extra_passes = [recorded for _, recorded in extra_plan if recorded is not None]
     everything_recorded = (
         reused_accuracy is not None
@@ -271,6 +276,10 @@ def _run_for_output(
 
             extra_passes = []
             for extra, recorded in extra_plan:
+                if (extra.backend, extra.model) == (route.backend, route.model):
+                    # Already transcribed as this run's canonical pass. Running it
+                    # again would produce the same pass id and bill for a duplicate.
+                    continue
                 if recorded is not None:
                     _print_pass_reuse(recorded)
                     extra_passes.append(recorded)
@@ -796,13 +805,14 @@ def _write_divergence(
     accuracy pass must not keep an earlier comparison on disk.
     """
     diff_path = output_dir / "transcript.diff.md"
+    canonical = next((entry for entry in recorded if entry["id"] == canonical_id), None)
     others = [entry for entry in recorded if entry["id"] != canonical_id]
-    if not others:
+    if canonical is None or not others:
+        # Nothing to compare against: either a lone accuracy pass, or a bundle
+        # whose canonical id does not name one. Never keep a stale comparison.
         diff_path.unlink(missing_ok=True)
         return
-    canonical_model = next(
-        str(entry.get("model") or "") for entry in recorded if entry["id"] == canonical_id
-    )
+    canonical_model = str(canonical.get("model") or "")
     comparisons = [
         compare_segments(
             rendered[str(canonical_id)],
@@ -884,9 +894,13 @@ def _extra_routes(args: argparse.Namespace, response_kind: str) -> tuple[Selecte
     outcome the declared-capability design exists to prevent.
     """
     routes: list[SelectedRoute] = []
+    seen: set[tuple[str, str]] = set()
     for spec in getattr(args, "also", None) or ():
         candidate = _candidate_for_spec(spec)
         _validate_candidate_requests(candidate, args)
+        if (candidate.backend, candidate.model) in seen:
+            continue
+        seen.add((candidate.backend, candidate.model))
         if response_kind == "diarized" and not candidate.capabilities.diarization:
             raise TranscriptionError(f"--also {spec}: {candidate.model} does not support --diarize in this CLI")
         secret = resolve_api_key(candidate.backend, args.authinfo)
