@@ -60,8 +60,10 @@ from .presets import (
     get_preset,
     preset_names,
 )
+from .compare import compare_segments, write_transcript_diff
 from .render import (
     TranscriptSegment,
+    segments_variant_name,
     transcript_variant_names,
     write_segments_jsonl,
     write_transcript,
@@ -102,6 +104,9 @@ def _run(args: argparse.Namespace) -> int:
     if args.check_auth:
         return _check_auth(args)
 
+    if args.render_only:
+        return _render_only(args)
+
     _validate_transcription_args(args)
     response_kind = _response_kind(args)
 
@@ -111,6 +116,9 @@ def _run(args: argparse.Namespace) -> int:
     routes = _select_routes(args, response_kind)
     route = routes[0]
     _print_route(route)
+    extra_routes = _extra_routes(args, response_kind)
+    for extra in extra_routes:
+        _print_route(extra)
 
     yt_dlp_args = _yt_dlp_args(args)
     local_media_path: Path | None = None
@@ -128,6 +136,7 @@ def _run(args: argparse.Namespace) -> int:
         return _run_for_output(
             args=args,
             routes=routes,
+            extra_routes=extra_routes,
             response_kind=response_kind,
             yt_dlp_args=yt_dlp_args,
             local_media_path=local_media_path,
@@ -140,6 +149,7 @@ def _run_for_output(
     *,
     args: argparse.Namespace,
     routes: tuple[SelectedRoute, ...],
+    extra_routes: tuple[SelectedRoute, ...],
     response_kind: str,
     yt_dlp_args: list[str],
     local_media_path: Path | None,
@@ -184,12 +194,35 @@ def _run_for_output(
     if args.force:
         shutil.rmtree(retry_media_dir, ignore_errors=True)
 
+    # Each --also model is its own accuracy pass over the same canonical chunks,
+    # so the models stay directly comparable and the audio is fetched once.
+    extra_plan = [
+        (
+            extra,
+            find_pass(
+                existing_bundle,
+                kind="accuracy",
+                backend=extra.backend,
+                model=extra.model,
+                response_kind=response_kind,
+            ),
+        )
+        for extra in extra_routes
+    ]
+    extra_passes = [recorded for _, recorded in extra_plan if recorded is not None]
+    everything_recorded = (
+        reused_accuracy is not None
+        and (timestamp_route is None or timestamp_pass is not None)
+        and all(recorded is not None for _, recorded in extra_plan)
+    )
+
     route = reused_route or routes[0]
     added_passes: list[dict[str, Any]] = []
-    if reused_accuracy is not None and (timestamp_route is None or timestamp_pass is not None):
-        _print_pass_reuse(reused_accuracy)
+    if everything_recorded:
         # Every pass this run needs is already recorded, so no media is fetched
         # and no provider is called; the tracks below are recomputed locally.
+        for recorded in (reused_accuracy, *extra_passes):
+            _print_pass_reuse(recorded)
         args.chunk_seconds = pass_chunk_seconds(reused_accuracy) or args.chunk_seconds
         accuracy_pass = reused_accuracy
         results = pass_results(reused_accuracy)
@@ -235,6 +268,24 @@ def _run_for_output(
                 )
                 accuracy_spans = _chunk_spans(len(results), args.chunk_seconds, metadata.get("duration"))
                 added_passes.append(accuracy_pass)
+
+            extra_passes = []
+            for extra, recorded in extra_plan:
+                if recorded is not None:
+                    _print_pass_reuse(recorded)
+                    extra_passes.append(recorded)
+                    continue
+                _print_route(extra)
+                extra_pass, _ = _run_provider_pass(
+                    route=extra,
+                    kind="accuracy",
+                    response_kind=response_kind,
+                    chunks=chunks,
+                    args=args,
+                    duration=metadata.get("duration"),
+                )
+                extra_passes.append(extra_pass)
+                added_passes.append(extra_pass)
 
             if timestamp_route and timestamp_pass is None:
                 timestamp_pass, _ = _run_provider_pass(
@@ -350,6 +401,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--model", help="Provider model id")
     parser.add_argument(
+        "--also",
+        action="append",
+        metavar="[BACKEND:]MODEL",
+        help=(
+            "Transcribe an additional model over the same audio chunks; repeat as needed. "
+            "Each model gets its own transcript-<model>.md and adds a divergence view."
+        ),
+    )
+    parser.add_argument(
         "--preset",
         choices=preset_names(),
         default=DEFAULT_PRESET,
@@ -418,6 +478,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Keep downloaded audio and generated chunks after a successful run",
     )
     parser.add_argument(
+        "--render-only",
+        action="store_true",
+        help=(
+            "Regenerate every derived file from an existing transcript.bundle.json. "
+            "Takes an output directory or bundle path; contacts no provider."
+        ),
+    )
+    parser.add_argument(
         "--check-auth",
         action="store_true",
         help="Print which credential source would be used without contacting media providers",
@@ -471,6 +539,7 @@ def _run_config(args: argparse.Namespace, route: SelectedRoute, response_kind: s
         "timestamps": args.timestamps,
         "diarize": args.diarize,
         "response_kind": response_kind,
+        "also": list(getattr(args, "also", ()) or ()),
         "language": _language_hints(args)[0] if _language_hints(args) else None,
         "languages": list(_language_hints(args)),
         "keywords": list(getattr(args, "keyword", ()) or ()),
@@ -636,7 +705,6 @@ def _write_derived_outputs(output_dir: Path, bundle: dict[str, Any]) -> Path:
     metadata = bundle["source"]["metadata"]
     segments = bundle_segments(bundle)
     usage = bundle_primary_usage(bundle)
-    write_segments_jsonl(output_dir, segments)
     write_usage(
         output_dir,
         str(usage["backend"] or ""),
@@ -650,31 +718,58 @@ def _write_derived_outputs(output_dir: Path, bundle: dict[str, Any]) -> Path:
         encoding="utf-8",
     )
 
-    # One transcript per recorded model, so repeated runs accumulate comparable
-    # renders instead of overwriting each other. transcript.md is a byte copy of
-    # the canonical model's file rather than a separate render, so the two never
-    # disagree.
     canonical_id = bundle["tracks"]["canonical"]["source_pass_id"]
     recorded = accuracy_passes(bundle)
+    if not recorded:
+        write_segments_jsonl(output_dir, segments)
+        return write_transcript(
+            output_dir,
+            metadata,
+            str(usage["backend"] or ""),
+            str(usage["model"] or ""),
+            segments,
+        )
+
+    # One transcript and one segment file per recorded model, so repeated runs
+    # accumulate comparable renders instead of overwriting each other. The
+    # canonical pass renders the canonical track, which carries alignment when a
+    # timestamp pass contributed; the others render their own recorded text.
     names = transcript_variant_names(
         [(str(entry["id"]), str(entry.get("backend") or ""), str(entry.get("model") or "")) for entry in recorded]
     )
+    rendered = {
+        str(entry["id"]): segments if entry["id"] == canonical_id else pass_segments(entry)
+        for entry in recorded
+    }
     canonical_path: Path | None = None
+    canonical_segments_path: Path | None = None
     for entry in recorded:
-        is_canonical = entry["id"] == canonical_id
+        pass_id = str(entry["id"])
         path = write_transcript(
             output_dir,
             metadata,
             str(entry.get("backend") or ""),
             str(entry.get("model") or ""),
-            segments if is_canonical else pass_segments(entry),
-            file_name=names[str(entry["id"])],
+            rendered[pass_id],
+            file_name=names[pass_id],
         )
-        if is_canonical:
+        segments_path = write_segments_jsonl(
+            output_dir,
+            rendered[pass_id],
+            file_name=segments_variant_name(names[pass_id]),
+        )
+        if entry["id"] == canonical_id:
             canonical_path = path
+            canonical_segments_path = segments_path
 
+    _write_divergence(output_dir, metadata, bundle, recorded, canonical_id, rendered)
+
+    # transcript.md and segments.jsonl are byte copies of the canonical model's
+    # files rather than separate renders, so the default context files can never
+    # disagree with the variant they came from.
     final_path = output_dir / "transcript.md"
-    if canonical_path is None:
+    if canonical_path is None or canonical_segments_path is None:
+        write_segments_jsonl(output_dir, segments)
         return write_transcript(
             output_dir,
             metadata,
@@ -683,7 +778,42 @@ def _write_derived_outputs(output_dir: Path, bundle: dict[str, Any]) -> Path:
             segments,
         )
     shutil.copyfile(canonical_path, final_path)
+    shutil.copyfile(canonical_segments_path, output_dir / "segments.jsonl")
     return final_path
+
+
+def _write_divergence(
+    output_dir: Path,
+    metadata: dict[str, Any],
+    bundle: dict[str, Any],
+    recorded: list[dict[str, Any]],
+    canonical_id: Any,
+    rendered: dict[str, list[TranscriptSegment]],
+) -> None:
+    """Write the model-disagreement view, or remove a stale one.
+
+    Divergence only exists between models, so a bundle back down to a single
+    accuracy pass must not keep an earlier comparison on disk.
+    """
+    diff_path = output_dir / "transcript.diff.md"
+    others = [entry for entry in recorded if entry["id"] != canonical_id]
+    if not others:
+        diff_path.unlink(missing_ok=True)
+        return
+    canonical_model = next(
+        str(entry.get("model") or "") for entry in recorded if entry["id"] == canonical_id
+    )
+    comparisons = [
+        compare_segments(
+            rendered[str(canonical_id)],
+            rendered[str(entry["id"])],
+            label=str(entry["id"]),
+            backend=str(entry.get("backend") or ""),
+            model=str(entry.get("model") or ""),
+        )
+        for entry in others
+    ]
+    write_transcript_diff(output_dir, metadata, canonical_model, comparisons)
 
 
 def _select_route(args: argparse.Namespace, response_kind: str) -> SelectedRoute:
@@ -745,6 +875,56 @@ SPECIAL_CANDIDATES_FOR_RESPONSE = {
 }
 
 
+def _extra_routes(args: argparse.Namespace, response_kind: str) -> tuple[SelectedRoute, ...]:
+    """Resolve every --also model into a route, or fail naming what is missing.
+
+    An --also model is named explicitly, so an unsupported request is an error
+    rather than grounds for dropping the model or the hint: silently returning a
+    transcript that ignored --prompt, --keyword, --language, or --diarize is the
+    outcome the declared-capability design exists to prevent.
+    """
+    routes: list[SelectedRoute] = []
+    for spec in getattr(args, "also", None) or ():
+        candidate = _candidate_for_spec(spec)
+        _validate_candidate_requests(candidate, args)
+        if response_kind == "diarized" and not candidate.capabilities.diarization:
+            raise TranscriptionError(f"--also {spec}: {candidate.model} does not support --diarize in this CLI")
+        secret = resolve_api_key(candidate.backend, args.authinfo)
+        routes.append(
+            SelectedRoute(
+                backend=candidate.backend,
+                model=candidate.model,
+                preset=_preset_name(args),
+                candidate=candidate,
+                secret=secret,
+                reason=f"--also {spec}; {candidate.label}; {candidate.note}",
+            )
+        )
+    return tuple(routes)
+
+
+def _candidate_for_spec(spec: str) -> ModelCandidate:
+    """Resolve a `[backend:]model` --also spec to a candidate.
+
+    OpenRouter model ids carry slashes but never colons, so an explicit backend
+    prefix is unambiguous; without one the backend is inferred exactly as
+    --model infers it.
+    """
+    backend = "auto"
+    model = spec
+    prefix, _, rest = spec.partition(":")
+    if rest and prefix in ("openai", "openrouter"):
+        backend, model = prefix, rest
+    if not model:
+        raise TranscriptionError(f"--also {spec!r} names no model")
+    known = builtin_candidate(model)
+    if known and backend in ("auto", known.backend):
+        return known
+    if known:
+        raise TranscriptionError(f"--also {spec}: {model} is an {known.backend} model")
+    return _unlisted_candidate(backend, model)
+
+
 def _select_timestamp_route(args: argparse.Namespace) -> SelectedRoute:
     candidate = SPECIAL_CANDIDATES["timestamps"]
     secret = resolve_api_key(candidate.backend, args.authinfo)
@@ -778,20 +958,28 @@ def _candidate_for_explicit_model(args: argparse.Namespace) -> ModelCandidate:
     known = builtin_candidate(args.model)
     if known:
         return known
-    backend = args.backend
-    if backend == "auto":
-        backend = "openrouter" if "/" in args.model else "openai"
+    return _unlisted_candidate(args.backend, args.model)
+
+
+def _unlisted_candidate(backend: str, model: str) -> ModelCandidate:
+    """Describe a model the roster does not list.
+
+    Nothing is assumed beyond the one language hint every route in this CLI
+    accepts, so an unlisted model can never be selected for a request whose
+    support was never verified.
+    """
+    resolved = backend if backend != "auto" else ("openrouter" if "/" in model else "openai")
     return ModelCandidate(
-        backend=backend,
-        model=args.model,
-        label=f"Explicit model {args.model}",
+        backend=resolved,
+        model=model,
+        label=f"Explicit model {model}",
         price="user-selected",
         aa_wer="user-selected",
         speed="user-selected",
         speed_factor=None,
         note="No preset capability assumption applies.",
         capabilities=ModelCapabilities(language_hints=1),
-        media_policy=OPENROUTER_MEDIA_POLICY if backend == "openrouter" else OPENAI_MEDIA_POLICY,
+        media_policy=OPENROUTER_MEDIA_POLICY if resolved == "openrouter" else OPENAI_MEDIA_POLICY,
     )
 
 
@@ -848,6 +1036,23 @@ def _special_flag(response_kind: str) -> str:
     if response_kind == "diarized":
         return "diarize"
     return response_kind
+
+
+def _render_only(args: argparse.Namespace) -> int:
+    """Rebuild every derived file from a recorded bundle.
+
+    The bundle already holds the metadata, passes, and tracks the renders need,
+    so this selects no route, resolves no credential, and touches no network.
+    """
+    if not args.source:
+        raise MediaError("--render-only needs an output directory or transcript.bundle.json path")
+    target = Path(args.source).expanduser()
+    bundle_path = target / BUNDLE_FILENAME if target.is_dir() else target
+    if not bundle_path.is_file():
+        raise MediaError(f"No {BUNDLE_FILENAME} to render at {target}")
+    bundle = read_bundle(bundle_path)
+    print(_write_derived_outputs(bundle_path.parent, bundle), flush=True)
+    return 0
 
 
 def _check_auth(args: argparse.Namespace) -> int:

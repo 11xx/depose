@@ -185,7 +185,9 @@ Important files:
 - `transcript.bundle.json`: canonical machine-readable source of truth.
 - `transcript.md`: default human and LLM context file.
 - `transcript-<model>.md`: one render per model transcribed for this source.
+- `transcript.diff.md`: where the models disagree; only with two or more.
 - `segments.jsonl`: structured timestamp blocks for scripts and retrieval.
+- `segments-<model>.jsonl`: the same blocks per model transcribed.
 - `usage.json`: provider/model/cost summary.
 - `meta.json`: source metadata snapshot.
 
@@ -193,29 +195,54 @@ The bundle stores pass history, raw provider responses, usage, timestamp tracks,
 and alignment data. It does not embed human-readable views; those are derived
 files and can be regenerated.
 
-`segments.jsonl` and `usage.json` describe the canonical model, which is the one
-the most recent run selected. `transcript.md` is a byte copy of that model's
-`transcript-<model>.md`.
+`usage.json` describes the canonical model, which is the one the most recent run
+selected. `transcript.md` and `segments.jsonl` are byte copies of that model's
+per-model files.
 
 ## Multiple Models Over One Source
 
-Transcribe the same source with a second model to compare renders. The second
-run adds a pass rather than replacing the first:
+Transcribe several models in one run with `--also`, which reuses the same
+canonical chunks so the passes stay comparable and the audio is fetched once:
+
+```bash
+ai-transcribe --backend openai --preset best \
+  --also openrouter:microsoft/mai-transcribe-1.5 URL
+```
+
+Read `transcript.diff.md` for the spans where the models disagree, rather than
+diffing the full renders yourself.
+
+A second model in a later run also adds a pass rather than replacing the first:
 
 ```bash
 ai-transcribe --preset best URL
 ai-transcribe --backend openai --preset best URL
-diff "$OUT/transcript-mai-transcribe-1.5.md" "$OUT/transcript-gpt-transcribe.md"
 ```
+
+An `--also` model that cannot honor an active `--prompt`, `--keyword`,
+`--language`, or `--diarize` is an error naming the model and the flag. The
+roster declares only verified request capabilities, so the CLI never returns a
+transcript that silently ignored a hint.
 
 Rerunning a model that is already recorded costs nothing and calls no provider;
 it re-renders from the bundle and reports `Task cost: $0`. Use `--force` to
 discard the recorded passes and transcribe again.
 
-Chunk boundaries follow the selected route's media policy, so two backends may
-split the same audio differently. Pass an explicit `--chunk-seconds` to both
-runs when per-chunk timestamps need to line up, and `--keep-temp-media` on the
-first run so the second reuses the downloaded audio.
+Chunk boundaries follow the first selected route's media policy, so models
+transcribed in separate runs may split the same audio differently. Prefer
+`--also` when comparability matters; across separate runs, pass an explicit
+`--chunk-seconds` to each and `--keep-temp-media` on the first.
+
+## Re-rendering Without Transcribing
+
+```bash
+ai-transcribe --render-only ~/.local/share/ai-transcribe/DOMAIN/DIRECTORY
+ai-transcribe --render-only /path/to/transcript.bundle.json
+```
+
+Rebuilds every derived file from the bundle with no route selection, no
+credential lookup, and no provider call. Use it to restore deleted Markdown or
+to pick up render changes from a new version of this CLI.
 
 ## LLM Ingest
 

@@ -80,8 +80,18 @@ def transcript_variant_names(routes: list[tuple[str, str, str]]) -> dict[str, st
     return names
 
 
-def write_segments_jsonl(output_dir: Path, segments: list[TranscriptSegment]) -> Path:
-    path = output_dir / "segments.jsonl"
+def segments_variant_name(transcript_name: str) -> str:
+    """Name the segment file that pairs with a per-model transcript file."""
+    stem = transcript_name.removeprefix("transcript-").removesuffix(".md")
+    return f"segments-{stem}.jsonl"
+
+
+def write_segments_jsonl(
+    output_dir: Path,
+    segments: list[TranscriptSegment],
+    file_name: str = "segments.jsonl",
+) -> Path:
+    path = output_dir / file_name
     with path.open("w", encoding="utf-8") as handle:
         for segment in segments:
             handle.write(json.dumps(asdict(segment), ensure_ascii=False) + "\n")

@@ -10,6 +10,9 @@ import pytest
 from ai_transcribe.auth import Secret
 from ai_transcribe.cli import (
     SelectedRoute,
+    _write_derived_outputs,
+    main as _run_cli,
+    _extra_routes,
     _media_work_dir,
     _response_kind,
     _run,
@@ -38,6 +41,7 @@ def _args(**overrides: object) -> argparse.Namespace:
         "source": None,
         "backend": "auto",
         "model": None,
+        "also": [],
         "preset": "balanced",
         "sort": "preset",
         "timestamps": "chunk",
@@ -45,6 +49,7 @@ def _args(**overrides: object) -> argparse.Namespace:
         "authinfo": None,
         "info_json": None,
         "check_auth": False,
+        "render_only": False,
         "list_presets": False,
         "prompt": None,
         "keyword": [],
@@ -760,3 +765,162 @@ def test_timestamp_track_includes_word_timestamps() -> None:
         {"start": 0.0, "end": 0.5, "text": "hello", "chunk_index": 0},
         {"start": 0.6, "end": 1.2, "text": "world", "chunk_index": 0},
     ]
+
+
+def test_also_resolves_backend_prefixed_and_bare_model_specs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+
+    routes = _extra_routes(
+        _args(also=["openai:gpt-transcribe", "microsoft/mai-transcribe-1.5", "some/unlisted-model"]),
+        "json",
+    )
+
+    assert [(route.backend, route.model) for route in routes] == [
+        ("openai", "gpt-transcribe"),
+        ("openrouter", "microsoft/mai-transcribe-1.5"),
+        ("openrouter", "some/unlisted-model"),
+    ]
+
+
+def test_also_rejects_a_model_that_cannot_honor_an_active_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+
+    # Silently transcribing without the requested context is the failure this
+    # guards; the roster declares only verified request capabilities.
+    with pytest.raises(TranscriptionError, match="does not support --keyword"):
+        _extra_routes(_args(also=["microsoft/mai-transcribe-1.5"], keyword=["AC-42"]), "json")
+    with pytest.raises(TranscriptionError, match="does not support --prompt"):
+        _extra_routes(_args(also=["microsoft/mai-transcribe-1.5"], prompt="Context"), "json")
+    with pytest.raises(TranscriptionError, match="does not support --language"):
+        _extra_routes(_args(also=["openai:gpt-4o-transcribe"], language=["en", "fr"]), "json")
+
+
+def test_also_rejects_a_model_that_cannot_diarize(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+
+    with pytest.raises(TranscriptionError, match="does not support --diarize"):
+        _extra_routes(_args(also=["openai:gpt-transcribe"], diarize=True), "diarized")
+
+    routes = _extra_routes(_args(also=["openai:gpt-4o-transcribe-diarize"], diarize=True), "diarized")
+
+    assert routes[0].model == "gpt-4o-transcribe-diarize"
+
+
+def test_also_rejects_a_backend_prefix_that_contradicts_the_roster(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+
+    with pytest.raises(TranscriptionError, match="is an openai model"):
+        _extra_routes(_args(also=["openrouter:gpt-transcribe"]), "json")
+
+
+def _two_model_bundle() -> dict[str, object]:
+    def accuracy(pass_id: str, backend: str, model: str, text: str) -> dict[str, object]:
+        return {
+            "id": pass_id,
+            "kind": "accuracy",
+            "backend": backend,
+            "model": model,
+            "response_kind": "json",
+            "chunks": [{"index": 0, "start": 0.0, "end": 60.0}],
+            "results": [{"text": text, "segments": [], "words": [], "usage": None, "raw": {}}],
+            "usage": {"chunks": [], "total_cost": 0.0},
+        }
+
+    canonical = accuracy("p-gpt", "openai", "gpt-transcribe", "we used Claude here")
+    other = accuracy("p-mai", "openrouter", "microsoft/mai-transcribe-1.5", "we used cloud here")
+    return {
+        "schema": "ai-transcribe.bundle",
+        "schema_version": 1,
+        "source": {"metadata": {"id": "test", "title": "Test"}},
+        "passes": [other, canonical],
+        "tracks": {
+            "canonical": {
+                "source_pass_id": "p-gpt",
+                "segments": [
+                    {
+                        "start": 0.0,
+                        "end": 60.0,
+                        "text": "we used Claude here",
+                        "chunk_index": 0,
+                        "speaker": None,
+                        "source": "chunk",
+                    }
+                ],
+            }
+        },
+    }
+
+
+def test_derived_outputs_pair_each_model_with_its_own_segments(tmp_path) -> None:
+    final = _write_derived_outputs(tmp_path, _two_model_bundle())
+
+    assert final.name == "transcript.md"
+    written = sorted(path.name for path in tmp_path.iterdir())
+    assert written == [
+        "meta.json",
+        "segments-gpt-transcribe.jsonl",
+        "segments-mai-transcribe-1.5.jsonl",
+        "segments.jsonl",
+        "transcript-gpt-transcribe.md",
+        "transcript-mai-transcribe-1.5.md",
+        "transcript.diff.md",
+        "transcript.md",
+        "usage.json",
+    ]
+    assert (tmp_path / "segments.jsonl").read_bytes() == (
+        tmp_path / "segments-gpt-transcribe.jsonl"
+    ).read_bytes()
+    assert (tmp_path / "transcript.md").read_bytes() == (
+        tmp_path / "transcript-gpt-transcribe.md"
+    ).read_bytes()
+
+
+def test_divergence_view_reports_where_the_models_disagree(tmp_path) -> None:
+    _write_derived_outputs(tmp_path, _two_model_bundle())
+
+    text = (tmp_path / "transcript.diff.md").read_text(encoding="utf-8")
+
+    assert "- Reference model: gpt-transcribe" in text
+    assert "`Claude`" in text
+    assert "`cloud`" in text
+
+
+def test_a_single_model_bundle_removes_a_stale_divergence_view(tmp_path) -> None:
+    bundle = _two_model_bundle()
+    _write_derived_outputs(tmp_path, bundle)
+    assert (tmp_path / "transcript.diff.md").exists()
+
+    bundle["passes"] = [entry for entry in bundle["passes"] if entry["id"] == "p-gpt"]
+    _write_derived_outputs(tmp_path, bundle)
+
+    assert not (tmp_path / "transcript.diff.md").exists()
+
+
+def test_render_only_rebuilds_from_a_bundle_without_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys
+) -> None:
+    from ai_transcribe.bundle import BUNDLE_FILENAME, write_bundle
+
+    for variable in ("AI_TRANSCRIBE_OPENAI_API_KEY", "AI_TRANSCRIBE_OPENROUTER_API_KEY"):
+        monkeypatch.delenv(variable, raising=False)
+    write_bundle(tmp_path, _two_model_bundle())
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("--render-only must not resolve credentials or fetch media")
+
+    monkeypatch.setattr("ai_transcribe.cli._select_routes", fail)
+    monkeypatch.setattr("ai_transcribe.cli.fetch_metadata", fail)
+
+    assert _run(_args(source=str(tmp_path), render_only=True)) == 0
+    assert (tmp_path / "transcript.diff.md").exists()
+    assert capsys.readouterr().out.strip().endswith("transcript.md")
+
+    assert _run(_args(source=str(tmp_path / BUNDLE_FILENAME), render_only=True)) == 0
+
+
+def test_render_only_reports_a_missing_bundle(tmp_path) -> None:
+    assert _run_cli(["--render-only", str(tmp_path)]) == 1
