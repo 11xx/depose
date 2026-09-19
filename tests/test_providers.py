@@ -12,7 +12,7 @@ from ai_transcribe.providers import (
     _openai_form_data,
     _raise_for_status,
 )
-from ai_transcribe.presets import MAI_TRANSCRIBE_MODEL
+from ai_transcribe.presets import AZURE_MAI_MODELS
 
 
 @pytest.mark.parametrize(
@@ -53,7 +53,8 @@ def test_mai_can_opt_http_400_into_bounded_media_recovery() -> None:
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
-        (MAI_TRANSCRIBE_MODEL, UnsupportedMediaError),
+        ("microsoft/mai-transcribe-1.5", UnsupportedMediaError),
+        ("microsoft/mai-transcribe-2", UnsupportedMediaError),
         ("mistralai/voxtral-mini-transcribe", TranscriptionError),
     ],
 )
@@ -82,7 +83,7 @@ def test_openrouter_http_400_media_recovery_is_mai_only(
 
     with pytest.raises(expected) as caught:
         OpenRouterTranscriber("sk-or").transcribe(audio, model, "json", (), None, ())
-    if model != MAI_TRANSCRIBE_MODEL:
+    if model not in AZURE_MAI_MODELS:
         assert type(caught.value) is TranscriptionError
 
 

@@ -26,7 +26,14 @@ from ai_transcribe.cli import (
     _timestamp_track,
     _validate_transcription_args,
 )
-from ai_transcribe.presets import OPENAI_GPT4O, OPENAI_GPT_TRANSCRIBE, OPENAI_WHISPER_1, OPENROUTER_MAI, OPENROUTER_VOXTRAL
+from ai_transcribe.presets import (
+    OPENAI_GPT4O,
+    OPENAI_GPT_TRANSCRIBE,
+    OPENAI_WHISPER_1,
+    OPENROUTER_MAI,
+    OPENROUTER_MAI_2,
+    OPENROUTER_VOXTRAL,
+)
 from ai_transcribe.providers import (
     ModelUnavailableError,
     ProviderResult,
@@ -97,7 +104,7 @@ def test_segment_timestamps_keep_accuracy_route_and_add_whisper_route(monkeypatc
     timestamp_route = _select_timestamp_route(args)
 
     assert accuracy_route.backend == "openrouter"
-    assert accuracy_route.model == "mistralai/voxtral-mini-transcribe"
+    assert accuracy_route.model == "microsoft/mai-transcribe-2"
     assert timestamp_route.backend == "openai"
     assert timestamp_route.model == "whisper-1"
     assert _timestamp_response_kind("segment") == "verbose_segment"
@@ -128,7 +135,7 @@ def test_best_prefers_openrouter_mai_when_available(monkeypatch: pytest.MonkeyPa
     route = _select_route(_args(preset="best"), "json")
 
     assert route.backend == "openrouter"
-    assert route.model == "microsoft/mai-transcribe-1.5"
+    assert route.model == "microsoft/mai-transcribe-2"
 
 
 def test_best_uses_gpt_transcribe_with_only_openai(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -207,7 +214,7 @@ def test_default_preset_is_balanced(monkeypatch: pytest.MonkeyPatch) -> None:
     route = _select_route(_args(), "json")
 
     assert route.preset == "balanced"
-    assert route.model == "mistralai/voxtral-mini-transcribe"
+    assert route.model == "microsoft/mai-transcribe-2"
 
 
 def test_balanced_routes_keep_all_configured_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -216,8 +223,9 @@ def test_balanced_routes_keep_all_configured_candidates(monkeypatch: pytest.Monk
     routes = _select_routes(_args(), "json")
 
     assert [route.model for route in routes] == [
+        "microsoft/mai-transcribe-2",
+        "mistralai/voxtral-small-24b-2507-stt",
         "mistralai/voxtral-mini-transcribe",
-        "microsoft/mai-transcribe-1.5",
         "gpt-transcribe",
         "gpt-4o-mini-transcribe-2025-12-15",
         "gpt-4o-transcribe",
@@ -230,8 +238,9 @@ def test_sort_speed_reorders_preset_by_benchmark_speed(monkeypatch: pytest.Monke
     routes = _select_routes(_args(sort="speed"), "json")
 
     assert [route.model for route in routes] == [
-        "microsoft/mai-transcribe-1.5",
+        "microsoft/mai-transcribe-2",
         "mistralai/voxtral-mini-transcribe",
+        "mistralai/voxtral-small-24b-2507-stt",
         "gpt-4o-mini-transcribe-2025-12-15",
         "gpt-transcribe",
         "gpt-4o-transcribe",
@@ -993,7 +1002,7 @@ def test_for_technical_promotes_the_model_that_keeps_proper_nouns(
     technical = _select_routes(_args(preset="best", for_use_case="technical"), "json")
     verbatim = _select_routes(_args(preset="best", for_use_case="verbatim"), "json")
 
-    assert default[0].model == OPENROUTER_MAI.model
+    assert default[0].model == OPENROUTER_MAI_2.model
     assert technical[0].model == OPENAI_GPT_TRANSCRIBE.model
     assert verbatim[0].model == OPENROUTER_MAI.model
     assert "for=technical" in technical[0].reason

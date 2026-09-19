@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 
-PRESET_SNAPSHOT_DATE = "2026-07-30"
+PRESET_SNAPSHOT_DATE = "2026-09-19"
 
 
 @dataclass(frozen=True)
@@ -179,17 +179,30 @@ OPENAI_GPT4O_DIARIZE = ModelCandidate(
     media_policy=OPENAI_MEDIA_POLICY,
 )
 
-MAI_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-1.5"
+OPENROUTER_MAI_2 = ModelCandidate(
+    backend="openrouter",
+    model="microsoft/mai-transcribe-2",
+    label="Microsoft MAI-Transcribe 2",
+    price="$0.10/hour; ~$1.67/1000 min",
+    aa_wer="2.04%",
+    speed="~342x",
+    speed_factor=342.0,
+    note="Lowest AA-WER, fastest, and cheapest MAI route; ZDR-eligible (Azure).",
+    capabilities=ModelCapabilities(language_hints=1),
+    media_policy=OPENROUTER_MEDIA_POLICY,
+    zdr=True,
+    usd_per_1000min=1.67,
+)
 
 OPENROUTER_MAI = ModelCandidate(
     backend="openrouter",
-    model=MAI_TRANSCRIBE_MODEL,
+    model="microsoft/mai-transcribe-1.5",
     label="Microsoft MAI-Transcribe 1.5",
     price="$0.36/hour; $6/1000 min",
-    aa_wer="2.4%",
+    aa_wer="2.38%",
     speed="~264x",
     speed_factor=264.0,
-    note="Best quality/speed tradeoff currently exposed through OpenRouter; ZDR-eligible (Azure).",
+    note="MAI fallback when MAI-Transcribe 2 is unreachable; ZDR-eligible (Azure).",
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
     use_cases={"technical": -1, "verbatim": 2},
@@ -202,6 +215,29 @@ OPENROUTER_MAI = ModelCandidate(
     usd_per_1000min=6.0,
 )
 
+# Azure MAI hides container and size failures behind a generic HTTP 400, so
+# these routes treat 400 as a media rejection. Observed on 1.5; MAI-Transcribe 2
+# is served by the same Azure route.
+AZURE_MAI_MODELS = frozenset({OPENROUTER_MAI_2.model, OPENROUTER_MAI.model})
+
+OPENROUTER_VOXTRAL_SMALL = ModelCandidate(
+    backend="openrouter",
+    model="mistralai/voxtral-small-24b-2507-stt",
+    label="Mistral Voxtral Small 24B STT",
+    price="$0.003/min; $3/1000 min on OpenRouter, $4/1000 min in AA benchmark",
+    aa_wer="2.77%",
+    speed="~67x",
+    speed_factor=66.7,
+    note=(
+        "Open-weight Voxtral Small served by DeepInfra; AA-WER and speed were measured "
+        "on Mistral's own API. ZDR-eligible (DeepInfra)."
+    ),
+    capabilities=ModelCapabilities(language_hints=1),
+    media_policy=OPENROUTER_MEDIA_POLICY,
+    zdr=True,
+    usd_per_1000min=3.0,
+)
+
 OPENROUTER_VOXTRAL = ModelCandidate(
     backend="openrouter",
     model="mistralai/voxtral-mini-transcribe",
@@ -210,10 +246,10 @@ OPENROUTER_VOXTRAL = ModelCandidate(
     aa_wer="3.5%",
     speed="~74x",
     speed_factor=74.0,
-    note="Best cost/quality when reachable; sole Mistral endpoint is NOT ZDR-eligible, so ZDR workspaces fall through to the next candidate.",
+    note="Voxtral fallback; ZDR-eligible through Mistral's EU endpoint ($3.30/1000 min).",
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
-    zdr=False,
+    zdr=True,
     usd_per_1000min=3.0,
 )
 
@@ -248,13 +284,70 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
 )
 
 
+def _catalog_candidate(model: str, label: str, usd_per_1000min: float, zdr: bool, note: str) -> ModelCandidate:
+    """An OpenRouter route with no independent AA-WER figure: listed, never preset."""
+    return ModelCandidate(
+        backend="openrouter",
+        model=model,
+        label=label,
+        price=f"${usd_per_1000min:g}/1000 min on OpenRouter",
+        aa_wer="unranked",
+        speed="unranked",
+        speed_factor=None,
+        note=note,
+        capabilities=ModelCapabilities(language_hints=1),
+        media_policy=OPENROUTER_MEDIA_POLICY,
+        zdr=zdr,
+        usd_per_1000min=usd_per_1000min,
+    )
+
+
+# Reachable through --model and --also with known price and ZDR status, but
+# outside every preset until an independent benchmark ranks them.
+CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
+    _catalog_candidate(
+        "x-ai/grok-stt-1.0", "xAI Grok STT 1.0", 1.67, False,
+        "Absent from the AA-WER top 20 (above 3.9%); sole xAI endpoint is not ZDR-eligible.",
+    ),
+    _catalog_candidate(
+        "deepgram/nova-3", "Deepgram Nova-3", 4.3, True,
+        "Absent from the AA-WER top 20 (above 3.9%); ZDR-eligible (Deepgram).",
+    ),
+    _catalog_candidate(
+        "meta/muse-voice-transcribe-1.0", "Meta Muse Voice Transcribe 1.0", 3.0, False,
+        "Not benchmarked by AA; sole Meta endpoint is moderated and not ZDR-eligible.",
+    ),
+    _catalog_candidate(
+        "fish-audio/transcribe-1", "Fish Audio Transcribe 1", 6.0, True,
+        "Not benchmarked by AA; ZDR-eligible (Fish Audio).",
+    ),
+    _catalog_candidate(
+        "mistralai/voxtral-mini-3b-2507", "Mistral Voxtral Mini 3B 2507", 1.0, True,
+        "Open-weight Voxtral Mini; not benchmarked by AA; ZDR-eligible (DeepInfra).",
+    ),
+    _catalog_candidate(
+        "qwen/qwen3-asr-1.7b", "Qwen3 ASR 1.7B", 0.45, True,
+        "Open-weight; not benchmarked by AA; ZDR-eligible (DeepInfra).",
+    ),
+    _catalog_candidate(
+        "qwen/qwen3-asr-0.6b", "Qwen3 ASR 0.6B", 0.2, True,
+        "Open-weight; not benchmarked by AA; ZDR-eligible (DeepInfra).",
+    ),
+    _catalog_candidate(
+        "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b", "NVIDIA Nemotron 3.5 ASR Streaming 0.6B", 0.2, True,
+        "Open-weight streaming model; not benchmarked by AA; ZDR-eligible (DeepInfra).",
+    ),
+)
+
+
 PRESETS: dict[str, Preset] = {
     "balanced": Preset(
         name="balanced",
         summary="Cost/quality balance for agent-readable transcripts.",
         candidates=(
+            OPENROUTER_MAI_2,
+            OPENROUTER_VOXTRAL_SMALL,
             OPENROUTER_VOXTRAL,
-            OPENROUTER_MAI,
             OPENAI_GPT_TRANSCRIBE,
             OPENAI_GPT4O_MINI,
             OPENAI_GPT4O,
@@ -264,7 +357,9 @@ PRESETS: dict[str, Preset] = {
         name="best",
         summary="Best plain transcript quality available to configured providers.",
         candidates=(
+            OPENROUTER_MAI_2,
             OPENROUTER_MAI,
+            OPENROUTER_VOXTRAL_SMALL,
             OPENAI_GPT_TRANSCRIBE,
             OPENAI_GPT4O,
             OPENROUTER_VOXTRAL,
@@ -277,6 +372,7 @@ PRESETS: dict[str, Preset] = {
         candidates=(
             OPENROUTER_WHISPER_TURBO,
             OPENROUTER_PARAKEET,
+            OPENROUTER_MAI_2,
             OPENAI_GPT4O_MINI,
         ),
     ),
@@ -285,7 +381,7 @@ PRESETS: dict[str, Preset] = {
         summary="Fastest practical cloud transcription path.",
         candidates=(
             OPENROUTER_PARAKEET,
-            OPENROUTER_MAI,
+            OPENROUTER_MAI_2,
             OPENAI_GPT4O_MINI,
         ),
     ),
@@ -303,7 +399,7 @@ def preset_names() -> tuple[str, ...]:
 
 
 def builtin_candidate(model: str) -> ModelCandidate | None:
-    for candidate in (*_unique_preset_candidates(), *SPECIAL_CANDIDATES.values()):
+    for candidate in (*_listed_candidates(), *SPECIAL_CANDIDATES.values()):
         if candidate.model == model:
             return candidate
     return None
@@ -334,6 +430,12 @@ def _unique_preset_candidates() -> list[ModelCandidate]:
         for candidate in preset.candidates:
             seen.setdefault(candidate.model, candidate)
     return sorted(seen.values(), key=lambda c: (_wer_value(c.aa_wer), c.model))
+
+
+def _listed_candidates() -> list[ModelCandidate]:
+    """Preset models ranked by WER, then catalog-only models by price."""
+    catalog = sorted(CATALOG_CANDIDATES, key=lambda c: (c.usd_per_1000min or 0.0, c.model))
+    return [*_unique_preset_candidates(), *catalog]
 
 
 def _wrap(text: str, width: int) -> list[str]:
@@ -403,7 +505,7 @@ def format_presets() -> str:
     roles = _model_preset_roles()
     headers = ["MODEL", "BACKEND", "WER", "SPEED", "PRICE", "ZDR", "FEATURES", "SUITS", "PRESETS"]
     rows: list[list[str]] = []
-    for candidate in _unique_preset_candidates():
+    for candidate in _listed_candidates():
         speed = f"{candidate.speed_factor:g}x" if candidate.speed_factor else "—"
         price = f"${candidate.usd_per_1000min:.2f}" if candidate.usd_per_1000min is not None else "—"
         zdr = "—" if candidate.zdr is None else ("yes" if candidate.zdr else "no")
@@ -417,10 +519,10 @@ def format_presets() -> str:
                 zdr,
                 _capability_tags(candidate),
                 _use_case_tags(candidate),
-                " ".join(roles.get(candidate.model, [])),
+                " ".join(roles.get(candidate.model, [])) or "—",
             ]
         )
-    lines.append("MODELS (sorted best WER first; WER=word error rate, speed=xRT, price=USD/1000min)")
+    lines.append("MODELS (preset models by WER, then unranked ones by price; WER=word error rate, speed=xRT, price=USD/1000min)")
     lines.extend(_render_table(headers, rows))
     lines.append("")
 

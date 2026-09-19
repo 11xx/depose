@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from .presets import MAI_TRANSCRIBE_MODEL
+from .presets import AZURE_MAI_MODELS
 
 
 class TranscriptionError(RuntimeError):
@@ -25,7 +25,7 @@ class UnsupportedMediaError(TranscriptionError):
     """The provider rejected an otherwise valid route's audio payload.
 
     HTTP 422 is the general media-rejection signal. Azure MAI also hides
-    container/size failures behind a generic HTTP 400, so that model opts into
+    container/size failures behind a generic HTTP 400, so those models opt into
     the same bounded recovery path.
     """
 
@@ -168,7 +168,7 @@ class OpenRouterTranscriber:
         }
         with httpx.Client(timeout=None) as client:
             response = client.post(self.endpoint, headers=headers, json=payload)
-        media_error_statuses = {400, 422} if model == MAI_TRANSCRIBE_MODEL else {422}
+        media_error_statuses = {400, 422} if model in AZURE_MAI_MODELS else {422}
         _raise_for_status(
             response,
             "OpenRouter transcription failed",

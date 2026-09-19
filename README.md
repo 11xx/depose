@@ -64,7 +64,7 @@ The default backend is `auto` with the `balanced` preset. It chooses the first
 configured provider/model from the preset list, and falls back to the next
 candidate when the provider rejects the model for the account (for example
 OpenRouter workspaces with zero-data-retention enforcement). See
-[docs/stt-presets-2026-07-30.md](docs/stt-presets-2026-07-30.md) for the dated
+[docs/stt-presets-2026-09-19.md](docs/stt-presets-2026-09-19.md) for the dated
 model table and rationale.
 
 `--sort speed` reorders the preset's candidates by benchmark speed factor
@@ -228,7 +228,7 @@ several models in one run, repeating the flag per model:
 
 ```bash
 ai-transcribe --backend openai --preset best \
-  --also openrouter:microsoft/mai-transcribe-1.5 --also openai:whisper-1 URL
+  --also openrouter:microsoft/mai-transcribe-2 --also openai:whisper-1 URL
 ```
 
 Every `--also` model reads the same canonical chunks, so the audio is downloaded

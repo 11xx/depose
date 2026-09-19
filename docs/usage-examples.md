@@ -177,7 +177,7 @@ Chunk preparation starts with the first selected accuracy route. An
 OpenRouter-first run therefore preserves size-capped Opus/Ogg for MAI; a later
 OpenAI fallback or Whisper timestamp pass gets a cached AAC/M4A adaptation of
 the same chunk. MAI's opaque media rejection can arrive as HTTP 400 or 422, so
-both statuses get one bounded Opus/Ogg recovery retry for that model only. The
+both statuses get one bounded Opus/Ogg recovery retry for MAI models only. The
 recovery is observed behavior, not a published MAI capability.
 
 Incomplete runs retain `.retry-media` under the output directory: downloaded
@@ -228,7 +228,7 @@ canonical chunks so the passes stay comparable and the audio is fetched once:
 
 ```bash
 ai-transcribe --backend openai --preset best \
-  --also openrouter:microsoft/mai-transcribe-1.5 URL
+  --also openrouter:microsoft/mai-transcribe-2 URL
 ```
 
 Read `transcript.diff.md` for the spans where the models disagree, rather than
