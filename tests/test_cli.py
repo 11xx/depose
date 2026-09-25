@@ -14,6 +14,7 @@ from ai_transcribe.cli import (
     main as _run_cli,
     _extra_routes,
     _media_work_dir,
+    _print_task_cost,
     _response_kind,
     _run,
     _run_accuracy_pass_with_fallback,
@@ -93,6 +94,15 @@ def _recorded_bundle(args: argparse.Namespace, pass_id: str = "accuracy") -> dic
         ],
         "tracks": {"canonical": {"source_pass_id": pass_id, "segments": []}},
     }
+
+
+def test_token_priced_catalog_route_has_no_duration_only_cost_estimate(capsys: pytest.CaptureFixture[str]) -> None:
+    bundle = {"media": {"duration": 600}}
+    passes = [{"model": "google/gemini-3.5-transcribe", "usage": {"total_cost": None}}]
+
+    _print_task_cost(bundle, passes)
+
+    assert "Task cost: unavailable" in capsys.readouterr().err
 
 
 def test_segment_timestamps_keep_accuracy_route_and_add_whisper_route(monkeypatch: pytest.MonkeyPatch) -> None:

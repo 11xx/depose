@@ -64,7 +64,7 @@ The default backend is `auto` with the `balanced` preset. It chooses the first
 configured provider/model from the preset list, and falls back to the next
 candidate when the provider rejects the model for the account (for example
 OpenRouter workspaces with zero-data-retention enforcement). See
-[docs/stt-presets-2026-09-19.md](docs/stt-presets-2026-09-19.md) for the dated
+[docs/stt-presets-2026-09-25.md](docs/stt-presets-2026-09-25.md) for the dated
 model table and rationale.
 
 `--sort speed` reorders the preset's candidates by benchmark speed factor

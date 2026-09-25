@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 
-PRESET_SNAPSHOT_DATE = "2026-09-19"
+PRESET_SNAPSHOT_DATE = "2026-09-25"
 
 
 @dataclass(frozen=True)
@@ -302,8 +302,7 @@ def _catalog_candidate(model: str, label: str, usd_per_1000min: float, zdr: bool
     )
 
 
-# Reachable through --model and --also with known price and ZDR status, but
-# outside every preset until an independent benchmark ranks them.
+# Reachable through --model and --also, but outside every preset.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     _catalog_candidate(
         "x-ai/grok-stt-1.0", "xAI Grok STT 1.0", 1.67, False,
@@ -320,6 +319,27 @@ CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     _catalog_candidate(
         "fish-audio/transcribe-1", "Fish Audio Transcribe 1", 6.0, True,
         "Not benchmarked by AA; ZDR-eligible (Fish Audio).",
+    ),
+    _catalog_candidate(
+        "fish-audio/transcribe-1-pro", "Fish Audio Transcribe 1 Pro", 6.0, True,
+        "Not benchmarked by AA; ZDR-eligible (Fish Audio). "
+        "Inline speaker and vocal-event markers remain transcript text.",
+    ),
+    ModelCandidate(
+        backend="openrouter",
+        model="google/gemini-3.5-transcribe",
+        label="Google Gemini 3.5 Transcribe",
+        price="$2/$12 per 1M tokens",
+        aa_wer="2.6%",
+        speed="~89x",
+        speed_factor=89.0,
+        note=(
+            "AA measured Google's route; OpenRouter's Google AI Studio endpoint "
+            "is not ZDR-eligible. Token billing has no fixed audio-minute estimate."
+        ),
+        capabilities=ModelCapabilities(language_hints=1),
+        media_policy=OPENROUTER_MEDIA_POLICY,
+        zdr=False,
     ),
     _catalog_candidate(
         "mistralai/voxtral-mini-3b-2507", "Mistral Voxtral Mini 3B 2507", 1.0, True,
@@ -434,7 +454,10 @@ def _unique_preset_candidates() -> list[ModelCandidate]:
 
 def _listed_candidates() -> list[ModelCandidate]:
     """Preset models ranked by WER, then catalog-only models by price."""
-    catalog = sorted(CATALOG_CANDIDATES, key=lambda c: (c.usd_per_1000min or 0.0, c.model))
+    catalog = sorted(
+        CATALOG_CANDIDATES,
+        key=lambda c: (c.usd_per_1000min is None, c.usd_per_1000min or 0.0, c.model),
+    )
     return [*_unique_preset_candidates(), *catalog]
 
 
@@ -507,7 +530,10 @@ def format_presets() -> str:
     rows: list[list[str]] = []
     for candidate in _listed_candidates():
         speed = f"{candidate.speed_factor:g}x" if candidate.speed_factor else "—"
-        price = f"${candidate.usd_per_1000min:.2f}" if candidate.usd_per_1000min is not None else "—"
+        price = (
+            f"${candidate.usd_per_1000min:.2f}"
+            if candidate.usd_per_1000min is not None else candidate.price
+        )
         zdr = "—" if candidate.zdr is None else ("yes" if candidate.zdr else "no")
         rows.append(
             [
@@ -522,7 +548,7 @@ def format_presets() -> str:
                 " ".join(roles.get(candidate.model, [])) or "—",
             ]
         )
-    lines.append("MODELS (preset models by WER, then unranked ones by price; WER=word error rate, speed=xRT, price=USD/1000min)")
+    lines.append("MODELS (preset models by WER, then catalog models by comparable price; WER=word error rate, speed=xRT, price=USD/1000min unless stated)")
     lines.extend(_render_table(headers, rows))
     lines.append("")
 
