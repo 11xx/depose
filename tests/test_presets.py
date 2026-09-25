@@ -71,7 +71,14 @@ def test_catalog_models_are_listed_and_resolvable_but_never_preset() -> None:
         assert candidate.model not in preset_models
         assert builtin_candidate(candidate.model) is candidate
         assert candidate.model in text
-        assert candidate.usd_per_1000min is not None, candidate.model
-    # Unranked catalog rows sort after every WER-ranked preset row.
+    gemini = builtin_candidate("google/gemini-3.5-transcribe")
+    fish_pro = builtin_candidate("fish-audio/transcribe-1-pro")
+    assert gemini is not None and gemini.usd_per_1000min is None
+    assert gemini.aa_wer == "2.6%" and gemini.zdr is False
+    assert gemini.price in text
+    assert fish_pro is not None and fish_pro.usd_per_1000min == 6.0
+    assert fish_pro.zdr is True
+    # Catalog rows follow every preset row; token-priced rows sort last.
     listed = [c.model for c in _listed_candidates()]
     assert listed[: len(preset_models)] == [c.model for c in _unique_preset_candidates()]
+    assert listed[-1] == gemini.model
