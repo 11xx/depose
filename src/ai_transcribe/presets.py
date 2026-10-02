@@ -345,7 +345,9 @@ def _openrouter_candidate(
 
 OPENROUTER_VOXTRAL_MINI_3B = _openrouter_candidate(
     "mistralai/voxtral-mini-3b-2507", "Mistral Voxtral Mini 3B 2507", 1.0, True,
-    "Open-weight Voxtral Mini; AA measured this exact DeepInfra route. ZDR-eligible (DeepInfra).",
+    "Open-weight Voxtral Mini; AA measured this exact DeepInfra route. Without a language "
+    "hint it returned an English translation of French speech on 2026-10-02. ZDR-eligible "
+    "(DeepInfra).",
     aa_wer="3.84%",
     speed_factor=48.0,
 )
@@ -366,6 +368,7 @@ OPENROUTER_GEMINI_35 = _openrouter_candidate(
 # snapshot date.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     OPENROUTER_GEMINI_35,
+    OPENROUTER_VOXTRAL_MINI_3B,
     _openrouter_candidate(
         "assemblyai/universal-3-5-pro", "AssemblyAI Universal-3.5 Pro", 7.5, True,
         "AA measured AssemblyAI's own API and lists no speed. Accepts WAV only, which caps "
@@ -493,7 +496,6 @@ PRESETS: dict[str, Preset] = {
         summary="Lowest cost with acceptable general-purpose transcript quality.",
         candidates=(
             OPENROUTER_WHISPER_TURBO,
-            OPENROUTER_VOXTRAL_MINI_3B,
             OPENROUTER_PARAKEET,
             OPENROUTER_MAI_2,
             OPENAI_GPT4O_MINI,

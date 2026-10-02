@@ -28,13 +28,10 @@ economical OpenAI direct models.
 `gpt-transcribe`, then the older `gpt-4o-transcribe`.
 
 `cheap` optimizes cost while keeping general-purpose transcript quality in a
-usable range. It prefers OpenRouter-hosted Whisper Large V3 Turbo, then Voxtral
-Mini 3B, then Parakeet, then MAI-Transcribe 2, whose price is only slightly
-above Parakeet's. Voxtral Mini 3B is the one route whose AA figure (3.84%) was
-measured on the provider OpenRouter uses, DeepInfra, and at $1/1000 minutes it
-undercuts Parakeet, which the current AA index no longer lists. Whisper Turbo
-can insert phrases such as "Thank you" or "*clap*" into pauses and music, a
-known Whisper failure; prefer `balanced` when that matters.
+usable range. It prefers OpenRouter-hosted Whisper Large V3 Turbo, then
+Parakeet, then MAI-Transcribe 2, whose price is only slightly above Parakeet's.
+Whisper Turbo can insert phrases such as "Thank you" or "*clap*" into pauses and
+music, a known Whisper failure; prefer `balanced` when that matters.
 
 `fast` optimizes throughput. It prefers NVIDIA Parakeet through OpenRouter,
 then MAI-Transcribe 2.
@@ -208,13 +205,12 @@ into a capability guarantee.
 
 | Model | Route | Verified CLI request features | Preset role |
 |---|---|---|---|
-| `microsoft/mai-transcribe-2` | OpenRouter | One generic language hint; no verified context-field passthrough | First choice for `balanced` and `best`, second for `fast`, fourth for `cheap` |
+| `microsoft/mai-transcribe-2` | OpenRouter | One generic language hint; no verified context-field passthrough | First choice for `balanced` and `best`, second for `fast`, third for `cheap` |
 | `microsoft/mai-transcribe-1.5` | OpenRouter | One generic language hint; no verified context-field passthrough | Second for `best` |
 | `mistralai/voxtral-small-24b-2507-stt` | OpenRouter | One generic language hint | Second for `balanced`, third for `best` |
 | `gpt-transcribe` | OpenAI direct | Prompt, repeatable `keywords[]`, repeatable `languages[]`, prompt-guided formatting | Context-aware route; fourth for `balanced` and `best` |
 | `mistralai/voxtral-mini-transcribe` | OpenRouter | One generic language hint | Voxtral fallback for `balanced` and `best` |
-| `mistralai/voxtral-mini-3b-2507` | OpenRouter | One generic language hint | Second for `cheap` |
-| `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | One generic language hint | First choice for `fast`, third for `cheap` |
+| `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | One generic language hint | First choice for `fast`, second for `cheap` |
 | `openai/whisper-large-v3-turbo` | OpenRouter | One generic language hint | First choice for `cheap` |
 | `gpt-4o-transcribe` | OpenAI direct | Prompt, one language hint, prompt-guided formatting | Fallback after GPT Transcribe for `best` |
 | `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | Prompt, one language hint, prompt-guided formatting | OpenAI fallback after GPT Transcribe for `balanced`, `cheap`, and `fast` |
@@ -246,6 +242,12 @@ AssemblyAI Universal-3.5 Pro has a 3.02% AA-WER measured on AssemblyAI's API
 and no AA speed figure. At $7.50/1000 minutes it is the most expensive route
 after Chirp 3. Through OpenRouter it accepts only WAV, so its chunks are 16 kHz
 mono PCM capped near five minutes.
+
+Voxtral Mini 3B is the one catalog route whose AA figure (3.84%) was measured on
+the provider OpenRouter uses, DeepInfra, and at $1/1000 minutes it undercuts
+Parakeet. It stays out of `cheap` because, without a language hint, it returned
+an English translation of a French recording that every other route
+transcribed in French.
 
 The OpenRouter routes of OpenAI models (`openai/gpt-transcribe`,
 `openai/gpt-4o-transcribe`, `openai/gpt-4o-mini-transcribe`, `openai/whisper-1`)
@@ -289,6 +291,8 @@ others, not word error rate; the AA index remains the accuracy source.
   ASR Flash reject M4A; Meta Muse and AssemblyAI accept only WAV; DeepInfra
   Voxtral rejects segment-muxed Ogg. The media pipeline above accounts for
   each, after which every route answered every clip successfully.
+- Translation. Without a language hint, Voxtral Mini 3B answered a French
+  recording in English; it kept a Portuguese clip in Portuguese.
 - Empty or truncated output. Chirp 3 returned empty text for seven of eight
   clips while OpenRouter billed zero seconds. Deepgram Nova-3 returned nothing
   for the Portuguese clip, Gemini 3.5 Transcribe nothing for a sung clip, and
