@@ -40,31 +40,51 @@ class MediaPolicy:
     """Declared media contract plus a conservative recovery encoding."""
 
     copy_codecs: frozenset[str]
-    max_copy_chunk_bytes: int
+    # Upload cap for one chunk, whether stream-copied or re-encoded.
+    max_chunk_bytes: int
     safe_codec: str
     safe_extension: str
     safe_segment_format: str
     safe_codec_args: tuple[str, ...]
+    # Data rate of the safe encoding, which sizes re-encoded chunks.
+    safe_bytes_per_second: int
+
+    @property
+    def max_safe_chunk_seconds(self) -> int:
+        return self.max_chunk_bytes // self.safe_bytes_per_second
 
 
 MIB = 1024 * 1024
 OPENAI_MEDIA_POLICY = MediaPolicy(
     copy_codecs=frozenset({"aac", "mp3"}),
-    max_copy_chunk_bytes=25 * MIB,
+    max_chunk_bytes=25 * MIB,
     safe_codec="aac",
     safe_extension="m4a",
     safe_segment_format="mp4",
     safe_codec_args=("-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "64k"),
+    safe_bytes_per_second=64_000 // 8,
 )
 # AAC is re-encoded: MAI, the DeepInfra Voxtral routes, and Qwen3 ASR Flash
 # reject M4A through OpenRouter.
 OPENROUTER_MEDIA_POLICY = MediaPolicy(
     copy_codecs=frozenset({"opus", "vorbis", "mp3", "flac"}),
-    max_copy_chunk_bytes=10 * MIB,
+    max_chunk_bytes=10 * MIB,
     safe_codec="opus",
     safe_extension="ogg",
     safe_segment_format="ogg",
     safe_codec_args=("-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k"),
+    safe_bytes_per_second=32_000 // 8,
+)
+# AssemblyAI and Meta accept only RIFF/WAVE through OpenRouter. Uncompressed
+# 16 kHz mono fills the conservative 10 MiB cap in about five minutes.
+OPENROUTER_WAV_MEDIA_POLICY = MediaPolicy(
+    copy_codecs=frozenset({"pcm_s16le"}),
+    max_chunk_bytes=10 * MIB,
+    safe_codec="pcm_s16le",
+    safe_extension="wav",
+    safe_segment_format="wav",
+    safe_codec_args=("-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"),
+    safe_bytes_per_second=16_000 * 2,
 )
 
 
@@ -286,7 +306,14 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
 )
 
 
-def _catalog_candidate(model: str, label: str, usd_per_1000min: float, zdr: bool, note: str) -> ModelCandidate:
+def _catalog_candidate(
+    model: str,
+    label: str,
+    usd_per_1000min: float,
+    zdr: bool,
+    note: str,
+    media_policy: MediaPolicy = OPENROUTER_MEDIA_POLICY,
+) -> ModelCandidate:
     """An OpenRouter route with no independent AA-WER figure: listed, never preset."""
     return ModelCandidate(
         backend="openrouter",
@@ -298,7 +325,7 @@ def _catalog_candidate(model: str, label: str, usd_per_1000min: float, zdr: bool
         speed_factor=None,
         note=note,
         capabilities=ModelCapabilities(language_hints=1),
-        media_policy=OPENROUTER_MEDIA_POLICY,
+        media_policy=media_policy,
         zdr=zdr,
         usd_per_1000min=usd_per_1000min,
     )
@@ -316,7 +343,8 @@ CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     ),
     _catalog_candidate(
         "meta/muse-voice-transcribe-1.0", "Meta Muse Voice Transcribe 1.0", 3.0, False,
-        "Not benchmarked by AA; sole Meta endpoint is moderated and not ZDR-eligible.",
+        "Not benchmarked by AA; sole Meta endpoint is moderated and not ZDR-eligible. Accepts WAV only.",
+        media_policy=OPENROUTER_WAV_MEDIA_POLICY,
     ),
     _catalog_candidate(
         "fish-audio/transcribe-1", "Fish Audio Transcribe 1", 6.0, True,

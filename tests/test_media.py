@@ -17,13 +17,13 @@ from ai_transcribe.media import (
     adapt_chunk_to_policy,
     chunk_codec_args,
     download_audio,
-    effective_copy_chunk_seconds,
+    effective_chunk_seconds,
     make_chunks,
     media_cache_lock,
     output_directory,
     resolve_local_source,
 )
-from ai_transcribe.presets import OPENAI_MEDIA_POLICY, OPENROUTER_MEDIA_POLICY
+from ai_transcribe.presets import OPENAI_MEDIA_POLICY, OPENROUTER_MEDIA_POLICY, OPENROUTER_WAV_MEDIA_POLICY
 
 
 def test_output_directory_matches_archiver_identity_shape(tmp_path) -> None:
@@ -273,16 +273,16 @@ def test_chunk_manifest_rebuilds_when_media_policy_changes(tmp_path) -> None:
     assert not any(chunk.exists() for chunk in openrouter_chunks)
 
 
-def test_effective_copy_chunk_seconds_caps_by_size_budget() -> None:
+def test_effective_chunk_seconds_caps_by_size_budget() -> None:
     # 150 kbps source: the OpenRouter 10 MiB budget allows ~559 seconds per chunk.
     size = 30 * 60 * (150_000 // 8)
-    assert effective_copy_chunk_seconds(size, 30 * 60, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 559
+    assert effective_chunk_seconds(size, 30 * 60, 1200, OPENROUTER_MEDIA_POLICY.max_chunk_bytes) == 559
     # The documented OpenAI 25 MiB budget preserves the requested 20-minute chunk.
-    assert effective_copy_chunk_seconds(size, 30 * 60, 1200, OPENAI_MEDIA_POLICY.max_copy_chunk_bytes) == 1200
+    assert effective_chunk_seconds(size, 30 * 60, 1200, OPENAI_MEDIA_POLICY.max_chunk_bytes) == 1200
     # Unknown duration falls back to the requested length.
-    assert effective_copy_chunk_seconds(size, None, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 1200
+    assert effective_chunk_seconds(size, None, 1200, OPENROUTER_MEDIA_POLICY.max_chunk_bytes) == 1200
     # The calculation never goes below the minimum chunk length.
-    assert effective_copy_chunk_seconds(10**12, 3600, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 60
+    assert effective_chunk_seconds(10**12, 3600, 1200, OPENROUTER_MEDIA_POLICY.max_chunk_bytes) == 60
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
@@ -298,22 +298,34 @@ def test_copy_chunk_budget_ignores_the_video_stream(tmp_path) -> None:
         check=True,
     )
     # 1 MiB holds ~130 s of the 64 kbps audio but under 3 s of the whole file.
-    policy = replace(OPENROUTER_MEDIA_POLICY, max_copy_chunk_bytes=1024 * 1024)
+    policy = replace(OPENROUTER_MEDIA_POLICY, max_chunk_bytes=1024 * 1024)
 
     _, effective_seconds = make_chunks(source, tmp_path / "chunks", chunk_seconds=120, policy=policy)
 
     assert effective_seconds == 120
 
 
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_wav_route_chunks_are_sized_by_the_uncompressed_rate(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+    # 64 KiB of 16 kHz mono PCM is two seconds, so the 60-second floor applies.
+    policy = replace(OPENROUTER_WAV_MEDIA_POLICY, max_chunk_bytes=64 * 1024)
+
+    chunks, effective_seconds = make_chunks(source, tmp_path / "chunks", chunk_seconds=1200, policy=policy)
+
+    assert effective_seconds == 60
+    assert all(chunk.suffix == ".wav" for chunk in chunks)
+
+
 def test_failed_url_opus_uses_multiple_openrouter_chunks() -> None:
     duration = 983
     source_size = int(duration * (137_556 / 8))
 
-    effective = effective_copy_chunk_seconds(
+    effective = effective_chunk_seconds(
         source_size,
         duration,
         1200,
-        OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes,
+        OPENROUTER_MEDIA_POLICY.max_chunk_bytes,
     )
 
     assert effective < duration

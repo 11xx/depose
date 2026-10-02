@@ -243,15 +243,25 @@ def _run_for_output(
                     media_work_dir,
                     yt_dlp_args=yt_dlp_args,
                 )
+            # Adaptations for --also routes keep the canonical boundaries, so each
+            # one's re-encoded size cap bounds the canonical chunk length too.
+            requested_chunk_seconds = min(
+                [args.chunk_seconds]
+                + [
+                    extra.candidate.media_policy.max_safe_chunk_seconds
+                    for extra, recorded in extra_plan
+                    if recorded is None
+                ]
+            )
             chunks, effective_chunk_seconds = make_chunks(
                 audio_path,
                 media_work_dir / "chunks",
-                chunk_seconds=args.chunk_seconds,
+                chunk_seconds=requested_chunk_seconds,
                 policy=media_policy,
             )
             if effective_chunk_seconds != args.chunk_seconds:
                 print(
-                    f"Using {effective_chunk_seconds}s chunks to keep stream-copied "
+                    f"Using {effective_chunk_seconds}s chunks to keep "
                     "uploads under the provider size budget",
                     file=sys.stderr,
                 )

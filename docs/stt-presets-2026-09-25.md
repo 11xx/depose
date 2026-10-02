@@ -132,16 +132,21 @@ ffmpeg prepares canonical chunks for the first accuracy route: OpenRouter can
 retain Opus, Vorbis, MP3, or FLAC, while direct OpenAI copying is limited to
 AAC and MP3. AAC sources are re-encoded to Opus/Ogg for OpenRouter because
 MAI-Transcribe 2, the DeepInfra Voxtral routes, and Qwen3 ASR Flash reject M4A
-there. A later route that cannot accept a canonical chunk gets its own
-cached adaptation—Opus/Ogg for OpenRouter or AAC/M4A for OpenAI—without changing
-timestamp boundaries.
+there. Meta Muse and AssemblyAI accept only WAV through OpenRouter, so their
+chunks are 16 kHz mono PCM. A later route that cannot accept a canonical chunk
+gets its own cached adaptation—Opus/Ogg or WAV for OpenRouter, AAC/M4A for
+OpenAI—without changing timestamp boundaries.
 
 Because stream copy keeps the source bitrate, a 20-minute chunk of ~150 kbps
 YouTube Opus can exceed an upstream provider's input limit. Canonical chunks use
 the first accuracy route's policy: OpenRouter-first work keeps Opus/Ogg under the
 conservative 10 MiB cap, while OpenAI-first work uses its documented 25 MiB
-ceiling and AAC/M4A recovery format. Later fallback and timestamp routes get
-cached adaptations of those same boundaries. MAI-Transcribe 1.5's opaque media
+ceiling and AAC/M4A recovery format. The cap applies to the audio stream alone,
+so a local video's picture track does not shrink its chunks, and it applies to
+re-encoded chunks too: WAV fills 10 MiB in about five minutes, so a WAV route
+chunks at that length whether it leads the run or is named with `--also`. Later
+fallback and timestamp routes get cached adaptations of the canonical
+boundaries. MAI-Transcribe 1.5's opaque media
 failures are observed as HTTP 400 or 422, so either status triggers one bounded
 Opus/Ogg retry for both MAI models, which share the Azure route; neither the cap
 nor recovery format is presented as a published MAI contract.

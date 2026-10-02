@@ -34,6 +34,7 @@ from ai_transcribe.presets import (
     OPENROUTER_MAI,
     OPENROUTER_MAI_2,
     OPENROUTER_VOXTRAL,
+    OPENROUTER_WAV_MEDIA_POLICY,
 )
 from ai_transcribe.providers import (
     ModelUnavailableError,
@@ -989,6 +990,48 @@ def test_also_does_not_re_run_a_model_already_being_transcribed(
 
     assert status == 0
     assert transcribed == ["gpt-transcribe"], "the same model must be transcribed once, not billed per mention"
+
+
+def test_also_wav_route_caps_the_canonical_chunk_length(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    requested: list[int] = []
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: tmp_path / "output")
+
+    def make_chunks(audio_path, chunks_dir, *, chunk_seconds, policy):
+        requested.append(chunk_seconds)
+        return [source], chunk_seconds
+
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", make_chunks)
+    monkeypatch.setattr(
+        "ai_transcribe.cli._run_accuracy_pass_with_fallback",
+        lambda routes, **kwargs: (routes[0], {"id": "primary", "kind": "accuracy"}, []),
+    )
+    monkeypatch.setattr(
+        "ai_transcribe.cli._run_provider_pass",
+        lambda *, route, kind, **kwargs: ({"id": f"extra-{route.model}", "kind": kind}, []),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
+    monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    status = _run(
+        _args(
+            source=str(source),
+            output_dir=tmp_path,
+            backend="openrouter",
+            preset="best",
+            also=["meta/muse-voice-transcribe-1.0"],
+        )
+    )
+
+    assert status == 0
+    assert requested == [OPENROUTER_WAV_MEDIA_POLICY.max_safe_chunk_seconds]
 
 
 def test_a_canonical_id_naming_no_accuracy_pass_still_renders(tmp_path) -> None:

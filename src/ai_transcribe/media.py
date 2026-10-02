@@ -209,6 +209,7 @@ COPY_CHUNK_FORMATS: dict[str, tuple[str, str]] = {
     "aac": ("m4a", "mp4"),
     "mp3": ("mp3", "mp3"),
     "flac": ("flac", "flac"),
+    "pcm_s16le": ("wav", "wav"),
 }
 # Marker in a re-encoded chunk's filename so a single retry never loops.
 REENCODED_MARKER = ".reencoded"
@@ -286,16 +287,16 @@ def _cached_transcode_is_valid(chunk_path: Path, dest: Path, policy: MediaPolicy
     return abs(source_duration - dest_duration) <= 0.1
 
 
-def effective_copy_chunk_seconds(
+def effective_chunk_seconds(
     size_bytes: int,
     duration: float | None,
     requested_seconds: int,
-    max_copy_chunk_bytes: int,
+    max_chunk_bytes: int,
 ) -> int:
     if not duration or duration <= 0 or size_bytes <= 0:
         return requested_seconds
     bytes_per_second = size_bytes / duration
-    max_seconds = int(max_copy_chunk_bytes / bytes_per_second)
+    max_seconds = int(max_chunk_bytes / bytes_per_second)
     if max_seconds >= requested_seconds:
         return requested_seconds
     return max(MIN_CHUNK_SECONDS, max_seconds)
@@ -322,14 +323,12 @@ def _make_chunks_locked(
     chunks_dir.mkdir(parents=True, exist_ok=True)
     requested_chunk_seconds = chunk_seconds
     extension, segment_format, codec_args = chunk_codec_args(audio_path, policy)
+    duration = _probe_duration(audio_path)
     if codec_args == ["-c:a", "copy"]:
-        duration = _probe_duration(audio_path)
-        chunk_seconds = effective_copy_chunk_seconds(
-            _copied_audio_bytes(audio_path, duration),
-            duration,
-            chunk_seconds,
-            policy.max_copy_chunk_bytes,
-        )
+        chunk_bytes = _copied_audio_bytes(audio_path, duration)
+    else:
+        chunk_bytes = int(policy.safe_bytes_per_second * (duration or 0))
+    chunk_seconds = effective_chunk_seconds(chunk_bytes, duration, chunk_seconds, policy.max_chunk_bytes)
 
     manifest = _chunk_manifest(audio_path, requested_chunk_seconds, chunk_seconds, policy)
     existing = _canonical_chunks(chunks_dir)
@@ -400,7 +399,7 @@ def _chunk_manifest(
         "effective_chunk_seconds": effective_chunk_seconds,
         "policy": {
             "copy_codecs": sorted(policy.copy_codecs),
-            "max_copy_chunk_bytes": policy.max_copy_chunk_bytes,
+            "max_chunk_bytes": policy.max_chunk_bytes,
             "safe_codec": policy.safe_codec,
             "safe_extension": policy.safe_extension,
             "safe_segment_format": policy.safe_segment_format,

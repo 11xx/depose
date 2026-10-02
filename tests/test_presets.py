@@ -55,7 +55,7 @@ def test_every_builtin_model_declares_capabilities_and_media_policy() -> None:
 
     for candidate in candidates:
         assert candidate.capabilities is not None
-        assert candidate.media_policy.max_copy_chunk_bytes > 0
+        assert candidate.media_policy.max_chunk_bytes > 0
         assert candidate.media_policy.safe_codec in candidate.media_policy.copy_codecs
 
 
