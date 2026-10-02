@@ -210,6 +210,20 @@ def test_chunk_manifest_rebuilds_missing_and_truncated_chunks(tmp_path) -> None:
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_ogg_chunks_start_at_zero(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+
+    chunks, _ = make_chunks(source, tmp_path / "chunks", chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY)
+
+    for chunk in chunks:
+        start = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", str(chunk)],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        assert float(start) == 0.0, chunk.name
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
 def test_make_chunks_accepts_percent_in_the_output_path(tmp_path) -> None:
     source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
 
@@ -230,6 +244,10 @@ def test_make_chunks_serializes_concurrent_builds(monkeypatch, tmp_path) -> None
 
     def delayed_build(cmd):
         nonlocal builds
+        if "segment" not in cmd:
+            # The per-chunk Ogg remux; fake chunks pass through unchanged.
+            shutil.copyfile(cmd[cmd.index("-i") + 1], cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         builds += 1
         pattern = cmd[-1]
         Path(pattern.replace("%04d", "0000")).write_bytes(b"first chunk")

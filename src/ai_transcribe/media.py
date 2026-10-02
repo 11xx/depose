@@ -365,12 +365,29 @@ def _make_chunks_locked(
     chunks = _canonical_chunks(chunks_dir)
     if not chunks:
         raise MediaError("ffmpeg completed but no chunks were produced")
+    if segment_format == "ogg":
+        for chunk in chunks:
+            _remux_in_place(chunk)
     manifest["chunks"] = _chunk_inventory(chunks)
     (chunks_dir / CHUNK_MANIFEST).write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     return chunks, chunk_seconds
+
+
+def _remux_in_place(chunk: Path) -> None:
+    """Rewrite a segment-muxed Ogg chunk through the plain Ogg muxer.
+
+    Segment-muxed Ogg/Opus starts at the codec pre-skip instead of zero, and
+    DeepInfra's Voxtral routes reject it as malformed audio.
+    """
+    temp = chunk.with_name(f".{chunk.name}.{uuid4().hex}.tmp{chunk.suffix}")
+    try:
+        _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(chunk), "-c", "copy", str(temp)])
+        temp.replace(chunk)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _canonical_chunks(chunks_dir: Path) -> list[Path]:

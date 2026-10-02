@@ -137,8 +137,10 @@ ffmpeg prepares canonical chunks for the first accuracy route: OpenRouter can
 retain Opus, Vorbis, MP3, or FLAC, while direct OpenAI copying is limited to
 AAC and MP3. AAC sources are re-encoded to Opus/Ogg for OpenRouter because
 MAI-Transcribe 2, the DeepInfra Voxtral routes, and Qwen3 ASR Flash reject M4A
-there. Meta Muse and AssemblyAI accept only WAV through OpenRouter, so their
-chunks are 16 kHz mono PCM. A later route that cannot accept a canonical chunk
+there. Ogg chunks are remuxed after segmenting so they start at zero, because
+DeepInfra's Voxtral routes reject segment-muxed Ogg/Opus, which starts at the
+codec pre-skip. Meta Muse and AssemblyAI accept only WAV through OpenRouter, so
+their chunks are 16 kHz mono PCM. A later route that cannot accept a canonical chunk
 gets its own cached adaptation—Opus/Ogg or WAV for OpenRouter, AAC/M4A for
 OpenAI—without changing timestamp boundaries.
 
