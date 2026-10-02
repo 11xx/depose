@@ -339,7 +339,9 @@ def _make_chunks_locked(
         shutil.rmtree(chunks_dir)
         chunks_dir.mkdir(parents=True)
 
-    output_pattern = str(chunks_dir / f"chunk_%04d.{extension}")
+    # The segment muxer reads the whole path as a printf template, so a literal
+    # "%" in an uploader or title directory must be doubled.
+    output_pattern = str(chunks_dir).replace("%", "%%") + f"/chunk_%04d.{extension}"
     cmd = [
         "ffmpeg",
         "-hide_banner",

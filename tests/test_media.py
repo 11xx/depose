@@ -207,6 +207,17 @@ def test_chunk_manifest_rebuilds_missing_and_truncated_chunks(tmp_path) -> None:
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_make_chunks_accepts_percent_in_the_output_path(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+
+    chunks, _ = make_chunks(
+        source, tmp_path / "Off Limits 100%" / "chunks", chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
+    )
+
+    assert len(chunks) >= 2
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
 def test_make_chunks_serializes_concurrent_builds(monkeypatch, tmp_path) -> None:
     source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
     chunks_dir = tmp_path / "chunks"
