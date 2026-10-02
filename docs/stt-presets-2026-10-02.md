@@ -21,11 +21,17 @@ $1.67/1000 minutes costs within $1.50 of the cheapest benchmarked route. There
 is no cost/quality tradeoff left to make between the two presets at their first
 candidate; they differ in their fallbacks.
 
-`balanced` falls back to the two $3/1000-minute Voxtral routes, then to the best
-economical OpenAI direct models.
+`balanced` falls back to Voxtral Mini Transcribe 2 at $3/1000 minutes, then to
+the OpenAI direct models, GPT Transcribe first.
 
-`best` falls back by benchmark WER: MAI-Transcribe 1.5, Voxtral Small, OpenAI
-`gpt-transcribe`, then the older `gpt-4o-transcribe`.
+`best` falls back by benchmark WER: MAI-Transcribe 1.5, OpenAI `gpt-transcribe`,
+then the older `gpt-4o-transcribe`.
+
+Neither preset holds a route that, in the route check below, answered with an
+empty transcript or one in the wrong language, because a successful response
+gives preset fallback nothing to act on. That keeps out Voxtral Small (2.77%), which would otherwise
+follow MAI-Transcribe 1.5: without a language hint it returned French speech in
+English. Gemini 3.5 Transcribe (2.6%) is held out for the same reason.
 
 `cheap` optimizes cost while keeping general-purpose transcript quality in a
 usable range. It prefers OpenRouter-hosted Whisper Large V3 Turbo, then
@@ -109,7 +115,7 @@ switch on stderr.
 
 Per the OpenRouter ZDR endpoint list (`/api/v1/endpoints/zdr`) at this
 snapshot, every preset OpenRouter route has a ZDR endpoint: both MAI models
-(Azure), Voxtral Small (DeepInfra), Voxtral Mini Transcribe (Mistral's
+(Azure), Voxtral Mini Transcribe (Mistral's
 `mistral/eu` endpoint, $3.30/1000 min rather than $3), Parakeet (Together), and
 Whisper Large V3 Turbo (DeepInfra and Groq). ZDR-enforcing workspaces therefore
 run every preset unchanged. Among the catalog-only routes, Gemini 3.5
@@ -123,8 +129,9 @@ other catalog route has one. Explicit `--model` requests do not fall back; the
 
 `--sort speed` (or `AI_TRANSCRIBE_SORT=speed`) reorders the selected preset's
 candidates by their benchmark speed factor, fastest first, before credential
-filtering and fallback. With `balanced` that moves Voxtral Mini Transcribe
-(~81x) ahead of Voxtral Small (~65x) behind MAI-Transcribe 2 (~374x). Note that
+filtering and fallback. With `balanced` that moves GPT-4o Mini Transcribe
+(~50x) ahead of GPT Transcribe (~44x), behind MAI-Transcribe 2 (~374x) and
+Voxtral Mini Transcribe (~81x). Note that
 OpenRouter's transcription endpoint does not support `:nitro`/throughput
 routing preferences, and most STT models have a single provider, so candidate
 reordering is the whole mechanism. Whisper Large V3 and V3 Turbo are the
@@ -208,19 +215,14 @@ into a capability guarantee.
 |---|---|---|---|
 | `microsoft/mai-transcribe-2` | OpenRouter | One generic language hint; no verified context-field passthrough | First choice for `balanced` and `best`, second for `fast`, third for `cheap` |
 | `microsoft/mai-transcribe-1.5` | OpenRouter | One generic language hint; no verified context-field passthrough | Second for `best` |
-| `mistralai/voxtral-small-24b-2507-stt` | OpenRouter | One generic language hint | Second for `balanced`, third for `best` |
-| `gpt-transcribe` | OpenAI direct | Prompt, repeatable `keywords[]`, repeatable `languages[]`, prompt-guided formatting | Context-aware route; fourth for `balanced` and `best` |
-| `mistralai/voxtral-mini-transcribe` | OpenRouter | One generic language hint | Voxtral fallback for `balanced` and `best` |
+| `gpt-transcribe` | OpenAI direct | Prompt, repeatable `keywords[]`, repeatable `languages[]`, prompt-guided formatting | Context-aware route; third for `balanced` and `best` |
+| `mistralai/voxtral-mini-transcribe` | OpenRouter | One generic language hint | Second for `balanced`, fifth for `best` |
 | `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | One generic language hint | First choice for `fast`, second for `cheap` |
 | `openai/whisper-large-v3-turbo` | OpenRouter | One generic language hint | First choice for `cheap` |
 | `gpt-4o-transcribe` | OpenAI direct | Prompt, one language hint, prompt-guided formatting | Fallback after GPT Transcribe for `best` |
 | `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | Prompt, one language hint, prompt-guided formatting | OpenAI fallback after GPT Transcribe for `balanced`, `cheap`, and `fast` |
 | `whisper-1` | OpenAI direct | Prompt, one language hint, segment/word timestamps | Added by `--timestamps segment` and `--timestamps word` |
 | `gpt-4o-transcribe-diarize` | OpenAI direct | Speaker diarization; no prompt | Forced by `--diarize` |
-
-Voxtral Small's AA-WER and speed were measured on Mistral's own API; the
-OpenRouter route serves the open weights through DeepInfra, so the benchmark is
-a strong prior rather than a measurement of this exact route.
 
 Voxtral Mini Transcribe on OpenRouter is `voxtral-mini-transcribe-2602`, the
 model AA lists as Voxtral Mini Transcribe 2.
@@ -245,11 +247,13 @@ after Chirp 3. Through OpenRouter it accepts only WAV and answers 413 above abou
 3.75 MB, so its chunks are 16 kHz mono PCM capped near two minutes, and naming
 it with `--also` caps every model's chunks there too.
 
-Voxtral Mini 3B is the one catalog route whose AA figure (3.84%) was measured on
-the provider OpenRouter uses, DeepInfra, and at $1/1000 minutes it undercuts
-Parakeet. It stays out of `cheap` because, without a language hint, it returned
-an English translation of a French recording that every other route
-transcribed in French.
+OpenRouter serves Voxtral Small 24B and Voxtral Mini 3B as open weights on
+DeepInfra. Voxtral Small's 2.77% AA-WER was measured on Mistral's own API;
+Voxtral Mini 3B's 3.84% on DeepInfra itself, and at $1/1000 minutes it undercuts
+Parakeet. Both stay out of the presets: without a language hint they returned a
+French recording in English, which MAI-Transcribe 2 and Voxtral Mini Transcribe
+2 transcribed in French. With `--language fr` both transcribed it correctly, so
+they suit runs that name the language.
 
 The OpenRouter routes of OpenAI models (`openai/gpt-transcribe`,
 `openai/gpt-4o-transcribe`, `openai/gpt-4o-mini-transcribe`, `openai/whisper-1`)
@@ -293,8 +297,11 @@ others, not word error rate; the AA index remains the accuracy source.
   ASR Flash reject M4A; Meta Muse and AssemblyAI accept only WAV; DeepInfra
   Voxtral rejects segment-muxed Ogg. The media pipeline above accounts for
   each, after which every route answered every clip successfully.
-- Translation. Without a language hint, Voxtral Mini 3B answered a French
-  recording in English; it kept a Portuguese clip in Portuguese.
+- Translation. Without a language hint, both DeepInfra Voxtral routes, Small
+  and Mini 3B, answered a French recording in English; with `fr` as the hint
+  they transcribed it in French, and both kept a Portuguese clip in
+  Portuguese. Voxtral Small also timed out (HTTP 504 after 180 seconds) on a
+  minute that runs from that French clip into English speech.
 - Empty or truncated output. Chirp 3 returned empty text for seven of eight
   clips while OpenRouter billed zero seconds. Deepgram Nova-3 returned nothing
   for the Portuguese clip, Gemini 3.5 Transcribe nothing for a sung clip, and

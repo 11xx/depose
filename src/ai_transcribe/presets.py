@@ -253,8 +253,9 @@ OPENROUTER_VOXTRAL_SMALL = ModelCandidate(
     speed="~65x",
     speed_factor=64.7,
     note=(
-        "Open-weight Voxtral Small served by DeepInfra; AA-WER and speed were measured "
-        "on Mistral's own API. ZDR-eligible (DeepInfra)."
+        "Open-weight Voxtral Small served by DeepInfra; AA measured Mistral's own API. Without "
+        "a language hint it returned French speech in English on 2026-10-02. ZDR-eligible "
+        "(DeepInfra)."
     ),
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
@@ -371,6 +372,7 @@ OPENROUTER_GEMINI_35 = _openrouter_candidate(
 # snapshot date.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     OPENROUTER_GEMINI_35,
+    OPENROUTER_VOXTRAL_SMALL,
     OPENROUTER_VOXTRAL_MINI_3B,
     _openrouter_candidate(
         "assemblyai/universal-3-5-pro", "AssemblyAI Universal-3.5 Pro", 7.5, True,
@@ -474,7 +476,6 @@ PRESETS: dict[str, Preset] = {
         summary="Cost/quality balance for agent-readable transcripts.",
         candidates=(
             OPENROUTER_MAI_2,
-            OPENROUTER_VOXTRAL_SMALL,
             OPENROUTER_VOXTRAL,
             OPENAI_GPT_TRANSCRIBE,
             OPENAI_GPT4O_MINI,
@@ -487,7 +488,6 @@ PRESETS: dict[str, Preset] = {
         candidates=(
             OPENROUTER_MAI_2,
             OPENROUTER_MAI,
-            OPENROUTER_VOXTRAL_SMALL,
             OPENAI_GPT_TRANSCRIBE,
             OPENAI_GPT4O,
             OPENROUTER_VOXTRAL,

@@ -237,7 +237,6 @@ def test_balanced_routes_keep_all_configured_candidates(monkeypatch: pytest.Monk
 
     assert [route.model for route in routes] == [
         "microsoft/mai-transcribe-2",
-        "mistralai/voxtral-small-24b-2507-stt",
         "mistralai/voxtral-mini-transcribe",
         "gpt-transcribe",
         "gpt-4o-mini-transcribe-2025-12-15",
@@ -253,7 +252,6 @@ def test_sort_speed_reorders_preset_by_benchmark_speed(monkeypatch: pytest.Monke
     assert [route.model for route in routes] == [
         "microsoft/mai-transcribe-2",
         "mistralai/voxtral-mini-transcribe",
-        "mistralai/voxtral-small-24b-2507-stt",
         "gpt-4o-mini-transcribe-2025-12-15",
         "gpt-transcribe",
         "gpt-4o-transcribe",

@@ -24,9 +24,9 @@ def test_model_preset_roles_records_rank_per_preset() -> None:
     roles = _model_preset_roles()
     assert "best·1" in roles["microsoft/mai-transcribe-2"]
     assert "best·2" in roles["microsoft/mai-transcribe-1.5"]
-    assert "best·4" in roles["gpt-transcribe"]
-    assert "balanced·4" in roles["gpt-transcribe"]
-    assert "balanced·3" in roles["mistralai/voxtral-mini-transcribe"]
+    assert "best·3" in roles["gpt-transcribe"]
+    assert "balanced·3" in roles["gpt-transcribe"]
+    assert "balanced·2" in roles["mistralai/voxtral-mini-transcribe"]
 
 
 def test_unique_candidates_sorted_best_wer_first_without_duplicates() -> None:
