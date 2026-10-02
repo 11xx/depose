@@ -56,8 +56,10 @@ OPENAI_MEDIA_POLICY = MediaPolicy(
     safe_segment_format="mp4",
     safe_codec_args=("-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "64k"),
 )
+# AAC is re-encoded: MAI, the DeepInfra Voxtral routes, and Qwen3 ASR Flash
+# reject M4A through OpenRouter.
 OPENROUTER_MEDIA_POLICY = MediaPolicy(
-    copy_codecs=frozenset({"opus", "vorbis", "aac", "mp3", "flac"}),
+    copy_codecs=frozenset({"opus", "vorbis", "mp3", "flac"}),
     max_copy_chunk_bytes=10 * MIB,
     safe_codec="opus",
     safe_extension="ogg",

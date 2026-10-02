@@ -149,9 +149,11 @@ def test_chunk_codec_args_copies_provider_accepted_codecs(tmp_path) -> None:
 
     assert chunk_codec_args(opus, OPENROUTER_MEDIA_POLICY) == ("ogg", "ogg", ["-c:a", "copy"])
     assert chunk_codec_args(aac, OPENAI_MEDIA_POLICY) == ("m4a", "mp4", ["-c:a", "copy"])
-    extension, segment_format, codec_args = chunk_codec_args(wav, OPENROUTER_MEDIA_POLICY)
-    assert (extension, segment_format) == ("ogg", "ogg")
-    assert "copy" not in codec_args
+    # MAI, Voxtral, and Qwen Flash reject M4A through OpenRouter, so AAC is re-encoded.
+    for source in (aac, wav):
+        extension, segment_format, codec_args = chunk_codec_args(source, OPENROUTER_MEDIA_POLICY)
+        assert (extension, segment_format) == ("ogg", "ogg")
+        assert "copy" not in codec_args
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
@@ -159,7 +161,8 @@ def test_chunk_codec_args_copies_provider_accepted_codecs(tmp_path) -> None:
     ("name", "codec_args", "chunk_suffix"),
     [
         ("src.opus", ["-c:a", "libopus", "-b:a", "32k"], ".ogg"),
-        ("src.m4a", ["-c:a", "aac", "-b:a", "64k"], ".m4a"),
+        ("src.mp3", ["-c:a", "libmp3lame", "-b:a", "64k"], ".mp3"),
+        ("src.m4a", ["-c:a", "aac", "-b:a", "64k"], ".ogg"),
         ("src.wav", ["-c:a", "pcm_s16le"], ".ogg"),
     ],
 )

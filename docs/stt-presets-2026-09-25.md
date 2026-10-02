@@ -129,8 +129,10 @@ OpenRouter grows multi-provider STT routing.
 
 yt-dlp downloads bestaudio in its native codec (`-x` without `--audio-format`).
 ffmpeg prepares canonical chunks for the first accuracy route: OpenRouter can
-retain Opus, Vorbis, AAC, MP3, or FLAC, while direct OpenAI copying is limited to
-AAC and MP3. A later route that cannot accept a canonical chunk gets its own
+retain Opus, Vorbis, MP3, or FLAC, while direct OpenAI copying is limited to
+AAC and MP3. AAC sources are re-encoded to Opus/Ogg for OpenRouter because
+MAI-Transcribe 2, the DeepInfra Voxtral routes, and Qwen3 ASR Flash reject M4A
+there. A later route that cannot accept a canonical chunk gets its own
 cached adaptation—Opus/Ogg for OpenRouter or AAC/M4A for OpenAI—without changing
 timestamp boundaries.
 
