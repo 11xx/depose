@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import textwrap
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 PRESET_SNAPSHOT_DATE = "2026-10-02"
@@ -86,6 +86,9 @@ OPENROUTER_WAV_MEDIA_POLICY = MediaPolicy(
     safe_codec_args=("-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"),
     safe_bytes_per_second=16_000 * 2,
 )
+# AssemblyAI answers 413 above about 3.75 MB of WAV (3.74 MB accepted, 4.0 MB
+# rejected), so its chunks stop near two minutes.
+OPENROUTER_ASSEMBLYAI_MEDIA_POLICY = replace(OPENROUTER_WAV_MEDIA_POLICY, max_chunk_bytes=7 * MIB // 2)
 
 
 @dataclass(frozen=True)
@@ -371,10 +374,10 @@ CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     OPENROUTER_VOXTRAL_MINI_3B,
     _openrouter_candidate(
         "assemblyai/universal-3-5-pro", "AssemblyAI Universal-3.5 Pro", 7.5, True,
-        "AA measured AssemblyAI's own API and lists no speed. Accepts WAV only, which caps "
-        "chunks near five minutes. ZDR-eligible (AssemblyAI).",
+        "AA measured AssemblyAI's own API and lists no speed. Accepts WAV only, up to about "
+        "3.75 MB, which caps chunks near two minutes. ZDR-eligible (AssemblyAI).",
         aa_wer="3.02%",
-        media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+        media_policy=OPENROUTER_ASSEMBLYAI_MEDIA_POLICY,
     ),
     _openrouter_candidate(
         "openai/gpt-transcribe", "OpenAI GPT Transcribe via OpenRouter", 4.5, False,

@@ -75,10 +75,12 @@ def test_catalog_models_are_listed_and_resolvable_but_never_preset() -> None:
     fish_pro = builtin_candidate("fish-audio/transcribe-1-pro")
     assert fish_pro is not None and fish_pro.usd_per_1000min == 6.0
     assert fish_pro.zdr is True
-    # Routes that accept only WAV through OpenRouter chunk as WAV.
-    for model in ("assemblyai/universal-3-5-pro", "meta/muse-voice-transcribe-1.0"):
-        candidate = builtin_candidate(model)
-        assert candidate is not None and candidate.media_policy is OPENROUTER_WAV_MEDIA_POLICY
+    # Routes that accept only WAV through OpenRouter chunk as WAV, within their upload caps.
+    muse = builtin_candidate("meta/muse-voice-transcribe-1.0")
+    assemblyai = builtin_candidate("assemblyai/universal-3-5-pro")
+    assert muse is not None and muse.media_policy is OPENROUTER_WAV_MEDIA_POLICY
+    assert assemblyai is not None and assemblyai.media_policy.safe_extension == "wav"
+    assert assemblyai.media_policy.max_chunk_bytes < 3_744_078  # largest WAV it accepted
     # Catalog rows follow every preset row, cheapest first.
     listed = [c.model for c in _listed_candidates()]
     assert listed[: len(preset_models)] == [c.model for c in _unique_preset_candidates()]

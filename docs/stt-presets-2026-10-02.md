@@ -152,8 +152,9 @@ the first accuracy route's policy: OpenRouter-first work keeps Opus/Ogg under th
 conservative 10 MiB cap, while OpenAI-first work uses its documented 25 MiB
 ceiling and AAC/M4A recovery format. The cap applies to the audio stream alone,
 so a local video's picture track does not shrink its chunks, and it applies to
-re-encoded chunks too: WAV fills 10 MiB in about five minutes, so a WAV route
-chunks at that length whether it leads the run or is named with `--also`. Later
+re-encoded chunks too: WAV fills 10 MiB in about five minutes, and AssemblyAI's
+smaller 3.5 MiB cap in under two, so a WAV route chunks at that length whether
+it leads the run or is named with `--also`. Later
 fallback and timestamp routes get cached adaptations of the canonical
 boundaries. MAI-Transcribe 1.5's opaque media
 failures are observed as HTTP 400 or 422, so either status triggers one bounded
@@ -240,8 +241,9 @@ nothing to act on.
 
 AssemblyAI Universal-3.5 Pro has a 3.02% AA-WER measured on AssemblyAI's API
 and no AA speed figure. At $7.50/1000 minutes it is the most expensive route
-after Chirp 3. Through OpenRouter it accepts only WAV, so its chunks are 16 kHz
-mono PCM capped near five minutes.
+after Chirp 3. Through OpenRouter it accepts only WAV and answers 413 above about
+3.75 MB, so its chunks are 16 kHz mono PCM capped near two minutes, and naming
+it with `--also` caps every model's chunks there too.
 
 Voxtral Mini 3B is the one catalog route whose AA figure (3.84%) was measured on
 the provider OpenRouter uses, DeepInfra, and at $1/1000 minutes it undercuts
