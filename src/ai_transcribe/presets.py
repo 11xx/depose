@@ -314,7 +314,7 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
 )
 
 
-def _catalog_candidate(
+def _openrouter_candidate(
     model: str,
     label: str,
     usd_per_1000min: float,
@@ -326,7 +326,7 @@ def _catalog_candidate(
     speed_factor: float | None = None,
     media_policy: MediaPolicy = OPENROUTER_MEDIA_POLICY,
 ) -> ModelCandidate:
-    """An OpenRouter route outside every preset, listed for --model and --also."""
+    """A plain OpenRouter route: one language hint, the only field every route accepts."""
     return ModelCandidate(
         backend="openrouter",
         model=model,
@@ -343,21 +343,22 @@ def _catalog_candidate(
     )
 
 
-OPENROUTER_GEMINI_35 = _catalog_candidate(
-    "google/gemini-3.5-transcribe", "Google Gemini 3.5 Transcribe", 3.0, False,
-    "AA measured Google's own API. OpenRouter billed 25 input tokens per audio second and no "
-    "output tokens on 2026-10-02, while AA's $5/1000 min counts output. Not ZDR-eligible "
-    "(Google AI Studio).",
-    price="$2/$12 per 1M input/output tokens; ~$3/1000 min observed",
-    aa_wer="2.6%",
-    speed_factor=88.9,
-)
-
-OPENROUTER_VOXTRAL_MINI_3B = _catalog_candidate(
+OPENROUTER_VOXTRAL_MINI_3B = _openrouter_candidate(
     "mistralai/voxtral-mini-3b-2507", "Mistral Voxtral Mini 3B 2507", 1.0, True,
     "Open-weight Voxtral Mini; AA measured this exact DeepInfra route. ZDR-eligible (DeepInfra).",
     aa_wer="3.84%",
     speed_factor=48.0,
+)
+
+OPENROUTER_GEMINI_35 = _openrouter_candidate(
+    "google/gemini-3.5-transcribe", "Google Gemini 3.5 Transcribe", 3.0, False,
+    "AA measured Google's own API. Across eight 2026-10-02 clips it returned an empty "
+    "transcript for a sung one and reordered two sentences in another. OpenRouter billed 25 "
+    "input tokens per audio second and no output tokens, while AA's $5/1000 min counts output. "
+    "Not ZDR-eligible (Google AI Studio).",
+    price="$2/$12 per 1M input/output tokens; ~$3/1000 min observed",
+    aa_wer="2.6%",
+    speed_factor=88.9,
 )
 
 # Reachable through --model and --also, but outside every preset. Together with
@@ -365,42 +366,41 @@ OPENROUTER_VOXTRAL_MINI_3B = _catalog_candidate(
 # snapshot date.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     OPENROUTER_GEMINI_35,
-    OPENROUTER_VOXTRAL_MINI_3B,
-    _catalog_candidate(
+    _openrouter_candidate(
         "assemblyai/universal-3-5-pro", "AssemblyAI Universal-3.5 Pro", 7.5, True,
         "AA measured AssemblyAI's own API and lists no speed. Accepts WAV only, which caps "
         "chunks near five minutes. ZDR-eligible (AssemblyAI).",
         aa_wer="3.02%",
         media_policy=OPENROUTER_WAV_MEDIA_POLICY,
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "openai/gpt-transcribe", "OpenAI GPT Transcribe via OpenRouter", 4.5, False,
         "OpenRouter ignores prompts, so only one language hint applies; the OpenAI backend "
         "carries keywords and context. Bills whole seconds. Not ZDR-eligible.",
         aa_wer="3.31%",
         speed_factor=44.1,
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "openai/gpt-4o-transcribe", "OpenAI GPT-4o Transcribe via OpenRouter", 3.0, False,
         "Token-billed, so cost follows transcript length. Not ZDR-eligible.",
         price="$2.50/$10 per 1M input/output tokens; ~$3/1000 min observed",
         aa_wer="3.96%",
         speed_factor=36.1,
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "openai/gpt-4o-mini-transcribe", "OpenAI GPT-4o Mini Transcribe via OpenRouter", 1.5, False,
         "Token-billed, so cost follows transcript length. Not ZDR-eligible.",
         price="$1.25/$5 per 1M input/output tokens; ~$1.50/1000 min observed",
         aa_wer="4.47%",
         speed_factor=49.6,
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "openai/whisper-1", "OpenAI Whisper 1 via OpenRouter", 6.0, False,
         "Plain text through OpenRouter; --timestamps passes use OpenAI direct. Not ZDR-eligible.",
         aa_wer="4.06%",
         speed_factor=28.7,
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "openai/whisper-large-v3", "OpenAI Whisper Large V3", 0.45, True,
         "AA's figure spans hosts it measured, none of them OpenRouter's. OpenRouter spread "
         "2026-10-02 requests over DeepInfra ($0.45), Together ($1.50), and Groq ($1.85), "
@@ -408,54 +408,54 @@ CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
         price="$0.45-$1.85/1000 min by OpenRouter provider",
         aa_wer="4.07-10.06%",
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "x-ai/grok-stt-1.0", "xAI Grok STT 1.0", 1.67, False,
         "AA lists it as Grok Voice Transcribe 1.0; version 2.0 (2.29%) is not on OpenRouter. "
         "Sole xAI endpoint is not ZDR-eligible.",
         aa_wer="4.03%",
         speed_factor=175.2,
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "deepgram/nova-3", "Deepgram Nova-3", 4.3, True,
         "ZDR-eligible (Deepgram).",
         aa_wer="5.18%",
         speed_factor=570.5,
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "google/chirp-3", "Google Chirp 3", 16.0, True,
         "Priced above every other route without a WER advantage. OpenRouter reported zero "
         "billed seconds and $0 for every 2026-10-02 request. ZDR-eligible (Google Vertex).",
         aa_wer="4.32%",
         speed_factor=29.2,
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "qwen/qwen3-asr-flash-2026-02-10", "Qwen3 ASR Flash 2026-02-10", 2.1, False,
         "Behind cheaper routes on AA-WER. Not ZDR-eligible (Alibaba).",
         aa_wer="5.8%",
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "meta/muse-voice-transcribe-1.0", "Meta Muse Voice Transcribe 1.0", 3.0, False,
         "Not benchmarked by AA; sole Meta endpoint is moderated and not ZDR-eligible. Accepts WAV only.",
         media_policy=OPENROUTER_WAV_MEDIA_POLICY,
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "fish-audio/transcribe-1", "Fish Audio Transcribe 1", 6.0, True,
         "Not benchmarked by AA; ZDR-eligible (Fish Audio).",
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "fish-audio/transcribe-1-pro", "Fish Audio Transcribe 1 Pro", 6.0, True,
         "Not benchmarked by AA; ZDR-eligible (Fish Audio). "
         "Inline speaker and vocal-event markers remain transcript text.",
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "qwen/qwen3-asr-1.7b", "Qwen3 ASR 1.7B", 0.45, True,
         "Open-weight; listed by AA without a WER; ZDR-eligible (DeepInfra).",
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "qwen/qwen3-asr-0.6b", "Qwen3 ASR 0.6B", 0.2, True,
         "Open-weight; listed by AA without a WER; ZDR-eligible (DeepInfra).",
     ),
-    _catalog_candidate(
+    _openrouter_candidate(
         "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b", "NVIDIA Nemotron 3.5 ASR Streaming 0.6B", 0.2, True,
         "Open-weight streaming model; not benchmarked by AA; ZDR-eligible (DeepInfra).",
     ),
@@ -493,6 +493,7 @@ PRESETS: dict[str, Preset] = {
         summary="Lowest cost with acceptable general-purpose transcript quality.",
         candidates=(
             OPENROUTER_WHISPER_TURBO,
+            OPENROUTER_VOXTRAL_MINI_3B,
             OPENROUTER_PARAKEET,
             OPENROUTER_MAI_2,
             OPENAI_GPT4O_MINI,
