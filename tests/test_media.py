@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -16,13 +17,13 @@ from ai_transcribe.media import (
     adapt_chunk_to_policy,
     chunk_codec_args,
     download_audio,
-    effective_copy_chunk_seconds,
+    effective_chunk_seconds,
     make_chunks,
     media_cache_lock,
     output_directory,
     resolve_local_source,
 )
-from ai_transcribe.presets import OPENAI_MEDIA_POLICY, OPENROUTER_MEDIA_POLICY
+from ai_transcribe.presets import OPENAI_MEDIA_POLICY, OPENROUTER_MEDIA_POLICY, OPENROUTER_WAV_MEDIA_POLICY
 
 
 def test_output_directory_matches_archiver_identity_shape(tmp_path) -> None:
@@ -148,9 +149,11 @@ def test_chunk_codec_args_copies_provider_accepted_codecs(tmp_path) -> None:
 
     assert chunk_codec_args(opus, OPENROUTER_MEDIA_POLICY) == ("ogg", "ogg", ["-c:a", "copy"])
     assert chunk_codec_args(aac, OPENAI_MEDIA_POLICY) == ("m4a", "mp4", ["-c:a", "copy"])
-    extension, segment_format, codec_args = chunk_codec_args(wav, OPENROUTER_MEDIA_POLICY)
-    assert (extension, segment_format) == ("ogg", "ogg")
-    assert "copy" not in codec_args
+    # MAI, Voxtral, and Qwen Flash reject M4A through OpenRouter, so AAC is re-encoded.
+    for source in (aac, wav):
+        extension, segment_format, codec_args = chunk_codec_args(source, OPENROUTER_MEDIA_POLICY)
+        assert (extension, segment_format) == ("ogg", "ogg")
+        assert "copy" not in codec_args
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
@@ -158,7 +161,8 @@ def test_chunk_codec_args_copies_provider_accepted_codecs(tmp_path) -> None:
     ("name", "codec_args", "chunk_suffix"),
     [
         ("src.opus", ["-c:a", "libopus", "-b:a", "32k"], ".ogg"),
-        ("src.m4a", ["-c:a", "aac", "-b:a", "64k"], ".m4a"),
+        ("src.mp3", ["-c:a", "libmp3lame", "-b:a", "64k"], ".mp3"),
+        ("src.m4a", ["-c:a", "aac", "-b:a", "64k"], ".ogg"),
         ("src.wav", ["-c:a", "pcm_s16le"], ".ogg"),
     ],
 )
@@ -206,6 +210,31 @@ def test_chunk_manifest_rebuilds_missing_and_truncated_chunks(tmp_path) -> None:
 
 
 @pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_ogg_chunks_start_at_zero(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+
+    chunks, _ = make_chunks(source, tmp_path / "chunks", chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY)
+
+    for chunk in chunks:
+        start = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", str(chunk)],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        assert float(start) == 0.0, chunk.name
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_make_chunks_accepts_percent_in_the_output_path(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+
+    chunks, _ = make_chunks(
+        source, tmp_path / "Off Limits 100%" / "chunks", chunk_seconds=1, policy=OPENROUTER_MEDIA_POLICY
+    )
+
+    assert len(chunks) >= 2
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
 def test_make_chunks_serializes_concurrent_builds(monkeypatch, tmp_path) -> None:
     source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
     chunks_dir = tmp_path / "chunks"
@@ -215,6 +244,10 @@ def test_make_chunks_serializes_concurrent_builds(monkeypatch, tmp_path) -> None
 
     def delayed_build(cmd):
         nonlocal builds
+        if "segment" not in cmd:
+            # The per-chunk Ogg remux; fake chunks pass through unchanged.
+            shutil.copyfile(cmd[cmd.index("-i") + 1], cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         builds += 1
         pattern = cmd[-1]
         Path(pattern.replace("%04d", "0000")).write_bytes(b"first chunk")
@@ -258,27 +291,85 @@ def test_chunk_manifest_rebuilds_when_media_policy_changes(tmp_path) -> None:
     assert not any(chunk.exists() for chunk in openrouter_chunks)
 
 
-def test_effective_copy_chunk_seconds_caps_by_size_budget() -> None:
+def test_effective_chunk_seconds_caps_by_size_budget() -> None:
     # 150 kbps source: the OpenRouter 10 MiB budget allows ~559 seconds per chunk.
     size = 30 * 60 * (150_000 // 8)
-    assert effective_copy_chunk_seconds(size, 30 * 60, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 559
+    assert effective_chunk_seconds(size, 30 * 60, 1200, OPENROUTER_MEDIA_POLICY.max_chunk_bytes) == 559
     # The documented OpenAI 25 MiB budget preserves the requested 20-minute chunk.
-    assert effective_copy_chunk_seconds(size, 30 * 60, 1200, OPENAI_MEDIA_POLICY.max_copy_chunk_bytes) == 1200
+    assert effective_chunk_seconds(size, 30 * 60, 1200, OPENAI_MEDIA_POLICY.max_chunk_bytes) == 1200
     # Unknown duration falls back to the requested length.
-    assert effective_copy_chunk_seconds(size, None, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 1200
+    assert effective_chunk_seconds(size, None, 1200, OPENROUTER_MEDIA_POLICY.max_chunk_bytes) == 1200
     # The calculation never goes below the minimum chunk length.
-    assert effective_copy_chunk_seconds(10**12, 3600, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 60
+    assert effective_chunk_seconds(10**12, 3600, 1200, OPENROUTER_MEDIA_POLICY.max_chunk_bytes) == 60
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_copy_chunk_budget_ignores_the_video_stream(tmp_path) -> None:
+    source = tmp_path / "clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=3:size=1280x720",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+            "-c:v", "libx264", "-b:v", "4M", "-c:a", "aac", "-b:a", "64k", str(source),
+        ],
+        check=True,
+    )
+    # 1 MiB holds ~130 s of the 64 kbps audio but under 3 s of the whole file.
+    policy = replace(OPENROUTER_MEDIA_POLICY, max_chunk_bytes=1024 * 1024)
+
+    _, effective_seconds = make_chunks(source, tmp_path / "chunks", chunk_seconds=120, policy=policy)
+
+    assert effective_seconds == 120
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_wav_route_chunks_are_sized_by_the_uncompressed_rate(tmp_path) -> None:
+    source = _make_tone(tmp_path, "src.opus", ["-c:a", "libopus", "-b:a", "32k"])
+    # 64 KiB of 16 kHz mono PCM is two seconds, so the 60-second floor applies.
+    policy = replace(OPENROUTER_WAV_MEDIA_POLICY, max_chunk_bytes=64 * 1024)
+
+    chunks, effective_seconds = make_chunks(source, tmp_path / "chunks", chunk_seconds=1200, policy=policy)
+
+    assert effective_seconds == 60
+    assert all(chunk.suffix == ".wav" for chunk in chunks)
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_copyable_source_too_dense_for_the_cap_is_re_encoded(tmp_path) -> None:
+    # 48 kHz stereo PCM is 192,000 B/s: a 60-second chunk would be 11.5 MB.
+    source = _make_tone(tmp_path, "src.wav", ["-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"])
+    policy = replace(OPENROUTER_WAV_MEDIA_POLICY, max_chunk_bytes=64 * 1024)
+
+    chunks, _ = make_chunks(source, tmp_path / "chunks", chunk_seconds=1200, policy=policy)
+
+    stream = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=sample_rate,channels", "-of", "csv=p=0", str(chunks[0])],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert stream == "16000,1"
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_chunk_over_a_routes_cap_is_adapted_even_when_its_codec_is_accepted(tmp_path) -> None:
+    chunk = _make_tone(tmp_path, "chunk_0000.mp3", ["-c:a", "libmp3lame", "-b:a", "64k"])
+    policy = replace(OPENROUTER_MEDIA_POLICY, max_chunk_bytes=1000)
+
+    adapted = adapt_chunk_to_policy(chunk, policy)
+
+    assert adapted.name == "chunk_0000.adapted-opus.ogg"
 
 
 def test_failed_url_opus_uses_multiple_openrouter_chunks() -> None:
     duration = 983
     source_size = int(duration * (137_556 / 8))
 
-    effective = effective_copy_chunk_seconds(
+    effective = effective_chunk_seconds(
         source_size,
         duration,
         1200,
-        OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes,
+        OPENROUTER_MEDIA_POLICY.max_chunk_bytes,
     )
 
     assert effective < duration

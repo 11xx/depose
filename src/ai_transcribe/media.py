@@ -209,6 +209,7 @@ COPY_CHUNK_FORMATS: dict[str, tuple[str, str]] = {
     "aac": ("m4a", "mp4"),
     "mp3": ("mp3", "mp3"),
     "flac": ("flac", "flac"),
+    "pcm_s16le": ("wav", "wav"),
 }
 # Marker in a re-encoded chunk's filename so a single retry never loops.
 REENCODED_MARKER = ".reencoded"
@@ -230,8 +231,8 @@ def is_reencoded_chunk(chunk_path: Path) -> bool:
 
 
 def adapt_chunk_to_policy(chunk_path: Path, policy: MediaPolicy) -> Path:
-    """Return the chunk itself or a cached route-compatible adaptation."""
-    if _probe_audio_codec(chunk_path) in policy.copy_codecs:
+    """Return the chunk itself when the route accepts its codec and size, else a cached adaptation."""
+    if _probe_audio_codec(chunk_path) in policy.copy_codecs and chunk_path.stat().st_size <= policy.max_chunk_bytes:
         return chunk_path
     dest = chunk_path.with_suffix(f".adapted-{policy.safe_codec}.{policy.safe_extension}")
     return _transcode_cached(chunk_path, dest, policy)
@@ -286,16 +287,16 @@ def _cached_transcode_is_valid(chunk_path: Path, dest: Path, policy: MediaPolicy
     return abs(source_duration - dest_duration) <= 0.1
 
 
-def effective_copy_chunk_seconds(
+def effective_chunk_seconds(
     size_bytes: int,
     duration: float | None,
     requested_seconds: int,
-    max_copy_chunk_bytes: int,
+    max_chunk_bytes: int,
 ) -> int:
     if not duration or duration <= 0 or size_bytes <= 0:
         return requested_seconds
     bytes_per_second = size_bytes / duration
-    max_seconds = int(max_copy_chunk_bytes / bytes_per_second)
+    max_seconds = int(max_chunk_bytes / bytes_per_second)
     if max_seconds >= requested_seconds:
         return requested_seconds
     return max(MIN_CHUNK_SECONDS, max_seconds)
@@ -322,13 +323,17 @@ def _make_chunks_locked(
     chunks_dir.mkdir(parents=True, exist_ok=True)
     requested_chunk_seconds = chunk_seconds
     extension, segment_format, codec_args = chunk_codec_args(audio_path, policy)
+    duration = _probe_duration(audio_path)
     if codec_args == ["-c:a", "copy"]:
-        chunk_seconds = effective_copy_chunk_seconds(
-            audio_path.stat().st_size,
-            _probe_duration(audio_path),
-            chunk_seconds,
-            policy.max_copy_chunk_bytes,
-        )
+        chunk_bytes = _copied_audio_bytes(audio_path, duration)
+        copy_seconds = effective_chunk_seconds(chunk_bytes, duration, chunk_seconds, policy.max_chunk_bytes)
+        if duration and chunk_bytes / duration * copy_seconds > policy.max_chunk_bytes:
+            # Even the shortest allowed chunk of this source overflows the cap.
+            extension, segment_format = policy.safe_extension, policy.safe_segment_format
+            codec_args = list(policy.safe_codec_args)
+    if codec_args != ["-c:a", "copy"]:
+        chunk_bytes = int(policy.safe_bytes_per_second * (duration or 0))
+    chunk_seconds = effective_chunk_seconds(chunk_bytes, duration, chunk_seconds, policy.max_chunk_bytes)
 
     manifest = _chunk_manifest(audio_path, requested_chunk_seconds, chunk_seconds, policy)
     existing = _canonical_chunks(chunks_dir)
@@ -338,7 +343,9 @@ def _make_chunks_locked(
         shutil.rmtree(chunks_dir)
         chunks_dir.mkdir(parents=True)
 
-    output_pattern = str(chunks_dir / f"chunk_%04d.{extension}")
+    # The segment muxer reads the whole path as a printf template, so a literal
+    # "%" in an uploader or title directory must be doubled.
+    output_pattern = str(chunks_dir).replace("%", "%%") + f"/chunk_%04d.{extension}"
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -363,12 +370,29 @@ def _make_chunks_locked(
     chunks = _canonical_chunks(chunks_dir)
     if not chunks:
         raise MediaError("ffmpeg completed but no chunks were produced")
+    if segment_format == "ogg":
+        for chunk in chunks:
+            _remux_in_place(chunk)
     manifest["chunks"] = _chunk_inventory(chunks)
     (chunks_dir / CHUNK_MANIFEST).write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     return chunks, chunk_seconds
+
+
+def _remux_in_place(chunk: Path) -> None:
+    """Rewrite a segment-muxed Ogg chunk through the plain Ogg muxer.
+
+    Segment-muxed Ogg/Opus starts at the codec pre-skip instead of zero, and
+    DeepInfra's Voxtral routes reject it as malformed audio.
+    """
+    temp = chunk.with_name(f".{chunk.name}.{uuid4().hex}.tmp{chunk.suffix}")
+    try:
+        _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(chunk), "-c", "copy", str(temp)])
+        temp.replace(chunk)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _canonical_chunks(chunks_dir: Path) -> list[Path]:
@@ -397,7 +421,7 @@ def _chunk_manifest(
         "effective_chunk_seconds": effective_chunk_seconds,
         "policy": {
             "copy_codecs": sorted(policy.copy_codecs),
-            "max_copy_chunk_bytes": policy.max_copy_chunk_bytes,
+            "max_chunk_bytes": policy.max_chunk_bytes,
             "safe_codec": policy.safe_codec,
             "safe_extension": policy.safe_extension,
             "safe_segment_format": policy.safe_segment_format,
@@ -457,7 +481,7 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         raise MediaError(f"Command failed: {cmd[0]}: {detail}") from exc
 
 
-def _probe_audio_codec(media_path: Path) -> str | None:
+def _probe_audio_stream(media_path: Path, entry: str) -> str | None:
     if shutil.which("ffprobe") is None:
         return None
     cmd = [
@@ -467,7 +491,7 @@ def _probe_audio_codec(media_path: Path) -> str | None:
         "-select_streams",
         "a:0",
         "-show_entries",
-        "stream=codec_name",
+        f"stream={entry}",
         "-of",
         "default=noprint_wrappers=1:nokey=1",
         str(media_path),
@@ -476,8 +500,26 @@ def _probe_audio_codec(media_path: Path) -> str | None:
         result = subprocess.run(cmd, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError:
         return None
-    codec = result.stdout.strip().splitlines()
-    return codec[0].strip().lower() if codec else None
+    lines = result.stdout.strip().splitlines()
+    return lines[0].strip() if lines else None
+
+
+def _probe_audio_codec(media_path: Path) -> str | None:
+    codec = _probe_audio_stream(media_path, "codec_name")
+    return codec.lower() if codec else None
+
+
+def _copied_audio_bytes(media_path: Path, duration: float | None) -> int:
+    """Bytes a stream copy of the audio track carries, for the chunk size budget.
+
+    A video container's size counts the picture too, so the audio stream's own
+    bitrate is used when ffprobe reports one; the whole file size is the
+    conservative fallback.
+    """
+    bit_rate = _probe_audio_stream(media_path, "bit_rate")
+    if duration and bit_rate and bit_rate.isdigit() and int(bit_rate) > 0:
+        return int(int(bit_rate) * duration / 8)
+    return media_path.stat().st_size
 
 
 def _probe_duration(media_path: Path) -> float | None:

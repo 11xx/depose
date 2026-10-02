@@ -34,6 +34,7 @@ from ai_transcribe.presets import (
     OPENROUTER_MAI,
     OPENROUTER_MAI_2,
     OPENROUTER_VOXTRAL,
+    OPENROUTER_WAV_MEDIA_POLICY,
 )
 from ai_transcribe.providers import (
     ModelUnavailableError,
@@ -96,9 +97,11 @@ def _recorded_bundle(args: argparse.Namespace, pass_id: str = "accuracy") -> dic
     }
 
 
-def test_token_priced_catalog_route_has_no_duration_only_cost_estimate(capsys: pytest.CaptureFixture[str]) -> None:
+def test_route_without_a_per_minute_price_has_no_duration_only_cost_estimate(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     bundle = {"media": {"duration": 600}}
-    passes = [{"model": "google/gemini-3.5-transcribe", "usage": {"total_cost": None}}]
+    passes = [{"model": "gpt-4o-transcribe-diarize", "usage": {"total_cost": None}}]
 
     _print_task_cost(bundle, passes)
 
@@ -234,7 +237,6 @@ def test_balanced_routes_keep_all_configured_candidates(monkeypatch: pytest.Monk
 
     assert [route.model for route in routes] == [
         "microsoft/mai-transcribe-2",
-        "mistralai/voxtral-small-24b-2507-stt",
         "mistralai/voxtral-mini-transcribe",
         "gpt-transcribe",
         "gpt-4o-mini-transcribe-2025-12-15",
@@ -250,7 +252,6 @@ def test_sort_speed_reorders_preset_by_benchmark_speed(monkeypatch: pytest.Monke
     assert [route.model for route in routes] == [
         "microsoft/mai-transcribe-2",
         "mistralai/voxtral-mini-transcribe",
-        "mistralai/voxtral-small-24b-2507-stt",
         "gpt-4o-mini-transcribe-2025-12-15",
         "gpt-transcribe",
         "gpt-4o-transcribe",
@@ -989,6 +990,48 @@ def test_also_does_not_re_run_a_model_already_being_transcribed(
 
     assert status == 0
     assert transcribed == ["gpt-transcribe"], "the same model must be transcribed once, not billed per mention"
+
+
+def test_also_wav_route_caps_the_canonical_chunk_length(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "sk-or")
+    source = tmp_path / "source.ogg"
+    source.write_bytes(b"audio")
+    requested: list[int] = []
+    monkeypatch.setattr(
+        "ai_transcribe.cli.resolve_local_source",
+        lambda source, info_json: (Path(source), {"id": "test", "title": "Test"}),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.output_directory", lambda base, metadata: tmp_path / "output")
+
+    def make_chunks(audio_path, chunks_dir, *, chunk_seconds, policy):
+        requested.append(chunk_seconds)
+        return [source], chunk_seconds
+
+    monkeypatch.setattr("ai_transcribe.cli.make_chunks", make_chunks)
+    monkeypatch.setattr(
+        "ai_transcribe.cli._run_accuracy_pass_with_fallback",
+        lambda routes, **kwargs: (routes[0], {"id": "primary", "kind": "accuracy"}, []),
+    )
+    monkeypatch.setattr(
+        "ai_transcribe.cli._run_provider_pass",
+        lambda *, route, kind, **kwargs: ({"id": f"extra-{route.model}", "kind": kind}, []),
+    )
+    monkeypatch.setattr("ai_transcribe.cli.build_bundle", lambda **kwargs: {})
+    monkeypatch.setattr("ai_transcribe.cli.write_bundle", lambda output, bundle: None)
+    monkeypatch.setattr("ai_transcribe.cli._write_derived_outputs", lambda output, bundle: output / "transcript.md")
+
+    status = _run(
+        _args(
+            source=str(source),
+            output_dir=tmp_path,
+            backend="openrouter",
+            preset="best",
+            also=["meta/muse-voice-transcribe-1.0"],
+        )
+    )
+
+    assert status == 0
+    assert requested == [OPENROUTER_WAV_MEDIA_POLICY.max_safe_chunk_seconds]
 
 
 def test_a_canonical_id_naming_no_accuracy_pass_still_renders(tmp_path) -> None:
