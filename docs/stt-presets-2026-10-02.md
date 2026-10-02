@@ -1,6 +1,6 @@
 # STT Presets Snapshot
 
-Snapshot date: 2026-09-25
+Snapshot date: 2026-10-02
 
 This document explains the built-in `ai-transcribe` preset choices as of this
 date. Speech-to-text pricing, routing, and benchmark results change often; treat
@@ -15,10 +15,10 @@ and LLM-ingest recommendations, see [usage-examples.md](usage-examples.md).
 favoring better-than-baseline quality. Use `best` explicitly when the transcript
 is important enough to pay for the strongest plain-text model.
 
-MAI-Transcribe 2 leads both `balanced` and `best`: it has the lowest AA-WER in
-the roster, the second-highest speed factor, and costs less than every other
-benchmarked OpenRouter route except Parakeet and Whisper Turbo. There is no
-cost/quality tradeoff left to make between the two presets at their first
+MAI-Transcribe 2 leads both `balanced` and `best`: it has the lowest AA-WER of
+any listed route, the second-highest speed factor among preset models, and at
+$1.67/1000 minutes costs within $1.50 of the cheapest benchmarked route. There
+is no cost/quality tradeoff left to make between the two presets at their first
 candidate; they differ in their fallbacks.
 
 `balanced` falls back to the two $3/1000-minute Voxtral routes, then to the best
@@ -70,10 +70,11 @@ credential presence can change the effective model without changing the command.
 ## Timestamp and Formatting Notes
 
 Plain OpenRouter transcription routes, including MAI-Transcribe, are used as
-text-output models by this CLI. That is good for word accuracy, cost, and speed,
-but it does not establish a provider-specific context, formatting, or timestamp
-contract. The transcript
-therefore uses chunk-level timestamp blocks for those routes. With the default
+text-output models by this CLI. OpenRouter documents `verbose_json` segment and
+word timestamps for some providers, and a `provider.options` passthrough for
+provider-specific fields such as keywords and diarization, but this CLI uses
+neither. The transcript therefore uses chunk-level timestamp blocks for those
+routes. With the default
 20-minute chunks, a 14-minute video can legitimately produce one block such as
 `[00:00-13:59]`.
 
@@ -108,22 +109,26 @@ Per the OpenRouter ZDR endpoint list (`/api/v1/endpoints/zdr`) at this
 snapshot, every preset OpenRouter route has a ZDR endpoint: both MAI models
 (Azure), Voxtral Small (DeepInfra), Voxtral Mini Transcribe (Mistral's
 `mistral/eu` endpoint, $3.30/1000 min rather than $3), Parakeet (Together), and
-Whisper Large V3 Turbo (Groq). ZDR-enforcing workspaces therefore run every
-preset unchanged. Among the catalog-only routes, `x-ai/grok-stt-1.0`,
-`meta/muse-voice-transcribe-1.0`, and `google/gemini-3.5-transcribe` have no
-ZDR endpoint. Both Fish Audio Transcribe 1 routes have ZDR endpoints. Explicit
-`--model` requests do not fall back; the 404 is reported as-is.
+Whisper Large V3 Turbo (DeepInfra and Groq). ZDR-enforcing workspaces therefore
+run every preset unchanged. Among the catalog-only routes, Gemini 3.5
+Transcribe, Grok STT, Meta Muse, Qwen3 ASR Flash, and the four OpenRouter routes
+of OpenAI models (`openai/gpt-transcribe`, `openai/gpt-4o-transcribe`,
+`openai/gpt-4o-mini-transcribe`, `openai/whisper-1`) have no ZDR endpoint; every
+other catalog route has one. Explicit `--model` requests do not fall back; the
+404 is reported as-is.
 
 ## Speed-First Selection
 
 `--sort speed` (or `AI_TRANSCRIBE_SORT=speed`) reorders the selected preset's
 candidates by their benchmark speed factor, fastest first, before credential
 filtering and fallback. With `balanced` that moves Voxtral Mini Transcribe
-(~74x) ahead of Voxtral Small (~67x) behind MAI-Transcribe 2 (~342x). Note that
+(~81x) ahead of Voxtral Small (~65x) behind MAI-Transcribe 2 (~374x). Note that
 OpenRouter's transcription endpoint does not support `:nitro`/throughput
-routing preferences, and every STT model in this snapshot has a single
-provider, so candidate reordering is the whole mechanism; revisit if
-OpenRouter grows multi-provider STT routing.
+routing preferences, and most STT models have a single provider, so candidate
+reordering is the whole mechanism. Whisper Large V3 and V3 Turbo are the
+exceptions: OpenRouter balances them across providers by price, and served
+every Turbo request at this snapshot from DeepInfra rather than the Groq
+endpoint AA measured.
 
 ## Media Pipeline
 
@@ -196,8 +201,8 @@ into a capability guarantee.
 
 | Model | Route | Verified CLI request features | Preset role |
 |---|---|---|---|
-| `microsoft/mai-transcribe-2` | OpenRouter | One generic language hint; no documented context-field passthrough | First choice for `balanced` and `best`, second for `fast`, third for `cheap` |
-| `microsoft/mai-transcribe-1.5` | OpenRouter | One generic language hint; no documented context-field passthrough | Second for `best` |
+| `microsoft/mai-transcribe-2` | OpenRouter | One generic language hint; no verified context-field passthrough | First choice for `balanced` and `best`, second for `fast`, third for `cheap` |
+| `microsoft/mai-transcribe-1.5` | OpenRouter | One generic language hint; no verified context-field passthrough | Second for `best` |
 | `mistralai/voxtral-small-24b-2507-stt` | OpenRouter | One generic language hint | Second for `balanced`, third for `best` |
 | `gpt-transcribe` | OpenAI direct | Prompt, repeatable `keywords[]`, repeatable `languages[]`, prompt-guided formatting | Context-aware route; fourth for `balanced` and `best` |
 | `mistralai/voxtral-mini-transcribe` | OpenRouter | One generic language hint | Voxtral fallback for `balanced` and `best` |
@@ -212,39 +217,57 @@ Voxtral Small's AA-WER and speed were measured on Mistral's own API; the
 OpenRouter route serves the open weights through DeepInfra, so the benchmark is
 a strong prior rather than a measurement of this exact route.
 
+Voxtral Mini Transcribe on OpenRouter is `voxtral-mini-transcribe-2602`, the
+model AA lists as Voxtral Mini Transcribe 2.
+
 Catalog-only routes appear in `--list-presets` with price and ZDR status and
-resolve by name for `--model` and `--also`. Gemini 3.5 Transcribe has a 2.6%
-AA-WER and ~89x speed factor measured on Google's API. OpenRouter charges
-$2/M input tokens and $12/M output tokens; its actual cost depends on token
-usage, so the CLI does not estimate cost from audio duration when provider
-usage lacks a total. Its OpenRouter endpoint is not ZDR-eligible.
+resolve by name for `--model` and `--also`. Together with the preset routes they
+cover every model in OpenRouter's transcription listing at this snapshot.
+
+Gemini 3.5 Transcribe has a 2.6% AA-WER and ~89x speed factor measured on
+Google's API. OpenRouter lists $2/M input and $12/M output tokens; at this
+snapshot it billed exactly 25 input tokens per audio second and no output
+tokens, about $3/1000 minutes, which is the rate the CLI uses when provider
+usage lacks a cost. AA's $5/1000 minutes includes output tokens. Its OpenRouter
+endpoint is not ZDR-eligible.
+
+AssemblyAI Universal-3.5 Pro has a 3.02% AA-WER measured on AssemblyAI's API
+and no AA speed figure. At $7.50/1000 minutes it is the most expensive route
+after Chirp 3. Through OpenRouter it accepts only WAV, so its chunks are 16 kHz
+mono PCM capped near five minutes.
+
+Voxtral Mini 3B is the one catalog route whose AA figure (3.84%) was measured on
+the exact provider OpenRouter uses, DeepInfra, at $1/1000 minutes.
+
+The OpenRouter routes of OpenAI models (`openai/gpt-transcribe`,
+`openai/gpt-4o-transcribe`, `openai/gpt-4o-mini-transcribe`, `openai/whisper-1`)
+are distinct from the OpenAI-direct entries of the same models: OpenRouter
+ignores prompts and documents no keyword field, so they carry only one language
+hint, and none is ZDR-eligible. Use them when only an OpenRouter key is
+configured. The 4o pair is token-billed; observed cost was about $3 and $1.50
+per 1000 minutes on short speech clips.
 
 Fish Audio Transcribe 1 Pro costs $6/1000 minutes, is ZDR-eligible, and is not
 in the independent AA benchmark. It emits inline speaker and vocal-event
 markers, which this CLI retains as transcript text rather than speaker-labelled
-segments. The existing `fish-audio/transcribe-1` has the same listed price and
-ZDR status, but no verified quality comparison establishes which is preferable.
+segments. `fish-audio/transcribe-1` has the same listed price and ZDR status,
+but no verified quality comparison establishes which is preferable.
 
-Select either catalog route explicitly:
+AA measures several catalog routes on their own provider's API: Grok STT 1.0 as
+Grok Voice Transcribe 1.0 (4.03%; version 2.0 is not on OpenRouter), Deepgram
+Nova-3 (5.18%, the fastest listed route at ~570x), Chirp 3 (4.32% at
+$16/1000 minutes), and Qwen3 ASR Flash (5.8%). Whisper Large V3 ranges from 4.07%
+to 10.06% across the hosts AA measured, none of them OpenRouter's. Meta Muse,
+both Fish Audio routes, the two small Qwen3 ASR models, and Nemotron 3.5 ASR
+have no AA-WER. Catalog routes carry only the one generic language hint every
+OpenRouter route accepts.
+
+Select a catalog route explicitly:
 
 ```bash
-ai-transcribe --backend openrouter --model google/gemini-3.5-transcribe URL
+ai-transcribe --backend openrouter --model assemblyai/universal-3-5-pro URL
 ai-transcribe --backend openrouter --model fish-audio/transcribe-1-pro URL
 ```
-
-The remaining catalog routes have no comparable AA-WER result:
-`x-ai/grok-stt-1.0` and `deepgram/nova-3` fall outside the AA-WER top 20
-(above 3.9%), while `meta/muse-voice-transcribe-1.0`,
-`mistralai/voxtral-mini-3b-2507`, `qwen/qwen3-asr-1.7b`,
-`qwen/qwen3-asr-0.6b`, and
-`nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b` are not benchmarked
-there. Catalog routes carry only the one generic language hint every
-OpenRouter route accepts; provider-advertised features such as timestamps or
-diarization have no verified request contract in this CLI.
-
-Evaluated and rejected: `qwen/qwen3-asr-flash` benchmarks at `13.5%` AA-WER on
-the English-weighted index — unusable for these presets despite the price.
-`google/chirp-3` is priced above Whisper Turbo without a benchmark advantage.
 
 ## Sources
 
@@ -254,7 +277,10 @@ the English-weighted index — unusable for these presets despite the price.
   `https://openrouter.ai/api/v1/endpoints/zdr`
 - OpenRouter STT docs:
   `https://openrouter.ai/docs/guides/overview/multimodal/stt`
+- OpenRouter per-model endpoint lists, which name each provider's upstream model:
+  `https://openrouter.ai/api/v1/models/<author>/<slug>/endpoints`
 - OpenRouter model pages:
+  `https://openrouter.ai/assemblyai/universal-3-5-pro`
   `https://openrouter.ai/google/gemini-3.5-transcribe`
   `https://openrouter.ai/fish-audio/transcribe-1-pro`
   `https://openrouter.ai/microsoft/mai-transcribe-2`

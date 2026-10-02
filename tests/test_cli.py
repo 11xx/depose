@@ -97,9 +97,11 @@ def _recorded_bundle(args: argparse.Namespace, pass_id: str = "accuracy") -> dic
     }
 
 
-def test_token_priced_catalog_route_has_no_duration_only_cost_estimate(capsys: pytest.CaptureFixture[str]) -> None:
+def test_route_without_a_per_minute_price_has_no_duration_only_cost_estimate(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     bundle = {"media": {"duration": 600}}
-    passes = [{"model": "google/gemini-3.5-transcribe", "usage": {"total_cost": None}}]
+    passes = [{"model": "gpt-4o-transcribe-diarize", "usage": {"total_cost": None}}]
 
     _print_task_cost(bundle, passes)
 

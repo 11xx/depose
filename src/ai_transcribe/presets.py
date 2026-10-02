@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 
-PRESET_SNAPSHOT_DATE = "2026-09-25"
+PRESET_SNAPSHOT_DATE = "2026-10-02"
 
 
 @dataclass(frozen=True)
@@ -132,8 +132,8 @@ OPENAI_GPT_TRANSCRIBE = ModelCandidate(
     label="OpenAI GPT Transcribe",
     price="$0.0045/min; $4.50/1000 min",
     aa_wer="3.31%",
-    speed="~33x",
-    speed_factor=33.3,
+    speed="~44x",
+    speed_factor=44.1,
     note="High-accuracy OpenAI direct transcription with context, keyword, and language hints.",
     capabilities=ModelCapabilities(prompt=True, keywords=True, language_hints=None, formatting_prompt=True),
     media_policy=OPENAI_MEDIA_POLICY,
@@ -151,9 +151,9 @@ OPENAI_GPT4O_MINI = ModelCandidate(
     model="gpt-4o-mini-transcribe-2025-12-15",
     label="OpenAI GPT-4o Mini Transcribe",
     price="~$3/1000 min benchmark estimate; $1.25/$5 per 1M input/output tokens",
-    aa_wer="4.5%",
-    speed="~48.5x",
-    speed_factor=48.5,
+    aa_wer="4.47%",
+    speed="~50x",
+    speed_factor=49.6,
     note="OpenAI direct fallback with the best cost/speed balance in the 4o family.",
     capabilities=ModelCapabilities(prompt=True, language_hints=1, formatting_prompt=True),
     media_policy=OPENAI_MEDIA_POLICY,
@@ -165,9 +165,9 @@ OPENAI_GPT4O = ModelCandidate(
     model="gpt-4o-transcribe",
     label="OpenAI GPT-4o Transcribe",
     price="~$6/1000 min benchmark estimate; $2.50/$10 per 1M input/output tokens",
-    aa_wer="4.0%",
-    speed="~32.5x",
-    speed_factor=32.5,
+    aa_wer="3.96%",
+    speed="~36x",
+    speed_factor=36.1,
     note="Best OpenAI direct plain-transcription fallback.",
     capabilities=ModelCapabilities(prompt=True, language_hints=1, formatting_prompt=True),
     media_policy=OPENAI_MEDIA_POLICY,
@@ -207,8 +207,8 @@ OPENROUTER_MAI_2 = ModelCandidate(
     label="Microsoft MAI-Transcribe 2",
     price="$0.10/hour; ~$1.67/1000 min",
     aa_wer="2.04%",
-    speed="~342x",
-    speed_factor=342.0,
+    speed="~374x",
+    speed_factor=373.9,
     note="Lowest AA-WER, fastest, and cheapest MAI route; ZDR-eligible (Azure).",
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
@@ -222,8 +222,8 @@ OPENROUTER_MAI = ModelCandidate(
     label="Microsoft MAI-Transcribe 1.5",
     price="$0.36/hour; $6/1000 min",
     aa_wer="2.38%",
-    speed="~264x",
-    speed_factor=264.0,
+    speed="~195x",
+    speed_factor=194.6,
     note="MAI fallback when MAI-Transcribe 2 is unreachable; ZDR-eligible (Azure).",
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
@@ -238,8 +238,7 @@ OPENROUTER_MAI = ModelCandidate(
 )
 
 # Azure MAI hides container and size failures behind a generic HTTP 400, so
-# these routes treat 400 as a media rejection. Observed on 1.5; MAI-Transcribe 2
-# is served by the same Azure route.
+# these routes treat 400 as a media rejection. Observed on both models.
 AZURE_MAI_MODELS = frozenset({OPENROUTER_MAI_2.model, OPENROUTER_MAI.model})
 
 OPENROUTER_VOXTRAL_SMALL = ModelCandidate(
@@ -248,8 +247,8 @@ OPENROUTER_VOXTRAL_SMALL = ModelCandidate(
     label="Mistral Voxtral Small 24B STT",
     price="$0.003/min; $3/1000 min on OpenRouter, $4/1000 min in AA benchmark",
     aa_wer="2.77%",
-    speed="~67x",
-    speed_factor=66.7,
+    speed="~65x",
+    speed_factor=64.7,
     note=(
         "Open-weight Voxtral Small served by DeepInfra; AA-WER and speed were measured "
         "on Mistral's own API. ZDR-eligible (DeepInfra)."
@@ -263,12 +262,15 @@ OPENROUTER_VOXTRAL_SMALL = ModelCandidate(
 OPENROUTER_VOXTRAL = ModelCandidate(
     backend="openrouter",
     model="mistralai/voxtral-mini-transcribe",
-    label="Mistral Voxtral Mini Transcribe",
-    price="$0.003/min; $3/1000 min on OpenRouter, $2/1000 min in AA benchmark",
-    aa_wer="3.5%",
-    speed="~74x",
-    speed_factor=74.0,
-    note="Voxtral fallback; ZDR-eligible through Mistral's EU endpoint ($3.30/1000 min).",
+    label="Mistral Voxtral Mini Transcribe 2",
+    price="$0.003/min; $3/1000 min on OpenRouter and in AA benchmark",
+    aa_wer="3.59%",
+    speed="~81x",
+    speed_factor=80.6,
+    note=(
+        "Voxtral fallback; OpenRouter serves voxtral-mini-transcribe-2602, AA's Voxtral Mini "
+        "Transcribe 2. ZDR-eligible through Mistral's EU endpoint ($3.30/1000 min)."
+    ),
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
@@ -283,7 +285,10 @@ OPENROUTER_PARAKEET = ModelCandidate(
     aa_wer="4.5%",
     speed="~964x",
     speed_factor=964.0,
-    note="Fastest OpenRouter-accessible option in the benchmark set; ZDR-eligible (Together).",
+    note=(
+        "Fastest OpenRouter route when AA last listed it (2026-07); the current AA index "
+        "omits TDT 0.6B v3. ZDR-eligible (Together)."
+    ),
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
@@ -294,15 +299,18 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
     backend="openrouter",
     model="openai/whisper-large-v3-turbo",
     label="OpenAI Whisper Large V3 Turbo via OpenRouter",
-    price="$0.04/hour; ~$0.67/1000 min",
-    aa_wer="4.6%",
-    speed="~133x benchmark; provider page says up to 216x",
-    speed_factor=133.0,
-    note="Cheapest broadly usable OpenRouter option in this snapshot; ZDR-eligible (Groq).",
+    price="$0.20/1000 min on DeepInfra, $0.67/1000 min on Groq",
+    aa_wer="4.62%",
+    speed="~131x",
+    speed_factor=131.5,
+    note=(
+        "Cheapest broadly usable OpenRouter route; OpenRouter served every 2026-10-02 request "
+        "from DeepInfra at $0.20/1000 min, while AA measured Groq. ZDR-eligible (both)."
+    ),
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
-    usd_per_1000min=0.67,
+    usd_per_1000min=0.2,
 )
 
 
@@ -312,17 +320,21 @@ def _catalog_candidate(
     usd_per_1000min: float,
     zdr: bool,
     note: str,
+    *,
+    price: str | None = None,
+    aa_wer: str = "unranked",
+    speed_factor: float | None = None,
     media_policy: MediaPolicy = OPENROUTER_MEDIA_POLICY,
 ) -> ModelCandidate:
-    """An OpenRouter route with no independent AA-WER figure: listed, never preset."""
+    """An OpenRouter route outside every preset, listed for --model and --also."""
     return ModelCandidate(
         backend="openrouter",
         model=model,
         label=label,
-        price=f"${usd_per_1000min:g}/1000 min on OpenRouter",
-        aa_wer="unranked",
-        speed="unranked",
-        speed_factor=None,
+        price=price or f"${usd_per_1000min:g}/1000 min on OpenRouter",
+        aa_wer=aa_wer,
+        speed=f"~{speed_factor:.0f}x" if speed_factor else "unranked",
+        speed_factor=speed_factor,
         note=note,
         capabilities=ModelCapabilities(language_hints=1),
         media_policy=media_policy,
@@ -331,15 +343,95 @@ def _catalog_candidate(
     )
 
 
-# Reachable through --model and --also, but outside every preset.
+OPENROUTER_GEMINI_35 = _catalog_candidate(
+    "google/gemini-3.5-transcribe", "Google Gemini 3.5 Transcribe", 3.0, False,
+    "AA measured Google's own API. OpenRouter billed 25 input tokens per audio second and no "
+    "output tokens on 2026-10-02, while AA's $5/1000 min counts output. Not ZDR-eligible "
+    "(Google AI Studio).",
+    price="$2/$12 per 1M input/output tokens; ~$3/1000 min observed",
+    aa_wer="2.6%",
+    speed_factor=88.9,
+)
+
+OPENROUTER_VOXTRAL_MINI_3B = _catalog_candidate(
+    "mistralai/voxtral-mini-3b-2507", "Mistral Voxtral Mini 3B 2507", 1.0, True,
+    "Open-weight Voxtral Mini; AA measured this exact DeepInfra route. ZDR-eligible (DeepInfra).",
+    aa_wer="3.84%",
+    speed_factor=48.0,
+)
+
+# Reachable through --model and --also, but outside every preset. Together with
+# the preset routes this lists every OpenRouter transcription model at the
+# snapshot date.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
+    OPENROUTER_GEMINI_35,
+    OPENROUTER_VOXTRAL_MINI_3B,
+    _catalog_candidate(
+        "assemblyai/universal-3-5-pro", "AssemblyAI Universal-3.5 Pro", 7.5, True,
+        "AA measured AssemblyAI's own API and lists no speed. Accepts WAV only, which caps "
+        "chunks near five minutes. ZDR-eligible (AssemblyAI).",
+        aa_wer="3.02%",
+        media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+    ),
+    _catalog_candidate(
+        "openai/gpt-transcribe", "OpenAI GPT Transcribe via OpenRouter", 4.5, False,
+        "OpenRouter ignores prompts, so only one language hint applies; the OpenAI backend "
+        "carries keywords and context. Bills whole seconds. Not ZDR-eligible.",
+        aa_wer="3.31%",
+        speed_factor=44.1,
+    ),
+    _catalog_candidate(
+        "openai/gpt-4o-transcribe", "OpenAI GPT-4o Transcribe via OpenRouter", 3.0, False,
+        "Token-billed, so cost follows transcript length. Not ZDR-eligible.",
+        price="$2.50/$10 per 1M input/output tokens; ~$3/1000 min observed",
+        aa_wer="3.96%",
+        speed_factor=36.1,
+    ),
+    _catalog_candidate(
+        "openai/gpt-4o-mini-transcribe", "OpenAI GPT-4o Mini Transcribe via OpenRouter", 1.5, False,
+        "Token-billed, so cost follows transcript length. Not ZDR-eligible.",
+        price="$1.25/$5 per 1M input/output tokens; ~$1.50/1000 min observed",
+        aa_wer="4.47%",
+        speed_factor=49.6,
+    ),
+    _catalog_candidate(
+        "openai/whisper-1", "OpenAI Whisper 1 via OpenRouter", 6.0, False,
+        "Plain text through OpenRouter; --timestamps passes use OpenAI direct. Not ZDR-eligible.",
+        aa_wer="4.06%",
+        speed_factor=28.7,
+    ),
+    _catalog_candidate(
+        "openai/whisper-large-v3", "OpenAI Whisper Large V3", 0.45, True,
+        "AA's figure spans hosts it measured, none of them OpenRouter's. OpenRouter spread "
+        "2026-10-02 requests over DeepInfra ($0.45), Together ($1.50), and Groq ($1.85), "
+        "about $0.95/1000 min blended. ZDR-eligible (all three).",
+        price="$0.45-$1.85/1000 min by OpenRouter provider",
+        aa_wer="4.07-10.06%",
+    ),
     _catalog_candidate(
         "x-ai/grok-stt-1.0", "xAI Grok STT 1.0", 1.67, False,
-        "Absent from the AA-WER top 20 (above 3.9%); sole xAI endpoint is not ZDR-eligible.",
+        "AA lists it as Grok Voice Transcribe 1.0; version 2.0 (2.29%) is not on OpenRouter. "
+        "Sole xAI endpoint is not ZDR-eligible.",
+        aa_wer="4.03%",
+        speed_factor=175.2,
     ),
     _catalog_candidate(
         "deepgram/nova-3", "Deepgram Nova-3", 4.3, True,
-        "Absent from the AA-WER top 20 (above 3.9%); ZDR-eligible (Deepgram).",
+        "ZDR-eligible (Deepgram).",
+        aa_wer="5.18%",
+        speed_factor=570.5,
+    ),
+    _catalog_candidate(
+        "google/chirp-3", "Google Chirp 3", 16.0, True,
+        "Priced above every other route without a WER advantage. OpenRouter reported zero "
+        "billed seconds and $0 for every 2026-10-02 request. ZDR-eligible (Google Vertex).",
+        aa_wer="4.32%",
+        speed_factor=29.2,
+    ),
+    _catalog_candidate(
+        "qwen/qwen3-asr-flash-2026-02-10", "Qwen3 ASR Flash 2026-02-10", 2.1, False,
+        "Behind cheaper routes on AA-WER. Not ZDR-eligible (Alibaba).",
+        aa_wer="5.8%",
     ),
     _catalog_candidate(
         "meta/muse-voice-transcribe-1.0", "Meta Muse Voice Transcribe 1.0", 3.0, False,
@@ -355,33 +447,13 @@ CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
         "Not benchmarked by AA; ZDR-eligible (Fish Audio). "
         "Inline speaker and vocal-event markers remain transcript text.",
     ),
-    ModelCandidate(
-        backend="openrouter",
-        model="google/gemini-3.5-transcribe",
-        label="Google Gemini 3.5 Transcribe",
-        price="$2/$12 per 1M tokens",
-        aa_wer="2.6%",
-        speed="~89x",
-        speed_factor=89.0,
-        note=(
-            "AA measured Google's route; OpenRouter's Google AI Studio endpoint "
-            "is not ZDR-eligible. Token billing has no fixed audio-minute estimate."
-        ),
-        capabilities=ModelCapabilities(language_hints=1),
-        media_policy=OPENROUTER_MEDIA_POLICY,
-        zdr=False,
-    ),
-    _catalog_candidate(
-        "mistralai/voxtral-mini-3b-2507", "Mistral Voxtral Mini 3B 2507", 1.0, True,
-        "Open-weight Voxtral Mini; not benchmarked by AA; ZDR-eligible (DeepInfra).",
-    ),
     _catalog_candidate(
         "qwen/qwen3-asr-1.7b", "Qwen3 ASR 1.7B", 0.45, True,
-        "Open-weight; not benchmarked by AA; ZDR-eligible (DeepInfra).",
+        "Open-weight; listed by AA without a WER; ZDR-eligible (DeepInfra).",
     ),
     _catalog_candidate(
         "qwen/qwen3-asr-0.6b", "Qwen3 ASR 0.6B", 0.2, True,
-        "Open-weight; not benchmarked by AA; ZDR-eligible (DeepInfra).",
+        "Open-weight; listed by AA without a WER; ZDR-eligible (DeepInfra).",
     ),
     _catalog_candidate(
         "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b", "NVIDIA Nemotron 3.5 ASR Streaming 0.6B", 0.2, True,
