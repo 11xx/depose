@@ -323,9 +323,10 @@ def _make_chunks_locked(
     requested_chunk_seconds = chunk_seconds
     extension, segment_format, codec_args = chunk_codec_args(audio_path, policy)
     if codec_args == ["-c:a", "copy"]:
+        duration = _probe_duration(audio_path)
         chunk_seconds = effective_copy_chunk_seconds(
-            audio_path.stat().st_size,
-            _probe_duration(audio_path),
+            _copied_audio_bytes(audio_path, duration),
+            duration,
             chunk_seconds,
             policy.max_copy_chunk_bytes,
         )
@@ -457,7 +458,7 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         raise MediaError(f"Command failed: {cmd[0]}: {detail}") from exc
 
 
-def _probe_audio_codec(media_path: Path) -> str | None:
+def _probe_audio_stream(media_path: Path, entry: str) -> str | None:
     if shutil.which("ffprobe") is None:
         return None
     cmd = [
@@ -467,7 +468,7 @@ def _probe_audio_codec(media_path: Path) -> str | None:
         "-select_streams",
         "a:0",
         "-show_entries",
-        "stream=codec_name",
+        f"stream={entry}",
         "-of",
         "default=noprint_wrappers=1:nokey=1",
         str(media_path),
@@ -476,8 +477,26 @@ def _probe_audio_codec(media_path: Path) -> str | None:
         result = subprocess.run(cmd, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError:
         return None
-    codec = result.stdout.strip().splitlines()
-    return codec[0].strip().lower() if codec else None
+    lines = result.stdout.strip().splitlines()
+    return lines[0].strip() if lines else None
+
+
+def _probe_audio_codec(media_path: Path) -> str | None:
+    codec = _probe_audio_stream(media_path, "codec_name")
+    return codec.lower() if codec else None
+
+
+def _copied_audio_bytes(media_path: Path, duration: float | None) -> int:
+    """Bytes a stream copy of the audio track carries, for the chunk size budget.
+
+    A video container's size counts the picture too, so the audio stream's own
+    bitrate is used when ffprobe reports one; the whole file size is the
+    conservative fallback.
+    """
+    bit_rate = _probe_audio_stream(media_path, "bit_rate")
+    if duration and bit_rate and bit_rate.isdigit() and int(bit_rate) > 0:
+        return int(int(bit_rate) * duration / 8)
+    return media_path.stat().st_size
 
 
 def _probe_duration(media_path: Path) -> float | None:

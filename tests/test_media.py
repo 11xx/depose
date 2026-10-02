@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -268,6 +269,26 @@ def test_effective_copy_chunk_seconds_caps_by_size_budget() -> None:
     assert effective_copy_chunk_seconds(size, None, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 1200
     # The calculation never goes below the minimum chunk length.
     assert effective_copy_chunk_seconds(10**12, 3600, 1200, OPENROUTER_MEDIA_POLICY.max_copy_chunk_bytes) == 60
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_copy_chunk_budget_ignores_the_video_stream(tmp_path) -> None:
+    source = tmp_path / "clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=3:size=1280x720",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+            "-c:v", "libx264", "-b:v", "4M", "-c:a", "aac", "-b:a", "64k", str(source),
+        ],
+        check=True,
+    )
+    # 1 MiB holds ~130 s of the 64 kbps audio but under 3 s of the whole file.
+    policy = replace(OPENROUTER_MEDIA_POLICY, max_copy_chunk_bytes=1024 * 1024)
+
+    _, effective_seconds = make_chunks(source, tmp_path / "chunks", chunk_seconds=120, policy=policy)
+
+    assert effective_seconds == 120
 
 
 def test_failed_url_opus_uses_multiple_openrouter_chunks() -> None:
