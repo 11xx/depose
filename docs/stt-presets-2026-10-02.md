@@ -161,10 +161,13 @@ ceiling and AAC/M4A recovery format. The cap applies to the audio stream alone,
 so a local video's picture track does not shrink its chunks, and it applies to
 re-encoded chunks too: WAV fills 10 MiB in about five minutes, and AssemblyAI's
 smaller 3.5 MiB cap in under two, so a WAV route chunks at that length whether
-it leads the run or is named with `--also`. Later
-fallback and timestamp routes get cached adaptations of the canonical
-boundaries. MAI-Transcribe 1.5's opaque media
-failures are observed as HTTP 400 or 422, so either status triggers one bounded
+it leads the run or is named with `--also`. A source too dense to copy within
+the cap even at the shortest chunk length, such as 48 kHz stereo WAV for a WAV
+route, is re-encoded to the route's safe format, and a route given a chunk it
+could copy but that exceeds its cap gets an adaptation instead. Later fallback
+and timestamp routes get cached adaptations of the canonical boundaries.
+MAI-Transcribe 1.5's opaque media failures are observed as HTTP 400 or 422, so
+either status triggers one bounded
 Opus/Ogg retry for both MAI models, which share the Azure route; neither the cap
 nor recovery format is presented as a published MAI contract.
 `--chunk-seconds` remains the upper bound.
@@ -219,7 +222,7 @@ into a capability guarantee.
 | `mistralai/voxtral-mini-transcribe` | OpenRouter | One generic language hint | Second for `balanced`, fifth for `best` |
 | `nvidia/parakeet-tdt-0.6b-v3` | OpenRouter | One generic language hint | First choice for `fast`, second for `cheap` |
 | `openai/whisper-large-v3-turbo` | OpenRouter | One generic language hint | First choice for `cheap` |
-| `gpt-4o-transcribe` | OpenAI direct | Prompt, one language hint, prompt-guided formatting | Fallback after GPT Transcribe for `best` |
+| `gpt-4o-transcribe` | OpenAI direct | Prompt, one language hint, prompt-guided formatting | Fourth for `best`, fifth for `balanced` |
 | `gpt-4o-mini-transcribe-2025-12-15` | OpenAI direct | Prompt, one language hint, prompt-guided formatting | OpenAI fallback after GPT Transcribe for `balanced`, `cheap`, and `fast` |
 | `whisper-1` | OpenAI direct | Prompt, one language hint, segment/word timestamps | Added by `--timestamps segment` and `--timestamps word` |
 | `gpt-4o-transcribe-diarize` | OpenAI direct | Speaker diarization; no prompt | Forced by `--diarize` |

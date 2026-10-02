@@ -231,8 +231,8 @@ def is_reencoded_chunk(chunk_path: Path) -> bool:
 
 
 def adapt_chunk_to_policy(chunk_path: Path, policy: MediaPolicy) -> Path:
-    """Return the chunk itself or a cached route-compatible adaptation."""
-    if _probe_audio_codec(chunk_path) in policy.copy_codecs:
+    """Return the chunk itself when the route accepts its codec and size, else a cached adaptation."""
+    if _probe_audio_codec(chunk_path) in policy.copy_codecs and chunk_path.stat().st_size <= policy.max_chunk_bytes:
         return chunk_path
     dest = chunk_path.with_suffix(f".adapted-{policy.safe_codec}.{policy.safe_extension}")
     return _transcode_cached(chunk_path, dest, policy)
@@ -326,7 +326,12 @@ def _make_chunks_locked(
     duration = _probe_duration(audio_path)
     if codec_args == ["-c:a", "copy"]:
         chunk_bytes = _copied_audio_bytes(audio_path, duration)
-    else:
+        copy_seconds = effective_chunk_seconds(chunk_bytes, duration, chunk_seconds, policy.max_chunk_bytes)
+        if duration and chunk_bytes / duration * copy_seconds > policy.max_chunk_bytes:
+            # Even the shortest allowed chunk of this source overflows the cap.
+            extension, segment_format = policy.safe_extension, policy.safe_segment_format
+            codec_args = list(policy.safe_codec_args)
+    if codec_args != ["-c:a", "copy"]:
         chunk_bytes = int(policy.safe_bytes_per_second * (duration or 0))
     chunk_seconds = effective_chunk_seconds(chunk_bytes, duration, chunk_seconds, policy.max_chunk_bytes)
 

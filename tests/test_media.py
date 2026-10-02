@@ -335,6 +335,32 @@ def test_wav_route_chunks_are_sized_by_the_uncompressed_rate(tmp_path) -> None:
     assert all(chunk.suffix == ".wav" for chunk in chunks)
 
 
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_copyable_source_too_dense_for_the_cap_is_re_encoded(tmp_path) -> None:
+    # 48 kHz stereo PCM is 192,000 B/s: a 60-second chunk would be 11.5 MB.
+    source = _make_tone(tmp_path, "src.wav", ["-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"])
+    policy = replace(OPENROUTER_WAV_MEDIA_POLICY, max_chunk_bytes=64 * 1024)
+
+    chunks, _ = make_chunks(source, tmp_path / "chunks", chunk_seconds=1200, policy=policy)
+
+    stream = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=sample_rate,channels", "-of", "csv=p=0", str(chunks[0])],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert stream == "16000,1"
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not available")
+def test_chunk_over_a_routes_cap_is_adapted_even_when_its_codec_is_accepted(tmp_path) -> None:
+    chunk = _make_tone(tmp_path, "chunk_0000.mp3", ["-c:a", "libmp3lame", "-b:a", "64k"])
+    policy = replace(OPENROUTER_MEDIA_POLICY, max_chunk_bytes=1000)
+
+    adapted = adapt_chunk_to_policy(chunk, policy)
+
+    assert adapted.name == "chunk_0000.adapted-opus.ogg"
+
+
 def test_failed_url_opus_uses_multiple_openrouter_chunks() -> None:
     duration = 983
     source_size = int(duration * (137_556 / 8))
