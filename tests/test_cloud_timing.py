@@ -77,13 +77,18 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     assert timing.qualification['fixture_sha256'] == candidate.structured_timing.fixture_sha256
     assert (directory / record.data['response']['path']).read_bytes() == body
     data = summary(directory)
-    assert data['projection']['timing_origins'] == [origin.value]
+    origins = [origin.value]
+    if origin is TimingOrigin.CLOUD_WORD:
+        origins.append(TimingOrigin.CLOUD_WORD_DERIVED.value)
+    assert data['projection']['timing_origins'] == sorted(origins)
     rows = [json.loads(line) for line in (directory / data['projection']['file']).read_bytes().splitlines()]
     utterance = next(row for row in rows if row['kind'] == 'utterance')
     assert utterance['text'] == 'Hello lake.'
     assert utterance['start'] == (4 if reason else 4.1)
     assert utterance['end'] == (5 if reason else 4.9)
     assert len(utterance['words']) == (2 if origin is TimingOrigin.CLOUD_WORD else 0)
+    assert utterance['timing_origin'] == (TimingOrigin.CLOUD_WORD_DERIVED.value
+                                         if origin is TimingOrigin.CLOUD_WORD else origin.value)
     assert verify_bundle(directory) == ()
 
 
@@ -127,6 +132,34 @@ def test_qualified_word_midpoints_use_source_clock_and_overlap_ownership():
     assert [word.text for word in words] == ['left', 'boundary', 'right']
     assert [word.start for word in words] == pytest.approx([1, 1.8, 2.8])
     assert all(word.timing_origin is TimingOrigin.CLOUD_WORD for word in words)
+    assert all(utterance.timing_origin is TimingOrigin.CLOUD_WORD_DERIVED for utterance in result.utterances)
+
+
+@pytest.mark.parametrize('with_segments', [False, True])
+def test_provider_segment_intervals_are_distinct_from_projected_cloud_word_bounds(with_segments):
+    plan, speech_map = fixture()
+    chunk = plan.chunks[0]
+    raw = response('word-timing')
+    if with_segments:
+        raw['segments'][0].update(start=0, end=1)
+    else:
+        raw.pop('segments')
+    grains = ('segment', 'word') if with_segments else ('word',)
+    native, timing = normalize(qualified(grains), raw, chunk)
+    assert timing.status == 'accepted'
+    assert native[0]['segment_timing_origin'] == (TimingOrigin.CLOUD_SEGMENT.value if with_segments
+                                                 else TimingOrigin.CLOUD_WORD_DERIVED.value)
+    if with_segments:
+        assert (native[0]['start'], native[0]['end']) == (0, 1)
+    else:
+        assert 'start' not in native[0] and 'end' not in native[0]
+    result = projection(plan, speech_map, [start(chunk),
+        {'record':'segment', 'chunk':{'id':chunk.id}, 'native':native[0]}, end(chunk)])
+    utterance = result.utterances[0]
+    assert utterance.timing_origin is TimingOrigin.CLOUD_WORD_DERIVED
+    assert (utterance.start, utterance.end) == (5.1, 5.9)
+    assert utterance.start == utterance.words[0].start and utterance.end == utterance.words[-1].end
+    assert all(word.timing_origin is TimingOrigin.CLOUD_WORD for word in utterance.words)
 
 
 def test_segment_only_cloud_overlap_is_retained_and_flagged():

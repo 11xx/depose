@@ -101,7 +101,8 @@ def normalize(candidate, raw, chunk):
             output = [{"text": raw["text"], "words": words, "word_joiner": " "}]
         for native in output:
             native["word_timing_origin"] = TimingOrigin.CLOUD_WORD.value
-            native["segment_timing_origin"] = TimingOrigin.CLOUD_SEGMENT.value
+            native["segment_timing_origin"] = (TimingOrigin.CLOUD_SEGMENT if segments
+                                               else TimingOrigin.CLOUD_WORD_DERIVED).value
         basis = TimingOrigin.CLOUD_WORD if "word" in qualification.granularities else TimingOrigin.CLOUD_SEGMENT
         return output, replace(observed, status="accepted", basis=basis)
     except _TimingInvalid as exc:

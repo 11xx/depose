@@ -449,8 +449,13 @@ further dispatch; provider-reported charges can exceed the listed estimate.
 Actual cost sums provider reports across dispatched routes and stays unknown
 when any dispatched request has no report.
 
-Qualified OpenRouter words use `native-cloud-word`; segment-only responses use
-`cloud-segment`. OpenAI direct timestamps keep `engine` timing. Each unit lifts
+Qualified OpenRouter words use `native-cloud-word`. Normalized segments use
+`cloud-segment` when the provider supplied segment intervals, and
+`cloud-word-derived` when only word intervals establish their bounds. Projected
+utterances with owned cloud words use `cloud-word-derived` and take the first
+owned word's start and last owned word's end; individual words retain their
+native origin. Segment-only projections retain `cloud-segment` and the provider's
+interval. OpenAI direct timestamps keep `engine` timing. Each unit lifts
 through the plan's reference clock exactly once. Word midpoints belong to
 half-open cores; segment-only overlap is retained with an `unresolved-overlap`
 review flag. Responses without accepted native timing use `chunk-only`. Empty output is a
