@@ -105,6 +105,19 @@ def test_unnamed_manifest_is_listed_by_digest(policy, tmp_path):
     assert row["languages"] is None
 
 
+def test_worker_drift_refuses_listing_and_launch(policy, tmp_path, monkeypatch):
+    from ai_transcribe.local.assets import LocalError
+    from ai_transcribe.local.launch import launch_worker
+
+    model = install_assets(policy, tmp_path)
+    monkeypatch.setattr("ai_transcribe.local.runtime._worker_digest", lambda: "b" * 64)
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **kw: pytest.fail("stale worker started"))
+    assert rows(policy)["local:faster-whisper:cuda:large-v3"]["reasons"] == ["engine-not-installed"]
+    with pytest.raises(LocalError, match="packaged worker"):
+        launch_worker(tmp_path / "request.json", tmp_path / "output.jsonl", profile="cuda",
+                      model_digest=model["manifest_digest"], compute_type="float16", paths=policy.paths)
+
+
 def test_cloud_credentials_policy_and_input_checks_stay_independent(policy):
     denied = replace(policy, credentials={}, offline=True, allow_cloud=False)
     cloud = rows(denied, ProviderQuery(600, input_kind="image"))["openai:gpt-transcribe"]

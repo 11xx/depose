@@ -205,6 +205,21 @@ def test_failed_repair_retains_prior_assets(paths):
     assert Path(installed["python"]).read_bytes() == b"corrupt executable"
 
 
+def test_packaged_worker_drift_refuses_assets_and_reinstall_repairs(paths, monkeypatch):
+    installed = install_runtime("cpu", paths=paths, installer=fake_installer)
+    model = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
+    monkeypatch.setattr("ai_transcribe.local.runtime._worker_digest", lambda: "b" * 64)
+    with pytest.raises(LocalError, match="packaged worker") as error:
+        preflight("cpu", model["manifest_digest"], paths=paths)
+    assert error.value.code == "engine-not-installed"
+    assert "local install" in error.value.recovery
+    assert not runtime_status(paths)[0]["verified"]
+    repaired = install_runtime("cpu", paths=paths, installer=fake_installer)
+    assert repaired["path"] == installed["path"]
+    assert repaired["record"]["worker_digest"] == "b" * 64
+    assert preflight("cpu", model["manifest_digest"], paths=paths).runtime == repaired
+
+
 def test_lock_hash_mismatch_never_calls_installer(paths, tmp_path):
     from ai_transcribe.local.runtime import LOCKS
     import shutil

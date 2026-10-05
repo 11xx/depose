@@ -131,9 +131,7 @@ def install_runtime(profile: str, *, paths: LocalPaths | None = None,
             backup = None
             if root.exists():
                 try:
-                    installed = verify_runtime(profile, paths=paths, locks=locks)
-                    if installed["record"]["worker_digest"] == _worker_digest():
-                        return installed
+                    return verify_runtime(profile, paths=paths, locks=locks)
                 except LocalError:
                     pass
                 backup = Path(tempfile.mkdtemp(prefix=".replaced-", dir=parent))
@@ -174,6 +172,8 @@ def _verify_root(root: Path, lock: dict, lock_digest: str) -> dict:
         raise ValueError("runtime lock identity mismatch")
     if record["identity_digest"] != digest(identity):
         raise ValueError("runtime identity digest mismatch")
+    if record["worker_digest"] != _worker_digest():
+        raise ValueError("runtime worker differs from packaged worker")
     if record["python_version"] != lock["python"]["version"] or record["versions"] != lock["distributions"]:
         raise ValueError("runtime versions differ from lock")
     verify_files(root, record["files"], runtime=True)

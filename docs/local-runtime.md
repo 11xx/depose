@@ -91,6 +91,10 @@ record excluding `identity_digest`. Inventory entries contain `path`, `size`
 and `sha256`; contained runtime symlinks contain `path` and `target` instead.
 Workers disable bytecode writes. Extra files, missing files, changed
 hashes and symlinks escaping the runtime fail verification.
+The recorded worker digest must match the packaged worker source. A mismatch
+refuses status verification, provider eligibility and launch with
+`engine-not-installed`; `local install` rebuilds the runtime at the selected
+lock identity without requiring manual deletion.
 
 ## Models
 
