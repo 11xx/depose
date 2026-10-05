@@ -14,6 +14,7 @@ from .provider import ProviderPolicy, ProviderQuery, RouteObservation, _observe
 
 LOCAL_UNAVAILABILITY = (
     "engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed",
+    "local-resources-unavailable",
 )
 
 

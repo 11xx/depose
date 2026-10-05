@@ -146,6 +146,15 @@ each attempt owns a separate JSONL file.
 An optional `log_path` captures worker stdout and stderr in a fresh file. The
 provider retains this log separately from native output and keeps command stdout
 reserved for its JSON result envelope.
+The provider's explicit local selection accepts `--profile cuda|cpu` and
+`--compute-type float16|int8_float16|int8`. CUDA uses FLOAT16 by default, with
+INT8_FLOAT16 as a lower-memory recovery option; CPU uses INT8. Effective requests
+retain these choices before execution. A load allocation failure is
+`local-resources-unavailable`, preserving its native message and requested
+settings. Recovery uses a fresh provider submission; it does not resend the
+established job or modify verified assets. The CPU alternative is offered only
+when its owned runtime and the same model are verified.
+
 The runtime usage lease spans log setup, execution and interruption cleanup.
 The worker inherits the lease fd.
 

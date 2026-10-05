@@ -55,6 +55,9 @@ class EngineContext:
     price_ref: Reference
     runner: Runner
     budget: CloudBudget = field(default_factory=CloudBudget)
+    local_compute_type: str | None = None
+    available_local_profiles: tuple[str, ...] = ()
+    recovery_preset: str = "balanced"
 
 
 @dataclass(frozen=True)
@@ -80,5 +83,7 @@ class LocalEngine:
     def infer(self, route, context, fallback_reason):
         failure, evidence, rows, status = self.infer_worker(
             route, context.policy, self.worker, context.writer, context.work,
-            context.planned, context.prepared, context.route_ref, context.price_ref, fallback_reason)
+            context.planned, context.prepared, context.route_ref, context.price_ref, fallback_reason,
+            compute_type=context.local_compute_type, available_local_profiles=context.available_local_profiles,
+            recovery_preset=context.recovery_preset)
         return EngineResult(context.planned, evidence, rows, status, failure)

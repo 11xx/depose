@@ -530,3 +530,39 @@ def test_transport_refuses_uploads_that_require_subminimum_children(context, mon
     assert rejected["bytes"] > cap
     assert len((directory / rejected["audio"]["path"]).read_bytes()) == rejected["bytes"]
     assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("ceiling,expected", [(.2, Processing.SUCCEEDED), (0, Processing.UNAVAILABLE)])
+def test_oom_load_failure_is_a_cost_guarded_cloud_fallback(context, tmp_path, ceiling, expected):
+    from test_provider_list import install_assets
+    from test_provider_surface import load_failure_worker
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cuda")
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(200, b'{"text":"Example"}')
+    result = provide(replace(request, max_cost_usd=ceiling), store=store, policy=policy,
+                     runner=TransportTools(duration=60), worker=load_failure_worker("CUDA failed with error out of memory"),
+                     http_transport=transport)
+    assert result.status.processing is expected, result.to_dict()
+    assert len(calls) == (1 if ceiling else 0)
+    if ceiling:
+        reason = result.data["fallbacks"][0]["reason"]
+        assert reason["code"] == "local-resources-unavailable" and reason["message"] == "CUDA failed with error out of memory"
+        assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == "local-resources-unavailable"
+    else:
+        assert {ErrorCode.LOCAL_RESOURCES_UNAVAILABLE, ErrorCode.COST_CEILING_EXCEEDED} <= {p.code for p in result.problems}
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_oom_after_chunk_start_is_an_inference_failure_without_cloud_fallback(context, tmp_path):
+    from test_provider_list import install_assets
+    from test_provider_surface import load_failure_worker
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cuda")
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60),
+                     worker=load_failure_worker("CUDA failed with error out of memory", stage="infer", started=True),
+                     http_transport=lambda r: pytest.fail("inference failure activated fallback"))
+    assert result.status.processing is Processing.FAILED
+    assert not result.data["fallbacks"]

@@ -149,10 +149,11 @@ produces `route-exhausted` with the deterministic operations that remain.
 `initial` activates the first eligible local route or an explicit route.
 `local-unavailable` activates subsequent local routes and the first cloud
 candidate only when local execution is unavailable. Unavailability is absence
-of an installed engine, an unverified model, failed hardware/memory preflight,
-or inability to start the worker. These conditions are recorded as
-`engine-not-installed`, `model-not-verified`, `preflight-unavailable` and
-`worker-start-failed`; `cloud_fallback_allowed(reason)` accepts only that set.
+of an installed engine, an unverified model, failed hardware preflight,
+inability to start the worker, or insufficient resources during model load.
+These conditions are recorded as `engine-not-installed`, `model-not-verified`,
+`preflight-unavailable`, `worker-start-failed` and `local-resources-unavailable`;
+`cloud_fallback_allowed(reason)` accepts only that set.
 Subsequent cloud candidates use `cloud-route-unavailable` activation. Poor,
 empty, partial, cancelled or failed inference results never activate cloud
 fallback. A plan's cloud candidates are conditional options, not authorization
@@ -207,6 +208,11 @@ with JobStore("/path/to/job-store") as store:
 Each operation returns `ai-transcribe-provider/1`. A request accepts `source`,
 `bundle_dir`, optional `info_json`, either `engine` and `model` together or
 `preset`, `max_cost_usd` (0.20), `price_max_age_days` (90), and `offline` (false).
+Explicit faster-whisper requests also accept `profile` (`cuda` or `cpu`) and
+`compute_type`: CUDA supports `float16` and `int8_float16`; CPU supports `int8`.
+A compute override requires an explicit profile. Defaults are FLOAT16 on CUDA
+and INT8 on CPU. Unset profile/compute fields are omitted from persisted requests and their
+operation-key identity.
 Relative local paths are bound to absolute paths at submission. `provide(request,
 wait=True)` submits and runs synchronously. `wait=False` only submits; it does
 not start a background worker. Omitting `store` uses the default job directory.
@@ -237,17 +243,36 @@ OpenRouter routes execute through the cloud engine.
 Preset selection uses the resolver's local-first order. Explicit local engine
 and model selection chooses the first eligible profile for that model, retaining
 its manifest digest; it does not expand into a preset. Asset preflight is
-repeated before worker start. A load failure before chunk inference is
-`preflight-unavailable`; inability to start is `worker-start-failed`. Runtime
+repeated before worker start. Hardware or engine setup failures before chunk
+inference are `preflight-unavailable`; inability to start is `worker-start-failed`. Runtime
 usage-lock refusals before launch are `worker-start-failed`. Engine absence or
-model verification failure are the other fallback triggers. A
-started chunk's failed, partial, poor, empty or cancelled result cannot activate
+model verification failure are the other fallback triggers. Worker load
+allocation failures produce `local-resources-unavailable`, preserving the exact
+worker message and requested device/compute type in recovery arguments and
+inference evidence. CUDA out-of-memory errors, cuDNN/cuBLAS allocation failures,
+CTranslate2 allocation errors and `MemoryError` are resource failures. NVIDIA
+allocation statuses follow the [cuBLAS](https://docs.nvidia.com/cuda/archive/12.4.0/cublas/index.html#cublasstatus-t)
+and [cuDNN](https://docs.nvidia.com/deeplearning/cudnn/backend/v9.16.0/api/cudnn-adv-library.html)
+status definitions. Explicit asset-error codes take precedence; other preflight/load errors retain their
+actual messages with the existing codes. Observed device/compute type stays
+unknown when load never completes.
+
+Resource recovery offers `submit` with `request_changes` for CUDA
+`int8_float16`, the CPU profile when the same verified model/runtime is
+available, or a preset with the effective cloud ceiling and price-age policy.
+Cloud recovery is offered only when the current policy permits cloud.
+`manual` requests freeing GPU or system memory; it never stops applications.
+Retries require a new submission, operation key and bundle directory. The
+provider never automatically changes precision, and explicit local selection
+never expands into cloud routes. Resource failures before any chunk starts can
+activate the plan's remaining routes; cost checks still govern cloud dispatch.
+A started chunk's failed, partial, poor, empty or cancelled result cannot activate
 fallback. Observed transitions and their referenced cost estimates are retained
 in both the job and bundle. Costs and price age are configurable per request;
 unverifiable or excessive cloud estimates produce the corresponding typed
 refusal. Cloud requests follow the resolver's candidate order after local
-unavailability. Missing credentials or a 404 before any successful chunk can activate the next
-cloud candidate. A 4xx media rejection, 5xx error, successful-empty response,
+unavailability. Missing credentials or a 404 before any successful chunk can
+activate the next cloud candidate. A 4xx media rejection, 5xx error, successful-empty response,
 partial inference or indeterminate dispatch stops that transition. Explicit
 cloud selection executes only that route, subject to the same cost policy.
 Actual cost stays null when a dispatched request reports none.
@@ -264,6 +289,9 @@ ai-transcribe provide /path/to/media.webm --bundle-dir /path/to/bundle \
   --offline --json
 ai-transcribe provide 'https://example.invalid/media' --bundle-dir /path/to/bundle \
   --preset balanced --max-cost 0.20 --price-max-age-days 90 --json
+ai-transcribe provide /path/to/media.webm --bundle-dir /path/to/retry-bundle \
+  --engine faster-whisper --model large-v3 --profile cuda \
+  --compute-type int8_float16 --offline --json
 ai-transcribe jobs status JOB_ID --json
 ai-transcribe provider list --json
 ```

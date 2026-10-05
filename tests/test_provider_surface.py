@@ -556,3 +556,181 @@ def test_local_worker_receives_merged_tail_in_shared_plan(context, tmp_path):
     assert result.counts["utterances"] == 2 and result.counts["coverage"] == 0
     assert summary(Path(request.bundle_dir))["coverage"]["counts"]["classification-unknown"] == 0
     assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def load_failure_worker(message, *, error_type="RuntimeError", error_code=None, stage="load", started=False):
+    def worker(request_path, output_path, **options):
+        error = {"type": error_type, "message": message}
+        if error_code:
+            error["code"] = error_code
+        rows = [{"record": "start", "requested_device": options["profile"],
+                 "requested_compute_type": options["compute_type"]}]
+        if started:
+            chunk = json.loads(request_path.read_bytes())["chunks"][0]
+            rows.extend(({"record": "audio", "sample_rate": 16000},
+                {"record": "chunk-start", "chunk": {"id": chunk["id"]}, "bounds": chunk,
+                 "sample_start": round(chunk["input_start"] * 16000), "sample_end": round(chunk["input_end"] * 16000)}))
+        if stage == "load":
+            rows.append({"record": "load-failed", "error": error, "load_wall_seconds": .1})
+        rows.append({"record": "terminal", "status": "partial", "stage": stage, "error": error})
+        output_path.write_bytes(b"".join(json.dumps({"schema": "ai-transcribe-worker-output/1", **r}).encode() + b"\n" for r in rows))
+        return 3
+    return worker
+
+
+@pytest.mark.parametrize("message,error_type", [
+    ("CUDA failed with error out of memory", "RuntimeError"),
+    ("cuDNN error: CUDNN_STATUS_ALLOC_FAILED", "RuntimeError"),
+    ("cuBLAS error: CUBLAS_STATUS_ALLOC_FAILED", "RuntimeError"),
+    ("CUDA_ERROR_OUT_OF_MEMORY", "RuntimeError"),
+    ("cudaErrorMemoryAllocation", "RuntimeError"),
+    ("std::bad_alloc", "RuntimeError"),
+    ("CTranslate2 failed to allocate device memory", "RuntimeError"),
+    ("Unable to allocate array", "MemoryError"),
+])
+def test_load_resource_failure_preserves_cause_and_requested_settings(context, tmp_path, message, error_type):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cuda")
+    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
+                     worker=load_failure_worker(message, error_type=error_type))
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert not result.data["fallbacks"]
+    problem = next(p for p in result.problems if p.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE)
+    assert problem.message == message and problem.field == "worker.load"
+    assert all(r.arguments["requested_device"] == "cuda" and r.arguments["requested_compute_type"] == "float16"
+               for r in problem.recovery)
+    assert "local status" not in {r.operation for r in problem.recovery}
+    changes = [r.arguments["request_changes"] for r in problem.recovery if r.operation == "submit"]
+    assert any(c.get("compute_type") == "int8_float16" for c in changes)
+    assert not any(c.get("profile") == "cpu" for c in changes)
+    assert any(c.get("preset") == "balanced" and c["max_cost_usd"] == .2 for c in changes)
+    action = "free system memory" if error_type == "MemoryError" else "free GPU memory"
+    assert any(r.operation == "manual" and r.arguments["action"] == action for r in problem.recovery)
+    directory = Path(request.bundle_dir)
+    inference = next(r for r in records(directory) if r.kind == "inference")
+    assert inference.data["load_error"]["message"] == message
+    assert inference.options == {"requested_device": "cuda", "requested_compute_type": "float16"}
+    assert inference.data["problem"] == problem.to_dict()
+    assert summary(directory)["inference"]["device"] is None
+    assert summary(directory)["inference"]["compute_type"] is None
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("code,message", [("model-not-verified", "Model manifest could not be verified"),
+    ("engine-not-installed", "Engine installation missing"),
+    ("model-not-verified", "Manifest check failed: cannot allocate memory"),
+    (None, "CUDA driver library not found")])
+def test_load_failures_keep_asset_codes_and_other_causes(context, tmp_path, code, message):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cuda")
+    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
+                     worker=load_failure_worker(message, error_code=code))
+    assert result.status.processing is Processing.UNAVAILABLE
+    problem = result.problems[0]
+    assert problem.code is ErrorCode(code) if code else problem.code is ErrorCode.PREFLIGHT_UNAVAILABLE
+    assert problem.message == message
+
+
+@pytest.mark.parametrize("target", ["cuda", "cpu"])
+def test_resource_recoveries_are_executable_new_submissions(context, tmp_path, target):
+    from test_provider_list import fake_installer
+    request, policy, store = context
+    model = install_assets(policy, tmp_path, profile="cuda")
+    install_runtime("cpu", paths=policy.paths, installer=fake_installer)
+    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
+                     worker=load_failure_worker("CUDA failed with error out of memory"))
+    problem = result.problems[0]
+    recovery = next(r for r in problem.recovery if r.operation == "submit" and r.arguments["request_changes"].get("profile") == target)
+    assert recovery.arguments["bundle_dir"] == "fresh" and recovery.arguments["operation_key"] == "mint"
+    changed = replace(request, **recovery.arguments["request_changes"], bundle_dir=str(tmp_path / "retry-bundle"))
+    calls = []
+    def worker(*args, **options):
+        calls.append(options)
+        return fake_worker(*args, **options)
+    recovered = provide(changed, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker)
+    assert recovered.status.processing is Processing.SUCCEEDED, recovered.to_dict()
+    assert recovered.job_id != result.job_id
+    assert calls[0]["profile"] == target
+    assert calls[0]["compute_type"] == ("int8_float16" if target == "cuda" else "int8")
+    assert calls[0]["model_digest"] == model["manifest_digest"]
+    assert verify_bundle(Path(changed.bundle_dir)) == ()
+
+
+def test_new_local_options_preserve_existing_submission_receipts(context):
+    request, _, store = context
+    legacy = request.to_dict()
+    assert "profile" not in legacy and "compute_type" not in legacy
+    receipt = store.submit(legacy, operation_key="legacy-receipt")
+    assert submit(request, store=store, operation_key="legacy-receipt").receipt == receipt
+
+
+@pytest.mark.parametrize("changes", [{"profile":"cuda"},
+    {"engine":"faster-whisper", "model":"large-v3", "profile":"cpu", "compute_type":"float16"},
+    {"engine":"faster-whisper", "model":"large-v3", "compute_type":"int8_float16"},
+    {"engine":"openrouter", "model":"microsoft/mai-transcribe-2", "profile":"cuda"}])
+def test_invalid_profile_compute_selections_are_typed(context, changes):
+    request, _, store = context
+    with pytest.raises(ProviderFailure) as error:
+        submit({**request.to_dict(), **changes}, store=store)
+    assert error.value.problem.code is ErrorCode.INVALID_REQUEST
+
+
+def test_provider_cli_accepts_local_resource_recovery_options(monkeypatch, capsys):
+    from ai_transcribe import provider_cli
+    from ai_transcribe.domain import ProviderEnvelope, Status
+    calls = []
+    def fake_provide(request, **options):
+        calls.append(request)
+        return ProviderEnvelope("provide", status=Status(Processing.SUCCEEDED))
+    monkeypatch.setattr(provider_cli, "provide", fake_provide)
+    assert provider_cli.main(["provide", "example.wav", "--bundle-dir", "example-bundle", "--engine", "faster-whisper",
+                              "--model", "large-v3", "--profile", "cuda", "--compute-type", "int8_float16", "--json"]) == 0
+    assert calls[0].profile == "cuda" and calls[0].compute_type == "int8_float16"
+    assert json.loads(capsys.readouterr().out)["operation"] == "provide"
+
+
+@pytest.mark.parametrize("offline,allow_cloud", [(True, True), (False, False)])
+def test_resource_failure_respects_cloud_recovery_policy(context, tmp_path, offline, allow_cloud):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cuda")
+    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda",
+                      compute_type="int8_float16", offline=offline)
+    result = provide(request, store=store, policy=replace(policy, allow_cloud=allow_cloud),
+                     runner=FakeTools(duration=60), worker=load_failure_worker("CUDA failed with error out of memory"))
+    problem = result.problems[0]
+    assert problem.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
+    assert all(r.arguments["requested_compute_type"] == "int8_float16" for r in problem.recovery)
+    assert not any(r.operation == "submit" for r in problem.recovery)
+    assert problem.recovery[0].operation == "manual"
+
+
+def test_cpu_resource_failure_requests_system_memory_recovery(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    request = replace(request, engine="faster-whisper", model="large-v3", profile="cpu", offline=True)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
+                     worker=load_failure_worker("Unable to allocate array", error_type="MemoryError"))
+    problem = result.problems[0]
+    assert problem.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
+    assert problem.recovery[0].arguments["action"] == "free system memory"
+    assert problem.recovery[0].arguments["requested_device"] == "cpu"
+    assert problem.recovery[0].arguments["requested_compute_type"] == "int8"
+
+
+def test_native_load_error_takes_precedence_over_generic_terminal_message(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cuda")
+    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda")
+    raw_worker = load_failure_worker("CUDA failed with error out of memory")
+    def worker(request_path, output_path, **options):
+        code = raw_worker(request_path, output_path, **options)
+        rows = [json.loads(line) for line in output_path.read_bytes().splitlines()]
+        rows[-1]["error"] = {"message":"Model load failed"}
+        output_path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
+        return code
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker)
+    assert result.problems[0].code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
+    assert result.problems[0].message == "CUDA failed with error out of memory"

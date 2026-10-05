@@ -58,6 +58,8 @@ def main(argv):
     selection.add_argument("--engine")
     selection.add_argument("--preset")
     execution.add_argument("--model")
+    execution.add_argument("--profile", choices=("cpu", "cuda"))
+    execution.add_argument("--compute-type", choices=("int8", "float16", "int8_float16"))
     execution.add_argument("--max-cost", type=float, default=.20)
     execution.add_argument("--price-max-age-days", type=int, default=90)
     execution.add_argument("--offline", action="store_true")
@@ -74,7 +76,8 @@ def main(argv):
             result = job_status(args.job)
         else:
             result = provide(ProvideRequest(args.source, args.bundle_dir, args.info_json, args.engine,
-                args.model, args.preset, args.max_cost, args.price_max_age_days, args.offline),
+                args.model, args.preset, args.max_cost, args.price_max_age_days, args.offline,
+                profile=args.profile, compute_type=args.compute_type),
                 operation_key=args.operation_key)
     except ProviderFailure as exc:
         result = ProviderEnvelope(argv[0], status=Status(Processing.FAILED), problems=(exc.problem,))

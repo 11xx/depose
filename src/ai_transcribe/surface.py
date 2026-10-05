@@ -18,6 +18,7 @@ from .engines import CloudBudget, EngineContext, LocalEngine
 from .jobs import AttemptOutcome, JobStore
 from .local.assets import LocalError, LocalPaths, canonical_bytes
 from .local.launch import launch_worker
+from .local.failures import COMPUTE_TYPES, load_problem
 from .local.models import resolve_model
 from .local.preflight import preflight
 from .prepare import prepare_audio
@@ -40,6 +41,15 @@ class ProvideRequest(Wire):
     max_cost_usd: float = 0.20
     price_max_age_days: int = 90
     offline: bool = False
+    profile: str | None = None
+    compute_type: str | None = None
+
+    def to_dict(self):
+        value = super().to_dict()
+        for key in ("profile", "compute_type"):
+            if value[key] is None:
+                del value[key]
+        return value
 
     def __post_init__(self):
         if not self.source or not self.bundle_dir:
@@ -55,6 +65,13 @@ class ProvideRequest(Wire):
             if self.engine != "faster-whisper" and not any(row.backend == self.engine and row.model == self.model
                                                          for row in catalog.cloud_candidates()):
                 raise ValueError("unknown cloud transcription model")
+        if self.profile is not None or self.compute_type is not None:
+            if self.engine != "faster-whisper":
+                raise ValueError("profile and compute type require an explicit local engine and model")
+            if self.profile not in COMPUTE_TYPES:
+                raise ValueError("compute type requires an explicit cpu or cuda profile")
+            if self.compute_type is not None and self.compute_type not in COMPUTE_TYPES[self.profile]:
+                raise ValueError("compute type is unsupported for the selected profile")
         if self.offline and urlparse(self.source).scheme in ("http", "https"):
             raise ValueError("offline acquisition requires a local source")
         if self.info_json and urlparse(self.source).scheme in ("http", "https"):
@@ -194,6 +211,8 @@ def _selection(request, query, policy):
         matches = [r for r in routes if r.backend == "local" and r.model_digest == model]
     if not matches:
         raise invalid("model", "Local model is absent from provider observations")
+    if request.profile is not None:
+        matches = [r for r in matches if r.profile == request.profile]
     route = next((r for r in matches if r.eligible), matches[0])
     return PlanRequest(query, route=route.id)
 
@@ -281,7 +300,12 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             engine = {"local": LocalEngine(_infer, worker), "openai": OpenAIEngine(transport),
                       "openrouter": OpenRouterEngine(transport)}[route.backend]
             context = EngineContext(policy, store, attempt, authority, writer, work, shared_planned, prepared,
-                                    route_ref, price_refs[route.id], runner, cloud_budget)
+                                    route_ref, price_refs[route.id], runner, cloud_budget,
+                                    local_compute_type=request.compute_type,
+                                    available_local_profiles=tuple(dict.fromkeys(r.profile for r in
+                                        (*[s.route for s in route_plan.routes], *[s.route for s in route_plan.skipped])
+                                        if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
+                                    recovery_preset=request.preset or "balanced")
             result = engine.infer(route, context, local_failure)
             failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status
             planned = result.planned
@@ -343,7 +367,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     return AttemptOutcome(manifest.status, (Reference("manifest.json"),), tuple(problems))
 
 
-def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason):
+def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason, *,
+           compute_type=None, available_local_profiles=(), recovery_preset="balanced"):
+    compute_type = compute_type or COMPUTE_TYPES[route.profile][0]
     worker_output = work / f"worker-{OpaqueId.mint(IdKind.RECORD)}.jsonl"
     request_path = work / "request.json"
     worker_request = planned.worker_request(prepared)
@@ -358,18 +384,24 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     rows = ()
     worker_status = Processing.FAILED
     code = None
+    load_error = None
     try:
         assets = preflight(route.profile, route.model_digest, paths=policy.paths)
         for role, value in (("model-manifest", assets.model["manifest"]), ("runtime-identity", assets.runtime["record"])):
             refs.append(published(writer.add_bytes(canonical_bytes(value), extension="json", role=role), role))
         options = {"log_path": worker_log} if worker is launch_worker else {}
         code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
-                      compute_type="int8" if route.profile == "cpu" else "float16", paths=policy.paths, **options)
+                      compute_type=compute_type, paths=policy.paths, **options)
     except LocalError as exc:
         reason = exc.code if cloud_fallback_allowed(exc.code) else "worker-start-failed"
         if exc.detail.startswith("worker cannot start"):
             reason = "worker-start-failed"
-        failure = _unavailable(reason, exc.detail, route.id)
+        if reason == "local-resources-unavailable":
+            load_error = {"code": reason, "message": exc.detail}
+            failure = load_problem(load_error, route, compute_type, policy,
+                                   cpu_available="cpu" in available_local_profiles, preset=recovery_preset)
+        else:
+            failure = _unavailable(reason, exc.detail, route.id)
     except OSError:
         if not worker_output.exists():
             failure = _unavailable("worker-start-failed", "Local worker could not start", route.id)
@@ -388,21 +420,26 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         if complete == {chunk.id for chunk in planned.plan.chunks}:
             worker_status = Processing.SUCCEEDED
     elif terminal and terminal["stage"] in ("preflight", "load"):
-        error_code = (terminal.get("error") or {}).get("code")
-        reason = error_code if error_code in ("model-not-verified", "engine-not-installed") else "preflight-unavailable"
-        failure = _unavailable(reason, "Local worker could not load verified assets", route.id)
+        load_failed = next((row for row in reversed(rows) if row["record"] == "load-failed"), {})
+        terminal_error = terminal.get("error") or {}
+        load_error = terminal_error if terminal_error.get("code") in ("model-not-verified", "engine-not-installed") else (
+            load_failed.get("error") or terminal_error)
+        failure = load_problem(load_error, route, compute_type, policy,
+                               cpu_available="cpu" in available_local_profiles, preset=recovery_preset)
     elif not rows and worker_status is not Processing.CANCELLED and failure is None:
         failure = _unavailable("worker-start-failed", "Local worker produced no start evidence", route.id)
     if any(row["record"] == "chunk-start" for row in rows):
         failure = None
     loaded = next((row for row in rows if row["record"] == "loaded"), {})
     language = next((row["native"].get("language") for row in rows if row["record"] == "chunk-info"), None)
-    evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER, {},
+    evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
+        {"requested_device": route.profile, "requested_compute_type": compute_type},
         Status(Processing.UNAVAILABLE if failure else worker_status), tuple(refs),
         {"engine": route.engine, "engine_version": loaded.get("versions", {}).get("faster-whisper"),
          "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,
          "model_manifest_digest": route.model_digest, "device": loaded.get("device"),
          "compute_type": loaded.get("compute_type"), "decoding": worker_request.decoding,
+         "load_error": load_error, "problem": failure.to_dict() if failure else None,
          "language": language, "route_kind": "local", "fallback_reason": fallback_reason.code.value if fallback_reason else None,
          "estimated_cost_usd": route.cost.estimated_usd, "actual_cost_usd": 0.0,
          "started_at": started_at, "finished_at": time.time()},

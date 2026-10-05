@@ -87,7 +87,7 @@ def test_stale_prices_and_missing_credentials_cannot_be_cloud_fallbacks(policy):
         assert response.problems[0].remaining_capabilities
 
 
-@pytest.mark.parametrize("reason", ["engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed"])
+@pytest.mark.parametrize("reason", ["engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed", "local-resources-unavailable"])
 def test_local_unavailability_is_a_cloud_fallback_trigger(reason):
     assert cloud_fallback_allowed(reason)
 
@@ -109,6 +109,7 @@ def test_plan_retains_stable_snapshot_and_selection_evidence(policy):
     assert first.policy["max_cost_usd"] == 0.20
     assert first.cloud_fallback_triggers == (
         "engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed",
+        "local-resources-unavailable",
     )
 
 

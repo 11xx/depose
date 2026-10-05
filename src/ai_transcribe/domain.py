@@ -253,6 +253,7 @@ class ErrorCode(str, Enum):
     ENGINE_NOT_INSTALLED = "engine-not-installed"
     MODEL_NOT_VERIFIED = "model-not-verified"
     PREFLIGHT_UNAVAILABLE = "preflight-unavailable"
+    LOCAL_RESOURCES_UNAVAILABLE = "local-resources-unavailable"
     WORKER_START_FAILED = "worker-start-failed"
     INVALID_REQUEST = "invalid-request"
     AUTHORITY_MISSING = "authority-missing"
@@ -296,6 +297,7 @@ class Problem(Wire):
             ErrorCode.ENGINE_NOT_INSTALLED: ("local install",),
             ErrorCode.MODEL_NOT_VERIFIED: ("models verify",),
             ErrorCode.PREFLIGHT_UNAVAILABLE: ("local status",),
+            ErrorCode.LOCAL_RESOURCES_UNAVAILABLE: ("submit", "manual"),
             ErrorCode.WORKER_START_FAILED: ("local install",),
             ErrorCode.INVALID_REQUEST: ("submit",),
             ErrorCode.AUTHORITY_MISSING: ("authority open",),
