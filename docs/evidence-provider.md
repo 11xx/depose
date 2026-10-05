@@ -116,6 +116,54 @@ credential store locally may supply `credentials={"openai": True}` (or the
 OpenRouter equivalent); this is a presence observation, not dispatch authority.
 The CLI's full credential resolver remains separate.
 
+## Route plans
+
+```python
+from ai_transcribe.provider import ProviderPolicy, ProviderQuery
+from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
+
+envelope = resolve_plan(
+    PlanRequest(ProviderQuery(duration_seconds=600), preset="balanced"),
+    ProviderPolicy(price_max_age_days=30),
+)
+plan = RoutePlan.from_dict(envelope.data)
+```
+
+`resolve_plan` returns an `ai-transcribe-provider/1` envelope with a deterministic
+`RoutePlan` in `data`. The plan retains the effective request and policy, catalog
+snapshot digest, observation scope digest, ordered eligible routes, each route's
+activation and rationale, and every skipped route's selection and eligibility
+reasons. It performs the same local observations as listing and dispatches
+nothing. Qualification remains `unqualified`; eligibility does not promote it.
+
+A preset request places eligible local models first, in catalog model order
+and then CUDA/CPU profile order, followed by other retained local manifests in
+digest order. Cloud candidates follow the preset's declared order, filtered by
+credentials, input, data policy and the per-job price ceiling. A request with
+neither selector uses `balanced`. An explicit request uses the full
+route ID returned by listing, such as `local:faster-whisper:cuda:large-v3` or
+`openai:gpt-transcribe`, and includes only that route; it does not expand into
+a preset. Unknown selections produce `invalid-request`; an empty eligible plan
+produces `route-exhausted` with the deterministic operations that remain.
+
+`initial` activates the first eligible local route or an explicit route.
+`local-unavailable` activates subsequent local routes and the first cloud
+candidate only when local execution is unavailable. Unavailability is absence
+of an installed engine, an unverified model, failed hardware/memory preflight,
+or inability to start the worker. These conditions are recorded as
+`engine-not-installed`, `model-not-verified`, `preflight-unavailable` and
+`worker-start-failed`; `cloud_fallback_allowed(reason)` accepts only that set.
+Subsequent cloud candidates use `cloud-route-unavailable` activation. Poor,
+empty, partial, cancelled or failed inference results never activate cloud
+fallback. A plan's cloud candidates are conditional options, not authorization
+to retry successful-empty output or to send another indeterminate attempt.
+
+An executor retains the chosen manifest/runtime identities and rechecks
+availability and price before dispatch. It records the actual unavailability
+reason, destination and cost estimate in the job and bundle. Price evidence
+and the catalog snapshot must be retained as evidence when executing a plan;
+the listing's metadata and digest alone are not bundle closure artifacts.
+
 ## Status and recovery
 
 Status fields stay independent:

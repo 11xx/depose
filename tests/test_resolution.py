@@ -1,0 +1,147 @@
+from dataclasses import replace
+
+import pytest
+
+from ai_transcribe import catalog
+from ai_transcribe.domain import ErrorCode, ProviderEnvelope, Sha256, json_bytes
+from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
+from ai_transcribe.resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan
+from test_provider_list import install_assets, policy
+
+
+def plan(policy, *, query=None, preset=None, route=None):
+    response = resolve_plan(PlanRequest(query or ProviderQuery(600), preset=preset, route=route), policy)
+    return response, RoutePlan.from_dict(response.data)
+
+
+def test_local_first_then_eligible_preset_order(policy, tmp_path):
+    model = install_assets(policy, tmp_path)
+    response, resolved = plan(policy)
+    assert response.schema == "ai-transcribe-provider/1"
+    assert ProviderEnvelope.from_bytes(response.to_bytes()) == response
+    assert resolved.request.preset == "balanced"
+    assert [entry.route.id for entry in resolved.routes] == [
+        "local:faster-whisper:cuda:large-v3",
+        "openrouter:microsoft/mai-transcribe-2",
+        "openrouter:mistralai/voxtral-mini-transcribe",
+        "openai:gpt-transcribe",
+        "openai:gpt-4o-mini-transcribe-2025-12-15",
+        "openai:gpt-4o-transcribe",
+    ]
+    assert resolved.routes[0].activation == "initial"
+    assert resolved.routes[0].route.model_digest == model["manifest_digest"]
+    assert resolved.routes[1].activation == "local-unavailable"
+    assert all(entry.activation == "cloud-route-unavailable" for entry in resolved.routes[2:])
+    assert all(entry.rationale for entry in resolved.routes)
+
+
+def test_unavailable_local_and_expensive_cloud_candidates_are_skipped(policy):
+    response, resolved = plan(policy, query=ProviderQuery(3600), preset="best")
+    assert [entry.route.id for entry in resolved.routes] == [
+        "openrouter:microsoft/mai-transcribe-2", "openrouter:mistralai/voxtral-mini-transcribe",
+        "openai:gpt-4o-mini-transcribe-2025-12-15",
+    ]
+    assert resolved.routes[0].activation == "local-unavailable"
+    skipped = {entry.route.id: entry for entry in resolved.skipped}
+    assert skipped["local:faster-whisper:cuda:large-v3"].eligibility_reasons == (
+        "engine-not-installed", "model-not-verified",
+    )
+    assert skipped["openai:gpt-transcribe"].reason == "ineligible"
+    assert skipped["openai:gpt-transcribe"].eligibility_reasons == ("cost-ceiling-exceeded",)
+    assert skipped["openrouter:fish-audio/transcribe-1-pro"].reason == "outside-preset"
+    listed = provider_list(ProviderQuery(3600), policy, bounds=ProviderBounds(100))
+    assert response.counts["selected"] + response.counts["skipped"] == listed.counts["total"]
+
+
+def test_explicit_selection_does_not_expand_to_local_or_other_cloud_routes(policy, tmp_path):
+    install_assets(policy, tmp_path)
+    _, resolved = plan(policy, route="openai:gpt-transcribe")
+    assert [entry.route.id for entry in resolved.routes] == ["openai:gpt-transcribe"]
+    assert resolved.routes[0].activation == "initial"
+    assert all(entry.reason == "not-requested" for entry in resolved.skipped)
+    _, local = plan(policy, route="local:faster-whisper:cuda:large-v3")
+    assert len(local.routes) == 1 and local.routes[0].route.backend == "local"
+
+
+def test_explicit_unavailable_or_unverifiable_route_has_no_substitution(policy):
+    response, resolved = plan(policy, route="openai:gpt-4o-transcribe-diarize")
+    assert not resolved.routes
+    assert response.problems[0].code is ErrorCode.ROUTE_EXHAUSTED
+    skipped = next(entry for entry in resolved.skipped if entry.route.id == resolved.request.route)
+    assert skipped.reason == "ineligible" and skipped.eligibility_reasons == ("cost-unverifiable",)
+    response, resolved = plan(policy, route="local:faster-whisper:cuda:large-v3")
+    assert not resolved.routes and response.problems[0].recovery[0].operation == "provider list"
+
+
+def test_offline_policy_keeps_eligible_local_only(policy, tmp_path):
+    install_assets(policy, tmp_path)
+    _, resolved = plan(replace(policy, offline=True))
+    assert [entry.route.id for entry in resolved.routes] == ["local:faster-whisper:cuda:large-v3"]
+    assert all("offline-mode" in entry.eligibility_reasons for entry in resolved.skipped if entry.route.backend != "local")
+
+
+def test_stale_prices_and_missing_credentials_cannot_be_cloud_fallbacks(policy):
+    for denied in (replace(policy, as_of="2026-12-01"), replace(policy, credentials={})):
+        response, resolved = plan(denied)
+        assert not resolved.routes and response.problems[0].code is ErrorCode.ROUTE_EXHAUSTED
+        assert response.problems[0].remaining_capabilities
+
+
+@pytest.mark.parametrize("reason", ["engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed"])
+def test_local_unavailability_is_a_cloud_fallback_trigger(reason):
+    assert cloud_fallback_allowed(reason)
+
+
+@pytest.mark.parametrize("reason", ["successful-empty", "poor-result", "low-confidence", "failed", "partial", "cancelled", "cost-ceiling-exceeded"])
+def test_result_quality_or_execution_outcome_is_never_a_cloud_fallback_trigger(reason):
+    assert not cloud_fallback_allowed(reason)
+
+
+def test_plan_retains_stable_snapshot_and_selection_evidence(policy):
+    _, first = plan(policy)
+    _, replay = plan(policy)
+    assert first.to_bytes() == replay.to_bytes()
+    assert first.catalog_sha256 == catalog.catalog_digest()
+    assert first.catalog_sha256 == Sha256.of(json_bytes(catalog.catalog_snapshot()))
+    _, longer = plan(policy, query=ProviderQuery(601))
+    assert longer.catalog_sha256 == first.catalog_sha256
+    assert longer.scope_sha256 != first.scope_sha256
+    assert first.policy["max_cost_usd"] == 0.20
+    assert first.cloud_fallback_triggers == (
+        "engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed",
+    )
+
+
+def test_plan_snapshot_changes_with_catalog_and_order(policy, monkeypatch):
+    _, before = plan(policy)
+    monkeypatch.setattr(catalog, "LOCAL_CANDIDATES", catalog.LOCAL_CANDIDATES[::-1])
+    _, after = plan(policy)
+    assert before.catalog_sha256 != after.catalog_sha256
+    balanced = catalog.PRESETS["balanced"]
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
+                       "balanced": replace(balanced, candidates=balanced.candidates[::-1])})
+    _, reordered = plan(policy)
+    assert reordered.catalog_sha256 != after.catalog_sha256
+    assert [entry.route.id for entry in reordered.routes] == [entry.route.id for entry in after.routes][::-1]
+
+
+def test_plan_has_no_http_or_worker_dispatch(policy, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("external operation attempted")
+
+    monkeypatch.setattr("httpx.Client", forbidden)
+    monkeypatch.setattr("httpx.AsyncClient", forbidden)
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("subprocess.run", forbidden)
+    response, resolved = plan(policy)
+    assert response.data and resolved.routes
+
+
+def test_unknown_selections_and_conflicting_request_are_refused(policy):
+    for request in (PlanRequest(ProviderQuery(600), preset="absent"),
+                    PlanRequest(ProviderQuery(600), route="openai:absent")):
+        response = resolve_plan(request, policy)
+        assert response.problems[0].code is ErrorCode.INVALID_REQUEST
+        assert response.problems[0].recovery[0].operation == "plan resolve"
+    with pytest.raises(ValueError):
+        PlanRequest(ProviderQuery(600), preset="balanced", route="openai:gpt-transcribe")
