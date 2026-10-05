@@ -20,11 +20,12 @@ def main(argv):
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--projection", required=True)
     parser.add_argument("--format", choices=FORMATS, required=True)
+    parser.add_argument("--compare", action="append", default=[], help="Additional projection ID for diff-md")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--json", action="store_true")
     try:
         args = parser.parse_args(argv)
-        result = convert(args.bundle, projection=args.projection, format=args.format, output=args.output)
+        result = convert(args.bundle, projection=args.projection, format=args.format, output=args.output, comparisons=tuple(args.compare))
     except ProviderFailure as exc:
         if "--json" in argv:
             envelope = ProviderEnvelope("convert", status=Status(Processing.FAILED), problems=(exc.problem,))

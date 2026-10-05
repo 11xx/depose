@@ -16,7 +16,7 @@ from .domain import (Artifact, Coverage, CoverageState, ErrorCode, EvidenceManif
     TimingOrigin, Utterance, Wire, json_bytes)
 from .evidence import _projection, _verify
 
-FORMATS = ("md", "vtt", "srt", "segments-jsonl")
+FORMATS = ("md", "vtt", "srt", "segments-jsonl", "diff-md")
 CONVERSION_SCHEMA = "ai-transcribe-conversion/1"
 
 
@@ -56,6 +56,13 @@ class ConversionDescriptor(Wire):
     mappings: tuple[OutputMapping, ...]
     schema: Literal["ai-transcribe-conversion/1"] = CONVERSION_SCHEMA
     normalizations: tuple[str, ...] = ()
+    comparisons: tuple[ConversionSource, ...] = ()
+
+    def to_dict(self):
+        value = super().to_dict()
+        if not self.comparisons:
+            del value["comparisons"]
+        return value
 
     def __post_init__(self):
         if self.schema != CONVERSION_SCHEMA:
@@ -379,7 +386,7 @@ def _publish(bundle, output, body, descriptor):
 
 
 def convert(bundle: Path, *, projection: str | OpaqueId, format: str,
-            output: Path) -> ConversionDescriptor:
+            output: Path, comparisons: tuple[str | OpaqueId, ...] = ()) -> ConversionDescriptor:
     """Verify closure, convert one projection, and publish output plus descriptor."""
     source, header, rows = _load(bundle, projection)
     try:
@@ -388,7 +395,13 @@ def convert(bundle: Path, *, projection: str | OpaqueId, format: str,
         raise _request_error("output", "Expected a regular-file output path") from exc
     if output.name in ("", ".", "..") or "\x00" in str(output):
         raise _request_error("output", "Expected a regular-file output path")
-    body, descriptor = _render(source, header, rows, format, output.name)
+    if format == "diff-md":
+        from .convert_diff import render
+        body, descriptor = render(bundle, source, header, rows, comparisons, output.name)
+    else:
+        if comparisons:
+            raise _request_error("comparisons", "Comparison projections require diff-md")
+        body, descriptor = _render(source, header, rows, format, output.name)
     _publish(bundle, output, body, descriptor)
     return descriptor
 
@@ -404,7 +417,14 @@ def verify_conversion(bundle: Path, output: Path) -> tuple[Problem, ...]:
         finally:
             os.close(parent)
         source, header, rows = _load(bundle, descriptor.source.projection_id)
-        expected, derivation = _render(source, header, rows, descriptor.output.role, output.name)
+        if descriptor.output.role == "diff-md":
+            from .convert_diff import render
+            expected, derivation = render(bundle, source, header, rows,
+                tuple(item.projection_id for item in descriptor.comparisons), output.name)
+        else:
+            if descriptor.comparisons:
+                raise _invalid("conversion.comparisons", "Unexpected comparison sources")
+            expected, derivation = _render(source, header, rows, descriptor.output.role, output.name)
         if body != expected:
             raise _invalid("conversion.output", "Output bytes differ from the verified projection conversion")
         if descriptor != derivation:

@@ -752,3 +752,29 @@ than infer it from elapsed time. Completed attempts remain retained; a caller
 can explicitly register another attempt after a terminal outcome. Fallback
 reason and cost observations are persisted with registration and exposed in the
 job snapshot, independently of outcome status.
+
+## Disagreement conversion
+
+`convert(..., format="diff-md", comparisons=(OTHER_PROJECTION_ID, ...))` writes
+only divergent spans and nearby reference words. The CLI equivalent is:
+
+```bash
+ai-transcribe convert /path/to/bundle --projection PRIMARY_PROJECTION_ID \
+  --compare OTHER_PROJECTION_ID --format diff-md --output /path/to/transcript.diff.md
+```
+
+Each compared projection must belong to the same job, segmentation and base
+source plan. Recorded cloud transport child plans preserve that base identity.
+Separate jobs are refused. Agreement is matching normalized words divided by
+the reference word count; an empty reference reports `n/a`. Case and punctuation
+are ignored. Display timestamps come from the reference utterance containing the
+span, with the compared utterance as fallback for an empty reference; unknown
+timing stays untimed. Empty readings are displayed explicitly.
+
+The `ai-transcribe-conversion/1` descriptor's optional `comparisons` inventory
+contains the exact source manifest and projection artifacts for every compared
+route. Byte mappings attribute context and divergent text to utterances on both
+sides, including their timing origins. Full transcripts, coverage, review flags,
+word timing, speakers and evidence attribution remain in the bundle and are
+listed as losses. Verification regenerates both the disagreement view and its
+complete descriptor from the verified sources.
