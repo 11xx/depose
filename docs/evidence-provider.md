@@ -219,18 +219,20 @@ acquisition or execution. Standalone calls use `LocalDispatchAuthority`.
 Remote requests are separate child attempts under the authorized pipeline.
 Each child is durably registered and granted before its transport is called.
 Only one child may be active; an indeterminate child blocks further dispatch.
-Child outcomes describe requests, while the pipeline outcome owns job status
-and result handles. Parent linkage is retained in the job store.
+Child outcomes describe requests, while the pipeline outcome owns job status,
+result handles and terminal problems. Request failures retained on child
+attempts remain historical evidence when another eligible route succeeds.
+Parent linkage is retained in the job store.
 Execution acquires media, prepares retained audio and reference PCM, builds a
-full-duration map and chunk plan, resolves routes, runs an owned local worker,
+full-duration map and chunk plan, resolves routes, runs the selected engine,
 projects its output, writes a summary, and publishes the manifest last.
 Disposable PCM and stage scratch files are removed after publication or failure.
 The bundle keeps source media, retained Opus, supplied or downloaded info JSON
 when available, native worker JSONL and logs, worker requests, model/runtime
 identity snapshots, catalog and price evidence, map, both plans and projection.
 Absent supplier metadata stays unknown; local acquisition does not fabricate an
-info JSON file. No operation installs engines or downloads models. OpenAI routes execute
-through the cloud engine; OpenRouter routes require an available executor.
+info JSON file. No operation installs engines or downloads models. OpenAI and
+OpenRouter routes execute through the cloud engine.
 
 Preset selection uses the resolver's local-first order. Explicit local engine
 and model selection chooses the first eligible profile for that model, retaining
@@ -243,8 +245,12 @@ started chunk's failed, partial, poor, empty or cancelled result cannot activate
 fallback. Observed transitions and their referenced cost estimates are retained
 in both the job and bundle. Costs and price age are configurable per request;
 unverifiable or excessive cloud estimates produce the corresponding typed
-refusal. An unavailable cloud executor produces `unavailable` with `route-exhausted`
-naming its route IDs. Actual cost stays null when the provider reports none.
+refusal. Cloud requests follow the resolver's candidate order after local
+unavailability. Missing credentials or a 404 before any successful chunk can activate the next
+cloud candidate. A 4xx media rejection, 5xx error, successful-empty response,
+partial inference or indeterminate dispatch stops that transition. Explicit
+cloud selection executes only that route, subject to the same cost policy.
+Actual cost stays null when a dispatched request reports none.
 
 `job_status` reads persisted attempt status, problems and fallbacks.
 `job_result` verifies bundle closure before returning artifact inventories,
@@ -276,13 +282,19 @@ a retained inference record, native rows, the executed plan, processing state,
 and explicit unavailability or problems. The projector uses the executed plan
 and the same speech map for either engine.
 
+OpenRouter requests carry `model`, base64 `input_audio` and temperature zero,
+without unverified context fields. Its routes use the catalog's per-model safe
+encoding and upload cap: WAV for AssemblyAI and Meta, Ogg/Opus for the other
+routes. AssemblyAI's cap is 3.5 MiB. Native AAC is not sent to OpenRouter.
+
 OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
 for segment and word timestamps; plain routes ask for JSON. The transport plan
 re-encodes exact sample intervals from the shared reference PCM into the
 route's safe encoding. Each upload is retained with its digest, codec options,
-ffmpeg identity and interval. Oversized uploads subdivide their parent cores
-on sample boundaries, with recorded children and clipped child inputs. Plain
-Ogg encoding starts at zero rather than using the segment muxer.
+ffmpeg identity and interval. Oversized encodings are retained with the cap
+refusal; their inputs subdivide parent cores on sample boundaries, with recorded
+children and clipped child inputs. Plain Ogg encoding starts at zero rather than
+using the segment muxer.
 
 Every HTTP attempt stores a credential-free snapshot with method, endpoint,
 nonsecret headers, exact payload in base64, its SHA-256, plan and interval.
@@ -303,6 +315,14 @@ A response interrupted during reading retains its prefix with the same rule.
 Price evidence and the duration estimate are rechecked before every request.
 Missing or stale rates refuse with `cost-unverifiable`; an estimate exceeding
 the ceiling refuses with `cost-ceiling-exceeded`, naming `--max-cost`.
+The job also tracks conservative charges for every authorized request, including
+padding and requests on unavailable routes. A fallback cannot reset that budget.
+A known provider charge above the estimate increases the committed amount.
+Credential failure before sending releases its reservation. Estimates guard
+further dispatch; provider-reported charges can exceed the listed estimate.
+Actual cost sums provider reports across dispatched routes and stays unknown
+when any dispatched request has no report.
+
 Provider segment/word timestamps keep `engine` timing through the reference
 clock; responses without them use `chunk-only` timing. Empty output is a
 successful-empty result and cannot activate fallback.

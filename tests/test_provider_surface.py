@@ -29,7 +29,11 @@ from test_provider_list import install_assets
 
 
 @pytest.fixture
-def context(tmp_path):
+def context(tmp_path, monkeypatch):
+    from ai_transcribe.cloud import TransportUnavailable
+    def unavailable(request):
+        raise TransportUnavailable
+    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport", lambda **options: unavailable)
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     policy = ProviderPolicy(paths=paths, as_of="2026-10-05", credentials={"openai": True, "openrouter": True})
     source = tmp_path / "example.webm"
@@ -237,13 +241,14 @@ def test_empty_poor_partial_and_cancelled_results_never_fallback(context, tmp_pa
         assert data["coverage"]["missing"] == [[0, 121]]
 
 
-def test_cloud_only_is_unavailable_with_options_and_durable_fallback(context):
+def test_cloud_credentials_unavailable_retains_durable_fallback(context):
     request, policy, store = context
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
                      worker=lambda *a, **k: pytest.fail("no local engine"))
     assert result.status.processing is Processing.UNAVAILABLE
     assert result.problems[0].code is ErrorCode.ROUTE_EXHAUSTED
-    assert result.problems[0].remaining_capabilities[0].startswith("openrouter:")
+    assert result.problems[0].remaining_capabilities[0].startswith("openai:")
+    assert result.data["fallbacks"][0]["to_route"].startswith("openrouter:")
     assert result.data["fallbacks"][0]["reason"]["code"] == "engine-not-installed"
     data = summary(Path(request.bundle_dir))
     assert data["inference"]["route_kind"] == "cloud"

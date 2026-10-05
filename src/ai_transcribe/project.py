@@ -140,7 +140,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             continue
         if native_words:
             start, end = min(w.start for w in words), max(w.end for w in words)
-            text = native["text"] if len(words) == len(native_words) else "".join(w.text for w in words)
+            text = native["text"] if len(words) == len(native_words) else native.get("word_joiner", "").join(w.text for w in words)
             origin = TimingOrigin.ENGINE
         elif native.get("start") is not None and native.get("end") is not None:
             start, end = source(offset + native["start"]), source(offset + native["end"])

@@ -250,7 +250,8 @@ class JobStore:
                                     _request(row["request"]), Sha256.parse(row["request_sha256"]))
             status = Status.from_bytes(row["status"])
             problems = tuple(_indeterminate(a) for a in attempts if a.state is AttemptState.INDETERMINATE)
-            problems += tuple(p for a in attempts if a.outcome for p in a.outcome.problems)
+            problems += tuple(p for a in attempts if a.outcome and a.parent_id is None for p in a.outcome.problems)
+            problems = tuple({p.to_bytes(): p for p in problems}.values())
             return JobSnapshot(submission, status, attempts, problems, tuple(f for a in attempts for f in a.fallbacks))
 
     def register_attempt(self, job_id: OpaqueId, *, route: str, request: dict[str, Any],

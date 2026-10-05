@@ -1,7 +1,8 @@
 """Engine inputs and native output shared by local and cloud execution."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -12,6 +13,32 @@ from .prepare import PreparedAudio
 from .provider import ProviderPolicy, RouteObservation
 from .segment import PlannedAudio
 from .stage_tools import Runner
+
+
+@dataclass
+class CloudBudget:
+    committed_usd: Decimal = Decimal(0)
+    reported_costs: list[float | None] = field(default_factory=list)
+    references: list[Reference] = field(default_factory=list)
+
+    @property
+    def actual_cost_usd(self):
+        if not self.reported_costs or any(c is None for c in self.reported_costs):
+            return None
+        return float(sum(Decimal(str(c)) for c in self.reported_costs))
+
+    def exceeds(self, estimate, ceiling):
+        return self.committed_usd + Decimal(str(estimate)) > Decimal(str(ceiling))
+
+    def commit(self, estimate):
+        self.committed_usd += Decimal(str(estimate))
+
+    def refund(self, estimate):
+        self.committed_usd -= Decimal(str(estimate))
+
+    def observe(self, estimate, actual):
+        if actual is not None and actual > estimate:
+            self.commit(Decimal(str(actual)) - Decimal(str(estimate)))
 
 
 @dataclass(frozen=True)
@@ -27,6 +54,7 @@ class EngineContext:
     route_ref: Reference
     price_ref: Reference
     runner: Runner
+    budget: CloudBudget = field(default_factory=CloudBudget)
 
 
 @dataclass(frozen=True)

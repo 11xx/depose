@@ -13,8 +13,8 @@ from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecor
     IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
     ReferenceIntegrity, ResultKind, Status, Wire, json_bytes, EngineLimits)
 from .evidence import EvidenceWriter, verify_bundle
-from .cloud import HTTPTransport, OpenAIEngine
-from .engines import EngineContext, LocalEngine
+from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine
+from .engines import CloudBudget, EngineContext, LocalEngine
 from .jobs import AttemptOutcome, JobStore
 from .local.assets import LocalError, LocalPaths, canonical_bytes
 from .local.launch import launch_worker
@@ -219,6 +219,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
     references = []
+    cloud_budget = CloudBudget()
+    pending_rows = ()
     try:
         if urlparse(request.source).scheme in ("http", "https"):
             acquired = acquire_url(request.source, writer, work_directory=work, runner=runner)
@@ -242,6 +244,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         segmentation = segment_audio(prepared, writer)
         planned = plan_chunks(prepared, segmentation, writer,
                               limits=EngineLimits(Producer("ai-transcribe.faster-whisper-worker", "1")))
+        shared_planned = planned
         query = ProviderQuery(acquired.facts.duration)
         resolved = resolve_plan(_selection(request, query, policy), policy)
         if resolved.data is None:
@@ -265,6 +268,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 failure = _unavailable(reason, "Requested local assets are unavailable", route.id)
                 previous = route.id
                 break
+        local_failure = failure
         for selected in route_plan.routes:
             route = selected.route
             if selected.activation == "local-unavailable" and failure is None:
@@ -273,28 +277,22 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 fallback = Fallback(previous, route.id, failure, replace(route.cost, price_evidence=price_refs[route.id]))
                 fallbacks.append(fallback)
                 store.record_fallbacks(attempt.id, tuple(fallbacks))
-            if route.backend not in ("local", "openai"):
-                remaining = tuple(s.route.id for s in route_plan.routes if s.route.backend != "local")
-                problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED,
-                    "Eligible cloud routes have no provider executor", remaining_capabilities=remaining))
-                inference_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
-                    {}, status, (route_ref, price_refs[route.id]),
-                    {"engine": route.engine, "model": route.model, "route_kind": "cloud",
-                     "fallback_reason": failure.code.value if failure else None,
-                     "estimated_cost_usd": route.cost.estimated_usd}))
-                break
-            engine = LocalEngine(_infer, worker) if route.backend == "local" else OpenAIEngine(
-                http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path))
-            context = EngineContext(policy, store, attempt, authority, writer, work, planned, prepared,
-                                    route_ref, price_refs[route.id], runner)
-            result = engine.infer(route, context, failure)
+            transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
+            engine = {"local": LocalEngine(_infer, worker), "openai": OpenAIEngine(transport),
+                      "openrouter": OpenRouterEngine(transport)}[route.backend]
+            context = EngineContext(policy, store, attempt, authority, writer, work, shared_planned, prepared,
+                                    route_ref, price_refs[route.id], runner, cloud_budget)
+            result = engine.infer(route, context, local_failure)
             failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status
             planned = result.planned
-            problems.extend(result.problems)
+            pending_rows = rows
             if failure is not None:
+                if route.backend == "local":
+                    local_failure = failure
                 previous = route.id
                 references.append(inference_ref)
                 continue
+            problems.extend(result.problems)
             projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
                                  references=(inference_ref, planned.record, segmentation.record))
             projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
@@ -316,9 +314,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                 arguments={"route": skipped.route.id, "flag": "--max-cost", "max_cost_usd": policy.max_cost_usd,
                                            "estimate": skipped.route.cost.to_dict()}))
             if not problems:
-                problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No executable local route remains"))
+                problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No executable route remains"))
         if projection is None:
-            projection = project((), planned.plan, segmentation.speech_map, job_id=attempt.job_id,
+            projection = project(pending_rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
                                  references=tuple(dict.fromkeys((*references, planned.record, segmentation.record))))
             projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
     except KeyboardInterrupt:

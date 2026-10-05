@@ -64,10 +64,12 @@ def test_openai_exact_payload_grant_response_and_summary(context):
     assert run(job_id, store=store, http_transport=lambda r: pytest.fail("replayed")) == result
 
 
+@pytest.mark.parametrize("backend", ["openai", "openrouter"])
 @pytest.mark.parametrize("status", [400, 401, 404, 413, 422, 500, 503])
-def test_http_error_bodies_are_retained_verbatim(context, status):
+def test_http_error_bodies_are_retained_verbatim(context, status, backend):
     request, policy, store = context
-    request = cloud_request(request)
+    request = cloud_request(request) if backend == "openai" else replace(
+        request, engine="openrouter", model="microsoft/mai-transcribe-2")
     body = b'  <error>Example upstream failure\x00\xff</error>\n'
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1),
                      http_transport=lambda r: HTTPResponse(status, body))
@@ -176,3 +178,278 @@ def test_price_is_rechecked_before_each_request(context, monkeypatch, change, co
     assert result.status.processing is Processing.UNAVAILABLE
     assert result.status.result_kind.value == "partial"
     assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+class TransportTools(FakeTools):
+    def __call__(self, argv):
+        if argv[0] == "ffmpeg" and "-af" in argv and argv[argv.index("-af") + 1].startswith("atrim="):
+            import re
+            import subprocess
+            import wave
+            self.argv.append(argv)
+            start, end = map(int, re.search(r'start_sample=(\d+):end_sample=(\d+)', argv[argv.index("-af") + 1]).groups())
+            output = Path(argv[-1])
+            if output.suffix == ".wav":
+                with wave.open(argv[argv.index("-i") + 1], "rb") as source:
+                    source.setpos(start)
+                    audio = source.readframes(end - start)
+                with wave.open(str(output), "wb") as target:
+                    target.setnchannels(1)
+                    target.setsampwidth(2)
+                    target.setframerate(16000)
+                    target.writeframes(audio)
+            else:
+                output.write_bytes(f"encoded {start}:{end}".encode())
+            return subprocess.CompletedProcess(argv, 0, b"", b"example transport log")
+        return super().__call__(argv)
+
+
+@pytest.mark.parametrize("model,extension,cap", [
+    ("microsoft/mai-transcribe-2", "ogg", 10 * 1024 * 1024),
+    ("mistralai/voxtral-small-24b-2507-stt", "ogg", 10 * 1024 * 1024),
+    ("qwen/qwen3-asr-flash-2026-02-10", "ogg", 10 * 1024 * 1024),
+    ("assemblyai/universal-3-5-pro", "wav", 7 * 1024 * 1024 // 2),
+    ("meta/muse-voice-transcribe-1.0", "wav", 10 * 1024 * 1024),
+])
+def test_openrouter_uses_measured_catalog_contract(context, model, extension, cap):
+    request, policy, store = context
+    request = replace(request, engine="openrouter", model=model)
+    calls = []
+    def transport(payload):
+        data = json.loads(payload.body)
+        assert payload.backend == "openrouter" and payload.content_type == "application/json"
+        assert set(data) == {"model", "input_audio", "temperature"}
+        assert data["model"] == model and data["temperature"] == 0
+        assert data["input_audio"]["format"] == extension
+        assert len(base64.b64decode(data["input_audio"]["data"])) <= cap
+        calls.append(payload)
+        return HTTPResponse(200, b'{"text":"Example", "model":"reported-model", "usage":{"cost":0.003}}\n')
+    tools = TransportTools(duration=61)
+    result = provide(request, store=store, policy=policy, runner=tools, http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert len(calls) == 2
+    directory = Path(request.bundle_dir)
+    data = summary(directory)
+    assert data["inference"]["actual_cost_usd"] == .006
+    assert data["projection"]["timing_origins"] == ["chunk-only"]
+    plan_record = next(r for r in records(directory) if r.kind == "transport-plan")
+    assert all(a["max_upload_bytes"] == cap and a["format"] == extension for a in plan_record.data["adaptations"])
+    assert all("-f" not in argv and "asetpts=PTS-STARTPTS" in argv[argv.index("-af") + 1]
+               for argv in tools.argv if "-af" in argv and "atrim=" in argv[argv.index("-af") + 1])
+    assert verify_bundle(directory) == ()
+
+
+def test_upload_subdivision_retains_parent_intervals_and_projection_lineage(context, monkeypatch):
+    from ai_transcribe import catalog
+    request, policy, store = context
+    model = "assemblyai/universal-3-5-pro"
+    original = catalog.cloud_candidates
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c,
+        media_policy=replace(c.media_policy, max_chunk_bytes=20000)) if c.model == model else c for c in original()))
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body))
+        return HTTPResponse(200, b'{"text":"Example", "words":[{"word":"Example", "start":0.1,"end":0.2}]}')
+    result = provide(replace(request, engine="openrouter", model=model), store=store, policy=policy,
+                     runner=TransportTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert len(calls) == 2 and result.counts["words"] == 2
+    directory = Path(request.bundle_dir)
+    plan_record = next(r for r in records(directory) if r.kind == "transport-plan")
+    plan = plan_record.data["plan"]
+    assert [(c["core_start"], c["core_end"]) for c in plan["chunks"]] == [(0, .5), (.5, 1)]
+    assert plan["parents"][0]["id"] == "chunk-1"
+    assert plan_record.data["rejected_adaptations"][0]["bytes"] > 20000
+    assert all(c["parent_id"] == "chunk-1" for c in plan["chunks"])
+    assert summary(directory)["projection"]["plan_id"] == plan["id"]
+    assert all(len(base64.b64decode(c["input_audio"]["data"])) <= 20000 for c in calls)
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("reason", ["engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed"])
+def test_local_unavailability_executes_cloud_and_fills_summary(context, tmp_path, reason):
+    from test_provider_list import install_assets
+    from ai_transcribe.local.assets import LocalError
+    request, policy, store = context
+    if reason != "engine-not-installed":
+        model = install_assets(policy, tmp_path, profile="cpu")
+        if reason == "model-not-verified":
+            from ai_transcribe.local.runtime import install_runtime
+            from test_provider_list import fake_installer
+            install_runtime("cuda", paths=policy.paths, installer=fake_installer)
+            (policy.paths.models / model["manifest_digest"] / "model.bin").write_bytes(b"corrupt")
+    def worker(*args, **kwargs):
+        raise LocalError(reason, "example unavailable", "local status")
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body)["model"])
+        return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.001}}')
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60), worker=worker, http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == ["microsoft/mai-transcribe-2"]
+    data = summary(Path(request.bundle_dir))
+    assert data["inference"]["route_kind"] == "cloud" and data["inference"]["fallback_reason"] == reason
+    assert data["inference"]["estimated_cost_usd"] == .00167
+    assert data["inference"]["actual_cost_usd"] == .001
+    assert result.data["fallbacks"][0]["reason"]["code"] == reason
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("status,expected_calls,processing", [(404, 2, Processing.SUCCEEDED),
+    (500, 1, Processing.FAILED), (200, 1, Processing.SUCCEEDED), (None, 1, Processing.FAILED)])
+def test_cloud_fallback_order_and_terminal_results(context, status, expected_calls, processing):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body)["model"])
+        if status is None:
+            raise httpx.ReadTimeout("example timeout")
+        return HTTPResponse(status if len(calls) == 1 else 200,
+                            b'{"text":"", "usage":{"cost":0}}')
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60), http_transport=transport)
+    assert result.status.processing is processing, result.to_dict()
+    assert calls == ["microsoft/mai-transcribe-2", "mistralai/voxtral-mini-transcribe"][:expected_calls]
+    assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == "engine-not-installed"
+    if status == 404:
+        assert not result.problems
+        assert len(result.data["fallbacks"]) == 2
+    if status is None:
+        run(result.job_id, store=store, http_transport=transport)
+        assert len(calls) == 1
+
+
+def test_404_after_success_does_not_restart_another_route(context):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body)["model"])
+        return HTTPResponse(200 if len(calls) == 1 else 404, b'{"text":"Example"}')
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=121), http_transport=transport)
+    assert result.status.processing is Processing.FAILED
+    assert calls == ["microsoft/mai-transcribe-2"] * 2
+    assert len(result.data["fallbacks"]) == 1
+    assert result.counts["utterances"] == 1
+
+
+def test_cumulative_ceiling_cannot_be_reset_by_fallback(context):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(404, b'{"error":"unavailable"}')
+    result = provide(replace(request, max_cost_usd=.003), store=store, policy=policy,
+                     runner=TransportTools(duration=60), http_transport=transport)
+    assert len(calls) == 1
+    assert ErrorCode.COST_CEILING_EXCEEDED in {p.code for p in result.problems}
+    problem = next(p for p in result.problems if p.code is ErrorCode.COST_CEILING_EXCEEDED)
+    assert "--max-cost" in problem.message and problem.recovery[0].arguments["committed_usd"] == .00167
+
+
+def test_cloud_word_ownership_keeps_token_separation(context):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        raw = {"text":"Before Example Next", "words":[
+            {"word":"Before", "start":0, "end":.5},
+            {"word":"Example", "start":1.1, "end":1.4},
+            {"word":"Next", "start":1.5, "end":1.8}]}
+        return HTTPResponse(200, json.dumps(raw).encode())
+    result = provide(cloud_request(request, "whisper-1"), store=store, policy=policy,
+                     runner=TransportTools(duration=61), http_transport=transport)
+    data = summary(Path(request.bundle_dir))
+    rows = [json.loads(line) for line in (Path(request.bundle_dir) / data["projection"]["file"]).read_bytes().splitlines()]
+    utterances = [r for r in rows if r["kind"] == "utterance"]
+    assert utterances[1]["text"] == "Example Next"
+    assert utterances[1]["start"] == 60.1
+
+
+@pytest.mark.parametrize("as_of,ceiling,code", [("2026-10-05", 0, ErrorCode.COST_CEILING_EXCEEDED),
+                                              ("2027-02-01", .2, ErrorCode.COST_UNVERIFIABLE)])
+def test_cost_policy_refuses_without_any_http_request(context, as_of, ceiling, code):
+    request, policy, store = context
+    result = provide(replace(request, max_cost_usd=ceiling), store=store, policy=replace(policy, as_of=as_of),
+                     runner=TransportTools(duration=60), http_transport=lambda r: pytest.fail("cost refusal dispatched"))
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert code in {p.code for p in result.problems}
+    assert len(store.job_status(result.job_id).attempts) == 1
+
+
+def test_reported_cost_and_padding_guard_later_requests(context):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.2}}')
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=121), http_transport=transport)
+    assert len(calls) == 1
+    assert ErrorCode.COST_CEILING_EXCEEDED in {p.code for p in result.problems}
+    assert summary(Path(request.bundle_dir))["inference"]["actual_cost_usd"] == .2
+
+
+def test_interruption_keeps_partial_cloud_output_and_indeterminate_dispatch(context):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return HTTPResponse(200, b'{"text":"Example"}')
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=121), http_transport=transport)
+    assert result.status.processing is Processing.CANCELLED
+    assert result.counts["utterances"] == 1
+    assert store.job_status(result.job_id).attempts[-1].state is AttemptState.INDETERMINATE
+    run(result.job_id, store=store, http_transport=transport)
+    assert len(calls) == 2
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_fallback_crosses_backends_using_the_same_shared_plan(context):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        model = json.loads(payload.body)["model"] if payload.backend == "openrouter" else "gpt-transcribe"
+        calls.append((payload.backend, model))
+        return HTTPResponse(404 if len(calls) < 3 else 200, b'{"text":"Example", "usage":{"cost":0.001}}')
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == [("openrouter", "microsoft/mai-transcribe-2"),
+                     ("openrouter", "mistralai/voxtral-mini-transcribe"), ("openai", "gpt-transcribe")]
+    directory = Path(request.bundle_dir)
+    plans = [r for r in records(directory) if r.kind == "transport-plan"]
+    assert len({r.options["source_plan_id"] for r in plans}) == 1
+    assert summary(directory)["inference"]["actual_cost_usd"] == .003
+    assert not result.problems and verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("backend,model,extension", [("openai", "whisper-1", "m4a"),
+    ("openrouter", "microsoft/mai-transcribe-2", "ogg"),
+    ("openrouter", "assemblyai/universal-3-5-pro", "wav")])
+def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_path, backend, model, extension):
+    import shutil
+    import subprocess
+    import wave
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe required")
+    request, policy, store = context
+    source = tmp_path / "source.wav"
+    with wave.open(str(source), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(b"\x00\x00" * 32000)
+    request = replace(request, source=str(source), engine=backend, model=model)
+    result = provide(request, store=store, policy=policy,
+                     http_transport=lambda r: HTTPResponse(200, b'{"text":"Example"}'))
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    directory = Path(request.bundle_dir)
+    plan = next(r for r in records(directory) if r.kind == "transport-plan")
+    adaptation = plan.data["adaptations"][0]
+    assert adaptation["format"] == extension
+    encoded = directory / adaptation["audio"]["path"]
+    probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(encoded)],
+                                     capture_output=True, check=True).stdout)
+    assert abs(float(probe["format"]["duration"]) - 2) < .1
+    assert float(probe["format"].get("start_time", 0)) == 0
+    assert probe["streams"][0]["codec_name"] == adaptation["codec"]
+    assert verify_bundle(directory) == ()

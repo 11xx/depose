@@ -5,6 +5,7 @@ import base64
 import math
 import time
 from dataclasses import dataclass, replace
+from decimal import Decimal
 
 import httpx
 
@@ -15,7 +16,7 @@ from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, Opaqu
                      Sha256, Status, json_bytes)
 from .engines import EngineResult
 from .jobs import AttemptOutcome
-from .providers import OpenAITranscriber, _openai_form_data
+from .providers import OpenAITranscriber, OpenRouterTranscriber, _openai_form_data
 from .segment import PlannedAudio, _same_reference
 from .provider import ProviderQuery, _price
 from .stage_tools import identity, invalid, published, record, run
@@ -98,9 +99,10 @@ def transport_plan(route, context):
     _same_reference(context.prepared, source.reference_sha256, source.samples, source.sample_rate)
     ffmpeg = identity(context.runner, "ffmpeg")
     chunks, parents, adaptations, references = [], list(source.parents), [], [context.planned.record]
+    rejected = []
 
     def encode(chunk):
-        path = context.work / f"transport-{chunk.id}.{media.safe_extension}"
+        path = context.work / f"transport-{OpaqueId.mint(IdKind.RECORD)}.{media.safe_extension}"
         start, end = round(chunk.input_start * source.sample_rate), round(chunk.input_end * source.sample_rate)
         filters = f"atrim=start_sample={start}:end_sample={end},asetpts=PTS-STARTPTS"
         argv = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i",
@@ -108,7 +110,16 @@ def transport_plan(route, context):
                 "-af", filters, *media.safe_codec_args, str(path)]
         result = run(context.runner, argv)
         audio = path.read_bytes()
+        audio_ref = published(context.writer.add_bytes(audio, extension=media.safe_extension, role="cloud-input"), "cloud-input")
+        log_ref = published(context.writer.add_bytes(result.stderr, extension="txt", role="transport-log"), "transport-log")
+        references.extend((audio_ref, log_ref))
+        adaptation = {"interval": chunk.to_dict(), "adaptation": "reference-pcm-reencode",
+                      "filters": filters, "codec": media.safe_codec, "format": media.safe_extension,
+                      "codec_args": list(media.safe_codec_args), "max_upload_bytes": media.max_chunk_bytes,
+                      "audio": audio_ref.to_dict(), "audio_sha256": str(Sha256.of(audio)), "bytes": len(audio),
+                      "log": log_ref.to_dict()}
         if len(audio) > media.max_chunk_bytes:
+            rejected.append({**adaptation, "reason": "upload-cap-exceeded"})
             path.unlink()
             first, last = round(chunk.core_start * source.sample_rate), round(chunk.core_end * source.sample_rate)
             middle = (first + last) // 2
@@ -122,15 +133,8 @@ def transport_plan(route, context):
                     right / source.sample_rate, left / source.sample_rate, right / source.sample_rate, root)
                 encode(child)
             return
-        audio_ref = published(context.writer.add_bytes(audio, extension=media.safe_extension, role="cloud-input"), "cloud-input")
-        log_ref = published(context.writer.add_bytes(result.stderr, extension="txt", role="transport-log"), "transport-log")
-        references.extend((audio_ref, log_ref))
         chunks.append(chunk)
-        adaptations.append({"interval": chunk.to_dict(), "adaptation": "reference-pcm-reencode",
-                            "filters": filters, "codec": media.safe_codec, "format": media.safe_extension,
-                            "codec_args": list(media.safe_codec_args), "max_upload_bytes": media.max_chunk_bytes,
-                            "audio": audio_ref.to_dict(), "audio_sha256": str(Sha256.of(audio)), "bytes": len(audio),
-                            "log": log_ref.to_dict()})
+        adaptations.append(adaptation)
         path.unlink()
 
     for chunk in source.chunks:
@@ -142,7 +146,7 @@ def transport_plan(route, context):
                  "subdivision": "binary-sample-core-partition-with-child-inputs-clipped-to-cores"})
     evidence = record(context.writer, EvidenceRecord(plan.id, "transport-plan", ffmpeg, plan.options,
         Status(Processing.SUCCEEDED), plan.references,
-        {"plan": plan.to_dict(), "adaptations": adaptations, "route": route.id}))
+        {"plan": plan.to_dict(), "adaptations": adaptations, "rejected_adaptations": rejected, "route": route.id}))
     _same_reference(context.prepared, source.reference_sha256, source.samples, source.sample_rate)
     return PlannedAudio(plan, evidence), adaptations
 
@@ -161,7 +165,7 @@ def _native(raw, chunk):
         for segment in segments:
             if not isinstance(segment, dict) or not isinstance(segment.get("text"), str):
                 raise invalid("response", "Provider segments require text")
-            native = {"text": segment["text"], "speaker": segment.get("speaker")}
+            native = {"text": segment["text"], "speaker": segment.get("speaker"), "word_joiner": " "}
             if timed(segment):
                 native.update(start=segment["start"], end=segment["end"])
             native["words"] = [{"word": w.get("word", w.get("text", "")), "start": w["start"], "end": w["end"]}
@@ -172,7 +176,7 @@ def _native(raw, chunk):
         return output
     if not isinstance(raw.get("text"), str):
         raise invalid("response", "Provider response requires transcript text")
-    return [{"text": raw["text"], "words": words}] if raw["text"] else []
+    return [{"text": raw["text"], "words": words, "word_joiner": " "}] if raw["text"] else []
 
 
 def _reported_cost(raw):
@@ -182,13 +186,12 @@ def _reported_cost(raw):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else None
 
 
-class OpenAIEngine:
+class CloudEngine:
     def __init__(self, transport):
         self.transport = transport
 
     def request(self, route, audio, extension):
-        kind = "verbose_word" if _candidate(route).capabilities.timestamps else "json"
-        return _multipart(route.model, kind, audio, extension)
+        raise NotImplementedError
 
     def infer(self, route, context, fallback_reason):
         from .stage_tools import json_object
@@ -196,37 +199,47 @@ class OpenAIEngine:
         planned, adaptations = transport_plan(route, context)
         rows = [{"record": "audio", "sample_rate": planned.plan.sample_rate}]
         refs = [context.route_ref, context.price_ref, planned.record]
-        requests, costs = [], []
+        requests = []
         status, unavailable, problems = Processing.SUCCEEDED, None, []
         started_at = time.time()
-        for chunk, adaptation in zip(planned.plan.chunks, adaptations):
+        for index, (chunk, adaptation) in enumerate(zip(planned.plan.chunks, adaptations)):
             snapshot = catalog.catalog_snapshot()
             candidate = _candidate(route)
-            rate = candidate.usd_per_1000min / 1000 if candidate.usd_per_1000min is not None else None
+            rate = float(Decimal(str(candidate.usd_per_1000min)) / 1000) if candidate.usd_per_1000min is not None else None
             price, cost, check = _price(rate, candidate.price, False,
                 ProviderQuery(route.cost.duration_seconds), context.policy, snapshot, Sha256.of(json_bytes(snapshot)))
+            request_estimate = float(Decimal(str(chunk.input_end - chunk.input_start)) * Decimal(str(rate)) / 60) if check.passed else None
             snapshot_ref = published(context.writer.add_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot"), "catalog")
             price_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
                 context.policy.scope(), Status(Processing.SUCCEEDED if check.passed else Processing.UNAVAILABLE),
-                (snapshot_ref,), {**price, "estimate": cost.to_dict()}))
+                (snapshot_ref,), {**price, "estimate": cost.to_dict(), "committed_usd": float(context.budget.committed_usd),
+                               "request_estimate_usd": request_estimate}))
             refs.extend((snapshot_ref, price_ref))
-            if not check.passed:
+            over_budget = check.passed and (context.budget.exceeds(request_estimate, context.policy.max_cost_usd)
+                or index == 0 and context.budget.exceeds(cost.estimated_usd, context.policy.max_cost_usd))
+            if not check.passed or over_budget:
                 status = Processing.UNAVAILABLE
-                message = "Cloud price cannot be verified" if check.reason == "cost-unverifiable" else "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available"
-                problems.append(Problem.make(ErrorCode(check.reason), message,
+                reason = check.reason if not check.passed else "cost-ceiling-exceeded"
+                message = "Cloud price cannot be verified" if reason == "cost-unverifiable" else "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available"
+                problems.append(Problem.make(ErrorCode(reason), message,
                     arguments={"route": route.id, "flag": "--max-cost", "max_cost_usd": context.policy.max_cost_usd,
-                               "estimate": cost.to_dict()}))
+                               "estimate": cost.to_dict(), "committed_usd": float(context.budget.committed_usd),
+                               "request_estimate_usd": request_estimate}))
                 break
             audio = (context.writer.directory / adaptation["audio"]["path"]).read_bytes()
             request = self.request(route, audio, adaptation["format"])
             request_ref = published(context.writer.add_bytes(request.body, extension="bin", role="http-request-body"), "http-request")
             refs.append(request_ref)
-            raw, response_ref, child = None, None, None
+            raw, response_ref, child, sent = None, None, None, False
             def execute(attempt):
-                nonlocal raw, response_ref, unavailable
+                nonlocal raw, response_ref, unavailable, sent
+                sent = True
+                context.budget.commit(request_estimate)
                 try:
                     response = self.transport(request)
                 except TransportUnavailable:
+                    sent = False
+                    context.budget.refund(request_estimate)
                     unavailable = Problem.make(ErrorCode.ROUTE_EXHAUSTED, "Cloud credentials are unavailable",
                         arguments={"route": route.id}, remaining_capabilities=(route.id,))
                     return AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(unavailable,))
@@ -252,7 +265,7 @@ class OpenAIEngine:
                 if not 200 <= response.status < 300:
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
-                    if response.status == 404:
+                    if response.status == 404 and not any(row.get("status") == "complete" for row in rows):
                         unavailable = problem
                     return AttemptOutcome(Status(Processing.UNAVAILABLE if unavailable else Processing.FAILED),
                                           (response_ref,), (problem,))
@@ -270,7 +283,7 @@ class OpenAIEngine:
                 rows.extend({"record": "segment", "chunk": {"id": chunk.id}, "native": n} for n in native)
                 return AttemptOutcome(Status(Processing.SUCCEEDED), (response_ref,))
 
-            request_data = {"requested_model": route.model, "interval": chunk.to_dict(),
+            request_data = {"requested_model": route.model, "estimated_cost_usd": request_estimate, "interval": chunk.to_dict(),
                             "payload_sha256": str(Sha256.of(request.body)), "request": request_ref.to_dict()}
             rows.append({"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
                 "sample_start": round(chunk.input_start * planned.plan.sample_rate),
@@ -281,13 +294,18 @@ class OpenAIEngine:
                     parent_id=context.attempt.id, authority=context.authority, executor=execute)
                 status = child.outcome.status.processing
                 problems.extend(child.outcome.problems)
+            except KeyboardInterrupt:
+                status = Processing.CANCELLED
             except ProviderFailure as exc:
                 status = Processing.UNAVAILABLE if exc.problem.code is ErrorCode.AUTHORITY_MISSING else Processing.FAILED
                 problems.append(exc.problem)
             if raw is not None:
                 request_data.update(reported_model=raw.get("model"), usage=raw.get("usage"),
                                     provider_reported_cost_usd=_reported_cost(raw), language=raw.get("language"))
-                costs.append(_reported_cost(raw))
+            if sent:
+                actual = _reported_cost(raw) if raw is not None else None
+                context.budget.reported_costs.append(actual)
+                context.budget.observe(request_estimate, actual)
             if child:
                 request_data.update(attempt_id=str(child.id), attempt_state=child.state.value,
                                     request_sha256=str(child.request_sha256),
@@ -305,20 +323,37 @@ class OpenAIEngine:
                 {}, Status(status), tuple(r for r in (planned.record, price_ref, request_ref, response_ref) if r), request_data))
             refs.append(request_evidence)
             requests.append(request_data)
+            if sent:
+                context.budget.references.extend(r for r in
+                    (request_evidence, planned.record, price_ref, request_ref, response_ref) if r)
             rows.append({"record": "chunk-end", "chunk": {"id": chunk.id},
                          "status": "complete" if status is Processing.SUCCEEDED else "partial"})
             if status is not Processing.SUCCEEDED:
                 break
-        native_ref = published(context.writer.add_bytes(b"".join(json_bytes(row) + b"\n" for row in rows),
+        native_ref = published(context.writer.add_bytes(b"".join(json_bytes(row) for row in rows),
             extension="jsonl", role="engine-output"), "engine-output")
         refs.append(native_ref)
         data = {"engine": route.engine, "model": route.model, "route_kind": "cloud",
                 "fallback_reason": fallback_reason.code.value if fallback_reason else None,
                 "estimated_cost_usd": route.cost.estimated_usd,
-                "actual_cost_usd": sum(costs) if len(costs) == len(planned.plan.chunks) and all(c is not None for c in costs) else None,
+                "actual_cost_usd": context.budget.actual_cost_usd,
+                "committed_cost_usd": float(context.budget.committed_usd),
                 "started_at": started_at, "finished_at": time.time(),
                 "requested_model": route.model, "reported_models": [r.get("reported_model") for r in requests],
                 "usage": [r.get("usage") for r in requests], "language": next((r.get("language") for r in requests if r.get("language")), None)}
         evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
-            {}, Status(status), tuple(dict.fromkeys(refs)), data))
+            {}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data))
         return EngineResult(planned, evidence, tuple(rows), status, unavailable, tuple(problems))
+
+
+class OpenAIEngine(CloudEngine):
+    def request(self, route, audio, extension):
+        kind = "verbose_word" if _candidate(route).capabilities.timestamps else "json"
+        return _multipart(route.model, kind, audio, extension)
+
+
+class OpenRouterEngine(CloudEngine):
+    def request(self, route, audio, extension):
+        payload = {"model": route.model, "input_audio": {
+            "data": base64.b64encode(audio).decode("ascii"), "format": extension}, "temperature": 0}
+        return HTTPRequest("openrouter", OpenRouterTranscriber.endpoint, "application/json", json_bytes(payload))
