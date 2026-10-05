@@ -10,7 +10,7 @@ import pytest
 
 from ai_transcribe.convert import (ConversionDescriptor, convert, descriptor_path,
                                   UntimedProjectionError, UnrepresentableTimingError, verify_conversion)
-from ai_transcribe.domain import ErrorCode, EvidenceManifest, ProviderFailure, Sha256, json_bytes
+from ai_transcribe.domain import ErrorCode, EvidenceManifest, ProviderFailure, Sha256, TimingOrigin, json_bytes
 from ai_transcribe.evidence import verify_bundle
 
 FIXTURE = Path(__file__).parent / "fixtures" / "conversion"
@@ -78,7 +78,7 @@ def test_utf8_mappings_and_actual_loss_inventory(bundle, tmp_path):
             assert not descriptor.losses["words"] and not descriptor.losses["review_flags"]
             assert descriptor.losses["coverage"]
         elif format == "md":
-            assert "## Coverage notes" in body.decode() and "## Review notes" in body.decode()
+            assert "*(coverage: failed)*" in body.decode() and "*(review: marker phrase)*" in body.decode()
             assert descriptor.losses["words"] and descriptor.losses["attribution"]
         elif format == "vtt":
             assert body.startswith(b"WEBVTT\n\n")
@@ -95,7 +95,7 @@ def test_untimed_non_timed_formats_preserve_null_timing(bundle, tmp_path, format
     output = tmp_path / OUTPUTS[format]
     convert(bundle, projection=UNTIMED, format=format, output=output)
     if format == "md":
-        assert "### [untimed]" in output.read_text()
+        assert "**[untimed]**" in output.read_text()
     else:
         assert all(row["start"] is None and row["end"] is None and row["timing_origin"] == "untimed"
                    for row in map(json.loads, output.read_bytes().splitlines()))
@@ -159,7 +159,8 @@ def test_conflicting_output_pair_is_refused_before_publication(bundle, tmp_path,
     assert not list(tmp_path.glob("*.partial"))
 
 
-@pytest.mark.parametrize("mutation", ["bytes", "source", "digest", "mapping", "loss", "converter", "missing", "schema"])
+@pytest.mark.parametrize("mutation", ["bytes", "source", "digest", "mapping", "loss", "converter", "missing", "schema",
+                                     "normalization", "timing-origin"])
 def test_descriptor_verification_rejects_tampering(bundle, tmp_path, mutation):
     output = tmp_path / "transcript.md"
     convert(bundle, projection=TIMED, format="md", output=output)
@@ -180,6 +181,11 @@ def test_descriptor_verification_rejects_tampering(bundle, tmp_path, mutation):
         value["converter"]["version"] = "unknown"
     elif mutation == "schema":
         value["schema"] = "ai-transcribe-conversion/99"
+    elif mutation == "normalization":
+        value["normalizations"] = []
+    elif mutation == "timing-origin":
+        key = next(iter(value["mappings"][0]["timing_origins"]))
+        value["mappings"][0]["timing_origins"][key] = "untimed"
     if mutation == "missing":
         companion.unlink()
     else:
@@ -395,4 +401,107 @@ def test_interrupted_pair_is_detectable_and_completes_on_rerun(bundle, tmp_path,
     assert not descriptor_path(output).exists()
     assert verify_conversion(bundle, output)
     convert(bundle, projection=TIMED, format="md", output=output)
+    assert verify_conversion(bundle, output) == ()
+
+
+@pytest.mark.parametrize("format", OUTPUTS)
+def test_human_text_trimming_is_a_recorded_normalization(bundle, tmp_path, format):
+    text = " \t\n  I'll wait…  \r\n\t "
+    rewrite_projection(bundle, TIMED, lambda rows: rows[1].update(text=text, speaker=None))
+    before = snapshot(bundle)
+    output = tmp_path / OUTPUTS[format]
+    descriptor = convert(bundle, projection=TIMED, format=format, output=output)
+    mapping = descriptor.mappings[0]
+    rendered = output.read_bytes()[mapping.byte_start:mapping.byte_end].decode()
+    if format == "segments-jsonl":
+        assert json.loads(rendered)["text"] == text
+        assert not descriptor.normalizations
+    else:
+        assert "trim-utterance-outer-whitespace" in descriptor.normalizations
+        assert descriptor.converter.options["utterance_outer_whitespace"] == "trim"
+        assert rendered.endswith("I'll wait…") if format == "md" else rendered.endswith("I'll wait…\n\n")
+        assert "  I'll" not in rendered
+        assert not any("outer" in loss for losses in descriptor.losses.values() for loss in losses)
+    assert mapping.timing_origins == {str(mapping.utterance_ids[0]): TimingOrigin.ENGINE}
+    assert verify_conversion(bundle, output) == () and snapshot(bundle) == before
+
+
+def test_compact_markdown_preserves_plain_punctuation_and_maps_inline_notes(bundle, tmp_path):
+    output = tmp_path / "transcript.md"
+    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
+    body = output.read_text()
+    assert "**[00:00:00]** Speaker A: Hello, café & \\<world>! Second line." in body
+    assert "**[00:00:02]** ≈ Thanks for watching! *(review: marker phrase)*" in body
+    assert "record-" not in body and "Timing origin:" not in body and "### " not in body
+    assert "example-engine" not in body
+    assert "\\!" not in body and "\\." not in body
+    assert "not selected" not in body and "transcribed empty" not in body
+    assert "*(coverage: classification unknown)*" in body
+    assert all("\n" not in paragraph for paragraph in body.strip().split("\n\n"))
+    for mapping in descriptor.mappings:
+        if mapping.utterance_ids:
+            assert set(mapping.timing_origins) == {str(identifier) for identifier in mapping.utterance_ids}
+    review = next(mapping for mapping in descriptor.mappings
+                  if str(mapping.record_ids[0]) == "record-0000000000000000000000000000001e")
+    assert output.read_bytes()[review.byte_start:review.byte_end] == b" *(review: marker phrase)*"
+    assert review.timing_origins == {str(review.utterance_ids[0]): TimingOrigin.CHUNK_ONLY}
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("so... I'll wait! {x} (y) [z] #tag A > B - snake_case C:\\path", "so... I'll wait! {x} (y) [z] #tag A > B - snake_case C:\\path"),
+    ("# Heading\n> Quote\n- item\n+ item\n1. item\n2) item", "\\# Heading \\> Quote \\- item \\+ item 1\\. item 2\\) item"),
+    ("`code` **bold** _emphasis_ [link](https://example.invalid)", "\\`code\\` \\*\\*bold\\*\\* \\_emphasis\\_ [link\\](https://example.invalid)"),
+    ("[nested [label] text](https://example.invalid)", "[nested [label] text\\](https://example.invalid)"),
+    ("<b>literal</b> &copy; x < y", "\\<b>literal\\</b> &amp;copy; x < y"),
+    ("\\*literal\\*", "\\\\\\*literal\\\\\\*"),
+])
+def test_markdown_escapes_syntax_without_backslashes_on_plain_punctuation(bundle, tmp_path, text, expected):
+    rewrite_projection(bundle, TIMED, lambda rows: rows[1].update(text=text, speaker=None))
+    output = tmp_path / "transcript.md"
+    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
+    mapping = descriptor.mappings[0]
+    assert output.read_bytes()[mapping.byte_start:mapping.byte_end].decode() == "**[00:00:00]** " + expected
+
+
+@pytest.mark.parametrize("origin,marker", [("engine", ""), ("aligned", "(aligned) "),
+    ("interpolated", "≈ "), ("chunk-only", "≈ ")])
+def test_markdown_marks_only_non_engine_timing_inline(bundle, tmp_path, origin, marker):
+    rewrite_projection(bundle, TIMED, lambda rows: rows[1].update(timing_origin=origin, speaker=None))
+    output = tmp_path / "transcript.md"
+    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
+    assert output.read_text().startswith("# Transcript\n\n**[00:00:00]** " + marker + "Hello,")
+    assert descriptor.mappings[0].timing_origins == {"record-0000000000000000000000000000000a": TimingOrigin(origin)}
+
+
+def test_markdown_coverage_notes_are_placed_at_source_intervals(bundle, tmp_path):
+    def gap(rows):
+        rows[5].update(start=1, end=2)
+    rewrite_projection(bundle, TIMED, gap)
+    output = tmp_path / "transcript.md"
+    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
+    body = output.read_text()
+    assert body.index("Hello,") < body.index("**[00:00:01–00:00:02]** *(coverage: failed)*") < body.index("Thanks for watching!")
+    note = next(mapping for mapping in descriptor.mappings
+                if str(mapping.record_ids[0]) == "record-00000000000000000000000000000016")
+    assert not note.utterance_ids and not note.timing_origins
+
+
+@pytest.mark.parametrize("format", ["md", "vtt", "srt"])
+def test_long_human_transcript_has_compact_trimmed_utterances(bundle, tmp_path, format):
+    count = 1579
+    def long_transcript(rows):
+        template = rows[1]
+        rows[1:] = [{**template, "id": f"record-{index + 256:032x}", "text": " I'll wait… next. ",
+                     "start": index * 5.7, "end": index * 5.7 + 1, "speaker": None, "words": []}
+                    for index in range(count)]
+    rewrite_projection(bundle, TIMED, long_transcript)
+    output = tmp_path / OUTPUTS[format]
+    descriptor = convert(bundle, projection=TIMED, format=format, output=output)
+    body = output.read_text()
+    assert len(descriptor.mappings) == count
+    assert body.count("I'll wait… next.") == count
+    assert "  I'll" not in body and "next. " not in body
+    if format == "md":
+        assert len(body.strip().split("\n\n")) == count + 1
+        assert "### " not in body and "record-" not in body and "\\." not in body
     assert verify_conversion(bundle, output) == ()

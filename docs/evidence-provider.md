@@ -338,20 +338,37 @@ through the same conversion and cannot pass verification with a missing descript
 
 `ai-transcribe-conversion/1` records the exact manifest digest, projection ID and
 artifact (path, digest, length and role), converter name/version/effective options,
-output artifact, loss inventory and output mappings. Descriptors use only a
-basename for the output and bundle-relative paths for source artifacts. Mapping
-byte ranges are zero-based, half-open UTF-8 offsets into the output. Each mapping
-names the source records and any utterance subjects; coverage notes have no
-utterance subject. Inventories describe format losses, including fields absent
-from a particular projection. Empty loss arrays mean the format retains that
-category. `verify_conversion` checks closure, regenerates the expected bytes and
-descriptor, and compares the full derivation, including mappings and losses.
+output artifact, loss inventory, presentation normalizations and output mappings.
+Descriptors use only a basename for the output and bundle-relative paths for
+source artifacts. Mapping byte ranges are zero-based, half-open UTF-8 offsets
+into the output. Each mapping
+names the source records, any utterance subjects and their full timing origins;
+coverage notes have no utterance subject. Inventories describe format losses,
+including fields absent from a particular projection. Empty loss arrays mean the
+format retains that category. `verify_conversion` checks closure, regenerates the expected bytes and
+descriptor, and compares the full derivation, including mappings, normalizations
+and losses. Human formats trim each utterance's outer whitespace and record that
+presentation normalization separately from losses. Segment JSONL retains the
+source text verbatim.
 
-Markdown preserves utterance order, text, speakers, timing origins and timestamp
-headings, with coverage and attributed review notes. It escapes Markdown syntax
-in source strings and renders source intervals to milliseconds, rounding half
-away from zero. Word structure, word timing origins, evidence references, region
-IDs/labels and detailed producer build coordinates are listed as losses.
+Markdown writes one paragraph per utterance, led by a bold start timestamp such
+as `**[00:00:05]**`, followed by the speaker and text. Display timestamps truncate
+to whole seconds; exact intervals remain in the source projection. Utterance IDs
+and full timing origins belong to descriptor mappings. Engine timing has no
+inline marker, chunk-only and interpolated timing carry `≈`, aligned timing
+carries `(aligned)`, and untimed text carries `[untimed]`. Source line breaks and
+indentation fold to spaces, recorded as a presentation normalization.
+
+Review flags appear beside their utterance as short notes using the reason's
+prefix before its first colon. Failed and not-attempted coverage intervals and
+classification uncertainty appear as short interval notes near their source
+starts, in stable source-time order. Completed empty and unselected non-speech
+observations are omitted from the body and listed in its loss inventory. Notes
+link to the full source records through descriptor mappings. Source Markdown
+syntax such as heading and list markers, code and emphasis delimiters, links and
+HTML is escaped without decorating ordinary punctuation. Word structure, word
+timing origins, detailed review reasons, evidence references, region IDs/labels,
+utterance end times and detailed producer coordinates are listed as losses.
 Segment JSONL writes one full utterance object per line with its `review_flags`
 array, including word timing, labels and evidence references. It omits coverage
 records and the projection header, and records those losses. Both formats accept
@@ -381,8 +398,9 @@ removed to protect cue boundaries, and speaker whitespace is collapsed. The
 descriptor records these text and timing reductions and effective options.
 
 Partial coverage stays explicit; a conversion does not certify transcript
-completeness or accuracy. Output ordering follows the projection's utterance
-order and each note category's record order. All files use deterministic UTF-8
+completeness or accuracy. Utterance order follows the projection. WebVTT notes
+follow their source record order; Markdown coverage notes use source start time,
+with record order breaking ties. All files use deterministic UTF-8
 with LF endings and no generated wall-clock timestamps. JSON keys have stable
 ordering. `--json` prints the descriptor on success and a provider problem envelope
 on failure; without it, the command prints output paths or a diagnostic. Exit 0

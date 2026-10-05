@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import os
+import re
+import string
 from html import escape
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from typing import Any, Literal
 
 from . import _durability as disk
-from .domain import (Artifact, Coverage, ErrorCode, EvidenceManifest, IdKind, OpaqueId,
+from .domain import (Artifact, Coverage, CoverageState, ErrorCode, EvidenceManifest, IdKind, OpaqueId,
     Problem, ProviderFailure, Recovery, ReviewFlag, SchemaError, Sha256, TranscriptHeader,
-    Utterance, Wire, json_bytes)
+    TimingOrigin, Utterance, Wire, json_bytes)
 from .evidence import _projection, _verify
 
 FORMATS = ("md", "vtt", "srt", "segments-jsonl")
@@ -38,6 +40,7 @@ class OutputMapping(Wire):
     byte_end: int
     utterance_ids: tuple[OpaqueId, ...]
     record_ids: tuple[OpaqueId, ...]
+    timing_origins: dict[str, TimingOrigin] = field(default_factory=dict)
 
     def __post_init__(self):
         if not 0 <= self.byte_start < self.byte_end:
@@ -52,6 +55,7 @@ class ConversionDescriptor(Wire):
     losses: dict[str, tuple[str, ...]]
     mappings: tuple[OutputMapping, ...]
     schema: Literal["ai-transcribe-conversion/1"] = CONVERSION_SCHEMA
+    normalizations: tuple[str, ...] = ()
 
     def __post_init__(self):
         if self.schema != CONVERSION_SCHEMA:
@@ -116,9 +120,10 @@ def _load(directory, projection):
 
 
 class _Output:
-    def __init__(self):
+    def __init__(self, rows):
         self.body = bytearray()
         self.mappings = []
+        self.origins = {str(row.id): row.timing_origin for row in rows if isinstance(row, Utterance)}
 
     def add(self, value, record=None, related=()):
         start = len(self.body)
@@ -126,7 +131,8 @@ class _Output:
         if record is not None:
             subjects = ((record.id,) if isinstance(record, Utterance) else
                         (record.utterance_id,) if isinstance(record, ReviewFlag) else ())
-            self.mappings.append(OutputMapping(start, len(self.body), subjects, (record.id, *related)))
+            origins = {str(subject): self.origins[str(subject)] for subject in subjects}
+            self.mappings.append(OutputMapping(start, len(self.body), subjects, (record.id, *related), origins))
 
 
 def _lf(text):
@@ -135,9 +141,26 @@ def _lf(text):
 
 def _markdown(text):
     text = _lf(text)
-    for char in "\\`*_{}[]<>()#+.!|~-":
-        text = text.replace(char, "\\" + char)
+    text = re.sub(r"\\(?=[" + re.escape(string.punctuation) + r"])", r"\\\\", text)
+    text = re.sub(r"(?m)^( {0,3})(#{1,6}(?=[ \t]|$)|>|[-+](?=[ \t]|$))", r"\1\\\2", text)
+    text = re.sub(r"(?m)^( {0,3})([0-9]{1,9})([.)])(?=[ \t]|$)", r"\1\2\\\3", text)
+    text = re.sub(r"`+|\*+|(?<!\w)_+|_+(?!\w)|~{2,}",
+                  lambda match: "".join("\\" + char for char in match[0]), text)
+    text = re.sub(r"\](?=\()", r"\\]", text)
+    text = re.sub(r"<(?=[A-Za-z!/?])", r"\\<", text)
+    text = re.sub(r"&(?=(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);)", "&amp;", text)
     return text
+
+
+def _md_text(text):
+    return " ".join(line.strip() for line in _markdown(text.strip()).splitlines() if line.strip())
+
+
+def _md_stamp(seconds):
+    hours, remainder = divmod(abs(int(seconds)), 3600)
+    minutes, seconds_part = divmod(remainder, 60)
+    sign = "-" if seconds < 0 else ""
+    return f"{sign}{hours:02d}:{minutes:02d}:{seconds_part:02d}"
 
 
 def _milliseconds(seconds):
@@ -155,36 +178,46 @@ def _stamp(seconds, separator="."):
 
 
 def _md(header, rows):
-    output = _Output()
-    output.add(f"# Transcript\n\n- Projection: {header.id}\n"
-               f"- Producer: {_markdown(header.producer.package)} {_markdown(header.producer.version)}\n\n"
-               "## Transcript\n\n")
+    output = _Output(rows)
+    output.add("# Transcript\n")
+    flags = {}
+    for row in rows:
+        if isinstance(row, ReviewFlag):
+            flags.setdefault(row.utterance_id, []).append(row)
+    coverage_states = (CoverageState.FAILED, CoverageState.NOT_ATTEMPTED, CoverageState.CLASSIFICATION_UNKNOWN)
+    coverage = iter(sorted((row for row in rows if isinstance(row, Coverage) and row.state in coverage_states),
+                           key=lambda row: row.start))
+    pending = next(coverage, None)
+
+    def note(row):
+        output.add("\n")
+        output.add(f"**[{_md_stamp(row.start)}–{_md_stamp(row.end)}]** "
+                   f"*(coverage: {row.state.value.replace('-', ' ')})*\n", row)
+
     for row in rows:
         if not isinstance(row, Utterance):
             continue
-        interval = "untimed" if row.start is None else f"{_stamp(row.start)}–{_stamp(row.end)}"
-        speaker = f" {_markdown(row.speaker)}" if row.speaker is not None else ""
-        output.add(f"### [{interval}]{speaker}\n\n"
-                   f"- Utterance: {row.id}\n- Timing origin: {row.timing_origin.value}\n\n"
-                   f"{_markdown(row.text)}\n\n", row)
-    coverage = [row for row in rows if isinstance(row, Coverage)]
-    if coverage:
-        output.add("## Coverage notes\n\n")
-        for row in coverage:
-            output.add(f"- [{_stamp(row.start)}–{_stamp(row.end)}] {row.state.value}: "
-                       f"{_markdown(row.reason)} ({row.id})\n", row)
+        while pending is not None and row.start is not None and pending.start <= row.start:
+            note(pending)
+            pending = next(coverage, None)
+        stamp = "untimed" if row.start is None else _md_stamp(row.start)
+        marker = ("≈ " if row.timing_origin in (TimingOrigin.CHUNK_ONLY, TimingOrigin.INTERPOLATED) else
+                  "(aligned) " if row.timing_origin is TimingOrigin.ALIGNED else "")
+        speaker = f"{_md_text(row.speaker)}: " if row.speaker is not None else ""
         output.add("\n")
-    flags = [row for row in rows if isinstance(row, ReviewFlag)]
-    if flags:
-        output.add("## Review notes\n\n")
-        for row in flags:
-            output.add(f"- {row.utterance_id}: {_markdown(row.reason)} "
-                       f"(by {_markdown(row.producer.package)} {_markdown(row.producer.version)}; {row.id})\n", row)
+        output.add(f"**[{stamp}]** {marker}{speaker}{_md_text(row.text)}", row)
+        for flag in flags.get(row.id, ()):
+            reason = flag.reason.partition(":")[0].replace("-", " ")
+            output.add(f" *(review: {_md_text(reason)})*", flag)
+        output.add("\n")
+    while pending is not None:
+        note(pending)
+        pending = next(coverage, None)
     return output
 
 
 def _segments(header, rows):
-    output = _Output()
+    output = _Output(rows)
     flags = {}
     for row in rows:
         if isinstance(row, ReviewFlag):
@@ -217,7 +250,7 @@ def _timed(rows):
 
 
 def _cue_text(text):
-    return escape("\n".join(line for line in _lf(text).split("\n") if line.strip()), quote=False)
+    return escape("\n".join(line for line in _lf(text.strip()).split("\n") if line.strip()), quote=False)
 
 
 def _speaker(speaker):
@@ -226,7 +259,7 @@ def _speaker(speaker):
 
 def _vtt(header, rows):
     utterances = _timed(rows)
-    output = _Output()
+    output = _Output(rows)
     output.add("WEBVTT\n\n")
     for row in utterances:
         text = _cue_text(row.text)
@@ -241,7 +274,7 @@ def _vtt(header, rows):
 
 
 def _srt(header, rows):
-    output = _Output()
+    output = _Output(rows)
     for index, row in enumerate(_timed(rows), 1):
         text = _cue_text(row.text)
         if row.speaker is not None:
@@ -269,12 +302,12 @@ def _losses(format):
                          + ("a voice annotation." if format == "vtt" else "a text prefix."))}
     return {"words": ("Structured word text and intervals.",),
             "timing_origins": ("Word timing origins.",),
-            "review_flags": ("Review flag structure and evidence references.",),
-            "coverage": ("Coverage structure and evidence references.",),
+            "review_flags": ("Detailed review reasons, producer identity and evidence references.",),
+            "coverage": ("Not-selected and transcribed-empty observations; coverage reasons and evidence references.",),
             "attribution": ("Evidence references, region IDs and attributed region labels.",
-                            "Projection job, segmentation and plan IDs, producer revisions, build state and options."),
-            "timing": ("Source intervals rounded to milliseconds, half away from zero.",),
-            "text": ("CR and CRLF line endings normalized to LF.",)}
+                            "Projection header producer, job, segmentation and plan IDs, options and references."),
+            "timing": ("Utterance end times omitted; display timestamps truncated to whole seconds.",),
+            "text": ()}
 
 
 def _render(source, header, rows, format, name):
@@ -283,13 +316,23 @@ def _render(source, header, rows, format, name):
     output = {"md": _md, "vtt": _vtt, "srt": _srt, "segments-jsonl": _segments}[format](header, rows)
     body = bytes(output.body)
     options = {"format": format, "ordering": "projection", "line_endings": "LF"}
+    normalizations = ()
+    if format != "segments-jsonl":
+        normalizations = ("trim-utterance-outer-whitespace",)
+        options.update(utterance_outer_whitespace="trim")
+    if format == "md":
+        normalizations += ("fold-utterance-line-breaks-and-indentation-to-spaces",)
+        options.update(layout="timestamp-paragraphs", timestamp_precision="seconds", rounding="toward-zero",
+                       review_notes="reason-prefix", coverage_notes=["failed", "not-attempted", "classification-unknown"],
+                       markup="syntax-escaped", utterance_line_breaks="spaces")
     if format in ("vtt", "srt"):
         options.update(timestamp_precision="milliseconds", rounding="half-away-from-zero",
                        blank_payload_lines="remove", markup="entity-escaped",
                        speaker="voice-annotation" if format == "vtt" else "text-prefix")
     descriptor = ConversionDescriptor(source,
-        Converter(f"ai-transcribe.convert.{format}", "1", options),
-        Artifact(name, Sha256.of(body), len(body), format), _losses(format), tuple(output.mappings))
+        Converter(f"ai-transcribe.convert.{format}", "2", options),
+        Artifact(name, Sha256.of(body), len(body), format), _losses(format), tuple(output.mappings),
+        normalizations=normalizations)
     return body, descriptor
 
 
