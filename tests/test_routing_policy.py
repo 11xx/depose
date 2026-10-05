@@ -145,3 +145,43 @@ def test_everyday_settings_ceiling_flag_and_reuse(command, tmp_path, capsys):
     assert first["job_id"] != second["job_id"] and calls["http"]
     effective = next(r for r in records(bundle) if r.kind == "route-plan").data["policy"]["routing_policy"]
     assert effective["max_cost_usd"] == {"value": .3, "source": "request"}
+
+
+@pytest.mark.parametrize("failure,code", [(TransportUnavailable, ErrorCode.CREDENTIAL_UNAVAILABLE),
+    (httpx.ConnectError, ErrorCode.CLOUD_UNAVAILABLE)])
+def test_later_cloud_unavailability_preserves_partial_output(context, tmp_path, monkeypatch, failure, code):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    one_cloud(monkeypatch)
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        if len(calls) == 1:
+            return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.001}}')
+        raise failure("example later refusal")
+    result = provide(replace(request, prefer="cloud"), store=store, policy=policy, runner=FakeTools(duration=121),
+                     worker=lambda *a, **k: pytest.fail("partial cloud result fell back"), http_transport=transport)
+    assert result.status.processing is Processing.FAILED
+    assert result.counts["utterances"] == 1 and len(calls) == 2
+    assert code in {p.code for p in result.problems}
+    assert not result.data["fallbacks"]
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_runtime_price_refusal_falls_back_before_remote_dispatch(context, tmp_path, monkeypatch):
+    from ai_transcribe import cloud
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    one_cloud(monkeypatch)
+    candidate = catalog.cloud_candidates()[0]
+    calls = []
+    def price(route):
+        calls.append(route)
+        return candidate if len(calls) == 1 else replace(candidate, usd_per_1000min=None)
+    monkeypatch.setattr(cloud, "_candidate", price)
+    result = provide(replace(request, prefer="cloud"), store=store, policy=policy, runner=FakeTools(duration=60),
+                     worker=fake_worker, http_transport=lambda payload: pytest.fail("unverifiable cost dispatched"))
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.data["fallbacks"][-1]["reason"]["code"] == "cost-unverifiable"
+    assert result.data["fallbacks"][-1]["to_route"].startswith("local:")
+    assert verify_bundle(Path(request.bundle_dir)) == ()

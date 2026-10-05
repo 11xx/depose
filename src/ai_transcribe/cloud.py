@@ -251,6 +251,13 @@ class CloudEngine:
             request_ref = published(context.writer.add_bytes(request.body, extension="bin", role="http-request-body"), "http-request")
             refs.append(request_ref)
             raw, response_ref, child, sent = None, None, None, False
+            def refuse(problem):
+                nonlocal unavailable
+                if not any(row.get("status") == "complete" for row in rows):
+                    unavailable = problem
+                return AttemptOutcome(Status(Processing.UNAVAILABLE if unavailable else Processing.FAILED),
+                                      problems=(problem,))
+
             def execute(attempt):
                 nonlocal raw, response_ref, unavailable, sent
                 sent = True
@@ -260,15 +267,13 @@ class CloudEngine:
                 except TransportUnavailable:
                     sent = False
                     context.budget.refund(request_estimate)
-                    unavailable = Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, "Cloud credentials are unavailable",
-                        arguments={"route": route.id}, remaining_capabilities=(route.id,))
-                    return AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(unavailable,))
+                    return refuse(Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, "Cloud credentials are unavailable",
+                        arguments={"route": route.id}, remaining_capabilities=(route.id,)))
                 except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                     sent = False
                     context.budget.refund(request_estimate)
-                    unavailable = Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud connection is unavailable",
-                        arguments={"route": route.id, "failure_type": type(exc).__name__})
-                    return AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(unavailable,))
+                    return refuse(Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud connection is unavailable",
+                        arguments={"route": route.id, "failure_type": type(exc).__name__}))
                 truncated = response.truncated or len(response.body) > RESPONSE_MAX_BYTES
                 body = response.body[:RESPONSE_MAX_BYTES]
                 response_ref = published(context.writer.add_bytes(body, extension="bin", role="http-response-body"), "http-response")
