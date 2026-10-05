@@ -242,14 +242,15 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
                                           query, policy, snapshot, snapshot_digest)
             supported = (query.capability == "transcribe" and query.input_kind == "audio"
                          and not query.prompt and not query.keywords and not query.diarization
-                         and len(query.languages) <= 1
-                         and (not query.languages or languages is not None and all(code in languages for code in query.languages)))
+                         and len(query.languages) <= 1)
+            undeclared = any(code not in ("auto", *(languages or ())) for code in query.languages)
             checks = (
                 _check("offline", True, "offline-mode"),
                 _check("installation", runtime is not None, "engine-not-installed"),
                 _check("verification", verified, "model-not-verified"),
                 _check("credentials", True, "credential-absent"),
                 _check("input", supported, "input-unsupported"),
+                EligibilityCheck("language", True, "undeclared-language" if undeclared else None),
                 _check("data-policy", True, "data-policy-denied"),
                 price,
             )

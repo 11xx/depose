@@ -128,6 +128,16 @@ def test_cloud_credentials_policy_and_input_checks_stay_independent(policy):
     assert "data-policy-denied" in zdr["openai:gpt-transcribe"]["reasons"]
 
 
+@pytest.mark.parametrize("name", ["large-v3", None])
+def test_undeclared_local_language_stays_eligible_with_note(policy, tmp_path, name):
+    model = install_assets(policy, tmp_path, name=name)
+    selector = name or model["manifest_digest"]
+    route = rows(policy, ProviderQuery(600, languages=("es",)))[f"local:faster-whisper:cuda:{selector}"]
+    assert route["eligible"] and not route["reasons"]
+    assert {"dimension": "language", "passed": True, "reason": "undeclared-language"} in route["checks"]
+    assert not rows(policy, ProviderQuery(600, languages=("es", "pt")))[route["id"]]["eligible"]
+
+
 def test_cost_duration_ceiling_and_exact_boundary(policy):
     cloud = rows(policy)["openai:gpt-transcribe"]
     assert cloud["cost"]["estimated_usd"] == 0.045

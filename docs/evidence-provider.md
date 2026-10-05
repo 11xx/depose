@@ -83,6 +83,10 @@ evidence, the duration-based cost estimate and explicit `unqualified` status.
 Cloud language rosters are unknown (`null`); language hint cardinality follows
 the route's request contract. Local catalog language declarations are a
 non-exhaustive set; other imported manifests have unknown language support.
+Declared languages are known-supported hints. Other local hints remain eligible
+and carry a passing `language` check with reason `undeclared-language` in listing,
+route plans and retained route-plan evidence. The engine validates the hint;
+an explicit local route never substitutes a cloud route if inference rejects it.
 Listing checks prepared audio input and requested timing, hint count, prompt,
 keyword and diarization support. It does not acquire or prepare media.
 

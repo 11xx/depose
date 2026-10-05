@@ -111,6 +111,23 @@ def fake_worker(request_path, output_path, *, status="complete", text=" Example"
     return {"complete": 0, "partial": 3, "interrupted": 130}[status]
 
 
+def test_undeclared_language_reaches_local_and_is_retained(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    request = replace(request, languages=("es",))
+
+    def worker(request_path, *args, **kwargs):
+        assert json.loads(request_path.read_bytes())["language"] == "es"
+        return fake_worker(request_path, *args, **kwargs)
+
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED
+    route_plan = next(row for row in records(Path(request.bundle_dir)) if row.kind == "route-plan")
+    checks = route_plan.data["routes"][0]["route"]["checks"]
+    assert {"dimension": "language", "passed": True, "reason": "undeclared-language"} in checks
+    assert all(a.route == "provider-pipeline" for a in store.job_status(result.job_id).attempts)
+
+
 def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
     request, policy, store = context
     model = install_assets(policy, tmp_path, profile="cpu")

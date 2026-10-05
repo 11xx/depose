@@ -35,6 +35,21 @@ def test_local_first_then_eligible_preset_order(policy, tmp_path):
     assert all(entry.rationale for entry in resolved.routes)
 
 
+def test_undeclared_hint_preserves_local_preference_and_explicit_route(policy, tmp_path):
+    install_assets(policy, tmp_path)
+    query = ProviderQuery(600, languages=("es",))
+    for route in (None, "local:faster-whisper:cuda:large-v3"):
+        response, resolved = plan(policy, query=query, route=route)
+        assert not response.problems
+        assert resolved.routes[0].route.backend == "local"
+        assert resolved.routes[0].activation == "initial"
+        assert any(check.reason == "undeclared-language" and check.passed
+                   for check in resolved.routes[0].route.checks)
+        assert RoutePlan.from_bytes(resolved.to_bytes()) == resolved
+        if route:
+            assert len(resolved.routes) == 1
+
+
 def test_unavailable_local_and_expensive_cloud_candidates_are_skipped(policy):
     response, resolved = plan(policy, query=ProviderQuery(3600), preset="best")
     assert [entry.route.id for entry in resolved.routes] == [
