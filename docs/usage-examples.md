@@ -38,7 +38,8 @@ ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcrib
 
 `auto` follows [routing settings](../README.md#configuration), with local-first,
 fallback enabled and a $0.20 ceiling as built-in defaults. `--prefer local|cloud`
-and `--no-fallback` override preference and cross-kind fallback per request.
+and `--fallback` / `--no-fallback` override preference and cross-kind fallback
+per request.
 Local models use catalog order and CUDA before CPU; cloud routes use preset
 order. Local absence, verification failure, hardware preflight or worker
 startup/load resource failure can activate cloud. Cloud cost refusals,

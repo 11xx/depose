@@ -823,5 +823,5 @@ that job uses the retained snapshot. Changing settings participates in everyday
 request reuse and produces a different request fingerprint.
 
 `ai-transcribe settings --json` observes the effective defaults without reading
-credentials or local assets. `--prefer`, `--no-fallback`, `--max-cost` and
+credentials or local assets. `--prefer`, `--fallback` / `--no-fallback`, `--max-cost` and
 `--gpu-memory-margin-mb` show the same precedence used for a request.

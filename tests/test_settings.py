@@ -86,3 +86,13 @@ def test_bad_settings_refuse_before_job_submission(tmp_path):
     with JobStore(tmp_path / "jobs") as store, pytest.raises(ProviderFailure) as caught:
         submit(ProvideRequest("/srv/media/example.webm", str(tmp_path / "bundle")), store=store)
     assert "routing.prefer" in caught.value.problem.message
+
+
+def test_affirmative_fallback_overrides_disabled_settings(capsys):
+    configure("[routing]\nfallback = false\n")
+    assert cli.main(["settings", "--fallback", "--json"]) == 0
+    value = json.loads(capsys.readouterr().out)["data"]["policy"]["fallback"]
+    assert value == {"value": True, "source": "request"}
+    assert cli._parse_args(["/srv/media/example.webm"]).fallback is None
+    assert cli._parse_args(["/srv/media/example.webm", "--fallback"]).fallback is True
+    assert cli.main(["settings", "--fallback", "--no-fallback"]) == 2

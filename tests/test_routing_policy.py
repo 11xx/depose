@@ -185,3 +185,20 @@ def test_runtime_price_refusal_falls_back_before_remote_dispatch(context, tmp_pa
     assert result.data["fallbacks"][-1]["reason"]["code"] == "cost-unverifiable"
     assert result.data["fallbacks"][-1]["to_route"].startswith("local:")
     assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_cli_allow_fallback_recovers_disabled_policy(command, tmp_path, capsys):
+    argv, request, policy, store, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    path = settings_path()
+    path.parent.mkdir(parents=True)
+    path.write_text('[routing]\nprefer = "cloud"\nfallback = false\n[cloud]\nmax_cost_usd = 0.0')
+    assert cli.main(argv) == 4
+    capsys.readouterr()
+    assert not calls["worker"] and not calls["http"]
+    assert cli.main([*argv, "--fallback"]) == 0
+    exported, _ = transcript(capsys)
+    _, bundle = current(exported.parent)
+    assert calls["worker"] and not calls["http"]
+    effective = next(r for r in records(bundle) if r.kind == "route-plan").data["policy"]["routing_policy"]
+    assert effective["fallback"] == {"value": True, "source": "request"}

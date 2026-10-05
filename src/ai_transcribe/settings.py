@@ -91,7 +91,10 @@ def effective_policy(*, sources=None, **overrides) -> EffectivePolicy:
 
 def add_policy_arguments(parser):
     parser.add_argument("--prefer", choices=("local", "cloud"), help="Preferred kind for automatic routing")
-    parser.add_argument("--no-fallback", dest="fallback", action="store_false", default=None,
-                        help="Restrict automatic routing to the preferred kind")
+    fallback = parser.add_mutually_exclusive_group()
+    fallback.add_argument("--fallback", action="store_true", default=None,
+                          help="Allow the other kind after a preferred-kind refusal")
+    fallback.add_argument("--no-fallback", dest="fallback", action="store_false",
+                          help="Restrict automatic routing to the preferred kind")
     parser.add_argument("--max-cost", type=float, help="USD ceiling shared by all cloud passes; defaults from settings")
     parser.add_argument("--gpu-memory-margin-mb", type=int, help="Free GPU memory reserved beyond the model requirement")

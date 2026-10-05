@@ -69,6 +69,7 @@ Local-first and cloud-first one-off requests use the same shared ceiling:
 ai-transcribe /srv/media/recording.webm --prefer local --max-cost 0.20
 ai-transcribe /srv/media/recording.webm --prefer cloud --max-cost 0.20
 ai-transcribe /srv/media/recording.webm --prefer cloud --no-fallback
+ai-transcribe /srv/media/recording.webm --prefer cloud --fallback
 ai-transcribe /srv/media/recording.webm --backend local
 ```
 
@@ -76,7 +77,8 @@ Set `routing.prefer = "cloud"` for a cloud-first default. With fallback enabled,
 cloud cost refusals, unavailable credentials, connection failures and provider
 unavailability activate local execution. Local setup or resource refusals can
 activate cloud execution. `routing.fallback = false` or `--no-fallback` restricts
-automatic selection to the preferred kind. `--backend local|openai|openrouter`
+automatic selection to the preferred kind. `--fallback` enables fallback for a
+single job even when settings disable it. `--backend local|openai|openrouter`
 restricts selection to that backend; an explicit model selects one route.
 Empty, poor, partial and indeterminate results do not activate fallback.
 
