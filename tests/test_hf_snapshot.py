@@ -70,6 +70,23 @@ def test_registration_borrows_verified_bytes_and_separates_licence(snapshot):
     assert verify_model("example-model", paths=paths)["manifest_digest"] == model["manifest_digest"]
 
 
+def test_registration_reuses_a_verified_cached_model_card(snapshot):
+    paths, root, engine, repo, revision, fetcher = snapshot
+    (root / "README.md").write_bytes(b"---\nlicense: apache-2.0\n---\nExample model\n")
+    fetcher.download = lambda *args: pytest.fail("cached card was downloaded")
+    assert register(snapshot)["manifest"]["licensing"]["status"] == "declared"
+
+
+def test_redirected_repository_blob_directory_is_refused(snapshot, tmp_path):
+    paths, root, *_ = snapshot
+    blobs = root.parent.parent / "blobs"
+    moved = paths.hub / "alternate-blobs"
+    blobs.rename(moved)
+    blobs.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(LocalError):
+        register(snapshot)
+
+
 @pytest.mark.parametrize("damage", ["changed", "missing", "escape", "extra", "relinked", "directory-link"])
 def test_launch_observation_rehashes_and_rejects_changed_snapshot(snapshot, tmp_path, damage):
     paths, root, *_ = snapshot

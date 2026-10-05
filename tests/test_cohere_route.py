@@ -73,6 +73,8 @@ def test_composed_catalog_declares_stages_without_changing_default(context, tmp_
     planned = RoutePlan.from_dict(resolve_plan(PlanRequest(query), policy).data)
     assert planned.routes[0].route.engine == "faster-whisper"
     assert all(route.route.engine != "cohere+qwen3-align" for route in planned.routes)
+    explicit = RoutePlan.from_dict(resolve_plan(PlanRequest(query, route="local:cohere+qwen3-align"), policy).data)
+    assert explicit.routes[0].route.engine == "cohere+qwen3-align"
     assert route_selector("local:cohere+qwen3-align") == ("cohere+qwen3-align", "cohere+qwen3-align", None)
 
 
@@ -139,3 +141,17 @@ def test_unset_language_refuses_composed_route_honestly(context, tmp_path):
                      worker=lambda *args, **kwargs: pytest.fail("worker launched without language"))
     assert result.status.processing is Processing.UNAVAILABLE
     assert any(problem.code is ErrorCode.LANGUAGE_REQUIRED for problem in result.problems)
+
+
+def test_missing_stage_lock_is_a_typed_listing_refusal(context, monkeypatch):
+    request, policy, store = context
+    from ai_transcribe.local.runtime import load_lock
+    def missing(profile, *, engine):
+        if engine == "cohere-transcribe":
+            raise FileNotFoundError("example missing lock")
+        return load_lock(profile, engine=engine)
+    monkeypatch.setattr("ai_transcribe.provider.load_lock", missing)
+    result = provider_list(ProviderQuery(3), policy)
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert result.problems[0].code is ErrorCode.ENGINE_NOT_INSTALLED
+    assert result.problems[0].field == "runtime.lock"

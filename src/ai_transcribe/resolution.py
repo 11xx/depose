@@ -97,6 +97,12 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
         return ProviderEnvelope("plan resolve", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
     by_id = {route.id: route for route in observations}
     if request.route is not None:
+        if request.route in ("local:cohere+qwen3-align", "local:cohere-transcribe"):
+            engine = request.route.split(":", 1)[1]
+            matches = [route for route in observations if route.engine == engine and route.model == engine]
+            if matches:
+                chosen = next((route for route in matches if route.eligible), matches[0])
+                request = replace(request, route=chosen.id)
         if request.route not in by_id:
             return _invalid("Explicit route is absent from provider observations", route=request.route)
         selected = (request.route,)

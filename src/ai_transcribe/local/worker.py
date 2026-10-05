@@ -144,10 +144,13 @@ def _versions(engine) -> dict[str, Any]:
 def configure_offline(hub_cache: Path) -> None:
     if hub_cache.is_symlink() or not hub_cache.is_dir() or any(hub_cache.iterdir()):
         raise ValueError("hub cache must be an isolated empty directory")
+    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
+        os.environ.pop(name, None)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
                       HF_HOME=str(hub_cache), HF_HUB_CACHE=str(hub_cache / "hub"),
                       HUGGINGFACE_HUB_CACHE=str(hub_cache / "hub"),
-                      TRANSFORMERS_CACHE=str(hub_cache / "transformers"))
+                      TRANSFORMERS_CACHE=str(hub_cache / "transformers"),
+                      NUMBA_CACHE_DIR=str(hub_cache / "numba"), TORCH_HOME=str(hub_cache / "torch"))
 
 
 def _error(exc: BaseException) -> dict[str, Any]:

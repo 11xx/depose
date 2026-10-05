@@ -25,7 +25,8 @@ def worker_environment(runtime: dict, hub_cache: Path, *, gpu_uuid: str | None =
                HUGGINGFACE_HUB_CACHE=str(hub_cache / "hub"),
                TRANSFORMERS_CACHE=str(hub_cache / "transformers"))
     env.update(HF_MODULES_CACHE=str(hub_cache / "modules"),
-               TORCHINDUCTOR_CACHE_DIR=str(hub_cache / "torchinductor"))
+               TORCHINDUCTOR_CACHE_DIR=str(hub_cache / "torchinductor"),
+               NUMBA_CACHE_DIR=str(hub_cache / "numba"), TORCH_HOME=str(hub_cache / "torch"))
     site_packages = Path(runtime["path"]) / runtime["record"]["site_packages"]
     libraries = sorted((site_packages / "nvidia").glob("*/lib"))
     env["LD_LIBRARY_PATH"] = os.pathsep.join(str(path) for path in libraries if path.is_dir())
@@ -77,7 +78,8 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                     streams = {"stdout": log, "stderr": log}
                 margin = (effective_policy().values["gpu_memory_margin_mb"] if gpu_memory_margin_mb is None
                           else gpu_memory_margin_mb)
-                admission = admit_gpu(profile, model_name or (engine if engine != "faster-whisper" else model_digest), compute_type, margin,
+                memory_model = engine if engine != "faster-whisper" else model_name or model_digest
+                admission = admit_gpu(profile, memory_model, compute_type, margin,
                                       observer=admission_observer)
                 process = subprocess.Popen(command, env=worker_environment(assets.runtime, hub_cache,
                                            gpu_uuid=admission.get("device_uuid")),

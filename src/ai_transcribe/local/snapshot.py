@@ -16,7 +16,7 @@ from .models import HubFetcher, _provenance, _required, _set_name, _sync_directo
 def snapshot_path(hub: Path, repo: str, revision: str) -> Path:
     _provenance(repo, revision)
     root = hub / ("models--" + repo.replace("/", "--")) / "snapshots" / revision
-    for path in (root, root.parent, root.parent.parent):
+    for path in (root, root.parent, root.parent.parent, root.parent.parent / "blobs"):
         if path.is_symlink():
             raise ValueError("snapshot directories must not be symlinks")
     if not root.is_dir():
@@ -131,11 +131,14 @@ def borrow_snapshot(repo: str, revision: str, *, engine: str, paths: LocalPaths 
             stage = Path(temporary)
             card = None
             if "README.md" in remote:
-                card_path = stage / "README.md"
-                fetcher.download(repo, revision, remote["README.md"], card_path)
-                _remote_identity(card_path, remote["README.md"])
-                card = card_path.read_bytes()
-                card_path.unlink()
+                if any(row["path"] == "README.md" for row in files):
+                    card = resolve_blob(root, "README.md", paths.hub).read_bytes()
+                else:
+                    card_path = stage / "README.md"
+                    fetcher.download(repo, revision, remote["README.md"], card_path)
+                    _remote_identity(card_path, remote["README.md"])
+                    card = card_path.read_bytes()
+                    card_path.unlink()
             manifest = {"schema": MODEL_SCHEMA, "engine": engine, "repo": repo, "revision": revision,
                         "storage": {"kind": "borrowed-hf-snapshot"}, "files": files, "licenses": [],
                         "remote_code": {row["path"]: row["sha256"] for row in files if row["path"].endswith(".py")},

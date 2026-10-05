@@ -141,7 +141,7 @@ evidence retains an acquisition snapshot and the summary copies that fact.
 
 `ai-transcribe-model-manifest/1` contains `engine`, `repo`, `revision`, `files`
 and `licenses`. Every file has a relative `path`, byte `size` and `sha256`.
-Licence entries contain their file `path` and full UTF-8 `text`. The required
+Licence entries contain their file `path` and full UTF-8 `text`. For faster-whisper, the required
 assets are `model.bin`, `config.json`, `tokenizer.json`,
 `preprocessor_config.json` and at least one of `vocabulary.json` or
 `vocabulary.txt`. The tokenizer must be a nonempty JSON object and is checked
@@ -211,7 +211,7 @@ The launcher accepts `gpu_memory_margin_mb`, `model_name` and an optional
 `admission_observer` callback. A standalone launch with an unclassified model
 uses the conservative catalog requirement.
 
-## Worker requests and output
+## Faster-whisper worker requests and output
 
 `ai_transcribe.local.launch.launch_worker(request_path, output_path,
 profile=..., model_digest=..., compute_type=...)` runs an attempt inside the
@@ -483,3 +483,30 @@ The local benchmark's optional `routes` setting appends
 engine and records both stage identities and timings against the shared source
 plan. Package import verification is separate from opt-in hardware qualification;
 preview and the default tests perform no model loading.
+
+Worker environments remove standard and legacy Hugging Face token variables
+and other inherited API-token variables. Numba, Torch and remote-module caches
+are directed into the attempt's temporary owned cache, preventing inference
+from modifying verified runtime inventories or the shared model cache. Cache
+cleanup occurs after process exit, including interrupted attempts. Named
+transformer manifests use their pinned family memory requirement regardless of
+alias; resource recovery offers verified CPU assets, freeing memory or cloud
+rather than an unsupported precision.
+
+Transformer lock resolution uses the official PyTorch wheel index in addition
+to PyPI. For a CUDA lock:
+
+```bash
+uv pip compile --no-config --default-index https://pypi.org/simple \
+  --extra-index-url https://download.pytorch.org/whl/cu128 \
+  --index-strategy unsafe-best-match --emit-index-url \
+  --python-version 3.12.15 --python-platform x86_64-unknown-linux-gnu \
+  --only-binary :all: --generate-hashes --no-header --no-annotate \
+  src/ai_transcribe/local/locks/cohere-transcribe-cuda.in \
+  -o src/ai_transcribe/local/locks/cohere-transcribe-cuda.txt
+```
+
+CPU uses the `/whl/cpu` index and CPU filenames. The Qwen family uses
+`qwen3-align` filenames. Each descriptor binds the resulting requirements hash,
+complete distribution-version map and immutable Python artifact. Installations
+require hashes and binary wheels for the entire closure.

@@ -254,7 +254,11 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
                 model = models.get(model_digest, {})
                 manifest = model.get("manifest", {})
                 verified = model.get("verified", False) and manifest.get("engine") == engine
-                _, lock_digest, _ = load_lock(profile, engine=engine)
+                try:
+                    _, lock_digest, _ = load_lock(profile, engine=engine)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    raise LocalError("engine-not-installed", "packaged stage lock is invalid",
+                                     "Restore the packaged runtime locks and requirements.") from exc
                 runtime = next((row["record"] for row in runtimes if row["verified"]
                                 and row["record"]["lock_digest"] == lock_digest), None)
                 stages.append({"engine": engine, "model": name, "model_digest": model_digest,

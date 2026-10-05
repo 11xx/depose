@@ -78,7 +78,7 @@ class TransformerEngine:
             {"engine": route.engine, "model": route.model, "route_kind": "local", "stages": list(stages),
              "asr": asr_ref.to_dict(), "alignment": align_ref.to_dict(),
              "source_plan_id": str(context.planned.plan.id), "plan_id": str(planned.plan.id),
-             "alignment_status": align_status.value, "actual_cost_usd": 0.0,
+             "alignment_status": "unavailable" if unavailable else align_status.value, "actual_cost_usd": 0.0,
              "estimated_cost_usd": route.cost.estimated_usd,
              "problems": [problem.to_dict() for problem in problems]}))
         return EngineResult(planned, evidence, rows, status, problems=problems)
