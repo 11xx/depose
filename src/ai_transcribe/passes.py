@@ -82,15 +82,19 @@ def controlled_partial(rows):
 
 def job_outcome(passes, *, nonempty, partial=False):
     statuses = [Status.from_dict(p["status"]) for p in passes]
+    required = [Status.from_dict(p["status"]) for p in passes if p["kind"] != "classify-regions"]
+    active = required or statuses
+    selected_empty = bool(active) and all(s.processing is Processing.ABSTAINED for s in active)
     processing = Processing.SUCCEEDED
     if any(s.processing is Processing.CANCELLED for s in statuses):
         processing = Processing.CANCELLED
     elif any(s.processing is Processing.INDETERMINATE for s in statuses):
         processing = Processing.INDETERMINATE
-    elif any(s.processing is Processing.FAILED for s in statuses):
+    elif any(s.processing is Processing.FAILED for s in required):
         processing = Processing.FAILED
-    elif statuses and not any(s.processing is Processing.SUCCEEDED for s in statuses):
-        processing = Processing.UNAVAILABLE if any(s.processing is Processing.UNAVAILABLE for s in statuses) else Processing.ABSTAINED
+    elif active and not any(s.processing is Processing.SUCCEEDED for s in active) and not (
+            selected_empty and any(s.processing is Processing.SUCCEEDED for s in statuses)):
+        processing = Processing.UNAVAILABLE if any(s.processing is Processing.UNAVAILABLE for s in active) else Processing.ABSTAINED
     incomplete = partial or any(s.result_kind is ResultKind.PARTIAL or s.processing not in
                                (Processing.SUCCEEDED, Processing.ABSTAINED) for s in statuses)
     result = ResultKind.PARTIAL if incomplete else ResultKind.NONEMPTY if nonempty else ResultKind.SUCCESSFUL_EMPTY
@@ -278,13 +282,19 @@ def layer_outcomes(writer, projection, *, timing, languages, passes, diarization
     text_state = "available" if projection and (projection.utterances or any(
         p["status"]["processing"] == "succeeded" for p in transcriptions)) else (
         "unavailable" if transcriptions and all(p["status"]["processing"] == "unavailable" for p in transcriptions)
+        else "deferred" if transcriptions and all(p["status"]["processing"] == "abstained" for p in transcriptions)
         else "failed")
+    region_passes = [p for p in passes if p["kind"] == "classify-regions"]
+    region_state = ("available" if any(p["status"]["processing"] == "succeeded" for p in region_passes) else
+                    "failed" if any(p["status"]["processing"] == "failed" for p in region_passes) else
+                    "unavailable" if region_passes else "available" if projection and any(u.labels for u in projection.utterances)
+                    else "not-requested")
     layers = {"text": {"state": text_state, "requested": True},
               "timing": {"state": timing_state, "requested": timing, "available_detail": available_detail,
                          "reason": "finer timing deferred" if timing == "any" else None},
               "language": {"state": language_state, "requested": bool(languages or language_passes)},
-              "regions": {"state": "available" if projection and any(u.labels for u in projection.utterances)
-                         else "not-requested", "requested": False},
+              "regions": {"state": region_state, "requested": bool(region_passes),
+                          "suppliers": [p["record"] for p in region_passes]},
               "speakers": {"state": "available" if projection and any(u.speaker for u in projection.utterances)
                            else "unavailable" if diarization else "not-requested", "requested": diarization}}
     return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,

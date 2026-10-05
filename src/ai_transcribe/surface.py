@@ -32,7 +32,9 @@ from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_
 from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
 from .settings import effective_policy, validate
-from .region_policy import effective_region_policies, region_overrides
+from .region_policy import effective_region_policies, region_overrides, policy_values
+from .regions import RegionSegmenter
+from .region_pass import classify_regions
 from .summary import PRODUCER, write_summary
 from .passes import align, identify_language, pass_record, select_layers, layer_outcomes, partial_windows, controlled_partial, job_outcome
 
@@ -284,10 +286,11 @@ def job_result(job_id, *, store: JobStore | None = None):
 
 
 def run(job_id, *, store: JobStore | None = None, authority=None, policy: ProviderPolicy | None = None,
-        runner=subprocess_runner, worker=launch_worker, http_transport=None):
+        runner=subprocess_runner, worker=launch_worker, http_transport=None, region_adapter=None):
     if store is None:
         with JobStore() as owned:
-            return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker, http_transport=http_transport)
+            return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker,
+                       http_transport=http_transport, region_adapter=region_adapter)
     identifier = _identifier(job_id)
     snapshot = store.job_status(identifier)
     if snapshot.attempts:
@@ -306,7 +309,8 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
     try:
         store.dispatch(identifier, route="provider-pipeline", request=request.to_dict(), authority=authority,
                        require_unattempted=True,
-                       executor=lambda attempt: _execute(request, policy, store, attempt, runner, worker, authority, http_transport))
+                       executor=lambda attempt: _execute(request, policy, store, attempt, runner, worker,
+                                                         authority, http_transport, region_adapter))
     except ProviderFailure as exc:
         if exc.problem.code not in (ErrorCode.INVALID_REQUEST, ErrorCode.DISPATCH_INDETERMINATE) or not store.job_status(identifier).attempts:
             raise
@@ -353,11 +357,12 @@ def _unavailable(code, detail, route=None):
     return Problem.make(ErrorCode(code), detail, arguments={"route": route, "operation": "local status"})
 
 
-def _execute(request, policy, store, attempt, runner, worker, authority, http_transport):
+def _execute(request, policy, store, attempt, runner, worker, authority, http_transport, region_adapter):
     try:
         with EvidenceWriter(Path(request.bundle_dir), job_id=attempt.job_id, producer=PRODUCER) as writer:
             with tempfile.TemporaryDirectory(prefix=".provider-", dir=writer.directory.parent) as work:
-                return _pipeline(request, policy, store, attempt, runner, worker, writer, Path(work), authority, http_transport)
+                return _pipeline(request, policy, store, attempt, runner, worker, writer, Path(work), authority,
+                                 http_transport, region_adapter)
     except ProviderFailure as exc:
         return AttemptOutcome(Status(Processing.FAILED), problems=(exc.problem,))
     except OSError:
@@ -365,7 +370,7 @@ def _execute(request, policy, store, attempt, runner, worker, authority, http_tr
             "Pipeline requires writable bundle storage", arguments={"operation": "store open"}),))
 
 
-def _pipeline(request, policy, store, attempt, runner, worker, writer, work, authority, http_transport):
+def _pipeline(request, policy, store, attempt, runner, worker, writer, work, authority, http_transport, region_adapter):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
@@ -397,6 +402,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         planned = plan_chunks(prepared, segmentation, writer,
                               limits=EngineLimits(Producer("ai-transcribe.faster-whisper-worker", "1")))
         shared_planned = planned
+        shared_segmentation = segmentation
         query = ProviderQuery(acquired.facts.duration, timing=request.timing, languages=request.languages,
                               prompt=bool(request.prompt), keywords=bool(request.keywords), diarization=request.diarization)
         selections = [_selection(request, query, policy)]
@@ -408,6 +414,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             if selection not in selections:
                 selections.append(selection)
         passes = []
+        region_results, region_maps, region_plans = {}, {}, {}
         primary = None
         completed_routes = set()
         for selection in selections:
@@ -415,7 +422,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 continue
             if primary is not None and status.processing is Processing.CANCELLED:
                 break
-            planned, projection, projection_ref, inference_ref = shared_planned, None, None, None
+            planned, segmentation = shared_planned, shared_segmentation
+            projection, projection_ref, inference_ref = None, None, None
             pending_rows = ()
             text_entry = None
             language_pass, window_languages = None, None
@@ -457,15 +465,49 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     fallback = Fallback(previous, route.id, failure, replace(route.cost, price_evidence=price_refs[route.id]))
                     fallbacks.append(fallback)
                     store.record_fallbacks(attempt.id, tuple(fallbacks))
+                region_policy = policy_values(selected.region_policy)
+                detected = None
+                if region_policy.mode != "off":
+                    if region_policy.provider not in region_results:
+                        region_result = classify_regions(writer, prepared, shared_planned, shared_segmentation,
+                            provider=region_policy.provider, paths=policy.paths, adapter=region_adapter, work_directory=work)
+                        region_results[region_policy.provider] = region_result
+                        passes.append(region_result.entry)
+                        references.append(region_result.record)
+                        if region_result.problem:
+                            problems.append(region_result.problem)
+                    region_result = region_results[region_policy.provider]
+                    if region_result.integrity_failure:
+                        raise ProviderFailure(region_result.problem)
+                    if region_policy.requires_regions and region_result.detected is None:
+                        failure, previous = region_result.problem, route.id
+                        continue
+                    detected = region_result.detected
+                if detected is None:
+                    segmentation, execution_plan = shared_segmentation, shared_planned
+                else:
+                    map_key = canonical_bytes({"policy": selected.region_policy, "detected": detected.record.to_dict()})
+                    if map_key not in region_maps:
+                        region_maps[map_key] = segment_audio(prepared, writer,
+                            segmenter=RegionSegmenter(detected, region_policy, selected.region_policy, request.region_seconds))
+                    segmentation = region_maps[map_key]
+                    plan_key = (map_key, route.engine == "cohere-transcribe")
+                    if plan_key not in region_plans:
+                        region_plans[plan_key] = plan_chunks(prepared, segmentation, writer,
+                            limits=EngineLimits(Producer("ai-transcribe.cohere-transcribe-worker" if plan_key[1] else
+                                                         "ai-transcribe.faster-whisper-worker", "1"),
+                                                max_input_seconds=35 if plan_key[1] else None),
+                            padding_seconds=region_policy.padding_seconds)
+                    execution_plan = region_plans[plan_key]
+                language_pass, window_languages = None, None
                 transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
                 from .local.composition import TransformerEngine
                 local_engine = LocalEngine(_infer, worker) if route.engine == "faster-whisper" else TransformerEngine(_infer, worker)
                 engine = {"local": local_engine, "openai": OpenAIEngine(transport),
                           "openrouter": OpenRouterEngine(transport)}[route.backend]
-                execution_plan = shared_planned
-                if route.engine == "cohere-transcribe" and not request.languages:
+                if execution_plan.plan.chunks and route.engine == "cohere-transcribe" and not request.languages:
                     from .segment import bound_plan
-                    execution_plan = bound_plan(prepared, shared_planned, writer, max_input_seconds=35)
+                    execution_plan = bound_plan(prepared, execution_plan, writer, max_input_seconds=35)
                     window_languages, lid_entry, language_pass, lid_problems = identify_language(
                         writer, execution_plan, segmentation, prepared, policy=execution_policy, work=work,
                         worker=worker, infer_worker=_infer, profile=route.profile)
@@ -481,7 +523,13 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                         recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
                                         keywords=request.keywords, timing=request.timing, diarization=request.diarization,
                                         window_languages=window_languages, language_ref=language_pass)
-                if (language_pass is not None and not any(w["language"] for w in window_languages.values())):
+                if not execution_plan.plan.chunks:
+                    from .engines import EngineResult
+                    abstention = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-abstention",
+                        PRODUCER, {"route": route.id}, Status(Processing.ABSTAINED),
+                        (segmentation.record, execution_plan.record), {"reason": "no selected cores"}))
+                    result = EngineResult(execution_plan, abstention, (), Processing.ABSTAINED)
+                elif (language_pass is not None and not any(w["language"] for w in window_languages.values())):
                     from .engines import EngineResult
                     result = EngineResult(execution_plan, language_pass, (), Processing.UNAVAILABLE,
                                           lid_problems[0] if lid_problems else Problem.make(ErrorCode.LANGUAGE_REQUIRED,
@@ -499,7 +547,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     continue
                 problems.extend(result.problems)
                 text_entry, text_pass = pass_record(writer, "transcribe", route.id, planned, segmentation,
-                    status=Status(worker_status, ResultKind.PARTIAL if partial_windows(rows) or worker_status is not Processing.SUCCEEDED
+                    status=Status(worker_status, ResultKind.NONE if worker_status is Processing.ABSTAINED else
+                                  ResultKind.PARTIAL if partial_windows(rows) or worker_status is not Processing.SUCCEEDED
                                   else ResultKind.NONEMPTY if any(r["record"] == "segment" for r in rows) else ResultKind.SUCCESSFUL_EMPTY), inference=inference_ref,
                     consumed=(prepared.record, *((language_pass,) if language_pass else ())))
                 text_entry["source_plan_id"] = str(shared_planned.plan.id)
@@ -572,11 +621,11 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 entry.update(projection_id=str(projection.header.id), projection=projection_ref.to_dict())
                 passes.append(entry)
             if primary is None:
-                primary = (planned, projection, projection_ref, inference_ref, status)
+                primary = (planned, segmentation, projection, projection_ref, inference_ref, status)
         if primary:
-            planned, projection, projection_ref, inference_ref, status = primary
+            planned, segmentation, projection, projection_ref, inference_ref, status = primary
             processing, result_kind = job_outcome(passes, nonempty=any(p["status"]["result_kind"] == "nonempty"
-                                                for p in passes) or bool(projection.utterances))
+                                                for p in passes if p["kind"] == "transcribe") or bool(projection.utterances))
             status = replace(status, processing=processing, result_kind=result_kind)
             passes_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
                 {"primary_projection_id": str(projection.header.id) if projection else None}, status,

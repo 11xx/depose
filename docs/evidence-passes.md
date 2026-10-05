@@ -15,7 +15,7 @@ pass plan; missing capabilities never authorize an unrecorded model invocation.
 | `transcribe` | Reference PCM, segmentation, chunk plan, optional language evidence | Raw hypotheses, text, native timing and language when supplied by the engine |
 | `align` | The same reference PCM and executed windows, exact retained hypotheses, language hints or observations | Raw alignment predictions, matched word intervals and unmatched units |
 | `identify-language` | Reference PCM and executed windows | Per-window language code, probability and full language probability distribution |
-| `classify-regions` | Reference PCM and segmentation | Attributed region labels; reserved for additional detectors |
+| `classify-regions` | Reference PCM, sample clock, initial fixed map/plan, pinned executable | Attributed full-duration region map or an explicit unavailable/failed layer |
 | `identify-speakers` | Reference PCM and windows | Attributed speaker observations; reserved for additional diarizers |
 
 `--timestamps chunk` requests text with the available timing; finer timing is
@@ -34,6 +34,46 @@ the exact consumed bytes. Alignment consumes a transcription inference record
 and its retained worker output, not a rendered Markdown transcript. Language
 consumption binds the language pass record and the window ID. Workers execute
 serially, with independent preflight and resource admission.
+
+## Region classification and selection
+
+`classify-regions` observes the exact prepared 16 kHz signed 16-bit mono PCM.
+Its `pass-plan` binds the preparation, initial fixed map and plan, their input
+closure digests, sample clock, executable path/hash/version, verification
+observation and CPU execution options before adapter invocation. The
+`evidence-pass` binds the returned detector map and any retained provider files.
+One detection is shared by routes using that provider; each route applies its
+own frozen [region policy](evidence-provider.md#operator-settings-and-submissions).
+Language identification and recognition consume that route's selected windows.
+
+`ai_transcribe.region_pass.RegionAdapter.classify` receives the prepared audio,
+verified executable, work directory, execution options and evidence writer,
+and returns an attributed `SpeechMap`. The adapter retains provider artifacts
+through the writer and includes their references in the map. It verifies any
+provider echo of the PCM digest, rate, sample count and clock before returning.
+The consumer validates map lineage, full coverage, sample-aligned boundaries
+and unchanged PCM and executable bytes. Invalid maps or changed PCM refuse
+inference; detector execution failures select audio with exact
+`classification-unknown` coverage. Uncertain cells use `Selection.UNKNOWN` in
+the detector map and remain selected without claiming detector failure.
+Continuous-absence gating requires evaluated speech and singing interval
+maxima declared by `options.score_aggregation = "maximum"`; averages cannot
+justify exclusion. Raw evidence and consumer selections remain separate.
+
+`PhonotopeRegionsAdapter` is the named integration seam for the phonotope wire
+contract. It reports `regions-unavailable` until its contract reader and
+invocation are implemented. Registration alone does not supply that adapter.
+An unavailable provider records an unavailable regions layer and uses fixed
+segmentation. With `requires_regions`, the route refuses before ASR with
+registration or explicit policy-change recovery. Actual detector failures
+fail open even when regions are required. Optional unavailable or failed
+regions make a successful transcription partial; their recorded cause remains
+visible. `--regions off` requests the fixed pipeline without a region pass.
+
+If policy selects no cores, transcription records an `abstained` pass with
+result `none`; no ASR, language or alignment worker runs. The empty projection
+contains attributed exclusion coverage. It does not assert that recognition
+completed with empty text.
 
 The `evidence-layers` record uses `ai-transcribe-evidence-layers/1`. Each layer
 records its requested detail, state, reason and supplier references. States are

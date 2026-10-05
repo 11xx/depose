@@ -194,9 +194,11 @@ capabilities are skipped, rather than receiving unsupported hints.
 `local-unavailable` activates subsequent local routes and the first cloud
 candidate only when local execution is unavailable. Unavailability is absence
 of an installed engine, an unverified model, failed hardware preflight,
-inability to start the worker, or insufficient resources during model load.
+inability to start the worker, insufficient resources during model load,
+or an unavailable required region provider.
 These conditions are recorded as `engine-not-installed`, `model-not-verified`,
-`preflight-unavailable`, `worker-start-failed` and `local-resources-unavailable`;
+`preflight-unavailable`, `worker-start-failed`, `local-resources-unavailable`
+and `regions-unavailable`;
 `cloud_fallback_allowed(reason)` accepts only that set.
 Cloud-preferred plans place local routes after the cloud candidates with
 `cloud-route-unavailable` activation. Missing credentials, failed connection

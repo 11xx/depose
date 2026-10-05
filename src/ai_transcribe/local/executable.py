@@ -43,12 +43,14 @@ class PinnedExecutable:
         if current.identity != self.identity:
             raise LocalError("executable-changed", "Provider registration differs from the planned identity",
                              "Re-register the executable and submit a fresh request.")
-        result = subprocess.run([self.identity["path"], *arguments], check=True,
-                                capture_output=True, env=isolated_environment(), timeout=timeout)
-        after = verify_executable(self.name, paths=self.paths)
-        if after.identity != self.identity:
-            raise LocalError("executable-changed", "Provider registration changed during execution",
-                             "Re-register the executable and submit a fresh request.")
+        try:
+            result = subprocess.run([self.identity["path"], *arguments], check=True,
+                                    capture_output=True, env=isolated_environment(), timeout=timeout)
+        finally:
+            after = verify_executable(self.name, paths=self.paths)
+            if after.identity != self.identity:
+                raise LocalError("executable-changed", "Provider registration changed during execution",
+                                 "Re-register the executable and submit a fresh request.")
         return result
 
 

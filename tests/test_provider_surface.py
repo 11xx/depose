@@ -41,7 +41,7 @@ def context(tmp_path, monkeypatch):
     info = tmp_path / "example.info.json"
     info.write_text('{ "id": "example-video", "title": "Example", "extractor_key": "Example", '
                     '"webpage_url": "https://example.invalid/watch/example-video" }\n')
-    request = ProvideRequest(str(source), str(tmp_path / "bundle"), str(info))
+    request = ProvideRequest(str(source), str(tmp_path / "bundle"), str(info), region_mode="off")
     with JobStore(tmp_path / "jobs") as store:
         yield request, policy, store
 
@@ -549,7 +549,8 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, l
     env, source, info = subprocess_assets(tmp_path, interrupt is not None, fail=fail, load_fail=load_fail)
     directory = tmp_path / "bundle"
     command = [sys.executable, "-m", "ai_transcribe", "provide", str(source), "--bundle-dir", str(directory),
-               "--engine", "faster-whisper", "--model", "large-v3", "--info-json", str(info), "--offline", "--json"]
+               "--engine", "faster-whisper", "--model", "large-v3", "--info-json", str(info), "--offline", "--json",
+               "--regions", "off"]
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         if interrupt:

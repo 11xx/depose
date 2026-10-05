@@ -89,3 +89,12 @@ def test_cli_registration_and_status(executable, monkeypatch, capsys):
     assert main(["local", "status", "--verify"]) == 0
     status = json.loads(capsys.readouterr().out)["executables"][0]
     assert status["verified"] and status["verification"]["kind"] == "full-sha256"
+
+
+def test_failed_execution_still_verifies_executable_after_exit(executable):
+    path, paths = executable
+    path.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then printf "example 1\\n"; exit 0; fi\n'
+                    'printf "changed" > "$0"\nexit 1\n')
+    registered = register_executable("phonotope", path, paths=paths)
+    with pytest.raises(LocalError, match="executable-changed"):
+        registered.run([])

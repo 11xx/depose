@@ -137,6 +137,12 @@ environment shared by local runtimes. A replaced binary, changed registration,
 missing file or retargeted path produces `executable-changed`; recovery is
 explicit re-registration followed by a fresh request.
 
+The [region pass adapter](evidence-passes.md#region-classification-and-selection)
+consumes these identities. Executable registration and adapter availability are
+separate: a registered phonotope without its wire adapter produces an
+unavailable regions layer. Normal transcription performs no runtime install,
+model download or GPU admission for the CPU region pass.
+
 ## Models
 
 `models fetch` is the model subsystem's only network operation. It downloads

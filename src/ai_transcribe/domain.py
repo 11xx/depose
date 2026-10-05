@@ -258,6 +258,7 @@ class ErrorCode(str, Enum):
     EXECUTABLE_CHANGED = "executable-changed"
     EXECUTABLE_INVALID = "executable-invalid"
     REGIONS_UNAVAILABLE = "regions-unavailable"
+    REGIONS_FAILED = "regions-failed"
     PREFLIGHT_UNAVAILABLE = "preflight-unavailable"
     LOCAL_RESOURCES_UNAVAILABLE = "local-resources-unavailable"
     WORKER_START_FAILED = "worker-start-failed"
@@ -310,6 +311,7 @@ class Problem(Wire):
             ErrorCode.EXECUTABLE_CHANGED: ("local register",),
             ErrorCode.EXECUTABLE_INVALID: ("local register",),
             ErrorCode.REGIONS_UNAVAILABLE: ("local register", "submit"),
+            ErrorCode.REGIONS_FAILED: ("submit",),
             ErrorCode.CLOUD_UNAVAILABLE: ("provider list",),
             ErrorCode.CREDENTIAL_UNAVAILABLE: ("provider list",),
             ErrorCode.PREFLIGHT_UNAVAILABLE: ("local status",),

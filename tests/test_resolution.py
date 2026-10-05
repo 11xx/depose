@@ -125,6 +125,7 @@ def test_plan_retains_stable_snapshot_and_selection_evidence(policy):
     assert first.cloud_fallback_triggers == (
         "engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed",
         "local-resources-unavailable",
+        "regions-unavailable",
     )
 
 

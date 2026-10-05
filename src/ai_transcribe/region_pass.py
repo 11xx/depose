@@ -1,0 +1,113 @@
+"""An attributed region pass over the consumer's unchanged reference samples."""
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Protocol
+
+from .domain import (Classification, ErrorCode, Problem, Processing, Producer, ProviderFailure,
+                     Reference, ResultKind, SpeechMap, Status, Wire)
+from .local.assets import LocalError, LocalPaths
+from .local.executable import PinnedExecutable, verify_executable
+from .passes import pass_record, plan_pass
+from .evidence import EvidenceWriter
+from .prepare import PreparedAudio
+from .segment import FixedSegmenter, SegmentedAudio, _same_reference, segment_audio
+
+OPTIONS = {"device": "cpu", "threads": 1}
+
+
+class RegionAdapter(Protocol):
+    def classify(self, reference: PreparedAudio, executable: PinnedExecutable, *,
+                 work_directory: Path, options: dict, writer: EvidenceWriter) -> SpeechMap:
+        """Validate provider evidence against the exact PCM, sample count and clock."""
+        ...
+
+
+class PhonotopeRegionsAdapter:
+    """Adapter seam for the phonotope region evidence contract."""
+
+    def classify(self, reference, executable, *, work_directory, options, writer):
+        raise LocalError("regions-unavailable", "The phonotope regions wire adapter is unavailable",
+                         "Install a consumer with the phonotope adapter, or select regions off explicitly.")
+
+
+@dataclass(frozen=True)
+class RegionProvider(Wire):
+    id: str
+    executable: dict | None
+    verification: dict | None
+
+
+@dataclass(frozen=True)
+class RegionPass:
+    detected: SegmentedAudio | None
+    entry: dict
+    record: Reference
+    problem: Problem | None
+    integrity_failure: bool = False
+
+
+@dataclass(frozen=True)
+class ReturnedRegionMap:
+    speech_map: SpeechMap
+
+    def segment(self, reference):
+        return self.speech_map
+
+
+def classify_regions(writer, prepared, planned, segmentation, *, provider="phonotope", paths=None,
+                     adapter: RegionAdapter | None = None, work_directory):
+    paths = paths or LocalPaths()
+    executable, plan_ref, detected, problem = None, None, None, None
+    selected = RegionProvider(f"local:{provider}", None, None)
+    state, integrity_failure = Processing.UNAVAILABLE, False
+    try:
+        _same_reference(prepared, prepared.content.sha256, prepared.samples, prepared.sample_rate)
+        executable = verify_executable(provider, paths=paths)
+        selected = RegionProvider(f"local:{provider}", executable.identity, executable.verification)
+        plan_ref = plan_pass(writer, "classify-regions", selected, planned, segmentation, prepared,
+                             options=OPTIONS)
+        speech_map = (adapter or PhonotopeRegionsAdapter()).classify(
+            prepared, executable, work_directory=work_directory, options=dict(OPTIONS), writer=writer)
+        current = verify_executable(provider, paths=paths)
+        if current.identity != executable.identity:
+            raise LocalError("executable-changed", "Executable registration changed during classification",
+                             "Re-register the executable and submit a fresh request.")
+        _same_reference(prepared, prepared.content.sha256, prepared.samples, prepared.sample_rate)
+        speech_map = SpeechMap.from_bytes(speech_map.to_bytes())
+        speech_map = replace(speech_map, references=tuple(dict.fromkeys((*speech_map.references, plan_ref))),
+            options={**speech_map.options, "execution": OPTIONS,
+                     "executable_identity_digest": executable.identity["identity_digest"]})
+        detected = segment_audio(prepared, writer, segmenter=ReturnedRegionMap(speech_map))
+        state = Processing.SUCCEEDED
+    except LocalError as exc:
+        state = Processing.FAILED if exc.code == "regions-failed" else Processing.UNAVAILABLE
+        problem = Problem.make(ErrorCode(exc.code), exc.detail,
+            arguments={"provider": provider, "recovery": exc.recovery,
+                       "request_changes": {"requires_regions": False, "region_mode": "off"}})
+    except (ProviderFailure, ValueError, TypeError, AttributeError) as exc:
+        state, integrity_failure = Processing.FAILED, True
+        problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(
+            ErrorCode.INVALID_REQUEST, "Region adapter must return a valid map of the unchanged prepared audio",
+            field="regions", arguments={"provider": provider})
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        state = Processing.FAILED
+        problem = Problem.make(ErrorCode.REGIONS_FAILED, "Region detector failed; audio remains selected",
+                               arguments={"provider": provider, "failure_type": type(exc).__name__})
+    if plan_ref is None:
+        plan_ref = plan_pass(writer, "classify-regions", selected, planned, segmentation, prepared, options=OPTIONS)
+    if state is Processing.FAILED and not integrity_failure:
+        fallback = FixedSegmenter(segmentation.speech_map.options["region_seconds"]).segment(prepared)
+        fallback = replace(fallback, producer=Producer("ai-transcribe.region-fallback", "1"),
+            references=(prepared.record, plan_ref),
+            regions=tuple(replace(r, classification=Classification.UNKNOWN,
+                                 selection_reason="detector failed: selected") for r in fallback.regions),
+            options={**fallback.options, "detector_failure": problem.to_dict()})
+        detected = segment_audio(prepared, writer, segmenter=ReturnedRegionMap(fallback))
+    status = Status(state, ResultKind.NONEMPTY if state is Processing.SUCCEEDED else ResultKind.NONE)
+    entry, pass_ref = pass_record(writer, "classify-regions", selected.id, planned, segmentation,
+        status=status, consumed=(prepared.record, plan_ref), outputs=(detected.record,) if detected else (),
+        problems=(problem,) if problem else ())
+    return RegionPass(detected, entry, pass_ref, problem, integrity_failure)
