@@ -19,7 +19,8 @@ def main(argv: list[str]) -> int:
     install.add_argument("engine", choices=("faster-whisper",))
     install.add_argument("--profile", choices=("cuda", "cpu"), required=True)
     install.add_argument("--json", action="store_true", help="Emit the full runtime.json identity")
-    commands.add_parser("status")
+    status = commands.add_parser("status")
+    status.add_argument("--verify", action="store_true", help="Rehash every installed runtime and model")
     prune = commands.add_parser("prune", help="Remove runtimes selected by no current lock")
     prune.add_argument("--yes", action="store_true", help="Remove candidates; otherwise only list them")
     models = groups.add_parser("models", help="Manage pinned model manifests")
@@ -48,13 +49,13 @@ def main(argv: list[str]) -> int:
             elif args.command == "prune":
                 result = prune_runtimes(paths=paths, yes=args.yes)
             else:
-                result = {"runtimes": runtime_status(paths), "models": model_status(paths)}
+                result = {"runtimes": runtime_status(paths, force=args.verify), "models": model_status(paths, force=args.verify)}
         elif args.command == "fetch":
             result = fetch_model(args.repo, args.revision, paths=paths, name=args.name)
         elif args.command == "import":
             result = import_model(args.directory, paths=paths, name=args.name)
         else:
-            result = verify_model(args.model, paths=paths) if args.model else model_status(paths)
+            result = verify_model(args.model, paths=paths) if args.model else model_status(paths, force=True)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         if isinstance(result, list) and any(not record["verified"] for record in result):
             return 1

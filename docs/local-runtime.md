@@ -13,10 +13,20 @@ selected by digest. Listing verifies bytes but does not probe a GPU or start a
 worker. Installation, verification and actual execution readiness remain
 separate checks.
 
+Successful inventory verification is cached per process for listing, status and
+preflight. Every reuse compares all entry names, device/inode identities, file
+types, sizes, modification times and change times; replacements, edits, additions
+and deletions invalidate it. Runtime identity, packaged locks and worker-source
+digests are checked on every observation. `local status --verify` and
+`models verify` clear cached success and rehash full inventories. Worker-side model
+verification also hashes all model bytes before engine import. Cached observations
+do not establish hardware readiness or authorize dispatch.
+
 ```bash
 ai-transcribe local install faster-whisper --profile cuda
 ai-transcribe local install faster-whisper --profile cpu
 ai-transcribe local status
+ai-transcribe local status --verify
 ai-transcribe local prune
 ai-transcribe local prune --yes
 ai-transcribe models fetch --engine faster-whisper --repo example/whisper-model \

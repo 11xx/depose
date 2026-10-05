@@ -5,6 +5,7 @@ import json
 import os
 import re
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -100,13 +101,46 @@ def inventory(root: Path, *, runtime: bool = False) -> list[dict[str, Any]]:
     return sorted(records, key=lambda record: record["path"])
 
 
-def verify_files(root: Path, records: list[dict[str, Any]], *, runtime: bool = False) -> None:
+def _inventory_stamp(root: Path) -> tuple:
+    def fail(error):
+        raise error
+    entries = [("", root)]
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
+        for name in dirs + files:
+            path = Path(directory) / name
+            entries.append((path.relative_to(root).as_posix(), path))
+    facts = []
+    for name, path in sorted(entries):
+        value = path.lstat()
+        facts.append((name, value.st_dev, value.st_ino, value.st_mode, value.st_size,
+                      value.st_mtime_ns, value.st_ctime_ns))
+    return tuple(facts)
+
+
+@lru_cache(maxsize=64)
+def _verified_inventory(root: str, records: bytes, runtime: bool, stamp: tuple) -> None:
+    path = Path(root)
+    if inventory(path, runtime=runtime) != json.loads(records):
+        raise ValueError("asset inventory, size or SHA-256 mismatch")
+    if _inventory_stamp(path) != stamp:
+        raise ValueError("assets changed during verification")
+
+
+def verify_files(root: Path, records: list[dict[str, Any]], *, runtime: bool = False,
+                 use_cache: bool = False) -> None:
     if not records or len({record["path"] for record in records}) != len(records):
         raise ValueError("empty or duplicate asset inventory")
     for record in records:
         safe_relative(record["path"])
-    if inventory(root, runtime=runtime) != records:
-        raise ValueError("asset inventory, size or SHA-256 mismatch")
+    if use_cache:
+        stamp = _inventory_stamp(root)
+        _verified_inventory(str(root.absolute()), canonical_bytes(records), runtime, stamp)
+        if _inventory_stamp(root) != stamp:
+            raise ValueError("assets changed during verification")
+    else:
+        _verified_inventory.cache_clear()
+        if inventory(root, runtime=runtime) != records:
+            raise ValueError("asset inventory, size or SHA-256 mismatch")
 
 
 @contextmanager

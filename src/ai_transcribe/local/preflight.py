@@ -29,5 +29,5 @@ def preflight(profile: str, model_digest: str, *, paths: LocalPaths | None = Non
         raise LocalError("model-not-verified", "transcription requires a pinned manifest digest",
                          "ai-transcribe models verify NAME")
     runtime = verify_runtime(profile, paths=paths)
-    model = verify_model(model_digest, paths=paths)
+    model = verify_model(model_digest, paths=paths, force=False)
     return LocalAssets(runtime, model)

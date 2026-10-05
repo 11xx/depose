@@ -105,7 +105,8 @@ unknown rates yield `cost-unverifiable` with a null estimate. A verifiable
 estimate above the ceiling yields `cost-ceiling-exceeded`. Local provider
 charges are invariant at zero; hardware and electricity costs are not estimated.
 
-Listing reads and hashes owned runtime/model bytes without constructing HTTP
+Listing verifies owned runtime/model bytes with process-local reuse keyed by
+complete inventory stat facts, without constructing HTTP
 clients, importing engines, probing hardware, loading weights or starting
 workers. It reports CPU and CUDA profiles separately and accepts only runtime
 locks matching the packaged profile. Friendly names `large-v3` and `turbo`
@@ -113,6 +114,9 @@ resolve to retained manifest digests; their labels are supplier assignments,
 not a verification of model family. Other retained manifests are listed by
 digest. Local eligibility establishes asset availability, not GPU usability,
 memory sufficiency or worker startup; execution must check those separately.
+File changes invalidate reuse; packaged locks and the worker digest are checked
+on every observation. `models verify` and `local status --verify` force full
+rehashing; the worker independently rehashes its model before engine import.
 
 Credential presence uses environment values and private plain authinfo/netrc
 files, returning no secrets or credential paths. Key commands, encrypted files

@@ -330,6 +330,93 @@ def test_preflight_checks_tokenizer_even_if_manifest_inventory_omits_it(paths):
         preflight("cpu", modified.name, paths=paths)
 
 
+def test_observations_and_preflight_reuse_inventory_hashes(paths, monkeypatch):
+    from ai_transcribe.local import assets
+    from ai_transcribe.provider import ProviderPolicy, provider_list
+    install_runtime("cpu", paths=paths, installer=fake_installer)
+    model = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="large-v3")
+    calls = []
+    original = assets.file_digest
+    def hashed(path):
+        calls.append(path)
+        return original(path)
+    monkeypatch.setattr(assets, "file_digest", hashed)
+    policy = ProviderPolicy(paths=paths, credentials={})
+    provider_list(policy=policy)
+    first = len(calls)
+    assert first > 0
+    for _ in range(2):
+        provider_list(policy=policy)
+        preflight("cpu", model["manifest_digest"], paths=paths)
+    assert len(calls) == first
+    runtime_status(paths, force=True)
+    model_status(paths, force=True)
+    assert len(calls) > first
+
+
+@pytest.mark.parametrize("asset", ["runtime", "model"])
+@pytest.mark.parametrize("mutation", ["rewrite", "extra", "missing", "symlink"])
+def test_cached_inventory_invalidates_on_asset_changes(paths, tmp_path, asset, mutation):
+    installed = install_runtime("cpu", paths=paths, installer=fake_installer)
+    model = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
+    assert runtime_status(paths)[0]["verified"] and model_status(paths)[0]["verified"]
+    root = Path(installed["path"] if asset == "runtime" else model["path"])
+    target = Path(installed["python"]) if asset == "runtime" else root / "model.bin"
+    if mutation == "rewrite":
+        before = target.stat()
+        target.write_bytes(b"x" * before.st_size)
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    elif mutation == "extra":
+        (root / "extra.bin").write_bytes(b"Example extra file")
+    elif mutation == "missing":
+        target.unlink()
+    else:
+        outside = tmp_path / "outside.bin"
+        outside.write_bytes(target.read_bytes())
+        target.unlink()
+        target.symlink_to(outside)
+    status = runtime_status(paths) if asset == "runtime" else model_status(paths)
+    assert not status[0]["verified"]
+
+
+def test_explicit_cli_verification_bypasses_successful_cache(paths, monkeypatch, capsys):
+    install_runtime("cpu", paths=paths, installer=fake_installer)
+    fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="example-model")
+    assert runtime_status(paths)[0]["verified"] and model_status(paths)[0]["verified"]
+    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("ai_transcribe.local.assets.file_digest", lambda path: "0" * 64)
+    assert main(["local", "status"]) == 0
+    cached = json.loads(capsys.readouterr().out)
+    assert cached["runtimes"][0]["verified"] and cached["models"][0]["verified"]
+    assert main(["local", "status", "--verify"]) == 0
+    fresh = json.loads(capsys.readouterr().out)
+    assert not fresh["runtimes"][0]["verified"] and not fresh["models"][0]["verified"]
+    assert main(["models", "verify"]) == 1
+    assert not json.loads(capsys.readouterr().out)[0]["verified"]
+    assert main(["local", "status"]) == 0
+    refreshed = json.loads(capsys.readouterr().out)
+    assert not refreshed["runtimes"][0]["verified"] and not refreshed["models"][0]["verified"]
+
+
+def test_inventory_changed_during_hash_is_never_cached_as_verified(paths, monkeypatch):
+    from ai_transcribe.local import assets
+    model = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
+    original = assets.file_digest
+    changed = False
+    def hashed(path):
+        nonlocal changed
+        result = original(path)
+        if path.name == "model.bin" and not changed:
+            changed = True
+            path.write_bytes(b"x" * path.stat().st_size)
+        return result
+    monkeypatch.setattr(assets, "file_digest", hashed)
+    with pytest.raises(LocalError, match="changed during verification"):
+        verify_model(model["manifest_digest"], paths=paths, force=False)
+    with pytest.raises(LocalError, match="SHA-256 mismatch"):
+        verify_model(model["manifest_digest"], paths=paths, force=False)
+
+
 def test_asset_cli_dispatch_leaves_transcription_path_unused(paths, monkeypatch, capsys):
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
     monkeypatch.setattr("ai_transcribe.cli.run_everyday", lambda args: pytest.fail("transcription dispatched"))

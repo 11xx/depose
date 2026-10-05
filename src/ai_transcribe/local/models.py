@@ -98,14 +98,14 @@ def build_manifest(root: Path, *, repo: str, revision: str) -> dict:
             "revision": revision.lower(), "files": files, "licenses": _licenses(root, files)}
 
 
-def check_manifest(root: Path, manifest: dict, expected_digest: str | None = None) -> str:
+def check_manifest(root: Path, manifest: dict, expected_digest: str | None = None, *, use_cache: bool = False) -> str:
     if manifest["schema"] != MODEL_SCHEMA or manifest["engine"] != "faster-whisper":
         raise ValueError("unsupported model manifest")
     _provenance(manifest["repo"], manifest["revision"])
     actual = digest(manifest)
     if expected_digest is not None and actual != expected_digest:
         raise ValueError("model manifest digest mismatch")
-    verify_files(root, manifest["files"])
+    verify_files(root, manifest["files"], use_cache=use_cache)
     _required(root, {record["path"] for record in manifest["files"]})
     if _licenses(root, manifest["files"]) != manifest["licenses"]:
         raise ValueError("retained licence text mismatch")
@@ -273,26 +273,26 @@ def resolve_model(selector: str, paths: LocalPaths) -> str:
                          "ai-transcribe models import DIR --name NAME") from exc
 
 
-def verify_model(selector: str, *, paths: LocalPaths | None = None) -> dict:
+def verify_model(selector: str, *, paths: LocalPaths | None = None, force: bool = True) -> dict:
     paths = paths or LocalPaths()
     model_digest = resolve_model(selector, paths)
     root = paths.models / model_digest
     try:
         manifest = read_json(contained(root, MODEL_MANIFEST))
-        check_manifest(root, manifest, model_digest)
+        check_manifest(root, manifest, model_digest, use_cache=not force)
         return {"manifest_digest": model_digest, "path": str(root), "manifest": manifest,
                 "acquisition": _acquisition(root)}
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc
 
 
-def model_status(paths: LocalPaths) -> list[dict]:
+def model_status(paths: LocalPaths, *, force: bool = False) -> list[dict]:
     records = []
     for root in sorted(paths.models.glob("*")):
         if not HEX_DIGEST.fullmatch(root.name):
             continue
         try:
-            records.append({"verified": True, **verify_model(root.name, paths=paths)})
+            records.append({"verified": True, **verify_model(root.name, paths=paths, force=force)})
         except LocalError as exc:
             records.append({"verified": False, "manifest_digest": root.name, "error": exc.as_dict()})
     return records

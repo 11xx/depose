@@ -131,7 +131,7 @@ def install_runtime(profile: str, *, paths: LocalPaths | None = None,
             backup = None
             if root.exists():
                 try:
-                    return verify_runtime(profile, paths=paths, locks=locks)
+                    return verify_runtime(profile, paths=paths, locks=locks, force=True)
                 except LocalError:
                     pass
                 backup = Path(tempfile.mkdtemp(prefix=".replaced-", dir=parent))
@@ -163,7 +163,7 @@ def install_runtime(profile: str, *, paths: LocalPaths | None = None,
         raise LocalError("engine-not-installed", str(exc), recovery) from exc
 
 
-def _verify_root(root: Path, lock: dict, lock_digest: str) -> dict:
+def _verify_root(root: Path, lock: dict, lock_digest: str, *, force: bool = False) -> dict:
     record = read_json(contained(root, "runtime.json"))
     identity = {key: value for key, value in record.items() if key != "identity_digest"}
     if record["schema"] != RUNTIME_SCHEMA or record["kind"] != "installed":
@@ -176,19 +176,20 @@ def _verify_root(root: Path, lock: dict, lock_digest: str) -> dict:
         raise ValueError("runtime worker differs from packaged worker")
     if record["python_version"] != lock["python"]["version"] or record["versions"] != lock["distributions"]:
         raise ValueError("runtime versions differ from lock")
-    verify_files(root, record["files"], runtime=True)
+    verify_files(root, record["files"], runtime=True, use_cache=not force)
     executable = root / safe_relative(record["python_path"])
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError("runtime Python executable is missing")
     return {"path": str(root), "python": str(executable), "record": record}
 
 
-def verify_runtime(profile: str, *, paths: LocalPaths | None = None, locks: Path = LOCKS) -> dict:
+def verify_runtime(profile: str, *, paths: LocalPaths | None = None, locks: Path = LOCKS,
+                   force: bool = False) -> dict:
     paths = paths or LocalPaths()
     try:
         lock, lock_digest, _ = load_lock(profile, locks=locks)
         root = paths.runtimes / "faster-whisper" / lock_digest
-        return _verify_root(root, lock, lock_digest)
+        return _verify_root(root, lock, lock_digest, force=force)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("engine-not-installed", str(exc),
                          f"ai-transcribe local install faster-whisper --profile {profile}") from exc
@@ -206,7 +207,7 @@ def _current_selections(locks: Path) -> dict[str, list[str]]:
     return selections
 
 
-def runtime_status(paths: LocalPaths, *, locks: Path = LOCKS) -> list[dict]:
+def runtime_status(paths: LocalPaths, *, locks: Path = LOCKS, force: bool = False) -> list[dict]:
     selections = _current_selections(locks)
     records = []
     for root in sorted((paths.runtimes / "faster-whisper").glob("*")):
@@ -215,7 +216,7 @@ def runtime_status(paths: LocalPaths, *, locks: Path = LOCKS) -> list[dict]:
         selection = {"lock_digest": root.name, "selected_by": selections.get(root.name, [])}
         try:
             installed = read_json(contained(root, "runtime.json"))
-            record = _verify_root(root, installed["lock"], root.name)
+            record = _verify_root(root, installed["lock"], root.name, force=force)
             if digest(installed["lock"]) != root.name:
                 raise ValueError("runtime directory differs from lock digest")
             records.append({"verified": True, **selection, **record})
