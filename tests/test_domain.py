@@ -1,0 +1,105 @@
+import pytest
+
+from ai_transcribe.domain import (
+    Classification, ContextCurrency, CostEstimate, Coverage, CoverageState,
+    ErrorCode, EvidenceManifest, IdKind, OpaqueId, Problem, Producer,
+    ProviderEnvelope, Processing, Receipt, ReferenceIntegrity, RegionLabel, ResultKind,
+    SchemaError, Selection, Sha256, SpeechMap, SpeechRegion, Status,
+    TimingOrigin, TranscriptHeader, TranscriptWord, Utterance,
+)
+
+PRODUCER = Producer("example-engine", "1", "example-revision", False)
+
+
+def test_identity_and_digest_are_separate():
+    first, second = OpaqueId.mint(IdKind.JOB), OpaqueId.mint(IdKind.JOB)
+    assert first != second
+    assert OpaqueId.parse(str(first)) == first
+    assert Sha256.of(b"example") == Sha256.of(b"example")
+    with pytest.raises(ValueError):
+        OpaqueId.parse(str(Sha256.of(b"example")))
+    with pytest.raises(TypeError):
+        OpaqueId("job-example")
+
+
+def test_all_status_axes_survive_round_trip():
+    status = Status(Processing.SUCCEEDED, ResultKind.SUCCESSFUL_EMPTY,
+                    ReferenceIntegrity.ERASED, ContextCurrency.STALE)
+    assert Status.from_bytes(status.to_bytes()) == status
+    assert set(status.to_dict()) == {"processing", "result_kind", "reference_integrity", "context_currency"}
+
+
+@pytest.mark.parametrize("code", list(ErrorCode))
+def test_closed_errors_carry_recovery(code):
+    problem = Problem.make(code, "Example problem", field="files[0]",
+                           arguments={"engine": "example-engine"}, remaining_capabilities=("read",))
+    assert Problem.from_bytes(problem.to_bytes()) == problem
+    if code is ErrorCode.BUNDLE_INVALID:
+        assert problem.field and not problem.recovery
+    else:
+        assert problem.recovery[0].operation
+        assert problem.recovery[0].arguments
+    if code is ErrorCode.ROUTE_EXHAUSTED:
+        assert problem.recovery[0].arguments["capabilities"] == ["read"]
+
+
+def test_unknown_errors_and_invalid_bundle_recovery_are_refused():
+    problem = Problem.make(ErrorCode.BUNDLE_INVALID, "Invalid", field="schema")
+    value = problem.to_dict()
+    value["code"] = "unknown-error"
+    with pytest.raises(SchemaError):
+        Problem.from_dict(value)
+    with pytest.raises(ValueError):
+        Problem.make(ErrorCode.BUNDLE_INVALID, "Invalid")
+
+
+def test_manifest_and_provider_round_trip():
+    job = OpaqueId.mint(IdKind.JOB)
+    manifest = EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), job, PRODUCER, Status())
+    assert EvidenceManifest.from_bytes(manifest.to_bytes()) == manifest
+    receipt = Receipt(OpaqueId.mint(IdKind.RECEIPT), job, "example-key", Sha256.of(b"request"))
+    envelope = ProviderEnvelope("submit", job, receipt, Status())
+    assert ProviderEnvelope.from_bytes(envelope.to_bytes()) == envelope
+    with pytest.raises(SchemaError):
+        EvidenceManifest.from_dict({**manifest.to_dict(), "schema": "ai-transcribe-evidence/99"})
+
+
+@pytest.mark.parametrize("change", [{"unexpected": 1}, {"files": "files"}, {"status": {"processing": "empty"}}])
+def test_invalid_manifest_fields_are_named(change):
+    manifest = EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), OpaqueId.mint(IdKind.JOB), PRODUCER, Status())
+    with pytest.raises(SchemaError) as exc:
+        EvidenceManifest.from_dict({**manifest.to_dict(), **change})
+    assert exc.value.field.startswith("$.")
+
+
+@pytest.mark.parametrize("body", [b'{"a":1,"a":2}', b'{"a":NaN}', b'\xff'])
+def test_nonstandard_json_is_rejected(body):
+    with pytest.raises(SchemaError):
+        ProviderEnvelope.from_bytes(body)
+
+
+def test_multilabel_map_and_selection_are_independent():
+    labels = (RegionLabel("speech", PRODUCER, 0.8), RegionLabel("music", PRODUCER, 0.9),
+              RegionLabel("singing", PRODUCER, 0.7))
+    region = SpeechRegion(OpaqueId.mint(IdKind.RECORD), 0, 60, Classification.UNCLASSIFIED,
+                          Selection.SELECTED, "full-duration selection", labels)
+    speech_map = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), 60, PRODUCER, (), (region,))
+    assert SpeechMap.from_bytes(speech_map.to_bytes()) == speech_map
+    with pytest.raises(ValueError, match="set"):
+        SpeechRegion(region.id, 0, 60, region.classification, region.selection, "example", labels + labels)
+    with pytest.raises(ValueError, match="whole duration"):
+        SpeechMap(speech_map.id, 61, PRODUCER, (), (region,))
+
+
+def test_transcript_header_and_record_shapes():
+    header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), OpaqueId.mint(IdKind.JOB), PRODUCER,
+                              (), OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN), {})
+    word = TranscriptWord("Example", 1, 2, TimingOrigin.ENGINE)
+    utterance = Utterance(OpaqueId.mint(IdKind.RECORD), "Example", 1, 2, TimingOrigin.ENGINE, (), (), (word,))
+    coverage = Coverage(OpaqueId.mint(IdKind.RECORD), 0, 1, CoverageState.TRANSCRIBED_EMPTY, (), "silence")
+    for record in (header, utterance, coverage):
+        assert type(record).from_bytes(record.to_bytes()) == record
+    with pytest.raises(ValueError):
+        TranscriptWord("Example", None, None, TimingOrigin.ENGINE)
+    with pytest.raises(ValueError):
+        CostEstimate(60, None, float("nan"))

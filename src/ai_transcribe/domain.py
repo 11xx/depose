@@ -1,0 +1,598 @@
+"""Versioned evidence and provider wire types, independent of the CLI."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import secrets
+import types
+from dataclasses import MISSING, dataclass, fields, is_dataclass
+from enum import Enum
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
+
+EVIDENCE_SCHEMA = "ai-transcribe-evidence/1"
+TRANSCRIPT_SCHEMA = "ai-transcribe-transcript/1"
+PROVIDER_SCHEMA = "ai-transcribe-provider/1"
+
+
+class IdKind(str, Enum):
+    BUNDLE = "bundle"
+    JOB = "job"
+    RECEIPT = "receipt"
+    ACQUISITION = "acquisition"
+    ATTEMPT = "attempt"
+    SEGMENTATION = "segmentation"
+    PLAN = "plan"
+    PROJECTION = "projection"
+    RECORD = "record"
+
+
+@dataclass(frozen=True, init=False)
+class OpaqueId:
+    value: str
+
+    @classmethod
+    def mint(cls, kind: IdKind) -> OpaqueId:
+        return cls.parse(f"{kind.value}-{secrets.token_hex(16)}")
+
+    @classmethod
+    def parse(cls, value: str) -> OpaqueId:
+        if not isinstance(value, str) or not re.fullmatch(
+            r"(?:" + "|".join(k.value for k in IdKind) + r")-[0-9a-f]{32}", value
+        ):
+            raise ValueError("invalid opaque identifier")
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "value", value)
+        return instance
+
+    @property
+    def kind(self) -> IdKind:
+        return IdKind(self.value.split("-", 1)[0])
+
+    def __str__(self) -> str:
+        return self.value
+
+
+@dataclass(frozen=True, init=False)
+class Sha256:
+    value: str
+
+    @classmethod
+    def of(cls, data: bytes) -> Sha256:
+        return cls.parse(hashlib.sha256(data).hexdigest())
+
+    @classmethod
+    def parse(cls, value: str) -> Sha256:
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("invalid SHA-256 digest")
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "value", value)
+        return instance
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class SchemaError(ValueError):
+    def __init__(self, field: str, reason: str):
+        self.field = field
+        self.reason = reason
+        super().__init__(f"{field}: {reason}")
+
+
+class Wire:
+    def to_dict(self) -> dict[str, Any]:
+        return _encode(self)
+
+    def to_bytes(self) -> bytes:
+        return json_bytes(self.to_dict())
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]):
+        return _decode(cls, value, "$")
+
+    @classmethod
+    def from_bytes(cls, data: bytes):
+        try:
+            value = json.loads(data, object_pairs_hook=_unique_object,
+                               parse_constant=_invalid_constant)
+        except (ValueError, UnicodeError) as exc:
+            raise SchemaError("$", "invalid JSON") from exc
+        return cls.from_dict(value)
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(value):
+    raise ValueError("non-finite JSON number")
+
+
+def json_bytes(value: Any) -> bytes:
+    return (json.dumps(value, sort_keys=True, ensure_ascii=False,
+                       separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+def _encode(value):
+    if isinstance(value, (OpaqueId, Sha256)):
+        return value.value
+    if isinstance(value, Enum):
+        return value.value
+    if is_dataclass(value):
+        return {f.name: _encode(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, dict):
+        return {key: _encode(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_encode(item) for item in value]
+    return value
+
+
+def _decode(annotation, value, path):
+    origin, args = get_origin(annotation), get_args(annotation)
+    try:
+        if origin is Literal:
+            if value not in args or type(value) is not type(args[0]):
+                raise ValueError("unsupported discriminator")
+            return value
+        if annotation is Any:
+            json_bytes(value)
+            return value
+        if origin in (Union, types.UnionType):
+            for member in args:
+                try:
+                    return _decode(member, value, path)
+                except SchemaError:
+                    pass
+            raise ValueError("value has an incompatible type")
+        if origin is tuple:
+            if not isinstance(value, list):
+                raise ValueError("expected array")
+            return tuple(_decode(args[0], item, f"{path}[{i}]") for i, item in enumerate(value))
+        if origin is dict:
+            if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
+                raise ValueError("expected object with string keys")
+            return {k: _decode(args[1], v, f"{path}.{k}") for k, v in value.items()}
+        if annotation in (OpaqueId, Sha256):
+            return annotation.parse(value)
+        if isinstance(annotation, type) and issubclass(annotation, Enum):
+            return annotation(value)
+        if is_dataclass(annotation):
+            if not isinstance(value, dict):
+                raise ValueError("expected object")
+            names = {f.name for f in fields(annotation)}
+            for name in sorted(value.keys() - names):
+                raise SchemaError(f"{path}.{name}", "unknown field")
+            hints = get_type_hints(annotation)
+            kwargs = {}
+            for f in fields(annotation):
+                if f.name not in value:
+                    if f.default is MISSING and f.default_factory is MISSING:
+                        raise SchemaError(f"{path}.{f.name}", "required field")
+                    continue
+                kwargs[f.name] = _decode(hints[f.name], value[f.name], f"{path}.{f.name}")
+            return annotation(**kwargs)
+        if annotation is float:
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError("expected finite number")
+            return float(value)
+        if type(value) is not annotation:
+            raise ValueError(f"expected {annotation.__name__}")
+        return value
+    except SchemaError:
+        raise
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise SchemaError(path, str(exc)) from exc
+
+
+class Processing(str, Enum):
+    NOT_RUN = "not-run"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    ABSTAINED = "abstained"
+    FAILED = "failed"
+    UNAVAILABLE = "unavailable"
+    CANCELLED = "cancelled"
+
+
+class ResultKind(str, Enum):
+    NONEMPTY = "nonempty"
+    SUCCESSFUL_EMPTY = "successful-empty"
+    PARTIAL = "partial"
+    NONE = "none"
+
+
+class ReferenceIntegrity(str, Enum):
+    INTACT = "intact"
+    MISSING = "missing"
+    CORRUPT = "corrupt"
+    ERASED = "erased"
+    UNKNOWN = "unknown"
+
+
+class ContextCurrency(str, Enum):
+    CURRENT = "current"
+    STALE = "stale"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class Status(Wire):
+    processing: Processing = Processing.NOT_RUN
+    result_kind: ResultKind = ResultKind.NONE
+    reference_integrity: ReferenceIntegrity = ReferenceIntegrity.UNKNOWN
+    context_currency: ContextCurrency = ContextCurrency.UNKNOWN
+
+
+class ErrorCode(str, Enum):
+    OPERATION_KEY_CONFLICT = "operation-key-conflict"
+    COST_CEILING_EXCEEDED = "cost-ceiling-exceeded"
+    COST_UNVERIFIABLE = "cost-unverifiable"
+    BUNDLE_INVALID = "bundle-invalid"
+    ROUTE_EXHAUSTED = "route-exhausted"
+    ENGINE_NOT_INSTALLED = "engine-not-installed"
+    MODEL_NOT_VERIFIED = "model-not-verified"
+    INVALID_REQUEST = "invalid-request"
+    AUTHORITY_MISSING = "authority-missing"
+    DISPATCH_INDETERMINATE = "dispatch-indeterminate"
+    PUBLICATION_CONFLICT = "publication-conflict"
+    STORAGE_FAILURE = "storage-failure"
+
+
+@dataclass(frozen=True)
+class Recovery(Wire):
+    operation: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Problem(Wire):
+    code: ErrorCode
+    message: str
+    field: str | None
+    recovery: tuple[Recovery, ...]
+    remaining_capabilities: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.code is ErrorCode.BUNDLE_INVALID:
+            if not self.field or self.recovery:
+                raise ValueError("bundle-invalid requires a field and has no retry")
+        elif not self.recovery:
+            raise ValueError("errors require a recovery operation")
+
+    @classmethod
+    def make(cls, code: ErrorCode, message: str, *, field: str | None = None,
+             arguments: dict[str, Any] | None = None,
+             remaining_capabilities: tuple[str, ...] = ()) -> Problem:
+        operations = {
+            ErrorCode.OPERATION_KEY_CONFLICT: ("submit",),
+            ErrorCode.COST_CEILING_EXCEEDED: ("submit", "local install"),
+            ErrorCode.COST_UNVERIFIABLE: ("provider list", "local install"),
+            ErrorCode.BUNDLE_INVALID: (),
+            ErrorCode.ROUTE_EXHAUSTED: ("provider list",),
+            ErrorCode.ENGINE_NOT_INSTALLED: ("local install",),
+            ErrorCode.MODEL_NOT_VERIFIED: ("models verify",),
+            ErrorCode.INVALID_REQUEST: ("submit",),
+            ErrorCode.AUTHORITY_MISSING: ("authority open",),
+            ErrorCode.DISPATCH_INDETERMINATE: ("job status",),
+            ErrorCode.PUBLICATION_CONFLICT: ("bundle verify",),
+            ErrorCode.STORAGE_FAILURE: ("store open",),
+        }
+        args = dict(arguments or {})
+        if code is ErrorCode.ROUTE_EXHAUSTED:
+            args["capabilities"] = list(remaining_capabilities)
+        return cls(code, message, field,
+                   tuple(Recovery(op, args.copy()) for op in operations[code]),
+                   remaining_capabilities)
+
+
+class ProviderFailure(RuntimeError):
+    def __init__(self, problem: Problem):
+        self.problem = problem
+        super().__init__(problem.message)
+
+
+@dataclass(frozen=True)
+class Producer(Wire):
+    package: str
+    version: str
+    revision: str | None = None
+    modified: bool | None = None
+
+
+@dataclass(frozen=True)
+class Reference(Wire):
+    path: str
+
+
+@dataclass(frozen=True)
+class Artifact(Wire):
+    path: str
+    sha256: Sha256
+    bytes: int
+    role: str
+
+    def __post_init__(self):
+        if self.bytes < 0:
+            raise ValueError("negative byte length")
+
+
+@dataclass(frozen=True)
+class Gap(Wire):
+    path: str
+    problem: Problem
+
+
+@dataclass(frozen=True)
+class CostEstimate(Wire):
+    duration_seconds: float
+    usd_per_minute: float | None
+    estimated_usd: float | None
+    ceiling_usd: float = 0.20
+    price_evidence: Reference | None = None
+
+    def __post_init__(self):
+        for value in (self.duration_seconds, self.usd_per_minute, self.estimated_usd, self.ceiling_usd):
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise ValueError("cost values must be finite and nonnegative")
+
+
+@dataclass(frozen=True)
+class Fallback(Wire):
+    from_route: str
+    to_route: str
+    reason: Problem
+    estimate: CostEstimate
+
+
+@dataclass(frozen=True)
+class EvidenceRecord(Wire):
+    id: OpaqueId
+    kind: str
+    producer: Producer
+    options: dict[str, Any]
+    status: Status
+    references: tuple[Reference, ...] = ()
+    data: dict[str, Any] | None = None
+    fallbacks: tuple[Fallback, ...] = ()
+
+
+@dataclass(frozen=True)
+class EvidenceManifest(Wire):
+    id: OpaqueId
+    job_id: OpaqueId
+    producer: Producer
+    status: Status
+    files: tuple[Artifact, ...] = ()
+    records: tuple[Artifact, ...] = ()
+    projections: tuple[Artifact, ...] = ()
+    gaps: tuple[Gap, ...] = ()
+    fallbacks: tuple[Fallback, ...] = ()
+    schema: Literal["ai-transcribe-evidence/1"] = EVIDENCE_SCHEMA
+
+    def __post_init__(self):
+        if self.schema != EVIDENCE_SCHEMA:
+            raise ValueError("unsupported evidence schema")
+        require_kind(self.id, IdKind.BUNDLE)
+        require_kind(self.job_id, IdKind.JOB)
+
+
+def require_kind(identifier: OpaqueId, kind: IdKind):
+    if identifier.kind is not kind:
+        raise ValueError(f"expected {kind.value} identifier")
+
+
+class Selection(str, Enum):
+    SELECTED = "selected"
+    NOT_SELECTED = "not-selected"
+    UNKNOWN = "unknown"
+
+
+class Classification(str, Enum):
+    SPEECH = "speech"
+    NON_SPEECH = "non_speech"
+    UNCLASSIFIED = "unclassified"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class RegionLabel(Wire):
+    label: str
+    detector: Producer
+    score: float
+
+    def __post_init__(self):
+        if not self.label or not math.isfinite(self.score) or not 0 <= self.score <= 1:
+            raise ValueError("label requires a name and score in [0, 1]")
+
+
+@dataclass(frozen=True)
+class SpeechRegion(Wire):
+    id: OpaqueId
+    start: float
+    end: float
+    classification: Classification
+    selection: Selection
+    selection_reason: str
+    labels: tuple[RegionLabel, ...] = ()
+
+    def __post_init__(self):
+        _interval(self.start, self.end)
+        if len({label.label for label in self.labels}) != len(self.labels):
+            raise ValueError("region labels form a set")
+
+
+@dataclass(frozen=True)
+class SpeechMap(Wire):
+    id: OpaqueId
+    duration: float
+    producer: Producer
+    references: tuple[Reference, ...]
+    regions: tuple[SpeechRegion, ...]
+
+    def __post_init__(self):
+        require_kind(self.id, IdKind.SEGMENTATION)
+        if not math.isfinite(self.duration) or self.duration < 0:
+            raise ValueError("invalid duration")
+        cursor = 0.0
+        for region in self.regions:
+            if region.start != cursor:
+                raise ValueError("regions must cover the whole duration without overlaps")
+            cursor = region.end
+        if cursor != self.duration:
+            raise ValueError("regions must cover the whole duration")
+
+
+class TimingOrigin(str, Enum):
+    ENGINE = "engine"
+    ALIGNED = "aligned"
+    INTERPOLATED = "interpolated"
+    CHUNK_ONLY = "chunk-only"
+    UNTIMED = "untimed"
+
+
+class CoverageState(str, Enum):
+    TRANSCRIBED = "transcribed"
+    NOT_SELECTED = "not-selected"
+    TRANSCRIBED_EMPTY = "transcribed-empty"
+    FAILED = "failed"
+    NOT_ATTEMPTED = "not-attempted"
+    CLASSIFICATION_UNKNOWN = "classification-unknown"
+
+
+def _interval(start, end):
+    if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+        raise ValueError("invalid interval")
+
+
+@dataclass(frozen=True)
+class TranscriptHeader(Wire):
+    id: OpaqueId
+    job_id: OpaqueId
+    producer: Producer
+    references: tuple[Reference, ...]
+    segmentation_id: OpaqueId
+    plan_id: OpaqueId
+    options: dict[str, Any]
+    schema: Literal["ai-transcribe-transcript/1"] = TRANSCRIPT_SCHEMA
+    kind: Literal["header"] = "header"
+
+    def __post_init__(self):
+        if self.schema != TRANSCRIPT_SCHEMA or self.kind != "header":
+            raise ValueError("unsupported transcript header")
+        for identifier, kind in ((self.id, IdKind.PROJECTION), (self.job_id, IdKind.JOB),
+                                 (self.segmentation_id, IdKind.SEGMENTATION), (self.plan_id, IdKind.PLAN)):
+            require_kind(identifier, kind)
+
+
+@dataclass(frozen=True)
+class TranscriptWord(Wire):
+    text: str
+    start: float | None
+    end: float | None
+    timing_origin: TimingOrigin
+
+    def __post_init__(self):
+        _timing(self.start, self.end, self.timing_origin)
+
+
+def _timing(start, end, origin):
+    if origin is TimingOrigin.UNTIMED:
+        if start is not None or end is not None:
+            raise ValueError("untimed text has no interval")
+    elif start is None or end is None:
+        raise ValueError("timed text requires an interval")
+    else:
+        _interval(start, end)
+
+
+@dataclass(frozen=True)
+class Utterance(Wire):
+    id: OpaqueId
+    text: str
+    start: float | None
+    end: float | None
+    timing_origin: TimingOrigin
+    references: tuple[Reference, ...]
+    region_ids: tuple[OpaqueId, ...]
+    words: tuple[TranscriptWord, ...] = ()
+    labels: tuple[RegionLabel, ...] = ()
+    speaker: str | None = None
+    kind: Literal["utterance"] = "utterance"
+
+    def __post_init__(self):
+        if self.kind != "utterance":
+            raise ValueError("expected utterance")
+        require_kind(self.id, IdKind.RECORD)
+        _timing(self.start, self.end, self.timing_origin)
+
+
+@dataclass(frozen=True)
+class Coverage(Wire):
+    id: OpaqueId
+    start: float
+    end: float
+    state: CoverageState
+    references: tuple[Reference, ...]
+    reason: str
+    kind: Literal["coverage"] = "coverage"
+
+    def __post_init__(self):
+        if self.kind != "coverage":
+            raise ValueError("expected coverage")
+        require_kind(self.id, IdKind.RECORD)
+        _interval(self.start, self.end)
+
+
+@dataclass(frozen=True)
+class ReviewFlag(Wire):
+    id: OpaqueId
+    utterance_id: OpaqueId
+    producer: Producer
+    reason: str
+    references: tuple[Reference, ...]
+    kind: Literal["review-flag"] = "review-flag"
+
+    def __post_init__(self):
+        if self.kind != "review-flag":
+            raise ValueError("expected review flag")
+        require_kind(self.id, IdKind.RECORD)
+        require_kind(self.utterance_id, IdKind.RECORD)
+
+
+@dataclass(frozen=True)
+class Receipt(Wire):
+    id: OpaqueId
+    job_id: OpaqueId
+    operation_key: str
+    request_sha256: Sha256
+
+    def __post_init__(self):
+        require_kind(self.id, IdKind.RECEIPT)
+        require_kind(self.job_id, IdKind.JOB)
+
+
+@dataclass(frozen=True)
+class ProviderEnvelope(Wire):
+    operation: str
+    job_id: OpaqueId | None = None
+    receipt: Receipt | None = None
+    status: Status | None = None
+    handles: tuple[Reference, ...] = ()
+    counts: dict[str, int] | None = None
+    problems: tuple[Problem, ...] = ()
+    schema: Literal["ai-transcribe-provider/1"] = PROVIDER_SCHEMA
+
+    def __post_init__(self):
+        if self.schema != PROVIDER_SCHEMA:
+            raise ValueError("unsupported provider schema")
+        if self.job_id is not None:
+            require_kind(self.job_id, IdKind.JOB)
+        if self.receipt is not None and self.receipt.job_id != self.job_id:
+            raise ValueError("receipt and envelope job identifiers differ")
