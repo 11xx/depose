@@ -198,7 +198,7 @@ def test_language_pass_supplies_cohere_windows_and_keeps_unsupported_outcomes(co
     whisper = tmp_path / "whisper"
     whisper.mkdir()
     install_assets(policy, whisper, profile="cpu")
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu")
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu", timing="word" if not mixed else "any")
     detected = []
 
     class Model:
@@ -229,12 +229,16 @@ def test_language_pass_supplies_cohere_windows_and_keeps_unsupported_outcomes(co
             model_manifest_digest=options["model_digest"], hub_cache=cache, device="cpu", compute_type="int8")
 
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25), worker=run)
-    assert calls == ["identify-language", "cohere-transcribe"]
+    assert calls == (["identify-language", "cohere-transcribe"] if mixed else ["identify-language", "cohere-transcribe", "qwen3-align"])
     assert result.status.processing is (Processing.FAILED if mixed else Processing.SUCCEEDED)
     assert any(p.code is ErrorCode.LANGUAGE_UNSUPPORTED for p in result.problems) is mixed
     evidence = records(Path(request.bundle_dir))
     passes = next(r for r in evidence if r.kind == "transcription-passes").data["passes"]
-    assert [p["kind"] for p in passes] == ["identify-language", "transcribe"]
+    assert [p["kind"] for p in passes] == (["identify-language", "transcribe"] if mixed else ["identify-language", "transcribe", "align"])
+    if not mixed:
+        plan = next(r for r in evidence if r.kind == "pass-plan" and r.data["kind"] == "align")
+        assert passes[0]["record"] in [r.to_dict() for r in plan.references]
+        assert any(a["path"] == passes[0]["record"]["path"] for a in passes[-1]["inputs"])
     lid = next(r for r in evidence if r.kind == "language-identification")
     assert len(lid.data["windows"]) == 2 and lid.data["windows"][0]["probability"] == .9
     selection = next(r for r in evidence if r.kind == "layer-selection")

@@ -109,7 +109,7 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
         "projection": selected.to_dict(), "align": align, "identify_language": lid, "language": language,
         "align_route": _route(policy, "qwen3-align", route if align else None, profile) if align else None,
         "language_route": _route(policy, "faster-whisper", route if not align else None, profile) if lid else None,
-        "policy": policy.scope()}
+        "policy": {key: value for key, value in policy.scope().items() if key != "as_of"}}
     digest = str(Sha256.of(json_bytes(request)))
     destination = Path(bundle_dir).expanduser().absolute() if bundle_dir else directory.parent / "contributions" / digest
     if destination == directory or destination.is_relative_to(directory):

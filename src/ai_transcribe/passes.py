@@ -66,6 +66,15 @@ def pass_record(writer, kind, route, planned, segmentation, *, status, inference
             "references": [*entry["references"], ref.to_dict()]}, ref
 
 
+def plan_pass(writer, kind, route, planned, segmentation, prepared, *, consumed=(), options=None):
+    refs = tuple(dict.fromkeys((prepared.record, planned.record, segmentation.record, *consumed)))
+    return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "pass-plan", PRODUCER,
+        options or {}, Status(Processing.SUCCEEDED), refs,
+        {"kind": kind, "provider": route.to_dict(), "inputs": inputs(writer, refs),
+         "reference_pcm": prepared.content.to_dict(), "clock": prepared.clock.to_dict(),
+         "plan_id": str(planned.plan.id), "segmentation_id": str(segmentation.speech_map.id)}))
+
+
 def window_texts(rows, planned):
     texts = {chunk.id: [] for chunk in planned.plan.chunks}
     hypotheses = {row["chunk"]["id"]: row["native"]["text"] for row in rows if row["record"] == "hypothesis"}
@@ -78,10 +87,13 @@ def window_texts(rows, planned):
 def identify_language(writer, planned, segmentation, prepared, *, policy, work, worker,
                       infer_worker, profile=None, route=None):
     rows, inference, selected, state, problems = (), None, route, Processing.UNAVAILABLE, ()
+    plan_ref = None
     try:
         selected = selected or auxiliary_route(policy, "faster-whisper", profile=profile)
+        plan_ref = plan_pass(writer, "identify-language", selected, planned, segmentation, prepared,
+                             options={"mode": "identify-language"})
         failure, inference, rows, state = infer_worker(
-            selected, policy, worker, writer, work, planned, prepared, planned.record, planned.record, None,
+            selected, policy, worker, writer, work, planned, prepared, plan_ref, planned.record, None,
             mode="identify-language")
         if failure or state is not Processing.SUCCEEDED:
             problems = (failure or Problem.make(ErrorCode.LANGUAGE_REQUIRED,
@@ -96,7 +108,7 @@ def identify_language(writer, planned, segmentation, prepared, *, policy, work, 
         tuple(ref for ref in (planned.record, prepared.record, inference) if ref),
         {"schema": "ai-transcribe-language-identification/1", "windows": observations}))
     entry, ref = pass_record(writer, "identify-language", selected.id if selected else "local:faster-whisper", planned,
-        segmentation, status=Status(state), inference=inference, consumed=(prepared.record,),
+        segmentation, status=Status(state), inference=inference, consumed=(prepared.record, *((plan_ref,) if plan_ref else ())),
         outputs=(observed_ref,), problems=problems)
     windows = {chunk.id: {"language": None, "probability": None, "source": ref.to_dict()} for chunk in planned.plan.chunks}
     for item in observations:
@@ -109,14 +121,19 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
     from .local.composition import merge_alignment
     from .local.families import COHERE_MAX_INPUT_SECONDS
     align_rows, inference, problems, selected = (), None, (), route
+    language_refs = tuple(dict.fromkeys(Reference.from_dict(w["source"]) for w in (window_languages or {}).values() if w.get("source")))
+    consumed = (prepared.record, text_ref, *language_refs)
     state = Processing.UNAVAILABLE
     try:
         selected = selected or auxiliary_route(policy, "qwen3-align", profile=profile)
+        plan_ref = plan_pass(writer, "align", selected, planned, segmentation, prepared, consumed=(text_ref, *language_refs),
+                             options={"languages": list(language), "window_languages": window_languages})
+        consumed = (*consumed, plan_ref)
         if any(c.input_end - c.input_start > COHERE_MAX_INPUT_SECONDS for c in planned.plan.chunks):
             raise LocalError("alignment-failed", "Alignment windows exceed the admitted 35 second input limit",
                              "Transcribe with shorter windows before requesting alignment.")
         failure, inference, align_rows, state = infer_worker(
-            selected, policy, worker, writer, work, planned, prepared, text_ref, planned.record, None,
+            selected, policy, worker, writer, work, planned, prepared, plan_ref, planned.record, None,
             languages=language, transcripts=window_texts(rows, planned), window_languages=window_languages)
         texts = window_texts(rows, planned)
         supplied = {r["chunk"]["id"] for r in align_rows if r["record"] == "segment"}
@@ -132,7 +149,7 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
         problems = (Problem.make(ErrorCode.ALIGNMENT_FAILED, exc.detail,
                                 arguments={"cause": exc.code, "operation": "enrich"}),)
     entry, ref = pass_record(writer, "align", selected.id if selected else "local:qwen3-align", planned, segmentation,
-        status=Status(state), inference=inference, consumed=(text_ref,), problems=problems)
+        status=Status(state), inference=inference, consumed=consumed, problems=problems)
     merged = merge_alignment(rows, align_rows, preserve_native=not explicit)
     return merged, entry, ref, problems
 
@@ -178,6 +195,10 @@ def layer_outcomes(writer, projection, *, timing, languages, passes, diarization
     suppliers = [Reference.from_dict(p["record"]) for p in passes]
     align_passes = [p for p in passes if p["kind"] == "align"]
     origins = {w.timing_origin for u in projection.utterances for w in u.words} if projection else set()
+    available_detail = "word" if origins - {TimingOrigin.UNTIMED} else (
+        "segment" if projection and any(u.timing_origin not in (TimingOrigin.UNTIMED, TimingOrigin.CHUNK_ONLY)
+                                       for u in projection.utterances) else
+        "chunk" if projection and any(u.timing_origin is TimingOrigin.CHUNK_ONLY for u in projection.utterances) else None)
     timing_state = "available"
     if timing == "any":
         timing_state = "deferred"
@@ -198,7 +219,8 @@ def layer_outcomes(writer, projection, *, timing, languages, passes, diarization
         "unavailable" if transcriptions and all(p["status"]["processing"] == "unavailable" for p in transcriptions)
         else "failed")
     layers = {"text": {"state": text_state, "requested": True},
-              "timing": {"state": timing_state, "requested": timing, "reason": "finer timing deferred" if timing == "any" else None},
+              "timing": {"state": timing_state, "requested": timing, "available_detail": available_detail,
+                         "reason": "finer timing deferred" if timing == "any" else None},
               "language": {"state": language_state, "requested": bool(languages or language_passes)},
               "regions": {"state": "available" if projection and any(u.labels for u in projection.utterances)
                          else "not-requested", "requested": False},

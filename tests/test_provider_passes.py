@@ -116,9 +116,18 @@ def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, mon
     request, policy, store = context
     install(policy, tmp_path)
     calls, uploads = [], []
+    aligned_worker = engine_worker(policy, tmp_path, monkeypatch, calls)
+
+    def worker(request_path, output_path, **options):
+        planned = [r for r in records(Path(request.bundle_dir)) if r.kind == "pass-plan"]
+        assert len(planned) == 1 and planned[0].data["kind"] == "align"
+        assert planned[0].data["provider"]["engine"] == "qwen3-align"
+        assert any(a["role"] == "evidence-pass" for a in planned[0].data["inputs"])
+        return aligned_worker(request_path, output_path, **options)
+
     result = provide(replace(request, engine="openai", model="gpt-transcribe", timing="word", languages=("pt",)),
         store=store, policy=policy, runner=FakeTools(duration=61.25),
-        worker=engine_worker(policy, tmp_path, monkeypatch, calls),
+        worker=worker,
         http_transport=lambda payload: uploads.append(payload) or HTTPResponse(200, b'{"text":" Example text "}'))
     assert result.status.processing is Processing.SUCCEEDED
     assert calls == ["qwen3-align"] and len(uploads) == 2

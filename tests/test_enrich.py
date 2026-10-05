@@ -47,7 +47,8 @@ def test_later_alignment_binds_source_reuses_pcm_and_replays_job(context, tmp_pa
     assert header["job_id"] == str(original.job_id)
     assert all(r["timing_origin"] == "aligned" for r in units)
     assert bool(tools.argv) is not retain_pcm
-    again = enrich(original.job_id, align=True, language="pt", profile="cpu", store=store, policy=policy,
+    again = enrich(original.job_id, align=True, language="pt", profile="cpu", store=store,
+                   policy=replace(policy, as_of="2026-10-06"),
                    runner=lambda *args: pytest.fail("replay prepared media"), worker=lambda *args, **kwargs: pytest.fail("replay inferred"))
     assert again.job_id == result.job_id and again.receipt == result.receipt
     assert job_result(result.job_id, store=store).status.processing is Processing.SUCCEEDED

@@ -2,7 +2,10 @@
 
 Text, timing, language, region labels and speakers are independent evidence
 layers. A pass has an attributed producer, an explicit kind, exact inputs,
-effective options, outputs and an outcome. A request authorizes its recorded
+effective options, outputs and an outcome. Auxiliary `pass-plan` records retain the selected
+provider identity, input digests, options and sample clock before worker
+dispatch. Alignment plans directly reference any consumed language passes.
+A request authorizes its recorded
 pass plan; missing capabilities never authorize an unrecorded model invocation.
 
 ## Passes and requests
@@ -35,6 +38,8 @@ serially, with independent preflight and resource admission.
 The `evidence-layers` record uses `ai-transcribe-evidence-layers/1`. Each layer
 records its requested detail, state, reason and supplier references. States are
 `available`, `not-requested`, `deferred`, `unavailable` and `failed`.
+`available_detail` records the richest timing actually present independently
+of request state; a native pass can supply finer timing incidentally.
 `not-requested` means an optional layer has no request; `deferred` means its
 request is intentionally postponed (including finer timing with chunk output).
 `unavailable` means a planned producer could not run; `failed` means it ran but
@@ -78,7 +83,9 @@ and submits a separately keyed provider job. Its request freezes the source
 manifest digest, selected projection digest, pass options and selected runtime
 and model identities. The same inputs and operation key replay the established
 job; indeterminate attempts cannot redispatch. Default enrichment keys are
-derived from the complete request identity. An explicit key with different
+derived from the complete request identity. Local enrichment identity excludes
+cloud price-observation dates; a calendar advance cannot redispatch the same
+local pass. An explicit key with different
 inputs receives `operation-key-conflict`.
 
 A contribution uses `ai-transcribe-evidence/1` as its immutable containing
