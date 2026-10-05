@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import tempfile
 import urllib.parse
 import urllib.request
@@ -21,6 +23,7 @@ from .assets import (
 
 REQUIRED_FILES = {"model.bin", "config.json", "tokenizer.json", "preprocessor_config.json"}
 VOCABULARIES = {"vocabulary.json", "vocabulary.txt"}
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 @dataclass(frozen=True)
@@ -127,9 +130,36 @@ def _record_acquisition(root: Path, method: str) -> dict:
     try:
         write_json(temporary, value)
         os.replace(temporary, root / MODEL_ACQUISITION)
+        _sync_directory(root)
     finally:
         temporary.unlink(missing_ok=True)
     return value
+
+
+def _sync_directory(path: Path) -> None:
+    descriptor = os.open(path, _DIRECTORY_FLAGS)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _sync_model(root: Path) -> None:
+    for directory, _, files in os.walk(root, topdown=False):
+        descriptor = os.open(directory, _DIRECTORY_FLAGS)
+        try:
+            for name in files:
+                file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                               dir_fd=descriptor)
+                try:
+                    if not stat.S_ISREG(os.fstat(file).st_mode):
+                        raise ValueError("model asset must be a regular file")
+                    os.fsync(file)
+                finally:
+                    os.close(file)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def _publish(stage: Path, manifest: dict, paths: LocalPaths, name: str | None, method: str) -> dict:
@@ -137,14 +167,22 @@ def _publish(stage: Path, manifest: dict, paths: LocalPaths, name: str | None, m
     destination = paths.models / model_digest
     write_json(stage / MODEL_MANIFEST, manifest)
     acquisition = _record_acquisition(stage, method)
+    _sync_model(stage)
     with exclusive_lock(paths.models / ".publish.lock"):
+        if destination.exists() or destination.is_symlink():
+            try:
+                check_manifest(destination, read_json(contained(destination, MODEL_MANIFEST)), model_digest)
+                existing = _acquisition(destination)
+            except (OSError, ValueError, KeyError, TypeError):
+                quarantine = paths.models / f".quarantine-{model_digest}-{secrets.token_hex(8)}"
+                destination.rename(quarantine)
+                _sync_directory(paths.models)
         if destination.exists():
-            check_manifest(destination, read_json(destination / MODEL_MANIFEST), model_digest)
-            existing = _acquisition(destination)
             acquisition = (existing if existing and existing["method"] == "hub-verified"
                            else _record_acquisition(destination, method))
         else:
             stage.rename(destination)
+            _sync_directory(paths.models)
     if name is not None:
         _set_name(paths, name, model_digest)
     return {"manifest_digest": model_digest, "path": str(destination), "manifest": manifest,
@@ -162,6 +200,7 @@ def _set_name(paths: LocalPaths, name: str, model_digest: str) -> None:
         try:
             write_json(temporary, record)
             os.replace(temporary, paths.names)
+            _sync_directory(paths.config)
         finally:
             temporary.unlink(missing_ok=True)
 

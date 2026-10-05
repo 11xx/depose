@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import socket
 from pathlib import Path
@@ -116,6 +117,50 @@ def test_missing_tokenizer_refuses_even_with_local_weights(paths):
     files = {key: value for key, value in MODEL_FILES.items() if key != "tokenizer.json"}
     with pytest.raises(LocalError, match="missing model assets: tokenizer.json"):
         fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(files))
+
+
+def test_corrupt_publication_is_quarantined_and_fetch_recovers(paths):
+    fetched = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="example-model")
+    root = Path(fetched["path"])
+    (root / "model.bin").write_bytes(b"corrupt")
+    repaired = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="example-model")
+    assert verify_model("example-model", paths=paths) == repaired
+    quarantine, = paths.models.glob(".quarantine-*")
+    assert (quarantine / "model.bin").read_bytes() == b"corrupt"
+    assert model_status(paths) == [{"verified": True, **repaired}]
+
+
+def test_model_files_are_synced_before_rename_and_parent_after(paths, monkeypatch):
+    synced = set()
+    events = []
+    fsync, rename = os.fsync, Path.rename
+    def sync(descriptor):
+        stat = os.fstat(descriptor)
+        synced.add((stat.st_dev, stat.st_ino))
+        events.append(("sync", stat.st_ino))
+        return fsync(descriptor)
+    def publish(stage, target):
+        for file in stage.rglob("*"):
+            if file.is_file():
+                stat = file.stat()
+                assert (stat.st_dev, stat.st_ino) in synced
+        events.append(("rename", stage.stat().st_ino))
+        return rename(stage, target)
+    monkeypatch.setattr(os, "fsync", sync)
+    monkeypatch.setattr(Path, "rename", publish)
+    fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
+    index = next(i for i, event in enumerate(events) if event[0] == "rename")
+    assert ("sync", paths.models.stat().st_ino) in events[index + 1:]
+
+
+def test_model_sync_failure_publishes_no_directory_or_name(paths, monkeypatch):
+    def fail(root):
+        raise OSError("Example fsync failure")
+    monkeypatch.setattr("ai_transcribe.local.models._sync_model", fail)
+    with pytest.raises(LocalError):
+        fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="example-model")
+    assert not list(paths.models.glob("[0-9a-f]*"))
+    assert not paths.names.exists()
 
 
 def test_import_requires_manifest_and_preserves_source(paths, tmp_path):

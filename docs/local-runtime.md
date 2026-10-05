@@ -106,6 +106,12 @@ or friendly name. Model files live at
 `$XDG_CACHE_HOME/ai-transcribe/models/<manifest-digest>/`; the digest is SHA-256
 over the canonical manifest. Downloads and imports stage on the same filesystem
 and publish without replacing an existing model.
+Publication fsyncs every staged file and directory before rename, then fsyncs
+the model-cache directory before publishing a friendly name. A valid identical
+destination is reused. An invalid destination is preserved under a unique
+`.quarantine-<digest>-<suffix>` name, allowing fetch or import to publish verified
+bytes at the selected digest. Quarantine entries are excluded from the inventory
+listing and require deliberate operator cleanup.
 
 `models import DIR` requires `DIR/model-manifest.json`. A supplier can create
 it offline with `ai_transcribe.local.models.build_manifest(directory, repo=...,
