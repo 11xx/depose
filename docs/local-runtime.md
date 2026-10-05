@@ -268,10 +268,14 @@ There is no engine VAD, text conditioning across windows or suppression of
 suspected hallucinations by this subsystem.
 
 The worker verifies the model manifest and tokenizer before importing the
-engine. It keeps one model instance across chunks, decodes the audio once to
-the model's sampling rate, then slices the padded input intervals. Sample
+engine. `audio_path` must name an existing uncompressed WAV containing signed
+16-bit little-endian mono PCM at the model's sampling rate (16000 Hz for the
+packaged Whisper models). Preparation owns decoding, channel conversion and
+resampling; compressed audio, stereo WAV and mismatched rates are refused by
+the worker. It reads PCM once with the stdlib WAV reader, converts it to float32
+samples and keeps one model instance across chunks, slicing padded intervals. Sample
 bounds use `round(seconds * sample_rate)` and are recorded; intervals extending
-past the decoded audio fail instead of being silently clipped. The decoded
+past the prepared audio fail instead of being silently clipped. The converted
 audio remains in host memory for the attempt. Segments and words retain their
 native times relative to each padded input; a projector must lift times using
 `sample_start / sample_rate` as the actual inference offset and decide overlap
@@ -289,7 +293,8 @@ Every JSONL record carries `schema: ai-transcribe-worker-output/1` and a
   digest, model load wall time, faster-whisper and CTranslate2 versions,
   NVIDIA wheel versions and the CUDA runtime API version when available.
   Unavailable versions are null. `load-failed` retains load timing and error.
-- `audio`: decoded sampling rate, sample count and decode wall time.
+- `audio`: `reader: wav-pcm-s16le-mono`, sampling rate, sample count and
+  `decode_wall_seconds` for reading and converting the prepared PCM.
 - `chunk-start`: chunk ID/index, core and input bounds, sample bounds and
   `timing_origin: padded-input-relative`.
 - `chunk-info`: the serialized native `TranscriptionInfo` in `native`.
@@ -328,7 +333,7 @@ them without changing their format.
 The default suite uses fake installers, fetchers and an engine module. An
 explicit smoke test runs only against already installed and verified assets;
 it performs no installation or model download. Use a short prepared audio
-file with at least the requested number of seconds:
+file in the worker's required PCM format with at least the requested number of seconds:
 
 ```bash
 AI_TRANSCRIBE_LOCAL_SMOKE=1 \
