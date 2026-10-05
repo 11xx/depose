@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+from pathlib import Path
+
+import pytest
+
+from ai_transcribe.cli import main
+from ai_transcribe.local.assets import (
+    MODEL_MANIFEST, LocalError, LocalPaths, digest, read_json, write_json,
+)
+from ai_transcribe.local.models import (
+    RemoteFile, build_manifest, fetch_model, import_model, model_status, verify_model,
+)
+from ai_transcribe.local.preflight import preflight
+from ai_transcribe.local.runtime import install_runtime, load_lock, runtime_status, verify_runtime
+
+
+REVISION = "a" * 40
+REPO = "example/whisper-model"
+MODEL_FILES = {
+    "model.bin": b"example weights",
+    "config.json": b'{"model_type":"Whisper"}',
+    "tokenizer.json": b'{"model":{"type":"BPE"}}',
+    "preprocessor_config.json": b'{"sampling_rate":16000}',
+    "vocabulary.json": b'["example"]',
+    "LICENSE": b"Example licence text\n",
+}
+
+
+@pytest.fixture
+def paths(tmp_path):
+    return LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+
+
+class FakeFetcher:
+    def __init__(self, files=None):
+        self.content = dict(MODEL_FILES if files is None else files)
+        self.attempts = []
+
+    def files(self, repo, revision):
+        self.attempts.append((repo, revision))
+        return [RemoteFile(name, len(content), hashlib.sha256(content).hexdigest())
+                for name, content in self.content.items()]
+
+    def download(self, repo, revision, file, target):
+        self.attempts.append(file.path)
+        target.write_bytes(self.content[file.path])
+
+
+def fake_installer(root, lock, requirements):
+    executable = root / "env/bin/python"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"example executable")
+    executable.chmod(0o700)
+    return {"python_version": lock["python"]["version"], "versions": lock["distributions"],
+            "python_path": "env/bin/python", "site_packages": "env/lib/python3.12/site-packages"}
+
+
+def model_directory(tmp_path):
+    root = tmp_path / "supplied-model"
+    root.mkdir()
+    for name, content in MODEL_FILES.items():
+        (root / name).write_bytes(content)
+    write_json(root / MODEL_MANIFEST, build_manifest(root, repo=REPO, revision=REVISION))
+    return root
+
+
+def test_fetch_pins_every_file_and_retains_licence(paths):
+    fetcher = FakeFetcher()
+    model = fetch_model(REPO, REVISION, paths=paths, name="example-model", fetcher=fetcher)
+    manifest = model["manifest"]
+    assert manifest["revision"] == REVISION
+    assert {file["path"] for file in manifest["files"]} == set(MODEL_FILES)
+    assert manifest["licenses"] == [{"path": "LICENSE", "text": "Example licence text\n"}]
+    assert model["manifest_digest"] == digest(manifest)
+    assert Path(model["path"]).name == digest(manifest)
+    assert verify_model("example-model", paths=paths) == model
+    assert fetcher.attempts[0] == (REPO, REVISION)
+
+
+@pytest.mark.parametrize("revision", ["main", "v1", "a" * 39, "z" * 40])
+def test_fetch_rejects_moving_or_invalid_revision_without_network(paths, revision):
+    fetcher = FakeFetcher()
+    with pytest.raises(LocalError, match="40-hex"):
+        fetch_model(REPO, revision, paths=paths, fetcher=fetcher)
+    assert fetcher.attempts == []
+
+
+@pytest.mark.parametrize("failure", ["digest", "partial", "exception"])
+def test_failed_download_publishes_nothing(paths, failure):
+    class BrokenFetcher(FakeFetcher):
+        def download(self, repo, revision, file, target):
+            if file.path == "tokenizer.json":
+                if failure == "exception":
+                    raise OSError("example download failure")
+                content = self.content[file.path]
+                target.write_bytes(content[:-1] if failure == "partial" else b"x" * len(content))
+            else:
+                super().download(repo, revision, file, target)
+
+    with pytest.raises(LocalError) as error:
+        fetch_model(REPO, REVISION, paths=paths, name="example-model", fetcher=BrokenFetcher())
+    assert error.value.code == "model-not-verified"
+    assert "models fetch" in error.value.recovery
+    assert list(paths.models.iterdir()) == []
+    assert not paths.names.exists()
+
+
+def test_missing_tokenizer_refuses_even_with_local_weights(paths):
+    files = {key: value for key, value in MODEL_FILES.items() if key != "tokenizer.json"}
+    with pytest.raises(LocalError, match="missing model assets: tokenizer.json"):
+        fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(files))
+
+
+def test_import_requires_manifest_and_preserves_source(paths, tmp_path):
+    root = model_directory(tmp_path)
+    original = {path.name: path.read_bytes() for path in root.iterdir()}
+    imported = import_model(root, paths=paths)
+    assert {path.name: path.read_bytes() for path in root.iterdir()} == original
+    assert verify_model(imported["manifest_digest"], paths=paths) == imported
+    assert import_model(root, paths=paths) == imported
+
+
+@pytest.mark.parametrize("asset", ["model.bin", "tokenizer.json", MODEL_MANIFEST])
+def test_import_detects_corruption_before_copy(paths, tmp_path, asset):
+    root = model_directory(tmp_path)
+    (root / asset).write_bytes(b"corrupt")
+    with pytest.raises(LocalError):
+        import_model(root, paths=paths)
+    assert not paths.models.exists()
+
+
+def test_import_refuses_symlink_and_escape(paths, tmp_path):
+    root = model_directory(tmp_path)
+    (root / "tokenizer.json").unlink()
+    (root / "tokenizer.json").symlink_to(tmp_path / "outside")
+    with pytest.raises(LocalError, match="symlink"):
+        import_model(root, paths=paths)
+    manifest = read_json(root / MODEL_MANIFEST)
+    manifest["files"][0]["path"] = "../outside"
+    write_json(root / MODEL_MANIFEST, manifest)
+    with pytest.raises(LocalError, match="contained"):
+        import_model(root, paths=paths)
+
+
+@pytest.mark.parametrize("profile", ["cpu", "cuda"])
+def test_install_records_owned_identity_and_is_idempotent(paths, profile):
+    calls = []
+
+    def installer(*args):
+        calls.append(args)
+        return fake_installer(*args)
+
+    result = install_runtime(profile, paths=paths, installer=installer)
+    lock, lock_digest, requirements = load_lock(profile)
+    assert Path(result["path"]) == paths.runtimes / "faster-whisper" / lock_digest
+    assert result["record"]["versions"] == lock["distributions"]
+    assert requirements.read_text().count("--hash=sha256:") >= len(lock["distributions"])
+    package = Path(result["path"]) / result["record"]["site_packages"] / "ai_transcribe/local"
+    assert (package / "__init__.py").is_file()
+    assert verify_runtime(profile, paths=paths) == result
+    assert install_runtime(profile, paths=paths, installer=installer) == result
+    assert len(calls) == 1
+
+
+def test_failed_install_is_unavailable_and_can_be_retried(paths):
+    def failing(root, lock, requirements):
+        (root / "partial").write_text("partial install")
+        raise OSError("example install failure")
+
+    with pytest.raises(LocalError, match="engine-not-installed"):
+        install_runtime("cpu", paths=paths, installer=failing)
+    assert runtime_status(paths) == []
+    with pytest.raises(LocalError, match="engine-not-installed"):
+        verify_runtime("cpu", paths=paths)
+    assert install_runtime("cpu", paths=paths, installer=fake_installer)
+
+
+def test_runtime_corruption_refuses_preflight_and_install_repairs(paths):
+    installed = install_runtime("cpu", paths=paths, installer=fake_installer)
+    Path(installed["python"]).write_bytes(b"corrupt executable")
+    with pytest.raises(LocalError, match="engine-not-installed") as error:
+        verify_runtime("cpu", paths=paths)
+    assert "local install faster-whisper --profile cpu" in error.value.recovery
+    assert not runtime_status(paths)[0]["verified"]
+    install_runtime("cpu", paths=paths, installer=fake_installer)
+    assert runtime_status(paths)[0]["verified"]
+
+
+def test_failed_repair_retains_prior_assets(paths):
+    installed = install_runtime("cpu", paths=paths, installer=fake_installer)
+    Path(installed["python"]).write_bytes(b"corrupt executable")
+
+    def failing(*args):
+        raise OSError("example repair failure")
+
+    with pytest.raises(LocalError):
+        install_runtime("cpu", paths=paths, installer=failing)
+    assert Path(installed["python"]).read_bytes() == b"corrupt executable"
+
+
+def test_lock_hash_mismatch_never_calls_installer(paths, tmp_path):
+    from ai_transcribe.local.runtime import LOCKS
+    import shutil
+
+    locks = tmp_path / "locks"
+    shutil.copytree(LOCKS, locks)
+    (locks / "faster-whisper-cpu.txt").write_text("altered requirements")
+    calls = []
+    with pytest.raises(LocalError, match="lock SHA-256 mismatch"):
+        install_runtime("cpu", paths=paths, locks=locks, installer=lambda *args: calls.append(args))
+    assert calls == []
+
+
+def test_preflight_is_offline_for_success_missing_and_corrupt_assets(paths, monkeypatch):
+    install_runtime("cpu", paths=paths, installer=fake_installer)
+    fetched = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
+    attempts = []
+
+    def forbidden(*args, **kwargs):
+        attempts.append(args)
+        raise AssertionError("network forbidden")
+
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    assets = preflight("cpu", fetched["manifest_digest"], paths=paths)
+    assert assets.model_path == Path(fetched["path"])
+    with pytest.raises(LocalError, match="engine-not-installed"):
+        preflight("cuda", fetched["manifest_digest"], paths=paths)
+    with pytest.raises(LocalError, match="model-not-verified"):
+        preflight("cpu", "b" * 64, paths=paths)
+    (assets.model_path / "tokenizer.json").unlink()
+    with pytest.raises(LocalError, match="model-not-verified"):
+        preflight("cpu", fetched["manifest_digest"], paths=paths)
+    assert not model_status(paths)[0]["verified"]
+    assert attempts == []
+
+
+def test_preflight_checks_tokenizer_even_if_manifest_inventory_omits_it(paths):
+    install_runtime("cpu", paths=paths, installer=fake_installer)
+    fetched = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
+    root = Path(fetched["path"])
+    (root / "tokenizer.json").unlink()
+    manifest = fetched["manifest"]
+    manifest["files"] = [record for record in manifest["files"] if record["path"] != "tokenizer.json"]
+    modified = paths.models / digest(manifest)
+    root.rename(modified)
+    write_json(modified / MODEL_MANIFEST, manifest)
+    with pytest.raises(LocalError, match="tokenizer.json"):
+        preflight("cpu", modified.name, paths=paths)
+
+
+def test_asset_cli_dispatch_leaves_transcription_path_unused(paths, monkeypatch, capsys):
+    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("ai_transcribe.cli._run", lambda args: pytest.fail("transcription dispatched"))
+    assert main(["local", "status"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"models": [], "runtimes": []}
+    assert main(["models", "verify", "example-model"]) == 1
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == "model-not-verified"
+
+
+def test_cli_import_and_verify(paths, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
+    root = model_directory(tmp_path)
+    assert main(["models", "import", str(root), "--name", "example-model"]) == 0
+    model = json.loads(capsys.readouterr().out)
+    assert main(["models", "verify", "example-model"]) == 0
+    assert json.loads(capsys.readouterr().out) == model
+    (Path(model["path"]) / "model.bin").unlink()
+    assert main(["models", "verify"]) == 1
+    assert not json.loads(capsys.readouterr().out)[0]["verified"]

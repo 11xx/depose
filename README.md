@@ -54,6 +54,10 @@ yt-dlp --version
 ffmpeg -version
 ```
 
+Owned local engine and model management is available through `ai-transcribe
+local` and `ai-transcribe models`. See [local runtime documentation](docs/local-runtime.md)
+for explicit installation, pinned model imports and offline verification.
+
 ## Quick Start
 
 ```bash

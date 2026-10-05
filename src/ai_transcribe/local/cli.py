@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .assets import LocalError, LocalPaths
+from .models import fetch_model, import_model, model_status, verify_model
+from .runtime import install_runtime, runtime_status
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="ai-transcribe")
+    groups = parser.add_subparsers(dest="group", required=True)
+    local = groups.add_parser("local", help="Manage owned engine runtimes")
+    commands = local.add_subparsers(dest="command", required=True)
+    install = commands.add_parser("install")
+    install.add_argument("engine", choices=("faster-whisper",))
+    install.add_argument("--profile", choices=("cuda", "cpu"), required=True)
+    commands.add_parser("status")
+    models = groups.add_parser("models", help="Manage pinned model manifests")
+    commands = models.add_subparsers(dest="command", required=True)
+    fetch = commands.add_parser("fetch")
+    fetch.add_argument("--engine", choices=("faster-whisper",), required=True)
+    fetch.add_argument("--repo", required=True)
+    fetch.add_argument("--revision", required=True)
+    fetch.add_argument("--name")
+    importing = commands.add_parser("import")
+    importing.add_argument("directory", type=Path)
+    importing.add_argument("--name")
+    verify = commands.add_parser("verify")
+    verify.add_argument("model", nargs="?", help="Pinned manifest digest or friendly name; omitted verifies all")
+    args = parser.parse_args(argv)
+    try:
+        paths = LocalPaths()
+        if args.group == "local":
+            if args.command == "install":
+                result = install_runtime(args.profile, paths=paths)
+            else:
+                result = {"runtimes": runtime_status(paths), "models": model_status(paths)}
+        elif args.command == "fetch":
+            result = fetch_model(args.repo, args.revision, paths=paths, name=args.name)
+        elif args.command == "import":
+            result = import_model(args.directory, paths=paths, name=args.name)
+        else:
+            result = verify_model(args.model, paths=paths) if args.model else model_status(paths)
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        if isinstance(result, list) and any(not record["verified"] for record in result):
+            return 1
+        return 0
+    except LocalError as exc:
+        print(json.dumps({"error": exc.as_dict()}, sort_keys=True), file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"ai-transcribe: error: {exc}", file=sys.stderr)
+        return 1

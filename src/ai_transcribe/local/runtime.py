@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+from .assets import (
+    RUNTIME_SCHEMA, LocalError, LocalPaths, contained, digest, exclusive_lock,
+    file_digest, inventory, read_json, safe_relative, verify_files, write_json,
+)
+
+
+LOCKS = Path(__file__).parent / "locks"
+Installer = Callable[[Path, dict, Path], dict]
+
+
+def load_lock(profile: str, *, locks: Path = LOCKS) -> tuple[dict, str, Path]:
+    if profile not in ("cpu", "cuda"):
+        raise ValueError("profile must be cpu or cuda")
+    lock = read_json(locks / f"faster-whisper-{profile}.json")
+    if (lock["schema"] != RUNTIME_SCHEMA or lock["kind"] != "lock"
+            or lock["engine"] != "faster-whisper" or lock["profile"] != profile):
+        raise ValueError("unsupported runtime lock")
+    requirements = contained(locks, lock["requirements"]["path"])
+    if file_digest(requirements) != lock["requirements"]["sha256"]:
+        raise ValueError("requirements lock SHA-256 mismatch")
+    return lock, digest(lock), requirements
+
+
+def isolated_environment() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("PYTHON", "UV_", "PIP_", "HF_", "HUGGINGFACE_", "TRANSFORMERS_"))
+           and key not in ("VIRTUAL_ENV", "LD_LIBRARY_PATH")}
+    env.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", TRANSFORMERS_OFFLINE="1",
+               PYTHONDONTWRITEBYTECODE="1")
+    return env
+
+
+def uv_installer(root: Path, lock: dict, requirements: Path) -> dict:
+    """Install only hash-checked archives and wheels into the owned directory."""
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise ValueError("runtime locks require Linux x86_64")
+    if shutil.which("uv") is None:
+        raise ValueError("uv is required to install the locked runtime")
+    scratch = root / ".install"
+    scratch.mkdir()
+    archive = scratch / "python.tar.gz"
+    python = lock["python"]
+    with urllib.request.urlopen(python["url"], timeout=60) as response, archive.open("wb") as stream:
+        shutil.copyfileobj(response, stream)
+    if archive.stat().st_size != python["size"] or file_digest(archive) != python["sha256"]:
+        raise ValueError("Python archive size or SHA-256 mismatch")
+    with tarfile.open(archive, "r:gz") as bundle:
+        bundle.extractall(root / "interpreter", filter="data")
+    interpreter = root / "interpreter/python/bin/python3.12"
+    env = isolated_environment()
+    env["UV_CACHE_DIR"] = str(scratch / "cache")
+    subprocess.run(["uv", "venv", "--no-config", "--no-python-downloads", "--python",
+                    str(interpreter), str(root / "env")], check=True, env=env)
+    executable = root / "env/bin/python"
+    subprocess.run(["uv", "pip", "install", "--no-config", "--python", str(executable),
+                    "--require-hashes", "--only-binary", ":all:", "--default-index",
+                    "https://pypi.org/simple", "-r", str(requirements)], check=True, env=env)
+    probe = (
+        "import importlib.metadata as m,json,platform,sysconfig;"
+        f"names={list(lock['distributions'])!r};"
+        "print(json.dumps({'python_version':platform.python_version(),"
+        "'site_packages':sysconfig.get_path('purelib'),"
+        "'versions':{name:m.version(name) for name in names}}))"
+    )
+    import json
+
+    observed = json.loads(subprocess.check_output([str(executable), "-I", "-B", "-c", probe], env=env))
+    site_packages = Path(observed.pop("site_packages"))
+    observed["site_packages"] = site_packages.relative_to(root).as_posix()
+    observed["python_path"] = executable.relative_to(root).as_posix()
+    shutil.rmtree(scratch)
+    return observed
+
+
+def _install_worker(root: Path, site_packages: str) -> None:
+    package = root / safe_relative(site_packages) / "ai_transcribe"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text('"""Owned local transcription worker."""\n', encoding="utf-8")
+    destination = package / "local"
+    destination.mkdir()
+    for source in Path(__file__).parent.glob("*.py"):
+        shutil.copyfile(source, destination / source.name)
+
+
+def _worker_digest() -> str:
+    return digest({path.name: file_digest(path) for path in sorted(Path(__file__).parent.glob("*.py"))})
+
+
+def install_runtime(profile: str, *, paths: LocalPaths | None = None,
+                    installer: Installer = uv_installer, locks: Path = LOCKS) -> dict:
+    paths = paths or LocalPaths()
+    recovery = f"ai-transcribe local install faster-whisper --profile {profile}"
+    try:
+        lock, lock_digest, requirements = load_lock(profile, locks=locks)
+        parent = paths.runtimes / "faster-whisper"
+        root = parent / lock_digest
+        with exclusive_lock(parent / ".install.lock"):
+            backup = None
+            if root.exists():
+                try:
+                    installed = verify_runtime(profile, paths=paths, locks=locks)
+                    if installed["record"]["worker_digest"] == _worker_digest():
+                        return installed
+                except LocalError:
+                    pass
+                backup = Path(tempfile.mkdtemp(prefix=".replaced-", dir=parent))
+                backup.rmdir()
+                root.rename(backup)
+            root.mkdir()
+            try:
+                observed = installer(root, lock, requirements)
+                if observed["python_version"] != lock["python"]["version"]:
+                    raise ValueError("installed Python version mismatch")
+                if observed["versions"] != lock["distributions"]:
+                    raise ValueError("installed distribution versions mismatch")
+                _install_worker(root, observed["site_packages"])
+                record = {"schema": RUNTIME_SCHEMA, "kind": "installed", "lock": lock,
+                          "lock_digest": lock_digest, "worker_digest": _worker_digest(),
+                          **observed, "files": inventory(root, runtime=True)}
+                record["identity_digest"] = digest(record)
+                write_json(root / "runtime.json", record)
+                result = _verify_root(root, lock, lock_digest)
+                if backup is not None:
+                    shutil.rmtree(backup)
+                return result
+            except BaseException:
+                shutil.rmtree(root)
+                if backup is not None:
+                    backup.rename(root)
+                raise
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        raise LocalError("engine-not-installed", str(exc), recovery) from exc
+
+
+def _verify_root(root: Path, lock: dict, lock_digest: str) -> dict:
+    record = read_json(contained(root, "runtime.json"))
+    identity = {key: value for key, value in record.items() if key != "identity_digest"}
+    if record["schema"] != RUNTIME_SCHEMA or record["kind"] != "installed":
+        raise ValueError("unsupported runtime identity")
+    if record["lock_digest"] != lock_digest or record["lock"] != lock:
+        raise ValueError("runtime lock identity mismatch")
+    if record["identity_digest"] != digest(identity):
+        raise ValueError("runtime identity digest mismatch")
+    if record["python_version"] != lock["python"]["version"] or record["versions"] != lock["distributions"]:
+        raise ValueError("runtime versions differ from lock")
+    verify_files(root, record["files"], runtime=True)
+    executable = root / safe_relative(record["python_path"])
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise ValueError("runtime Python executable is missing")
+    return {"path": str(root), "python": str(executable), "record": record}
+
+
+def verify_runtime(profile: str, *, paths: LocalPaths | None = None, locks: Path = LOCKS) -> dict:
+    paths = paths or LocalPaths()
+    try:
+        lock, lock_digest, _ = load_lock(profile, locks=locks)
+        root = paths.runtimes / "faster-whisper" / lock_digest
+        return _verify_root(root, lock, lock_digest)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise LocalError("engine-not-installed", str(exc),
+                         f"ai-transcribe local install faster-whisper --profile {profile}") from exc
+
+
+def runtime_status(paths: LocalPaths) -> list[dict]:
+    from .assets import HEX_DIGEST
+
+    records = []
+    for root in sorted((paths.runtimes / "faster-whisper").glob("*")):
+        if not HEX_DIGEST.fullmatch(root.name):
+            continue
+        try:
+            installed = read_json(contained(root, "runtime.json"))
+            record = _verify_root(root, installed["lock"], root.name)
+            if digest(installed["lock"]) != root.name:
+                raise ValueError("runtime directory differs from lock digest")
+            records.append({"verified": True, **record})
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            records.append({"verified": False, "path": str(root), "error": str(exc)})
+    return records

@@ -89,6 +89,11 @@ class SelectedRoute:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("local", "models"):
+        from .local.cli import main as local_main
+
+        return local_main(argv)
     args = _parse_args(argv)
     try:
         return _run(args)
@@ -407,6 +412,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="ai-transcribe",
         description="Transcribe a URL or local media file through a cloud STT backend.",
+        epilog="Owned local assets: ai-transcribe local --help; ai-transcribe models --help.",
     )
     parser.add_argument("source", nargs="?", help="YouTube/yt-dlp URL or local media file")
     parser.add_argument(
