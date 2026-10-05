@@ -124,6 +124,7 @@ class RouteObservation(Wire):
     checks: tuple[EligibilityCheck, ...]
     warnings: tuple[str, ...] = ()
     shutdown: dict | None = None
+    stages: tuple[dict, ...] = ()
 
     @property
     def eligible(self) -> bool:
@@ -231,41 +232,62 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
     selectors = []
     assigned = set()
     for candidate in catalog.LOCAL_CANDIDATES:
-        try:
-            model_digest = resolve_model(candidate.model, paths)
-            assigned.add(model_digest)
-        except LocalError:
-            model_digest = None
-        selectors.append((candidate.model, candidate.languages, model_digest))
-    selectors.extend((key, None, key) for key in sorted(models.keys() - assigned))
+        stages = candidate.stages or (catalog.LocalStageCandidate(candidate.engine, candidate.model, candidate.gpu_memory),)
+        selected = []
+        for stage in stages:
+            try:
+                model_digest = resolve_model(stage.model, paths)
+                assigned.add(model_digest)
+            except LocalError:
+                model_digest = None
+            selected.append((stage.engine, stage.model, model_digest))
+        selectors.append((candidate, selected))
+    for key in sorted(models.keys() - assigned):
+        manifest = models[key].get("manifest", {})
+        if manifest.get("engine", "faster-whisper") == "faster-whisper":
+            selectors.append((catalog.LocalCandidate(key, key, languages=None), [("faster-whisper", key, key)]))
     routes = []
-    for model, languages, model_digest in selectors:
-        verified = models.get(model_digest, {}).get("verified", False)
-        manifest = models[model_digest]["manifest"] if verified else {}
+    for candidate, selected in selectors:
         for profile in ("cuda", "cpu"):
-            _, lock_digest, _ = load_lock(profile)
-            runtime = next((row["record"] for row in runtimes if row["verified"]
-                            and row["record"]["lock_digest"] == lock_digest), None)
+            stages = []
+            for engine, name, model_digest in selected:
+                model = models.get(model_digest, {})
+                manifest = model.get("manifest", {})
+                verified = model.get("verified", False) and manifest.get("engine") == engine
+                _, lock_digest, _ = load_lock(profile, engine=engine)
+                runtime = next((row["record"] for row in runtimes if row["verified"]
+                                and row["record"]["lock_digest"] == lock_digest), None)
+                stages.append({"engine": engine, "model": name, "model_digest": model_digest,
+                               "model_repo": manifest.get("repo"), "model_revision": manifest.get("revision"),
+                               "runtime_digest": runtime["identity_digest"] if runtime else None,
+                               "runtime_lock_digest": lock_digest, "verified": verified,
+                               "storage_kind": model.get("storage_kind", "owned")})
+            first = stages[0]
             evidence, cost, price = _price(0.0, "Local execution: no provider charge", True,
                                           query, policy, snapshot, snapshot_digest)
             supported = (query.capability == "transcribe" and query.input_kind == "audio"
                          and not query.prompt and not query.keywords and not query.diarization
-                         and len(query.languages) <= 1)
-            undeclared = any(code not in ("auto", *(languages or ())) for code in query.languages)
+                         and len(query.languages) <= 1
+                         and (query.timing == "any" or getattr(candidate, query.timing + "_timing") in ("native", "aligned")))
+            normalized = tuple(code.lower().split("-", 1)[0] for code in query.languages)
+            explicit = candidate.engine != "faster-whisper"
+            language_ok = not explicit or bool(normalized) and all(code in candidate.languages for code in normalized)
+            undeclared = any(code not in ("auto", *(candidate.languages or ())) for code in query.languages)
             checks = (
                 _check("offline", True, "offline-mode"),
-                _check("installation", runtime is not None, "engine-not-installed"),
-                _check("verification", verified, "model-not-verified"),
+                _check("installation", all(stage["runtime_digest"] for stage in stages), "engine-not-installed"),
+                _check("verification", all(stage["verified"] for stage in stages), "model-not-verified"),
                 _check("credentials", True, "credential-absent"),
                 _check("input", supported, "input-unsupported"),
-                EligibilityCheck("language", True, "undeclared-language" if undeclared else None),
-                _check("data-policy", True, "data-policy-denied"),
-                price,
+                _check("language", language_ok, "language-required") if explicit else
+                    EligibilityCheck("language", True, "undeclared-language" if undeclared else None),
+                _check("data-policy", True, "data-policy-denied"), price,
             )
-            routes.append(RouteObservation(f"local:faster-whisper:{profile}:{model}", "local", "faster-whisper", model,
-                                           profile, model_digest, manifest.get("repo"), manifest.get("revision"),
-                                           runtime["identity_digest"] if runtime else None,
-                                           "native", "native", languages, "unqualified", evidence, cost, checks))
+            routes.append(RouteObservation(f"local:{candidate.engine}:{profile}:{candidate.model}", "local", candidate.engine,
+                                           candidate.model, profile, first["model_digest"], first["model_repo"],
+                                           first["model_revision"], first["runtime_digest"], candidate.segment_timing,
+                                           candidate.word_timing, candidate.languages, "unqualified", evidence, cost, checks,
+                                           stages=tuple(stages) if explicit else ()))
     return routes
 
 

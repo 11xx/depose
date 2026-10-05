@@ -272,6 +272,9 @@ def import_model(directory: Path, *, paths: LocalPaths | None = None, name: str 
                 target = stage / safe_relative(record["path"])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(contained(directory, record["path"]), target)
+            if "licensing" not in manifest:
+                manifest = build_manifest(stage, repo=manifest["repo"], revision=manifest["revision"],
+                                          engine=manifest["engine"])
             return _publish(stage, manifest, paths, name, "supplier-asserted")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc

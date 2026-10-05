@@ -454,3 +454,26 @@ labels them `aligned`, applies midpoint core ownership, and retains unmatched
 units as `untimed` with review flags. Alignment failures carry
 `alignment-failed`; they cannot turn ASR text into successful-empty output.
 ASR and alignment workers run as separate processes, serially.
+
+## Composed route setup
+
+Install both runtime families explicitly and register the two pinned models:
+
+```bash
+ai-transcribe local install cohere-transcribe --profile cuda
+ai-transcribe local install qwen3-align --profile cuda
+ai-transcribe models borrow --engine cohere-transcribe \
+  --repo CohereLabs/cohere-transcribe-03-2026 \
+  --revision b1eacc2686a3d08ceaae5f24a88b1d519620bc09 --name cohere-transcribe
+ai-transcribe models fetch --engine qwen3-align \
+  --repo Qwen/Qwen3-ForcedAligner-0.6B-hf \
+  --revision c07281df297b9905d24a508279258cccf987a064 --name qwen3-align
+```
+
+Borrowing checks the complete available snapshot without copying its weights;
+fetching publishes owned files. Neither operation runs inference. A separately
+retained model card supplies licence evidence when the cache has no card.
+Cohere gate acceptance is an explicit access condition; standard Hugging Face
+authentication is used only during management downloads. Use CPU runtime profiles
+and `float32` to choose CPU deliberately; resource refusals never change device
+or precision silently. Cohere and Qwen have no qualified INT8 recovery route.

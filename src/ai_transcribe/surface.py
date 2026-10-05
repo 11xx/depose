@@ -20,6 +20,9 @@ from .local.admission import admit_gpu
 from .local.assets import LocalError, LocalPaths, canonical_bytes
 from .local.launch import launch_worker
 from .local.failures import COMPUTE_TYPES, load_problem
+from .local.families import compute_types
+from .local.transformer_worker import COHERE_DECODING, ALIGN_DECODING
+from .local.licensing import apache_text
 from .local.models import resolve_model
 from .local.preflight import preflight
 from .prepare import prepare_audio
@@ -90,15 +93,16 @@ class ProvideRequest(Wire):
             engines = {row.engine for row in catalog.LOCAL_CANDIDATES} | {row.backend for row in catalog.cloud_candidates()}
             if self.engine not in engines:
                 raise ValueError("unknown transcription engine")
-            if self.engine != "faster-whisper" and not any(row.backend == self.engine and row.model == self.model
+            if self.engine not in {row.engine for row in catalog.LOCAL_CANDIDATES} and not any(row.backend == self.engine and row.model == self.model
                                                          for row in catalog.cloud_candidates()):
                 raise ValueError("unknown cloud transcription model")
         if self.profile is not None or self.compute_type is not None:
-            if self.engine != "faster-whisper":
+            if self.engine not in {row.engine for row in catalog.LOCAL_CANDIDATES}:
                 raise ValueError("profile and compute type require an explicit local engine and model")
             if self.profile not in COMPUTE_TYPES:
                 raise ValueError("compute type requires an explicit cpu or cuda profile")
-            if self.compute_type is not None and self.compute_type not in COMPUTE_TYPES[self.profile]:
+            family = "cohere-transcribe" if self.engine == "cohere+qwen3-align" else self.engine
+            if self.compute_type is not None and self.compute_type not in compute_types(family, self.profile):
                 raise ValueError("compute type is unsupported for the selected profile")
         if self.offline and urlparse(self.source).scheme in ("http", "https"):
             raise ValueError("offline acquisition requires a local source")
@@ -114,7 +118,7 @@ class ProvideRequest(Wire):
         if not isinstance(self.region_seconds, (int, float)) or not 2 <= self.region_seconds < float("inf"):
             raise ValueError("--chunk-seconds must be finite and at least 2 seconds")
         if self.engine:
-            if self.backend not in ("auto", "local" if self.engine == "faster-whisper" else self.engine):
+            if self.backend not in ("auto", "local" if self.engine in {row.engine for row in catalog.LOCAL_CANDIDATES} else self.engine):
                 raise ValueError("--backend conflicts with the explicit model")
             _validate_hints(self, self.engine, self.model)
         for spec in self.also:
@@ -127,19 +131,22 @@ class ProvideRequest(Wire):
 
 def route_selector(spec):
     """Resolve a catalog model or explicit route without inspecting credentials."""
-    if spec.startswith("local:faster-whisper:"):
+    if spec in ("local:cohere+qwen3-align", "local:cohere-transcribe"):
+        engine = spec.split(":", 1)[1]
+        return engine, engine, None
+    if spec.startswith("local:"):
         parts = spec.split(":", 3)
-        if len(parts) == 4 and parts[2] in ("cpu", "cuda") and parts[3]:
-            return "faster-whisper", parts[3], parts[2]
+        if len(parts) == 4 and parts[1] in {row.engine for row in catalog.LOCAL_CANDIDATES} and parts[2] in ("cpu", "cuda") and parts[3]:
+            return parts[1], parts[3], parts[2]
         raise ValueError("Invalid local route")
     prefix, separator, model = spec.partition(":")
     if separator:
         engine = prefix
     else:
         model = spec
-        engine = "faster-whisper" if any(row.model == model for row in catalog.LOCAL_CANDIDATES) else (
+        engine = next((row.engine for row in catalog.LOCAL_CANDIDATES if row.model == model), None) or (
             "openrouter" if "/" in model else "openai")
-    if engine == "faster-whisper" and model:
+    if engine in {row.engine for row in catalog.LOCAL_CANDIDATES} and model:
         return engine, model, None
     if not any(row.backend == engine and row.model == model for row in catalog.cloud_candidates()):
         raise ValueError(f"Unknown catalog route: {spec}")
@@ -155,7 +162,7 @@ def _validate_hints(request, engine, model):
         ("--language", bool(request.languages), (capabilities.language_hints is None or len(request.languages) <= capabilities.language_hints)
          if capabilities is not None else len(request.languages) <= 1),
         ("--diarize", request.diarization, capabilities is not None and capabilities.diarization),
-        ("--timestamps", request.timing != "any", engine == "faster-whisper" or candidate is not None
+        ("--timestamps", request.timing != "any", engine in ("faster-whisper", "cohere+qwen3-align") or candidate is not None
          and candidate.supports_timing(request.timing)
          and (engine == "openrouter" or capabilities.timestamps or request.diarization)),
     ) if enabled and not supported]
@@ -286,22 +293,24 @@ def provide(request: ProvideRequest | dict, *, wait=True, operation_key=None, st
 def _selection(request, query, policy):
     if not request.engine:
         return PlanRequest(query, preset=request.preset, backend=request.backend, sort=request.sort, use_case=request.use_case)
-    if request.engine != "faster-whisper":
+    if request.engine not in {row.engine for row in catalog.LOCAL_CANDIDATES}:
         return PlanRequest(query, route=f"{request.engine}:{request.model}")
     routes, _, _ = _observe(query, policy)
     model = request.model
-    matches = [r for r in routes if r.backend == "local" and r.model == model]
+    matches = [r for r in routes if r.backend == "local" and r.engine == request.engine and r.model == model]
     if not matches:
         try:
             model = resolve_model(model, policy.paths or LocalPaths())
         except LocalError as exc:
             raise ProviderFailure(Problem.make(ErrorCode.MODEL_NOT_VERIFIED, exc.detail,
                                                arguments={"model": request.model})) from exc
-        matches = [r for r in routes if r.backend == "local" and r.model_digest == model]
+        matches = [r for r in routes if r.backend == "local" and r.engine == request.engine and r.model_digest == model]
     if not matches:
         raise invalid("model", "Local model is absent from provider observations")
     if request.profile is not None:
         matches = [r for r in matches if r.profile == request.profile]
+    if not matches:
+        raise invalid("profile", "Local route has no matching runtime profile")
     route = next((r for r in matches if r.eligible), matches[0])
     return PlanRequest(query, route=route.id)
 
@@ -413,7 +422,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     fallbacks.append(fallback)
                     store.record_fallbacks(attempt.id, tuple(fallbacks))
                 transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
-                engine = {"local": LocalEngine(_infer, worker), "openai": OpenAIEngine(transport),
+                from .local.composition import TransformerEngine
+                local_engine = LocalEngine(_infer, worker) if route.engine == "faster-whisper" else TransformerEngine(_infer, worker)
+                engine = {"local": local_engine, "openai": OpenAIEngine(transport),
                           "openrouter": OpenRouterEngine(transport)}[route.backend]
                 context = EngineContext(execution_policy, store, attempt, authority, writer, work, shared_planned, prepared,
                                         route_ref, price_refs[route.id], runner, cloud_budget,
@@ -521,14 +532,20 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
 
 
 def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason, *,
-           compute_type=None, available_local_profiles=(), recovery_preset="balanced", languages=()):
-    compute_type = compute_type or COMPUTE_TYPES[route.profile][0]
+           compute_type=None, available_local_profiles=(), recovery_preset="balanced", languages=(), transcripts=None,
+           recovery_route=None):
+    compute_type = compute_type or compute_types(route.engine, route.profile)[0]
     worker_output = work / f"worker-{OpaqueId.mint(IdKind.RECORD)}.jsonl"
     request_path = work / "request.json"
     worker_request = planned.worker_request(prepared, language=languages[0] if languages else "auto")
-    request_path.write_bytes(json_bytes({"audio_path": str(worker_request.audio_path),
-        "language": worker_request.language, "decoding": worker_request.decoding,
-        "chunks": [chunk.worker_chunk() for chunk in planned.plan.chunks]}))
+    decoding = worker_request.decoding if route.engine == "faster-whisper" else (
+        COHERE_DECODING if route.engine == "cohere-transcribe" else ALIGN_DECODING)
+    request_record = {"audio_path": str(worker_request.audio_path),
+        "language": worker_request.language, "decoding": decoding,
+        "chunks": [chunk.worker_chunk() for chunk in planned.plan.chunks]}
+    if transcripts is not None:
+        request_record["transcripts"] = transcripts
+    request_path.write_bytes(json_bytes(request_record))
     request_ref = published(writer.add_file(request_path, extension="json", role="worker-request"), "worker-request")
     worker_log = work / f"worker-log-{OpaqueId.mint(IdKind.RECORD)}.txt"
     refs = [route_ref, price_ref, planned.record, request_ref]
@@ -540,16 +557,25 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     load_error = None
     admission = None
     model_acquisition = None
+    model_verification, storage_kind = None, None
 
     def observe_admission(value):
         nonlocal admission
         admission = value
 
     try:
-        assets = preflight(route.profile, route.model_digest, paths=policy.paths)
+        assets = preflight(route.profile, route.model_digest, paths=policy.paths, engine=route.engine)
+        if route.runtime_digest is not None and assets.runtime["record"]["identity_digest"] != route.runtime_digest:
+            raise LocalError("engine-not-installed", "runtime identity differs from the retained route observation",
+                             "Verify the runtime and submit a fresh job.")
         model_acquisition = assets.model["acquisition"]
+        storage_kind = assets.model.get("storage_kind", "owned")
+        model_verification = assets.model.get("verification")
         for role, value in (("model-manifest", assets.model["manifest"]), ("runtime-identity", assets.runtime["record"])):
             refs.append(published(writer.add_bytes(canonical_bytes(value), extension="json", role=role), role))
+        licensing = assets.model["manifest"].get("licensing", {})
+        if licensing.get("text_artifact") is not None:
+            refs.append(published(writer.add_file(apache_text()[1], extension="txt", role="licence-text"), "licence-text"))
         if model_acquisition is not None:
             refs.append(published(writer.add_bytes(canonical_bytes(model_acquisition), extension="json",
                                                    role="model-acquisition"), "model-acquisition"))
@@ -561,6 +587,8 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
             admit_gpu(route.profile, route.model, compute_type, policy.gpu_memory_margin_mb,
                       observer=observe_admission)
             options = {}
+        if route.engine != "faster-whisper":
+            options["engine"] = route.engine
         code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
                       compute_type=compute_type, paths=policy.paths, **options)
     except LocalError as exc:
@@ -569,7 +597,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
             reason = "worker-start-failed"
         if reason == "local-resources-unavailable":
             load_error = {"code": reason, "message": exc.detail, "gpu_admission": admission}
-            failure = load_problem(load_error, route, compute_type, policy,
+            failure = load_problem(load_error, recovery_route or route, compute_type, policy,
                                    cpu_available="cpu" in available_local_profiles, preset=recovery_preset)
         else:
             failure = _unavailable(reason, exc.detail, route.id)
@@ -595,22 +623,26 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         terminal_error = terminal.get("error") or {}
         load_error = terminal_error if terminal_error.get("code") in ("model-not-verified", "engine-not-installed") else (
             load_failed.get("error") or terminal_error)
-        failure = load_problem(load_error, route, compute_type, policy,
+        failure = load_problem(load_error, recovery_route or route, compute_type, policy,
                                cpu_available="cpu" in available_local_profiles, preset=recovery_preset)
     elif not rows and worker_status is not Processing.CANCELLED and failure is None:
         failure = _unavailable("worker-start-failed", "Local worker produced no start evidence", route.id)
     if any(row["record"] == "chunk-start" for row in rows):
         failure = None
     loaded = next((row for row in rows if row["record"] == "loaded"), {})
-    language = next((row["native"].get("language") for row in rows if row["record"] == "chunk-info"), None)
+    language = next((row.get("language") for row in rows if row["record"] == "request"), None) or next(
+        (row["native"].get("language") for row in rows if row["record"] == "chunk-info"), None)
+    verified_row = next((row for row in rows if row["record"] == "model-verified"), {})
+    model_verification = verified_row.get("verification", model_verification)
     evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
         {"requested_device": route.profile, "requested_compute_type": compute_type, "routing_policy": policy.policy_sources},
         Status(Processing.UNAVAILABLE if failure else worker_status), tuple(refs),
         {"engine": route.engine, "engine_version": loaded.get("versions", {}).get("faster-whisper"),
          "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,
          "model_acquisition": model_acquisition,
+         "model_storage_kind": storage_kind, "model_verification": model_verification,
          "model_manifest_digest": route.model_digest, "device": loaded.get("device"),
-         "compute_type": loaded.get("compute_type"), "decoding": worker_request.decoding,
+         "compute_type": loaded.get("compute_type"), "decoding": decoding,
          "gpu_admission": admission, "load_error": load_error, "problem": failure.to_dict() if failure else None,
          "language": language, "route_kind": "local", "fallback_reason": fallback_reason.code.value if fallback_reason else None,
          "estimated_cost_usd": route.cost.estimated_usd, "actual_cost_usd": 0.0,

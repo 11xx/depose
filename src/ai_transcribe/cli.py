@@ -41,7 +41,7 @@ def _parse_args(argv):
     parser.add_argument("--price-max-age-days", type=int, default=90)
     parser.add_argument("--offline", action="store_true", help="Local source and engines only; no model downloads")
     parser.add_argument("--profile", "--device", dest="profile", choices=("cpu", "cuda"))
-    parser.add_argument("--compute-type", choices=("float16", "int8_float16", "int8"))
+    parser.add_argument("--compute-type", choices=("float16", "int8_float16", "int8", "bfloat16", "float32"))
     parser.add_argument("--force", action="store_true", help="Start a separate job and retain prior evidence and exports")
     parser.add_argument("--keep-temp-media", action="store_true", help="Retain original source and reference PCM alongside the evidence")
     parser.add_argument("--render-only", action="store_true", help="Export an existing source, directory or bundle without network or inference")

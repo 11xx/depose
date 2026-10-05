@@ -4,11 +4,13 @@ from ai_transcribe import catalog
 from ai_transcribe.catalog import presets
 from ai_transcribe.domain import Sha256, json_bytes
 def test_local_rows_are_free_unqualified_and_outside_cloud_presets():
-    assert [row.model for row in catalog.LOCAL_CANDIDATES] == ["large-v3", "turbo"]
+    assert [row.model for row in catalog.LOCAL_CANDIDATES] == ["large-v3", "turbo", "cohere-transcribe", "cohere+qwen3-align"]
     for row in catalog.LOCAL_CANDIDATES:
-        assert row.backend == "local" and row.engine == "faster-whisper"
+        assert row.backend == "local"
         assert row.usd_per_minute == 0 and row.qualification == "unqualified"
-        assert row.segment_timing == row.word_timing == "native"
+    assert [row.model for row in catalog.LOCAL_CANDIDATES if row.auto_select] == ["large-v3", "turbo"]
+    assert catalog.LOCAL_CANDIDATES[-1].word_timing == "aligned"
+    assert catalog.LOCAL_CANDIDATES[-2].word_timing == "unavailable"
     assert all(candidate.backend != "local" for preset in presets.PRESETS.values()
                for candidate in preset.candidates)
 

@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from ai_transcribe.domain import ErrorCode, Processing, ResultKind
+from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.local import transformer_worker
+from ai_transcribe.local.assets import LocalError
+from ai_transcribe.local.models import import_model, verify_model
+from ai_transcribe.local.runtime import install_runtime
+from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list, provide
+from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
+from ai_transcribe.surface import route_selector
+from test_local_assets import fake_installer
+from test_media_stages import FakeTools
+from test_provider_list import install_assets
+from test_provider_surface import context, records
+from test_transformer_worker import model
+
+
+def install(policy, tmp_path, profile="cpu"):
+    for engine in ("cohere-transcribe", "qwen3-align"):
+        root, _ = model(tmp_path, engine)
+        import_model(root, paths=policy.paths, name=engine)
+        install_runtime(profile, paths=policy.paths, engine=engine, installer=fake_installer)
+
+
+def engine_worker(policy, tmp_path, monkeypatch, calls, *, failure=None, null=False):
+    class Backend:
+        def __init__(self, engine):
+            self.engine = engine
+        def infer(self, audio, language, text=None):
+            assert len(audio) <= 35 * 16000 and language == "pt"
+            if self.engine == "cohere-transcribe":
+                return {"text": " Example text ", "raw": [" Example text "]}
+            assert text == " Example text "
+            if failure == "inference":
+                raise RuntimeError("example alignment failure")
+            units = [{"word": "Example", "start": .25, "end": .75, "matched": True},
+                     {"word": "text", "start": None if null else .8,
+                      "end": None if null else 1.1, "matched": not null}]
+            return {"text": text, "raw": units, "units": units, "word_lists": [["Example", "text"]]}
+    monkeypatch.setattr(transformer_worker, "load_backend", lambda engine, *args: Backend(engine))
+
+    def run(request_path, output_path, *, engine, profile, model_digest, compute_type, **options):
+        calls.append(engine)
+        if engine == "qwen3-align" and failure == "startup":
+            raise LocalError("engine-not-installed", "example missing aligner", "Install the aligner explicitly.")
+        assets = verify_model(model_digest, paths=policy.paths)
+        cache = tmp_path / f"hub-{len(calls)}"
+        cache.mkdir()
+        return transformer_worker.run_worker(request_path, output_path, engine=engine, device=profile,
+            compute_type=compute_type, model_path=Path(assets["path"]), model_manifest_digest=model_digest, hub_cache=cache)
+    return run
+
+
+def test_composed_catalog_declares_stages_without_changing_default(context, tmp_path):
+    request, policy, store = context
+    install(policy, tmp_path)
+    whisper = tmp_path / "whisper"
+    whisper.mkdir()
+    install_assets(policy, whisper, profile="cpu")
+    query = ProviderQuery(60, timing="word", languages=("pt-BR",))
+    listed = provider_list(query, policy, bounds=ProviderBounds(100))
+    composed = next(row for row in listed.data["routes"] if row["engine"] == "cohere+qwen3-align" and row["profile"] == "cpu")
+    assert composed["eligible"] and composed["word_timing"] == "aligned"
+    assert [stage["engine"] for stage in composed["stages"]] == ["cohere-transcribe", "qwen3-align"]
+    assert all(stage["model_digest"] and stage["runtime_digest"] for stage in composed["stages"])
+    planned = RoutePlan.from_dict(resolve_plan(PlanRequest(query), policy).data)
+    assert planned.routes[0].route.engine == "faster-whisper"
+    assert all(route.route.engine != "cohere+qwen3-align" for route in planned.routes)
+    assert route_selector("local:cohere+qwen3-align") == ("cohere+qwen3-align", "cohere+qwen3-align", None)
+
+
+@pytest.mark.parametrize("failure,null", [(None, False), ("inference", False), ("startup", False), (None, True)])
+def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(context, tmp_path, monkeypatch, failure, null):
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="cohere+qwen3-align", model="cohere+qwen3-align", profile="cpu",
+                      compute_type="float32", languages=("pt-BR",), timing="word")
+    calls = []
+    tools = FakeTools(duration=61.25)
+    tools.decode_offset = 2.0
+    result = provide(request, store=store, policy=policy, runner=tools,
+                     worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure=failure, null=null))
+    assert calls == ["cohere-transcribe", "qwen3-align"]
+    assert verify_bundle(request.bundle_dir) == ()
+    manifest = json.loads((Path(request.bundle_dir) / "manifest.json").read_text())
+    projection = Path(request.bundle_dir) / manifest["projections"][0]["path"]
+    utterances = [json.loads(line) for line in projection.read_text().splitlines() if '"kind":"utterance"' in line]
+    assert utterances
+    assert all("Example" in row["text"] for row in utterances)
+    if failure or null:
+        assert result.status.processing is Processing.FAILED and result.status.result_kind is ResultKind.PARTIAL
+        assert any(problem.code is ErrorCode.ALIGNMENT_FAILED for problem in result.problems)
+        if failure:
+            assert all(row["timing_origin"] == "chunk-only" for row in utterances)
+    else:
+        assert result.status.processing is Processing.SUCCEEDED
+        assert utterances[0]["timing_origin"] == "aligned"
+        assert utterances[0]["words"][0]["start"] == pytest.approx(2.25)
+    inference = [row for row in records(Path(request.bundle_dir)) if row.kind == "inference"]
+    assert len(inference) == 3
+    assert inference[-1].data["engine"] == "cohere+qwen3-align" or any(
+        row.data["engine"] == "cohere+qwen3-align" for row in inference)
+
+
+def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context, tmp_path, monkeypatch):
+    request, policy, store = context
+    install(policy, tmp_path, "cuda")
+    request = replace(request, engine="cohere+qwen3-align", model="cohere+qwen3-align", profile="cuda",
+                      compute_type="bfloat16", languages=("pt-BR",), timing="word")
+    observations = iter((9000, 3000))
+    monkeypatch.setattr("ai_transcribe.local.admission.measure_gpu", lambda: {
+        "device_selector": "0", "device_index": 0, "device_uuid": "GPU-example",
+        "free_mb": next(observations), "total_mb": 10000, "reason": None})
+    calls = []
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=3),
+                     worker=engine_worker(policy, tmp_path, monkeypatch, calls))
+    assert calls == ["cohere-transcribe"]
+    assert result.status.result_kind is ResultKind.PARTIAL
+    rows = [row for row in records(Path(request.bundle_dir)) if row.kind == "inference" and row.data["engine"] != "cohere+qwen3-align"]
+    admissions = {row.data["engine"]: row.data["gpu_admission"] for row in rows}
+    assert admissions["cohere-transcribe"]["required_mb"] == 7168
+    assert admissions["qwen3-align"]["required_mb"] == 3584
+    assert admissions["qwen3-align"]["status"] == "refused"
+    assert admissions["qwen3-align"]["requirement"]["provenance"] == "estimated"
+
+
+def test_unset_language_refuses_composed_route_honestly(context, tmp_path):
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="cohere+qwen3-align", model="cohere+qwen3-align", profile="cpu")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=3),
+                     worker=lambda *args, **kwargs: pytest.fail("worker launched without language"))
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert any(problem.code is ErrorCode.LANGUAGE_REQUIRED for problem in result.problems)

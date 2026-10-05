@@ -111,7 +111,9 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
         if request.use_case:
             candidates = tuple(sorted(candidates, key=lambda row: row.use_cases.get(request.use_case, 0), reverse=True))
         local = tuple(route.id for route in observations if route.backend == "local"
-                      and request.backend in ("auto", "local"))
+                      and request.backend in ("auto", "local")
+                      and next((row.auto_select for row in catalog.LOCAL_CANDIDATES if row.engine == route.engine
+                                and row.model == route.model), route.engine == "faster-whisper"))
         cloud = tuple(f"{row.backend}:{row.model}" for row in candidates
                       if request.backend in ("auto", row.backend))
         preferred, alternative = (local, cloud) if policy.prefer == "local" else (cloud, local)
@@ -166,6 +168,9 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
 
 
 def route_refusal(route):
+    if "language-required" in route.reasons:
+        return Problem.make(ErrorCode.LANGUAGE_REQUIRED, "The local stage requires an explicit supported language",
+                            arguments={"route": route.id, "languages": list(route.languages or ())})
     for code in ("cost-ceiling-exceeded", "cost-unverifiable", *LOCAL_UNAVAILABILITY):
         if code in route.reasons:
             return Problem.make(ErrorCode(code),

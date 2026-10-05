@@ -29,6 +29,15 @@ UNKNOWN_MEMORY = (
     GPUMemoryRequirement("float16", 6000, "estimated", "Largest catalog Whisper peak plus headroom for unclassified manifests"),
     GPUMemoryRequirement("int8_float16", 3500, "estimated", "Largest catalog Whisper peak plus headroom for unclassified manifests"),
 )
+COHERE_MEMORY = (GPUMemoryRequirement("bfloat16", 6656, "estimated", "Batch one with at most 35 seconds of PCM; unqualified"),)
+ALIGNER_MEMORY = (GPUMemoryRequirement("bfloat16", 3072, "estimated", "Batch one with at most 35 seconds of PCM; unqualified"),)
+
+
+@dataclass(frozen=True)
+class LocalStageCandidate:
+    engine: str
+    model: str
+    gpu_memory: tuple[GPUMemoryRequirement, ...]
 
 
 @dataclass(frozen=True)
@@ -43,18 +52,26 @@ class LocalCandidate:
     word_timing: str = "native"
     languages: tuple[str, ...] = ("en", "pt", "zh")
     gpu_memory: tuple[GPUMemoryRequirement, ...] = LARGE_V3_MEMORY
+    stages: tuple[LocalStageCandidate, ...] = ()
+    auto_select: bool = True
 
 
 LOCAL_CANDIDATES = (
     LocalCandidate("large-v3", "Whisper Large V3"),
     LocalCandidate("turbo", "Whisper Large V3 Turbo", gpu_memory=TURBO_MEMORY),
+    LocalCandidate("cohere-transcribe", "Cohere Transcribe", engine="cohere-transcribe",
+                   segment_timing="unavailable", word_timing="unavailable", gpu_memory=COHERE_MEMORY,
+                   auto_select=False),
+    LocalCandidate("cohere+qwen3-align", "Cohere Transcribe with Qwen3 alignment", engine="cohere+qwen3-align",
+                   segment_timing="aligned", word_timing="aligned", gpu_memory=COHERE_MEMORY,
+                   stages=(LocalStageCandidate("cohere-transcribe", "cohere-transcribe", COHERE_MEMORY),
+                           LocalStageCandidate("qwen3-align", "qwen3-align", ALIGNER_MEMORY)), auto_select=False),
 )
 
 
 def gpu_memory_requirement(model: str, compute_type: str) -> GPUMemoryRequirement:
     if model in ("cohere-transcribe", "qwen3-align") and compute_type == "bfloat16":
-        return GPUMemoryRequirement(compute_type, 6656 if model == "cohere-transcribe" else 3072,
-                                    "estimated", "Batch one, bounded transformer input; unqualified peak estimate")
+        return (COHERE_MEMORY if model == "cohere-transcribe" else ALIGNER_MEMORY)[0]
     requirements = next((row.gpu_memory for row in LOCAL_CANDIDATES if row.model == model), UNKNOWN_MEMORY)
     return next(row for row in requirements if row.compute_type == compute_type)
 

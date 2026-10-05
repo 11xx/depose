@@ -898,3 +898,44 @@ request reuse and produces a different request fingerprint.
 `ai-transcribe settings --json` observes the effective defaults without reading
 credentials or local assets. `--prefer`, `--fallback` / `--no-fallback`, `--max-cost` and
 `--gpu-memory-margin-mb` show the same precedence used for a request.
+
+## Serial local ASR and alignment
+
+The explicitly selectable `local:cohere+qwen3-align` route resolves separately
+verified Cohere and Qwen3 forced-aligner assets, each with its own model-manifest,
+immutable repository revision, runtime-lock and installed runtime identity.
+The aliases are `cohere-transcribe` and `qwen3-align`. A route observation's
+`stages` inventory names both identities and storage kinds. Native ASR timing,
+auxiliary `aligned` timing and unavailable timing are separate capabilities.
+The untimed `cohere-transcribe` route cannot honor a segment or word-time request.
+Both Cohere routes stay outside automatic preset selection; the default local
+priority is large-v3, then turbo.
+
+An explicit supported language is mandatory. For example:
+
+```bash
+ai-transcribe /srv/media/recording.webm --model local:cohere+qwen3-align \
+  --language pt-BR --profile cuda --compute-type bfloat16 --timestamps word
+```
+
+ASR and alignment execute serially in separate worker processes. A recorded
+child plan partitions shared cores into inputs capped at 35 seconds. Hypotheses
+are retained before alignment; exact window text and PCM reach the aligner.
+Matched word or Chinese-character boundaries use the existing source-clock
+projector and midpoint ownership. Null units retain supplied text with `untimed`
+origin and an attributed review flag. An incomplete, refused or failed alignment
+retains the ASR projection and an independent `alignment-failed` problem with
+partial result status. It never triggers another ASR or a cloud pass.
+
+Each stage retains its request, raw output, log, runtime identity, model manifest,
+model acquisition, licence text reference, storage kind and verification
+observation. Composition evidence links both stage records and the executed and
+shared plans. Rechecking a different runtime identity refuses the attempt rather
+than substituting it. Borrowed snapshots are fully rehashed on observation and
+inside the worker before engine import.
+
+GPU admission runs separately before each stage. The estimated batch-one peaks
+are 6656 MiB for Cohere BF16 and 3072 MiB for Qwen BF16; each adds the configured
+margin once. Admission is a point-in-time check, not a reservation. The routes
+remain `unqualified`; matched alignment predicts where supplied text fits and
+cannot establish that the text was audible.

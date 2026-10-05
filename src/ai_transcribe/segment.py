@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from dataclasses import replace
 from fractions import Fraction
 from typing import Protocol
 
@@ -191,4 +192,33 @@ def plan_chunks(reference: PreparedAudio, segmentation: SegmentedAudio, writer: 
                      reference.clock, tuple(chunks), tuple(parents))
     evidence = record(writer, EvidenceRecord(plan.id, "chunk-plan", plan.producer, plan.options,
         Status(Processing.SUCCEEDED), plan.references, {"plan": plan.to_dict()}))
+    return PlannedAudio(plan, evidence)
+
+
+def bound_plan(reference: PreparedAudio, base: PlannedAudio, writer: EvidenceWriter, *,
+               max_input_seconds: float) -> PlannedAudio:
+    source = base.plan
+    _same_reference(reference, source.reference_sha256, source.samples, source.sample_rate)
+    cap = _sample_option(max_input_seconds, source.sample_rate, "max_input_seconds")
+    padding = source.options.get("padding_samples", 0)
+    minimum = source.options.get("min_region_samples", minimum_samples(MIN_REGION_SECONDS, source.sample_rate))
+    chunks, parents = [], list(source.parents)
+    for chunk in source.chunks:
+        if round((chunk.input_end - chunk.input_start) * source.sample_rate) <= cap:
+            chunks.append(chunk)
+            continue
+        if chunk.parent_id is None:
+            parents.append(chunk)
+        first, last = round(chunk.core_start * source.sample_rate), round(chunk.core_end * source.sample_rate)
+        for index, (left, right) in enumerate(partition_samples(first, last, cap - 2 * padding, minimum), 1):
+            chunks.append(PlanInterval(f"{chunk.id}.{index}", chunk.region_id,
+                left / source.sample_rate, right / source.sample_rate,
+                max(0, left - padding) / source.sample_rate, min(source.samples, right + padding) / source.sample_rate,
+                chunk.parent_id or chunk.id))
+    plan = replace(source, id=OpaqueId.mint(IdKind.PLAN), references=(*source.references, base.record),
+                   engine_limits=EngineLimits(PLANNER, max_input_seconds=max_input_seconds),
+                   chunks=tuple(chunks), parents=tuple(parents),
+                   options={**source.options, "source_plan_id": str(source.id), "max_input_seconds": max_input_seconds})
+    evidence = record(writer, EvidenceRecord(plan.id, "chunk-plan", PLANNER, plan.options, Status(Processing.SUCCEEDED),
+                                           plan.references, {"plan": plan.to_dict()}))
     return PlannedAudio(plan, evidence)

@@ -258,6 +258,8 @@ class ErrorCode(str, Enum):
     PREFLIGHT_UNAVAILABLE = "preflight-unavailable"
     LOCAL_RESOURCES_UNAVAILABLE = "local-resources-unavailable"
     WORKER_START_FAILED = "worker-start-failed"
+    LANGUAGE_REQUIRED = "language-required"
+    ALIGNMENT_FAILED = "alignment-failed"
     INVALID_REQUEST = "invalid-request"
     AUTHORITY_MISSING = "authority-missing"
     DISPATCH_INDETERMINATE = "dispatch-indeterminate"
@@ -304,6 +306,8 @@ class Problem(Wire):
             ErrorCode.PREFLIGHT_UNAVAILABLE: ("local status",),
             ErrorCode.LOCAL_RESOURCES_UNAVAILABLE: ("submit", "manual"),
             ErrorCode.WORKER_START_FAILED: ("local install",),
+            ErrorCode.LANGUAGE_REQUIRED: ("submit",),
+            ErrorCode.ALIGNMENT_FAILED: ("submit", "models verify", "local status"),
             ErrorCode.INVALID_REQUEST: ("submit",),
             ErrorCode.AUTHORITY_MISSING: ("authority open",),
             ErrorCode.DISPATCH_INDETERMINATE: ("job status",),
