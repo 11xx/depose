@@ -505,3 +505,31 @@ def test_long_human_transcript_has_compact_trimmed_utterances(bundle, tmp_path, 
         assert len(body.strip().split("\n\n")) == count + 1
         assert "### " not in body and "record-" not in body and "\\." not in body
     assert verify_conversion(bundle, output) == ()
+
+
+@pytest.mark.parametrize("detector_failed", [False, True])
+def test_markdown_notes_only_failed_detectors_across_completed_cores(tmp_path, detector_failed):
+    from ai_transcribe.domain import Classification, EvidenceRecord, Processing, ResultKind, Status
+    from ai_transcribe.evidence import EvidenceWriter
+    from test_project import P, end, fixture, projection, segment, start
+
+    classifications = [Classification.UNCLASSIFIED] * 151 + [
+        Classification.UNKNOWN if detector_failed else Classification.UNCLASSIFIED]
+    plan, speech_map = fixture(classifications)
+    rows = [row for chunk in plan.chunks for row in (start(chunk), segment(chunk), end(chunk))]
+    projected = projection(plan, speech_map, rows)
+    directory = tmp_path / "completed-bundle"
+    status = Status(Processing.SUCCEEDED, ResultKind.NONEMPTY)
+    with EvidenceWriter(directory, job_id=projected.header.job_id, producer=P, status=status) as writer:
+        writer.add_record(EvidenceRecord(speech_map.id, "segmentation", P, {}, status,
+                                        data={"speech_map": speech_map.to_dict()}))
+        writer.add_record(EvidenceRecord(plan.id, "chunk-plan", P, {}, status, data={"plan": plan.to_dict()}))
+        writer.add_projection(projected.header, projected.records)
+        writer.finish()
+    assert verify_bundle(directory) == ()
+    output = tmp_path / "transcript.md"
+    convert(directory, projection=str(projected.header.id), format="md", output=output)
+    body = output.read_text()
+    assert len(projected.utterances) == body.count("Example") == 152
+    assert len(projected.coverage) == body.count("*(coverage: classification unknown)*") == int(detector_failed)
+    assert verify_conversion(directory, output) == ()

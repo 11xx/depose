@@ -553,5 +553,6 @@ def test_local_worker_receives_merged_tail_in_shared_plan(context, tmp_path):
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=120.0135), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED
     assert cores == [(0, 60), (60, 120.0135)]
-    assert result.counts["utterances"] == 2
+    assert result.counts["utterances"] == 2 and result.counts["coverage"] == 0
+    assert summary(Path(request.bundle_dir))["coverage"]["counts"]["classification-unknown"] == 0
     assert verify_bundle(Path(request.bundle_dir)) == ()

@@ -470,6 +470,7 @@ def test_cloud_does_not_dispatch_a_final_sliver(context):
     result = run(job_id, store=store, policy=policy, runner=TransportTools(duration=120.0135), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert intervals == [(0, 60), (60, 120.0135)]
+    assert result.counts["coverage"] == 0
     assert len(store.job_status(job_id).attempts) == 3
     directory = Path(request.bundle_dir)
     segmentation = next(r for r in records(directory) if r.kind == "segmentation")

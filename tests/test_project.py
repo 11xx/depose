@@ -148,3 +148,49 @@ def test_region_labels_do_not_include_a_region_at_the_exclusive_end():
     utterance = projection(plan, speech_map, [start(a), row, end(a)]).utterances[0]
     assert utterance.region_ids == (speech_map.regions[0].id,)
     assert [label.label for label in utterance.labels] == ["music"]
+
+
+@pytest.mark.parametrize("classification,expected", [
+    (Classification.UNCLASSIFIED, []),
+    (Classification.UNKNOWN, [CoverageState.CLASSIFICATION_UNKNOWN]),
+])
+def test_completed_text_distinguishes_unused_and_failed_detectors(classification, expected):
+    plan, speech_map = fixture([classification])
+    a = plan.chunks[0]
+    result = projection(plan, speech_map, [start(a), segment(a), end(a)])
+    assert len(result.utterances) == 1
+    assert [c.state for c in result.coverage] == expected
+    assert result.header.segmentation_id == speech_map.id
+
+
+@pytest.mark.parametrize("classification", [Classification.UNCLASSIFIED, Classification.UNKNOWN])
+def test_completed_empty_core_is_transcribed_empty(classification):
+    plan, speech_map = fixture([classification])
+    a = plan.chunks[0]
+    result = projection(plan, speech_map, [start(a), end(a)])
+    assert result.utterances == ()
+    assert [(c.start, c.end, c.state) for c in result.coverage] == [(5, 7, CoverageState.TRANSCRIBED_EMPTY)]
+
+
+@pytest.mark.parametrize("outcome,expected", [("not-started", CoverageState.NOT_ATTEMPTED),
+    ("no-outcome", CoverageState.FAILED), ("partial", CoverageState.FAILED), ("interrupted", CoverageState.FAILED)])
+def test_unclassified_incomplete_cores_keep_inference_gaps(outcome, expected):
+    plan, speech_map = fixture([Classification.UNCLASSIFIED])
+    a = plan.chunks[0]
+    rows = [] if outcome == "not-started" else [start(a), segment(a)]
+    if outcome in ("partial", "interrupted"):
+        rows.append(end(a, outcome))
+    result = projection(plan, speech_map, rows)
+    assert [c.state for c in result.coverage] == [expected]
+    assert len(result.utterances) == (0 if outcome == "not-started" else 1)
+
+
+@pytest.mark.parametrize("classification", list(Classification))
+@pytest.mark.parametrize("selection", [Selection.NOT_SELECTED, Selection.UNKNOWN])
+def test_unselected_classification_unknown_requires_detector_failure(classification, selection):
+    plan, speech_map = fixture([classification], [selection])
+    result = projection(plan, speech_map, [])
+    expected = (CoverageState.CLASSIFICATION_UNKNOWN if classification is Classification.UNKNOWN else
+                CoverageState.NOT_SELECTED if classification is Classification.NON_SPEECH
+                and selection is Selection.NOT_SELECTED else CoverageState.NOT_ATTEMPTED)
+    assert [c.state for c in result.coverage] == [expected]

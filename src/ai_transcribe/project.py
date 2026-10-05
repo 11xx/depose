@@ -176,8 +176,12 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
 
     for region in speech_map.regions:
         if region.selection is not Selection.SELECTED:
-            state = (CoverageState.NOT_SELECTED if region.selection is Selection.NOT_SELECTED
-                     and region.classification is Classification.NON_SPEECH else CoverageState.CLASSIFICATION_UNKNOWN)
+            if region.classification is Classification.UNKNOWN:
+                state = CoverageState.CLASSIFICATION_UNKNOWN
+            elif region.selection is Selection.NOT_SELECTED and region.classification is Classification.NON_SPEECH:
+                state = CoverageState.NOT_SELECTED
+            else:
+                state = CoverageState.NOT_ATTEMPTED
             cover(source(region.start), source(region.end), state, region.selection_reason)
             continue
         region_chunks = [chunk for chunk in plan.chunks if chunk.region_id == region.id]
@@ -194,8 +198,10 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                 state, reason = CoverageState.FAILED, "core inference incomplete; yielded text retained"
             elif not by_chunk[chunk.id]:
                 state, reason = CoverageState.TRANSCRIBED_EMPTY, "completed core has no owned text"
-            elif region.classification in (Classification.UNKNOWN, Classification.UNCLASSIFIED):
-                state, reason = CoverageState.CLASSIFICATION_UNKNOWN, "text retained; speech classification unresolved"
+            elif region.classification is Classification.UNKNOWN:
+                state, reason = CoverageState.CLASSIFICATION_UNKNOWN, "text retained; detector could not classify this region"
+            elif region.classification is Classification.UNCLASSIFIED:
+                continue
             else:
                 position = start
                 for utterance in sorted(by_chunk[chunk.id], key=lambda u: u.start):

@@ -601,14 +601,17 @@ boundary receives an `unresolved-overlap` review flag. Missing segment timing
 uses core bounds with `chunk-only` origin. Utterances carry intersecting map
 regions and their attributed labels.
 
-Coverage and retained utterances account for the whole reference duration.
-Unselected classified non-speech is `not-selected`; unresolved selection is
-`classification-unknown`. Selected cores that never start are `not-attempted`;
-started incomplete cores are `failed`, alongside any yielded text. Complete
-cores without owned text are `transcribed-empty`. Complete unclassified cores
-with text retain `classification-unknown`; classified cores record intervals
-without emitted text as `transcribed-empty`. Coverage describes observations,
-not a guarantee of silence or transcript accuracy.
+Coverage records describe selection, inference outcomes and detector failures.
+Unselected classified non-speech is `not-selected`; other unselected regions are
+`not-attempted` unless their classification is `unknown`. Selected cores that
+never start are `not-attempted`; started incomplete cores are `failed`, alongside
+any yielded text. Complete cores without owned text are `transcribed-empty`.
+`classification-unknown` is reserved for detector-failed (`unknown`) regions:
+it records unselected regions and completed cores with text. A complete
+`unclassified` core with text emits no coverage record; the map and its
+segmentation reference establish that no classification was made. Classified
+cores record intervals without emitted text as `transcribed-empty`. Coverage
+describes observations, not a guarantee of silence or transcript accuracy.
 
 `ReviewPolicy` records every threshold in the projection header. Marker phrases
 match whole utterances after case folding and punctuation/whitespace
