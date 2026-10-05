@@ -10,6 +10,7 @@ from .models import fetch_model, import_model, model_status, verify_model
 from .runtime import install_runtime, prune_runtimes, runtime_status
 from .snapshot import borrow_snapshot
 from .families import ENGINES
+from .executable import executable_status, register_executable
 
 
 def main(argv: list[str]) -> int:
@@ -17,6 +18,9 @@ def main(argv: list[str]) -> int:
     groups = parser.add_subparsers(dest="group", required=True)
     local = groups.add_parser("local", help="Manage owned engine runtimes")
     commands = local.add_subparsers(dest="command", required=True)
+    register = commands.add_parser("register", help="Pin an external executable and its reported version")
+    register.add_argument("provider")
+    register.add_argument("executable", type=Path)
     install = commands.add_parser("install")
     install.add_argument("engine", choices=ENGINES)
     install.add_argument("--profile", choices=("cuda", "cpu"), required=True)
@@ -47,7 +51,9 @@ def main(argv: list[str]) -> int:
     try:
         paths = LocalPaths()
         if args.group == "local":
-            if args.command == "install":
+            if args.command == "register":
+                result = register_executable(args.provider, args.executable, paths=paths).identity
+            elif args.command == "install":
                 runtime = install_runtime(args.profile, paths=paths, engine=args.engine)
                 record = runtime["record"]
                 result = record if args.json else {
@@ -57,7 +63,8 @@ def main(argv: list[str]) -> int:
             elif args.command == "prune":
                 result = prune_runtimes(paths=paths, yes=args.yes, engine=args.engine)
             else:
-                result = {"runtimes": runtime_status(paths, force=args.verify), "models": model_status(paths, force=args.verify)}
+                result = {"runtimes": runtime_status(paths, force=args.verify), "models": model_status(paths, force=args.verify),
+                          "executables": executable_status(paths, force=args.verify)}
         elif args.command == "fetch":
             result = fetch_model(args.repo, args.revision, paths=paths, name=args.name, engine=args.engine)
         elif args.command == "borrow":

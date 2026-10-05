@@ -237,6 +237,7 @@ class LocalPaths:
         self.cache = cache or Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ai-transcribe"
         self.config = config or Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ai-transcribe"
         self.runtimes = self.data / "local/runtimes"
+        self.executables = self.data / "local/executables"
         self.verifications = self.data / "local/verification"
         self.models = self.cache / "models"
         self.names = self.config / "model-names.json"

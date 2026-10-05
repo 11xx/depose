@@ -118,6 +118,25 @@ refuses status verification, provider eligibility and launch with
 `engine-not-installed`; `local install` rebuilds the runtime at the selected
 lock identity without requiring manual deletion.
 
+## Pinned executable providers
+
+An external provider is registered explicitly by absolute executable path:
+
+```bash
+ai-transcribe local register phonotope /srv/tools/phonotope
+ai-transcribe local status --verify
+```
+
+Registration pins the resolved regular file, SHA-256, reported `--version`
+and identity digest. It performs no installation or download. Status lists
+these identities under `executables`. Every invocation verifies the pinned
+bytes before execution and checks them again after exit. A persistent full
+hash is reused only while device, inode, mode, size, mtime and ctime match;
+`--verify` forces hashing. Execution uses the credential-filtered offline
+environment shared by local runtimes. A replaced binary, changed registration,
+missing file or retargeted path produces `executable-changed`; recovery is
+explicit re-registration followed by a fresh request.
+
 ## Models
 
 `models fetch` is the model subsystem's only network operation. It downloads
