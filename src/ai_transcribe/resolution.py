@@ -92,7 +92,8 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
             return _invalid("Unknown transcription preset", preset=preset)
         request = replace(request, preset=preset)
     try:
-        observations, snapshot_digest, scope = _observe(request.query, policy)
+        observations, snapshot_digest, scope = _observe(request.query, policy,
+                                                       include_local=policy.prefer == "local" or policy.fallback)
     except ProviderFailure as exc:
         return ProviderEnvelope("plan resolve", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
     by_id = {route.id: route for route in observations}

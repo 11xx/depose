@@ -35,7 +35,10 @@ def test_preference_orders_kinds_and_no_fallback_restricts_kind(policy, tmp_path
         response = resolve_plan(PlanRequest(ProviderQuery(60), prefer=prefer, fallback=False), policy)
         plan = RoutePlan.from_dict(response.data)
         assert all((route.route.backend == "local") == (prefer == "local") for route in plan.routes)
-        assert any(row.reason == "fallback-disabled" for row in plan.skipped)
+        if prefer == "local":
+            assert any(row.reason == "fallback-disabled" for row in plan.skipped)
+        else:
+            assert all(row.route.backend != "local" for row in plan.skipped)
 
 
 @pytest.mark.parametrize("trigger,code", [
@@ -94,6 +97,19 @@ def test_cloud_success_and_empty_results_do_not_fall_back(context, tmp_path):
                      worker=lambda *a, **k: pytest.fail("unexpected local worker"),
                      http_transport=lambda payload: HTTPResponse(200, b'{"text":""}'))
     assert result.status.processing is Processing.SUCCEEDED and not result.data["fallbacks"]
+
+
+@pytest.mark.parametrize("selection", [{"backend": "openai"}, {"engine": "openai", "model": "gpt-transcribe"},
+                                       {"prefer": "cloud", "fallback": False}])
+def test_cloud_only_jobs_skip_local_asset_observation(context, monkeypatch, selection):
+    request, policy, store = context
+    one_cloud(monkeypatch)
+    monkeypatch.setattr("ai_transcribe.provider._local_routes", lambda *args: pytest.fail("local assets observed"))
+    result = provide(replace(request, **selection), store=store, policy=policy, runner=FakeTools(duration=1),
+                     worker=lambda *args, **kwargs: pytest.fail("local worker started"),
+                     http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
 def test_cloud_read_timeout_remains_indeterminate(context, tmp_path):

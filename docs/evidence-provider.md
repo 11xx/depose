@@ -128,7 +128,9 @@ unreadable records require full rehashing and atomic replacement.
 verifies its model before engine import using the same persistent record,
 rehashing whenever stat facts differ. Inference evidence records runtime and
 model verification as `full-sha256` or `stat-matched-record`, with `hashed_at`,
-`hash_method` and `observed_at`.
+`hash_method` and `observed_at`. Planning skips local asset observation when
+the effective routing policy permits only cloud routes; provider listing
+observes all routes.
 Borrowed verification also keys reuse on resolved blob identities and their
 complete stat facts, retaining the full hashing time separately from each
 observation time.

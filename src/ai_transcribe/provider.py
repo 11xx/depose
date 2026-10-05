@@ -295,12 +295,13 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
     return routes
 
 
-def _observe(query: ProviderQuery, policy: ProviderPolicy):
+def _observe(query: ProviderQuery, policy: ProviderPolicy, *, include_local: bool = True):
     policy = replace(policy, as_of=policy.scope()["as_of"])
     snapshot = catalog.catalog_snapshot()
     snapshot_digest = Sha256.of(json_bytes(snapshot))
     try:
-        routes = (*_local_routes(query, policy, snapshot, snapshot_digest),
+        local = _local_routes(query, policy, snapshot, snapshot_digest) if include_local else ()
+        routes = (*local,
                   *_cloud_routes(query, policy, snapshot, snapshot_digest))
     except LocalError as exc:
         raise ProviderFailure(Problem(ErrorCode.ENGINE_NOT_INSTALLED,
