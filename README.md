@@ -136,3 +136,8 @@ The Python library exposes the same durable submissions, job handles and verifie
 results. [Provider documentation](docs/evidence-provider.md) describes evidence,
 receipts, status axes and conversion descriptors. Command options are available
 through `--help`; `--list-presets` prints the cloud catalog and selection order.
+
+Text and timing are independently attributed [evidence passes](docs/evidence-passes.md).
+`--model local:cohere-transcribe --timestamps word --language pt` requests
+Cohere text and a separate local Qwen3 alignment pass. Cloud chunk-only routes
+can use the same explicit alignment when verified local assets are available.

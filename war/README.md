@@ -298,7 +298,7 @@ their independent paid-pass controls.
 
 ### Cohere with serial Qwen alignment
 
-Add `routes = ["local:cohere+qwen3-align"]` to the local benchmark settings to
+Add `routes = ["local:cohere-transcribe"]` to the local benchmark settings to
 append the composed route beside the faster-whisper matrix. Use `models = []`
 for a composition-only run. CUDA selects BF16; a CPU profile selects FP32.
 Preview mode does not import an engine, install assets or load models.

@@ -70,23 +70,25 @@ def test_composed_catalog_declares_stages_without_changing_default(context, tmp_
     install_assets(policy, whisper, profile="cpu")
     query = ProviderQuery(60, timing="word", languages=("pt-BR",))
     listed = provider_list(query, policy, bounds=ProviderBounds(100))
-    composed = next(row for row in listed.data["routes"] if row["engine"] == "cohere+qwen3-align" and row["profile"] == "cpu")
-    assert composed["eligible"] and composed["word_timing"] == "aligned"
-    assert [stage["engine"] for stage in composed["stages"]] == ["cohere-transcribe", "qwen3-align"]
-    assert all(stage["model_digest"] and stage["runtime_digest"] for stage in composed["stages"])
+    composed = next(row for row in listed.data["routes"] if row["engine"] == "cohere-transcribe" and row["profile"] == "cpu")
+    assert composed["eligible"] and composed["word_timing"] == "unavailable"
+    assert [stage["engine"] for stage in composed["stages"]] == ["cohere-transcribe"]
     planned = RoutePlan.from_dict(resolve_plan(PlanRequest(query), policy).data)
     assert planned.routes[0].route.engine == "faster-whisper"
-    assert all(route.route.engine != "cohere+qwen3-align" for route in planned.routes)
-    explicit = RoutePlan.from_dict(resolve_plan(PlanRequest(query, route="local:cohere+qwen3-align"), policy).data)
-    assert explicit.routes[0].route.engine == "cohere+qwen3-align"
-    assert route_selector("local:cohere+qwen3-align") == ("cohere+qwen3-align", "cohere+qwen3-align", None)
+    assert all(route.route.engine != "cohere-transcribe" for route in planned.routes)
+    explicit = RoutePlan.from_dict(resolve_plan(PlanRequest(query, route="local:cohere-transcribe"), policy).data)
+    assert explicit.routes[0].route.engine == "cohere-transcribe"
+    assert route_selector("local:cohere-transcribe") == ("cohere-transcribe", "cohere-transcribe", None)
+    with pytest.raises(ValueError):
+        route_selector("local:cohere+qwen3-align")
+
 
 
 @pytest.mark.parametrize("failure,null", [(None, False), ("inference", False), ("startup", False), (None, True)])
 def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(context, tmp_path, monkeypatch, failure, null):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere+qwen3-align", model="cohere+qwen3-align", profile="cpu",
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu",
                       compute_type="float32", languages=("pt-BR",), timing="word")
     calls = []
     tools = FakeTools(duration=61.25)
@@ -110,15 +112,17 @@ def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(contex
         assert utterances[0]["timing_origin"] == "aligned"
         assert utterances[0]["words"][0]["start"] == pytest.approx(2.25)
     inference = [row for row in records(Path(request.bundle_dir)) if row.kind == "inference"]
-    assert len(inference) == 3
-    assert inference[-1].data["engine"] == "cohere+qwen3-align" or any(
-        row.data["engine"] == "cohere+qwen3-align" for row in inference)
+    assert len(inference) == 2
+    inventory = next(row for row in records(Path(request.bundle_dir)) if row.kind == "transcription-passes")
+    assert [p["kind"] for p in inventory.data["passes"]] == ["transcribe", "align"]
+    assert all(p["inputs"] for p in inventory.data["passes"])
+    assert any(item["role"] == "evidence-pass" for item in inventory.data["passes"][1]["inputs"])
 
 
 def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path, "cuda")
-    request = replace(request, engine="cohere+qwen3-align", model="cohere+qwen3-align", profile="cuda",
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cuda",
                       compute_type="bfloat16", languages=("pt-BR",), timing="word")
     observations = iter((9000, 3000))
     monkeypatch.setattr("ai_transcribe.local.admission.measure_gpu", lambda: {
@@ -129,7 +133,7 @@ def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls))
     assert calls == ["cohere-transcribe"]
     assert result.status.result_kind is ResultKind.PARTIAL
-    rows = [row for row in records(Path(request.bundle_dir)) if row.kind == "inference" and row.data["engine"] != "cohere+qwen3-align"]
+    rows = [row for row in records(Path(request.bundle_dir)) if row.kind == "inference"]
     admissions = {row.data["engine"]: row.data["gpu_admission"] for row in rows}
     assert admissions["cohere-transcribe"]["required_mb"] == 7168
     assert admissions["qwen3-align"]["required_mb"] == 3584
@@ -140,19 +144,19 @@ def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context
 def test_unset_language_refuses_composed_route_honestly(context, tmp_path):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere+qwen3-align", model="cohere+qwen3-align", profile="cpu")
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu")
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=3),
                      worker=lambda *args, **kwargs: pytest.fail("worker launched without language"))
     assert result.status.processing is Processing.UNAVAILABLE
     assert any(problem.code is ErrorCode.LANGUAGE_REQUIRED for problem in result.problems)
 
 
-@pytest.mark.parametrize("engine", ["cohere-transcribe", "cohere+qwen3-align"])
-def test_generation_truncation_is_typed_and_preserves_partial_projection(context, tmp_path, monkeypatch, engine):
+@pytest.mark.parametrize("timing", ["any", "word"])
+def test_generation_truncation_is_typed_and_preserves_partial_projection(context, tmp_path, monkeypatch, timing):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine=engine, model=engine, profile="cpu", compute_type="float32",
-                      languages=("pt-BR",), timing="word" if engine == "cohere+qwen3-align" else "any")
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu", compute_type="float32",
+                      languages=("pt-BR",), timing=timing)
     calls = []
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure="truncation"))

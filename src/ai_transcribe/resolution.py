@@ -98,7 +98,7 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
         return ProviderEnvelope("plan resolve", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
     by_id = {route.id: route for route in observations}
     if request.route is not None:
-        if request.route in ("local:cohere+qwen3-align", "local:cohere-transcribe"):
+        if request.route == "local:cohere-transcribe":
             engine = request.route.split(":", 1)[1]
             matches = [route for route in observations if route.engine == engine and route.model == engine]
             if matches:

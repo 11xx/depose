@@ -52,8 +52,8 @@ def variants(settings):
     models = settings.get("models", ["large-v3", "turbo"])
     computes = settings.get("compute_types", ["float16", "int8_float16"])
     routes = settings.get("routes", [])
-    if not isinstance(routes, list) or any(route != "local:cohere+qwen3-align" for route in routes):
-        raise ValueError("routes accepts local:cohere+qwen3-align")
+    if not isinstance(routes, list) or any(route != "local:cohere-transcribe" for route in routes):
+        raise ValueError("routes accepts local:cohere-transcribe")
     if (not isinstance(models, list) or not models and not routes or any(not isinstance(model, str) or not model for model in models)
             or not isinstance(computes, list) or not computes
             or any(compute not in ("float16", "int8_float16") for compute in computes)):
@@ -66,7 +66,7 @@ def variants(settings):
              "profile": profile, "batch_size": 1, "repeat": repeat}
             for model, compute, repeat in itertools.product(dict.fromkeys(models), dict.fromkeys(computes),
                                                           range(1, repeats + 1))] + [
-        {"engine": "cohere+qwen3-align", "model": "cohere+qwen3-align", "route": route,
+        {"engine": "cohere-transcribe", "model": "cohere-transcribe", "route": route,
          "compute_type": compute_types("cohere-transcribe", profile)[0], "profile": profile,
          "batch_size": 1, "repeat": repeat}
         for route, repeat in itertools.product(dict.fromkeys(routes), range(1, repeats + 1))]
@@ -111,7 +111,7 @@ def read_records(path):
 
 def run_attempt(clip, variant, assets, reference, plan, directory, settings, preparation,
                 *, paths=None, launcher=launch_worker, sampler_factory=ResourceSampler, writer=None, segmentation=None):
-    if variant["engine"] == "cohere+qwen3-align":
+    if variant["engine"] == "cohere-transcribe":
         from local_route import run_composed
 
         return run_composed(clip, variant, assets, reference, plan, directory, settings, preparation,
@@ -181,7 +181,7 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
     for variant in matrix:
         key = variant["model"]
         if key not in assets:
-            if variant["engine"] == "cohere+qwen3-align":
+            if variant["engine"] == "cohere-transcribe":
                 assets[key] = tuple(preflight(variant["profile"], verify_model(engine, paths=paths)["manifest_digest"],
                                              paths=paths, engine=engine) for engine in ("cohere-transcribe", "qwen3-align"))
             else:

@@ -33,6 +33,7 @@ from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
 from .settings import effective_policy, validate
 from .summary import PRODUCER, write_summary
+from .passes import align, pass_record, select_layers, layer_outcomes
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ class ProvideRequest(Wire):
                 raise ValueError("profile and compute type require an explicit local engine and model")
             if self.profile not in COMPUTE_TYPES:
                 raise ValueError("compute type requires an explicit cpu or cuda profile")
-            family = "cohere-transcribe" if self.engine == "cohere+qwen3-align" else self.engine
+            family = self.engine
             if self.compute_type is not None and self.compute_type not in compute_types(family, self.profile):
                 raise ValueError("compute type is unsupported for the selected profile")
         if self.offline and urlparse(self.source).scheme in ("http", "https"):
@@ -131,7 +132,7 @@ class ProvideRequest(Wire):
 
 def route_selector(spec):
     """Resolve a catalog model or explicit route without inspecting credentials."""
-    if spec in ("local:cohere+qwen3-align", "local:cohere-transcribe"):
+    if spec == "local:cohere-transcribe":
         engine = spec.split(":", 1)[1]
         return engine, engine, None
     if spec.startswith("local:"):
@@ -162,7 +163,7 @@ def _validate_hints(request, engine, model):
         ("--language", bool(request.languages), (capabilities.language_hints is None or len(request.languages) <= capabilities.language_hints)
          if capabilities is not None else len(request.languages) <= 1),
         ("--diarize", request.diarization, capabilities is not None and capabilities.diarization),
-        ("--timestamps", request.timing != "any", engine in ("faster-whisper", "cohere+qwen3-align") or candidate is not None
+        ("--timestamps", request.timing != "any", request.timing == "word" or engine == "faster-whisper" or candidate is not None
          and candidate.supports_timing(request.timing)
          and (engine == "openrouter" or capabilities.timestamps or request.diarization)),
     ) if enabled and not supported]
@@ -383,6 +384,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 break
             planned, projection, projection_ref, inference_ref = shared_planned, None, None, None
             pending_rows = ()
+            text_entry = None
             status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
             resolved = resolve_plan(selection, policy)
             if resolved.data is None:
@@ -426,7 +428,11 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 local_engine = LocalEngine(_infer, worker) if route.engine == "faster-whisper" else TransformerEngine(_infer, worker)
                 engine = {"local": local_engine, "openai": OpenAIEngine(transport),
                           "openrouter": OpenRouterEngine(transport)}[route.backend]
-                context = EngineContext(execution_policy, store, attempt, authority, writer, work, shared_planned, prepared,
+                execution_plan = shared_planned
+                if request.timing == "word" and route.word_timing != "native" and route.backend != "local":
+                    from .segment import bound_plan
+                    execution_plan = bound_plan(prepared, shared_planned, writer, max_input_seconds=35)
+                context = EngineContext(execution_policy, store, attempt, authority, writer, work, execution_plan, prepared,
                                         route_ref, price_refs[route.id], runner, cloud_budget,
                                         local_compute_type=request.compute_type if primary is None else None,
                                         available_local_profiles=tuple(dict.fromkeys(r.profile for r in
@@ -445,8 +451,25 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     references.append(inference_ref)
                     continue
                 problems.extend(result.problems)
+                text_entry, text_pass = pass_record(writer, "transcribe", route.id, planned, segmentation,
+                    status=Status(worker_status, ResultKind.NONEMPTY if any(r["record"] == "segment" for r in rows)
+                                  else ResultKind.SUCCESSFUL_EMPTY), inference=inference_ref, consumed=(prepared.record,))
+                text_entry["source_plan_id"] = str(shared_planned.plan.id)
+                passes.append(text_entry)
+                timing_pass = None
+                if (request.timing == "word" and worker_status is Processing.SUCCEEDED
+                        and route.word_timing != "native"):
+                    rows, align_entry, timing_pass, align_problems = align(writer, planned, segmentation, prepared, rows,
+                        policy=execution_policy, work=work, worker=worker, infer_worker=_infer, text_ref=text_pass,
+                        language=request.languages, profile=route.profile if route.backend == "local" else None)
+                    align_entry["source_plan_id"] = str(shared_planned.plan.id)
+                    passes.append(align_entry)
+                    problems.extend(align_problems)
+                    if align_problems:
+                        worker_status = Processing.CANCELLED if align_entry["status"]["processing"] == "cancelled" else Processing.FAILED
                 projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
                                      references=(inference_ref, planned.record, segmentation.record))
+                projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass)
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
                     "route": route.id, "source_plan_id": str(shared_planned.plan.id)}))
                 projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
@@ -481,13 +504,15 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 completed_routes.add(projection.header.options["route"])
             pass_refs = tuple(r for r in (projection_ref, inference_ref, planned.record, segmentation.record) if r)
             references.extend(pass_refs)
-            passes.append({"route": projection.header.options.get("route") if projection else None,
-                "projection_id": str(projection.header.id) if projection else None,
-                "projection": projection_ref.to_dict() if projection_ref else None,
-                "inference": inference_ref.to_dict() if inference_ref else None,
-                "segmentation_id": str(segmentation.speech_map.id), "plan_id": str(planned.plan.id),
-                "source_plan_id": str(shared_planned.plan.id), "status": status.to_dict(),
-                "references": [r.to_dict() for r in pass_refs]})
+            if text_entry is not None:
+                entry = text_entry
+                entry.update(projection_id=str(projection.header.id), projection=projection_ref.to_dict())
+                entry["references"].extend(r.to_dict() for r in pass_refs if r.to_dict() not in entry["references"])
+            else:
+                entry, pass_ref = pass_record(writer, "transcribe", projection.header.options.get("route"), planned, segmentation,
+                    status=status, inference=inference_ref, consumed=(prepared.record,), outputs=(projection_ref,))
+                entry.update(projection_id=str(projection.header.id), projection=projection_ref.to_dict())
+                passes.append(entry)
             if primary is None:
                 primary = (planned, projection, projection_ref, inference_ref, status)
         if primary:
@@ -505,6 +530,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 tuple(dict.fromkeys(r for p in passes for r in (Reference.from_dict(ref) for ref in p["references"]))),
                 {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))
             references.append(passes_ref)
+            references.append(layer_outcomes(writer, projection, timing=request.timing, languages=request.languages, passes=passes))
     except KeyboardInterrupt:
         status = Status(Processing.CANCELLED, ResultKind.PARTIAL, context_currency=ContextCurrency.CURRENT)
     except (ProviderFailure, OSError, ValueError, KeyError, TypeError) as exc:
@@ -533,7 +559,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
 
 def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason, *,
            compute_type=None, available_local_profiles=(), recovery_preset="balanced", languages=(), transcripts=None,
-           recovery_route=None):
+           recovery_route=None, window_languages=None, mode=None):
     compute_type = compute_type or compute_types(route.engine, route.profile)[0]
     worker_output = work / f"worker-{OpaqueId.mint(IdKind.RECORD)}.jsonl"
     request_path = work / "request.json"
@@ -545,6 +571,10 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         "chunks": [chunk.worker_chunk() for chunk in planned.plan.chunks]}
     if transcripts is not None:
         request_record["transcripts"] = transcripts
+    if window_languages is not None:
+        request_record["window_languages"] = window_languages
+    if mode is not None:
+        request_record["mode"] = mode
     request_path.write_bytes(json_bytes(request_record))
     request_ref = published(writer.add_file(request_path, extension="json", role="worker-request"), "worker-request")
     worker_log = work / f"worker-log-{OpaqueId.mint(IdKind.RECORD)}.txt"

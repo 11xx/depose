@@ -423,8 +423,8 @@ degradation completes the transcription without activating route fallback.
 OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
 for native timestamps; an explicit segment request asks for segment timing.
 Diarization-capable routes ask for diarized JSON. Plain routes ask for JSON.
-A timing requirement filters routes; text from another route is never aligned
-to a hidden timing pass. The transport plan
+A word timing request can plan an explicit local alignment pass over cloud
+text. Every pass retains its producer, exact inputs and outcome. The transport plan
 re-encodes exact sample intervals from the shared reference PCM into the
 route's safe encoding. Each upload is retained with its digest, codec options,
 ffmpeg identity and interval. Oversized encodings are retained with the cap
@@ -915,20 +915,15 @@ credentials or local assets. `--prefer`, `--fallback` / `--no-fallback`, `--max-
 
 ## Serial local ASR and alignment
 
-The explicitly selectable `local:cohere+qwen3-align` route resolves separately
-verified Cohere and Qwen3 forced-aligner assets, each with its own model-manifest,
-immutable repository revision, runtime-lock and installed runtime identity.
-The aliases are `cohere-transcribe` and `qwen3-align`. A route observation's
-`stages` inventory names both identities and storage kinds. Native ASR timing,
-auxiliary `aligned` timing and unavailable timing are separate capabilities.
-The untimed `cohere-transcribe` route cannot honor a segment or word-time request.
-Both Cohere routes stay outside automatic preset selection; the default local
-priority is large-v3, then turbo.
-
-An explicit supported language is mandatory. For example:
+`local:cohere-transcribe` selects an untimed transcription provider. A word
+request plans a separate `align` pass using independently verified Qwen3 assets.
+Each pass has its own model manifest, immutable repository revision, runtime
+lock, installed runtime identity, inputs and outcome. Cohere stays outside
+automatic preset selection; the default local priority is large-v3, then turbo.
+The [pass contract](evidence-passes.md) defines layer selection and contributions.
 
 ```bash
-ai-transcribe /srv/media/recording.webm --model local:cohere+qwen3-align \
+ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe \
   --language pt-BR --profile cuda --compute-type bfloat16 --timestamps word
 ```
 
@@ -950,8 +945,7 @@ partial result status. It never triggers another ASR or a cloud pass.
 
 Each stage retains its request, raw output, log, runtime identity, model manifest,
 model acquisition, licence text reference, storage kind and verification
-observation. Composition evidence links both stage records and the executed and
-shared plans. Rechecking a different runtime identity refuses the attempt rather
+observation. Pass evidence links both stage records and the executed and shared plans. Rechecking a different runtime identity refuses the attempt rather
 than substituting it. Borrowed snapshot verification reuses unchanged inventory
 and resolved-blob stat facts across processes. Forced verification hashes all
 borrowed bytes; workers check the same facts and rehash on a mismatch before

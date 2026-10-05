@@ -500,7 +500,7 @@ units as `untimed` with review flags. Alignment failures carry
 `alignment-failed`; they cannot turn ASR text into successful-empty output.
 ASR and alignment workers run as separate processes, serially.
 
-## Composed route setup
+## Transcription and alignment setup
 
 Install both runtime families explicitly and register the two pinned models:
 
@@ -524,8 +524,7 @@ and `float32` to choose CPU deliberately; resource refusals never change device
 or precision silently. Cohere and Qwen have no qualified INT8 recovery route.
 
 The local benchmark's optional `routes` setting appends
-`local:cohere+qwen3-align` to the baseline matrix. It uses the provider's serial
-engine and records both stage identities and timings against the shared source
+`local:cohere-transcribe` to the baseline matrix. It requests a word timing pass and records both stage identities and timings against the shared source
 plan. Package import verification is separate from opt-in hardware qualification;
 preview and the default tests perform no model loading.
 

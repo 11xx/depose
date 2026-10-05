@@ -1,0 +1,140 @@
+"""Explicit evidence passes and independently selected layer suppliers."""
+from __future__ import annotations
+
+from dataclasses import replace
+
+from .domain import (CostEstimate, EvidenceRecord, IdKind, OpaqueId, Problem, ErrorCode,
+                     Processing, Producer, Reference, Status, TimingOrigin)
+from .local.assets import LocalError, LocalPaths
+from .local.models import resolve_model
+from .local.preflight import preflight
+from .provider import RouteObservation
+from .stage_tools import record
+
+PRODUCER = Producer("ai-transcribe.passes", "1")
+
+
+def auxiliary_route(policy, engine, *, profile=None, model=None):
+    paths = policy.paths or LocalPaths()
+    names = (model,) if model else (("large-v3", "turbo") if engine == "faster-whisper" else (engine,))
+    failure = None
+    for name in names:
+        for device in ((profile,) if profile else ("cuda", "cpu")):
+            try:
+                digest = resolve_model(name, paths)
+                assets = preflight(device, digest, paths=paths, engine=engine)
+                manifest, runtime = assets.model["manifest"], assets.runtime["record"]
+                return RouteObservation(f"local:{engine}:{device}:{name}", "local", engine, name, device,
+                    digest, manifest.get("repo"), manifest.get("revision"), runtime["identity_digest"],
+                    "unavailable", "unavailable", None, "unqualified", {},
+                    CostEstimate(0, 0, 0, policy.max_cost_usd), ())
+            except LocalError as exc:
+                failure = exc
+    raise failure or LocalError("model-not-verified", "No verified auxiliary model is available",
+                                "Install the runtime and register the model explicitly.")
+
+
+def inputs(writer, references):
+    inventory = {a.path: a for a in (*writer.manifest.files, *writer.manifest.records, *writer.manifest.projections)}
+    return [inventory[ref.path].to_dict() for ref in dict.fromkeys(references)]
+
+
+def pass_record(writer, kind, route, planned, segmentation, *, status, inference=None,
+                consumed=(), outputs=(), problems=()):
+    refs = tuple(dict.fromkeys((planned.record, segmentation.record, *consumed,
+                              *((inference,) if inference else ()), *outputs)))
+    entry = {"kind": kind, "route": route, "inference": inference.to_dict() if inference else None,
+             "projection_id": None, "projection": None, "plan_id": str(planned.plan.id),
+             "source_plan_id": planned.plan.options.get("source_plan_id", str(planned.plan.id)),
+             "segmentation_id": str(segmentation.speech_map.id), "status": status.to_dict(),
+             "inputs": inputs(writer, (planned.record, segmentation.record, *consumed)),
+             "outputs": inputs(writer, outputs), "problems": [p.to_dict() for p in problems],
+             "references": [ref.to_dict() for ref in refs]}
+    ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-pass", PRODUCER,
+                                      {"kind": kind}, status, refs, entry))
+    return {**entry, "id": ref.path.split("/")[1][:-5], "record": ref.to_dict(),
+            "references": [*entry["references"], ref.to_dict()]}, ref
+
+
+def window_texts(rows, planned):
+    texts = {chunk.id: [] for chunk in planned.plan.chunks}
+    hypotheses = {row["chunk"]["id"]: row["native"]["text"] for row in rows if row["record"] == "hypothesis"}
+    for row in rows:
+        if row["record"] == "segment":
+            texts[row["chunk"]["id"]].append(row["native"]["text"])
+    return {key: hypotheses.get(key, "\n".join(value)) for key, value in texts.items()}
+
+
+def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker, infer_worker,
+          text_ref, language=(), profile=None, route=None, window_languages=None):
+    from .local.composition import merge_alignment
+    from .local.families import COHERE_MAX_INPUT_SECONDS
+    align_rows, inference, problems, selected = (), None, (), route
+    state = Processing.UNAVAILABLE
+    try:
+        selected = selected or auxiliary_route(policy, "qwen3-align", profile=profile)
+        if any(c.input_end - c.input_start > COHERE_MAX_INPUT_SECONDS for c in planned.plan.chunks):
+            raise LocalError("alignment-failed", "Alignment windows exceed the admitted 35 second input limit",
+                             "Transcribe with shorter windows before requesting alignment.")
+        failure, inference, align_rows, state = infer_worker(
+            selected, policy, worker, writer, work, planned, prepared, text_ref, planned.record, None,
+            languages=language, transcripts=window_texts(rows, planned), window_languages=window_languages)
+        texts = window_texts(rows, planned)
+        supplied = {r["chunk"]["id"] for r in align_rows if r["record"] == "segment"}
+        unmatched = any(w.get("start") is None or w.get("end") is None for r in align_rows
+                        if r["record"] == "segment" for w in r["native"].get("words", []))
+        if failure or state is not Processing.SUCCEEDED or {k for k, v in texts.items() if v} - supplied or unmatched:
+            problems = (Problem.make(ErrorCode.ALIGNMENT_FAILED, "Alignment is incomplete; transcription text is retained",
+                arguments={"cause": failure.to_dict() if failure else None, "route": selected.id,
+                           "operation": "enrich", "unmatched_units": unmatched}),)
+            if state is Processing.SUCCEEDED:
+                state = Processing.FAILED
+    except LocalError as exc:
+        problems = (Problem.make(ErrorCode.ALIGNMENT_FAILED, exc.detail,
+                                arguments={"cause": exc.code, "operation": "enrich"}),)
+    entry, ref = pass_record(writer, "align", selected.id if selected else "local:qwen3-align", planned, segmentation,
+        status=Status(state), inference=inference, consumed=(text_ref,), problems=problems)
+    merged = merge_alignment(rows, align_rows)
+    return merged, entry, ref, problems
+
+
+def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref=None):
+    units = []
+    for utterance in projection.utterances:
+        timing = timing_ref if utterance.timing_origin is TimingOrigin.ALIGNED and timing_ref else text_ref
+        units.append({"utterance_id": str(utterance.id), "text": text_ref.to_dict(), "timing": timing.to_dict(),
+                      "language": language_ref.to_dict() if language_ref else None,
+                      "timing_basis": utterance.timing_origin.value,
+                      "words": [{"index": i, "text": text_ref.to_dict(),
+                                 "timing": (timing_ref if word.timing_origin is TimingOrigin.ALIGNED and timing_ref
+                                            else text_ref).to_dict(), "timing_basis": word.timing_origin.value}
+                                for i, word in enumerate(utterance.words)]})
+    refs = tuple(dict.fromkeys(ref for ref in (text_ref, timing_ref, language_ref) if ref))
+    selection = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "layer-selection", PRODUCER,
+        {"precedence": ["explicit", "native", "aligned", "derived", "chunk"]}, Status(Processing.SUCCEEDED), refs,
+        {"schema": "ai-transcribe-layer-selection/1", "units": units}))
+    return replace(projection, header=replace(projection.header,
+        references=tuple(dict.fromkeys((*projection.header.references, *refs, selection))),
+        options={**projection.header.options, "layer_selection": selection.to_dict()}),
+        utterances=tuple(replace(u, references=tuple(dict.fromkeys((*u.references, *refs, selection))))
+                         for u in projection.utterances))
+
+
+def layer_outcomes(writer, projection, *, timing, languages, passes):
+    suppliers = [Reference.from_dict(p["record"]) for p in passes]
+    align_passes = [p for p in passes if p["kind"] == "align"]
+    origins = {w.timing_origin for u in projection.utterances for w in u.words} if projection else set()
+    timing_state = "available"
+    if timing == "any":
+        timing_state = "deferred"
+    elif align_passes and any(p["status"]["processing"] != "succeeded" for p in align_passes):
+        timing_state = "unavailable" if all(p["status"]["processing"] == "unavailable" for p in align_passes) else "failed"
+    elif timing == "word" and projection and projection.utterances and not origins - {TimingOrigin.UNTIMED}:
+        timing_state = "unavailable"
+    layers = {"text": {"state": "available" if projection else "failed", "requested": True},
+              "timing": {"state": timing_state, "requested": timing, "reason": "finer timing deferred" if timing == "any" else None},
+              "language": {"state": "available" if languages else "not-requested", "requested": bool(languages)},
+              "regions": {"state": "not-requested", "requested": False},
+              "speakers": {"state": "not-requested", "requested": False}}
+    return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,
+        {}, Status(Processing.SUCCEEDED), tuple(suppliers), {"schema": "ai-transcribe-evidence-layers/1", "layers": layers}))

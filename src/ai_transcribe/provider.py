@@ -190,6 +190,15 @@ def _price(rate: float | None, description: str, local: bool, query: ProviderQue
     return evidence, cost, _check("price", within, reason)
 
 
+def _aligner_available(policy):
+    from .passes import auxiliary_route
+    try:
+        auxiliary_route(policy, "qwen3-align")
+        return True
+    except LocalError:
+        return False
+
+
 def _cloud_routes(query, policy, snapshot, snapshot_digest):
     credentials = _credentials(policy)
     routes = []
@@ -199,7 +208,7 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
         word = "native" if row.supports_timing("word") else "unavailable"
         supported = (query.capability == "transcribe" and query.input_kind == "audio"
                      and (query.timing != "segment" or segment == "native")
-                     and (query.timing != "word" or word == "native")
+                     and (query.timing != "word" or word == "native" or _aligner_available(policy))
                      and (not query.prompt or capabilities.prompt)
                      and (not query.keywords or capabilities.keywords)
                      and (not query.diarization or capabilities.diarization)
@@ -272,7 +281,8 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
             supported = (query.capability == "transcribe" and query.input_kind == "audio"
                          and not query.prompt and not query.keywords and not query.diarization
                          and len(query.languages) <= 1
-                         and (query.timing == "any" or getattr(candidate, query.timing + "_timing") in ("native", "aligned")))
+                         and (query.timing == "any" or getattr(candidate, query.timing + "_timing") == "native"
+                              or query.timing == "word" and candidate.engine == "cohere-transcribe"))
             normalized = tuple(code.lower().split("-", 1)[0] for code in query.languages)
             explicit = candidate.engine != "faster-whisper"
             language_ok = not explicit or bool(normalized) and all(code in candidate.languages for code in normalized)

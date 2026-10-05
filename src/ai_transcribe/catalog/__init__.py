@@ -62,10 +62,7 @@ LOCAL_CANDIDATES = (
     LocalCandidate("cohere-transcribe", "Cohere Transcribe", engine="cohere-transcribe",
                    segment_timing="unavailable", word_timing="unavailable", gpu_memory=COHERE_MEMORY,
                    auto_select=False),
-    LocalCandidate("cohere+qwen3-align", "Cohere Transcribe with Qwen3 alignment", engine="cohere+qwen3-align",
-                   segment_timing="aligned", word_timing="aligned", gpu_memory=COHERE_MEMORY,
-                   stages=(LocalStageCandidate("cohere-transcribe", "cohere-transcribe", COHERE_MEMORY),
-                           LocalStageCandidate("qwen3-align", "qwen3-align", ALIGNER_MEMORY)), auto_select=False),
+
 )
 
 

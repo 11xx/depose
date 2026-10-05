@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 
-from ai_transcribe.domain import CostEstimate, EvidenceRecord, Processing, Reference
+from ai_transcribe.domain import CostEstimate, EvidenceRecord, Processing, Reference, Status
 from ai_transcribe.engines import EngineContext
 from ai_transcribe.local.composition import TransformerEngine
 from ai_transcribe.project import project, read_worker_output
 from ai_transcribe.provider import ProviderPolicy, RouteObservation
 from ai_transcribe.surface import _infer
+from ai_transcribe.passes import align, pass_record
+from ai_transcribe.local.composition import stage_route
 
 from local_corpus import LANGUAGES
 from local_scores import score
@@ -26,7 +29,7 @@ def run_composed(clip, variant, assets, reference, plan, directory, settings, pr
                "runtime_lock_digest": asset.runtime["record"]["lock_digest"], "verified": True,
                "storage_kind": asset.model.get("storage_kind", "owned")} for asset in assets]
     first = stages[0]
-    route = RouteObservation(f"local:cohere+qwen3-align:{variant['profile']}:cohere+qwen3-align", "local",
+    route = RouteObservation(f"local:cohere-transcribe:{variant['profile']}:cohere-transcribe", "local",
         variant["engine"], variant["model"], variant["profile"], first["model_digest"], first["model_repo"],
         first["model_revision"], first["runtime_digest"], "aligned", "aligned", ("en", "pt", "zh"),
         "unqualified", {"kind": "local-zero-cost"}, CostEstimate(reference.duration, 0.0, 0.0, 0.0), (), stages=tuple(stages))
@@ -37,6 +40,13 @@ def run_composed(clip, variant, assets, reference, plan, directory, settings, pr
     with sampler_factory(settings.get("sample_interval_seconds", .5)) as sampler:
         started = time.perf_counter()
         result = TransformerEngine(_infer, launcher).infer(route, context, None)
+        text_entry, text_ref = pass_record(writer, "transcribe", route.id, result.planned, segmentation,
+            status=Status(result.status), inference=result.evidence)
+        rows, align_entry, align_ref, problems = align(writer, result.planned, segmentation, reference, result.rows,
+            policy=policy, work=directory, worker=launcher, infer_worker=_infer, text_ref=text_ref,
+            language=context.languages, route=stage_route(route, stages[1]))
+        result = replace(result, rows=rows,
+            status=Processing.FAILED if problems else result.status, problems=problems)
         elapsed = time.perf_counter() - started
     projection = project(result.rows, result.planned.plan, segmentation.speech_map,
                          job_id=writer.manifest.job_id, references=(result.evidence, result.planned.record, segmentation.record))
@@ -51,7 +61,7 @@ def run_composed(clip, variant, assets, reference, plan, directory, settings, pr
             words.append({"text": utterance.text, "start": utterance.start, "end": utterance.end, "timing": "chunk-only"})
     outcome = EvidenceRecord.from_bytes((writer.directory / result.evidence.path).read_bytes())
     stage_reports = []
-    stage_refs = (Reference.from_dict(outcome.data[key]) for key in ("asr", "alignment")) if "asr" in outcome.data else (result.evidence,)
+    stage_refs = (result.evidence, Reference.from_dict(align_entry["inference"])) if align_entry["inference"] else (result.evidence,)
     inventory = {artifact.path: artifact for artifact in writer.manifest.files}
     for stage_ref in stage_refs:
         record = EvidenceRecord.from_bytes((writer.directory / stage_ref.path).read_bytes())

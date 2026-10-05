@@ -284,7 +284,7 @@ def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path,
     clip["reference_segments"][0]["text"] = "Example text"
     manifest(tmp_path, [clip])
     corpus = load_corpus(path, repository=tmp_path / "repository")
-    settings = {"models": [], "routes": ["local:cohere+qwen3-align"], "profile": "cpu", "repeats": 1}
+    settings = {"models": [], "routes": ["local:cohere-transcribe"], "profile": "cpu", "repeats": 1}
     output, calls = tmp_path / "results", []
     reports = bench.run_matrix(corpus, settings, output, paths=paths, runner=FakeTools(duration=61.25),
         launcher=engine_worker(policy, tmp_path, monkeypatch, calls), sampler_factory=no_gpu_sampler)
@@ -301,7 +301,7 @@ def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path,
 def test_matrix_appends_explicit_composition_without_reordering_baselines():
     settings = {"repeats": 1}
     before = bench.variants(settings)
-    after = bench.variants({**settings, "routes": ["local:cohere+qwen3-align"]})
+    after = bench.variants({**settings, "routes": ["local:cohere-transcribe"]})
     assert after[:-1] == before
     assert after[-1]["compute_type"] == "bfloat16"
 

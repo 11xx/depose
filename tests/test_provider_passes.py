@@ -53,7 +53,7 @@ def test_cloud_context_values_reach_exact_request(context):
 
 @pytest.mark.parametrize("options,flag", [({"prompt":"Example"}, "--prompt"),
     ({"keywords":["TERM"]}, "--keyword"), ({"languages":["en", "pt"]}, "--language"),
-    ({"timing":"word"}, "--timestamps"), ({"diarization":True}, "--diarize")])
+ ({"diarization":True}, "--diarize")])
 def test_explicit_extra_unsupported_flags_refuse_before_job_or_dispatch(context, options, flag):
     request, _, store = context
     with pytest.raises(ProviderFailure) as error:
@@ -109,3 +109,38 @@ def test_cloud_passes_receive_identical_base_core_and_padding_bounds(context):
     assert plans[0]["segmentation_id"] == plans[1]["segmentation_id"]
     assert plans[0]["options"]["source_plan_id"] == plans[1]["options"]["source_plan_id"]
     assert result.status.processing is Processing.SUCCEEDED
+
+
+def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, monkeypatch):
+    from test_cohere_route import install, engine_worker
+    request, policy, store = context
+    install(policy, tmp_path)
+    calls, uploads = [], []
+    result = provide(replace(request, engine="openai", model="gpt-transcribe", timing="word", languages=("pt",)),
+        store=store, policy=policy, runner=FakeTools(duration=61.25),
+        worker=engine_worker(policy, tmp_path, monkeypatch, calls),
+        http_transport=lambda payload: uploads.append(payload) or HTTPResponse(200, b'{"text":" Example text "}'))
+    assert result.status.processing is Processing.SUCCEEDED
+    assert calls == ["qwen3-align"] and len(uploads) == 2
+    evidence = records(Path(request.bundle_dir))
+    passes = next(r for r in evidence if r.kind == "transcription-passes").data["passes"]
+    assert [p["kind"] for p in passes] == ["transcribe", "align"]
+    assert passes[0]["route"] == "openai:gpt-transcribe"
+    assert passes[1]["route"].startswith("local:qwen3-align:")
+    selection = next(r for r in evidence if r.kind == "layer-selection")
+    assert all(u["text"] != u["timing"] and u["timing_basis"] == "aligned" for u in selection.data["units"])
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_chunk_request_defers_word_timing_without_loading_aligner(context, tmp_path, monkeypatch):
+    from test_cohere_route import install, engine_worker
+    request, policy, store = context
+    install(policy, tmp_path)
+    calls = []
+    result = provide(replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",)),
+        store=store, policy=policy, runner=FakeTools(duration=3),
+        worker=engine_worker(policy, tmp_path, monkeypatch, calls))
+    assert result.status.processing is Processing.SUCCEEDED and calls == ["cohere-transcribe"]
+    evidence = records(Path(request.bundle_dir))
+    layers = next(r for r in evidence if r.kind == "evidence-layers")
+    assert layers.data["layers"]["timing"]["state"] == "deferred"

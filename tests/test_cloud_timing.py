@@ -183,8 +183,8 @@ def test_aggregator_timestamp_flag_and_unqualified_fields_are_never_timing(conte
         for row in original()))
     explicit = PlanRequest(ProviderQuery(1, timing='word'), route=f'openrouter:{OPENROUTER_MAI_2.model}')
     assert not RoutePlan.from_dict(resolve_plan(explicit, policy).data).routes
-    with pytest.raises(ValueError, match='cannot honor'):
-        replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model, timing='word')
+    accepted = replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model, timing='word')
+    assert accepted.timing == 'word'
     request = replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model)
     calls=[]
     def transport(payload):
@@ -203,8 +203,8 @@ def test_segment_qualification_does_not_advertise_words(context, monkeypatch):
         resolved = resolve_plan(PlanRequest(ProviderQuery(1, timing=timing), route=f'openrouter:{candidate.model}'), policy)
         plan = RoutePlan.from_dict(resolved.data)
         assert bool(plan.routes) is eligible
-    with pytest.raises(ValueError, match='cannot honor'):
-        replace(request, engine='openrouter', model=candidate.model, timing='word')
+    accepted = replace(request, engine='openrouter', model=candidate.model, timing='word')
+    assert accepted.timing == 'word'
     assert replace(request, engine='openrouter', model=candidate.model, timing='segment')
 
 

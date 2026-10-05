@@ -148,8 +148,14 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
     coverage = coverage_summary(projection, references=_references(projection_ref, outcome_ref), planned=planned)
     groups = (source, acquisition_group, retained, inference, projection_group, status, coverage)
     refs = tuple(dict.fromkeys(Reference(r["path"]) for group in groups for r in group["references"]))
+    suppliers = {}
+    selection_ref = projection.header.options.get("layer_selection") if projection else None
+    if selection_ref:
+        selection = _record(writer, Reference.from_dict(selection_ref))
+        suppliers = {layer: list({item[layer]["path"]: item[layer] for item in selection.data["units"]
+                                 if item.get(layer)}.values()) for layer in ("text", "timing", "language")}
     return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-summary", PRODUCER,
-        {}, writer.manifest.status, refs,
+        {"layer_suppliers": suppliers}, writer.manifest.status, refs,
         {"schema": "ai-transcribe-transcription-summary/1", "source": source, "acquisition": acquisition_group,
          "retained_audio": retained, "inference": inference, "projection": projection_group,
          "status": status, "coverage": coverage}))
