@@ -18,13 +18,14 @@ def main(argv: list[str]) -> int:
     local = groups.add_parser("local", help="Manage owned engine runtimes")
     commands = local.add_subparsers(dest="command", required=True)
     install = commands.add_parser("install")
-    install.add_argument("engine", choices=("faster-whisper",))
+    install.add_argument("engine", choices=ENGINES)
     install.add_argument("--profile", choices=("cuda", "cpu"), required=True)
     install.add_argument("--json", action="store_true", help="Emit the full runtime.json identity")
     status = commands.add_parser("status")
     status.add_argument("--verify", action="store_true", help="Rehash every installed runtime and model")
     prune = commands.add_parser("prune", help="Remove runtimes selected by no current lock")
     prune.add_argument("--yes", action="store_true", help="Remove candidates; otherwise only list them")
+    prune.add_argument("--engine", choices=ENGINES, default="faster-whisper")
     models = groups.add_parser("models", help="Manage pinned model manifests")
     commands = models.add_subparsers(dest="command", required=True)
     fetch = commands.add_parser("fetch")
@@ -47,14 +48,14 @@ def main(argv: list[str]) -> int:
         paths = LocalPaths()
         if args.group == "local":
             if args.command == "install":
-                runtime = install_runtime(args.profile, paths=paths)
+                runtime = install_runtime(args.profile, paths=paths, engine=args.engine)
                 record = runtime["record"]
                 result = record if args.json else {
                     "engine": record["lock"]["engine"], "profile": record["lock"]["profile"],
                     "lock_digest": record["lock_digest"], "path": runtime["path"], "verified": True,
                 }
             elif args.command == "prune":
-                result = prune_runtimes(paths=paths, yes=args.yes)
+                result = prune_runtimes(paths=paths, yes=args.yes, engine=args.engine)
             else:
                 result = {"runtimes": runtime_status(paths, force=args.verify), "models": model_status(paths, force=args.verify)}
         elif args.command == "fetch":

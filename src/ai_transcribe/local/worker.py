@@ -53,14 +53,15 @@ class WorkerRequest:
     decoding: dict[str, Any]
 
     @classmethod
-    def from_dict(cls, record: dict) -> WorkerRequest:
+    def from_dict(cls, record: dict, *, decoding_options: dict | None = None) -> WorkerRequest:
         if set(record) != {"audio_path", "chunks", "language", "decoding"}:
             raise ValueError("request requires audio_path, chunks, language and decoding only")
         if not isinstance(record["audio_path"], str) or not Path(record["audio_path"]).is_absolute():
             raise ValueError("audio_path must be an absolute path")
+        expected = DECODING if decoding_options is None else decoding_options
         decoding = record["decoding"]
-        if (not isinstance(decoding, dict) or decoding != DECODING
-                or any(type(decoding[key]) is not type(value) for key, value in DECODING.items())):
+        if (not isinstance(decoding, dict) or decoding != expected
+                or any(type(decoding[key]) is not type(value) for key, value in expected.items())):
             raise ValueError("request decoding must match the fixed worker options exactly")
         language = record["language"]
         if language == "auto":
@@ -72,7 +73,7 @@ class WorkerRequest:
             raise ValueError("chunk IDs must be unique")
         if any(left.core_end > right.core_start for left, right in zip(chunks, chunks[1:])):
             raise ValueError("chunk cores must be ordered and non-overlapping")
-        return cls(Path(record["audio_path"]), chunks, language, dict(DECODING))
+        return cls(Path(record["audio_path"]), chunks, language, dict(expected))
 
 
 def load_engine():

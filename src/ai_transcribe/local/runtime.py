@@ -15,6 +15,7 @@ from .assets import (
     HEX_DIGEST, RUNTIME_SCHEMA, LocalError, LocalPaths, contained, digest, exclusive_lock,
     file_digest, inventory, read_json, safe_relative, verify_files, write_json,
 )
+from .families import ENGINES
 
 
 LOCKS = Path(__file__).parent / "locks"
@@ -41,12 +42,14 @@ def runtime_lock(root: Path, *, exclusive: bool = False):
         yield stream.fileno()
 
 
-def load_lock(profile: str, *, locks: Path = LOCKS) -> tuple[dict, str, Path]:
+def load_lock(profile: str, *, locks: Path = LOCKS, engine: str = "faster-whisper") -> tuple[dict, str, Path]:
     if profile not in ("cpu", "cuda"):
         raise ValueError("profile must be cpu or cuda")
-    lock = read_json(locks / f"faster-whisper-{profile}.json")
+    if engine not in ENGINES:
+        raise ValueError("unknown runtime family")
+    lock = read_json(locks / f"{engine}-{profile}.json")
     if (lock["schema"] != RUNTIME_SCHEMA or lock["kind"] != "lock"
-            or lock["engine"] != "faster-whisper" or lock["profile"] != profile):
+            or lock["engine"] != engine or lock["profile"] != profile):
         raise ValueError("unsupported runtime lock")
     requirements = contained(locks, lock["requirements"]["path"])
     if file_digest(requirements) != lock["requirements"]["sha256"]:
@@ -87,7 +90,8 @@ def uv_installer(root: Path, lock: dict, requirements: Path) -> dict:
     executable = root / "env/bin/python"
     subprocess.run(["uv", "pip", "install", "--no-config", "--python", str(executable),
                     "--require-hashes", "--only-binary", ":all:", "--default-index",
-                    "https://pypi.org/simple", "-r", str(requirements)], check=True, env=env)
+                    "https://pypi.org/simple", "--index-strategy", "unsafe-best-match",
+                    "-r", str(requirements)], check=True, env=env)
     probe = (
         "import importlib.metadata as m,json,platform,sysconfig;"
         f"names={list(lock['distributions'])!r};"
@@ -123,18 +127,19 @@ def _worker_digest() -> str:
 
 
 def install_runtime(profile: str, *, paths: LocalPaths | None = None,
-                    installer: Installer = uv_installer, locks: Path = LOCKS) -> dict:
+                    installer: Installer = uv_installer, locks: Path = LOCKS,
+                    engine: str = "faster-whisper") -> dict:
     paths = paths or LocalPaths()
-    recovery = f"ai-transcribe local install faster-whisper --profile {profile}"
+    recovery = f"ai-transcribe local install {engine} --profile {profile}"
     try:
-        lock, lock_digest, requirements = load_lock(profile, locks=locks)
-        parent = paths.runtimes / "faster-whisper"
+        lock, lock_digest, requirements = load_lock(profile, locks=locks, engine=engine)
+        parent = paths.runtimes / engine
         root = parent / lock_digest
         with exclusive_lock(parent / ".install.lock"), runtime_lock(root, exclusive=True):
             backup = None
             if root.exists():
                 try:
-                    return verify_runtime(profile, paths=paths, locks=locks, force=True)
+                    return verify_runtime(profile, paths=paths, locks=locks, force=True, engine=engine)
                 except LocalError:
                     pass
                 backup = Path(tempfile.mkdtemp(prefix=".replaced-", dir=parent))
@@ -187,22 +192,22 @@ def _verify_root(root: Path, lock: dict, lock_digest: str, *, force: bool = Fals
 
 
 def verify_runtime(profile: str, *, paths: LocalPaths | None = None, locks: Path = LOCKS,
-                   force: bool = False) -> dict:
+                   force: bool = False, engine: str = "faster-whisper") -> dict:
     paths = paths or LocalPaths()
     try:
-        lock, lock_digest, _ = load_lock(profile, locks=locks)
-        root = paths.runtimes / "faster-whisper" / lock_digest
+        lock, lock_digest, _ = load_lock(profile, locks=locks, engine=engine)
+        root = paths.runtimes / engine / lock_digest
         return _verify_root(root, lock, lock_digest, force=force)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("engine-not-installed", str(exc),
-                         f"ai-transcribe local install faster-whisper --profile {profile}") from exc
+                         f"ai-transcribe local install {engine} --profile {profile}") from exc
 
 
-def _current_selections(locks: Path) -> dict[str, list[str]]:
+def _current_selections(locks: Path, engine: str = "faster-whisper") -> dict[str, list[str]]:
     selections: dict[str, list[str]] = {}
     try:
         for profile in ("cpu", "cuda"):
-            _, lock_digest, _ = load_lock(profile, locks=locks)
+            _, lock_digest, _ = load_lock(profile, locks=locks, engine=engine)
             selections.setdefault(lock_digest, []).append(profile)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("runtime-lock-invalid", str(exc),
@@ -210,10 +215,14 @@ def _current_selections(locks: Path) -> dict[str, list[str]]:
     return selections
 
 
-def runtime_status(paths: LocalPaths, *, locks: Path = LOCKS, force: bool = False) -> list[dict]:
-    selections = _current_selections(locks)
+def runtime_status(paths: LocalPaths, *, locks: Path = LOCKS, force: bool = False,
+                   engine: str | None = None) -> list[dict]:
+    if engine is None:
+        return [row for family in ENGINES if (locks / f"{family}-cuda.json").exists()
+                for row in runtime_status(paths, locks=locks, force=force, engine=family)]
+    selections = _current_selections(locks, engine)
     records = []
-    for root in sorted((paths.runtimes / "faster-whisper").glob("*")):
+    for root in sorted((paths.runtimes / engine).glob("*")):
         if not HEX_DIGEST.fullmatch(root.name):
             continue
         selection = {"lock_digest": root.name, "selected_by": selections.get(root.name, [])}
@@ -228,11 +237,12 @@ def runtime_status(paths: LocalPaths, *, locks: Path = LOCKS, force: bool = Fals
     return records
 
 
-def prune_runtimes(*, paths: LocalPaths | None = None, yes: bool = False, locks: Path = LOCKS) -> dict:
+def prune_runtimes(*, paths: LocalPaths | None = None, yes: bool = False, locks: Path = LOCKS,
+                   engine: str = "faster-whisper") -> dict:
     """Remove unselected runtime directories only when every candidate is idle."""
     paths = paths or LocalPaths()
-    selections = _current_selections(locks)
-    parent = paths.runtimes / "faster-whisper"
+    selections = _current_selections(locks, engine)
+    parent = paths.runtimes / engine
     result = {"dry_run": not yes, "runtimes": []}
     if not parent.exists():
         return result

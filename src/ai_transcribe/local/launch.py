@@ -13,6 +13,8 @@ from .assets import LocalError, LocalPaths, read_json
 from .preflight import preflight
 from .runtime import isolated_environment, load_lock, runtime_lock
 from .worker import WorkerRequest
+from .families import compute_types
+from .transformer_worker import COHERE_DECODING, language_code
 
 
 def worker_environment(runtime: dict, hub_cache: Path, *, gpu_uuid: str | None = None) -> dict[str, str]:
@@ -22,9 +24,10 @@ def worker_environment(runtime: dict, hub_cache: Path, *, gpu_uuid: str | None =
     env.update(HF_HOME=str(hub_cache), HF_HUB_CACHE=str(hub_cache / "hub"),
                HUGGINGFACE_HUB_CACHE=str(hub_cache / "hub"),
                TRANSFORMERS_CACHE=str(hub_cache / "transformers"))
+    env.update(HF_MODULES_CACHE=str(hub_cache / "modules"),
+               TORCHINDUCTOR_CACHE_DIR=str(hub_cache / "torchinductor"))
     site_packages = Path(runtime["path"]) / runtime["record"]["site_packages"]
-    libraries = [site_packages / "nvidia" / package / "lib"
-                 for package in ("cuda_runtime", "cublas", "cudnn", "cuda_nvrtc")]
+    libraries = sorted((site_packages / "nvidia").glob("*/lib"))
     env["LD_LIBRARY_PATH"] = os.pathsep.join(str(path) for path in libraries if path.is_dir())
     return env
 
@@ -32,31 +35,42 @@ def worker_environment(runtime: dict, hub_cache: Path, *, gpu_uuid: str | None =
 def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_digest: str,
                   compute_type: str, paths: LocalPaths | None = None, log_path: Path | None = None,
                   model_name: str | None = None, gpu_memory_margin_mb: int | None = None,
-                  admission_observer=None) -> int:
+                  admission_observer=None, engine: str = "faster-whisper") -> int:
     """Run one verified attempt in the owned interpreter and a fresh hub cache."""
     paths = paths or LocalPaths()
     try:
-        _, lock_digest, _ = load_lock(profile)
+        _, lock_digest, _ = load_lock(profile, engine=engine)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("engine-not-installed", str(exc),
-                         f"ai-transcribe local install faster-whisper --profile {profile}") from exc
-    root = paths.runtimes / "faster-whisper" / lock_digest
+                         f"ai-transcribe local install {engine} --profile {profile}") from exc
+    root = paths.runtimes / engine / lock_digest
     with runtime_lock(root) as lease:
-        assets = preflight(profile, model_digest, paths=paths)
+        assets = preflight(profile, model_digest, paths=paths, engine=engine)
         if assets.runtime["record"]["lock_digest"] != lock_digest:
             raise LocalError("runtime-lock-invalid", "runtime lock changed during preflight",
                              "Retry the transcription with the current packaged lock.")
-        WorkerRequest.from_dict(read_json(request_path))
+        if compute_type not in compute_types(engine, profile):
+            raise ValueError("unsupported precision for the selected runtime family")
+        if engine == "faster-whisper":
+            WorkerRequest.from_dict(read_json(request_path))
+        else:
+            request = WorkerRequest.from_dict(read_json(request_path), decoding_options=COHERE_DECODING)
+            language_code(request.language)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if output_path.exists():
             raise FileExistsError(output_path)
         with tempfile.TemporaryDirectory(prefix=".worker-hub-", dir=output_path.parent) as temporary, ExitStack() as stack:
             hub_cache = Path(temporary)
-            command = [str(assets.python), "-I", "-B", "-m", "ai_transcribe.local.worker",
+            module = "ai_transcribe.local.worker" if engine == "faster-whisper" else "ai_transcribe.local.transformer_worker"
+            command = [str(assets.python), "-I", "-B", "-m", module,
                        "--request", str(request_path.resolve()), "--output", str(output_path.resolve()),
                        "--model", str(assets.model_path.resolve()), "--model-manifest-digest",
                        assets.model["manifest_digest"], "--hub-cache", str(hub_cache.resolve()),
                        "--device", profile, "--compute-type", compute_type]
+            if engine != "faster-whisper":
+                command.extend(["--engine", engine, "--manifest",
+                                assets.model.get("manifest_path", str(assets.model_path / "model-manifest.json")),
+                                "--approved-hub", str(paths.hub.resolve())])
             try:
                 streams = {}
                 if log_path is not None:
@@ -64,14 +78,14 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                     streams = {"stdout": log, "stderr": log}
                 margin = (effective_policy().values["gpu_memory_margin_mb"] if gpu_memory_margin_mb is None
                           else gpu_memory_margin_mb)
-                admission = admit_gpu(profile, model_name or model_digest, compute_type, margin,
+                admission = admit_gpu(profile, model_name or (engine if engine != "faster-whisper" else model_digest), compute_type, margin,
                                       observer=admission_observer)
                 process = subprocess.Popen(command, env=worker_environment(assets.runtime, hub_cache,
                                            gpu_uuid=admission.get("device_uuid")),
                                            start_new_session=True, pass_fds=(lease,), **streams)
             except OSError as exc:
                 raise LocalError("engine-not-installed", f"worker cannot start: {exc}",
-                                 f"ai-transcribe local install faster-whisper --profile {profile}") from exc
+                                 f"ai-transcribe local install {engine} --profile {profile}") from exc
             try:
                 return process.wait()
             except KeyboardInterrupt:

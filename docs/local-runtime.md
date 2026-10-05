@@ -403,3 +403,31 @@ source URL, retrieval date and `shipped_by_model_repository: false`. The
 repository's own licence files remain in `licenses`. Fetches and newly built
 manifests use this shape, including faster-whisper; manifests without the
 optional field retain their existing verification contract.
+
+## Transformer runtime families
+
+`local install cohere-transcribe --profile cuda|cpu` selects an isolated,
+hash-locked legacy remote-code runtime: Transformers 4.57.6, PyTorch 2.10.0,
+CUDA 12.8 for the CUDA wheel, and CPython 3.12.15. Runtime installation,
+inventory verification, usage leases and `local prune --engine ENGINE` apply
+independently to each family. CUDA requires BF16; CPU requires FP32. FP16 and
+unqualified quantizations are refused. Cohere's model identity pins its legacy
+repository revision and all processor/tokenizer/remote-code hashes. Native
+conversion snapshots require a distinct identity and runtime contract.
+
+The transformer worker consumes prepared 16000 Hz signed 16-bit mono PCM WAV,
+seeks each retained input window, and allocates only that window's float samples.
+Every window is capped at 35 seconds; the shared planner supplies core ownership
+and padding. Batch size is one, compilation and pipelined detokenization are off,
+greedy decoding is fixed, and no hypothesis is discarded before alignment.
+An explicit supported language is required; regional hints retain their original
+value and select the corresponding base-language code. Cohere has no language
+identification and supplies no timing. Raw hypotheses retain actual sample
+start/end offsets, language and decoding options. Empty output and failures have
+separate outcomes. The worker verifies borrowed bytes again before importing
+engine packages, executes with local files and offline flags, and uses an owned
+module cache. The launcher removes that cache after worker exit.
+
+Runtime locks and estimated memory requirements are qualification candidates.
+Package imports establish dependency compatibility; GPU loading, bilingual
+recognition, timing, resource peaks and accuracy require separate qualification.

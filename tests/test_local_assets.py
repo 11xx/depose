@@ -442,7 +442,7 @@ def test_cli_import_and_verify(paths, tmp_path, monkeypatch, capsys):
 def test_cli_install_summary_and_full_identity(paths, monkeypatch, capsys, profile):
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
     monkeypatch.setattr("ai_transcribe.local.cli.install_runtime",
-                        lambda profile, paths: install_runtime(profile, paths=paths, installer=fake_installer))
+                        lambda profile, paths, engine: install_runtime(profile, paths=paths, engine=engine, installer=fake_installer))
     arguments = ["local", "install", "faster-whisper", "--profile", profile]
     assert main(arguments) == 0
     summary = json.loads(capsys.readouterr().out)

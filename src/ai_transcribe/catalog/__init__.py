@@ -52,6 +52,9 @@ LOCAL_CANDIDATES = (
 
 
 def gpu_memory_requirement(model: str, compute_type: str) -> GPUMemoryRequirement:
+    if model in ("cohere-transcribe", "qwen3-align") and compute_type == "bfloat16":
+        return GPUMemoryRequirement(compute_type, 6656 if model == "cohere-transcribe" else 3072,
+                                    "estimated", "Batch one, bounded transformer input; unqualified peak estimate")
     requirements = next((row.gpu_memory for row in LOCAL_CANDIDATES if row.model == model), UNKNOWN_MEMORY)
     return next(row for row in requirements if row.compute_type == compute_type)
 
