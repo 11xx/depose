@@ -2,7 +2,7 @@
 
 **[00:00:00]** Speaker A: Hello, café & \<world>! Second line.
 
-**[00:00:02]** ≈ Thanks for watching! *(review: marker phrase)*
+**[00:00:02]** ≈ (chunk-only) Thanks for watching! *(review: marker phrase)*
 
 **[00:00:06–00:00:07]** *(coverage: failed)*
 

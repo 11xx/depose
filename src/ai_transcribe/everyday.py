@@ -192,6 +192,17 @@ def render(bundle, directory):
     else:
         passes = [p for p in inventory.data["passes"] if p["projection_id"]]
         primary = inventory.options["primary_projection_id"]
+    contribution = next((r for r in reversed(records) if r.kind == "contribution"), None)
+    if contribution:
+        primary = contribution.data["projection"]["id"]
+        summary = next(r for r in records if f"records/{r.id}.json" == contribution.data["summary"]["path"])
+        from .evidence import _projection
+        header, _ = _projection(_artifact_bytes(bundle, manifest, contribution.data["projection"]["path"]))
+        route = header.options.get("route")
+        source_pass = next((p for p in passes if p["route"] == route), None)
+        merged = {"route": route, "projection_id": primary,
+                  "inference": source_pass["inference"] if source_pass else None, "status": manifest.status.to_dict()}
+        passes = [merged, *(p for p in passes if p["route"] != route)]
     if primary is None:
         return None
     export = bundle.parent / "exports" / f"render-{uuid4().hex}"

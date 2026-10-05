@@ -280,6 +280,8 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) ->
                         _check_contribution(root, record, entries, problems)
                     if record.kind == "evidence-pass":
                         _check_pass(record, entries, problems)
+                    if record.kind == "layer-selection":
+                        _check_selection(record, contents, problems)
                     rows = (record,)
                 else:
                     header, records = _projection(body)
@@ -369,3 +371,40 @@ def _check_pass(record, entries, problems):
                 raise ValueError("Pass artifact digest or identity differs")
     except (KeyError, ValueError, TypeError) as exc:
         problems.append(_invalid(f"records/{record.id}.json.pass", str(exc)))
+
+
+def _check_selection(record, contents, problems):
+    try:
+        if record.data["schema"] != "ai-transcribe-layer-selection/1":
+            raise ValueError("Unsupported layer selection schema")
+        path = f"records/{record.id}.json"
+        identifier = record.data.get("projection_id")
+        if identifier:
+            names = [f"projections/{identifier}.jsonl"]
+        else:
+            names = [name for name, body in contents.items() if name.startswith("projections/")
+                     and TranscriptHeader.from_bytes(body.split(b"\n", 1)[0]).options.get("layer_selection") == {"path": path}]
+        selected = [_projection(contents[name]) for name in names if name in contents]
+        selected = [(h, rows) for h, rows in selected if h.options.get("layer_selection") == {"path": path}]
+        if len(selected) != 1:
+            raise ValueError("Layer selection must belong to exactly one projection")
+        header, rows = selected[0]
+        if record.data.get("projection_id", str(header.id)) != str(header.id):
+            raise ValueError("Layer selection projection identity differs")
+        utterances = {str(row.id): row for row in rows if isinstance(row, Utterance)}
+        units = record.data["units"]
+        if len(units) != len(utterances) or {u["utterance_id"] for u in units} != utterances.keys():
+            raise ValueError("Layer selection must describe every projected utterance")
+        for unit in units:
+            suppliers = [unit[k] for k in ("text", "timing", "language") if unit.get(k)]
+            suppliers.extend(unit[k]["source"] for k in ("speaker", "region_labels") if unit.get(k))
+            if len(unit["words"]) != len(utterances[unit["utterance_id"]].words):
+                raise ValueError("Layer selection word count differs")
+            for index, word in enumerate(unit["words"]):
+                if word["index"] != index:
+                    raise ValueError("Layer selection word indexes differ")
+                suppliers.extend((word["text"], word["timing"]))
+            if any(Reference.from_dict(s) not in record.references for s in suppliers):
+                raise ValueError("Layer suppliers must be closure references")
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        problems.append(_invalid(f"records/{record.id}.json.selection", str(exc)))

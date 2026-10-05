@@ -18,7 +18,7 @@ from .jobs import AttemptOutcome, JobStore
 from .local.assets import LocalError
 from .local.launch import launch_worker
 from .passes import (PRODUCER, align as align_pass, auxiliary_route, identify_language, inputs,
-                     layer_outcomes, select_layers)
+                     layer_outcomes, pass_record, select_layers)
 from .prepare import PreparedAudio, _decode_reports, _ffmpeg, _wav_samples
 from .project import Projection, merge_timing, project, read_worker_output
 from .provider import ProviderPolicy, RouteObservation
@@ -67,8 +67,8 @@ def _route(policy, engine, selector, profile):
     try:
         return auxiliary_route(policy, engine, profile=profile, model=model).to_dict()
     except LocalError as exc:
-        raise ProviderFailure(Problem.make(ErrorCode(exc.code), exc.detail,
-                                          arguments={"engine": engine, "operation": "local status"})) from exc
+        problem = Problem.make(ErrorCode(exc.code), exc.detail, arguments={"engine": engine, "operation": "local status"})
+        return {"engine": engine, "selector": selector, "profile": profile, "unavailable": problem.to_dict()}
 
 
 def _prior_languages(header, records):
@@ -294,15 +294,28 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
                                           "source": language_ref.to_dict()}) for c in planned.plan.chunks}
     passes, problems, timing_ref = [], [], None
     if request["identify_language"]:
-        windows, entry, language_ref, failures = identify_language(writer, planned, segmentation, prepared, policy=policy,
-            work=work, worker=worker, infer_worker=_infer, route=RouteObservation.from_dict(request["language_route"]))
+        if request["language_route"].get("unavailable"):
+            failures = (Problem.from_dict(request["language_route"]["unavailable"]),)
+            entry, language_ref = pass_record(writer, "identify-language", "local:faster-whisper", planned, segmentation,
+                status=Status(Processing.UNAVAILABLE), consumed=(prepared.record,), problems=failures)
+            windows = {c.id: {"language": None, "probability": None, "source": language_ref.to_dict()} for c in planned.plan.chunks}
+        else:
+            windows, entry, language_ref, failures = identify_language(writer, planned, segmentation, prepared, policy=policy,
+                work=work, worker=worker, infer_worker=_infer, route=RouteObservation.from_dict(request["language_route"]))
         passes.append(entry)
         problems.extend(failures)
     language = (request["language"],) if request["language"] else (inference.data["language"],) if inference.data.get("language") else ()
     if request["align"]:
-        rows, entry, timing_ref, failures = align_pass(writer, planned, segmentation, prepared, rows, policy=policy,
-            work=work, worker=worker, infer_worker=_infer, text_ref=text_ref, language=language,
-            window_languages=windows, route=RouteObservation.from_dict(request["align_route"]), explicit=True)
+        if request["align_route"].get("unavailable") or windows is not None and not any(w["language"] for w in windows.values()):
+            cause = request["align_route"].get("unavailable")
+            failures = (Problem.make(ErrorCode.ALIGNMENT_FAILED, "Alignment inputs or runtime are unavailable",
+                                     arguments={"cause": cause, "operation": "enrich"}),)
+            entry, timing_ref = pass_record(writer, "align", "local:qwen3-align", planned, segmentation,
+                status=Status(Processing.UNAVAILABLE), consumed=(text_ref, prepared.record), problems=failures)
+        else:
+            rows, entry, timing_ref, failures = align_pass(writer, planned, segmentation, prepared, rows, policy=policy,
+                work=work, worker=worker, infer_worker=_infer, text_ref=text_ref, language=language,
+                window_languages=windows, route=RouteObservation.from_dict(request["align_route"]), explicit=True)
         passes.append(entry)
         problems.extend(failures)
         projection = project(rows, planned.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
@@ -310,6 +323,9 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
         owned = {r["chunk"]["id"] for r in rows if r["record"] == "segment"
                  and r["native"].get("timing_origin") == "aligned"} if entry["status"]["processing"] == "succeeded" else set()
         projection = merge_timing(original_projection, projection, aligned_windows=owned)
+        if any(f.reason.startswith("alignment-text-mapping-unavailable:") for f in projection.flags):
+            problems.append(Problem.make(ErrorCode.ALIGNMENT_FAILED,
+                "Aligned units cannot reproduce attributed source text", arguments={"operation": "enrich"}))
     else:
         projection = Projection(replace(header, id=OpaqueId.mint(IdKind.PROJECTION)),
             tuple(r for r in source_rows if r.kind == "utterance"), tuple(r for r in source_rows if r.kind == "coverage"),

@@ -216,3 +216,91 @@ def test_indeterminate_enrichment_is_observed_without_redispatch(context, tmp_pa
     result = enrich(request.bundle_dir, align=True, language="pt", store=store, policy=policy,
                     worker=lambda *args, **kwargs: pytest.fail("indeterminate attempt redispatched"))
     assert result.job_id == submitted.job_id and result.status.processing is Processing.INDETERMINATE
+
+
+@pytest.mark.parametrize("format", ["md", "vtt", "srt", "segments-jsonl"])
+def test_conversions_select_contribution_and_retain_unit_suppliers_without_source(context, tmp_path, monkeypatch, format):
+    from ai_transcribe.convert import convert, verify_conversion
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    worker = engine_worker(policy, tmp_path, monkeypatch, [])
+    original = provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
+    result = enrich(original.job_id, align=True, language="pt", store=store, policy=policy,
+                    runner=FakeTools(duration=3), worker=worker)
+    Path(request.bundle_dir).rename(tmp_path / "retired-source")
+    destination = Path(result.data["bundle_dir"])
+    output = tmp_path / f"export.{format}"
+    descriptor = convert(destination, format=format, output=output)
+    assert str(descriptor.source.projection_id) == result.data["projection_id"]
+    assert descriptor.converter.options["timing_quality"] == ["aligned"]
+    units = descriptor.converter.options["unit_provenance"]
+    assert units and all(u["text"] != u["timing"] and u["language"] for u in units.values())
+    assert verify_conversion(destination, output) == ()
+
+
+def test_alignment_preserves_exact_speaker_text_units(context, tmp_path, monkeypatch):
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.local import transformer_worker
+    from ai_transcribe.local.models import verify_model
+    from ai_transcribe.convert import convert
+    request, policy, store = context
+    install(policy, tmp_path)
+    from ai_transcribe import catalog
+    candidates = catalog.cloud_candidates
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c, usd_per_1000min=6)
+        if c.model == "gpt-4o-transcribe-diarize" else c for c in candidates()))
+    source = provide(replace(request, engine="openai", model="gpt-4o-transcribe-diarize", diarization=True, timing="segment"),
+        store=store, policy=policy, runner=FakeTools(duration=3), http_transport=lambda payload: HTTPResponse(200,
+            b'{"text":"Example text","segments":[{"text":"Example","start":0.25,"end":0.75,"speaker":"A"},'
+            b'{"text":"text","start":0.8,"end":1.1,"speaker":"B"}]}'))
+    assert source.status.processing is Processing.SUCCEEDED
+
+    class Backend:
+        def infer(self, audio, language, text):
+            assert language == "pt" and text == "Example\ntext"
+            units = [{"word": "Example", "start": .25, "end": .75, "matched": True},
+                     {"word": "text", "start": .8, "end": 1.1, "matched": True}]
+            return {"text": text, "raw": units, "units": units}
+
+    monkeypatch.setattr(transformer_worker, "load_backend", lambda *args: Backend())
+
+    def worker(request_path, output_path, **options):
+        assets = verify_model(options["model_digest"], paths=policy.paths)
+        cache = tmp_path / "align-cache"
+        cache.mkdir()
+        return transformer_worker.run_worker(request_path, output_path, engine="qwen3-align", device="cpu",
+            compute_type="float32", model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"], hub_cache=cache)
+
+    result = enrich(source.job_id, align=True, language="pt", profile="cpu", store=store, policy=policy,
+                    runner=FakeTools(duration=3), worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    destination = Path(result.data["bundle_dir"])
+    descriptor = convert(destination, format="vtt", output=tmp_path / "speakers.vtt")
+    assert "<v A>Example</v>" in (tmp_path / "speakers.vtt").read_text()
+    assert "<v B>text</v>" in (tmp_path / "speakers.vtt").read_text()
+    units = descriptor.converter.options["unit_provenance"]
+    assert len(units) == 2 and all(u["source"]["source_utterance_id"] for u in units.values())
+    assert verify_bundle(destination) == ()
+
+
+def test_unavailable_later_pass_is_recorded_without_discarding_text(context, tmp_path, monkeypatch):
+    from ai_transcribe.local.assets import LocalError
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    worker = engine_worker(policy, tmp_path, monkeypatch, [])
+    original = provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
+
+    def unavailable(*args, **kwargs):
+        raise LocalError("engine-not-installed", "Example absent aligner", "Install the aligner explicitly.")
+
+    monkeypatch.setattr("ai_transcribe.enrich.auxiliary_route", unavailable)
+    result = enrich(original.job_id, align=True, language="pt", store=store, policy=policy,
+                    runner=FakeTools(duration=3), worker=lambda *args, **kwargs: pytest.fail("unavailable pass ran"))
+    assert result.status.result_kind is ResultKind.PARTIAL
+    destination = Path(result.data["bundle_dir"])
+    contribution = next(r for r in records(destination) if r.kind == "contribution")
+    assert contribution.data["passes"][0]["status"]["processing"] == "unavailable"
+    assert "Example" in (destination / contribution.data["projection"]["path"]).read_text()
+    assert verify_bundle(destination) == ()

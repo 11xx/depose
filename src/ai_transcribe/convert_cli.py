@@ -18,7 +18,7 @@ class Parser(argparse.ArgumentParser):
 def main(argv):
     parser = Parser(prog="ai-transcribe convert")
     parser.add_argument("bundle", type=Path)
-    parser.add_argument("--projection", required=True)
+    parser.add_argument("--projection", help="Projection ID; defaults to the primary or latest contribution")
     parser.add_argument("--format", choices=FORMATS, required=True)
     parser.add_argument("--compare", action="append", default=[], help="Additional projection ID for diff-md")
     parser.add_argument("--output", type=Path, required=True)
@@ -33,6 +33,8 @@ def main(argv):
         else:
             print(f"ai-transcribe convert: {exc.problem.code.value}: {exc}", file=sys.stderr)
         return 2 if exc.problem.code is ErrorCode.INVALID_REQUEST else 1
+    if result.converter.options.get("chunk_only") and not args.json:
+        print("Timing: chunk-only inference-window intervals are present", file=sys.stderr)
     if args.json:
         print(result.to_bytes().decode("utf-8"), end="")
     else:

@@ -152,16 +152,21 @@ def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref
                       "language": unit_language.to_dict() if unit_language else None,
                       "language_basis": language_basis if language_ref else prior.get("language_basis", language_basis),
                       "timing_basis": utterance.timing_origin.value,
+                      "speaker": {"value": utterance.speaker, "source": unit_text.to_dict()} if utterance.speaker is not None else None,
+                      "region_labels": {"source": {"path": f"records/{projection.header.segmentation_id}.json"},
+                                        "labels": [label.to_dict() for label in utterance.labels]} if utterance.labels else None,
                       "words": [{"index": i, "text": unit_text.to_dict(),
                                  "timing": (Reference.from_dict(prior["words"][i]["timing"]) if prior.get("words") else
                                             timing_ref if word.timing_origin is TimingOrigin.ALIGNED and timing_ref
                                             else text_ref).to_dict(), "timing_basis": word.timing_origin.value}
                                 for i, word in enumerate(utterance.words)]})
     supplier_refs = [Reference.from_dict(unit[layer]) for unit in units for layer in ("text", "timing", "language") if unit.get(layer)]
+    supplier_refs.extend(Reference.from_dict(unit[layer]["source"]) for unit in units
+                         for layer in ("speaker", "region_labels") if unit.get(layer))
     refs = tuple(dict.fromkeys((text_ref, *supplier_refs)))
     selection = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "layer-selection", PRODUCER,
         {"precedence": ["explicit", "native", "aligned", "derived", "chunk"]}, Status(Processing.SUCCEEDED), refs,
-        {"schema": "ai-transcribe-layer-selection/1", "units": units}))
+        {"schema": "ai-transcribe-layer-selection/1", "projection_id": str(projection.header.id), "units": units}))
     return replace(projection, header=replace(projection.header,
         references=tuple(dict.fromkeys((*projection.header.references, *refs, selection))),
         options={**projection.header.options, "layer_selection": selection.to_dict()}),
@@ -195,7 +200,8 @@ def layer_outcomes(writer, projection, *, timing, languages, passes, diarization
     layers = {"text": {"state": text_state, "requested": True},
               "timing": {"state": timing_state, "requested": timing, "reason": "finer timing deferred" if timing == "any" else None},
               "language": {"state": language_state, "requested": bool(languages or language_passes)},
-              "regions": {"state": "not-requested", "requested": False},
+              "regions": {"state": "available" if projection and any(u.labels for u in projection.utterances)
+                         else "not-requested", "requested": False},
               "speakers": {"state": "available" if projection and any(u.speaker for u in projection.utterances)
                            else "unavailable" if diarization else "not-requested", "requested": diarization}}
     return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,

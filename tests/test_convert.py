@@ -59,6 +59,15 @@ def test_golden_bytes_descriptors_determinism_and_immutable_bundle(bundle, tmp_p
     assert snapshot(bundle) == before
 
 
+@pytest.mark.parametrize("format", OUTPUTS)
+def test_retained_version_two_conversions_remain_verifiable(bundle, tmp_path, format):
+    legacy = FIXTURE.with_name("conversion-v2")
+    output = tmp_path / OUTPUTS[format]
+    output.write_bytes((legacy / output.name).read_bytes())
+    descriptor_path(output).write_bytes(descriptor_path(legacy / output.name).read_bytes())
+    assert verify_conversion(bundle, output) == ()
+
+
 def test_utf8_mappings_and_actual_loss_inventory(bundle, tmp_path):
     for format, name in OUTPUTS.items():
         output = tmp_path / name
@@ -305,6 +314,7 @@ def test_webvtt_notes_retain_exact_flags_and_coverage_without_block_injection(bu
     body = output.read_text()
     blocks = body.strip().split("\n\n")
     notes = [block.split("\n", 1)[1] for block in blocks if block.startswith("NOTE ")]
+    notes = [note for note in notes if not note.startswith("Timing includes chunk-only")]
     assert len(notes) == 6
     assert all("-->" not in note for note in notes)
     source = list(map(json.loads, (bundle / f"projections/{TIMED}.jsonl").read_bytes().splitlines()))
@@ -430,7 +440,7 @@ def test_compact_markdown_preserves_plain_punctuation_and_maps_inline_notes(bund
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
     body = output.read_text()
     assert "**[00:00:00]** Speaker A: Hello, café & \\<world>! Second line." in body
-    assert "**[00:00:02]** ≈ Thanks for watching! *(review: marker phrase)*" in body
+    assert "**[00:00:02]** ≈ (chunk-only) Thanks for watching! *(review: marker phrase)*" in body
     assert "record-" not in body and "Timing origin:" not in body and "### " not in body
     assert "example-engine" not in body
     assert "\\!" not in body and "\\." not in body
@@ -463,7 +473,7 @@ def test_markdown_escapes_syntax_without_backslashes_on_plain_punctuation(bundle
 
 
 @pytest.mark.parametrize("origin,marker", [("engine", ""), ("aligned", "(aligned) "),
-    ("interpolated", "≈ "), ("chunk-only", "≈ ")])
+    ("interpolated", "≈ "), ("chunk-only", "≈ (chunk-only) ")])
 def test_markdown_marks_only_non_engine_timing_inline(bundle, tmp_path, origin, marker):
     rewrite_projection(bundle, TIMED, lambda rows: rows[1].update(timing_origin=origin, speaker=None))
     output = tmp_path / "transcript.md"

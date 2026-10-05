@@ -43,20 +43,75 @@ class Projection:
         return (*self.utterances, *self.coverage, *self.flags)
 
 
+def _text_units(text):
+    return "".join(char.casefold() for char in text if char.isalnum())
+
+
+def _speaker_units(originals, aligned):
+    if _text_units("".join(u.text for u in originals)) != _text_units("".join(w.text for w in aligned.words)):
+        return None
+    remaining, results = list(aligned.words), []
+    for original in originals:
+        target, width, words = len(_text_units(original.text)), 0, []
+        while remaining and width < target:
+            word = remaining.pop(0)
+            width += len(_text_units(word.text))
+            words.append(word)
+        if width != target:
+            return None
+        timed = [w for w in words if w.start is not None]
+        if not timed:
+            results.append(original)
+        else:
+            results.append(replace(original, id=OpaqueId.mint(IdKind.RECORD),
+                start=min(w.start for w in timed), end=max(w.end for w in timed), words=tuple(words),
+                timing_origin=TimingOrigin.ALIGNED, references=tuple(dict.fromkeys((*original.references, *aligned.references)))))
+    return results if not remaining else None
+
+
 def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=()) -> Projection:
     original_units = source.header.options.get("source_units", {})
     candidate_units = candidate.header.options.get("source_units", {})
     windows = set(aligned_windows) | {candidate_units[str(u.id)]["window"] for u in candidate.utterances
                if u.timing_origin is TimingOrigin.ALIGNED and str(u.id) in candidate_units}
+    contributed, remap, flags, source_units = [], {}, [], dict(candidate_units)
+    for aligned in candidate.utterances:
+        window = candidate_units.get(str(aligned.id), {}).get("window")
+        if window not in windows:
+            continue
+        originals = [u for u in source.utterances if original_units.get(str(u.id), {}).get("window") == window]
+        speakers = {u.speaker for u in originals}
+        if len(speakers) > 1:
+            groups = _speaker_units(originals, aligned)
+            if groups is None:
+                windows.discard(window)
+                flags.extend(ReviewFlag(OpaqueId.mint(IdKind.RECORD), u.id, PRODUCER,
+                    "alignment-text-mapping-unavailable: aligned units cannot establish speaker text ownership",
+                    aligned.references) for u in originals)
+                continue
+            contributed.extend(groups)
+            remap[aligned.id] = [u.id for u in groups]
+            for old, new in zip(originals, groups):
+                remap[old.id] = [new.id]
+                source_units[str(new.id)] = {**candidate_units[str(aligned.id)], "source_utterance_id": str(old.id)}
+        else:
+            speaker = next(iter(speakers), aligned.speaker)
+            contributed.append(replace(aligned, speaker=speaker))
+            source_units[str(aligned.id)] = {**candidate_units[str(aligned.id)],
+                "source_utterance_ids": [str(u.id) for u in originals]}
     original = tuple(u for u in source.utterances
                      if original_units.get(str(u.id), {}).get("window") not in windows)
-    contributed = tuple(u for u in candidate.utterances
-                        if candidate_units.get(str(u.id), {}).get("window") in windows)
+    contributed = tuple(u for u in contributed if source_units.get(str(u.id), {}).get("window") in windows)
     utterances = tuple(sorted((*original, *contributed), key=lambda u: (u.start is None, u.start or 0)))
     ids = {u.id for u in utterances}
-    flags = tuple(f for f in (*source.flags, *candidate.flags) if f.utterance_id in ids)
-    units = {str(u.id): original_units.get(str(u.id), candidate_units.get(str(u.id))) for u in utterances}
-    return replace(candidate, utterances=utterances, coverage=source.coverage, flags=flags,
+    for flag in (*source.flags, *candidate.flags):
+        if flag.utterance_id in ids:
+            flags.append(flag)
+        else:
+            flags.extend(replace(flag, id=OpaqueId.mint(IdKind.RECORD), utterance_id=identifier)
+                         for identifier in remap.get(flag.utterance_id, ()) if identifier in ids)
+    units = {str(u.id): original_units.get(str(u.id), source_units.get(str(u.id))) for u in utterances}
+    return replace(candidate, utterances=utterances, coverage=source.coverage, flags=tuple(flags),
                    header=replace(candidate.header, options={**candidate.header.options, "source_units": units}))
 
 

@@ -166,3 +166,13 @@ Cloud text can follow the same flow with `--chunk-seconds 30`, or request local
 word timing immediately with `--timestamps word`. The aligner and language
 detector use separately installed, verified assets. See the
 [pass and contribution contract](docs/evidence-passes.md).
+
+Convert a contribution's selected projection without choosing an ID:
+
+```bash
+ai-transcribe convert /srv/media/contribution --format vtt \
+  --output /srv/media/exports/transcript.vtt
+```
+
+Markdown and VTT identify chunk-only timing; every conversion descriptor records
+timing quality and the per-unit evidence suppliers.

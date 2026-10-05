@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from . import _durability as disk
 from .domain import (Artifact, Coverage, CoverageState, ErrorCode, EvidenceManifest, IdKind, OpaqueId,
-    Problem, ProviderFailure, Recovery, ReviewFlag, SchemaError, Sha256, TranscriptHeader,
+    EvidenceRecord, Problem, ProviderFailure, Recovery, ReviewFlag, SchemaError, Sha256, TranscriptHeader,
     TimingOrigin, Utterance, Wire, json_bytes)
 from .evidence import _projection, _verify
 
@@ -97,6 +97,17 @@ def _load(directory, projection):
             problems = _verify(root, manifest, require_manifest=True)
             if problems:
                 raise ProviderFailure(problems[0])
+            if projection is None:
+                folder = os.open("records", disk._DIRECTORY_FLAGS, dir_fd=root)
+                try:
+                    records = [EvidenceRecord.from_bytes(disk.read_regular(folder, Path(a.path).name)) for a in manifest.records]
+                finally:
+                    os.close(folder)
+                contribution = next((r for r in reversed(records) if r.kind == "contribution"), None)
+                inventory = next((r for r in records if r.kind == "transcription-passes"), None)
+                summary = next((r for r in records if r.kind == "transcription-summary"), None)
+                projection = contribution.data["projection"]["id"] if contribution else (
+                    inventory.options["primary_projection_id"] if inventory else summary.data["projection"]["id"] if summary else None)
             try:
                 identifier = projection if isinstance(projection, OpaqueId) else OpaqueId.parse(projection)
                 if identifier.kind is not IdKind.PROJECTION:
@@ -117,6 +128,25 @@ def _load(directory, projection):
             if disk.read_regular(root, "manifest.json") != manifest_bytes:
                 raise _invalid("manifest.json", "Manifest changed during conversion")
             header, rows = _projection(body)
+            selection = header.options.get("layer_selection")
+            if selection:
+                from dataclasses import replace
+                selected = next((a for a in manifest.records if a.path == selection["path"]), None)
+                if selected is None:
+                    raise _invalid("layer_selection", "Layer selection must be an inventoried record")
+                folder = os.open("records", disk._DIRECTORY_FLAGS, dir_fd=root)
+                try:
+                    selection_bytes = disk.read_regular(folder, Path(selected.path).name)
+                finally:
+                    os.close(folder)
+                if Sha256.of(selection_bytes) != selected.sha256 or len(selection_bytes) != selected.bytes:
+                    raise _invalid("layer_selection", "Layer selection changed after verification")
+                selected_record = EvidenceRecord.from_bytes(selection_bytes)
+                data = selected_record.data
+                if selected_record.kind != "layer-selection" or data.get("schema") != "ai-transcribe-layer-selection/1":
+                    raise _invalid("layer_selection", "Projection must name a supported layer selection record")
+                header = replace(header, options={**header.options, "_conversion_layer_selection": selected.to_dict(),
+                    "_conversion_unit_provenance": {u["utterance_id"]: u for u in data["units"]}})
             return ConversionSource(Sha256.of(manifest_bytes), identifier, artifact), header, rows
         finally:
             os.close(root)
@@ -184,7 +214,7 @@ def _stamp(seconds, separator="."):
     return f"{sign}{hours:02d}:{minutes:02d}:{seconds:02d}{separator}{fraction:03d}"
 
 
-def _md(header, rows):
+def _md(header, rows, *, annotate_chunk=True):
     output = _Output(rows)
     output.add("# Transcript\n")
     flags = {}
@@ -208,7 +238,8 @@ def _md(header, rows):
             note(pending)
             pending = next(coverage, None)
         stamp = "untimed" if row.start is None else _md_stamp(row.start)
-        marker = ("≈ " if row.timing_origin in (TimingOrigin.CHUNK_ONLY, TimingOrigin.INTERPOLATED) else
+        marker = ("≈ (chunk-only) " if annotate_chunk and row.timing_origin is TimingOrigin.CHUNK_ONLY else
+                  "≈ " if row.timing_origin in (TimingOrigin.CHUNK_ONLY, TimingOrigin.INTERPOLATED) else
                   "(aligned) " if row.timing_origin is TimingOrigin.ALIGNED else "")
         speaker = f"{_md_text(row.speaker)}: " if row.speaker is not None else ""
         output.add("\n")
@@ -264,10 +295,12 @@ def _speaker(speaker):
     return escape(" ".join(_lf(speaker).split()), quote=False)
 
 
-def _vtt(header, rows):
+def _vtt(header, rows, *, annotate_chunk=True):
     utterances = _timed(rows)
     output = _Output(rows)
     output.add("WEBVTT\n\n")
+    if annotate_chunk and any(u.timing_origin is TimingOrigin.CHUNK_ONLY for u in utterances):
+        output.add("NOTE timing-quality\nTiming includes chunk-only inference-window intervals.\n\n")
     for row in utterances:
         text = _cue_text(row.text)
         if row.speaker is not None:
@@ -317,10 +350,13 @@ def _losses(format):
             "text": ()}
 
 
-def _render(source, header, rows, format, name):
+def _render(source, header, rows, format, name, *, version="3"):
     if format not in FORMATS:
         raise _request_error("format", "Unsupported conversion format")
-    output = {"md": _md, "vtt": _vtt, "srt": _srt, "segments-jsonl": _segments}[format](header, rows)
+    if version not in ("2", "3"):
+        raise _invalid("converter.version", "Unsupported converter version")
+    renderer = {"md": _md, "vtt": _vtt, "srt": _srt, "segments-jsonl": _segments}[format]
+    output = renderer(header, rows, annotate_chunk=version == "3") if format in ("md", "vtt") else renderer(header, rows)
     body = bytes(output.body)
     options = {"format": format, "ordering": "projection", "line_endings": "LF"}
     normalizations = ()
@@ -336,8 +372,14 @@ def _render(source, header, rows, format, name):
         options.update(timestamp_precision="milliseconds", rounding="half-away-from-zero",
                        blank_payload_lines="remove", markup="entity-escaped",
                        speaker="voice-annotation" if format == "vtt" else "text-prefix")
+    if version == "3":
+        options.update(timing_quality=sorted({r.timing_origin.value for r in rows if isinstance(r, Utterance)}),
+                       chunk_only=any(isinstance(r, Utterance) and r.timing_origin is TimingOrigin.CHUNK_ONLY for r in rows))
+        if "_conversion_layer_selection" in header.options:
+            options.update(layer_selection=header.options["_conversion_layer_selection"],
+                           unit_provenance=header.options["_conversion_unit_provenance"])
     descriptor = ConversionDescriptor(source,
-        Converter(f"ai-transcribe.convert.{format}", "2", options),
+        Converter(f"ai-transcribe.convert.{format}", version, options),
         Artifact(name, Sha256.of(body), len(body), format), _losses(format), tuple(output.mappings),
         normalizations=normalizations)
     return body, descriptor
@@ -385,7 +427,7 @@ def _publish(bundle, output, body, descriptor):
             "output", (Recovery("convert", {"field": "output"}),))) from exc
 
 
-def convert(bundle: Path, *, projection: str | OpaqueId, format: str,
+def convert(bundle: Path, *, projection: str | OpaqueId | None = None, format: str,
             output: Path, comparisons: tuple[str | OpaqueId, ...] = ()) -> ConversionDescriptor:
     """Verify closure, convert one projection, and publish output plus descriptor."""
     source, header, rows = _load(bundle, projection)
@@ -424,7 +466,8 @@ def verify_conversion(bundle: Path, output: Path) -> tuple[Problem, ...]:
         else:
             if descriptor.comparisons:
                 raise _invalid("conversion.comparisons", "Unexpected comparison sources")
-            expected, derivation = _render(source, header, rows, descriptor.output.role, output.name)
+            expected, derivation = _render(source, header, rows, descriptor.output.role, output.name,
+                                           version=descriptor.converter.version)
         if body != expected:
             raise _invalid("conversion.output", "Output bytes differ from the verified projection conversion")
         if descriptor != derivation:

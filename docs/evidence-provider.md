@@ -574,7 +574,8 @@ Markdown writes one paragraph per utterance, led by a bold start timestamp such
 as `**[00:00:05]**`, followed by the speaker and text. Display timestamps truncate
 to whole seconds; exact intervals remain in the source projection. Utterance IDs
 and full timing origins belong to descriptor mappings. Engine timing has no
-inline marker, chunk-only and interpolated timing carry `≈`, aligned timing
+inline marker, chunk-only timing carries `≈ (chunk-only)`, interpolated timing
+carries `≈`, aligned timing
 carries `(aligned)`, and untimed text carries `[untimed]`. Source line breaks and
 indentation fold to spaces, recorded as a presentation normalization.
 
@@ -609,7 +610,8 @@ Coverage and review flags are retained as full JSON objects in
 [`NOTE` blocks](https://www.w3.org/TR/webvtt1/#webvtt-comment-block), with JSON
 escaping to prevent arrow strings from violating note syntax. Those notes carry
 their original intervals, reasons, producers and references; players ignore
-notes. SRT uses consecutive cue numbers and speaker text prefixes. It omits
+notes. A timing-quality NOTE identifies chunk-only inference-window intervals.
+SRT uses consecutive cue numbers and speaker text prefixes. It omits
 coverage and review records, and its descriptor lists those losses. Both formats
 omit structured words, timing origins, utterance evidence references and region
 labels. Payload markup characters are entity-escaped, blank payload lines are
@@ -1001,3 +1003,18 @@ meet this limit. For cloud text intended for later local alignment, select
 source windows retain explicit unavailable alignment outcomes and their text.
 Retained PCM is reused; disposable PCM is decoded from retained audio with
 exact digest, sample and clock equality required before a worker starts.
+
+Converter version 3 defaults to the selected primary or latest contribution
+projection when `--projection` is omitted. Its descriptor options include
+`timing_quality`, `chunk_only`, the exact `layer_selection` artifact and
+`unit_provenance`, keyed by utterance ID. Each unit names text, timing and
+language suppliers, source windows or utterances, word suppliers, speakers and
+region-label evidence. These options preserve attribution for every output
+format, including SRT. Human command output also reports chunk-only timing.
+Version-2 descriptors retain their recorded rendering and verification rules.
+
+Enrichment preserves speaker text units when normalized aligned units match
+their complete original text in order. Units cannot be divided across a word
+without an explicit boundary; a mapping failure retains original text and
+speakers with a typed alignment problem and a review flag. Existing successful
+layers remain selected when a later producer fails.

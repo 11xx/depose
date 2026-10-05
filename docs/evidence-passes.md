@@ -54,7 +54,8 @@ substitutes another recognizer's text.
 
 `layer-selection` records use `ai-transcribe-layer-selection/1`. They map each
 projected utterance and word index to the supplying text, timing and language
-pass references, exact source utterance or window, and selection basis.
+pass references, exact source utterance or window, and selection basis. Speaker
+and region-label entries name their observed values and supplying references.
 Utterance references and projection header references include the supplying
 records. Header options name the selection record. Existing transcript wire
 fields retain their meanings; language observations live in referenced evidence.
