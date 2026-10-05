@@ -1,0 +1,11 @@
+[settings]
+# Only installed runtimes and verified local models are used.
+engine = "faster-whisper"
+models = ["large-v3", "turbo"]
+compute_types = ["float16", "int8_float16"]
+profile = "cuda"
+repeats = 3
+batch_size = 1
+sample_interval_seconds = 0.5
+# Operator assertion retained with each run; the harness does not manage other apps.
+resident_context = "unspecified"

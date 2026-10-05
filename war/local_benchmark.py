@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Offline local qualification matrix over private, independently annotated audio."""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import itertools
+import json
+import platform
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+from ai_transcribe.acquire import acquire_local
+from ai_transcribe.domain import EngineLimits, IdKind, OpaqueId, Producer, ProviderFailure
+from ai_transcribe.evidence import EvidenceWriter
+from ai_transcribe.local.assets import LocalError
+from ai_transcribe.local.launch import launch_worker
+from ai_transcribe.local.models import verify_model
+from ai_transcribe.local.preflight import preflight
+from ai_transcribe.local.worker import DECODING, WORKER_SCHEMA
+from ai_transcribe.prepare import prepare_audio
+from ai_transcribe.segment import plan_chunks, segment_audio
+from ai_transcribe.stage_tools import subprocess_runner
+
+from local_corpus import LANGUAGES, load_corpus, number
+from local_resources import ResourceSampler
+from local_scores import percentile, rate, score
+
+REPOSITORY = Path(__file__).resolve().parent.parent
+PRODUCER = Producer("ai-transcribe.local-benchmark", "1")
+SCHEMA = "ai-transcribe-local-benchmark/1"
+
+
+def write_json(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        stream.write("\n")
+
+
+def variants(settings):
+    if settings.get("engine", "faster-whisper") != "faster-whisper":
+        raise ValueError("only the owned faster-whisper engine is supported")
+    if type(settings.get("batch_size", 1)) is not int or settings.get("batch_size", 1) != 1:
+        raise ValueError("the worker benchmark requires batch_size 1")
+    profile = settings.get("profile", "cuda")
+    if profile not in ("cuda", "cpu"):
+        raise ValueError("profile must be cuda or cpu")
+    models = settings.get("models", ["large-v3", "turbo"])
+    computes = settings.get("compute_types", ["float16", "int8_float16"])
+    if (not isinstance(models, list) or not models or any(not isinstance(model, str) or not model for model in models)
+            or not isinstance(computes, list) or not computes
+            or any(compute not in ("float16", "int8_float16") for compute in computes)):
+        raise ValueError("models must be names/digests and compute_types float16 or int8_float16")
+    repeats = settings.get("repeats", 3)
+    if type(repeats) is not int or not 1 <= repeats <= 100:
+        raise ValueError("repeats must be an integer from 1 to 100")
+    number(settings.get("sample_interval_seconds", .5), "sample interval", positive=True)
+    return [{"engine": "faster-whisper", "model": model, "compute_type": compute,
+             "profile": profile, "batch_size": 1, "repeat": repeat}
+            for model, compute, repeat in itertools.product(dict.fromkeys(models), dict.fromkeys(computes),
+                                                          range(1, repeats + 1))]
+
+
+def lifted_words(records, reference):
+    chunks, result = {}, []
+    for record in records:
+        if record["record"] == "chunk-start":
+            chunks[record["chunk"]["id"]] = record
+        elif record["record"] == "segment":
+            chunk = chunks[record["chunk"]["id"]]
+            native = record["native"]
+            offset = chunk["sample_start"] / reference.sample_rate
+            words = native.get("words") or [{"word": native["text"], "start": native["start"], "end": native["end"]}]
+            for word in words:
+                start, end = offset + word["start"], offset + word["end"]
+                if chunk["bounds"]["core_start"] <= (start + end) / 2 < chunk["bounds"]["core_end"]:
+                    result.append({"text": word["word"],
+                                   "start": reference.clock.offset + start * reference.sample_rate * reference.clock.rate,
+                                   "end": reference.clock.offset + end * reference.sample_rate * reference.clock.rate,
+                                   "timing": "word" if native.get("words") else "segment",
+                                   "chunk_id": record["chunk"]["id"]})
+    return sorted(result, key=lambda word: (word["start"], word["end"]))
+
+
+def read_records(path):
+    records, error = [], None
+    if not path.exists():
+        return records, "worker output unavailable"
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            record = json.loads(line)
+            if record.get("schema") != WORKER_SCHEMA or not isinstance(record.get("record"), str):
+                raise ValueError("invalid worker record")
+            records.append(record)
+        except ValueError as exc:
+            error = str(exc)
+            break
+    return records, error
+
+
+def run_attempt(clip, variant, assets, reference, plan, directory, settings, preparation,
+                *, paths=None, launcher=launch_worker, sampler_factory=ResourceSampler):
+    directory.mkdir()
+    request = plan.worker_request(reference, language=LANGUAGES[clip["language"]])
+    request_path, output_path = directory / "request.json", directory / "worker.jsonl"
+    write_json(request_path, {"audio_path": str(request.audio_path), "language": request.language,
+                              "decoding": request.decoding,
+                              "chunks": [dataclasses.asdict(chunk) for chunk in request.chunks]})
+    code, failure = None, None
+    with sampler_factory(settings.get("sample_interval_seconds", .5)) as sampler:
+        started = time.perf_counter()
+        try:
+            code = launcher(request_path, output_path, profile=variant["profile"],
+                            model_digest=assets.model["manifest_digest"], compute_type=variant["compute_type"], paths=paths)
+        except (OSError, ValueError, LocalError) as exc:
+            failure = exc.as_dict() if isinstance(exc, LocalError) else {"type": type(exc).__name__, "message": str(exc)}
+        except KeyboardInterrupt:
+            code, failure = 130, {"type": "KeyboardInterrupt", "message": "benchmark interrupted"}
+        elapsed = time.perf_counter() - started
+    records, record_error = read_records(output_path)
+    terminal = next((record for record in reversed(records) if record["record"] == "terminal"), None)
+    loaded = next((record for record in records if record["record"] in ("loaded", "load-failed")), {})
+    audio = next((record for record in records if record["record"] == "audio"), {})
+    ends = [record for record in records if record["record"] == "chunk-end"]
+    complete = (code == 0 and not failure and not record_error and terminal is not None and records[-1] == terminal
+                and terminal["status"] == "complete" and len(ends) == len(plan.plan.chunks)
+                and terminal["completed_chunks"] == len(plan.plan.chunks)
+                and all(end["status"] == "complete" for end in ends))
+    inference = sum(end["inference_wall_seconds"] for end in ends) if ends else None
+    words = lifted_words(records, reference)
+    identity_matches = (loaded.get("device") == variant["profile"]
+                        and loaded.get("compute_type") == variant["compute_type"]
+                        and loaded.get("model_manifest_digest") == assets.model["manifest_digest"])
+    status = "complete" if complete else "interrupted" if code == 130 else "failed"
+    report = {"schema": SCHEMA, "recording": clip, "variant": variant,
+              "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "manifest_sha256": preparation["manifest_sha256"],
+              "runtime_identity_digest": assets.runtime["record"]["identity_digest"],
+              "model_manifest_digest": assets.model["manifest_digest"],
+              "host": {"platform": platform.platform(), "python": platform.python_version()},
+              "resident_context": settings.get("resident_context", "unspecified"),
+              "decoding": dict(DECODING), "status": status, "returncode": code,
+              "error": failure or record_error or (terminal or {}).get("error") or (None if complete else "worker did not complete"),
+              "worker_terminal": terminal, "loaded": loaded, "audio": audio,
+              "preparation": preparation, "plan_id": str(plan.plan.id),
+              "plan_record": plan.record.to_dict(), "reference_sha256": str(reference.content.sha256),
+              "clock": reference.clock.to_dict(), "words": words,
+              "wall_seconds": {"worker": elapsed, "load": loaded.get("load_wall_seconds"),
+                               "decode": audio.get("decode_wall_seconds"), "inference": inference},
+              "rtf": {"worker": elapsed / reference.duration,
+                      "inference": inference / reference.duration if inference is not None else None,
+                      "with_media_stages": (elapsed + preparation["wall_seconds"]) / reference.duration},
+              "resources": sampler.report(), "scores": score(clip, words),
+              "qualification_eligible": complete and identity_matches,
+              "identity_matches_request": identity_matches}
+    write_json(directory / "report.json", report)
+    return report
+
+
+def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner,
+               launcher=launch_worker, sampler_factory=ResourceSampler):
+    matrix = variants(settings)
+    assets = {}
+    for variant in matrix:
+        key = variant["model"]
+        if key not in assets:
+            model = verify_model(key, paths=paths)
+            assets[key] = preflight(variant["profile"], model["manifest_digest"], paths=paths)
+    output.mkdir(parents=True, exist_ok=False)
+    write_json(output / "settings.json", settings)
+    (output / "corpus.json").write_bytes(corpus["manifest_bytes"])
+    reports = []
+    for clip in corpus["recordings"]:
+        clip_directory = output / clip["id"]
+        clip_directory.mkdir()
+        started = time.perf_counter()
+        with EvidenceWriter(clip_directory / "media", job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER) as writer:
+            acquired = acquire_local(Path(clip["path"]), writer, runner=runner)
+            with prepare_audio(acquired, writer, work_directory=clip_directory, retain_pcm=True, runner=runner) as reference:
+                if abs(reference.duration - clip["duration"]) > max(.1, 1 / reference.sample_rate):
+                    raise ValueError("manifest duration disagrees with prepared audio by more than 0.1 seconds")
+                if abs(reference.clock.offset - clip.get("source_start", 0.0)) > .1:
+                    raise ValueError("manifest source_start disagrees with the prepared source clock by more than 0.1 seconds")
+                segmentation = segment_audio(reference, writer)
+                plan = plan_chunks(reference, segmentation, writer, limits=EngineLimits(Producer("faster-whisper", "1")))
+                writer.finish()
+                preparation = {"wall_seconds": time.perf_counter() - started, "evidence": "../media/manifest.json",
+                               "manifest_sha256": hashlib.sha256(corpus["manifest_bytes"]).hexdigest(),
+                               "speech_map_id": str(segmentation.speech_map.id)}
+                for index, variant in enumerate(matrix, 1):
+                    report = run_attempt(clip, variant, assets[variant["model"]], reference, plan,
+                                         clip_directory / f"run-{index:03}", settings, preparation,
+                                         paths=paths, launcher=launcher, sampler_factory=sampler_factory)
+                    reports.append(report)
+                    write_summary(output / "summary.md", reports)
+                    if report["status"] == "interrupted":
+                        return reports
+    return reports
+
+
+def write_summary(path, reports):
+    lines = ["# Local benchmark observations", "", "These measurements do not change catalog defaults.", "",
+             "| Recording | Language | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM MiB | Peak RSS MiB |",
+             "|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
+    def cell(value):
+        if value is None:
+            return "unavailable"
+        if isinstance(value, float):
+            return f"{value:.4f}"
+        return str(value).replace("|", "\\|").replace("\n", " ")
+    for report in reports:
+        scores, variant, wall = report["scores"], report["variant"], report["wall_seconds"]
+        timing, controls = scores["timestamps"], scores["controls"]
+        devices = report["resources"]["vram"]["devices"]
+        vram = ", ".join(f"GPU {index}: {device['peak_bytes'] / 1024**2:.1f}" for index, device in devices.items()) or None
+        rss = report["resources"]["rss"]["peak_bytes"]
+        status = report["status"]
+        if status == "complete" and not report["identity_matches_request"]:
+            status += " (identity mismatch)"
+        values = [report["recording"]["id"], report["recording"]["language"], variant["model"],
+                  variant["compute_type"], variant["repeat"], status, wall["load"], wall["decode"],
+                  wall["inference"], report["rtf"]["worker"], (scores["wer"] or {}).get("rate"),
+                  (scores["cer"] or {}).get("rate"), scores["omissions"], scores["insertions"],
+                  controls["repetition_loops"], controls["silence_hallucinations"],
+                  f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}", vram,
+                  rss / 1024**2 if rss is not None else None]
+        lines.append("| " + " | ".join(map(cell, values)) + " |")
+    lines.extend(["", "## Per-language totals", "",
+                  "Only complete attempts with matching device, compute type and model identity contribute.", "",
+                  "| Language | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Timing matched/reference | Timing p50/p95 s |",
+                  "|---|---|---|---:|---|---:|---:|---|---|"])
+    for group in language_totals(reports):
+        timing = group["timestamps"]
+        values = [group["language"], group["model"], group["compute_type"], group["repeat"],
+                  f"{group['eligible_clips']}/{group['attempted_clips']}",
+                  (group["wer"] or {}).get("rate"), (group["cer"] or {}).get("rate"),
+                  f"{timing['matched_units']}/{timing['reference_units']}",
+                  f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}"]
+        lines.append("| " + " | ".join(map(cell, values)) + " |")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def language_totals(reports):
+    groups = {}
+    for report in reports:
+        variant = report["variant"]
+        key = (report["recording"]["language"], variant["model"], variant["compute_type"], variant["repeat"])
+        group = groups.setdefault(key, {"language": key[0], "model": key[1], "compute_type": key[2],
+                                        "repeat": key[3], "attempted_clips": 0, "eligible_clips": 0,
+                                        "wer": None, "cer": None,
+                                        "timestamps": {"matched_units": 0, "reference_units": 0,
+                                                       "boundary_errors_seconds": []}})
+        group["attempted_clips"] += 1
+        if not report["qualification_eligible"]:
+            continue
+        group["eligible_clips"] += 1
+        for metric in ("wer", "cer"):
+            counts = report["scores"][metric]
+            if counts is None:
+                continue
+            if group[metric] is None:
+                group[metric] = {name: 0 for name in ("reference_units", "substitution", "deletion", "insertion")}
+            for name in group[metric]:
+                group[metric][name] += counts[name]
+        timing = report["scores"]["timestamps"]
+        for name in ("matched_units", "reference_units"):
+            group["timestamps"][name] += timing[name]
+        group["timestamps"]["boundary_errors_seconds"].extend(timing["boundary_errors_seconds"])
+    for group in groups.values():
+        for metric in ("wer", "cer"):
+            if group[metric] is not None:
+                group[metric]["rate"] = rate(group[metric])
+        timing = group["timestamps"]
+        timing["p50_seconds"] = percentile(timing["boundary_errors_seconds"], .5)
+        timing["p95_seconds"] = percentile(timing["boundary_errors_seconds"], .95)
+    return list(groups.values())
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="Fresh private results directory")
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("local_bench.toml"))
+    parser.add_argument("--run", action="store_true", help="Load already verified models and execute")
+    args = parser.parse_args(argv)
+    try:
+        corpus = load_corpus(args.manifest, repository=REPOSITORY)
+        settings = tomllib.loads(args.config.read_text())["settings"]
+        matrix = variants(settings)
+        output = args.output.resolve()
+        if output.is_relative_to(REPOSITORY) and not output.is_relative_to(REPOSITORY / "war/runs"):
+            raise ValueError("results must be outside the repository or under ignored war/runs")
+        if output.exists():
+            raise FileExistsError("results directory must not exist")
+        if not args.run:
+            print(json.dumps({"recordings": len(corpus["recordings"]), "matrix": matrix,
+                              "attempts": len(corpus["recordings"]) * len(matrix)}, indent=2))
+            return 0
+        reports = run_matrix(corpus, settings, output)
+        return 130 if any(report["status"] == "interrupted" for report in reports) else int(any(not report["qualification_eligible"] for report in reports))
+    except (OSError, ValueError, KeyError, TypeError, LocalError, ProviderFailure) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -113,3 +113,183 @@ Rough pass count:
 - `--timestamps word`: accuracy pass plus Whisper timestamp pass.
 
 Avoid `--force` during benchmarking unless you intentionally want to pay again.
+
+## Local qualification benchmark
+
+`local_benchmark.py` compares the owned faster-whisper worker over private local
+recordings. It uses acquisition, preparation, fixed 60-second segmentation and
+one-second padded planning from the media library. Every matrix entry for a
+recording consumes the same prepared samples, speech map and chunk plan. It
+never calls a cloud backend, installs assets or downloads models.
+
+The corpus manifest and recordings must live outside the repository. Results
+must live outside the repository or under ignored `war/runs/`. A results
+directory must not exist; runs retain private paths, transcripts, audio and
+annotations. Keep those results private.
+
+Preview without verifying assets, loading models or writing output:
+
+```bash
+uv run --offline python war/local_benchmark.py \
+  --manifest /path/to/private-corpus/corpus.json \
+  --output /path/to/private-results/qualification-001
+```
+
+Execute against installed runtimes and verified models:
+
+```bash
+uv run --offline python war/local_benchmark.py \
+  --manifest /path/to/private-corpus/corpus.json \
+  --output /path/to/private-results/qualification-001 --run
+```
+
+`war/local_bench.toml` defines the matrix: faster-whisper, friendly names
+`large-v3` and `turbo`, CUDA `float16` and `int8_float16`, three repetitions,
+batch size 1. Model selectors may also be pinned manifest digests. Names are
+resolved and verified before execution; each report retains the resolved model
+and runtime identity digests. `--config /path/to/local-config.toml` selects a
+private configuration. Only batch size 1 is supported by this harness.
+
+Decoding is fixed: beam 5, scalar temperature 0 without fallback, no previous
+text conditioning, engine VAD off and word timestamps on. The language hint is
+`en`, `pt` or `zh` from the manifest. There is no editorial prompt. Every
+recording starts a fresh worker; its model stays loaded across that recording's
+chunks. No local failure causes cloud fallback.
+
+### Corpus format
+
+The UTF-8 JSON manifest has schema `ai-transcribe-benchmark-corpus/1` and a
+nonempty `recordings` array. This example describes synthetic material:
+
+```json
+{
+  "schema": "ai-transcribe-benchmark-corpus/1",
+  "recordings": [
+    {
+      "id": "synthetic-conversation",
+      "path": "synthetic.wav",
+      "language": "pt-BR",
+      "duration": 2.0,
+      "tags": ["conversation"],
+      "reference_segments": [
+        {"start": 0.0, "end": 2.0, "text": "Olá mundo"}
+      ],
+      "word_boundaries": [
+        {
+          "start": 0.0,
+          "end": 2.0,
+          "words": [
+            {"start": 0.2, "end": 0.6, "text": "Olá"},
+            {"start": 0.8, "end": 1.2, "text": "mundo"}
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+Required recording fields are a unique safe `id`, local `path`, `language`
+(`en`, `pt-BR`, `zh`) and positive finite `duration` in seconds. Relative paths
+resolve beside the manifest. Prepared duration must agree within 0.1 seconds.
+Optional `source_start` is the finite source presentation time of the first
+sample (default 0), allowing positive or negative clock origins. It must agree
+with the preparation clock within 0.1 seconds. Annotation bounds lie between
+`source_start` and `source_start + duration`.
+Optional `tags` are `technical`, `conversation`, `noisy`, `music` and
+`silence-control`. Chinese is a qualification challenge; language results are
+kept separate.
+
+`reference_segments` contains optional independently transcribed windows.
+`word_boundaries` contains optional continuous hand-annotated windows with all
+words in each window; it is independent of the transcript windows. Spans and
+words must be ordered, disjoint and inside the recording. All annotation times
+are source audio presentation times, on the preparation stage's recorded
+source clock. Use short windows for scoring; edit-distance work is quadratic
+in each window's token counts. Unannotated speech is excluded from accuracy
+scores, rather than counted as an insertion. Missing annotations yield null
+scores. An explicitly empty transcript window scores insertions while its rate
+is null because its denominator is zero.
+
+### Scores and timing
+
+Scoring uses only the Python standard library. Normalization
+`nfkc-casefold-letter-number-mark-spaces/1` applies Unicode NFKC and casefold,
+keeps letters, numbers and combining marks, replaces other characters with
+spaces, then collapses whitespace. English and Brazilian Portuguese use
+whitespace words for WER and non-space characters for CER. Accents are kept;
+names and numbers receive no spelling or spoken-number expansion. Chinese
+uses non-space characters for CER; WER is unavailable. There is no Chinese
+script conversion or external word segmentation.
+
+Levenshtein distance gives substitutions, deletions (omissions) and insertions.
+Equal-cost paths prefer diagonal, deletion, then insertion. Rates are
+`(substitutions + deletions + insertions) / reference units`, represented as
+fractions. The summary pools counts per language/model/compute/repetition;
+it does not average clip percentages. Only complete runs with matching
+observed device, compute type and model identity enter those totals.
+
+Word times are lifted from the actual `sample_start` offset through the
+preparation sample-to-source clock. Words belong to the chunk whose core
+contains their midpoint, excluding duplicate padding observations. Annotation
+windows use source-time midpoints too. If native word timestamps are absent,
+segment text can contribute to text scores by its midpoint; its timing is
+marked `segment` and excluded from word-boundary error.
+
+Within each hand-marked window, lexical edit alignment matches normalized
+reference and predicted units in sequence. Only exact lexical matches
+contribute absolute start/end boundary errors. Chinese alignment uses
+characters, so several characters in one timed word share its bounds. Reports
+retain every error and matched/reference/unmatched unit counts. p50 and p95
+use linear interpolation at `(n - 1) * percentile`; absent matches yield null.
+Read timing errors alongside match counts: omissions and substitutions do not
+become zero timing errors, and repeated text can make lexical matches ambiguous.
+
+For clips tagged `music` or `silence-control`, a repetition loop is a maximal
+adjacent run of a normalized phrase of 1–8 units repeated at least three times.
+Scanning proceeds left to right, choosing the shortest qualifying phrase and
+counting each disjoint run once. A silence hallucination is one control clip
+with any normalized emitted text; empty success counts zero. Music alone does
+not imply silence. These are review heuristics, not deletions or proof of an
+engine error. Failed and partial attempts retain diagnostic scores but are
+ineligible for qualification totals.
+
+### Measurements and retained output
+
+Each `<recording-id>/run-NNN/` contains `request.json`, raw `worker.jsonl` and
+`report.json` (`ai-transcribe-local-benchmark/1`). The report retains annotations,
+owned asset identities, observed engine versions/device/compute, effective
+options, lifted words, scores, terminal status and timing. Missing, interrupted
+or partial terminal output cannot qualify as a complete run. The recording's
+`media/` evidence bundle retains input audio, reference PCM, preparation logs,
+clock mapping, map and plan. `corpus.json` retains the exact manifest bytes and
+`settings.json` the selected settings. `summary.md` is refreshed after each
+attempt and includes per-clip rows and per-language totals.
+
+Wall times distinguish worker load, PCM decode and exhausted-generator
+inference. Worker elapsed includes launcher preflight and process startup.
+RTF divides wall time by the prepared recording duration, counting each core
+once rather than double-counting padding. `rtf.worker` measures the fresh-worker
+attempt; `rtf.inference` excludes load, decode and startup; `rtf.with_media_stages`
+adds the shared acquisition/preparation/map/plan time to worker elapsed. The
+shared stage cost is counted once for each hypothetical standalone attempt.
+Inference RTF is not a measured warm end-to-end run or a warm reload benchmark.
+
+Memory is sampled around worker execution, every 0.5 seconds by default.
+RSS is the sum of the benchmark process and its descendants' resident bytes
+from Linux `/proc`; it includes harness overhead and may double-count shared
+pages. VRAM uses `nvidia-smi` total memory used per GPU, retaining baseline,
+peak and capacity. It includes resident applications and is not an isolated
+worker allocation. Sampling can miss short peaks. Absent tools, unsupported
+metrics and query failures have explicit unavailable reasons and absent peaks,
+never fabricated zeros. A failed query after successful samples retains the
+observed peak with status `partial`; it does not claim a complete observation.
+Queries are bounded to two seconds.
+
+Set `settings.resident_context` to describe the operator-observed dictation
+load. The harness records that assertion; it neither starts nor frees another
+application. Repetitions retain separate evidence. Actual GPU qualification,
+resident-load comparisons, bounded batching and warm reload experiments require
+operator-run measurements. Reports support dated catalog observations; they
+do not change defaults automatically. The cloud runner and `bench.toml` retain
+their independent paid-pass controls.

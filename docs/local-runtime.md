@@ -262,3 +262,15 @@ uv run --offline pytest -q tests/test_local_worker.py::test_real_owned_worker_sm
 The profile defaults to CPU with INT8. CUDA defaults to FLOAT16 when its compute
 type is omitted. `AI_TRANSCRIBE_SMOKE_LANGUAGE` defaults to `auto`. These are
 smoke-test choices, not preset or benchmark defaults.
+
+## Local qualification harness
+
+`war/local_benchmark.py` executes a private corpus matrix through acquisition,
+preparation, the fixed segmenter and planner, and `launch_worker`. It requires
+already installed runtimes and verified models; preview mode loads no assets.
+Each recording shares one prepared audio/map/plan across its attempts, with
+fixed decoding and batch size 1. Worker JSONL and media evidence remain beside
+JSON measurements and a Markdown summary. Scores, source-clock timestamp
+errors, memory scopes and the external manifest format are documented in
+[the benchmark workspace](../war/README.md#local-qualification-benchmark).
+Benchmark observations require qualification before catalog defaults change.

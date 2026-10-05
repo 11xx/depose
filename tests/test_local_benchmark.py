@@ -1,0 +1,377 @@
+import copy
+import json
+import shlex
+import subprocess
+import sys
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ai_transcribe.domain import SampleClock
+from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.local.assets import MODEL_MANIFEST, LocalPaths, write_json
+from ai_transcribe.local.models import build_manifest, import_model
+from ai_transcribe.local.runtime import install_runtime
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "war"))
+import benchmark as cloud
+import local_benchmark as bench
+from local_corpus import SCHEMA, load_corpus
+from local_resources import ResourceSampler, gpu_memory
+from local_scores import align, error_counts, normalize, score
+
+
+def word(text, start, end, timing="word"):
+    return {"text": text, "start": start, "end": end, "timing": timing}
+
+
+def test_normalization_counts_and_chinese_cer():
+    assert normalize("Ｃafé, AÇÃO! 42") == "café ação 42"
+    assert normalize("cafe") != normalize("café")
+    assert error_counts(["one", "two", "three"], ["one", "four", "three", "five"]) == {
+        "reference_units": 3, "substitution": 1, "deletion": 0, "insertion": 1}
+    assert error_counts(["one", "two"], ["one"])["deletion"] == 1
+    assert align([], ["extra"]) == [("insertion", None, 0)]
+    clip = {"language": "zh", "reference_segments": [{"start": 0, "end": 2, "text": "你好，世界"}]}
+    scores = score(clip, [word("你好世", .1, 1.5)])
+    assert scores["wer"] is None
+    assert scores["primary_metric"] == "cer"
+    assert scores["cer"]["rate"] == .25
+    assert scores["omissions"] == 1
+
+
+def test_partial_annotations_timing_and_controls():
+    clip = {"language": "pt-BR", "tags": ["music"],
+            "reference_segments": [{"start": 1, "end": 2, "text": "ação"}],
+            "word_boundaries": [{"start": 1, "end": 2, "words": [{"start": 1.1, "end": 1.5, "text": "ação"}]}]}
+    scores = score(clip, [word("outside", 0, .5), word(" AÇÃO", 1.2, 1.7), word("tail", 3, 4)])
+    assert scores["wer"]["rate"] == 0
+    assert scores["timestamps"]["matched_units"] == 1
+    assert scores["timestamps"]["p50_seconds"] == pytest.approx(.15)
+    assert scores["timestamps"]["p95_seconds"] == pytest.approx(.195)
+    assert score(clip, [word("ação", 1.2, 1.7, "segment")])["timestamps"]["unmatched_units"] == 1
+    control = {"language": "en", "tags": ["silence-control"],
+               "reference_segments": [{"start": 0, "end": 4, "text": ""}]}
+    silent = score(control, [])
+    assert silent["wer"]["rate"] is None
+    assert silent["controls"] == {"repetition_loops": 0, "silence_hallucinations": 0}
+    hallucination = score(control, [word("thank you thank you thank you", 0, 1)])
+    assert hallucination["controls"] == {"repetition_loops": 1, "silence_hallucinations": 1}
+    assert hallucination["insertions"] == 6
+    assert score({"language": "en"}, [word("hello", 0, 1)])["wer"] is None
+
+
+def test_language_totals_pool_counts_and_exclude_failed_attempts():
+    first = {"recording": {"language": "en"},
+             "variant": {"model": "large-v3", "compute_type": "float16", "repeat": 1},
+             "qualification_eligible": True,
+             "scores": score({"language": "en", "reference_segments": [
+                 {"start": 0, "end": 2, "text": "one two"}]}, [word("one", 0, 1)])}
+    second = copy.deepcopy(first)
+    second["scores"] = score({"language": "en", "reference_segments": [
+        {"start": 0, "end": 2, "text": "one"}]}, [word("one", 0, 1)])
+    failed = copy.deepcopy(first)
+    failed["qualification_eligible"] = False
+    totals = bench.language_totals([first, second, failed])[0]
+    assert totals["eligible_clips"] == 2 and totals["attempted_clips"] == 3
+    assert totals["wer"]["reference_units"] == 3
+    assert totals["wer"]["rate"] == pytest.approx(1 / 3)
+
+
+def test_source_clock_overlap_ownership_and_segment_fallback():
+    records = [
+        {"record": "chunk-start", "chunk": {"id": "a"}, "sample_start": 0,
+         "bounds": {"core_start": 0, "core_end": 60}},
+        {"record": "segment", "chunk": {"id": "a"}, "native": {"words": [
+            {"word": "kept", "start": 59.5, "end": 60.1},
+            {"word": "padding", "start": 60.1, "end": 60.3}]}},
+        {"record": "chunk-start", "chunk": {"id": "b"}, "sample_start": 5900,
+         "bounds": {"core_start": 60, "core_end": 61.25}},
+        {"record": "segment", "chunk": {"id": "b"}, "native": {"words": [
+            {"word": "duplicate", "start": .5, "end": 1.1},
+            {"word": "tail", "start": 1.1, "end": 1.3}]}},
+        {"record": "segment", "chunk": {"id": "b"}, "native": {"text": "fallback", "start": 1.5, "end": 2.0}}
+    ]
+    reference = SimpleNamespace(sample_rate=100, clock=SampleClock(3, .01))
+    words = bench.lifted_words(records, reference)
+    assert [value["text"] for value in words] == ["kept", "tail", "fallback"]
+    assert words[1]["start"] == pytest.approx(63.1)
+    assert words[-1]["timing"] == "segment"
+
+
+def manifest(tmp_path, clips=None):
+    source = tmp_path / "synthetic.webm"
+    source.write_bytes(b"synthetic audio")
+    clip = {"id": "synthetic", "path": source.name, "language": "en", "duration": 61.25,
+            "tags": ["technical"], "reference_segments": [{"start": 0, "end": 1, "text": "Example"}],
+            "word_boundaries": [{"start": 0, "end": 1,
+                                 "words": [{"start": .25, "end": .75, "text": "Example"}]}]}
+    path = tmp_path / "corpus.json"
+    path.write_text(json.dumps({"schema": SCHEMA, "recordings": clips or [clip]}))
+    return path, clip
+
+
+@pytest.mark.parametrize("defect", ["duration", "language", "tags", "id", "bounds", "words", "url", "duplicate"])
+def test_manifest_rejects_invalid_annotations(tmp_path, defect):
+    path, clip = manifest(tmp_path)
+    if defect == "duration":
+        clip["duration"] = float("nan")
+    elif defect == "language":
+        clip["language"] = "unknown"
+    elif defect == "tags":
+        clip["tags"] = ["unknown"]
+    elif defect == "id":
+        clip["id"] = "../escape"
+    elif defect == "bounds":
+        clip["reference_segments"][0]["end"] = 70
+    elif defect == "words":
+        clip["word_boundaries"][0]["words"][0]["end"] = 2
+    elif defect == "url":
+        clip["path"] = "https://example.com/audio.wav"
+    manifest(tmp_path, [clip, clip] if defect == "duplicate" else [clip])
+    with pytest.raises(ValueError):
+        load_corpus(path, repository=tmp_path / "repository")
+
+
+def test_manifest_and_recordings_stay_outside_repository(tmp_path):
+    path, _ = manifest(tmp_path)
+    with pytest.raises(ValueError, match="outside"):
+        load_corpus(path, repository=tmp_path)
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    source = repository / "private.wav"
+    source.write_bytes(b"private")
+    _, clip = manifest(tmp_path)
+    clip["path"] = str(source)
+    manifest(tmp_path, [clip])
+    with pytest.raises(ValueError, match="outside"):
+        load_corpus(path, repository=repository)
+
+
+def test_manifest_source_clock_supports_shifted_annotations(tmp_path):
+    path, clip = manifest(tmp_path)
+    clip["source_start"] = -2.0
+    for span in clip["reference_segments"] + clip["word_boundaries"]:
+        span["start"] -= 2.0
+        span["end"] -= 2.0
+        for value in span.get("words", []):
+            value["start"] -= 2.0
+            value["end"] -= 2.0
+    manifest(tmp_path, [clip])
+    corpus = load_corpus(path, repository=tmp_path / "repository")
+    assert corpus["recordings"][0]["word_boundaries"][0]["words"][0]["start"] == -1.75
+
+
+def test_sampler_peaks_and_unavailability(monkeypatch):
+    monkeypatch.setattr("local_resources.shutil.which", lambda name: None)
+    values = iter([100, 400])
+    sampler = ResourceSampler(rss_reader=lambda: next(values))
+    sampler.sample()
+    sampler.sample()
+    assert sampler.report()["rss"]["peak_bytes"] == 400
+    assert sampler.report()["vram"]["unavailable_reason"] == "nvidia-smi absent"
+    values = iter([200, 500, 300])
+    sampler = ResourceSampler(rss_reader=lambda: 100,
+                              gpu_reader=lambda: {"0": {"used_bytes": next(values), "total_bytes": 1000}})
+    for _ in range(3):
+        sampler.sample()
+    assert sampler.report()["vram"]["devices"]["0"] == {
+        "baseline_bytes": 200, "peak_bytes": 500, "total_bytes": 1000}
+    def failed():
+        raise OSError("unavailable")
+    sampler = ResourceSampler(rss_reader=failed, gpu_reader=failed)
+    sampler.sample()
+    assert sampler.report()["rss"]["peak_bytes"] is None
+    assert sampler.report()["vram"]["unavailable_reason"] == "unavailable"
+
+
+def test_nvidia_query_uses_mib(monkeypatch):
+    def run(command, **kwargs):
+        assert command[1:] == ["--query-gpu=index,memory.used,memory.total", "--format=csv,noheader,nounits"]
+        assert kwargs["timeout"] == 2
+        return subprocess.CompletedProcess(command, 0, "0, 1024, 8192\n1, 50, 4096\n", "")
+    monkeypatch.setattr("local_resources.subprocess.run", run)
+    assert gpu_memory("fixture-smi")["0"]["used_bytes"] == 1024 ** 3
+
+
+class FakeMedia:
+    def __call__(self, argv):
+        stderr, stdout = b"", b""
+        if argv[1] == "-version":
+            stdout = b"fixture media tool 1"
+        elif argv[0] == "ffprobe":
+            stdout = json.dumps({"format": {"format_name": "webm", "duration": "61.25"},
+                                 "streams": [{"codec_type": "audio", "codec_name": "opus"}]}).encode()
+        else:
+            assert argv[0] == "ffmpeg"
+            with wave.open(argv[-1], "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(16000)
+                out.writeframes(b"\0\0" * 980000)
+            stderr = b"[Parsed_ashowinfo_0 @ fixture] n:0 pts:0 pts_time:0 fmt:s16 rate:16000 nb_samples:980000\n"
+        return subprocess.CompletedProcess(argv, 0, stdout, stderr)
+
+
+FAKE_ENGINE = '''
+from types import SimpleNamespace
+class WhisperModel:
+    def __init__(self, path, device, compute_type, local_files_only, download_root):
+        assert local_files_only
+        self.model = SimpleNamespace(device=device, compute_type=compute_type)
+        self.feature_extractor = SimpleNamespace(sampling_rate=16000)
+        self.calls = 0
+    def transcribe(self, audio, **options):
+        assert options == {"language": "en", "vad_filter": False, "temperature": 0.0,
+                           "beam_size": 5, "condition_on_previous_text": False, "word_timestamps": True}
+        start = .25 if self.calls == 0 else 1.25
+        self.calls += 1
+        def segments():
+            if not SILENT:
+                yield {"text": " Example", "start": start, "end": start + .5,
+                       "words": [{"word": " Example", "start": start, "end": start + .5}],
+                       "no_speech_prob": .1}
+            if FAIL:
+                raise RuntimeError("synthetic failure")
+        return segments(), {"language": "en"}
+'''
+
+
+@pytest.fixture
+def owned(tmp_path):
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    model = tmp_path / "model"
+    model.mkdir()
+    for name, body in {"model.bin": b"fake weights", "config.json": b"{}", "tokenizer.json": b'{"model":{}}',
+                       "preprocessor_config.json": b"{}", "vocabulary.json": b"[]"}.items():
+        (model / name).write_bytes(body)
+    write_json(model / MODEL_MANIFEST, build_manifest(model, repo="example/model", revision="a" * 40))
+    import_model(model, name="large-v3", paths=paths)
+    import_model(model, name="turbo", paths=paths)
+    def install(*, silent=False, fail=False):
+        def installer(root, lock, requirements):
+            site = root / "env/lib/python3.12/site-packages"
+            site.mkdir(parents=True)
+            (site / "faster_whisper.py").write_text(f"SILENT={silent!r}\nFAIL={fail!r}\n" + FAKE_ENGINE)
+            binary = root / "env/bin/python"
+            binary.parent.mkdir(parents=True)
+            bootstrap = f"import sys,runpy;sys.path.insert(0,{str(site)!r});runpy.run_module('ai_transcribe.local.worker',run_name='__main__')"
+            binary.write_text("#!/bin/sh\nshift 4\nexec " + shlex.quote(sys.executable) + " -I -B -c " +
+                              shlex.quote(bootstrap) + ' "$@"\n')
+            binary.chmod(0o700)
+            return {"python_path": "env/bin/python", "site_packages": site.relative_to(root).as_posix(),
+                    "python_version": lock["python"]["version"], "versions": lock["distributions"]}
+        install_runtime("cuda", paths=paths, installer=installer)
+    return paths, install
+
+
+def no_gpu_sampler(interval):
+    return ResourceSampler(interval, rss_reader=lambda: 1024 ** 2, gpu_reader=lambda: {})
+
+
+@pytest.mark.parametrize("silent,fail", [(False, False), (True, False), (False, True)])
+def test_matrix_through_media_owned_launcher_and_fake_engine(tmp_path, owned, silent, fail):
+    paths, install = owned
+    install(silent=silent, fail=fail)
+    path, clip = manifest(tmp_path)
+    if silent:
+        clip["tags"] = ["silence-control"]
+        clip["reference_segments"][0]["text"] = ""
+        manifest(tmp_path, [clip])
+    corpus = load_corpus(path, repository=tmp_path / "repository")
+    settings = {"models": ["large-v3", "turbo"], "compute_types": ["float16", "int8_float16"], "repeats": 1}
+    output = tmp_path / "results"
+    reports = bench.run_matrix(corpus, settings, output, paths=paths, runner=FakeMedia(), sampler_factory=no_gpu_sampler)
+    assert len(reports) == 4
+    assert len({report["plan_id"] for report in reports}) == 1
+    assert len({report["reference_sha256"] for report in reports}) == 1
+    assert verify_bundle(output / "synthetic/media") == ()
+    for report in reports:
+        assert report["qualification_eligible"] is (not fail)
+        assert report["status"] == ("failed" if fail else "complete")
+        assert report["wall_seconds"]["load"] >= 0
+        assert report["wall_seconds"]["decode"] >= 0
+        assert report["wall_seconds"]["inference"] >= 0
+        assert report["rtf"]["worker"] >= report["rtf"]["inference"]
+        assert report["loaded"]["device"] == "cuda"
+        assert report["loaded"]["compute_type"] == report["variant"]["compute_type"]
+        assert report["scores"]["wer"]["rate"] == (None if silent else 0)
+        assert report["scores"]["timestamps"]["p95_seconds"] == (None if silent else 0)
+        assert report["scores"]["controls"]["silence_hallucinations"] == (0 if silent else None)
+    assert len(list(output.glob("synthetic/run-*/worker.jsonl"))) == 4
+    assert len(list(output.glob("synthetic/run-*/report.json"))) == 4
+    assert "large-v3" in (output / "summary.md").read_text()
+    assert (output / "corpus.json").read_bytes() == path.read_bytes()
+    with pytest.raises(FileExistsError):
+        bench.run_matrix(corpus, settings, output, paths=paths, runner=FakeMedia(), sampler_factory=no_gpu_sampler)
+
+
+def test_crashed_or_interrupted_worker_is_not_success(tmp_path, owned):
+    paths, install = owned
+    install()
+    path, _ = manifest(tmp_path)
+    corpus = load_corpus(path, repository=tmp_path / "repository")
+    def interrupted(request_path, output_path, **kwargs):
+        return 130
+    reports = bench.run_matrix(corpus, {"repeats": 1}, tmp_path / "results", paths=paths,
+                              runner=FakeMedia(), launcher=interrupted, sampler_factory=no_gpu_sampler)
+    assert len(reports) == 1
+    assert reports[0]["status"] == "interrupted"
+    assert reports[0]["qualification_eligible"] is False
+    assert reports[0]["wall_seconds"]["inference"] is None
+
+
+@pytest.mark.parametrize("defect", ["missing-terminal", "truncated-json", "wrong-device"])
+def test_invalid_worker_evidence_never_qualifies(tmp_path, owned, defect):
+    paths, install = owned
+    install()
+    path, _ = manifest(tmp_path)
+    corpus = load_corpus(path, repository=tmp_path / "repository")
+    def altered(request_path, output_path, **kwargs):
+        code = bench.launch_worker(request_path, output_path, **kwargs)
+        records = [json.loads(line) for line in output_path.read_text().splitlines()]
+        if defect == "wrong-device":
+            next(record for record in records if record["record"] == "loaded")["device"] = "cpu"
+        else:
+            records.pop()
+        output_path.write_text("".join(json.dumps(record) + "\n" for record in records)
+                               + ('{"schema":' if defect == "truncated-json" else ""))
+        return code
+    settings = {"models": ["large-v3"], "compute_types": ["float16"], "repeats": 1}
+    reports = bench.run_matrix(corpus, settings, tmp_path / "results", paths=paths,
+                              runner=FakeMedia(), launcher=altered, sampler_factory=no_gpu_sampler)
+    report = reports[0]
+    assert report["qualification_eligible"] is False
+    assert report["status"] == ("complete" if defect == "wrong-device" else "failed")
+    assert bench.language_totals(reports)[0]["wer"] is None
+    assert report["scores"]["wer"]["rate"] == 0
+
+
+def test_uninstalled_runtime_refuses_before_output_or_worker(tmp_path, owned):
+    paths, _ = owned
+    path, _ = manifest(tmp_path)
+    from ai_transcribe.local.assets import LocalError
+    with pytest.raises(LocalError, match="engine-not-installed"):
+        bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), {"repeats": 1},
+                         tmp_path / "results", paths=paths,
+                         launcher=lambda *args, **kwargs: pytest.fail("worker started"))
+    assert not (tmp_path / "results").exists()
+
+
+def test_dry_run_does_not_verify_or_load_and_cloud_preview_still_works(tmp_path, monkeypatch, capsys):
+    path, _ = manifest(tmp_path)
+    monkeypatch.setattr(bench, "verify_model", lambda *args, **kwargs: pytest.fail("verified on dry run"))
+    assert bench.main(["--manifest", str(path), "--output", str(tmp_path / "results")]) == 0
+    assert not (tmp_path / "results").exists()
+    assert json.loads(capsys.readouterr().out)["attempts"] == 12
+    assert cloud.main([]) == 0
+    assert "Dry run only" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("settings", [{"batch_size": 2}, {"engine": "other"}, {"repeats": 0},
+                                      {"sample_interval_seconds": 0}, {"compute_types": ["auto"]}])
+def test_matrix_refuses_uncontrolled_settings(settings):
+    with pytest.raises(ValueError):
+        bench.variants(settings)
