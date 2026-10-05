@@ -105,7 +105,8 @@ def prepare_audio(acquired: AcquiredMedia, writer: EvidenceWriter, *, work_direc
     try:
         temporary = Path(tempfile.mkdtemp(prefix="prepare-", dir=work_directory)).absolute()
         source_offset = 0.0
-        if acquired.facts.codec == "opus":
+        audio_only = all(stream.get("codec_type") == "audio" for stream in acquired.facts.streams)
+        if acquired.facts.codec == "opus" and audio_only:
             retained = acquired.source or import_file(writer, acquired.path, acquired.facts.content,
                                                        extension=_extension(acquired.path),
                                                        role="retained-audio")
@@ -113,6 +114,25 @@ def prepare_audio(acquired: AcquiredMedia, writer: EvidenceWriter, *, work_direc
             retained_record = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "retained-audio",
                 PRODUCER, {"policy": "native-opus", "verbatim": True}, Status(Processing.SUCCEEDED),
                 (acquired.record, retained), {"content": retained_content.to_dict(), "derived": False}))
+        elif acquired.facts.codec == "opus":
+            output = temporary / "retained.mka"
+            argv = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-n", "-copyts",
+                    "-i", str(acquired.path), "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1",
+                    "-c:a", "copy", "-avoid_negative_ts", "disabled", str(output)]
+            result = run(runner, argv)
+            log = published(writer.add_bytes(result.stderr, extension="txt", role="ffmpeg-remux-log"), "ffmpeg")
+            facts = probe_media(output, writer, runner=runner)
+            if facts.codec != "opus" or any(stream.get("codec_type") != "audio" for stream in facts.streams):
+                raise invalid("retained_audio", "ffmpeg must remux audio-only Opus")
+            retained_content = facts.content
+            retained = import_file(writer, output, retained_content, extension="mka", role="retained-audio")
+            retained_record = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "retained-audio",
+                ffmpeg, {"policy": "opus-remux", "argv": argv, "audio_codec": "copy",
+                         "timestamp_policy": "preserve-source"}, Status(Processing.SUCCEEDED),
+                (acquired.record, retained, log, facts.probe_output),
+                {"derived": True, "input": acquired.facts.content.to_dict(), "output": retained_content.to_dict(),
+                 "source_format_id": acquired.format_id, "source_container": acquired.facts.container}))
+            output.unlink()
         else:
             output = temporary / "retained.opus"
             filters = "aresample=48000,ashowinfo,asetpts=PTS-STARTPTS"

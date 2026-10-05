@@ -282,7 +282,9 @@ when available, native worker JSONL and logs, worker requests, model/runtime
 identity snapshots, catalog and price evidence, map, plans and projections.
 For transcoded inputs, original source bytes are retained only with
 `retain_source=True`; acquisition always records their observed digest and byte
-length. Native Opus retention keeps the original audio bytes through preparation.
+length. Native Opus retention keeps audio-only inputs verbatim. Opus inputs with
+video or other non-audio streams are remuxed into audio-only Matroska with stream
+copy and preserved source timestamps; original containers require source retention.
 Absent supplier metadata stays unknown; local acquisition does not fabricate an
 info JSON file. No operation installs engines or downloads models. OpenAI and
 OpenRouter routes execute through the cloud engine.
@@ -437,7 +439,7 @@ facts are null. The groups are:
 - `acquisition`: observation time (UTC epoch seconds), acquisition tool and
   version, format ID, info JSON file/digest and media file/digest, byte length,
   codec, bitrate and duration in milliseconds.
-- `retained_audio`: file, digest, bytes, codec, bitrate, `native` or `transcode`
+- `retained_audio`: file, digest, bytes, codec, bitrate, `native`, `remux` or `transcode`
   derivation, and source digest when derived.
 - `inference`: engine/version, model/repository/revision/manifest digest,
   model acquisition provenance (`hub-verified`, `supplier-asserted`, or unknown),
@@ -609,7 +611,10 @@ ffprobe and ffmpeg; failures expose a `ProviderFailure` with a recovery operatio
 ## Retained audio and reference samples
 
 `ai_transcribe.prepare.prepare_audio(acquired, writer, work_directory=...,
-retain_pcm=False, opus_kbps=64)` retains native Opus bytes unchanged. Other
+retain_pcm=False, opus_kbps=64)` retains audio-only native Opus bytes unchanged.
+Containers with non-audio streams and Opus are remuxed without re-encoding to
+audio-only Matroska, with `opus-remux` policy, exact arguments and input/output
+digests. The remux preserves source timestamps and Opus packet payloads. Other
 codecs produce audio-only Opus with libopus; the bitrate accepts integers from
 1 through 64 kbps. The `retained-audio` record distinguishes verbatim and derived
 artifacts. A derived artifact records source format ID and container, input and

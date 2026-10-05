@@ -115,9 +115,10 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
     if prepared:
         observation = _record(writer, prepared.retained_record)
         derived = observation.data["derived"]
+        remuxed = observation.options["policy"] == "opus-remux"
         retained.update(**_file(writer, prepared.retained_audio), bytes=prepared.retained_content.bytes,
-                        codec="opus", bitrate_kbps=observation.options.get("opus_kbps") if derived
-                        else bitrate, derivation="transcode" if derived else "native",
+                        codec="opus", bitrate_kbps=observation.options.get("opus_kbps") if derived and not remuxed
+                        else bitrate, derivation="remux" if remuxed else "transcode" if derived else "native",
                         derived_from_sha256=str(acquired.facts.content.sha256) if derived else None,
                         references=_references(prepared.retained_record, prepared.retained_audio,
                                                acquired.record, media_ref, acquired.facts.probe_output))

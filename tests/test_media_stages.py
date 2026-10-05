@@ -273,6 +273,38 @@ def test_lower_opus_bitrate_is_recorded(tmp_path, writer):
         assert retained.data["source_format_id"] == "140"
 
 
+def test_video_opus_remux_preserves_packets_and_source_clock(tmp_path, writer):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("synthetic media check requires ffmpeg and ffprobe")
+    source = tmp_path / "video.webm"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+                    "-f", "lavfi", "-i", "color=size=32x32:rate=5:duration=1",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+                    "-af", "asetpts=PTS+2/TB", "-c:v", "libvpx-vp9", "-c:a", "libopus", str(source)],
+                   check=True, capture_output=True)
+    acquired = acquire_local(source, writer)
+    def probe(path, *args):
+        return json.loads(subprocess.check_output(["ffprobe", "-v", "error", *args, "-of", "json", str(path)]))
+    with prepare_audio(acquired, writer, work_directory=tmp_path) as prepared:
+        retained = writer.directory / prepared.retained_audio.path
+        streams = probe(retained, "-show_streams")["streams"]
+        assert len(streams) == 1 and streams[0]["codec_type"] == "audio"
+        assert streams[0]["codec_name"] == "opus"
+        def packets(path):
+            return [p["data_hash"] for p in probe(path, "-select_streams", "a:0", "-show_packets",
+                                                "-show_data_hash", "sha256")["packets"]]
+        assert packets(retained) == packets(source)
+        assert prepared.clock.offset == pytest.approx(2.0, abs=.002)
+        assert acquired.source is None
+        evidence = read_record(writer, prepared.retained_record)
+        assert evidence.options["policy"] == "opus-remux"
+        assert evidence.options["audio_codec"] == "copy"
+        assert evidence.data["input"] == acquired.facts.content.to_dict()
+        assert evidence.data["output"] == prepared.retained_content.to_dict()
+        writer.finish()
+    assert verify_bundle(writer.directory) == ()
+
+
 @pytest.mark.parametrize("codec,extension", [("libopus", "webm"), ("aac", "m4a")])
 def test_synthetic_ffmpeg_preparation_preserves_nonzero_clock(tmp_path, writer, codec, extension):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
