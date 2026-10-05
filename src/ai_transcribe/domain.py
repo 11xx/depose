@@ -261,6 +261,7 @@ class ErrorCode(str, Enum):
     LANGUAGE_REQUIRED = "language-required"
     LANGUAGE_UNSUPPORTED = "language-unsupported"
     ALIGNMENT_FAILED = "alignment-failed"
+    ALIGNMENT_UNAVAILABLE = "alignment-unavailable"
     GENERATION_TRUNCATED = "generation-truncated"
     INVALID_REQUEST = "invalid-request"
     AUTHORITY_MISSING = "authority-missing"
@@ -311,6 +312,7 @@ class Problem(Wire):
             ErrorCode.LANGUAGE_REQUIRED: ("submit",),
             ErrorCode.LANGUAGE_UNSUPPORTED: ("submit", "enrich"),
             ErrorCode.ALIGNMENT_FAILED: ("submit", "models verify", "local status"),
+            ErrorCode.ALIGNMENT_UNAVAILABLE: ("enrich", "models verify", "local status"),
             ErrorCode.GENERATION_TRUNCATED: ("submit",),
             ErrorCode.INVALID_REQUEST: ("submit",),
             ErrorCode.AUTHORITY_MISSING: ("authority open",),

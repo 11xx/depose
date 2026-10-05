@@ -33,11 +33,13 @@ def engine_worker(policy, tmp_path, monkeypatch, calls, *, failure=None, null=Fa
     class Backend:
         def __init__(self, engine):
             self.engine = engine
+            self.windows = 0
         def infer(self, audio, language, text=None):
             assert len(audio) <= (35 if self.engine == "cohere-transcribe" else 300) * 16000 and language == "pt"
             if self.engine == "cohere-transcribe":
+                self.windows += 1
                 native = {"text": " Example text ", "raw": [" Example text "]}
-                if failure == "truncation":
+                if failure == "truncation" or failure == "mixed-truncation" and self.windows == 1:
                     native["generation"] = {"generated_tokens": 1000, "max_new_tokens": 1000,
                                             "limit_reached": True, "eos_reached": False, "stop_reason": "max-new-tokens"}
                 return native
@@ -47,6 +49,8 @@ def engine_worker(policy, tmp_path, monkeypatch, calls, *, failure=None, null=Fa
             units = [{"word": "Example", "start": .25, "end": .75, "matched": True},
                      {"word": "text", "start": None if null else .8,
                       "end": None if null else 1.1, "matched": not null}]
+            if failure == "no-match":
+                units = [{**u, "start": None, "end": None, "matched": False} for u in units]
             return {"text": text, "raw": units, "units": units, "word_lists": [["Example", "text"]]}
     monkeypatch.setattr(transformer_worker, "load_backend", lambda engine, *args: Backend(engine))
 
@@ -84,7 +88,7 @@ def test_composed_catalog_declares_stages_without_changing_default(context, tmp_
 
 
 
-@pytest.mark.parametrize("failure,null", [(None, False), ("inference", False), ("startup", False), (None, True)])
+@pytest.mark.parametrize("failure,null", [(None, False), ("inference", False), ("startup", False), ("no-match", False), (None, True)])
 def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(context, tmp_path, monkeypatch, failure, null):
     request, policy, store = context
     install(policy, tmp_path)
@@ -103,10 +107,14 @@ def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(contex
     assert utterances
     assert all("Example" in row["text"] for row in utterances)
     if failure or null:
-        assert result.status.processing is Processing.FAILED and result.status.result_kind is ResultKind.PARTIAL
-        assert any(problem.code is ErrorCode.ALIGNMENT_FAILED for problem in result.problems)
+        assert result.status.processing is (Processing.FAILED if failure in ("inference", "no-match") else Processing.SUCCEEDED)
+        assert result.status.result_kind is ResultKind.PARTIAL
         if failure:
+            code = ErrorCode.ALIGNMENT_UNAVAILABLE if failure == "startup" else ErrorCode.ALIGNMENT_FAILED
+            assert any(problem.code is code for problem in result.problems)
             assert all(row["timing_origin"] == "chunk-only" for row in utterances)
+        else:
+            assert not result.problems
     else:
         assert result.status.processing is Processing.SUCCEEDED
         assert utterances[0]["timing_origin"] == "aligned"
@@ -117,6 +125,11 @@ def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(contex
     assert [p["kind"] for p in inventory.data["passes"]] == ["transcribe", "align"]
     assert all(p["inputs"] for p in inventory.data["passes"])
     assert any(item["role"] == "evidence-pass" for item in inventory.data["passes"][1]["inputs"])
+    if null:
+        aligned = inventory.data["passes"][1]
+        assert aligned["status"]["processing"] == "succeeded" and aligned["status"]["result_kind"] == "partial"
+        assert aligned["alignment"]["matched_units"] == aligned["alignment"]["unmatched_units"] == 2
+        assert any(u["start"] is None for u in aligned["alignment"]["units"])
 
 
 def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context, tmp_path, monkeypatch):
@@ -191,6 +204,24 @@ def test_generation_truncation_is_typed_and_preserves_partial_projection(context
     assert any(row.get("kind") == "coverage" and row["state"] == "failed" for row in rows)
 
 
+@pytest.mark.parametrize("timing", ["any", "word"])
+def test_generation_truncation_with_completed_windows_is_successful_partial_processing(context, tmp_path, monkeypatch, timing):
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu",
+                      languages=("pt",), timing=timing)
+    calls = []
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
+                     worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure="mixed-truncation"))
+    assert result.status.processing is Processing.SUCCEEDED and result.status.result_kind is ResultKind.PARTIAL
+    assert calls == ["cohere-transcribe"]
+    assert any(p.code is ErrorCode.GENERATION_TRUNCATED for p in result.problems)
+    inventory = next(r for r in records(Path(request.bundle_dir)) if r.kind == "transcription-passes")
+    assert inventory.data["passes"][0]["status"]["processing"] == "succeeded"
+    assert inventory.data["passes"][0]["status"]["result_kind"] == "partial"
+    assert verify_bundle(request.bundle_dir) == ()
+
+
 def test_missing_stage_lock_is_a_typed_listing_refusal(context, monkeypatch):
     request, policy, store = context
     from ai_transcribe.local.runtime import load_lock
@@ -246,7 +277,8 @@ def test_language_pass_supplies_cohere_windows_and_keeps_unsupported_outcomes(co
 
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25), worker=run)
     assert calls == (["identify-language", "cohere-transcribe"] if mixed else ["identify-language", "cohere-transcribe", "qwen3-align"])
-    assert result.status.processing is (Processing.FAILED if mixed else Processing.SUCCEEDED)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.status.result_kind is (ResultKind.PARTIAL if mixed else ResultKind.NONEMPTY)
     assert any(p.code is ErrorCode.LANGUAGE_UNSUPPORTED for p in result.problems) is mixed
     evidence = records(Path(request.bundle_dir))
     passes = next(r for r in evidence if r.kind == "transcription-passes").data["passes"]

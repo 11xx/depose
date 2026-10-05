@@ -33,7 +33,7 @@ from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
 from .settings import effective_policy, validate
 from .summary import PRODUCER, write_summary
-from .passes import align, identify_language, pass_record, select_layers, layer_outcomes
+from .passes import align, identify_language, pass_record, select_layers, layer_outcomes, partial_windows, controlled_partial, job_outcome
 
 
 @dataclass(frozen=True)
@@ -483,13 +483,14 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     continue
                 problems.extend(result.problems)
                 text_entry, text_pass = pass_record(writer, "transcribe", route.id, planned, segmentation,
-                    status=Status(worker_status, ResultKind.NONEMPTY if any(r["record"] == "segment" for r in rows)
-                                  else ResultKind.SUCCESSFUL_EMPTY), inference=inference_ref,
+                    status=Status(worker_status, ResultKind.PARTIAL if partial_windows(rows) or worker_status is not Processing.SUCCEEDED
+                                  else ResultKind.NONEMPTY if any(r["record"] == "segment" for r in rows) else ResultKind.SUCCESSFUL_EMPTY), inference=inference_ref,
                     consumed=(prepared.record, *((language_pass,) if language_pass else ())))
                 text_entry["source_plan_id"] = str(shared_planned.plan.id)
                 passes.append(text_entry)
-                timing_pass = None
+                timing_pass, route_passes = None, [text_entry]
                 if (request.timing == "word" and worker_status is Processing.SUCCEEDED
+                        and not any(r["record"] == "truncation" for r in rows)
                         and any(r["record"] == "segment" and r["native"]["text"] and not r["native"].get("words")
                                 for r in rows)):
                     if not request.languages and window_languages is None:
@@ -505,9 +506,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                         window_languages=window_languages)
                     align_entry["source_plan_id"] = str(shared_planned.plan.id)
                     passes.append(align_entry)
+                    route_passes.append(align_entry)
                     problems.extend(align_problems)
-                    if align_problems:
-                        worker_status = Processing.CANCELLED if align_entry["status"]["processing"] == "cancelled" else Processing.FAILED
                 projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
                                      references=(inference_ref, planned.record, segmentation.record))
                 projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass, language_ref=language_pass or (text_pass if request.languages or route.engine == "faster-whisper" else None),
@@ -516,9 +516,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
                     "route": route.id, "source_plan_id": str(shared_planned.plan.id)}))
                 projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
-                status = Status(worker_status, ResultKind.PARTIAL if worker_status is not Processing.SUCCEEDED else
-                                ResultKind.NONEMPTY if projection.utterances else ResultKind.SUCCESSFUL_EMPTY,
-                                context_currency=ContextCurrency.CURRENT)
+                processing, result_kind = job_outcome(route_passes, nonempty=bool(projection.utterances))
+                status = Status(processing, result_kind, context_currency=ContextCurrency.CURRENT)
                 break
             else:
                 if failure:
@@ -559,15 +558,10 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             if primary is None:
                 primary = (planned, projection, projection_ref, inference_ref, status)
         if primary:
-            final_status = status
             planned, projection, projection_ref, inference_ref, status = primary
-            if any(p["status"]["processing"] != "succeeded" for p in passes):
-                status = replace(status, processing=Processing.CANCELLED if final_status.processing is Processing.CANCELLED
-                                 else status.processing if status.processing is not Processing.SUCCEEDED else Processing.FAILED,
-                                 result_kind=ResultKind.PARTIAL)
-            else:
-                status = replace(status, result_kind=ResultKind.NONEMPTY if any(
-                    p["status"]["result_kind"] == "nonempty" for p in passes) else ResultKind.SUCCESSFUL_EMPTY)
+            processing, result_kind = job_outcome(passes, nonempty=any(p["status"]["result_kind"] == "nonempty"
+                                                for p in passes) or bool(projection.utterances))
+            status = replace(status, processing=processing, result_kind=result_kind)
             passes_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
                 {"primary_projection_id": str(projection.header.id) if projection else None}, status,
                 tuple(dict.fromkeys(r for p in passes for r in (Reference.from_dict(ref) for ref in p["references"]))),
@@ -664,7 +658,8 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         else:
             from .local.families import window_seconds
             duration = {"input_seconds": window_seconds(planned.plan.chunks, planned.plan.sample_rate)} if route.engine == "qwen3-align" else {}
-            admit_gpu(route.profile, route.model, compute_type, policy.gpu_memory_margin_mb,
+            memory_model = route.model if route.engine == "faster-whisper" else route.engine
+            admit_gpu(route.profile, memory_model, compute_type, policy.gpu_memory_margin_mb,
                       observer=observe_admission, **duration)
             options = {}
         if route.engine != "faster-whisper":
@@ -698,6 +693,10 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         complete = {row["chunk"]["id"] for row in rows if row["record"] == "chunk-end" and row["status"] == "complete"}
         if complete == {chunk.id for chunk in planned.plan.chunks}:
             worker_status = Processing.SUCCEEDED
+    elif code == 3 and terminal and terminal["status"] == "partial" and (terminal.get("error") or {}).get("code") in (
+            "generation-truncated", "language-unsupported") and controlled_partial(rows) and {
+            r["chunk"]["id"] for r in rows if r["record"] == "chunk-end"} == {c.id for c in planned.plan.chunks}:
+        worker_status = Processing.SUCCEEDED
     elif terminal and terminal["stage"] in ("preflight", "load"):
         load_failed = next((row for row in reversed(rows) if row["record"] == "load-failed"), {})
         terminal_error = terminal.get("error") or {}
@@ -716,7 +715,8 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     model_verification = verified_row.get("verification", model_verification)
     evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
         {"requested_device": route.profile, "requested_compute_type": compute_type, "routing_policy": policy.policy_sources},
-        Status(Processing.UNAVAILABLE if failure else worker_status), tuple(refs),
+        Status(Processing.UNAVAILABLE if failure else worker_status,
+               ResultKind.PARTIAL if partial_windows(rows) else ResultKind.NONE), tuple(refs),
         {"engine": route.engine, "engine_version": loaded.get("versions", {}).get("faster-whisper"),
          "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,
          "model_acquisition": model_acquisition,

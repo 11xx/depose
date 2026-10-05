@@ -160,6 +160,10 @@ The job handle is printed during transcription. Enrichment verifies the retained
 source and publishes a contribution bundle and merged projection. Default
 60-second cloud chunks fit the aligner's 300-second input limit, including
 padding. GPU admission scales its memory estimate to the longest input window.
+Unmatched alignment units retain null boundaries and review flags. A completed
+pass with usable placements succeeds with a partial result when units remain
+unmatched; errors and zero usable placement remain failures. ASR truncation
+with completed peer windows also has successful processing and a partial result.
 Runtime and model installation remain explicit; transcription performs neither.
 
 Convert a contribution's selected projection:

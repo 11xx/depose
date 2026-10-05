@@ -47,6 +47,41 @@ did not supply the requested evidence. Successful text survives a timing failure
 Partial recognition, truncation and unsupported identified languages retain
 their own per-window outcomes and never become successful-empty text.
 
+## Completion and partial evidence
+
+An alignment pass succeeds when its worker completes without an execution
+error and places at least one valid positive-duration interval for nonempty
+supplied text. Intervals must be finite and inside their retained input window.
+The rule applies across the pass; it has no minimum match percentage. All-empty
+text inputs complete as successful-empty. Unmatched units and controlled
+unsupported-language windows make the result `partial` while processing stays
+`succeeded`. Every align entry retains `alignment.matched_units`,
+`alignment.unmatched_units`, the full indexed unit observations, input-relative
+timing basis and unavailable-window outcomes. Null intervals remain null and
+produce attributed review flags. They never produce interpolated word times.
+
+An aligner execution error, interrupted/incomplete execution, or nonempty text
+with zero usable placements fails the pass (`cancelled` stays separate).
+Preflight, resource and input-limit refusals are `unavailable`, with
+`alignment-unavailable` recovery. `alignment-failed` names actual errors or
+zero usable placement. Failed alignment preserves source text and successful
+prior timing.
+
+ASR generation-bound exhaustion and unsupported-language windows are controlled
+partial outcomes. If every selected window has an observed outcome and at least
+one completed, processing is `succeeded` with a `partial` result. If no window
+completed, processing is `failed` and yielded hypotheses remain partial. Actual
+execution errors remain failures. Truncated ASR never triggers alignment or a
+replacement transcription pass; completed and truncated hypotheses retain their
+own window outcomes and coverage.
+
+Job aggregation uses the same pass statuses for transcription and enrichment:
+cancellation takes precedence, then indeterminacy, then actual failure. A job
+with a successful pass and unavailable companion layers succeeds with a partial
+result. A job whose requested passes are all unavailable is unavailable. Any
+partial pass or missing requested layer makes the result partial independently
+of processing. Reference integrity and context currency retain separate axes.
+
 ## Selection and projection
 
 Layer selection is independent: explicit supplier selection, then native,

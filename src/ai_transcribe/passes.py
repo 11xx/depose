@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 
 from .domain import (CostEstimate, EvidenceRecord, IdKind, OpaqueId, Problem, ErrorCode,
-                     Processing, Producer, Reference, Status, TimingOrigin)
+                     Processing, Producer, Reference, ResultKind, Status, TimingOrigin)
 from .local.assets import LocalError, LocalPaths
 from .local.models import resolve_model
 from .local.preflight import preflight
@@ -50,7 +51,7 @@ def inputs(writer, references):
 
 
 def pass_record(writer, kind, route, planned, segmentation, *, status, inference=None,
-                consumed=(), outputs=(), problems=()):
+                consumed=(), outputs=(), problems=(), alignment=None):
     refs = tuple(dict.fromkeys((planned.record, segmentation.record, *consumed,
                               *((inference,) if inference else ()), *outputs)))
     entry = {"kind": kind, "route": route, "inference": inference.to_dict() if inference else None,
@@ -60,10 +61,63 @@ def pass_record(writer, kind, route, planned, segmentation, *, status, inference
              "inputs": inputs(writer, (planned.record, segmentation.record, *consumed)),
              "outputs": inputs(writer, outputs), "problems": [p.to_dict() for p in problems],
              "references": [ref.to_dict() for ref in refs]}
+    if alignment is not None:
+        entry["alignment"] = alignment
     ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-pass", PRODUCER,
                                       {"kind": kind}, status, refs, entry))
     return {**entry, "id": ref.path.split("/")[1][:-5], "record": ref.to_dict(),
             "references": [*entry["references"], ref.to_dict()]}, ref
+
+
+def partial_windows(rows):
+    return any(r["record"] == "chunk-end" and r["status"] != "complete" for r in rows)
+
+
+def controlled_partial(rows):
+    endings = [r for r in rows if r["record"] == "chunk-end"]
+    return (any(r["status"] == "complete" for r in endings)
+            and all(r["status"] == "complete" or (r.get("error") or {}).get("code") in
+                    ("generation-truncated", "language-unsupported") for r in endings))
+
+
+def job_outcome(passes, *, nonempty, partial=False):
+    statuses = [Status.from_dict(p["status"]) for p in passes]
+    processing = Processing.SUCCEEDED
+    if any(s.processing is Processing.CANCELLED for s in statuses):
+        processing = Processing.CANCELLED
+    elif any(s.processing is Processing.INDETERMINATE for s in statuses):
+        processing = Processing.INDETERMINATE
+    elif any(s.processing is Processing.FAILED for s in statuses):
+        processing = Processing.FAILED
+    elif statuses and not any(s.processing is Processing.SUCCEEDED for s in statuses):
+        processing = Processing.UNAVAILABLE if any(s.processing is Processing.UNAVAILABLE for s in statuses) else Processing.ABSTAINED
+    incomplete = partial or any(s.result_kind is ResultKind.PARTIAL or s.processing not in
+                               (Processing.SUCCEEDED, Processing.ABSTAINED) for s in statuses)
+    result = ResultKind.PARTIAL if incomplete else ResultKind.NONEMPTY if nonempty else ResultKind.SUCCESSFUL_EMPTY
+    return processing, result
+
+
+def alignment_observations(rows, planned):
+    native = [r for r in rows if r["record"] == "alignment"]
+    if not native:
+        native = [r for r in rows if r["record"] == "segment"]
+    chunks = {c.id: c for c in planned.plan.chunks}
+    units = []
+    for row in native:
+        window = row["chunk"]["id"]
+        duration = chunks[window].input_end - chunks[window].input_start
+        for index, word in enumerate(row["native"].get("units", row["native"].get("words", []))):
+            start, end = word.get("start"), word.get("end")
+            matched = (word.get("matched", True) and type(start) in (int, float) and type(end) in (int, float)
+                       and math.isfinite(start) and math.isfinite(end) and 0 <= start < end <= duration)
+            units.append({"window": window, "index": index, "text": word["word"], "start": start, "end": end,
+                          "matched": bool(matched), "reason": word.get("reason") if matched else
+                          word.get("reason") or "missing-null-or-invalid-boundary"})
+    matched = sum(u["matched"] for u in units)
+    return {"matched_units": matched, "unmatched_units": len(units) - matched, "units": units,
+            "timing_origin": "padded-input-relative",
+            "unavailable_windows": [{"window": r["chunk"]["id"], **r["observation"]}
+                                    for r in rows if r["record"] == "window-outcome"]}
 
 
 def plan_pass(writer, kind, route, planned, segmentation, prepared, *, consumed=(), options=None):
@@ -137,22 +191,27 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
         failure, inference, align_rows, state = infer_worker(
             selected, policy, worker, writer, work, planned, prepared, plan_ref, planned.record, None,
             languages=language, transcripts=window_texts(rows, planned), window_languages=window_languages)
-        texts = window_texts(rows, planned)
-        supplied = {r["chunk"]["id"] for r in align_rows if r["record"] == "segment"}
-        unmatched = any(w.get("start") is None or w.get("end") is None for r in align_rows
-                        if r["record"] == "segment" for w in r["native"].get("words", []))
-        if failure or state is not Processing.SUCCEEDED or {k for k, v in texts.items() if v} - supplied or unmatched:
-            problems = (Problem.make(ErrorCode.ALIGNMENT_FAILED, "Alignment is incomplete; transcription text is retained",
-                arguments={"cause": failure.to_dict() if failure else None, "route": selected.id,
-                           "operation": "enrich", "unmatched_units": unmatched}),)
+        observed = alignment_observations(align_rows, planned)
+        if failure:
+            state = Processing.UNAVAILABLE
+            problems = (Problem.make(ErrorCode.ALIGNMENT_UNAVAILABLE, "Alignment could not start; transcription text is retained",
+                arguments={"cause": failure.to_dict(), "route": selected.id, "operation": "enrich"}),)
+        elif state is not Processing.SUCCEEDED or any(t.strip() for t in window_texts(rows, planned).values()) and not observed["matched_units"]:
+            terminal = next((r for r in reversed(align_rows) if r["record"] == "terminal"), {})
+            problems = (Problem.make(ErrorCode.ALIGNMENT_FAILED, "Alignment errored or placed no usable units; transcription text is retained",
+                arguments={"cause": terminal.get("error"), "route": selected.id, "operation": "enrich"}),)
             if state is Processing.SUCCEEDED:
                 state = Processing.FAILED
     except LocalError as exc:
-        problems = (Problem.make(ErrorCode.ALIGNMENT_FAILED, exc.detail,
+        problems = (Problem.make(ErrorCode.ALIGNMENT_UNAVAILABLE, exc.detail,
                                 arguments={"cause": exc.code, "operation": "enrich"}),)
+    observed = alignment_observations(align_rows, planned)
+    incomplete = observed["unmatched_units"] > 0 or bool(observed["unavailable_windows"]) or partial_windows(align_rows)
+    result_kind = ResultKind.PARTIAL if incomplete or state is not Processing.SUCCEEDED else (
+        ResultKind.NONEMPTY if observed["matched_units"] else ResultKind.SUCCESSFUL_EMPTY)
     entry, ref = pass_record(writer, "align", selected.id if selected else "local:qwen3-align", planned, segmentation,
-        status=Status(state), inference=inference, consumed=consumed, problems=problems)
-    merged = merge_alignment(rows, align_rows, preserve_native=not explicit)
+        status=Status(state, result_kind), inference=inference, consumed=consumed, problems=problems, alignment=observed)
+    merged = merge_alignment(rows, align_rows, preserve_native=not explicit) if observed["matched_units"] else rows
     return merged, entry, ref, problems
 
 
@@ -176,7 +235,7 @@ def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref
                                         "labels": [label.to_dict() for label in utterance.labels]} if utterance.labels else None,
                       "words": [{"index": i, "text": unit_text.to_dict(),
                                  "timing": (Reference.from_dict(prior["words"][i]["timing"]) if prior.get("words") else
-                                            timing_ref if word.timing_origin is TimingOrigin.ALIGNED and timing_ref
+                                            timing_ref if word.timing_origin in (TimingOrigin.ALIGNED, TimingOrigin.UNTIMED) and timing_ref
                                             else text_ref).to_dict(), "timing_basis": word.timing_origin.value}
                                 for i, word in enumerate(utterance.words)]})
     supplier_refs = [Reference.from_dict(unit[layer]) for unit in units for layer in ("text", "timing", "language") if unit.get(layer)]

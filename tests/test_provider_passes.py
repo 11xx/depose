@@ -70,7 +70,8 @@ def test_also_shares_cumulative_job_cost_ceiling(context):
         store=store, policy=policy, runner=FakeTools(duration=60),
         http_transport=lambda payload: calls.append(payload) or HTTPResponse(200, b'{"text":"Example"}'))
     assert len(calls) == 1
-    assert result.status.processing is Processing.FAILED
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.status.result_kind.value == "partial"
     assert any(p.code is ErrorCode.COST_CEILING_EXCEEDED for p in result.problems)
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
@@ -165,3 +166,63 @@ def test_chunk_request_defers_word_timing_without_loading_aligner(context, tmp_p
     evidence = records(Path(request.bundle_dir))
     layers = next(r for r in evidence if r.kind == "evidence-layers")
     assert layers.data["layers"]["timing"]["state"] == "deferred"
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_mai_with_twenty_nine_placements_and_one_null_unit_is_successful_partial(context, tmp_path, monkeypatch, later):
+    from ai_transcribe.domain import ResultKind
+    from ai_transcribe.local import transformer_worker
+    from ai_transcribe.local.models import verify_model
+    from ai_transcribe.provider import enrich
+    from test_cohere_route import install
+    request, policy, store = context
+    install(policy, tmp_path)
+    words = [f"palavra{i}" for i in range(1, 30)] + ["é"]
+    text = " ".join(words)
+    calls = []
+
+    class Backend:
+        def infer(self, audio, language, supplied):
+            assert language == "pt" and supplied == text and len(audio) == 60 * 16000
+            units = [{"word": word, "start": (index + 1) * .08 if index < 29 else None,
+                      "end": (index + 2) * .08 if index < 29 else None, "matched": index < 29,
+                      "reason": None if index < 29 else "missing-null-or-invalid-boundary"}
+                     for index, word in enumerate(words)]
+            return {"text": supplied, "units": units, "timestamp_segment_time": .08,
+                    "raw": [{"text": u["word"], "start_time": u["start"], "end_time": u["end"]} for u in units]}
+
+    monkeypatch.setattr(transformer_worker, "load_backend", lambda *args: Backend())
+
+    def worker(request_path, output_path, **options):
+        calls.append(True)
+        assets = verify_model(options["model_digest"], paths=policy.paths)
+        cache = tmp_path / f"align-cache-{len(calls)}"
+        cache.mkdir()
+        return transformer_worker.run_worker(request_path, output_path, engine="qwen3-align", device="cpu",
+            compute_type="float32", model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"], hub_cache=cache)
+
+    request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", languages=("pt",),
+                      timing="any" if later else "word")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker,
+                     http_transport=lambda payload: HTTPResponse(200, json.dumps({"text": text}).encode()))
+    if later:
+        result = enrich(result.job_id, align=True, language="pt", store=store, policy=policy,
+                        runner=FakeTools(duration=60), worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED and result.status.result_kind is ResultKind.PARTIAL
+    assert not result.problems and len(calls) == 1
+    directory = Path(result.data["bundle_dir"])
+    evidence = records(directory)
+    inventory = next(r for r in evidence if r.kind == ("contribution" if later else "transcription-passes"))
+    aligned = next(p for p in inventory.data["passes"] if p["kind"] == "align")
+    assert aligned["status"]["processing"] == "succeeded" and aligned["status"]["result_kind"] == "partial"
+    assert aligned["alignment"]["matched_units"] == 29 and aligned["alignment"]["unmatched_units"] == 1
+    assert aligned["alignment"]["units"][-1]["text"] == "é" and aligned["alignment"]["units"][-1]["start"] is None
+    projection_id = inventory.data["projection"]["id"] if later else inventory.options["primary_projection_id"]
+    selected = next(r for r in evidence if r.kind == "layer-selection" and r.data["projection_id"] == projection_id)
+    assert selected.data["units"][0]["words"][-1]["timing"] == aligned["record"]
+    projected = [json.loads(line) for line in (directory / f"projections/{projection_id}.jsonl").read_bytes().splitlines()]
+    utterance = next(r for r in projected if r["kind"] == "utterance")
+    assert utterance["text"] == text and utterance["words"][-1]["timing_origin"] == "untimed"
+    assert utterance["words"][-1]["start"] is utterance["words"][-1]["end"] is None
+    assert any(r["kind"] == "review-flag" and r["reason"].startswith("alignment-unmatched-unit:") for r in projected)
+    assert verify_bundle(directory) == ()

@@ -18,7 +18,7 @@ from .jobs import AttemptOutcome, JobStore
 from .local.assets import LocalError
 from .local.launch import launch_worker
 from .passes import (PRODUCER, align as align_pass, auxiliary_route, identify_language, inputs,
-                     layer_outcomes, pass_record, select_layers)
+                     layer_outcomes, pass_record, select_layers, job_outcome)
 from .prepare import PreparedAudio, _decode_reports, _ffmpeg, _wav_samples
 from .project import Projection, merge_timing, project, read_worker_output
 from .provider import ProviderPolicy, RouteObservation
@@ -308,7 +308,7 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
     if request["align"]:
         if request["align_route"].get("unavailable") or windows is not None and not any(w["language"] for w in windows.values()):
             cause = request["align_route"].get("unavailable")
-            failures = (Problem.make(ErrorCode.ALIGNMENT_FAILED, "Alignment inputs or runtime are unavailable",
+            failures = (Problem.make(ErrorCode.ALIGNMENT_UNAVAILABLE, "Alignment inputs or runtime are unavailable",
                                      arguments={"cause": cause, "operation": "enrich"}),)
             entry, timing_ref = pass_record(writer, "align", "local:qwen3-align", planned, segmentation,
                 status=Status(Processing.UNAVAILABLE), consumed=(text_ref, prepared.record), problems=failures)
@@ -337,9 +337,11 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
                                language_basis="supplier-hint" if request["language"] else "identified" if language_ref and language_ref != text_ref else "native",
                                prior_units=prior_units)
     merged_ref = published(writer.add_projection(projection.header, projection.records), "projection")
-    status = Status(Processing.FAILED if problems else Processing.SUCCEEDED,
-                    ResultKind.PARTIAL if problems else ResultKind.NONEMPTY if projection.utterances else ResultKind.SUCCESSFUL_EMPTY,
-                    ReferenceIntegrity.INTACT, ContextCurrency.CURRENT)
+    processing, result_kind = job_outcome(passes, nonempty=bool(projection.utterances),
+        partial=any(c.state.value in ("failed", "not-attempted") for c in projection.coverage))
+    if any(p.code is ErrorCode.ALIGNMENT_FAILED for p in problems):
+        processing, result_kind = Processing.FAILED, ResultKind.PARTIAL
+    status = Status(processing, result_kind, ReferenceIntegrity.INTACT, ContextCurrency.CURRENT)
     writer.manifest = replace(writer.manifest, status=status)
     refs = tuple(Reference.from_dict(p["record"]) for p in passes)
     layers_ref = layer_outcomes(writer, projection, timing="word" if request["align"] else "any", languages=language, passes=passes)

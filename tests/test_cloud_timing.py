@@ -62,7 +62,8 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
         calls.append(json.loads(payload.body))
         return HTTPResponse(200, body)
     result = provide(request, store=store, policy=policy, runner=tools, http_transport=transport)
-    assert result.status.processing is (Processing.FAILED if reason else Processing.SUCCEEDED), result.to_dict()
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert result.status.result_kind.value == ("partial" if reason else "nonempty")
     assert calls[0]['response_format'] == 'verbose_json'
     assert calls[0]['timestamp_granularities'] == list(grains)
     assert calls[0]['provider'] == {'options': {'azure': {}}}

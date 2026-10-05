@@ -937,15 +937,20 @@ are retained before alignment; exact window text and PCM reach the aligner.
 ASR passes a 1000-token generation bound, retains generated token IDs and
 counts, and distinguishes EOS from bound exhaustion. A bound hit without EOS
 retains the text and a typed `generation-truncated` observation, yields partial
-result status and failed core coverage, and skips alignment. Other ASR windows
+result status and failed core coverage for the affected window, and skips
+alignment. Controlled partial windows with at least one completed peer produce
+successful processing; no completed windows or actual execution errors fail. Other ASR windows
 are still attempted. EOS at the bound retains the limit-hit fact with a complete
 outcome. The bound and its tokenizer/frame-rate budget are documented in
 [the local runtime contract](local-runtime.md#transformer-runtime-families).
 Matched word or Chinese-character boundaries use the existing source-clock
 projector and midpoint ownership. Null units retain supplied text with `untimed`
-origin and an attributed review flag. An incomplete, refused or failed alignment
-retains the ASR projection and an independent `alignment-failed` problem with
-partial result status. It never triggers another ASR or a cloud pass.
+origin and an attributed review flag. A completed alignment with at least one usable placement succeeds; unmatched
+units produce a partial result, counts, raw observations and review flags.
+An actual aligner error or zero placements for nonempty text retains the ASR
+projection and an independent `alignment-failed` problem. Refusals retain
+`alignment-unavailable`. The [completion rules](evidence-passes.md#completion-and-partial-evidence)
+keep processing and result completeness independent for jobs and contributions. It never triggers another ASR or a cloud pass.
 
 Each stage retains its request, raw output, log, runtime identity, model manifest,
 model acquisition, licence text reference, storage kind and verification

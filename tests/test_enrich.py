@@ -82,14 +82,15 @@ def test_corrupt_source_refuses_before_job_or_inference(context, tmp_path, monke
     assert error.value.problem.code is ErrorCode.BUNDLE_INVALID
 
 
-def test_failed_later_alignment_publishes_transcript_and_contribution(context, tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["inference", "no-match"])
+def test_failed_later_alignment_publishes_transcript_and_contribution(context, tmp_path, monkeypatch, failure):
     request, policy, store = context
     install(policy, tmp_path)
     request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
     calls = []
     worker = engine_worker(policy, tmp_path, monkeypatch, calls)
     provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
-    failing = engine_worker(policy, tmp_path, monkeypatch, calls, failure="inference")
+    failing = engine_worker(policy, tmp_path, monkeypatch, calls, failure=failure)
     result = enrich(request.bundle_dir, align=True, language="pt", store=store, policy=policy,
                     runner=FakeTools(duration=3), worker=failing)
     assert result.status.result_kind is ResultKind.PARTIAL

@@ -460,9 +460,11 @@ Every hypothesis retains the full generated sequence, generated-token count
 excluding the prompt but including EOS, the bound, `limit_reached`,
 `eos_reached` and `stop_reason`. A bound hit without EOS emits a typed
 `generation-truncated` observation and a partial chunk outcome. Other windows
-are attempted; the worker and provider result remain partial, yielded text is
-projected with failed coverage, and alignment is skipped. EOS at the bound is
-a complete hypothesis with `limit_reached: true`. A fresh job with shorter
+are attempted; yielded text is projected with failed coverage for truncated
+windows, and alignment is skipped. The raw worker remains partial. Provider
+processing succeeds with a partial result when another window completed and
+all outcomes are observed; no completed windows or an execution error means
+failed processing. EOS at the bound is a complete hypothesis with `limit_reached: true`. A fresh job with shorter
 input windows is the explicit recovery; truncation never triggers another pass.
 
 Cohere consumes one supported language per window; regional hints retain their
@@ -511,8 +513,12 @@ containing the exact ASR text for that window, plus the same PCM and sample
 bounds. The worker retains the supplied text, processor word/character lists,
 predicted timestamp class IDs, timestamp grid, decoded boundaries and units.
 Missing, null, nonfinite, reversed, out-of-window and mismatched units have null
-intervals and an explicit reason; raw predictions remain available. The
-processor's normalization and decoder identity are recorded in the settings.
+intervals and an explicit reason; raw predictions remain available. A completed
+pass with any valid placements succeeds and records a partial result when units
+remain unmatched. Match and unmatched counts and every indexed unit are retained
+in the pass record. Zero placements for nonempty text or an execution error
+produces `alignment-failed`; admission refusals produce `alignment-unavailable`.
+The processor's normalization and decoder identity are recorded in the settings.
 The projector lifts matched intervals through the reference sample clock,
 labels them `aligned`, applies midpoint core ownership, and retains unmatched
 units as `untimed` with review flags. Alignment failures carry
