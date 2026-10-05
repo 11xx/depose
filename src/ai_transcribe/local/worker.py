@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import argparse
+import ctypes
+import dataclasses
+import importlib
+import importlib.metadata
+import json
+import math
+import os
+import signal
+import time
+from pathlib import Path
+from typing import Any, TextIO
+
+from .assets import HEX_DIGEST, MODEL_MANIFEST, LocalError, read_json
+from .models import check_manifest
+
+
+WORKER_SCHEMA = "ai-transcribe-worker-output/1"
+DECODING = {
+    "vad_filter": False,
+    "temperature": 0.0,
+    "beam_size": 5,
+    "condition_on_previous_text": False,
+    "word_timestamps": True,
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class Chunk:
+    id: str
+    core_start: float
+    core_end: float
+    input_start: float
+    input_end: float
+
+    def __post_init__(self):
+        bounds = (self.input_start, self.core_start, self.core_end, self.input_end)
+        if (not isinstance(self.id, str) or not self.id
+                or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       or not math.isfinite(value) for value in bounds)
+                or not 0 <= self.input_start <= self.core_start < self.core_end <= self.input_end):
+            raise ValueError("chunk requires finite ordered input and core bounds")
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkerRequest:
+    audio_path: Path
+    chunks: tuple[Chunk, ...]
+    language: str | None
+    decoding: dict[str, Any]
+
+    @classmethod
+    def from_dict(cls, record: dict) -> WorkerRequest:
+        if set(record) != {"audio_path", "chunks", "language", "decoding"}:
+            raise ValueError("request requires audio_path, chunks, language and decoding only")
+        if not isinstance(record["audio_path"], str) or not Path(record["audio_path"]).is_absolute():
+            raise ValueError("audio_path must be an absolute path")
+        decoding = record["decoding"]
+        if (not isinstance(decoding, dict) or decoding != DECODING
+                or any(type(decoding[key]) is not type(value) for key, value in DECODING.items())):
+            raise ValueError("request decoding must match the fixed worker options exactly")
+        language = record["language"]
+        if language == "auto":
+            language = None
+        if language is not None and (not isinstance(language, str) or not language):
+            raise ValueError("language must be a language code, auto or null")
+        chunks = tuple(Chunk(**chunk) for chunk in record["chunks"])
+        if len({chunk.id for chunk in chunks}) != len(chunks):
+            raise ValueError("chunk IDs must be unique")
+        if any(left.core_end > right.core_start for left, right in zip(chunks, chunks[1:])):
+            raise ValueError("chunk cores must be ordered and non-overlapping")
+        return cls(Path(record["audio_path"]), chunks, language, dict(DECODING))
+
+
+def load_engine():
+    """The import seam used by the owned runtime and fake-engine tests."""
+    return importlib.import_module("faster_whisper")
+
+
+def serialize_native(value: Any) -> Any:
+    if dataclasses.is_dataclass(value):
+        return {field.name: serialize_native(getattr(value, field.name))
+                for field in dataclasses.fields(value)}
+    if hasattr(value, "_asdict"):
+        return serialize_native(value._asdict())
+    if isinstance(value, dict):
+        return {key: serialize_native(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [serialize_native(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"native_type": "float", "value": repr(value)}
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if hasattr(value, "tolist"):
+        return serialize_native(value.tolist())
+    if hasattr(value, "item"):
+        return serialize_native(value.item())
+    raise TypeError(f"unsupported native value: {type(value).__name__}")
+
+
+def _version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _versions(engine) -> dict[str, Any]:
+    versions = {name: _version(name) for name in (
+        "faster-whisper", "ctranslate2", "nvidia-cuda-runtime-cu12",
+        "nvidia-cublas-cu12", "nvidia-cudnn-cu12",
+    )}
+    versions["faster-whisper"] = versions["faster-whisper"] or getattr(engine, "__version__", None)
+    versions["cuda_runtime_api"] = None
+    if versions["nvidia-cuda-runtime-cu12"]:
+        try:
+            runtime = ctypes.CDLL("libcudart.so.12")
+            version = ctypes.c_int()
+            runtime.cudaRuntimeGetVersion.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            runtime.cudaRuntimeGetVersion.restype = ctypes.c_int
+            if runtime.cudaRuntimeGetVersion(ctypes.byref(version)) == 0:
+                versions["cuda_runtime_api"] = version.value
+        except (OSError, AttributeError):
+            pass
+    return versions
+
+
+def configure_offline(hub_cache: Path) -> None:
+    if hub_cache.is_symlink() or not hub_cache.is_dir() or any(hub_cache.iterdir()):
+        raise ValueError("hub cache must be an isolated empty directory")
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
+                      HF_HOME=str(hub_cache), HF_HUB_CACHE=str(hub_cache / "hub"),
+                      HUGGINGFACE_HUB_CACHE=str(hub_cache / "hub"),
+                      TRANSFORMERS_CACHE=str(hub_cache / "transformers"))
+
+
+def _error(exc: BaseException) -> dict[str, Any]:
+    record = {"type": type(exc).__name__, "message": str(exc)}
+    if isinstance(exc, LocalError):
+        record.update(exc.as_dict())
+    if isinstance(exc, WorkerInterrupted):
+        record["signal"] = exc.signum
+    return record
+
+
+class WorkerInterrupted(BaseException):
+    def __init__(self, signum: int):
+        self.signum = signum
+        super().__init__(f"worker interrupted by signal {signum}")
+
+
+def _interrupt(signum, frame):
+    raise WorkerInterrupted(signum)
+
+
+class RecordWriter:
+    def __init__(self, stream: TextIO):
+        self.stream = stream
+
+    def emit(self, kind: str, **fields: Any) -> None:
+        record = {"schema": WORKER_SCHEMA, "record": kind, **fields}
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+        try:
+            self.stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+            self.stream.flush()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
+               model_manifest_digest: str, hub_cache: Path, device: str, compute_type: str) -> int:
+    """Stream native objects and explicit outcomes; never overwrite an attempt."""
+    with output_path.open("x", encoding="utf-8") as stream:
+        writer = RecordWriter(stream)
+        writer.emit("start", engine="faster-whisper", representation="native-object-serialization",
+                    verbatim_response=False, model_manifest_digest=model_manifest_digest,
+                    requested_device=device, requested_compute_type=compute_type,
+                    decoding=DECODING, temperature_fallback=False)
+        stage = "preflight"
+        current = None
+        completed = 0
+        segment_count = 0
+        started = time.perf_counter()
+        load_started = None
+        inference_started = None
+        status = "complete"
+        error = None
+        try:
+            configure_offline(hub_cache)
+            if device not in ("cpu", "cuda") or not compute_type or compute_type in ("auto", "default"):
+                raise ValueError("worker requires an explicit device and compute type")
+            if not HEX_DIGEST.fullmatch(model_manifest_digest):
+                raise ValueError("model manifest digest must be SHA-256")
+            try:
+                check_manifest(model_path, read_json(model_path / MODEL_MANIFEST), model_manifest_digest)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc
+            request = WorkerRequest.from_dict(read_json(request_path))
+            if not request.audio_path.is_file():
+                raise ValueError("input audio does not exist")
+            writer.emit("request", audio_path=str(request.audio_path), language=request.language,
+                        chunks=[dataclasses.asdict(chunk) for chunk in request.chunks],
+                        decoding=request.decoding)
+            stage = "load"
+            load_started = time.perf_counter()
+            engine = load_engine()
+            model = engine.WhisperModel(str(model_path), device=device, compute_type=compute_type,
+                                        local_files_only=True, download_root=str(hub_cache))
+            load_seconds = time.perf_counter() - load_started
+            load_started = None
+            writer.emit("loaded", load_wall_seconds=load_seconds, versions=_versions(engine),
+                        device=model.model.device, compute_type=model.model.compute_type,
+                        model_manifest_digest=model_manifest_digest)
+            stage = "decode-audio"
+            decode_started = time.perf_counter()
+            sample_rate = model.feature_extractor.sampling_rate
+            audio = engine.decode_audio(str(request.audio_path), sampling_rate=sample_rate)
+            writer.emit("audio", sample_rate=sample_rate, samples=len(audio),
+                        decode_wall_seconds=time.perf_counter() - decode_started)
+            for index, chunk in enumerate(request.chunks):
+                current = {"index": index, "id": chunk.id}
+                segment_count = 0
+                stage = "infer"
+                inference_started = time.perf_counter()
+                first, last = round(chunk.input_start * sample_rate), round(chunk.input_end * sample_rate)
+                writer.emit("chunk-start", chunk=current, bounds=dataclasses.asdict(chunk),
+                            sample_start=first, sample_end=last, timing_origin="padded-input-relative")
+                if last > len(audio) or first >= last:
+                    raise ValueError("chunk input bounds exceed audio or contain no samples")
+                segments, info = model.transcribe(audio[first:last], language=request.language, **request.decoding)
+                writer.emit("chunk-info", chunk=current, native=serialize_native(info))
+                for segment in segments:
+                    writer.emit("segment", chunk=current, segment_index=segment_count,
+                                native=serialize_native(segment))
+                    segment_count += 1
+                infer_seconds = time.perf_counter() - inference_started
+                writer.emit("chunk-end", chunk=current, status="complete", segment_count=segment_count,
+                            result_kind="nonempty" if segment_count else "successful-empty",
+                            inference_wall_seconds=infer_seconds)
+                completed += 1
+                current = None
+                inference_started = None
+        except (KeyboardInterrupt, WorkerInterrupted) as exc:
+            status, error = "interrupted", _error(exc)
+        except Exception as exc:
+            status, error = "partial", _error(exc)
+        if load_started is not None:
+            writer.emit("load-failed", load_wall_seconds=time.perf_counter() - load_started, error=error)
+        if current is not None:
+            writer.emit("chunk-end", chunk=current, status=status, segment_count=segment_count,
+                        result_kind="partial" if segment_count else "none", error=error,
+                        inference_wall_seconds=time.perf_counter() - inference_started)
+        writer.emit("terminal", status=status, completed_chunks=completed, failing_chunk=current,
+                    stage=stage, error=error, wall_seconds=time.perf_counter() - started)
+        os.fsync(stream.fileno())
+    return {"complete": 0, "partial": 3, "interrupted": 130}[status]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Owned offline faster-whisper worker")
+    parser.add_argument("--request", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--model-manifest-digest", required=True)
+    parser.add_argument("--hub-cache", type=Path, required=True)
+    parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    parser.add_argument("--compute-type", required=True)
+    args = parser.parse_args(argv)
+    previous = {signum: signal.signal(signum, _interrupt) for signum in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        return run_worker(args.request, args.output, model_path=args.model,
+                          model_manifest_digest=args.model_manifest_digest,
+                          hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

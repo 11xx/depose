@@ -89,7 +89,8 @@ Friendly names in `$XDG_CONFIG_HOME/ai-transcribe/model-names.json` refer only
 to manifest digests. They never name a moving remote branch or tag. Resolve
 a friendly name when preparing a request and retain that digest throughout
 execution. `verify_model()` verifies the entire manifest and returns its path
-and digest; `preflight(profile, model_digest)` verifies the runtime and model
+and digest; transcription preflight accepts only the retained digest.
+`preflight(profile, model_digest)` verifies the runtime and model
 without downloading, importing faster-whisper, or probing a GPU. Typed
 `LocalError` instances expose `code`, `detail` and `recovery` (`engine-not-installed`
 or `model-not-verified`, naming the appropriate installation or model command).
@@ -98,3 +99,132 @@ returns nonzero if any selected manifest fails.
 
 XDG defaults are `~/.local/share`, `~/.cache` and `~/.config`. Management
 commands print JSON. No asset command dispatches a transcription request.
+
+## Worker requests and output
+
+`ai_transcribe.local.launch.launch_worker(request_path, output_path,
+profile=..., model_digest=..., compute_type=...)` runs an attempt inside the
+verified runtime. It validates the request, creates a fresh empty hub cache,
+sets offline hub flags and launches the owned interpreter with `-I -B`.
+The CUDA library search path contains only the owned NVIDIA wheel libraries.
+The cache is removed when the subprocess exits. Output paths must not exist;
+each attempt owns a separate JSONL file.
+
+Requests contain exactly these fields, with bounds in seconds of the prepared
+audio:
+
+```json
+{
+  "audio_path": "/path/to/prepared.wav",
+  "language": "auto",
+  "decoding": {
+    "vad_filter": false,
+    "temperature": 0.0,
+    "beam_size": 5,
+    "condition_on_previous_text": false,
+    "word_timestamps": true
+  },
+  "chunks": [
+    {
+      "id": "chunk-1",
+      "core_start": 0.0,
+      "core_end": 60.0,
+      "input_start": 0.0,
+      "input_end": 61.0
+    },
+    {
+      "id": "chunk-2",
+      "core_start": 60.0,
+      "core_end": 120.0,
+      "input_start": 59.0,
+      "input_end": 120.0
+    }
+  ]
+}
+```
+
+`language` accepts an engine language code, `auto` or null. Chunk IDs are
+unique; core intervals are ordered and do not overlap. Input intervals contain
+their cores and may overlap. All bounds must be finite. The decoding object
+must match the fixed options exactly. A scalar zero temperature gives
+faster-whisper one decoding temperature, disabling its temperature fallback;
+the engine's full effective options are also retained in its native chunk info.
+There is no engine VAD, text conditioning across windows or suppression of
+suspected hallucinations by this subsystem.
+
+The worker verifies the model manifest and tokenizer before importing the
+engine. It keeps one model instance across chunks, decodes the audio once to
+the model's sampling rate, then slices the padded input intervals. Sample
+bounds use `round(seconds * sample_rate)` and are recorded; intervals extending
+past the decoded audio fail instead of being silently clipped. The decoded
+audio remains in host memory for the attempt. Segments and words retain their
+native times relative to each padded input; a projector must lift times using
+`sample_start / sample_rate` as the actual inference offset and decide overlap
+ownership.
+
+Every JSONL record carries `schema: ai-transcribe-worker-output/1` and a
+`record` discriminator:
+
+- `start`: engine, requested device and compute type, model manifest digest,
+  fixed decoding, `temperature_fallback: false`,
+  `representation: native-object-serialization`, `verbatim_response: false`.
+- `request`: prepared audio path, effective language, chunk intervals and
+  decoding options.
+- `loaded`: observed CTranslate2 device and compute type, model manifest
+  digest, model load wall time, faster-whisper and CTranslate2 versions,
+  NVIDIA wheel versions and the CUDA runtime API version when available.
+  Unavailable versions are null. `load-failed` retains load timing and error.
+- `audio`: decoded sampling rate, sample count and decode wall time.
+- `chunk-start`: chunk ID/index, core and input bounds, sample bounds and
+  `timing_origin: padded-input-relative`.
+- `chunk-info`: the serialized native `TranscriptionInfo` in `native`.
+- `segment`: chunk ID/index, segment index and the complete native segment
+  in `native`, including words, tokens, avg log probability, no-speech
+  probability, compression ratio and temperature.
+- `chunk-end`: status (`complete`, `partial` or `interrupted`), segment count,
+  result kind (`nonempty`, `successful-empty`, `partial` or `none`), inference
+  wall time and error when present. Timing includes exhausting the generator.
+- `terminal`: status, completed chunk count, failing/interrupted chunk
+  ID/index or null, stage, error or null and total wall time.
+
+Native dataclass and named-tuple fields retain their names, values and text
+whitespace. JSON arrays represent native sequences; non-finite floats use
+`{"native_type":"float","value":"-inf"}` (or `inf` / `nan`) to keep
+standard JSON without dropping diagnostics. This is a serialization of engine
+objects, not a verbatim provider response.
+
+Each yielded segment is flushed immediately. A generator failure retains
+already yielded segments, ends that chunk as partial and attempts no later
+chunk. Successful silence produces a complete chunk with `successful-empty`.
+SIGINT and SIGTERM produce `interrupted`; a forced kill or process crash can
+leave no terminal record and must not be interpreted as success. The terminal
+record is flushed and fsynced. Worker exit codes are 0 for complete, 3 for
+partial and 130 for interruption. A caller-side interruption signals the
+child, waits up to ten seconds, then kills an unresponsive child.
+
+The standalone module accepts `--request`, `--output`, `--model`,
+`--model-manifest-digest`, `--hub-cache`, `--device` and `--compute-type`.
+The launcher supplies these arguments and the isolated environment. Its
+records are self-contained engine evidence; the evidence writer can wrap
+them without changing their format.
+
+## Opt-in hardware smoke test
+
+The default suite uses fake installers, fetchers and an engine module. An
+explicit smoke test runs only against already installed and verified assets;
+it performs no installation or model download. Use a short prepared audio
+file with at least the requested number of seconds:
+
+```bash
+AI_TRANSCRIBE_LOCAL_SMOKE=1 \
+AI_TRANSCRIBE_SMOKE_MODEL=<manifest-digest> \
+AI_TRANSCRIBE_SMOKE_AUDIO=/path/to/prepared.wav \
+AI_TRANSCRIBE_SMOKE_SECONDS=5 \
+AI_TRANSCRIBE_SMOKE_PROFILE=cuda \
+AI_TRANSCRIBE_SMOKE_COMPUTE_TYPE=float16 \
+uv run --offline pytest -q tests/test_local_worker.py::test_real_owned_worker_smoke
+```
+
+The profile defaults to CPU with INT8. CUDA defaults to FLOAT16 when its compute
+type is omitted. `AI_TRANSCRIBE_SMOKE_LANGUAGE` defaults to `auto`. These are
+smoke-test choices, not preset or benchmark defaults.
