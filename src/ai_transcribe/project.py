@@ -1,0 +1,207 @@
+"""Source-time projections over retained native worker evidence."""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
+                     OpaqueId, Producer, ProviderFailure, Reference, ReviewFlag, Selection, SpeechMap,
+                     TimingOrigin, TranscriptHeader, TranscriptWord, Utterance, Wire)
+from .stage_tools import invalid, json_object
+
+PRODUCER = Producer("ai-transcribe.projector", "1")
+
+
+@dataclass(frozen=True)
+class ReviewPolicy(Wire):
+    marker_phrases: tuple[str, ...] = ("thank you for watching", "thanks for watching", "please subscribe")
+    no_speech_threshold: float = 0.6
+    low_logprob_threshold: float = -1.0
+    repetition_min_repeats: int = 3
+    repetition_max_words: int = 8
+
+    def __post_init__(self):
+        if (not math.isfinite(self.no_speech_threshold) or not 0 <= self.no_speech_threshold <= 1
+                or not math.isfinite(self.low_logprob_threshold)
+                or type(self.repetition_min_repeats) is not int or self.repetition_min_repeats < 2
+                or type(self.repetition_max_words) is not int or self.repetition_max_words < 1
+                or any(not _tokens(phrase) for phrase in self.marker_phrases)):
+            raise ValueError("invalid review thresholds")
+
+
+@dataclass(frozen=True)
+class Projection:
+    header: TranscriptHeader
+    utterances: tuple[Utterance, ...]
+    coverage: tuple[Coverage, ...]
+    flags: tuple[ReviewFlag, ...]
+
+    @property
+    def records(self):
+        return (*self.utterances, *self.coverage, *self.flags)
+
+
+def read_worker_output(path: Path) -> tuple[dict, ...]:
+    """Read flushed records; a torn final record remains only in the raw artifact."""
+    body = path.read_bytes()
+    rows = []
+    for line in body.splitlines(keepends=True):
+        try:
+            row = json_object(line, "worker_output")
+        except ProviderFailure:
+            if not line.endswith(b"\n") and body.endswith(line):
+                break
+            raise
+        if row.get("schema") != "ai-transcribe-worker-output/1":
+            raise invalid("worker_output", "Unsupported worker output schema")
+        rows.append(row)
+    return tuple(rows)
+
+
+def _tokens(text):
+    return re.findall(r"\w+", text.casefold())
+
+
+def _number(value):
+    if isinstance(value, dict) and value.get("native_type") == "float":
+        return float(value["value"])
+    return float(value)
+
+
+def _loop(tokens, policy):
+    for width in range(1, policy.repetition_max_words + 1):
+        length = width * policy.repetition_min_repeats
+        for start in range(len(tokens) - length + 1):
+            if tokens[start:start + length] == tokens[start:start + width] * policy.repetition_min_repeats:
+                return True
+    return False
+
+
+def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
+            job_id: OpaqueId, references: tuple[Reference, ...],
+            review: ReviewPolicy | None = None) -> Projection:
+    review = review or ReviewPolicy()
+    if plan.segmentation_id != speech_map.id or speech_map.duration != plan.samples / plan.sample_rate:
+        raise invalid("projection", "Plan and map lineage or duration disagree")
+    chunks = {chunk.id: chunk for chunk in plan.chunks}
+    starts, ends = {}, {}
+    sample_rate = None
+    utterances, flags = [], []
+    by_chunk = {key: [] for key in chunks}
+
+    def source(seconds):
+        return plan.clock.offset + seconds * plan.sample_rate * plan.clock.rate
+
+    def flag(utterance, reason):
+        flags.append(ReviewFlag(OpaqueId.mint(IdKind.RECORD), utterance.id, PRODUCER, reason, references))
+
+    for row in rows:
+        kind = row["record"]
+        if kind == "audio":
+            sample_rate = row["sample_rate"]
+            if type(sample_rate) is not int or sample_rate <= 0:
+                raise invalid("worker_output", "Worker sampling rate must be positive")
+        if kind not in ("chunk-start", "chunk-end", "segment"):
+            continue
+        identifier = row["chunk"]["id"]
+        if identifier not in chunks:
+            raise invalid("worker_output", "Worker chunk is absent from the plan")
+        chunk = chunks[identifier]
+        if kind == "chunk-start":
+            if (sample_rate is None or identifier in starts or row["bounds"] != chunk.worker_chunk()
+                    or row["sample_start"] != round(chunk.input_start * sample_rate)
+                    or row["sample_end"] != round(chunk.input_end * sample_rate)):
+                raise invalid("worker_output", "Worker bounds must agree with recorded plan and sample clock")
+            starts[identifier] = row["sample_start"] / sample_rate
+            continue
+        if identifier not in starts or identifier in ends:
+            raise invalid("worker_output", "Worker records require an active chunk")
+        if kind == "chunk-end":
+            ends[identifier] = row
+            continue
+        native = row["native"]
+        offset = starts[identifier]
+        native_words = native.get("words") or []
+        words = []
+        for word in native_words:
+            start, end = offset + word["start"], offset + word["end"]
+            midpoint = (start + end) / 2
+            if chunk.core_start <= midpoint < chunk.core_end:
+                words.append(TranscriptWord(word["word"], source(start), source(end), TimingOrigin.ENGINE))
+        if native_words and not words:
+            continue
+        if native_words:
+            start, end = min(w.start for w in words), max(w.end for w in words)
+            text = native["text"] if len(words) == len(native_words) else "".join(w.text for w in words)
+            origin = TimingOrigin.ENGINE
+        elif native.get("start") is not None and native.get("end") is not None:
+            start, end = source(offset + native["start"]), source(offset + native["end"])
+            text, origin = native["text"], TimingOrigin.ENGINE
+        else:
+            start, end = source(chunk.core_start), source(chunk.core_end)
+            text, origin = native["text"], TimingOrigin.CHUNK_ONLY
+        regions = tuple(region for region in speech_map.regions
+                        if source(region.start) <= end and source(region.end) > start)
+        labels = tuple(dict.fromkeys(label for region in regions for label in region.labels))
+        utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
+                              references, tuple(r.id for r in regions), tuple(words), labels)
+        utterances.append(utterance)
+        by_chunk[identifier].append(utterance)
+        if not native_words and (start < source(chunk.core_start) or end > source(chunk.core_end)):
+            flag(utterance, "unresolved-overlap: segment-only timing cannot establish word ownership")
+        tokens = _tokens(text)
+        if tokens in [_tokens(phrase) for phrase in review.marker_phrases]:
+            flag(utterance, "marker-phrase: whole utterance matches a configured marker")
+        if (native.get("no_speech_prob") is not None and native.get("avg_logprob") is not None
+                and _number(native["no_speech_prob"]) > review.no_speech_threshold
+                and _number(native["avg_logprob"]) < review.low_logprob_threshold):
+            flag(utterance, "no-speech-low-logprob: both configured thresholds exceeded")
+        if _loop(tokens, review):
+            flag(utterance, "repetition-loop: contiguous token sequence meets configured thresholds")
+
+    coverage = []
+
+    def cover(start, end, state, reason):
+        if end > start:
+            coverage.append(Coverage(OpaqueId.mint(IdKind.RECORD), start, end, state, references, reason))
+
+    for region in speech_map.regions:
+        if region.selection is not Selection.SELECTED:
+            state = (CoverageState.NOT_SELECTED if region.selection is Selection.NOT_SELECTED
+                     and region.classification is Classification.NON_SPEECH else CoverageState.CLASSIFICATION_UNKNOWN)
+            cover(source(region.start), source(region.end), state, region.selection_reason)
+            continue
+        region_chunks = [chunk for chunk in plan.chunks if chunk.region_id == region.id]
+        cursor = region.start
+        for chunk in region_chunks:
+            if chunk.core_start != cursor or chunk.core_end > region.end:
+                raise invalid("projection", "Selected chunk cores must partition their map region")
+            cursor = chunk.core_end
+            start, end = source(chunk.core_start), source(chunk.core_end)
+            outcome = ends.get(chunk.id)
+            if chunk.id not in starts:
+                state, reason = CoverageState.NOT_ATTEMPTED, "worker did not start this core"
+            elif not outcome or outcome["status"] != "complete":
+                state, reason = CoverageState.FAILED, "core inference incomplete; yielded text retained"
+            elif not by_chunk[chunk.id]:
+                state, reason = CoverageState.TRANSCRIBED_EMPTY, "completed core has no owned text"
+            elif region.classification in (Classification.UNKNOWN, Classification.UNCLASSIFIED):
+                state, reason = CoverageState.CLASSIFICATION_UNKNOWN, "text retained; speech classification unresolved"
+            else:
+                position = start
+                for utterance in sorted(by_chunk[chunk.id], key=lambda u: u.start):
+                    cover(position, min(end, utterance.start), CoverageState.TRANSCRIBED_EMPTY,
+                          "completed core emitted no text in this interval")
+                    position = max(position, min(end, utterance.end))
+                cover(position, end, CoverageState.TRANSCRIBED_EMPTY, "completed core emitted no text in this interval")
+                continue
+            cover(start, end, state, reason)
+        if cursor != region.end:
+            raise invalid("projection", "Selected region is missing executable cores")
+    header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), job_id, PRODUCER, references,
+                              speech_map.id, plan.id,
+                              {"review": review.to_dict(), "overlap_ownership": "word-midpoint-in-half-open-core",
+                               "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock"})
+    return Projection(header, tuple(utterances), tuple(coverage), tuple(flags))

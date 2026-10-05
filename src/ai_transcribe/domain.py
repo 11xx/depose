@@ -634,7 +634,8 @@ def _timing(start, end, origin):
     elif start is None or end is None:
         raise ValueError("timed text requires an interval")
     else:
-        _interval(start, end)
+        if not math.isfinite(start) or not math.isfinite(end) or end < start:
+            raise ValueError("invalid source-time interval")
 
 
 @dataclass(frozen=True)
@@ -672,7 +673,8 @@ class Coverage(Wire):
         if self.kind != "coverage":
             raise ValueError("expected coverage")
         require_kind(self.id, IdKind.RECORD)
-        _interval(self.start, self.end)
+        if not math.isfinite(self.start) or not math.isfinite(self.end) or self.end <= self.start:
+            raise ValueError("invalid source-time interval")
 
 
 @dataclass(frozen=True)

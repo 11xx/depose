@@ -299,6 +299,36 @@ construction. Invalid stage inputs raise typed problems with recovery operations
 
 ## Publication and closure
 
+`ai_transcribe.project.project(rows, plan, speech_map, job_id=..., references=...,
+review=ReviewPolicy(...))` builds a transcript projection from native worker
+records. Word midpoint ownership uses half-open core intervals. Native word
+times are lifted through the worker's recorded sample offset and the reference
+clock exactly once. Source intervals permit negative timestamps and zero-width
+native word intervals. Segment-only text remains intact; crossing a core
+boundary receives an `unresolved-overlap` review flag. Missing segment timing
+uses core bounds with `chunk-only` origin. Utterances carry intersecting map
+regions and their attributed labels.
+
+Coverage and retained utterances account for the whole reference duration.
+Unselected classified non-speech is `not-selected`; unresolved selection is
+`classification-unknown`. Selected cores that never start are `not-attempted`;
+started incomplete cores are `failed`, alongside any yielded text. Complete
+cores without owned text are `transcribed-empty`. Complete unclassified cores
+with text retain `classification-unknown`; classified cores record intervals
+without emitted text as `transcribed-empty`. Coverage describes observations,
+not a guarantee of silence or transcript accuracy.
+
+`ReviewPolicy` records every threshold in the projection header. Marker phrases
+match whole utterances after case folding and punctuation/whitespace
+normalization. Defaults are “thank you for watching”, “thanks for watching” and
+“please subscribe”. The diagnostic flag requires no-speech probability above
+0.6 together with average log probability below -1.0. Contiguous token loops
+flag at least three repetitions of a phrase of up to eight words. Flags name
+the projector and their utterance; they never delete suspected text.
+`read_worker_output` accepts flushed JSONL records and ignores only a malformed,
+unterminated final record. The raw worker artifact retains those bytes, and
+absence of completion leaves the corresponding core incomplete.
+
 `ai_transcribe.evidence.EvidenceWriter(directory, job_id=..., producer=...)`
 accepts bytes, chunk iterators, files, producer records and transcript projections.
 Use it as a context manager and call `finish()` to publish the manifest. File

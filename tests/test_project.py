@@ -1,0 +1,136 @@
+import pytest
+
+from ai_transcribe.domain import (ChunkPlan, Classification, CoverageState, EngineLimits,
+    IdKind, OpaqueId, PlanInterval, Producer, ProviderFailure, RegionLabel, SampleClock,
+    Selection, Sha256, SpeechMap, SpeechRegion, TimingOrigin)
+from ai_transcribe.project import ReviewPolicy, project, read_worker_output
+
+P = Producer("example", "1")
+
+
+def fixture(classifications=None, selections=None, clock=SampleClock(5, .01)):
+    classifications = classifications or [Classification.UNCLASSIFIED] * 2
+    selections = selections or [Selection.SELECTED] * len(classifications)
+    regions = tuple(SpeechRegion(OpaqueId.mint(IdKind.RECORD), i * 2, (i + 1) * 2,
+                                c, s, "example selection", (RegionLabel("music", P, .9),))
+                    for i, (c, s) in enumerate(zip(classifications, selections)))
+    speech_map = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), len(regions) * 2, P, (), regions)
+    chunks = tuple(PlanInterval(f"c{i}", r.id, r.start, r.end, max(0, r.start - 1),
+                               min(speech_map.duration, r.end + 1)) for i, r in enumerate(regions)
+                   if r.selection is Selection.SELECTED)
+    plan = ChunkPlan(OpaqueId.mint(IdKind.PLAN), speech_map.id, P, (), {}, EngineLimits(P),
+                     Sha256.of(b"example"), 100, len(regions) * 200, clock, chunks)
+    return plan, speech_map
+
+
+def start(chunk):
+    return {"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
+            "sample_start": round(chunk.input_start * 100), "sample_end": round(chunk.input_end * 100)}
+
+
+def segment(chunk, text=" Example", words=None, **diagnostics):
+    return {"record": "segment", "chunk": {"id": chunk.id},
+            "native": {"text": text, "start": .25, "end": .75, "words": words, **diagnostics}}
+
+
+def end(chunk, status="complete"):
+    return {"record": "chunk-end", "chunk": {"id": chunk.id}, "status": status}
+
+
+def projection(plan, speech_map, rows, **kwargs):
+    return project(({"record": "audio", "sample_rate": 100}, *rows), plan, speech_map,
+                   job_id=OpaqueId.mint(IdKind.JOB), references=(), **kwargs)
+
+
+def test_lift_once_and_boundary_midpoint_ownership():
+    plan, speech_map = fixture(clock=SampleClock(-2, .02))
+    a, b = plan.chunks
+    words_a = [{"word": " left", "start": 1.5, "end": 2.0},
+               {"word": " boundary", "start": 1.9, "end": 2.1}]
+    words_b = [{"word": " boundary", "start": .9, "end": 1.1},
+               {"word": " right", "start": 1.5, "end": 1.5}]
+    result = projection(plan, speech_map, [start(a), segment(a, words=words_a), end(a),
+                                         start(b), segment(b, words=words_b), end(b)])
+    assert [u.text for u in result.utterances] == [" left", " Example"]
+    assert [w.text for u in result.utterances for w in u.words] == [" left", " boundary", " right"]
+    assert result.utterances[1].words[0].start == pytest.approx(1.8)
+    assert result.utterances[1].words[1].start == result.utterances[1].words[1].end == 3
+    assert result.utterances[0].labels == speech_map.regions[0].labels
+
+
+def test_segment_only_overlap_is_retained_and_flagged():
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    row = segment(b, " repeated")
+    row["native"].update(start=0, end=2)
+    result = projection(plan, speech_map, [start(a), segment(a, " repeated"), end(a),
+                                         start(b), row, end(b)])
+    assert [u.text for u in result.utterances] == [" repeated", " repeated"]
+    assert any(f.reason.startswith("unresolved-overlap") for f in result.flags)
+
+
+def test_all_five_coverage_states_and_full_duration():
+    plan, speech_map = fixture([Classification.NON_SPEECH, Classification.UNKNOWN,
+        Classification.SPEECH, Classification.SPEECH, Classification.SPEECH],
+        [Selection.NOT_SELECTED, Selection.UNKNOWN, Selection.SELECTED,
+         Selection.SELECTED, Selection.SELECTED])
+    a, b, _ = plan.chunks
+    result = projection(plan, speech_map, [start(a), end(a), start(b), segment(b), end(b, "partial")])
+    assert [r.state for r in result.coverage] == [
+        CoverageState.NOT_SELECTED, CoverageState.CLASSIFICATION_UNKNOWN,
+        CoverageState.TRANSCRIBED_EMPTY, CoverageState.FAILED, CoverageState.NOT_ATTEMPTED]
+    assert [(r.start, r.end) for r in result.coverage] == [(5 + i * 2, 7 + i * 2) for i in range(5)]
+    assert len(result.utterances) == 1
+
+
+def test_completed_speech_gaps_and_negative_source_time():
+    plan, speech_map = fixture([Classification.SPEECH], clock=SampleClock(-2, .01))
+    a = plan.chunks[0]
+    result = projection(plan, speech_map, [start(a), segment(a), end(a)])
+    assert (result.utterances[0].start, result.utterances[0].end) == (-1.75, -1.25)
+    assert [(c.start, c.end) for c in result.coverage] == [(-2, -1.75), (-1.25, 0)]
+
+
+def test_flags_are_attributed_and_do_not_delete_text():
+    plan, speech_map = fixture()
+    a = plan.chunks[0]
+    texts = [" THANK you for watching! ", "Please subscribe to this example.", "again again again"]
+    result = projection(plan, speech_map, [start(a), *[segment(a, text, no_speech_prob=.9,
+        avg_logprob=-2) for text in texts], end(a)])
+    assert [u.text for u in result.utterances] == texts
+    reasons = [f.reason.split(":")[0] for f in result.flags]
+    assert reasons.count("marker-phrase") == 1
+    assert reasons.count("no-speech-low-logprob") == 3
+    assert reasons.count("repetition-loop") == 1
+    assert {f.utterance_id for f in result.flags} <= {u.id for u in result.utterances}
+    assert result.header.options["review"] == ReviewPolicy().to_dict()
+
+
+def test_no_speech_needs_both_scores_and_marker_policy_is_configurable():
+    plan, speech_map = fixture()
+    a = plan.chunks[0]
+    result = projection(plan, speech_map, [start(a), segment(a, "custom", no_speech_prob=.9,
+        avg_logprob=-.5), end(a)], review=ReviewPolicy(marker_phrases=("custom",)))
+    assert len(result.flags) == 1 and result.flags[0].reason.startswith("marker-phrase")
+
+
+def test_untimed_engine_segment_has_explicit_chunk_origin():
+    plan, speech_map = fixture()
+    a = plan.chunks[0]
+    row = segment(a)
+    row["native"].update(start=None, end=None)
+    assert projection(plan, speech_map, [start(a), row, end(a)]).utterances[0].timing_origin is TimingOrigin.CHUNK_ONLY
+
+
+def test_worker_offset_must_match_plan():
+    plan, speech_map = fixture()
+    row = start(plan.chunks[0])
+    row["sample_start"] = 1
+    with pytest.raises(ProviderFailure):
+        projection(plan, speech_map, [row])
+
+
+def test_torn_final_record_does_not_claim_completion(tmp_path):
+    path = tmp_path / "worker.jsonl"
+    path.write_bytes(b'{"schema":"ai-transcribe-worker-output/1","record":"start"}\n{"record":')
+    assert len(read_worker_output(path)) == 1
