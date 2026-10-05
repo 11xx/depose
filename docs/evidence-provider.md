@@ -36,6 +36,8 @@ to a producer and an utterance; it does not remove text.
 optional job ID, mutation receipt, status, handles, counts and typed problems.
 Bodies are opt-in through explicit reads of handles. A receipt identifies the
 mutation, job, operation key and request digest.
+Optional `data` carries operation metadata such as a provider page or route plan;
+it does not contain acquired media or transcript bodies.
 
 ## Route catalog
 
@@ -53,6 +55,66 @@ preset membership. `catalog_digest()` hashes its canonical JSON with SHA-256.
 Mapping and codec-set iteration order do not affect the digest; route metadata
 and preset candidate order do. Installed assets and credentials are separate
 observations and do not change catalog identity.
+
+## Provider listing
+
+```python
+from ai_transcribe.provider import ProviderBounds, ProviderPolicy, ProviderQuery, provider_list
+
+page = provider_list(
+    ProviderQuery(duration_seconds=600),
+    ProviderPolicy(price_max_age_days=30),
+    bounds=ProviderBounds(limit=20),
+)
+```
+
+Listing returns an `ai-transcribe-provider/1` envelope. Its `data` contains route
+metadata, the catalog and observation scope digests, the effective page limit,
+omitted counts before and after the page, and a continuation cursor. Envelope
+counts state total, returned, omitted and eligible routes. Limits are 1..100;
+each cursor binds the query, effective policy, catalog and observed route state.
+Asset, credential, price or policy changes refuse continuation with
+`scope-advanced`, naming `provider list` as recovery. Invalid cursors receive
+`invalid-request`. Restarting observes the current scope.
+
+Every route carries engine/model identity, native versus chunk-only segment
+timing, native versus unavailable word timing, declared languages, dated price
+evidence, the duration-based cost estimate and explicit `unqualified` status.
+Cloud language rosters are unknown (`null`); language hint cardinality follows
+the route's request contract. Local catalog language declarations are a
+non-exhaustive set; other imported manifests have unknown language support.
+Listing checks prepared audio input and requested timing, hint count, prompt,
+keyword and diarization support. It does not acquire or prepare media.
+
+Eligibility is independent of qualification. Each route reports separate checks
+for offline mode, engine installation, model verification, credential presence,
+input support, data policy and price. Cloud is allowed by default; offline mode,
+`allow_cloud=False` or an unmet `require_zdr` restriction disallows it. Costs are
+estimated from media duration and the catalog's comparable per-minute rate,
+including rates labelled as observed estimates. The default ceiling is 0.20
+USD per job. The caller supplies `price_max_age_days`; `as_of` defaults to the
+local calendar date. Evidence older than that limit, future-dated evidence and
+unknown rates yield `cost-unverifiable` with a null estimate. A verifiable
+estimate above the ceiling yields `cost-ceiling-exceeded`. Local provider
+charges are invariant at zero; hardware and electricity costs are not estimated.
+
+Listing reads and hashes owned runtime/model bytes without constructing HTTP
+clients, importing engines, probing hardware, loading weights or starting
+workers. It reports CPU and CUDA profiles separately and accepts only runtime
+locks matching the packaged profile. Friendly names `large-v3` and `turbo`
+resolve to retained manifest digests; their labels are supplier assignments,
+not a verification of model family. Other retained manifests are listed by
+digest. Local eligibility establishes asset availability, not GPU usability,
+memory sufficiency or worker startup; execution must check those separately.
+
+Credential presence uses environment values and private plain authinfo/netrc
+files, returning no secrets or credential paths. Key commands, encrypted files
+and secret-service lookups are not executed. Unresolved configured commands,
+encrypted files and unreadable files yield `credential-unchecked`; absent
+locally observable keys yield `credential-absent`. A caller that has checked its
+credential store locally may supply `credentials={"openai": True}` (or the
+OpenRouter equivalent); this is a presence observation, not dispatch authority.
+The CLI's full credential resolver remains separate.
 
 ## Status and recovery
 

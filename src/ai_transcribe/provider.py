@@ -1,0 +1,298 @@
+"""Read-only route observations and eligibility without provider dispatch."""
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+from dataclasses import dataclass, replace
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from typing import Literal, Mapping
+
+from . import catalog
+from .auth import AuthError, PROVIDERS, _default_authinfo_paths, _find_password, _read_authinfo
+from .domain import (
+    ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope,
+    Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, json_bytes,
+)
+from .local.assets import LocalError, LocalPaths
+from .local.models import model_status, resolve_model
+from .local.runtime import load_lock, runtime_status
+
+
+@dataclass(frozen=True)
+class ProviderQuery(Wire):
+    duration_seconds: float
+    capability: str = "transcribe"
+    input_kind: str = "audio"
+    timing: Literal["any", "segment", "word"] = "any"
+    languages: tuple[str, ...] = ()
+    prompt: bool = False
+    keywords: bool = False
+    diarization: bool = False
+
+    def __post_init__(self):
+        if not math.isfinite(self.duration_seconds) or self.duration_seconds < 0:
+            raise ValueError("duration must be finite and nonnegative")
+        if self.timing not in ("any", "segment", "word"):
+            raise ValueError("unsupported timing detail")
+
+
+@dataclass(frozen=True)
+class ProviderPolicy:
+    price_max_age_days: int
+    max_cost_usd: float = 0.20
+    offline: bool = False
+    allow_cloud: bool = True
+    require_zdr: bool = False
+    as_of: str | None = None
+    paths: LocalPaths | None = None
+    credentials: Mapping[str, bool] | None = None
+    authinfo_path: Path | None = None
+
+    def __post_init__(self):
+        if type(self.price_max_age_days) is not int or self.price_max_age_days < 0:
+            raise ValueError("price age must be a nonnegative number of days")
+        if not math.isfinite(self.max_cost_usd) or self.max_cost_usd < 0:
+            raise ValueError("cost ceiling must be finite and nonnegative")
+        if self.as_of is not None:
+            date.fromisoformat(self.as_of)
+        if self.credentials is not None and any(type(value) is not bool for value in self.credentials.values()):
+            raise ValueError("credential observations must be booleans")
+
+    def scope(self) -> dict:
+        return {"price_max_age_days": self.price_max_age_days, "max_cost_usd": self.max_cost_usd,
+                "offline": self.offline, "allow_cloud": self.allow_cloud, "require_zdr": self.require_zdr,
+                "as_of": self.as_of or date.today().isoformat()}
+
+
+@dataclass(frozen=True)
+class ProviderBounds(Wire):
+    limit: int = 20
+    cursor: str | None = None
+
+    def __post_init__(self):
+        if type(self.limit) is not int or not 1 <= self.limit <= 100:
+            raise ValueError("page limit must be in 1..100")
+
+
+@dataclass(frozen=True)
+class EligibilityCheck(Wire):
+    dimension: str
+    passed: bool
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class RouteObservation(Wire):
+    id: str
+    backend: str
+    engine: str
+    model: str
+    profile: str | None
+    model_digest: str | None
+    model_repo: str | None
+    model_revision: str | None
+    runtime_digest: str | None
+    segment_timing: str
+    word_timing: str
+    languages: tuple[str, ...] | None
+    qualification: Literal["unqualified"]
+    price_evidence: dict
+    cost: CostEstimate
+    checks: tuple[EligibilityCheck, ...]
+
+    @property
+    def eligible(self) -> bool:
+        return all(check.passed for check in self.checks)
+
+    @property
+    def reasons(self) -> tuple[str, ...]:
+        return tuple(check.reason for check in self.checks if not check.passed)
+
+
+def _check(dimension: str, passed: bool, reason: str) -> EligibilityCheck:
+    return EligibilityCheck(dimension, passed, None if passed else reason)
+
+
+def _credentials(policy: ProviderPolicy) -> dict[str, str]:
+    if policy.credentials is not None:
+        return {backend: "present" if policy.credentials.get(backend, False) else "absent" for backend in PROVIDERS}
+    result = {}
+    for backend, config in PROVIDERS.items():
+        if any(os.environ.get(name, "").strip() for name in config.env_names):
+            result[backend] = "present"
+            continue
+        state = "unchecked" if os.environ.get(config.command_env_name) else "absent"
+        paths = [policy.authinfo_path] if policy.authinfo_path else _default_authinfo_paths()
+        for path in paths:
+            try:
+                if not path.exists():
+                    continue
+                if path.suffix == ".gpg":
+                    state = "unchecked"
+                    continue
+                if _find_password(_read_authinfo(path), config.authinfo_machines):
+                    state = "present"
+                    break
+            except (AuthError, OSError, UnicodeError):
+                state = "unchecked"
+        result[backend] = state
+    return result
+
+
+def _price(rate: float | None, description: str, local: bool, query: ProviderQuery,
+           policy: ProviderPolicy, snapshot: dict, snapshot_digest: Sha256) -> tuple[dict, CostEstimate, EligibilityCheck]:
+    observed = snapshot["date"]
+    try:
+        age = (date.fromisoformat(policy.scope()["as_of"]) - date.fromisoformat(observed)).days
+        fresh = 0 <= age <= policy.price_max_age_days
+    except (ValueError, TypeError):
+        fresh = False
+    known = rate is not None and math.isfinite(rate) and rate >= 0
+    verifiable = known and (local or fresh)
+    amount = Decimal(str(rate)) * Decimal(str(query.duration_seconds)) / 60 if verifiable else None
+    estimate = float(amount) if amount is not None else None
+    if estimate is not None and not math.isfinite(estimate):
+        estimate, verifiable = None, False
+    cost = CostEstimate(query.duration_seconds, rate if verifiable else None, estimate, policy.max_cost_usd)
+    evidence = {"observed_on": observed, "catalog_sha256": str(snapshot_digest), "description": description,
+                "usd_per_minute": rate, "freshness": "invariant" if local else
+                ("unknown" if not known else "fresh" if fresh else "stale")}
+    within = verifiable and amount <= Decimal(str(policy.max_cost_usd))
+    reason = "cost-ceiling-exceeded" if verifiable else "cost-unverifiable"
+    return evidence, cost, _check("price", within, reason)
+
+
+def _cloud_routes(query, policy, snapshot, snapshot_digest):
+    credentials = _credentials(policy)
+    routes = []
+    for row in catalog.cloud_candidates():
+        capabilities = row.capabilities
+        segment = "native" if capabilities.timestamps or capabilities.diarization else "chunk-only"
+        word = "native" if capabilities.timestamps else "unavailable"
+        supported = (query.capability == "transcribe" and query.input_kind == "audio"
+                     and (query.timing != "segment" or segment == "native")
+                     and (query.timing != "word" or word == "native")
+                     and (not query.prompt or capabilities.prompt)
+                     and (not query.keywords or capabilities.keywords)
+                     and (not query.diarization or capabilities.diarization)
+                     and (capabilities.language_hints is None or len(query.languages) <= capabilities.language_hints))
+        rate = float(Decimal(str(row.usd_per_1000min)) / 1000) if row.usd_per_1000min is not None else None
+        evidence, cost, price = _price(rate, row.price, False, query, policy, snapshot, snapshot_digest)
+        checks = (
+            _check("offline", not policy.offline, "offline-mode"),
+            _check("installation", True, "engine-not-installed"),
+            _check("verification", True, "model-not-verified"),
+            _check("credentials", credentials[row.backend] == "present",
+                   "credential-unchecked" if credentials[row.backend] == "unchecked" else "credential-absent"),
+            _check("input", supported, "input-unsupported"),
+            _check("data-policy", policy.allow_cloud and (not policy.require_zdr or row.zdr is True), "data-policy-denied"),
+            price,
+        )
+        routes.append(RouteObservation(f"{row.backend}:{row.model}", row.backend, row.backend, row.model,
+                                       None, None, None, None, None, segment, word, None, "unqualified", evidence, cost, checks))
+    return routes
+
+
+def _local_routes(query, policy, snapshot, snapshot_digest):
+    paths = policy.paths or LocalPaths()
+    runtimes = runtime_status(paths)
+    models = {row["manifest_digest"]: row for row in model_status(paths)}
+    selectors = []
+    assigned = set()
+    for candidate in catalog.LOCAL_CANDIDATES:
+        try:
+            model_digest = resolve_model(candidate.model, paths)
+            assigned.add(model_digest)
+        except LocalError:
+            model_digest = None
+        selectors.append((candidate.model, candidate.languages, model_digest))
+    selectors.extend((key, None, key) for key in sorted(models.keys() - assigned))
+    routes = []
+    for model, languages, model_digest in selectors:
+        verified = models.get(model_digest, {}).get("verified", False)
+        manifest = models[model_digest]["manifest"] if verified else {}
+        for profile in ("cuda", "cpu"):
+            _, lock_digest, _ = load_lock(profile)
+            runtime = next((row["record"] for row in runtimes if row["verified"]
+                            and row["record"]["lock_digest"] == lock_digest), None)
+            evidence, cost, price = _price(0.0, "Local execution: no provider charge", True,
+                                          query, policy, snapshot, snapshot_digest)
+            supported = (query.capability == "transcribe" and query.input_kind == "audio"
+                         and not query.prompt and not query.keywords and not query.diarization
+                         and len(query.languages) <= 1
+                         and (not query.languages or languages is not None and all(code in languages for code in query.languages)))
+            checks = (
+                _check("offline", True, "offline-mode"),
+                _check("installation", runtime is not None, "engine-not-installed"),
+                _check("verification", verified, "model-not-verified"),
+                _check("credentials", True, "credential-absent"),
+                _check("input", supported, "input-unsupported"),
+                _check("data-policy", True, "data-policy-denied"),
+                price,
+            )
+            routes.append(RouteObservation(f"local:faster-whisper:{profile}:{model}", "local", "faster-whisper", model,
+                                           profile, model_digest, manifest.get("repo"), manifest.get("revision"),
+                                           runtime["identity_digest"] if runtime else None,
+                                           "native", "native", languages, "unqualified", evidence, cost, checks))
+    return routes
+
+
+def _observe(query: ProviderQuery, policy: ProviderPolicy):
+    policy = replace(policy, as_of=policy.scope()["as_of"])
+    snapshot = catalog.catalog_snapshot()
+    snapshot_digest = Sha256.of(json_bytes(snapshot))
+    routes = (*_local_routes(query, policy, snapshot, snapshot_digest),
+              *_cloud_routes(query, policy, snapshot, snapshot_digest))
+    scope = Sha256.of(json_bytes({"query": query.to_dict(), "policy": policy.scope(),
+                                 "catalog_sha256": str(snapshot_digest),
+                                 "routes": [route.to_dict() for route in routes]}))
+    return routes, snapshot_digest, scope
+
+
+def _cursor(scope: Sha256, offset: int) -> str:
+    return base64.urlsafe_b64encode(json_bytes({"scope_sha256": str(scope), "offset": offset})).decode("ascii")
+
+
+def _failure(code: ErrorCode, message: str, **arguments) -> ProviderEnvelope:
+    return ProviderEnvelope("provider list", status=Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.STALE
+                            if code is ErrorCode.SCOPE_ADVANCED else ContextCurrency.UNKNOWN),
+                            problems=(Problem(code, message, None, (Recovery("provider list", arguments),)),))
+
+
+def provider_list(query: ProviderQuery, policy: ProviderPolicy, *, bounds: ProviderBounds) -> ProviderEnvelope:
+    """Observe local assets and credential presence; never construct a provider client."""
+    routes, snapshot_digest, scope = _observe(query, policy)
+    offset = 0
+    if bounds.cursor is not None:
+        try:
+            if len(bounds.cursor) > 512:
+                raise ValueError("cursor too long")
+            value = json.loads(base64.b64decode(bounds.cursor, altchars=b"-_", validate=True))
+            if not isinstance(value, dict) or set(value) != {"scope_sha256", "offset"}:
+                raise ValueError("invalid cursor fields")
+            Sha256.parse(value["scope_sha256"])
+            offset = value["offset"]
+            if type(offset) is not int or offset <= 0:
+                raise ValueError("invalid cursor offset")
+        except (ValueError, TypeError, UnicodeError):
+            return _failure(ErrorCode.INVALID_REQUEST, "Invalid provider cursor", operation="provider list")
+        if value["scope_sha256"] != str(scope):
+            return _failure(ErrorCode.SCOPE_ADVANCED, "Provider scope changed; restart listing", scope_sha256=str(scope))
+        if offset > len(routes):
+            return _failure(ErrorCode.INVALID_REQUEST, "Invalid provider cursor offset", operation="provider list")
+    end = min(offset + bounds.limit, len(routes))
+    page = routes[offset:end]
+    return ProviderEnvelope(
+        "provider list", status=Status(Processing.SUCCEEDED, ResultKind.NONEMPTY if page else ResultKind.SUCCESSFUL_EMPTY,
+                                       ReferenceIntegrity.UNKNOWN, ContextCurrency.CURRENT),
+        counts={"total": len(routes), "returned": len(page), "omitted": len(routes) - len(page),
+                "eligible": sum(route.eligible for route in routes)},
+        data={"bounds": {"limit": bounds.limit}, "catalog_sha256": str(snapshot_digest), "scope_sha256": str(scope),
+              "offset": offset, "omitted_before": offset, "omitted_after": len(routes) - end,
+              "routes": [{**route.to_dict(), "eligible": route.eligible, "reasons": list(route.reasons)} for route in page],
+              "next_cursor": _cursor(scope, end) if end < len(routes) else None},
+    )

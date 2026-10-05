@@ -5,6 +5,14 @@ and model files. Asset management is separate from the cloud transcription
 command and its presets. Status, verification and preflight require no network
 and do not import an engine or load a model.
 
+`ai_transcribe.provider.provider_list` uses those observations for local route
+eligibility. CPU and CUDA runtime identities and model manifest digests are
+reported separately from hardware readiness. Catalog names `large-v3` and
+`turbo` refer to locally assigned friendly names; unnamed manifests can be
+selected by digest. Listing verifies bytes but does not probe a GPU or start a
+worker. Installation, verification and actual execution readiness remain
+separate checks.
+
 ```bash
 ai-transcribe local install faster-whisper --profile cuda
 ai-transcribe local install faster-whisper --profile cpu

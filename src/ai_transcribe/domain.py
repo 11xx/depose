@@ -257,6 +257,7 @@ class ErrorCode(str, Enum):
     DISPATCH_INDETERMINATE = "dispatch-indeterminate"
     PUBLICATION_CONFLICT = "publication-conflict"
     STORAGE_FAILURE = "storage-failure"
+    SCOPE_ADVANCED = "scope-advanced"
 
 
 @dataclass(frozen=True)
@@ -297,6 +298,7 @@ class Problem(Wire):
             ErrorCode.DISPATCH_INDETERMINATE: ("job status",),
             ErrorCode.PUBLICATION_CONFLICT: ("bundle verify",),
             ErrorCode.STORAGE_FAILURE: ("store open",),
+            ErrorCode.SCOPE_ADVANCED: ("provider list",),
         }
         args = dict(arguments or {})
         if code is ErrorCode.ROUTE_EXHAUSTED:
@@ -601,6 +603,7 @@ class ProviderEnvelope(Wire):
     counts: dict[str, int] | None = None
     problems: tuple[Problem, ...] = ()
     schema: Literal["ai-transcribe-provider/1"] = PROVIDER_SCHEMA
+    data: dict[str, Any] | None = None
 
     def __post_init__(self):
         if self.schema != PROVIDER_SCHEMA:
