@@ -303,6 +303,13 @@ def test_matrix_through_media_owned_launcher_and_fake_engine(tmp_path, owned, si
     assert len(list(output.glob("synthetic/run-*/worker.jsonl"))) == 4
     assert len(list(output.glob("synthetic/run-*/report.json"))) == 4
     assert "large-v3" in (output / "summary.md").read_text()
+    measured = copy.deepcopy(reports)
+    measured[0]["resources"]["vram"]["devices"] = {
+        "0": {"peak_bytes": 9 * 1024**2, "baseline_bytes": 7 * 1024**2, "total_bytes": 16 * 1024**2}}
+    bench.write_summary(output / "delta.md", measured)
+    table = (output / "delta.md").read_text()
+    assert "Peak VRAM above baseline MiB" in table
+    assert "GPU 0: 2.0" in table and "GPU 0: 9.0" not in table
     assert (output / "corpus.json").read_bytes() == path.read_bytes()
     with pytest.raises(FileExistsError):
         bench.run_matrix(corpus, settings, output, paths=paths, runner=FakeMedia(), sampler_factory=no_gpu_sampler)

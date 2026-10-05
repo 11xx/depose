@@ -279,8 +279,10 @@ Memory is sampled around worker execution, every 0.5 seconds by default.
 RSS is the sum of the benchmark process and its descendants' resident bytes
 from Linux `/proc`; it includes harness overhead and may double-count shared
 pages. VRAM uses `nvidia-smi` total memory used per GPU, retaining baseline,
-peak and capacity. It includes resident applications and is not an isolated
-worker allocation. Sampling can miss short peaks. Absent tools, unsupported
+peak and capacity. The summary reports peak minus baseline as
+`Peak VRAM above baseline MiB`. Concurrent application allocations or releases
+can affect this delta; it is not an isolated worker allocation. Sampling can
+miss short peaks. Absent tools, unsupported
 metrics and query failures have explicit unavailable reasons and absent peaks,
 never fabricated zeros. A failed query after successful samples retains the
 observed peak with status `partial`; it does not claim a complete observation.

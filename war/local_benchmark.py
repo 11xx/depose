@@ -203,7 +203,7 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
 
 def write_summary(path, reports):
     lines = ["# Local benchmark observations", "", "These measurements do not change catalog defaults.", "",
-             "| Recording | Language | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM MiB | Peak RSS MiB |",
+             "| Recording | Language | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM above baseline MiB | Peak RSS MiB |",
              "|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
     def cell(value):
         if value is None:
@@ -215,7 +215,8 @@ def write_summary(path, reports):
         scores, variant, wall = report["scores"], report["variant"], report["wall_seconds"]
         timing, controls = scores["timestamps"], scores["controls"]
         devices = report["resources"]["vram"]["devices"]
-        vram = ", ".join(f"GPU {index}: {device['peak_bytes'] / 1024**2:.1f}" for index, device in devices.items()) or None
+        vram = ", ".join(f"GPU {index}: {(device['peak_bytes'] - device['baseline_bytes']) / 1024**2:.1f}"
+                         for index, device in devices.items()) or None
         rss = report["resources"]["rss"]["peak_bytes"]
         status = report["status"]
         if status == "complete" and not report["identity_matches_request"]:
