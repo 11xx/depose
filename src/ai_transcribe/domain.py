@@ -588,6 +588,8 @@ class ChunkPlan(Wire):
 
 class TimingOrigin(str, Enum):
     ENGINE = "engine"
+    CLOUD_WORD = "native-cloud-word"
+    CLOUD_SEGMENT = "cloud-segment"
     ALIGNED = "aligned"
     INTERPOLATED = "interpolated"
     CHUNK_ONLY = "chunk-only"

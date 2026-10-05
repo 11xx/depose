@@ -121,9 +121,12 @@ language hint and has no prompt, keyword or diarization capability.
 
 `--timestamps chunk` accepts the route's available timing, including native
 local word times. `segment` and `word` require declared native timing and select
-capable local routes or OpenAI Whisper. They do not align text from another
-route. Rich projections retain the timing actually returned; responses without
-native intervals remain explicitly chunk-only. `--diarize` selects a declared
+capable local routes, OpenAI Whisper or individually qualified OpenRouter routes.
+They do not align text from another route. OpenRouter routes require a dated
+model/provider timing qualification; MAI-Transcribe-2 is chunk-only until a
+successful live qualification. Qualified responses that omit or contradict
+timing retain their text with a chunk-only reason in the evidence.
+Rich projections retain the timing actually accepted. `--diarize` selects a declared
 speaker-capable route, subject to price verification; an unverifiable price is
 a refusal. It cannot be combined with word timing.
 

@@ -378,6 +378,28 @@ with the catalog-verified language field. Its routes use the catalog's per-model
 encoding and upload cap: WAV for AssemblyAI and Meta, Ogg/Opus for the other
 routes. AssemblyAI's cap is 3.5 MiB. Native AAC is not sent to OpenRouter.
 
+Structured OpenRouter timing requires a `StructuredTimingQualification` on the
+individual catalog candidate. The record names requested model/provider,
+`verbose_json`, qualified `word` and/or `segment` granularities, observed reported
+model/provider, observation date, sanitized response fixture and its SHA-256.
+An aggregator feature flag cannot qualify a route. Qualification concerns timing,
+not transcription accuracy; the route's general accuracy status stays `unqualified`.
+Requests carry the recorded format and granularities, with the intended provider
+slug under `provider.options`. OpenRouter transcription does not enforce provider
+`order` or `only`, so the reported provider must match the qualification.
+Absent reported provider/model identity also degrades timing.
+
+The adapter validates every returned timing array as a whole: finite numeric
+times, non-negative ordered intervals inside the chunk input, monotonic starts
+and ends, transcript consistency after Unicode, case, whitespace and punctuation
+normalization, and agreement between words and their containing segments.
+Missing declared arrays or contradictions discard the chunk's native timing and
+retain its full text on the core interval. No words receive estimated times.
+Unqualified routes ignore unsolicited timing fields. A typed `TimingObservation`
+in each `cloud-request` records `accepted`, `degraded`, `unqualified` or
+`unavailable`, its basis, reason and requested/reported identities. Timing
+degradation completes the transcription without activating route fallback.
+
 OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
 for native timestamps; an explicit segment request asks for segment timing.
 Diarization-capable routes ask for diarized JSON. Plain routes ask for JSON.
@@ -404,7 +426,7 @@ The transport receives `HTTPRequest` and returns `HTTPResponse`.
 Response bodies are retained verbatim before interpretation, including 4xx and
 5xx errors. Retention is bounded at 4 MiB per request; the retained prefix and
 a declared gap describe a truncated or interrupted body. Redirects are not
-followed. Requested and reported models, usage, provider-reported cost, HTTP
+followed. Requested and reported models and providers, usage, provider-reported cost, HTTP
 status and dispatch identity are retained in `cloud-request` records. Failed
 JSON interpretation cannot remove the response artifact. Transport exceptions
 leave the child attempt indeterminate and prevent further automatic dispatch.
@@ -421,8 +443,11 @@ further dispatch; provider-reported charges can exceed the listed estimate.
 Actual cost sums provider reports across dispatched routes and stays unknown
 when any dispatched request has no report.
 
-Provider segment/word timestamps keep `engine` timing through the reference
-clock; responses without them use `chunk-only` timing. Empty output is a
+Qualified OpenRouter words use `native-cloud-word`; segment-only responses use
+`cloud-segment`. OpenAI direct timestamps keep `engine` timing. Each unit lifts
+through the plan's reference clock exactly once. Word midpoints belong to
+half-open cores; segment-only overlap is retained with an `unresolved-overlap`
+review flag. Responses without accepted native timing use `chunk-only`. Empty output is a
 successful-empty result and cannot activate fallback.
 
 ## Transcription summary

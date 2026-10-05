@@ -190,8 +190,8 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
     routes = []
     for row in catalog.cloud_candidates():
         capabilities = row.capabilities
-        segment = "native" if capabilities.timestamps or capabilities.diarization else "chunk-only"
-        word = "native" if capabilities.timestamps else "unavailable"
+        segment = "native" if row.supports_timing("segment") else "chunk-only"
+        word = "native" if row.supports_timing("word") else "unavailable"
         supported = (query.capability == "transcribe" and query.input_kind == "audio"
                      and (query.timing != "segment" or segment == "native")
                      and (query.timing != "word" or word == "native")

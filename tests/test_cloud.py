@@ -253,7 +253,7 @@ def test_upload_subdivision_retains_parent_intervals_and_projection_lineage(cont
     result = provide(replace(request, engine="openrouter", model=model), store=store, policy=policy,
                      runner=TransportTools(duration=4), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    assert len(calls) == 2 and result.counts["words"] == 2
+    assert len(calls) == 2 and result.counts["words"] == 0
     directory = Path(request.bundle_dir)
     plan_record = next(r for r in records(directory) if r.kind == "transport-plan")
     plan = plan_record.data["plan"]

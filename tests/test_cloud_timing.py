@@ -1,0 +1,205 @@
+import copy
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from ai_transcribe import catalog
+from ai_transcribe.catalog.presets import OPENROUTER_MAI_2, StructuredTimingQualification
+from ai_transcribe.cloud import HTTPResponse
+from ai_transcribe.cloud_timing import TimingObservation, normalize
+from ai_transcribe.domain import Processing, SampleClock, Sha256, TimingOrigin
+from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.provider import ProviderQuery, provide
+from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
+from test_media_stages import FakeTools
+from test_project import end, fixture, projection, start
+from test_provider_surface import context, records, summary
+
+FIXTURES = Path(__file__).parent / 'fixtures/cloud'
+
+
+def response(name):
+    return json.loads((FIXTURES / f'{name}.json').read_bytes())
+
+
+def qualified(granularities=('segment', 'word')):
+    name = 'word-timing' if 'word' in granularities else 'segments-only'
+    qualification = StructuredTimingQualification(
+        OPENROUTER_MAI_2.model, 'azure', 'verbose_json', granularities,
+        OPENROUTER_MAI_2.model, 'Azure', '2026-10-05', f'tests/fixtures/cloud/{name}.json',
+        str(Sha256.of((FIXTURES / f'{name}.json').read_bytes())))
+    return replace(OPENROUTER_MAI_2, structured_timing=qualification)
+
+
+def install_qualification(monkeypatch, granularities=('segment', 'word')):
+    candidate = qualified(granularities)
+    original = catalog.cloud_candidates
+    monkeypatch.setattr(catalog, 'cloud_candidates', lambda: tuple(
+        candidate if row.model == candidate.model and row.backend == candidate.backend else row
+        for row in original()))
+    return candidate
+
+
+@pytest.mark.parametrize('name,grains,origin,reason', [
+    ('word-timing', ('segment', 'word'), TimingOrigin.CLOUD_WORD, None),
+    ('segments-only', ('segment',), TimingOrigin.CLOUD_SEGMENT, None),
+    ('segments-only', ('segment', 'word'), TimingOrigin.CHUNK_ONLY, 'missing-or-invalid-words'),
+    ('missing-fields', ('segment', 'word'), TimingOrigin.CHUNK_ONLY, 'missing-or-invalid-words'),
+    ('out-of-range', ('segment', 'word'), TimingOrigin.CHUNK_ONLY, 'out-of-range-words'),
+    ('provider-substitution', ('segment', 'word'), TimingOrigin.CHUNK_ONLY, 'reported-provider-substitution'),
+])
+def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatch, name, grains, origin, reason):
+    request, policy, store = context
+    candidate = install_qualification(monkeypatch, grains)
+    request = replace(request, engine='openrouter', model=candidate.model, timing=grains[-1])
+    tools = FakeTools(duration=1)
+    tools.decode_offset = 4
+    body = (FIXTURES / f'{name}.json').read_bytes()
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body))
+        return HTTPResponse(200, body)
+    result = provide(request, store=store, policy=policy, runner=tools, http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls[0]['response_format'] == 'verbose_json'
+    assert calls[0]['timestamp_granularities'] == list(grains)
+    assert calls[0]['provider'] == {'options': {'azure': {}}}
+    directory = Path(request.bundle_dir)
+    record = next(row for row in records(directory) if row.kind == 'cloud-request')
+    timing = TimingObservation.from_dict(record.data['timing'])
+    assert timing.basis is origin and timing.reason == reason
+    assert timing.status == ('degraded' if reason else 'accepted')
+    assert timing.requested_provider == 'azure'
+    assert timing.reported_provider == response(name)['provider']
+    assert timing.requested_model == timing.reported_model == candidate.model
+    assert timing.qualification['fixture_sha256'] == candidate.structured_timing.fixture_sha256
+    assert (directory / record.data['response']['path']).read_bytes() == body
+    data = summary(directory)
+    assert data['projection']['timing_origins'] == [origin.value]
+    rows = [json.loads(line) for line in (directory / data['projection']['file']).read_bytes().splitlines()]
+    utterance = next(row for row in rows if row['kind'] == 'utterance')
+    assert utterance['text'] == 'Hello lake.'
+    assert utterance['start'] == (4 if reason else 4.1)
+    assert utterance['end'] == (5 if reason else 4.9)
+    assert len(utterance['words']) == (2 if origin is TimingOrigin.CLOUD_WORD else 0)
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize('change,reason', [
+    (lambda r: r['words'][0].update(start=-.1), 'out-of-range-words'),
+    (lambda r: r['words'][0].update(start=True), 'out-of-range-words'),
+    (lambda r: r['words'][0].update(end=float('nan')), 'out-of-range-words'),
+    (lambda r: r['words'][0].update(end=10**1000), 'out-of-range-words'),
+    (lambda r: r['words'].reverse(), 'nonmonotonic-words'),
+    (lambda r: r['words'][1].update(word='wrong'), 'inconsistent-words-text'),
+    (lambda r: r['segments'][0].update(text='wrong'), 'inconsistent-segments-text'),
+    (lambda r: r['segments'][0].update(start=.2), 'inconsistent-word-segment-timing'),
+    (lambda r: r.update(model='example/substitute'), 'reported-model-substitution'),
+    (lambda r: r.pop('provider'), 'missing-reported-provider'),
+    (lambda r: r.pop('model'), 'missing-reported-model'),
+    (lambda r: r.update(words={}), 'missing-or-invalid-words'),
+    (lambda r: r.update(segments={}), 'missing-or-invalid-segments'),
+])
+def test_contradictions_discard_all_timing_without_losing_text(change, reason):
+    plan, _ = fixture()
+    raw = copy.deepcopy(response('word-timing'))
+    change(raw)
+    native, timing = normalize(qualified(), raw, plan.chunks[0])
+    assert timing.status == 'degraded' and timing.reason == reason
+    assert native == [{'text':'Hello lake.', 'words':[], 'word_joiner':' '}]
+
+
+def test_qualified_word_midpoints_use_source_clock_and_overlap_ownership():
+    plan, speech_map = fixture(clock=SampleClock(-2, .02))
+    a, b = plan.chunks
+    rows = []
+    for chunk, offset in ((a, 0), (b, 1)):
+        raw = {'text':'left boundary right', 'model':OPENROUTER_MAI_2.model, 'provider':'Azure',
+               'words':[{'word':text, 'start':left-offset, 'end':right-offset} for text,left,right in
+                        [('left',1.5,1.9),('boundary',1.9,2.1),('right',2.4,2.6)]]}
+        native, timing = normalize(qualified(('word',)), raw, chunk)
+        assert timing.status == 'accepted'
+        rows.extend([start(chunk), *[{'record':'segment', 'chunk':{'id':chunk.id}, 'native':n} for n in native], end(chunk)])
+    result = projection(plan, speech_map, rows)
+    words = [word for utterance in result.utterances for word in utterance.words]
+    assert [word.text for word in words] == ['left', 'boundary', 'right']
+    assert [word.start for word in words] == pytest.approx([1, 1.8, 2.8])
+    assert all(word.timing_origin is TimingOrigin.CLOUD_WORD for word in words)
+
+
+def test_segment_only_cloud_overlap_is_retained_and_flagged():
+    plan, speech_map = fixture()
+    chunk = plan.chunks[1]
+    raw = {'text':'Hello lake.', 'model':OPENROUTER_MAI_2.model, 'provider':'Azure',
+           'segments':[{'text':'Hello lake.', 'start':0, 'end':2}]}
+    native, timing = normalize(qualified(('segment',)), raw, chunk)
+    result = projection(plan, speech_map, [start(chunk), {'record':'segment', 'chunk':{'id':chunk.id}, 'native':native[0]}, end(chunk)])
+    assert timing.status == 'accepted'
+    assert result.utterances[0].timing_origin is TimingOrigin.CLOUD_SEGMENT
+    assert result.utterances[0].start == 6
+    assert any(flag.reason.startswith('unresolved-overlap') for flag in result.flags)
+
+
+def test_aggregator_timestamp_flag_and_unqualified_fields_are_never_timing(context, monkeypatch):
+    request, policy, store = context
+    original = catalog.cloud_candidates
+    monkeypatch.setattr(catalog, 'cloud_candidates', lambda: tuple(replace(row,
+        capabilities=replace(row.capabilities, timestamps=True)) if row.backend == 'openrouter' else row
+        for row in original()))
+    explicit = PlanRequest(ProviderQuery(1, timing='word'), route=f'openrouter:{OPENROUTER_MAI_2.model}')
+    assert not RoutePlan.from_dict(resolve_plan(explicit, policy).data).routes
+    with pytest.raises(ValueError, match='cannot honor'):
+        replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model, timing='word')
+    request = replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model)
+    calls=[]
+    def transport(payload):
+        calls.append(json.loads(payload.body))
+        return HTTPResponse(200, (FIXTURES/'word-timing.json').read_bytes())
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert 'response_format' not in calls[0] and 'timestamp_granularities' not in calls[0]
+    assert summary(Path(request.bundle_dir))['projection']['timing_origins'] == ['chunk-only']
+
+
+def test_segment_qualification_does_not_advertise_words(context, monkeypatch):
+    request, policy, _ = context
+    candidate = install_qualification(monkeypatch, ('segment',))
+    for timing, eligible in (('word', False), ('segment', True)):
+        resolved = resolve_plan(PlanRequest(ProviderQuery(1, timing=timing), route=f'openrouter:{candidate.model}'), policy)
+        plan = RoutePlan.from_dict(resolved.data)
+        assert bool(plan.routes) is eligible
+    with pytest.raises(ValueError, match='cannot honor'):
+        replace(request, engine='openrouter', model=candidate.model, timing='word')
+    assert replace(request, engine='openrouter', model=candidate.model, timing='segment')
+
+
+def test_429_is_retained_typed_unavailability_with_one_dispatch(context, monkeypatch):
+    request, policy, store = context
+    candidate = install_qualification(monkeypatch)
+    request=replace(request, engine='openrouter', model=candidate.model, timing='word')
+    calls=[]
+    body=(FIXTURES/'rate-limited.json').read_bytes()
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, body)
+    result=provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.UNAVAILABLE and len(calls) == 1
+    directory=Path(request.bundle_dir)
+    record=next(row for row in records(directory) if row.kind == 'cloud-request')
+    timing=TimingObservation.from_dict(record.data['timing'])
+    assert timing.status == 'unavailable' and timing.reason == 'http-429'
+    assert (directory/record.data['response']['path']).read_bytes() == body
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize('changes', [
+    {'response_format':'json'}, {'granularities':('word','word')}, {'granularities':('speaker',)},
+    {'reported_provider':''}, {'fixture':'../response.json'}, {'fixture_sha256':'invalid'},
+])
+def test_qualification_requires_complete_catalog_coordinates(changes):
+    with pytest.raises(ValueError):
+        replace(qualified().structured_timing, **changes)
+    with pytest.raises(ValueError):
+        replace(qualified(), model='example/other-model')

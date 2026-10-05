@@ -155,8 +155,8 @@ def _validate_hints(request, engine, model):
         ("--language", bool(request.languages), (capabilities.language_hints is None or len(request.languages) <= capabilities.language_hints)
          if capabilities is not None else len(request.languages) <= 1),
         ("--diarize", request.diarization, capabilities is not None and capabilities.diarization),
-        ("--timestamps", request.timing != "any", engine == "faster-whisper" or capabilities is not None
-         and (capabilities.timestamps or request.timing == "segment" and request.diarization and capabilities.diarization)),
+        ("--timestamps", request.timing != "any", engine == "faster-whisper" or candidate is not None
+         and candidate.supports_timing(request.timing)),
     ) if enabled and not supported]
     if unsupported:
         raise ValueError(f"{engine}:{model} cannot honor {', '.join(unsupported)}")

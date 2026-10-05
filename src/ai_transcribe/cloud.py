@@ -10,6 +10,7 @@ from decimal import Decimal
 import httpx
 
 from . import catalog
+from .cloud_timing import normalize, observation
 from .auth import AuthError, resolve_api_key
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
                      PlanInterval, Problem, Processing, Producer, ProviderFailure,
@@ -209,6 +210,9 @@ class CloudEngine:
     def request(self, route, audio, extension, context):
         raise NotImplementedError
 
+    def native(self, candidate, raw, chunk, request_data):
+        return _native(raw, chunk)
+
     def infer(self, route, context, fallback_reason):
         from .stage_tools import json_object
 
@@ -294,6 +298,8 @@ class CloudEngine:
                     except ProviderFailure:
                         pass
                 if not 200 <= response.status < 300:
+                    if route.backend == "openrouter":
+                        request_data["timing"] = observation(candidate, raw or {}, reason=f"http-{response.status}").to_dict()
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
                     if response.status in (401, 403, 404, 429, 500, 502, 503, 504) and not any(
@@ -308,7 +314,7 @@ class CloudEngine:
                                       arguments={"route": route.id, "operation": "job status"}),))
                 try:
                     raw = raw if raw is not None else json_object(body, "response")
-                    native = _native(raw, chunk)
+                    native = self.native(candidate, raw, chunk, request_data)
                 except (ProviderFailure, TypeError, ValueError, KeyError) as exc:
                     problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(
                         ErrorCode.INVALID_REQUEST, "Cloud response is invalid", arguments={"route": route.id})
@@ -316,7 +322,9 @@ class CloudEngine:
                 rows.extend({"record": "segment", "chunk": {"id": chunk.id}, "native": n} for n in native)
                 return AttemptOutcome(Status(Processing.SUCCEEDED), (response_ref,))
 
-            request_data = {"requested_model": route.model, "estimated_cost_usd": request_estimate, "interval": chunk.to_dict(),
+            request_data = {"requested_model": route.model,
+                            "requested_provider": candidate.structured_timing.requested_provider if candidate.structured_timing else None,
+                            "estimated_cost_usd": request_estimate, "interval": chunk.to_dict(),
                             "payload_sha256": str(Sha256.of(request.body)), "request": request_ref.to_dict()}
             rows.append({"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
                 "sample_start": round(chunk.input_start * planned.plan.sample_rate),
@@ -333,7 +341,7 @@ class CloudEngine:
                 status = Processing.UNAVAILABLE if exc.problem.code is ErrorCode.AUTHORITY_MISSING else Processing.FAILED
                 problems.append(exc.problem)
             if raw is not None:
-                request_data.update(reported_model=raw.get("model"), usage=raw.get("usage"),
+                request_data.update(reported_model=raw.get("model"), reported_provider=raw.get("provider"), usage=raw.get("usage"),
                                     provider_reported_cost_usd=_reported_cost(raw), language=raw.get("language"))
             if sent:
                 actual = _reported_cost(raw) if raw is not None else None
@@ -374,6 +382,9 @@ class CloudEngine:
                 "started_at": started_at, "finished_at": time.time(),
                 "problem": unavailable.to_dict() if unavailable else None,
                 "requested_model": route.model, "reported_models": [r.get("reported_model") for r in requests],
+                "requested_providers": [r.get("requested_provider") for r in requests],
+                "reported_providers": [r.get("reported_provider") for r in requests],
+                "timing_observations": [r["timing"] for r in requests if "timing" in r],
                 "usage": [r.get("usage") for r in requests], "language": next((r.get("language") for r in requests if r.get("language")), None)}
         evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
             {"routing_policy": context.policy.policy_sources}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data))
@@ -390,9 +401,19 @@ class OpenAIEngine(CloudEngine):
 
 
 class OpenRouterEngine(CloudEngine):
+    def native(self, candidate, raw, chunk, request_data):
+        native, timing = normalize(candidate, raw, chunk)
+        request_data["timing"] = timing.to_dict()
+        return native
+
     def request(self, route, audio, extension, context):
         payload = {"model": route.model, "input_audio": {
             "data": base64.b64encode(audio).decode("ascii"), "format": extension}, "temperature": 0}
         if context.languages:
             payload["language"] = context.languages[0]
+        qualification = _candidate(route).structured_timing
+        if qualification:
+            payload.update(response_format=qualification.response_format,
+                           timestamp_granularities=list(qualification.granularities),
+                           provider={"options": {qualification.requested_provider: {}}})
         return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))

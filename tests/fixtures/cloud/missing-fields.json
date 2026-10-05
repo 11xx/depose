@@ -1,0 +1,5 @@
+{
+  "text": "Hello lake.",
+  "model": "microsoft/mai-transcribe-2",
+  "provider": "Azure"
+}

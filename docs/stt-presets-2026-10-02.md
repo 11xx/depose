@@ -68,6 +68,14 @@ language hint. Provider-specific prompt, keyword and diarization fields are
 not declared by these routes. Direct OpenAI GPT Transcribe uses `languages[]`
 and `keywords[]`; other direct routes accept only their declared fields.
 
+OpenRouter `verbose_json` requests require an individual model/provider timing
+qualification in the catalog, including observed identities, granularities,
+date and sanitized fixture digest. No OpenRouter route in this snapshot has
+such a qualification. Missing or invalid timing in a qualified response retains
+text with a chunk-only reason; unsolicited timing on an unqualified route also
+stays chunk-only. [Cloud execution](evidence-provider.md#cloud-execution) defines
+validation and projection rules.
+
 Native timing requirements can select verified local engines or OpenAI
 `whisper-1`. They do not create an accuracy-plus-alignment pipeline.
 Diarization requires a declared speaker-capable route and a verifiable price.

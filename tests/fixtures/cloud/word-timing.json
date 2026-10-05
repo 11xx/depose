@@ -1,0 +1,24 @@
+{
+  "text": "Hello lake.",
+  "model": "microsoft/mai-transcribe-2",
+  "provider": "Azure",
+  "words": [
+    {
+      "word": "Hello",
+      "start": 0.1,
+      "end": 0.4
+    },
+    {
+      "word": "lake.",
+      "start": 0.5,
+      "end": 0.9
+    }
+  ],
+  "segments": [
+    {
+      "text": "Hello lake.",
+      "start": 0.1,
+      "end": 0.9
+    }
+  ]
+}

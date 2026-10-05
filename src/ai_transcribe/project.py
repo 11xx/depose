@@ -135,16 +135,17 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             start, end = offset + word["start"], offset + word["end"]
             midpoint = (start + end) / 2
             if chunk.core_start <= midpoint < chunk.core_end:
-                words.append(TranscriptWord(word["word"], source(start), source(end), TimingOrigin.ENGINE))
+                words.append(TranscriptWord(word["word"], source(start), source(end),
+                                            TimingOrigin(native.get("word_timing_origin", "engine"))))
         if native_words and not words:
             continue
         if native_words:
             start, end = min(w.start for w in words), max(w.end for w in words)
             text = native["text"] if len(words) == len(native_words) else native.get("word_joiner", "").join(w.text for w in words)
-            origin = TimingOrigin.ENGINE
+            origin = words[0].timing_origin
         elif native.get("start") is not None and native.get("end") is not None:
             start, end = source(offset + native["start"]), source(offset + native["end"])
-            text, origin = native["text"], TimingOrigin.ENGINE
+            text, origin = native["text"], TimingOrigin(native.get("segment_timing_origin", "engine"))
         else:
             start, end = source(chunk.core_start), source(chunk.core_end)
             text, origin = native["text"], TimingOrigin.CHUNK_ONLY

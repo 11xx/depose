@@ -4,6 +4,10 @@ import re
 import textwrap
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from datetime import date
+from pathlib import PurePosixPath
+
+from ..domain import Sha256
 
 
 PRESET_SNAPSHOT_DATE = "2026-10-02"
@@ -92,6 +96,31 @@ OPENROUTER_ASSEMBLYAI_MEDIA_POLICY = replace(OPENROUTER_WAV_MEDIA_POLICY, max_ch
 
 
 @dataclass(frozen=True)
+class StructuredTimingQualification:
+    requested_model: str
+    requested_provider: str
+    response_format: str
+    granularities: tuple[str, ...]
+    reported_model: str
+    reported_provider: str
+    observed_on: str
+    fixture: str
+    fixture_sha256: str
+
+    def __post_init__(self):
+        date.fromisoformat(self.observed_on)
+        Sha256.parse(self.fixture_sha256)
+        path = PurePosixPath(self.fixture)
+        if (self.response_format != "verbose_json" or not self.granularities
+                or len(set(self.granularities)) != len(self.granularities)
+                or not set(self.granularities) <= {"word", "segment"}
+                or not all(isinstance(value, str) and value.strip() for value in
+                           (self.requested_model, self.requested_provider, self.reported_model, self.reported_provider))
+                or not self.fixture or path.is_absolute() or ".." in path.parts):
+            raise ValueError("invalid structured timing qualification")
+
+
+@dataclass(frozen=True)
 class ModelCandidate:
     backend: str
     model: str
@@ -120,6 +149,17 @@ class ModelCandidate:
     # (OpenAI direct). Workspaces with ZDR enforcement get HTTP 404 from
     # non-ZDR routes; the CLI then falls back to the next candidate.
     zdr: bool | None = None
+    structured_timing: StructuredTimingQualification | None = None
+
+    def __post_init__(self):
+        if self.structured_timing is not None and (
+                self.backend != "openrouter" or self.structured_timing.requested_model != self.model):
+            raise ValueError("structured timing qualification must name its OpenRouter model")
+
+    def supports_timing(self, detail: str) -> bool:
+        if self.backend == "openrouter":
+            return self.structured_timing is not None and detail in self.structured_timing.granularities
+        return self.capabilities.timestamps or detail == "segment" and self.capabilities.diarization
 
 
 @dataclass(frozen=True)

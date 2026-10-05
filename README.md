@@ -15,6 +15,13 @@ Provider jobs retain raw responses, stage records, projections and explicit
 coverage gaps. Markdown, subtitles, segment JSONL and model disagreement views
 are conversions with source digests and loss inventories.
 
+OpenAI direct `whisper-1` supplies native cloud word and segment timing.
+OpenRouter timing requires a per-model qualification with the requested and
+reported provider, format, granularities, date and response fixture. Unqualified
+routes, including MAI-Transcribe-2, remain chunk-only. Qualified responses with
+missing or inconsistent timing retain their text with a recorded chunk-only
+reason. See [cloud timing](docs/evidence-provider.md#cloud-execution).
+
 ## Install
 
 Python 3.11 or later, `yt-dlp`, `ffmpeg` and `ffprobe` are required. From a checkout:
