@@ -123,6 +123,10 @@ credential store locally may supply `credentials={"openai": True}` (or the
 OpenRouter equivalent); this is a presence observation, not dispatch authority.
 The CLI's full credential resolver remains separate.
 
+An invalid packaged runtime lock produces an unavailable envelope with
+`engine-not-installed`, field `runtime.lock`, and manual recovery to restore the
+packaged locks and requirements. Listing and planning preserve the same refusal.
+
 ## Route plans
 
 ```python

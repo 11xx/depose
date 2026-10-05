@@ -118,6 +118,24 @@ def test_worker_drift_refuses_listing_and_launch(policy, tmp_path, monkeypatch):
                       model_digest=model["manifest_digest"], compute_type="float16", paths=policy.paths)
 
 
+def test_invalid_packaged_lock_returns_typed_listing_and_plan(policy, tmp_path, monkeypatch):
+    import shutil
+    from ai_transcribe.local.runtime import LOCKS, runtime_status
+    from ai_transcribe.resolution import PlanRequest, resolve_plan
+    from ai_transcribe.domain import Processing
+
+    locks = tmp_path / "locks"
+    shutil.copytree(LOCKS, locks)
+    (locks / "faster-whisper-cpu.txt").write_text("invalid requirements")
+    monkeypatch.setattr("ai_transcribe.provider.runtime_status", lambda paths: runtime_status(paths, locks=locks))
+    for result in (provider_list(ProviderQuery(600), policy), resolve_plan(PlanRequest(ProviderQuery(600)), policy)):
+        assert result.status.processing is Processing.UNAVAILABLE
+        assert result.problems[0].code is ErrorCode.ENGINE_NOT_INSTALLED
+        assert result.problems[0].field == "runtime.lock"
+        assert result.problems[0].recovery[0].operation == "manual"
+        assert ProviderEnvelope.from_bytes(result.to_bytes()) == result
+
+
 def test_cloud_credentials_policy_and_input_checks_stay_independent(policy):
     denied = replace(policy, credentials={}, offline=True, allow_cloud=False)
     cloud = rows(denied, ProviderQuery(600, input_kind="image"))["openai:gpt-transcribe"]

@@ -6,7 +6,7 @@ from typing import Literal
 
 from . import catalog
 from .domain import (
-    ContextCurrency, ErrorCode, Problem, Processing, ProviderEnvelope, Recovery,
+    ContextCurrency, ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Recovery,
     ReferenceIntegrity, ResultKind, Sha256, Status, Wire,
 )
 from .settings import validate
@@ -91,7 +91,10 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
         if preset not in catalog.PRESETS:
             return _invalid("Unknown transcription preset", preset=preset)
         request = replace(request, preset=preset)
-    observations, snapshot_digest, scope = _observe(request.query, policy)
+    try:
+        observations, snapshot_digest, scope = _observe(request.query, policy)
+    except ProviderFailure as exc:
+        return ProviderEnvelope("plan resolve", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
     by_id = {route.id: route for route in observations}
     if request.route is not None:
         if request.route not in by_id:

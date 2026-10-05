@@ -15,7 +15,7 @@ from . import catalog
 from .auth import AuthError, PROVIDERS, _default_authinfo_paths, _find_password, _read_authinfo
 from .domain import (
     ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope,
-    Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, json_bytes,
+    ProviderFailure, Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, json_bytes,
 )
 from .settings import effective_policy
 from .local.assets import LocalError, LocalPaths
@@ -265,8 +265,13 @@ def _observe(query: ProviderQuery, policy: ProviderPolicy):
     policy = replace(policy, as_of=policy.scope()["as_of"])
     snapshot = catalog.catalog_snapshot()
     snapshot_digest = Sha256.of(json_bytes(snapshot))
-    routes = (*_local_routes(query, policy, snapshot, snapshot_digest),
-              *_cloud_routes(query, policy, snapshot, snapshot_digest))
+    try:
+        routes = (*_local_routes(query, policy, snapshot, snapshot_digest),
+                  *_cloud_routes(query, policy, snapshot, snapshot_digest))
+    except LocalError as exc:
+        raise ProviderFailure(Problem(ErrorCode.ENGINE_NOT_INSTALLED,
+            "Packaged runtime locks could not be verified", "runtime.lock",
+            (Recovery("manual", {"action": "Restore the packaged runtime locks and requirements."}),))) from exc
     scope = Sha256.of(json_bytes({"query": query.to_dict(), "policy": policy.scope(),
                                  "catalog_sha256": str(snapshot_digest),
                                  "routes": [route.to_dict() for route in routes]}))
@@ -287,7 +292,10 @@ def provider_list(query: ProviderQuery = ProviderQuery(0), policy: ProviderPolic
                   *, bounds: ProviderBounds = ProviderBounds()) -> ProviderEnvelope:
     """Observe local assets and credential presence; never construct a provider client."""
     policy = policy or ProviderPolicy()
-    routes, snapshot_digest, scope = _observe(query, policy)
+    try:
+        routes, snapshot_digest, scope = _observe(query, policy)
+    except ProviderFailure as exc:
+        return ProviderEnvelope("provider list", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
     offset = 0
     if bounds.cursor is not None:
         try:
