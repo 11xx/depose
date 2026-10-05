@@ -128,6 +128,20 @@ def test_undeclared_language_reaches_local_and_is_retained(context, tmp_path):
     assert all(a.route == "provider-pipeline" for a in store.job_status(result.job_id).attempts)
 
 
+def test_nonempty_bundle_refuses_before_acquisition_or_cloud(context):
+    request, policy, store = context
+    directory = Path(request.bundle_dir)
+    directory.mkdir()
+    (directory / "crash-remnant.bin").write_bytes(b"Example")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("work dispatched into nonempty bundle")
+
+    result = provide(request, store=store, policy=policy, runner=forbidden, http_transport=forbidden)
+    assert result.problems[0].code is ErrorCode.PUBLICATION_CONFLICT
+    assert list(directory.iterdir()) == [directory / "crash-remnant.bin"]
+
+
 def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
     request, policy, store = context
     model = install_assets(policy, tmp_path, profile="cpu")

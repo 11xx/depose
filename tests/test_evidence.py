@@ -80,6 +80,39 @@ def test_verbatim_record_bytes_and_identical_blob_reuse(tmp_path):
     assert verify_bundle(tmp_path / "bundle") == ()
 
 
+def test_writer_claim_refuses_concurrency_and_unpublished_remnants(tmp_path):
+    directory = tmp_path / "bundle"
+    with writer(directory) as output:
+        with pytest.raises(ProviderFailure) as error:
+            writer(directory)
+        assert error.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
+        output.add_bytes(b"Example", extension="bin", role="source")
+    before = sorted(directory.rglob("*"))
+    with pytest.raises(ProviderFailure) as error:
+        writer(directory)
+    assert error.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
+    assert before == sorted(directory.rglob("*"))
+
+
+def test_writer_claim_is_shared_across_processes(tmp_path):
+    directory = tmp_path / "bundle"
+    with writer(directory) as output:
+        script = '''
+from pathlib import Path
+import sys
+from ai_transcribe.domain import IdKind, OpaqueId, Producer, ProviderFailure
+from ai_transcribe.evidence import EvidenceWriter
+try:
+    EvidenceWriter(Path(sys.argv[1]), job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1"))
+except ProviderFailure as error:
+    print(error.problem.code.value)
+'''
+        result = subprocess.run([sys.executable, "-c", script, str(directory)], capture_output=True, text=True, check=True)
+        assert result.stdout.strip() == "publication-conflict"
+        output.finish()
+    assert verify_bundle(directory) == ()
+
+
 @pytest.mark.parametrize("folder", ["files", "records"])
 def test_conflicting_existing_file_is_refused_without_replacement(tmp_path, folder):
     with writer(tmp_path / "bundle") as output:

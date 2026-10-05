@@ -725,7 +725,10 @@ alphanumeric names. Files and directories are synchronized to disk. Temporary
 files are staged in the bundle's parent, outside the closure; a complete file is
 linked into place without replacement. Identical existing bytes can be reused.
 Conflicting bytes, symlinks or other member types cause a typed publication
-refusal. A bundle with an existing manifest refuses another writer.
+refusal. Opening a writer requires an empty bundle directory and holds an
+exclusive OS lock on that directory until close. Concurrent writers and
+unpublished crash remnants are refused before acquisition or provider dispatch.
+The lock creates no closure member and is released when the process exits.
 
 An artifact read or publication failure contributes a declared gap and no
 partial member. References may name a declared gap, whose absence is explicit.

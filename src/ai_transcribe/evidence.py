@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import fcntl
 import json
 import os
 import re
@@ -30,11 +31,11 @@ class EvidenceWriter:
         try:
             self._root = disk.child_directory(self._parent, self.directory.name)
             try:
-                os.stat("manifest.json", dir_fd=self._root, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise disk._conflict("manifest.json")
+                fcntl.flock(self._root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise disk._conflict("bundle") from exc
+            if os.listdir(self._root):
+                raise disk._conflict("bundle")
             for folder in ("files", "records", "projections"):
                 self._folders[folder] = disk.child_directory(self._root, folder)
         except BaseException:
