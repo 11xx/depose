@@ -1,6 +1,6 @@
 # Cloud catalog snapshot
 
-Snapshot date: 2026-10-02
+Snapshot date: 2026-10-05
 
 The cloud catalog retains dated route contracts, prices and observations.
 Provider jobs use verified local assets first unless a backend or exact model
@@ -31,6 +31,16 @@ An absent comparable rate produces `cost-unverifiable`. Timing is declared
 native only where the adapter implements it; plain routes project chunk
 intervals. These declarations do not certify transcription accuracy.
 
+The 2026-10-05 OpenRouter roster supplies aggregator prices. MAI-Transcribe-2's
+promotional $0.10/audio hour is about $1.666667/1000 minutes. Qwen3-ASR 0.6B,
+Whisper Large V3 Turbo and Nemotron 3.5 cost $0.00000333/audio second, or
+$0.1998/1000 minutes. OpenRouter AssemblyAI stays $7.50/1000 minutes;
+AssemblyAI's direct $0.21/hour is a separate tariff. Gemini's $2/$12 per million
+input/output tokens is distinct from its retained 2026-10-02 duration estimate.
+Each candidate retains its price observation date and sources independently of
+the catalog snapshot date. Promotions, provider choice and token usage can
+change the charge; every request retains reported billing separately.
+
 | Backend/model | USD/1000 min | Prompt | Keywords | Languages/request | Timing | Safe media |
 |---|---:|---|---|---|---|---|
 | `openai:gpt-4o-mini-transcribe-2025-12-15` | 3 | yes | no | 1 | chunk-only | m4a |
@@ -46,22 +56,22 @@ intervals. These declarations do not certify transcription accuracy.
 | `openrouter:google/gemini-3.5-transcribe` | 3 | no | no | 1 | chunk-only | ogg |
 | `openrouter:meta/muse-voice-transcribe-1.0` | 3 | no | no | 1 | chunk-only | wav |
 | `openrouter:microsoft/mai-transcribe-1.5` | 6 | no | no | 1 | chunk-only | ogg |
-| `openrouter:microsoft/mai-transcribe-2` | 1.67 | no | no | 1 | chunk-only | ogg |
+| `openrouter:microsoft/mai-transcribe-2` | 1.666667 | no | no | 1 | chunk-only | ogg |
 | `openrouter:mistralai/voxtral-mini-3b-2507` | 1 | no | no | 1 | chunk-only | ogg |
 | `openrouter:mistralai/voxtral-mini-transcribe` | 3 | no | no | 1 | chunk-only | ogg |
 | `openrouter:mistralai/voxtral-small-24b-2507-stt` | 3 | no | no | 1 | chunk-only | ogg |
-| `openrouter:nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b` | 0.2 | no | no | 1 | chunk-only | ogg |
+| `openrouter:nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b` | 0.1998 | no | no | 1 | chunk-only | ogg |
 | `openrouter:nvidia/parakeet-tdt-0.6b-v3` | 1.5 | no | no | 1 | chunk-only | ogg |
 | `openrouter:openai/gpt-4o-mini-transcribe` | 1.5 | no | no | 1 | chunk-only | ogg |
 | `openrouter:openai/gpt-4o-transcribe` | 3 | no | no | 1 | chunk-only | ogg |
 | `openrouter:openai/gpt-transcribe` | 4.5 | no | no | 1 | chunk-only | ogg |
 | `openrouter:openai/whisper-1` | 6 | no | no | 1 | chunk-only | ogg |
 | `openrouter:openai/whisper-large-v3` | 0.45 | no | no | 1 | chunk-only | ogg |
-| `openrouter:openai/whisper-large-v3-turbo` | 0.2 | no | no | 1 | chunk-only | ogg |
-| `openrouter:qwen/qwen3-asr-0.6b` | 0.2 | no | no | 1 | chunk-only | ogg |
+| `openrouter:openai/whisper-large-v3-turbo` | 0.1998 | no | no | 1 | chunk-only | ogg |
+| `openrouter:qwen/qwen3-asr-0.6b` | 0.1998 | no | no | 1 | chunk-only | ogg |
 | `openrouter:qwen/qwen3-asr-1.7b` | 0.45 | no | no | 1 | chunk-only | ogg |
 | `openrouter:qwen/qwen3-asr-flash-2026-02-10` | 2.1 | no | no | 1 | chunk-only | ogg |
-| `openrouter:x-ai/grok-stt-1.0` | 1.67 | no | no | 1 | chunk-only | ogg |
+| `openrouter:x-ai/grok-stt-1.0` | 1.666667 | no | no | 1 | chunk-only | ogg |
 
 OpenRouter payloads use `input_audio`, temperature zero and at most one
 language hint. Provider-specific prompt, keyword and diarization fields are
@@ -75,6 +85,23 @@ such a qualification. Missing or invalid timing in a qualified response retains
 text with a chunk-only reason; unsolicited timing on an unqualified route also
 stays chunk-only. [Cloud execution](evidence-provider.md#cloud-execution) defines
 validation and projection rules.
+
+## Timing qualification observations
+
+MAI-Transcribe-2 has a 2026-10-05 qualification refusal: one 5.319875-second clip
+generated locally with `espeak-ng` requested `verbose_json`, segment and word
+granularities and intended provider `azure`. HTTP 429 returned no timing or
+reported provider/model. The catalog references a sanitized response fixture
+and its digest; the route remains chunk-only. Estimated request cost was
+$0.0001477743; billed cost was not reported. The refusal was not retried.
+All successful structured adapter examples in the test suite are synthetic
+offline fixtures, not live qualifications.
+
+OpenAI direct `whisper-1` supplies native word and segment timing. OpenAI
+announced its API shutdown on 2026-08-26 for 2027-02-26. Whisper-1 roster entries
+retain the announcement and source; listing and resolution include a warning.
+OpenRouter availability follows its upstream providers, so an OpenAI service
+announcement does not establish an aggregator shutdown date.
 
 Native timing requirements can select verified local engines or OpenAI
 `whisper-1`. They do not create an accuracy-plus-alignment pipeline.
@@ -133,3 +160,7 @@ others, not word error rate; the AA index remains the accuracy source.
 - [OpenRouter ZDR endpoints](https://openrouter.ai/api/v1/endpoints/zdr)
 - [Artificial Analysis speech-to-text measurements](https://artificialanalysis.ai/speech-to-text)
 - [OpenAI transcription contracts](https://developers.openai.com/api/docs/guides/speech-to-text)
+- [OpenAI pricing](https://developers.openai.com/api/docs/pricing)
+- [OpenAI Whisper pricing](https://developers.openai.com/api/docs/models/whisper-1)
+- [OpenAI shutdown announcements](https://developers.openai.com/api/docs/deprecations)
+- [Microsoft MAI-Transcribe-2 pricing](https://microsoft.ai/models/mai-transcribe-2/)

@@ -1,0 +1,30 @@
+{
+  "http_status": 429,
+  "audio_seconds": 5.319875,
+  "estimated_cost_usd": 0.00014777430555555553,
+  "requested_model": "microsoft/mai-transcribe-2",
+  "requested_provider": "azure",
+  "response_format": "verbose_json",
+  "granularities": [
+    "segment",
+    "word"
+  ],
+  "observed_on": "2026-10-05",
+  "response": {
+    "error": {
+      "code": 429,
+      "message": "Provider refused the synthetic qualification request"
+    }
+  },
+  "provenance": "live-synthetic-speech",
+  "reported_cost_usd": null,
+  "input": {
+    "generator": "espeak-ng",
+    "voice": "en-us",
+    "words_per_minute": 155,
+    "codec": "opus",
+    "sample_rate": 16000,
+    "text": "The small blue boat crosses the quiet lake. Seven birds fly over the water.",
+    "sha256": "abc34f151bd4e64c88325cb4ea218104ba08b61e0ca690bacf87d0c1dea34a40"
+  }
+}

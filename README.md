@@ -21,6 +21,9 @@ reported provider, format, granularities, date and response fixture. Unqualified
 routes, including MAI-Transcribe-2, remain chunk-only. Qualified responses with
 missing or inconsistent timing retain their text with a recorded chunk-only
 reason. See [cloud timing](docs/evidence-provider.md#cloud-execution).
+The [dated cloud roster](docs/stt-presets-2026-10-05.md) records prices and
+qualification observations. Whisper-1 carries an announced OpenAI API shutdown
+date of 2027-02-26 in route-resolution warnings.
 
 ## Install
 

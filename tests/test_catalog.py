@@ -34,3 +34,32 @@ def test_snapshot_changes_for_route_metadata_and_preset_order(monkeypatch):
     monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
                        "balanced": replace(balanced, candidates=balanced.candidates[::-1])})
     assert catalog.catalog_digest() != before
+
+
+def test_dated_primary_price_evidence_and_failed_timing_attempt():
+    from pathlib import Path
+    import json
+
+    rows = {(row.backend, row.model): row for row in catalog.cloud_candidates()}
+    mai = rows['openrouter', 'microsoft/mai-transcribe-2']
+    assert mai.usd_per_1000min == 5 / 3
+    assert 'promotional' in mai.price
+    assert all(row.price_observed_on == '2026-10-05' and row.price_sources
+               for row in rows.values() if row.backend == 'openrouter')
+    for model in ('qwen/qwen3-asr-0.6b', 'openai/whisper-large-v3-turbo',
+                  'nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b'):
+        assert rows['openrouter', model].usd_per_1000min == .1998
+    assert rows['openrouter', 'assemblyai/universal-3-5-pro'].usd_per_1000min == 7.5
+    assert rows['openrouter', 'google/gemini-3.5-transcribe'].usd_per_1000min == 3
+    attempt = mai.timing_qualification_attempt
+    fixture = Path(__file__).parents[1] / attempt['fixture']
+    assert attempt['fixture_sha256'] == str(Sha256.of(fixture.read_bytes()))
+    raw = json.loads(fixture.read_bytes())
+    assert raw['provenance'] == 'live-synthetic-speech' and raw['http_status'] == 429
+    assert raw['estimated_cost_usd'] < .02 and raw['reported_cost_usd'] is None
+    assert attempt['reason'] == 'http-429' and attempt['reported_provider'] is None
+    assert mai.structured_timing is None and not mai.supports_timing('word')
+    assert all(row.structured_timing is None for row in rows.values() if row.backend == 'openrouter')
+    snapshot = catalog.catalog_snapshot()
+    assert snapshot['date'] == '2026-10-05'
+    assert next(row for row in snapshot['cloud'] if row['model'] == mai.model)['timing_qualification_attempt']['fixture_sha256'] == attempt['fixture_sha256']

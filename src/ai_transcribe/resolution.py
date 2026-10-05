@@ -132,6 +132,8 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
             activation = "local-unavailable" if policy.prefer == "local" else "cloud-route-unavailable"
         rationale = (f"Eligible {kind} candidate; prefer={policy.prefer}, fallback={policy.fallback}; "
                      f"sort={request.sort}, use_case={request.use_case}")
+        if route.warnings:
+            rationale += "; " + "; ".join(route.warnings)
         counts[kind] += 1
         ordered.append(PlannedRoute(route, activation, rationale))
     included = {entry.route.id for entry in ordered}

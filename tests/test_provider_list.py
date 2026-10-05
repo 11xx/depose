@@ -160,7 +160,7 @@ def test_cost_duration_ceiling_and_exact_boundary(policy):
     cloud = rows(policy)["openai:gpt-transcribe"]
     assert cloud["cost"]["estimated_usd"] == 0.045
     assert cloud["cost"]["ceiling_usd"] == 0.20
-    assert cloud["price_evidence"]["observed_on"] == "2026-10-02"
+    assert cloud["price_evidence"]["observed_on"] == "2026-10-05"
     assert "cost-ceiling-exceeded" in rows(policy, ProviderQuery(3600))[cloud["id"]]["reasons"]
     boundary = rows(replace(policy, max_cost_usd=0.045))[cloud["id"]]
     assert boundary["eligible"]
@@ -240,3 +240,16 @@ def test_bounds_refuse_unbounded_or_invalid_limits(limit):
 def test_invalid_duration_is_refused(duration):
     with pytest.raises(ValueError):
         ProviderQuery(duration)
+
+
+def test_catalog_date_cannot_refresh_a_stale_individual_price(policy, monkeypatch):
+    from ai_transcribe import catalog
+    original = catalog.cloud_candidates
+    monkeypatch.setattr(catalog, 'cloud_candidates', lambda: tuple(
+        replace(row, price_observed_on='2020-01-01') if row.backend == 'openrouter' else row
+        for row in original()))
+    mai = rows(policy)['openrouter:microsoft/mai-transcribe-2']
+    assert mai['price_evidence']['observed_on'] == '2020-01-01'
+    assert mai['price_evidence']['freshness'] == 'stale'
+    assert mai['price_evidence']['sources'] == list(catalog.presets.OPENROUTER_MAI_2.price_sources)
+    assert 'cost-unverifiable' in mai['reasons']

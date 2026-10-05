@@ -161,3 +161,20 @@ def test_unknown_selections_and_conflicting_request_are_refused(policy):
         assert response.problems[0].recovery[0].operation == "plan resolve"
     with pytest.raises(ValueError):
         PlanRequest(ProviderQuery(600), preset="balanced", route="openai:gpt-transcribe")
+
+
+def test_whisper_shutdown_warning_preserves_timed_route_eligibility(policy):
+    response, resolved = plan(policy, route='openai:whisper-1', query=ProviderQuery(1, timing='word'))
+    assert not response.problems and len(resolved.routes) == 1
+    chosen = resolved.routes[0]
+    assert chosen.route.eligible and chosen.route.word_timing == 'native'
+    assert chosen.route.shutdown['announced_on'] == '2026-08-26'
+    assert chosen.route.shutdown['shutdown_on'] == '2027-02-26'
+    assert chosen.route.shutdown['observed_on'] == '2026-10-05'
+    assert chosen.route.warnings == ('OpenAI API shutdown announced for 2027-02-26',)
+    assert chosen.route.warnings[0] in chosen.rationale
+    assert RoutePlan.from_bytes(resolved.to_bytes()) == resolved
+    listed = provider_list(ProviderQuery(1), policy, bounds=ProviderBounds(100))
+    whisper = next(row for row in listed.data['routes'] if row['id'] == 'openai:whisper-1')
+    assert whisper['shutdown'] == chosen.route.shutdown
+    assert whisper['warnings'] == list(chosen.route.warnings)

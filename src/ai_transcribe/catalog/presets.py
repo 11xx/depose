@@ -10,7 +10,9 @@ from pathlib import PurePosixPath
 from ..domain import Sha256
 
 
-PRESET_SNAPSHOT_DATE = "2026-10-02"
+PRESET_SNAPSHOT_DATE = "2026-10-05"
+OPENROUTER_PRICE_SOURCE = "https://openrouter.ai/api/v1/models?output_modalities=transcription"
+OPENAI_PRICE_SOURCE = "https://developers.openai.com/api/docs/pricing"
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,26 @@ class StructuredTimingQualification:
 
 
 @dataclass(frozen=True)
+class ShutdownAnnouncement:
+    announced_on: str
+    shutdown_on: str
+    observed_on: str
+    service: str
+    source: str
+
+    def __post_init__(self):
+        for value in (self.announced_on, self.shutdown_on, self.observed_on):
+            date.fromisoformat(value)
+        if self.shutdown_on < self.announced_on:
+            raise ValueError("shutdown must follow its announcement")
+
+
+WHISPER_SHUTDOWN = ShutdownAnnouncement(
+    "2026-08-26", "2027-02-26", "2026-10-05", "OpenAI API",
+    "https://developers.openai.com/api/docs/deprecations")
+
+
+@dataclass(frozen=True)
 class ModelCandidate:
     backend: str
     model: str
@@ -150,8 +172,13 @@ class ModelCandidate:
     # non-ZDR routes; the CLI then falls back to the next candidate.
     zdr: bool | None = None
     structured_timing: StructuredTimingQualification | None = None
+    price_observed_on: str = "2026-10-02"
+    price_sources: tuple[str, ...] = ()
+    shutdown: ShutdownAnnouncement | None = None
+    timing_qualification_attempt: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self):
+        date.fromisoformat(self.price_observed_on)
         if self.structured_timing is not None and (
                 self.backend != "openrouter" or self.structured_timing.requested_model != self.model):
             raise ValueError("structured timing qualification must name its OpenRouter model")
@@ -187,6 +214,8 @@ OPENAI_GPT_TRANSCRIBE = ModelCandidate(
         "normalized disfluencies. Mis-split one sentence boundary."
     ),
     usd_per_1000min=4.5,
+    price_observed_on="2026-10-05",
+    price_sources=(OPENAI_PRICE_SOURCE,),
 )
 
 OPENAI_GPT4O_MINI = ModelCandidate(
@@ -201,6 +230,8 @@ OPENAI_GPT4O_MINI = ModelCandidate(
     capabilities=ModelCapabilities(prompt=True, language_hints=1, formatting_prompt=True),
     media_policy=OPENAI_MEDIA_POLICY,
     usd_per_1000min=3.0,
+    price_observed_on="2026-10-05",
+    price_sources=(OPENAI_PRICE_SOURCE,),
 )
 
 OPENAI_GPT4O = ModelCandidate(
@@ -215,6 +246,8 @@ OPENAI_GPT4O = ModelCandidate(
     capabilities=ModelCapabilities(prompt=True, language_hints=1, formatting_prompt=True),
     media_policy=OPENAI_MEDIA_POLICY,
     usd_per_1000min=6.0,
+    price_observed_on="2026-10-05",
+    price_sources=(OPENAI_PRICE_SOURCE,),
 )
 
 OPENAI_WHISPER_1 = ModelCandidate(
@@ -229,6 +262,9 @@ OPENAI_WHISPER_1 = ModelCandidate(
     capabilities=ModelCapabilities(prompt=True, language_hints=1, timestamps=True),
     media_policy=OPENAI_MEDIA_POLICY,
     usd_per_1000min=6.0,
+    price_observed_on="2026-10-05",
+    price_sources=("https://developers.openai.com/api/docs/models/whisper-1",),
+    shutdown=WHISPER_SHUTDOWN,
 )
 
 OPENAI_GPT4O_DIARIZE = ModelCandidate(
@@ -248,7 +284,7 @@ OPENROUTER_MAI_2 = ModelCandidate(
     backend="openrouter",
     model="microsoft/mai-transcribe-2",
     label="Microsoft MAI-Transcribe 2",
-    price="$0.10/hour; ~$1.67/1000 min",
+    price="2026-10-05: promotional $0.10/audio hour; ~$1.666667/1000 min",
     aa_wer="2.04%",
     speed="~374x",
     speed_factor=373.9,
@@ -256,7 +292,17 @@ OPENROUTER_MAI_2 = ModelCandidate(
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
-    usd_per_1000min=1.67,
+    usd_per_1000min=5 / 3,
+    price_observed_on="2026-10-05",
+    price_sources=(OPENROUTER_PRICE_SOURCE, "https://microsoft.ai/models/mai-transcribe-2/"),
+    timing_qualification_attempt={
+        "status": "unavailable", "reason": "http-429", "observed_on": "2026-10-05",
+        "requested_model": "microsoft/mai-transcribe-2", "requested_provider": "azure",
+        "response_format": "verbose_json", "granularities": ("segment", "word"),
+        "reported_model": None, "reported_provider": None,
+        "fixture": "tests/fixtures/cloud/mai-qualification-429.json",
+        "fixture_sha256": "c11bb39d70e0a56bd60f98f54c2405a3854daa5b0c5f861aedd4c4278781bf73",
+    },
 )
 
 OPENROUTER_MAI = ModelCandidate(
@@ -278,6 +324,8 @@ OPENROUTER_MAI = ModelCandidate(
     ),
     zdr=True,
     usd_per_1000min=6.0,
+    price_observed_on="2026-10-05",
+    price_sources=(OPENROUTER_PRICE_SOURCE,),
 )
 
 # Azure MAI hides container and size failures behind a generic HTTP 400, so
@@ -301,6 +349,8 @@ OPENROUTER_VOXTRAL_SMALL = ModelCandidate(
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
     usd_per_1000min=3.0,
+    price_observed_on="2026-10-05",
+    price_sources=(OPENROUTER_PRICE_SOURCE,),
 )
 
 OPENROUTER_VOXTRAL = ModelCandidate(
@@ -319,6 +369,8 @@ OPENROUTER_VOXTRAL = ModelCandidate(
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
     usd_per_1000min=3.0,
+    price_observed_on="2026-10-05",
+    price_sources=(OPENROUTER_PRICE_SOURCE,),
 )
 
 OPENROUTER_PARAKEET = ModelCandidate(
@@ -337,13 +389,15 @@ OPENROUTER_PARAKEET = ModelCandidate(
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
     usd_per_1000min=1.5,
+    price_observed_on="2026-10-05",
+    price_sources=(OPENROUTER_PRICE_SOURCE,),
 )
 
 OPENROUTER_WHISPER_TURBO = ModelCandidate(
     backend="openrouter",
     model="openai/whisper-large-v3-turbo",
     label="OpenAI Whisper Large V3 Turbo via OpenRouter",
-    price="$0.20/1000 min on DeepInfra, $0.67/1000 min on Groq",
+    price="$0.1998/1000 min on OpenRouter; $0.666667/1000 min on Groq",
     aa_wer="4.62%",
     speed="~131x",
     speed_factor=131.5,
@@ -354,7 +408,9 @@ OPENROUTER_WHISPER_TURBO = ModelCandidate(
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
-    usd_per_1000min=0.2,
+    usd_per_1000min=0.1998,
+    price_observed_on="2026-10-05",
+    price_sources=(OPENROUTER_PRICE_SOURCE,),
 )
 
 
@@ -369,6 +425,7 @@ def _openrouter_candidate(
     aa_wer: str = "unranked",
     speed_factor: float | None = None,
     media_policy: MediaPolicy = OPENROUTER_MEDIA_POLICY,
+    shutdown: ShutdownAnnouncement | None = None,
 ) -> ModelCandidate:
     """A plain OpenRouter route: one language hint, the only field every route accepts."""
     return ModelCandidate(
@@ -384,6 +441,9 @@ def _openrouter_candidate(
         media_policy=media_policy,
         zdr=zdr,
         usd_per_1000min=usd_per_1000min,
+        price_observed_on="2026-10-05",
+        price_sources=(OPENROUTER_PRICE_SOURCE,),
+        shutdown=shutdown,
     )
 
 
@@ -402,7 +462,7 @@ OPENROUTER_GEMINI_35 = _openrouter_candidate(
     "transcript for a sung one and reordered two sentences in another. OpenRouter billed 25 "
     "input tokens per audio second and no output tokens, while AA's $5/1000 min counts output. "
     "Not ZDR-eligible (Google AI Studio).",
-    price="$2/$12 per 1M input/output tokens; ~$3/1000 min observed",
+    price="$2/$12 per 1M input/output tokens; ~$3/1000 min observed on 2026-10-02",
     aa_wer="2.6%",
     speed_factor=88.9,
 )
@@ -431,20 +491,21 @@ CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     _openrouter_candidate(
         "openai/gpt-4o-transcribe", "OpenAI GPT-4o Transcribe via OpenRouter", 3.0, False,
         "Token-billed, so cost follows transcript length. Not ZDR-eligible.",
-        price="$2.50/$10 per 1M input/output tokens; ~$3/1000 min observed",
+        price="$2.50/$10 per 1M input/output tokens; ~$3/1000 min observed on 2026-10-02",
         aa_wer="3.96%",
         speed_factor=36.1,
     ),
     _openrouter_candidate(
         "openai/gpt-4o-mini-transcribe", "OpenAI GPT-4o Mini Transcribe via OpenRouter", 1.5, False,
         "Token-billed, so cost follows transcript length. Not ZDR-eligible.",
-        price="$1.25/$5 per 1M input/output tokens; ~$1.50/1000 min observed",
+        price="$1.25/$5 per 1M input/output tokens; ~$1.50/1000 min observed on 2026-10-02",
         aa_wer="4.47%",
         speed_factor=49.6,
     ),
     _openrouter_candidate(
         "openai/whisper-1", "OpenAI Whisper 1 via OpenRouter", 6.0, False,
         "Plain text through OpenRouter; --timestamps passes use OpenAI direct. Not ZDR-eligible.",
+        shutdown=WHISPER_SHUTDOWN,
         aa_wer="4.06%",
         speed_factor=28.7,
     ),
@@ -500,11 +561,11 @@ CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
         "Open-weight; listed by AA without a WER; ZDR-eligible (DeepInfra).",
     ),
     _openrouter_candidate(
-        "qwen/qwen3-asr-0.6b", "Qwen3 ASR 0.6B", 0.2, True,
+        "qwen/qwen3-asr-0.6b", "Qwen3 ASR 0.6B", 0.1998, True,
         "Open-weight; listed by AA without a WER; ZDR-eligible (DeepInfra).",
     ),
     _openrouter_candidate(
-        "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b", "NVIDIA Nemotron 3.5 ASR Streaming 0.6B", 0.2, True,
+        "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b", "NVIDIA Nemotron 3.5 ASR Streaming 0.6B", 0.1998, True,
         "Open-weight streaming model; not benchmarked by AA; ZDR-eligible (DeepInfra).",
     ),
 )
@@ -638,7 +699,8 @@ def _capability_tags(candidate: ModelCandidate) -> str:
         tags.append("language")
     if capabilities.formatting_prompt:
         tags.append("format")
-    if capabilities.timestamps:
+    if (candidate.backend == "openrouter" and candidate.structured_timing is not None
+            or candidate.backend != "openrouter" and capabilities.timestamps):
         tags.append("timestamps")
     if capabilities.diarization:
         tags.append("diarize")

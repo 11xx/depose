@@ -5,7 +5,7 @@ import base64
 import json
 import math
 import os
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -122,6 +122,8 @@ class RouteObservation(Wire):
     price_evidence: dict
     cost: CostEstimate
     checks: tuple[EligibilityCheck, ...]
+    warnings: tuple[str, ...] = ()
+    shutdown: dict | None = None
 
     @property
     def eligible(self) -> bool:
@@ -163,8 +165,9 @@ def _credentials(policy: ProviderPolicy) -> dict[str, str]:
 
 
 def _price(rate: float | None, description: str, local: bool, query: ProviderQuery,
-           policy: ProviderPolicy, snapshot: dict, snapshot_digest: Sha256) -> tuple[dict, CostEstimate, EligibilityCheck]:
-    observed = snapshot["date"]
+           policy: ProviderPolicy, snapshot: dict, snapshot_digest: Sha256, *,
+           observed_on: str | None = None, sources: tuple[str, ...] = ()) -> tuple[dict, CostEstimate, EligibilityCheck]:
+    observed = observed_on or snapshot["date"]
     try:
         age = (date.fromisoformat(policy.scope()["as_of"]) - date.fromisoformat(observed)).days
         fresh = 0 <= age <= policy.price_max_age_days
@@ -178,6 +181,7 @@ def _price(rate: float | None, description: str, local: bool, query: ProviderQue
         estimate, verifiable = None, False
     cost = CostEstimate(query.duration_seconds, rate if verifiable else None, estimate, policy.max_cost_usd)
     evidence = {"observed_on": observed, "catalog_sha256": str(snapshot_digest), "description": description,
+                "sources": list(sources),
                 "usd_per_minute": rate, "freshness": "invariant" if local else
                 ("unknown" if not known else "fresh" if fresh else "stale")}
     within = verifiable and amount <= Decimal(str(policy.max_cost_usd))
@@ -200,7 +204,8 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
                      and (not query.diarization or capabilities.diarization)
                      and (capabilities.language_hints is None or len(query.languages) <= capabilities.language_hints))
         rate = float(Decimal(str(row.usd_per_1000min)) / 1000) if row.usd_per_1000min is not None else None
-        evidence, cost, price = _price(rate, row.price, False, query, policy, snapshot, snapshot_digest)
+        evidence, cost, price = _price(rate, row.price, False, query, policy, snapshot, snapshot_digest,
+                                       observed_on=row.price_observed_on, sources=row.price_sources)
         checks = (
             _check("offline", not policy.offline, "offline-mode"),
             _check("installation", True, "engine-not-installed"),
@@ -211,8 +216,11 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
             _check("data-policy", policy.allow_cloud and (not policy.require_zdr or row.zdr is True), "data-policy-denied"),
             price,
         )
+        shutdown = asdict(row.shutdown) if row.shutdown else None
+        warnings = (f"{row.shutdown.service} shutdown announced for {row.shutdown.shutdown_on}",) if row.shutdown else ()
         routes.append(RouteObservation(f"{row.backend}:{row.model}", row.backend, row.backend, row.model,
-                                       None, None, None, None, None, segment, word, None, "unqualified", evidence, cost, checks))
+                                       None, None, None, None, None, segment, word, None, "unqualified", evidence, cost, checks,
+                                       warnings, shutdown))
     return routes
 
 

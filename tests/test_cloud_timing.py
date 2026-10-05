@@ -175,6 +175,13 @@ def test_segment_qualification_does_not_advertise_words(context, monkeypatch):
     assert replace(request, engine='openrouter', model=candidate.model, timing='segment')
 
 
+def test_direct_diarized_segment_request_requires_diarization(context):
+    request, _, _ = context
+    with pytest.raises(ValueError, match='cannot honor'):
+        replace(request, engine='openai', model='gpt-4o-transcribe-diarize', timing='segment')
+    assert replace(request, engine='openai', model='gpt-4o-transcribe-diarize', timing='segment', diarization=True)
+
+
 def test_429_is_retained_typed_unavailability_with_one_dispatch(context, monkeypatch):
     request, policy, store = context
     candidate = install_qualification(monkeypatch)
@@ -203,3 +210,22 @@ def test_qualification_requires_complete_catalog_coordinates(changes):
         replace(qualified().structured_timing, **changes)
     with pytest.raises(ValueError):
         replace(qualified(), model='example/other-model')
+
+
+def test_live_qualification_refusal_replays_offline_without_qualifying(context):
+    request, policy, store = context
+    retained = response('mai-qualification-429')
+    candidate = catalog.presets.OPENROUTER_MAI_2
+    request = replace(request, engine='openrouter', model=candidate.model)
+    calls=[]
+    body=json.dumps(retained['response']).encode()
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(retained['http_status'], body)
+    result=provide(request, store=store, policy=policy,
+                   runner=FakeTools(duration=retained['audio_seconds']), http_transport=transport)
+    assert result.status.processing is Processing.UNAVAILABLE and len(calls) == 1
+    record=next(row for row in records(Path(request.bundle_dir)) if row.kind == 'cloud-request')
+    timing=TimingObservation.from_dict(record.data['timing'])
+    assert timing.status == 'unavailable' and timing.reason == 'http-429'
+    assert timing.qualification is None and candidate.structured_timing is None

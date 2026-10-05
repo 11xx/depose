@@ -227,7 +227,8 @@ class CloudEngine:
             candidate = _candidate(route)
             rate = float(Decimal(str(candidate.usd_per_1000min)) / 1000) if candidate.usd_per_1000min is not None else None
             price, cost, check = _price(rate, candidate.price, False,
-                ProviderQuery(route.cost.duration_seconds), context.policy, snapshot, Sha256.of(json_bytes(snapshot)))
+                ProviderQuery(route.cost.duration_seconds), context.policy, snapshot, Sha256.of(json_bytes(snapshot)),
+                observed_on=candidate.price_observed_on, sources=candidate.price_sources)
             request_estimate = float(Decimal(str(chunk.input_end - chunk.input_start)) * Decimal(str(rate)) / 60) if check.passed else None
             snapshot_ref = published(context.writer.add_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot"), "catalog")
             price_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,

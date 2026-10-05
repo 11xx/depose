@@ -90,6 +90,12 @@ an explicit local route never substitutes a cloud route if inference rejects it.
 Listing checks prepared audio input and requested timing, hint count, prompt,
 keyword and diarization support. It does not acquire or prepare media.
 
+Cloud price observations carry independent dates and primary sources; the
+catalog snapshot date does not refresh them. Roster shutdown announcements
+include announcement, shutdown and observation dates, service and source.
+Listing and resolution retain these as route metadata and warnings, including
+skipped routes. A shutdown warning does not itself change route eligibility.
+
 Eligibility is independent of qualification. Each route reports separate checks
 for offline mode, engine installation, model verification, credential presence,
 input support, data policy and price. Cloud is allowed by default; offline mode,

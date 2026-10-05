@@ -163,9 +163,9 @@ def test_price_is_rechecked_before_each_request(context, monkeypatch, change, co
     def transport(payload):
         calls.append(payload)
         if change == "stale":
-            monkeypatch.setattr(catalog.presets, "PRESET_SNAPSHOT_DATE", "2020-01-01")
-            # The catalog module retains its snapshot date binding.
-            monkeypatch.setattr(catalog, "PRESET_SNAPSHOT_DATE", "2020-01-01")
+            monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(
+                replace(c, price_observed_on="2020-01-01") if c.backend == "openai" and c.model == "gpt-transcribe" else c
+                for c in original()))
         else:
             rate = None if change == "missing" else 1000
             monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(
@@ -289,7 +289,7 @@ def test_local_unavailability_executes_cloud_and_fills_summary(context, tmp_path
     assert calls == ["microsoft/mai-transcribe-2"]
     data = summary(Path(request.bundle_dir))
     assert data["inference"]["route_kind"] == "cloud" and data["inference"]["fallback_reason"] == reason
-    assert data["inference"]["estimated_cost_usd"] == .00167
+    assert data["inference"]["estimated_cost_usd"] == pytest.approx(.1 / 60)
     assert data["inference"]["actual_cost_usd"] == .001
     assert result.data["fallbacks"][0]["reason"]["code"] == reason
     assert verify_bundle(Path(request.bundle_dir)) == ()
@@ -342,7 +342,7 @@ def test_cumulative_ceiling_cannot_be_reset_by_fallback(context):
     assert len(calls) == 1
     assert ErrorCode.COST_CEILING_EXCEEDED in {p.code for p in result.problems}
     problem = next(p for p in result.problems if p.code is ErrorCode.COST_CEILING_EXCEEDED)
-    assert "--max-cost" in problem.message and problem.recovery[0].arguments["committed_usd"] == .00167
+    assert "--max-cost" in problem.message and problem.recovery[0].arguments["committed_usd"] == pytest.approx(.1 / 60)
 
 
 def test_cloud_word_ownership_keeps_token_separation(context):
