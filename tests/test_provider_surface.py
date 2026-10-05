@@ -1,0 +1,436 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from threading import Barrier, Lock
+
+import pytest
+
+from ai_transcribe.domain import ErrorCode, EvidenceManifest, EvidenceRecord, Processing, ProviderFailure, ResultKind
+from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.jobs import JobStore
+from ai_transcribe.local.assets import LocalError, LocalPaths, MODEL_MANIFEST, write_json
+from ai_transcribe.local.models import build_manifest, import_model
+from ai_transcribe.local.runtime import install_runtime
+from ai_transcribe.provider import ProviderPolicy, job_result, job_status, provide, run, submit
+from ai_transcribe.surface import ProvideRequest
+from test_media_stages import FakeTools
+from test_provider_list import install_assets
+
+
+@pytest.fixture
+def context(tmp_path):
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    policy = ProviderPolicy(paths=paths, as_of="2026-10-05", credentials={"openai": True, "openrouter": True})
+    source = tmp_path / "example.webm"
+    source.write_bytes(b"example native opus")
+    info = tmp_path / "example.info.json"
+    info.write_text('{ "id": "example-video", "title": "Example", "extractor_key": "Example", '
+                    '"webpage_url": "https://example.invalid/watch/example-video" }\n')
+    request = ProvideRequest(str(source), str(tmp_path / "bundle"), str(info))
+    with JobStore(tmp_path / "jobs") as store:
+        yield request, policy, store
+
+
+def records(directory):
+    return [EvidenceRecord.from_bytes(path.read_bytes()) for path in (directory / "records").glob("*.json")]
+
+
+def summary(directory):
+    rows = [r for r in records(directory) if r.kind == "transcription-summary"]
+    assert len(rows) == 1
+    return rows[0].data
+
+
+def fake_worker(request_path, output_path, *, status="complete", text=" Example", **options):
+    request = json.loads(request_path.read_bytes())
+    rows = [{"record": "start"},
+            {"record": "loaded", "device": "cpu", "compute_type": "int8", "versions": {"faster-whisper": "example"}},
+            {"record": "audio", "sample_rate": 16000}]
+    for chunk in request["chunks"]:
+        offset = chunk["core_start"] - chunk["input_start"]
+        rows.append({"record": "chunk-start", "chunk": {"id": chunk["id"]}, "bounds": chunk,
+                     "sample_start": round(chunk["input_start"] * 16000), "sample_end": round(chunk["input_end"] * 16000)})
+        rows.append({"record": "chunk-info", "chunk": {"id": chunk["id"]}, "native": {"language": "en"}})
+        if text is not None:
+            rows.append({"record": "segment", "chunk": {"id": chunk["id"]},
+                         "native": {"text": text, "start": offset + .25, "end": offset + .75,
+                                    "words": [{"word": text, "start": offset + .25, "end": offset + .75}]}})
+        rows.append({"record": "chunk-end", "chunk": {"id": chunk["id"]}, "status": status})
+        if status != "complete":
+            break
+    rows.append({"record": "terminal", "status": status, "stage": "infer"})
+    output_path.write_bytes(b"".join(json.dumps({"schema": "ai-transcribe-worker-output/1", **row}).encode() + b"\n" for row in rows))
+    return {"complete": 0, "partial": 3, "interrupted": 130}[status]
+
+
+def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
+    request, policy, store = context
+    model = install_assets(policy, tmp_path, profile="cpu")
+    calls = []
+
+    def worker(*args, **options):
+        calls.append(options)
+        snapshot = store.job_status(submitted.job_id)
+        assert len(snapshot.attempts) == 1 and snapshot.attempts[0].grant is not None
+        return fake_worker(*args, **options)
+
+    submitted = submit(request, operation_key="example-key", store=store)
+    assert job_status(submitted.job_id, store=store).status.processing is Processing.NOT_RUN
+    assert not Path(request.bundle_dir).exists()
+    assert submit(request, operation_key="example-key", store=store) == submitted
+    result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=121), worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert result.counts["utterances"] == result.counts["words"] == 3
+    assert len(calls) == 1 and calls[0]["model_digest"] == model["manifest_digest"]
+    assert "native" not in result.to_bytes().decode()
+    assert " Example" not in result.to_bytes().decode()
+    assert run(submitted.job_id, store=store, worker=lambda *a, **k: pytest.fail("replayed")) == result
+    assert provide(request, operation_key="example-key", store=store).receipt == submitted.receipt
+    directory = Path(request.bundle_dir)
+    assert verify_bundle(directory) == ()
+    data = summary(directory)
+    assert data["source"]["video_id"] == "example-video" and data["source"]["supplier_asserted"]
+    assert data["retained_audio"]["derivation"] == "native"
+    assert data["inference"]["model_manifest_digest"] == model["manifest_digest"]
+    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    inventory = {a.path: a for a in (*manifest.files, *manifest.records, *manifest.projections)}
+    for group in ("source", "acquisition", "retained_audio", "inference", "projection", "status", "coverage"):
+        assert data[group]["references"]
+        for ref in data[group]["references"]:
+            assert ref["path"] in inventory
+    for group in (data["retained_audio"], data["projection"], data["acquisition"]["info_json"], data["acquisition"]["media"]):
+        artifact = inventory[group["file"]]
+        assert group["sha256"] == str(artifact.sha256) == hashlib.sha256((directory / group["file"]).read_bytes()).hexdigest()
+    assert data["acquisition"]["info_json"]["sha256"] == hashlib.sha256(Path(request.info_json).read_bytes()).hexdigest()
+    assert {k: v for k, v in data["status"].items() if k != "references"} == manifest.status.to_dict()
+
+
+@pytest.mark.parametrize("worker_status,text", [("complete", None), ("complete", "Thanks for watching!"),
+                                               ("partial", " Example"), ("interrupted", " Example")])
+def test_empty_poor_partial_and_cancelled_results_never_fallback(context, tmp_path, worker_status, text):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    calls = []
+
+    def worker(*args, **kwargs):
+        calls.append(1)
+        return fake_worker(*args, status=worker_status, text=text, **kwargs)
+
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121), worker=worker)
+    assert len(calls) == 1 and not result.data["fallbacks"]
+    assert result.status.processing is {"complete": Processing.SUCCEEDED, "partial": Processing.FAILED,
+                                        "interrupted": Processing.CANCELLED}[worker_status]
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+    data = summary(Path(request.bundle_dir))
+    if worker_status != "complete":
+        assert result.status.result_kind is ResultKind.PARTIAL
+        assert data["coverage"]["counts"]["failed"] == 1
+        assert data["coverage"]["counts"]["not-attempted"] == 2
+        assert data["coverage"]["missing"] == [[0, 121]]
+
+
+def test_cloud_only_is_unavailable_with_options_and_durable_fallback(context):
+    request, policy, store = context
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
+                     worker=lambda *a, **k: pytest.fail("no local engine"))
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert result.problems[0].code is ErrorCode.ROUTE_EXHAUSTED
+    assert result.problems[0].remaining_capabilities[0].startswith("openrouter:")
+    assert result.data["fallbacks"][0]["reason"]["code"] == "engine-not-installed"
+    data = summary(Path(request.bundle_dir))
+    assert data["inference"]["route_kind"] == "cloud"
+    assert data["inference"]["estimated_cost_usd"] <= .2
+    assert data["inference"]["actual_cost_usd"] is None
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("as_of,ceiling,code", [("2026-10-05", 0, ErrorCode.COST_CEILING_EXCEEDED),
+                                              ("2027-02-01", .2, ErrorCode.COST_UNVERIFIABLE)])
+def test_cost_refusals_are_typed(context, as_of, ceiling, code):
+    request, policy, store = context
+    result = provide(replace(request, max_cost_usd=ceiling), store=store, policy=replace(policy, as_of=as_of),
+                     runner=FakeTools(duration=60), worker=lambda *a, **k: pytest.fail("dispatch"))
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert code in {problem.code for problem in result.problems}
+    assert not result.data["fallbacks"]
+
+
+@pytest.mark.parametrize("reason", ["preflight-unavailable", "worker-start-failed", "model-not-verified"])
+def test_local_unavailability_activates_only_guarded_remaining_routes(context, tmp_path, reason):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+
+    def worker(request_path, output_path, **kwargs):
+        if reason == "preflight-unavailable":
+            output_path.write_text(json.dumps({"schema": "ai-transcribe-worker-output/1", "record": "terminal",
+                                              "status": "partial", "stage": "load", "error": {"message": "example memory failure"}}) + "\n")
+            return 3
+        raise LocalError(reason, "example availability failure", "local status")
+
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker)
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert result.data["fallbacks"][0]["reason"]["code"] == reason
+    assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == reason
+
+
+def test_explicit_model_does_not_expand_to_cloud_and_request_conflict_is_invalid(context, tmp_path):
+    request, policy, store = context
+    result = provide(replace(request, engine="faster-whisper", model="large-v3"), store=store,
+                     policy=policy, runner=FakeTools(duration=60))
+    assert result.status.processing is Processing.UNAVAILABLE and not result.data["fallbacks"]
+    submit(request, operation_key="conflict", store=store)
+    with pytest.raises(ProviderFailure) as error:
+        submit(replace(request, max_cost_usd=.3), operation_key="conflict", store=store)
+    assert error.value.problem.code is ErrorCode.OPERATION_KEY_CONFLICT
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_result_rechecks_reference_integrity(context, tmp_path, missing):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=fake_worker)
+    data = summary(Path(request.bundle_dir))
+    path = Path(request.bundle_dir) / data["retained_audio"]["file"]
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b"corrupt")
+    assert job_result(result.job_id, store=store).status.reference_integrity.value == ("missing" if missing else "corrupt")
+
+
+def test_concurrent_run_starts_one_pipeline(context, tmp_path, monkeypatch):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    submitted = submit(request, store=store)
+    original = store.job_status
+    barrier, lock = Barrier(2), Lock()
+    observations, calls = [], []
+
+    def observe(job_id):
+        snapshot = original(job_id)
+        with lock:
+            observations.append(1)
+            first = len(observations) <= 2
+        if first:
+            barrier.wait(timeout=5)
+        return snapshot
+
+    def worker(*args, **kwargs):
+        calls.append(1)
+        return fake_worker(*args, **kwargs)
+
+    monkeypatch.setattr(store, "job_status", observe)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run, submitted.job_id, store=store, policy=policy,
+                               runner=FakeTools(duration=1), worker=worker) for _ in range(2)]
+        for future in futures:
+            future.result(timeout=10)
+    assert calls == [1]
+    assert len(original(submitted.job_id).attempts) == 1
+    assert job_result(submitted.job_id, store=store).status.processing is Processing.SUCCEEDED
+
+
+def test_wait_false_and_indeterminate_attempt_do_not_dispatch(context):
+    request, policy, store = context
+    result = provide(request, wait=False, store=store)
+    assert result.status.processing is Processing.NOT_RUN and not Path(request.bundle_dir).exists()
+    store.register_attempt(result.job_id, route="example", request={})
+    observed = run(result.job_id, store=store, worker=lambda *a, **k: pytest.fail("redispatch"))
+    assert observed.problems[0].code is ErrorCode.DISPATCH_INDETERMINATE
+
+
+@pytest.mark.parametrize("age,eligible", [(90, True), (91, False)])
+def test_default_price_freshness_boundary(context, age, eligible):
+    from datetime import date, timedelta
+    from ai_transcribe import catalog
+
+    request, policy, store = context
+    as_of = (date.fromisoformat(catalog.catalog_snapshot()["date"]) + timedelta(days=age)).isoformat()
+    result = provide(request, store=store, policy=replace(policy, as_of=as_of), runner=FakeTools(duration=1))
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert bool(result.data["fallbacks"]) is eligible
+    assert (ErrorCode.COST_UNVERIFIABLE in {p.code for p in result.problems}) is not eligible
+
+
+def test_local_start_failure_cannot_bypass_cost_ceiling(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+
+    def worker(*args, **kwargs):
+        raise OSError("example launch failure")
+
+    result = provide(replace(request, max_cost_usd=0), store=store, policy=policy,
+                     runner=FakeTools(duration=60), worker=worker)
+    assert result.status.processing is Processing.UNAVAILABLE and not result.data["fallbacks"]
+    assert ErrorCode.COST_CEILING_EXCEEDED in {p.code for p in result.problems}
+
+
+def test_failure_during_acquisition_has_one_referenced_summary(context):
+    request, policy, store = context
+    tools = FakeTools()
+    tools.failed_tool = "ffprobe"
+    result = provide(request, store=store, policy=policy, runner=tools)
+    assert result.status.processing is Processing.FAILED
+    directory = Path(request.bundle_dir)
+    assert verify_bundle(directory) == ()
+    data = summary(directory)
+    assert data["acquisition"]["acquired_at"] is None
+    assert all(data[group]["references"] for group in
+               ("source", "acquisition", "retained_audio", "inference", "projection", "status", "coverage"))
+
+
+def test_cost_estimate_uses_acquired_media_duration(context):
+    request, policy, store = context
+
+    class Tools(FakeTools):
+        def __call__(self, argv):
+            if argv[0] == "ffmpeg" and argv[-1].endswith(".wav"):
+                self.duration = 120
+            return super().__call__(argv)
+
+    result = provide(request, store=store, policy=policy, runner=Tools(duration=121))
+    assert result.data["fallbacks"][0]["estimate"]["duration_seconds"] == 121
+    assert summary(Path(request.bundle_dir))["coverage"]["missing"] == [[0, 120]]
+
+
+FAKE_ENGINE = '''
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+import time
+@dataclass
+class Word:
+    word: str = " Example"
+    start: float = 0.25
+    end: float = 0.75
+@dataclass
+class Segment:
+    text: str = " Example"
+    start: float = 0.25
+    end: float = 0.75
+    words: list = field(default_factory=lambda: [Word()])
+    avg_logprob: float = -0.5
+    no_speech_prob: float = 0.1
+class WhisperModel:
+    def __init__(self, path, device, compute_type, local_files_only, download_root):
+        print("example worker diagnostic", flush=True)
+        if LOAD_FAIL:
+            raise RuntimeError("example load failure")
+        assert device == "cpu" and local_files_only
+        self.model = SimpleNamespace(device=device, compute_type=compute_type)
+        self.feature_extractor = SimpleNamespace(sampling_rate=16000)
+    def transcribe(self, audio, **options):
+        assert options["vad_filter"] is False
+        def segments():
+            yield Segment()
+            if FAIL:
+                raise RuntimeError("example generator failure")
+            if PAUSE:
+                time.sleep(30)
+        return segments(), {"language": "en"}
+'''
+
+
+def subprocess_assets(tmp_path, pause, *, fail=False, load_fail=False):
+    env = {**os.environ, **{f"XDG_{key}_HOME": str(tmp_path / key.lower()) for key in ("DATA", "CACHE", "CONFIG", "STATE")}}
+    paths = LocalPaths(data=tmp_path / "data" / "ai-transcribe", cache=tmp_path / "cache" / "ai-transcribe",
+                       config=tmp_path / "config" / "ai-transcribe")
+    root = tmp_path / "model"
+    root.mkdir()
+    for name, content in {"model.bin": b"example", "config.json": b"{}", "tokenizer.json": b'{"model":{}}',
+                          "preprocessor_config.json": b"{}", "vocabulary.json": b"[]"}.items():
+        (root / name).write_bytes(content)
+    write_json(root / MODEL_MANIFEST, build_manifest(root, repo="example/model", revision="a" * 40))
+    import_model(root, paths=paths, name="large-v3")
+
+    def installer(directory, lock, requirements):
+        site = directory / "env/lib/python3.12/site-packages"
+        site.mkdir(parents=True)
+        (site / "faster_whisper.py").write_text(f"PAUSE={pause!r}\nFAIL={fail!r}\nLOAD_FAIL={load_fail!r}\n" + FAKE_ENGINE)
+        binary = directory / "env/bin/python"
+        binary.parent.mkdir(parents=True)
+        bootstrap = f"import sys,runpy;sys.path.insert(0,{str(site)!r});runpy.run_module('ai_transcribe.local.worker',run_name='__main__')"
+        binary.write_text("#!/bin/sh\nshift 4\nexec " + shlex.quote(sys.executable) + " -I -B -c " + shlex.quote(bootstrap) + ' "$@"\n')
+        binary.chmod(0o700)
+        return {"python_path": "env/bin/python", "site_packages": site.relative_to(directory).as_posix(),
+                "python_version": lock["python"]["version"], "versions": lock["distributions"]}
+
+    install_runtime("cpu", paths=paths, installer=installer)
+    source = tmp_path / "example.wav"
+    with wave.open(str(source), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(b"\x00\x00" * 16000)
+    info = tmp_path / "info.json"
+    info.write_text('{"id":"example-video","title":"Example","extractor_key":"Example"}\n')
+    return env, source, info
+
+
+@pytest.mark.parametrize("interrupt,fail,load_fail,expected", [(None, False, False, 0), (None, True, False, 3),
+    (None, False, True, 4), (signal.SIGINT, False, False, 130), (signal.SIGTERM, False, False, 130)])
+def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, load_fail, expected):
+    env, source, info = subprocess_assets(tmp_path, interrupt is not None, fail=fail, load_fail=load_fail)
+    directory = tmp_path / "bundle"
+    command = [sys.executable, "-m", "ai_transcribe", "provide", str(source), "--bundle-dir", str(directory),
+               "--engine", "faster-whisper", "--model", "large-v3", "--info-json", str(info), "--offline", "--json"]
+    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        if interrupt:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                candidates = list(tmp_path.glob(".provider-*/worker-*.jsonl"))
+                if candidates and '"record": "segment"' in candidates[0].read_text():
+                    process.send_signal(interrupt)
+                    break
+                if process.poll() is not None:
+                    pytest.fail(f"provider exited before worker evidence: {process.communicate()}")
+                time.sleep(.02)
+            else:
+                pytest.fail("provider never reached inference")
+        stdout, stderr = process.communicate(timeout=15)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    assert process.returncode == expected, stderr.decode() + stdout.decode()
+    envelope = json.loads(stdout)
+    assert envelope["schema"] == "ai-transcribe-provider/1"
+    assert envelope["counts"]["utterances"] == envelope["counts"]["words"] == (0 if load_fail else 1)
+    assert " Example" not in stdout.decode()
+    assert verify_bundle(directory) == ()
+    data = summary(directory)
+    assert data["retained_audio"]["derivation"] == "transcode"
+    assert data["projection"]["timing_origins"] == ([] if load_fail else ["engine"])
+    assert data["inference"]["device"] == (None if load_fail else "cpu")
+    assert any(artifact["role"] == "worker-log" for artifact in envelope["data"]["artifacts"])
+    assert envelope["status"]["processing"] == {0: "succeeded", 3: "failed", 4: "unavailable", 130: "cancelled"}[expected]
+    status = subprocess.run([sys.executable, "-m", "ai_transcribe", "jobs", "status", envelope["job_id"], "--json"],
+                            env=env, capture_output=True)
+    assert json.loads(status.stdout)["status"] == envelope["status"]
+    listed = subprocess.run([sys.executable, "-m", "ai_transcribe", "provider", "list", "--json"], env=env, capture_output=True)
+    assert listed.returncode == 0 and json.loads(listed.stdout)["operation"] == "provider list"
+    before = (directory / "manifest.json").read_bytes()
+    conflict = subprocess.run(command, env=env, capture_output=True)
+    assert conflict.returncode == 1
+    assert json.loads(conflict.stdout)["problems"][0]["code"] == "publication-conflict"
+    assert (directory / "manifest.json").read_bytes() == before
+
+
+def test_cli_invalid_arguments_use_json_envelope(tmp_path):
+    command = [sys.executable, "-m", "ai_transcribe", "provide", "example.wav", "--bundle-dir", str(tmp_path / "bundle"),
+               "--engine", "faster-whisper", "--json"]
+    process = subprocess.run(command, capture_output=True)
+    assert process.returncode == 2
+    assert json.loads(process.stdout)["problems"][0]["code"] == "invalid-request"
+    assert not (tmp_path / "bundle").exists()

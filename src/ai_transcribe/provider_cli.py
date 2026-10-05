@@ -1,0 +1,89 @@
+"""JSON command shell for durable provider operations."""
+from __future__ import annotations
+
+import argparse
+import signal
+
+from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status
+from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status, provide, provider_list
+from .stage_tools import invalid
+from .surface import ProvideRequest
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise invalid("arguments", message)
+
+
+def exit_code(envelope):
+    status = envelope.status or Status()
+    if status.processing is Processing.CANCELLED:
+        return 130
+    if status.processing is Processing.UNAVAILABLE:
+        return 4
+    if status.result_kind is ResultKind.PARTIAL:
+        return 3
+    if any(p.code is ErrorCode.INVALID_REQUEST for p in envelope.problems):
+        return 2
+    if status.processing is Processing.FAILED or envelope.problems:
+        return 1
+    return 0
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def main(argv):
+    parser = Parser(prog="ai-transcribe")
+    commands = parser.add_subparsers(dest="command", required=True)
+    provider = commands.add_parser("provider")
+    listing = provider.add_subparsers(dest="operation", required=True).add_parser("list")
+    listing.add_argument("--json", action="store_true")
+    listing.add_argument("--duration-seconds", type=float, default=0)
+    listing.add_argument("--max-cost", type=float, default=.20)
+    listing.add_argument("--price-max-age-days", type=int, default=90)
+    listing.add_argument("--offline", action="store_true")
+    listing.add_argument("--limit", type=int, default=20)
+    listing.add_argument("--cursor")
+    jobs = commands.add_parser("jobs")
+    status = jobs.add_subparsers(dest="operation", required=True).add_parser("status")
+    status.add_argument("job")
+    status.add_argument("--json", action="store_true")
+    execution = commands.add_parser("provide")
+    execution.add_argument("source")
+    execution.add_argument("--bundle-dir", required=True)
+    execution.add_argument("--info-json")
+    selection = execution.add_mutually_exclusive_group()
+    selection.add_argument("--engine")
+    selection.add_argument("--preset")
+    execution.add_argument("--model")
+    execution.add_argument("--max-cost", type=float, default=.20)
+    execution.add_argument("--price-max-age-days", type=int, default=90)
+    execution.add_argument("--offline", action="store_true")
+    execution.add_argument("--operation-key")
+    execution.add_argument("--json", action="store_true")
+    previous = signal.signal(signal.SIGTERM, _interrupt)
+    try:
+        args = parser.parse_args(argv)
+        if args.command == "provider":
+            result = provider_list(ProviderQuery(args.duration_seconds),
+                ProviderPolicy(args.price_max_age_days, args.max_cost, args.offline),
+                bounds=ProviderBounds(args.limit, args.cursor))
+        elif args.command == "jobs":
+            result = job_status(args.job)
+        else:
+            result = provide(ProvideRequest(args.source, args.bundle_dir, args.info_json, args.engine,
+                args.model, args.preset, args.max_cost, args.price_max_age_days, args.offline),
+                operation_key=args.operation_key)
+    except ProviderFailure as exc:
+        result = ProviderEnvelope(argv[0], status=Status(Processing.FAILED), problems=(exc.problem,))
+    except (ValueError, TypeError) as exc:
+        result = ProviderEnvelope(argv[0], status=Status(Processing.FAILED),
+            problems=(Problem.make(ErrorCode.INVALID_REQUEST, str(exc), arguments={"operation": argv[0]}),))
+    except KeyboardInterrupt:
+        result = ProviderEnvelope(argv[0], status=Status(Processing.CANCELLED))
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    print(result.to_bytes().decode(), end="")
+    return exit_code(result)

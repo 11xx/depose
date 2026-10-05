@@ -143,6 +143,9 @@ sets offline hub flags and launches the owned interpreter with `-I -B`.
 The CUDA library search path contains only the owned NVIDIA wheel libraries.
 The cache is removed when the subprocess exits. Output paths must not exist;
 each attempt owns a separate JSONL file.
+An optional `log_path` captures worker stdout and stderr in a fresh file. The
+provider retains this log separately from native output and keeps command stdout
+reserved for its JSON result envelope.
 
 Requests contain exactly these fields, with bounds in seconds of the prepared
 audio:

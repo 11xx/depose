@@ -92,7 +92,7 @@ input support, data policy and price. Cloud is allowed by default; offline mode,
 `allow_cloud=False` or an unmet `require_zdr` restriction disallows it. Costs are
 estimated from media duration and the catalog's comparable per-minute rate,
 including rates labelled as observed estimates. The default ceiling is 0.20
-USD per job. The caller supplies `price_max_age_days`; `as_of` defaults to the
+USD per job. `price_max_age_days` defaults to 90; `as_of` defaults to the
 local calendar date. Evidence older than that limit, future-dated evidence and
 unknown rates yield `cost-unverifiable` with a null estimate. A verifiable
 estimate above the ceiling yields `cost-ceiling-exceeded`. Local provider
@@ -187,6 +187,111 @@ Cost estimates record duration, per-minute price, estimated USD, ceiling
 (default 0.20 USD) and price evidence. Unknown prices and estimates are null.
 Fallback observations retain source route, destination route, reason and cost
 estimate; these types do not perform routing or authorize expenditure.
+
+## Provider operations
+
+```python
+from ai_transcribe.jobs import JobStore
+from ai_transcribe.provider import submit, run, job_status, job_result, provide
+from ai_transcribe.surface import ProvideRequest
+
+with JobStore("/path/to/job-store") as store:
+    request = ProvideRequest("/path/to/media.webm", "/path/to/bundle",
+                             info_json="/path/to/media.info.json", preset="balanced")
+    submitted = submit(request, operation_key="example-operation", store=store)
+    result = run(submitted.job_id, store=store)
+    status = job_status(submitted.job_id, store=store)
+    verified_result = job_result(submitted.job_id, store=store)
+```
+
+Each operation returns `ai-transcribe-provider/1`. A request accepts `source`,
+`bundle_dir`, optional `info_json`, either `engine` and `model` together or
+`preset`, `max_cost_usd` (0.20), `price_max_age_days` (90), and `offline` (false).
+Relative local paths are bound to absolute paths at submission. `provide(request,
+wait=True)` submits and runs synchronously. `wait=False` only submits; it does
+not start a background worker. Omitting `store` uses the default job directory.
+An operation key replays its receipt and established result. `run` starts at
+most one pipeline attempt per submission, including under concurrent callers.
+An interrupted or indeterminate attempt is observed rather than redispatched.
+
+The pipeline attempt is persisted and granted by `DispatchAuthority` before
+acquisition or execution. Standalone calls use `LocalDispatchAuthority`.
+Execution acquires media, prepares retained audio and reference PCM, builds a
+full-duration map and chunk plan, resolves routes, runs an owned local worker,
+projects its output, writes a summary, and publishes the manifest last.
+Disposable PCM and stage scratch files are removed after publication or failure.
+The bundle keeps source media, retained Opus, supplied or downloaded info JSON
+when available, native worker JSONL and logs, worker requests, model/runtime
+identity snapshots, catalog and price evidence, map, both plans and projection.
+Absent supplier metadata stays unknown; local acquisition does not fabricate an
+info JSON file. No operation installs engines, downloads models or invokes a
+cloud transcription API.
+
+Preset selection uses the resolver's local-first order. Explicit local engine
+and model selection chooses the first eligible profile for that model, retaining
+its manifest digest; it does not expand into a preset. Asset preflight is
+repeated before worker start. A load failure before chunk inference is
+`preflight-unavailable`; inability to start is `worker-start-failed`. Engine
+absence or model verification failure are the other fallback triggers. A
+started chunk's failed, partial, poor, empty or cancelled result cannot activate
+fallback. Observed transitions and their referenced cost estimates are retained
+in both the job and bundle. Costs and price age are configurable per request;
+unverifiable or excessive cloud estimates produce the corresponding typed
+refusal. Eligible cloud candidates have no executor and produce `unavailable`
+with `route-exhausted` naming their route IDs. This is a retained route plan,
+not an executed cloud attempt; actual cost and execution timestamps are null.
+
+`job_status` reads persisted attempt status, problems and fallbacks.
+`job_result` verifies bundle closure before returning artifact inventories,
+digests and projection counts; missing or corrupt artifacts affect reference
+integrity independently of processing. Envelopes carry a manifest handle and
+bundle directory, never transcript bodies. Reading the projection is explicit.
+
+```bash
+ai-transcribe provide /path/to/media.webm --bundle-dir /path/to/bundle \
+  --info-json /path/to/media.info.json --engine faster-whisper --model large-v3 \
+  --offline --json
+ai-transcribe provide 'https://example.invalid/media' --bundle-dir /path/to/bundle \
+  --preset balanced --max-cost 0.20 --price-max-age-days 90 --json
+ai-transcribe jobs status JOB_ID --json
+ai-transcribe provider list --json
+```
+
+The command surface prints one JSON envelope. `provider list` also accepts
+duration, offline, cost, price-age, page limit and cursor options. Exit codes
+are 0 for complete, 1 for failed, 2 for invalid, 3 for partial, 4 for unavailable,
+and 130 for interrupted. SIGINT and SIGTERM during local inference signal the
+worker and retain its flushed output in a partial bundle. A crash or forced kill
+can leave an indeterminate job and an unpublished directory; neither is success.
+
+## Transcription summary
+
+Every provider bundle contains exactly one `transcription-summary` evidence
+record with data schema `ai-transcribe-transcription-summary/1`. It is a small
+consumer view over the records and files that establish its facts. Every group
+has `references`, also flattened into the record's closure references. Unknown
+facts are null. The groups are:
+
+- `source`: platform, video ID, URL, title and supplier assertion status.
+- `acquisition`: observation time (UTC epoch seconds), acquisition tool and
+  version, format ID, info JSON file/digest and media file/digest, byte length,
+  codec, bitrate and duration in milliseconds.
+- `retained_audio`: file, digest, bytes, codec, bitrate, `native` or `transcode`
+  derivation, and source digest when derived.
+- `inference`: engine/version, model/repository/revision/manifest digest,
+  observed device/compute type, decoding, language, local/cloud route kind,
+  fallback reason, estimated/actual costs and attempt start/finish times.
+- `projection`: ID, file/digest, segmentation and plan IDs, and timing origins.
+- `status`: processing, result kind, reference integrity and context currency.
+- `coverage`: interval counts for each coverage state and merged covered and
+  missing source intervals. Missing includes failed/unattempted cores and
+  unresolved selection; yielded partial text remains retained.
+
+Acquisition time records the provider's observation of acquired bytes, not a
+supplier's original download time. Local actual provider cost is zero; cloud
+actual cost remains unknown without execution. Consumers verify that group
+references resolve and copied file digests agree with the manifest inventory.
+The summary is never the sole source of a fact.
 
 ## Speech maps
 

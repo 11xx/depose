@@ -1,0 +1,399 @@
+"""Durable provider operations over the local evidence pipeline."""
+from __future__ import annotations
+
+import tempfile
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+from urllib.parse import urlparse
+
+from . import catalog
+from .acquire import SuppliedProvenance, acquire_local, acquire_url
+from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecord, Fallback,
+    IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
+    ReferenceIntegrity, ResultKind, Status, Wire, json_bytes, EngineLimits)
+from .evidence import EvidenceWriter, verify_bundle
+from .jobs import AttemptOutcome, JobStore
+from .local.assets import LocalError, LocalPaths, canonical_bytes
+from .local.launch import launch_worker
+from .local.models import resolve_model
+from .local.preflight import preflight
+from .prepare import prepare_audio
+from .project import project, read_worker_output
+from .provider import ProviderPolicy, ProviderQuery, _observe
+from .resolution import PlanRequest, RoutePlan, resolve_plan
+from .segment import plan_chunks, segment_audio
+from .stage_tools import invalid, json_object, published, record, subprocess_runner
+from .summary import PRODUCER, write_summary
+
+
+@dataclass(frozen=True)
+class ProvideRequest(Wire):
+    source: str
+    bundle_dir: str
+    info_json: str | None = None
+    engine: str | None = None
+    model: str | None = None
+    preset: str | None = None
+    max_cost_usd: float = 0.20
+    price_max_age_days: int = 90
+    offline: bool = False
+
+    def __post_init__(self):
+        if not self.source or not self.bundle_dir:
+            raise ValueError("source and bundle directory are required")
+        if bool(self.engine) != bool(self.model) or self.preset and self.engine:
+            raise ValueError("select engine and model together, or a preset")
+        if self.preset is not None and self.preset not in catalog.PRESETS:
+            raise ValueError("unknown transcription preset")
+        if self.engine is not None:
+            engines = {row.engine for row in catalog.LOCAL_CANDIDATES} | {row.backend for row in catalog.cloud_candidates()}
+            if self.engine not in engines:
+                raise ValueError("unknown transcription engine")
+            if self.engine != "faster-whisper" and not any(row.backend == self.engine and row.model == self.model
+                                                         for row in catalog.cloud_candidates()):
+                raise ValueError("unknown cloud transcription model")
+        if self.offline and urlparse(self.source).scheme in ("http", "https"):
+            raise ValueError("offline acquisition requires a local source")
+        if self.info_json and urlparse(self.source).scheme in ("http", "https"):
+            raise ValueError("supplier info JSON requires a local source")
+        ProviderPolicy(self.price_max_age_days, self.max_cost_usd, self.offline)
+
+
+def _request(request):
+    try:
+        value = request if isinstance(request, ProvideRequest) else ProvideRequest.from_dict(request)
+        value = ProvideRequest.from_bytes(value.to_bytes())
+        return replace(value, source=str(Path(value.source).expanduser().absolute())
+                       if urlparse(value.source).scheme not in ("http", "https") else value.source,
+                       bundle_dir=str(Path(value.bundle_dir).expanduser().absolute()),
+                       info_json=str(Path(value.info_json).expanduser().absolute()) if value.info_json else None)
+    except (ValueError, TypeError) as exc:
+        raise invalid("request", str(exc)) from exc
+
+
+def submit(request: ProvideRequest | dict, *, operation_key=None, store: JobStore | None = None):
+    request = _request(request)
+    if store is None:
+        with JobStore() as owned:
+            return submit(request, operation_key=operation_key, store=owned)
+    receipt = store.submit(request.to_dict(), operation_key=operation_key)
+    return ProviderEnvelope("submit", receipt.job_id, receipt, store.job_status(receipt.job_id).status,
+                            data={"request_sha256": str(receipt.request_sha256)})
+
+
+def _identifier(job_id):
+    try:
+        identifier = job_id if isinstance(job_id, OpaqueId) else OpaqueId.parse(job_id)
+        if identifier.kind is not IdKind.JOB:
+            raise ValueError("expected job identifier")
+        return identifier
+    except (ValueError, TypeError) as exc:
+        raise invalid("job_id", "Expected a job handle") from exc
+
+
+def job_status(job_id, *, store: JobStore | None = None):
+    if store is None:
+        with JobStore() as owned:
+            return job_status(job_id, store=owned)
+    snapshot = store.job_status(_identifier(job_id))
+    handles = snapshot.attempts[-1].outcome.handles if snapshot.attempts and snapshot.attempts[-1].outcome else ()
+    return ProviderEnvelope("job status", snapshot.submission.job_id, status=snapshot.status,
+        handles=handles, counts={"attempts": len(snapshot.attempts)}, problems=snapshot.problems,
+        data={"request_sha256": str(snapshot.submission.request_sha256),
+              "bundle_dir": snapshot.submission.request["bundle_dir"],
+              "fallbacks": [item.to_dict() for item in snapshot.fallbacks]})
+
+
+def job_result(job_id, *, store: JobStore | None = None):
+    if store is None:
+        with JobStore() as owned:
+            return job_result(job_id, store=owned)
+    envelope = job_status(job_id, store=store)
+    directory = Path(envelope.data["bundle_dir"])
+    if not any(handle.path == "manifest.json" for handle in envelope.handles):
+        return replace(envelope, operation="job result")
+    problems = verify_bundle(directory)
+    if problems:
+        integrity = (ReferenceIntegrity.MISSING if all("missing" in p.message.lower() for p in problems)
+                     else ReferenceIntegrity.CORRUPT)
+        return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=integrity),
+                       problems=(*envelope.problems, *problems))
+    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    if manifest.job_id != envelope.job_id:
+        problem = Problem.make(ErrorCode.BUNDLE_INVALID, "Result bundle belongs to another job", field="manifest.job_id")
+        return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=ReferenceIntegrity.CORRUPT),
+                       problems=(*envelope.problems, problem))
+    artifacts = (*manifest.files, *manifest.records, *manifest.projections)
+    counts = {"files": len(manifest.files), "records": len(manifest.records), "projections": len(manifest.projections),
+              "gaps": len(manifest.gaps), "utterances": 0, "words": 0, "coverage": 0, "review_flags": 0}
+    from .evidence import _projection
+    for artifact in manifest.projections:
+        _, rows = _projection((directory / artifact.path).read_bytes())
+        for row in rows:
+            key = {"utterance": "utterances", "coverage": "coverage", "review-flag": "review_flags"}[row.kind]
+            counts[key] += 1
+            if row.kind == "utterance":
+                counts["words"] += len(row.words)
+    from .stage_tools import observe
+    return replace(envelope, operation="job result", status=manifest.status, counts=counts,
+                   data={**envelope.data, "bundle_id": str(manifest.id),
+                         "manifest_sha256": str(observe(directory / "manifest.json").sha256),
+                         "artifacts": [item.to_dict() for item in artifacts]})
+
+
+def run(job_id, *, store: JobStore | None = None, authority=None, policy: ProviderPolicy | None = None,
+        runner=subprocess_runner, worker=launch_worker):
+    if store is None:
+        with JobStore() as owned:
+            return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker)
+    identifier = _identifier(job_id)
+    snapshot = store.job_status(identifier)
+    if snapshot.attempts:
+        return replace(job_result(identifier, store=store), operation="run")
+    request = _request(snapshot.submission.request)
+    policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline)
+    policy = replace(policy, max_cost_usd=request.max_cost_usd, price_max_age_days=request.price_max_age_days,
+                     offline=request.offline, as_of=policy.scope()["as_of"])
+    try:
+        store.dispatch(identifier, route="provider-pipeline", request=request.to_dict(), authority=authority,
+                       require_unattempted=True,
+                       executor=lambda attempt: _execute(request, policy, store, attempt, runner, worker))
+    except ProviderFailure as exc:
+        if exc.problem.code not in (ErrorCode.INVALID_REQUEST, ErrorCode.DISPATCH_INDETERMINATE) or not store.job_status(identifier).attempts:
+            raise
+    return replace(job_result(identifier, store=store), operation="run")
+
+
+def provide(request: ProvideRequest | dict, *, wait=True, operation_key=None, store: JobStore | None = None, **options):
+    if store is None:
+        with JobStore() as owned:
+            return provide(request, wait=wait, operation_key=operation_key, store=owned, **options)
+    submitted = submit(request, operation_key=operation_key, store=store)
+    result = run(submitted.job_id, store=store, **options) if wait else submitted
+    return replace(result, operation="provide", receipt=submitted.receipt)
+
+
+def _selection(request, query, policy):
+    if not request.engine:
+        return PlanRequest(query, preset=request.preset)
+    if request.engine != "faster-whisper":
+        return PlanRequest(query, route=f"{request.engine}:{request.model}")
+    routes, _, _ = _observe(query, policy)
+    model = request.model
+    matches = [r for r in routes if r.backend == "local" and r.model == model]
+    if not matches:
+        try:
+            model = resolve_model(model, policy.paths or LocalPaths())
+        except LocalError as exc:
+            raise ProviderFailure(Problem.make(ErrorCode.MODEL_NOT_VERIFIED, exc.detail,
+                                               arguments={"model": request.model})) from exc
+        matches = [r for r in routes if r.backend == "local" and r.model_digest == model]
+    if not matches:
+        raise invalid("model", "Local model is absent from provider observations")
+    route = next((r for r in matches if r.eligible), matches[0])
+    return PlanRequest(query, route=route.id)
+
+
+def _unavailable(code, detail, route=None):
+    return Problem.make(ErrorCode(code), detail, arguments={"route": route, "operation": "local status"})
+
+
+def _execute(request, policy, store, attempt, runner, worker):
+    try:
+        with EvidenceWriter(Path(request.bundle_dir), job_id=attempt.job_id, producer=PRODUCER) as writer:
+            with tempfile.TemporaryDirectory(prefix=".provider-", dir=writer.directory.parent) as work:
+                return _pipeline(request, policy, store, attempt, runner, worker, writer, Path(work))
+    except ProviderFailure as exc:
+        return AttemptOutcome(Status(Processing.FAILED), problems=(exc.problem,))
+    except OSError:
+        return AttemptOutcome(Status(Processing.FAILED), problems=(Problem.make(ErrorCode.STORAGE_FAILURE,
+            "Pipeline requires writable bundle storage", arguments={"operation": "store open"}),))
+
+
+def _pipeline(request, policy, store, attempt, runner, worker, writer, work):
+    acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
+    fallbacks, problems = [], []
+    status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
+    references = []
+    try:
+        if urlparse(request.source).scheme in ("http", "https"):
+            acquired = acquire_url(request.source, writer, work_directory=work, runner=runner)
+        else:
+            provenance = None
+            if request.info_json:
+                info_bytes = Path(request.info_json).read_bytes()
+                info = json_object(info_bytes, "info_json")
+                format_id = info.get("format_id")
+                provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
+            acquired = acquire_local(Path(request.source), writer, provenance=provenance, retain_source=True, runner=runner)
+        acquisition_record = EvidenceRecord.from_bytes((writer.directory / acquired.record.path).read_bytes())
+        tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()
+        acquisition_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
+            {}, Status(Processing.SUCCEEDED), (acquired.record,),
+            {"acquired_at": time.time(), "tool": tool["package"], "tool_version": tool["version"],
+             "format_id": acquired.format_id, "url": acquisition_record.options.get("url"),
+             "supplier_asserted": bool(acquisition_record.data.get("provenance"))}))
+        references.append(acquisition_ref)
+        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner)
+        segmentation = segment_audio(prepared, writer)
+        planned = plan_chunks(prepared, segmentation, writer,
+                              limits=EngineLimits(Producer("ai-transcribe.faster-whisper-worker", "1")))
+        query = ProviderQuery(acquired.facts.duration)
+        resolved = resolve_plan(_selection(request, query, policy), policy)
+        if resolved.data is None:
+            raise ProviderFailure(resolved.problems[0])
+        route_plan = RoutePlan.from_dict(resolved.data)
+        snapshot = published(writer.add_bytes(json_bytes(catalog.catalog_snapshot()), extension="json", role="catalog-snapshot"), "catalog")
+        route_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
+            policy.scope(), resolved.status, (snapshot,), route_plan.to_dict()))
+        references.append(route_ref)
+        price_refs = {}
+        for selected in route_plan.routes:
+            route = selected.route
+            price_refs[route.id] = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
+                policy.scope(), Status(Processing.SUCCEEDED), (snapshot, route_ref), route.price_evidence))
+        skipped_local = [s.route for s in route_plan.skipped if s.reason == "ineligible" and s.route.backend == "local"]
+        failure = None
+        previous = None
+        for route in skipped_local if not any(s.route.backend == "local" for s in route_plan.routes) else ():
+            reason = next((r for r in route.reasons if r in route_plan.cloud_fallback_triggers), None)
+            if reason:
+                failure = _unavailable(reason, "Requested local assets are unavailable", route.id)
+                previous = route.id
+                break
+        for selected in route_plan.routes:
+            route = selected.route
+            if selected.activation == "local-unavailable" and failure is None:
+                continue
+            if previous is not None:
+                fallback = Fallback(previous, route.id, failure, replace(route.cost, price_evidence=price_refs[route.id]))
+                fallbacks.append(fallback)
+                store.record_fallbacks(attempt.id, tuple(fallbacks))
+            if route.backend != "local":
+                remaining = tuple(s.route.id for s in route_plan.routes if s.route.backend != "local")
+                problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED,
+                    "Eligible cloud routes have no provider executor", remaining_capabilities=remaining))
+                inference_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
+                    {}, status, (route_ref, price_refs[route.id]),
+                    {"engine": route.engine, "model": route.model, "route_kind": "cloud",
+                     "fallback_reason": failure.code.value if failure else None,
+                     "estimated_cost_usd": route.cost.estimated_usd}))
+                break
+            failure, inference_ref, rows, worker_status = _infer(route, policy, worker, writer, work, planned,
+                                                               prepared, route_ref, price_refs[route.id], failure)
+            if failure is not None:
+                previous = route.id
+                references.append(inference_ref)
+                continue
+            projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
+                                 references=(inference_ref, planned.record, segmentation.record))
+            projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
+            status = Status(worker_status, ResultKind.PARTIAL if worker_status is not Processing.SUCCEEDED else
+                            ResultKind.NONEMPTY if projection.utterances else ResultKind.SUCCESSFUL_EMPTY,
+                            context_currency=ContextCurrency.CURRENT)
+            break
+        else:
+            if failure:
+                problems.append(failure)
+            problems.extend(resolved.problems)
+            for skipped in route_plan.skipped:
+                if skipped.reason == "ineligible" and skipped.route.backend != "local":
+                    for code in ("cost-ceiling-exceeded", "cost-unverifiable"):
+                        if code in skipped.eligibility_reasons:
+                            problems.append(Problem.make(ErrorCode(code), "Cloud route fails the job cost policy",
+                                arguments={"route": skipped.route.id, "max_cost_usd": policy.max_cost_usd,
+                                           "estimate": skipped.route.cost.to_dict()}))
+            if not problems:
+                problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No executable local route remains"))
+        if projection is None:
+            projection = project((), planned.plan, segmentation.speech_map, job_id=attempt.job_id,
+                                 references=tuple(dict.fromkeys((*references, planned.record, segmentation.record))))
+            projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
+    except KeyboardInterrupt:
+        status = Status(Processing.CANCELLED, ResultKind.PARTIAL, context_currency=ContextCurrency.CURRENT)
+    except (ProviderFailure, OSError, ValueError, KeyError, TypeError) as exc:
+        problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(ErrorCode.INVALID_REQUEST,
+            "Pipeline input or stage output is invalid", arguments={"operation": "submit"})
+        problems.append(problem)
+        status = Status(Processing.FAILED, ResultKind.PARTIAL if acquired else ResultKind.NONE,
+                        context_currency=ContextCurrency.CURRENT)
+    finally:
+        if prepared:
+            prepared.close()
+    status = replace(status, reference_integrity=ReferenceIntegrity.MISSING if writer.manifest.gaps else ReferenceIntegrity.INTACT)
+    writer.manifest = replace(writer.manifest, status=status, fallbacks=tuple(fallbacks))
+    outcome_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-outcome", PRODUCER,
+        {}, status, tuple(dict.fromkeys((*references, *((projection_ref,) if projection_ref else ()),
+                                        *((inference_ref,) if inference_ref else ())))),
+        {"status": status.to_dict(), "problems": [p.to_dict() for p in problems]}, tuple(fallbacks)))
+    write_summary(writer, acquired=acquired, acquisition_ref=acquisition_ref, prepared=prepared,
+                  segmentation=segmentation, planned=planned, projection=projection, projection_ref=projection_ref,
+                  inference_ref=inference_ref, outcome_ref=outcome_ref)
+    manifest = writer.finish()
+    return AttemptOutcome(manifest.status, (Reference("manifest.json"),), tuple(problems))
+
+
+def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason):
+    worker_output = work / f"worker-{OpaqueId.mint(IdKind.RECORD)}.jsonl"
+    request_path = work / "request.json"
+    worker_request = planned.worker_request(prepared)
+    request_path.write_bytes(json_bytes({"audio_path": str(worker_request.audio_path),
+        "language": worker_request.language, "decoding": worker_request.decoding,
+        "chunks": [chunk.worker_chunk() for chunk in planned.plan.chunks]}))
+    request_ref = published(writer.add_file(request_path, extension="json", role="worker-request"), "worker-request")
+    worker_log = work / f"worker-log-{OpaqueId.mint(IdKind.RECORD)}.txt"
+    refs = [route_ref, price_ref, planned.record, request_ref]
+    started_at = time.time()
+    failure = None
+    rows = ()
+    worker_status = Processing.FAILED
+    code = None
+    try:
+        assets = preflight(route.profile, route.model_digest, paths=policy.paths)
+        for role, value in (("model-manifest", assets.model["manifest"]), ("runtime-identity", assets.runtime["record"])):
+            refs.append(published(writer.add_bytes(canonical_bytes(value), extension="json", role=role), role))
+        options = {"log_path": worker_log} if worker is launch_worker else {}
+        code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
+                      compute_type="int8" if route.profile == "cpu" else "float16", paths=policy.paths, **options)
+    except LocalError as exc:
+        reason = "worker-start-failed" if exc.detail.startswith("worker cannot start") else exc.code
+        failure = _unavailable(reason, exc.detail, route.id)
+    except OSError:
+        if not worker_output.exists():
+            failure = _unavailable("worker-start-failed", "Local worker could not start", route.id)
+    except KeyboardInterrupt:
+        worker_status = Processing.CANCELLED
+    if worker_output.exists():
+        refs.append(published(writer.add_file(worker_output, extension="jsonl", role="worker-output"), "worker-output"))
+        rows = read_worker_output(worker_output)
+    if worker_log.exists():
+        refs.append(published(writer.add_file(worker_log, extension="txt", role="worker-log"), "worker-log"))
+    terminal = next((row for row in reversed(rows) if row["record"] == "terminal"), None)
+    if code == 130 or terminal and terminal["status"] == "interrupted":
+        worker_status = Processing.CANCELLED
+    elif code == 0 and terminal and terminal["status"] == "complete":
+        complete = {row["chunk"]["id"] for row in rows if row["record"] == "chunk-end" and row["status"] == "complete"}
+        if complete == {chunk.id for chunk in planned.plan.chunks}:
+            worker_status = Processing.SUCCEEDED
+    elif terminal and terminal["stage"] in ("preflight", "load"):
+        error_code = (terminal.get("error") or {}).get("code")
+        reason = error_code if error_code in ("model-not-verified", "engine-not-installed") else "preflight-unavailable"
+        failure = _unavailable(reason, "Local worker could not load verified assets", route.id)
+    elif not rows and worker_status is not Processing.CANCELLED and failure is None:
+        failure = _unavailable("worker-start-failed", "Local worker produced no start evidence", route.id)
+    if any(row["record"] == "chunk-start" for row in rows):
+        failure = None
+    loaded = next((row for row in rows if row["record"] == "loaded"), {})
+    language = next((row["native"].get("language") for row in rows if row["record"] == "chunk-info"), None)
+    evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER, {},
+        Status(Processing.UNAVAILABLE if failure else worker_status), tuple(refs),
+        {"engine": route.engine, "engine_version": loaded.get("versions", {}).get("faster-whisper"),
+         "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,
+         "model_manifest_digest": route.model_digest, "device": loaded.get("device"),
+         "compute_type": loaded.get("compute_type"), "decoding": worker_request.decoding,
+         "language": language, "route_kind": "local", "fallback_reason": fallback_reason.code.value if fallback_reason else None,
+         "estimated_cost_usd": route.cost.estimated_usd, "actual_cost_usd": 0.0,
+         "started_at": started_at, "finished_at": time.time()},
+        ()))
+    return failure, evidence, rows, worker_status

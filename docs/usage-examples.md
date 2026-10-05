@@ -50,6 +50,21 @@ without repeating those variables.
 
 ## Transcription
 
+Evidence bundles with an installed local engine and verified model:
+
+```bash
+ai-transcribe provide /path/to/audio.webm --bundle-dir /path/to/evidence \
+  --engine faster-whisper --model large-v3 --info-json /path/to/audio.info.json \
+  --offline --json
+ai-transcribe jobs status JOB_ID --json
+ai-transcribe provider list --json
+```
+
+The result envelope contains handles, digests and counts. Rich transcripts,
+retained audio, coverage and the consumer summary live in the bundle. See the
+[provider library contract](evidence-provider.md) for receipts, cost policy,
+partial results and library operations.
+
 Default run. This uses `--preset balanced` and chunk-level timestamps. With
 `--backend auto`, provider choice depends on configured credentials and the
 preset's candidate order:

@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from .assets import LocalError, LocalPaths, read_json
@@ -25,7 +26,7 @@ def worker_environment(runtime: dict, hub_cache: Path) -> dict[str, str]:
 
 
 def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_digest: str,
-                  compute_type: str, paths: LocalPaths | None = None) -> int:
+                  compute_type: str, paths: LocalPaths | None = None, log_path: Path | None = None) -> int:
     """Run one verified attempt in the owned interpreter and a fresh hub cache."""
     paths = paths or LocalPaths()
     try:
@@ -43,7 +44,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if output_path.exists():
             raise FileExistsError(output_path)
-        with tempfile.TemporaryDirectory(prefix=".worker-hub-", dir=output_path.parent) as temporary:
+        with tempfile.TemporaryDirectory(prefix=".worker-hub-", dir=output_path.parent) as temporary, ExitStack() as stack:
             hub_cache = Path(temporary)
             command = [str(assets.python), "-I", "-B", "-m", "ai_transcribe.local.worker",
                        "--request", str(request_path.resolve()), "--output", str(output_path.resolve()),
@@ -51,8 +52,12 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                        assets.model["manifest_digest"], "--hub-cache", str(hub_cache.resolve()),
                        "--device", profile, "--compute-type", compute_type]
             try:
+                streams = {}
+                if log_path is not None:
+                    log = stack.enter_context(log_path.open("xb"))
+                    streams = {"stdout": log, "stderr": log}
                 process = subprocess.Popen(command, env=worker_environment(assets.runtime, hub_cache),
-                                           start_new_session=True, pass_fds=(lease,))
+                                           start_new_session=True, pass_fds=(lease,), **streams)
             except OSError as exc:
                 raise LocalError("engine-not-installed", f"worker cannot start: {exc}",
                                  f"ai-transcribe local install faster-whisper --profile {profile}") from exc

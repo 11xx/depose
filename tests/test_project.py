@@ -134,3 +134,17 @@ def test_torn_final_record_does_not_claim_completion(tmp_path):
     path = tmp_path / "worker.jsonl"
     path.write_bytes(b'{"schema":"ai-transcribe-worker-output/1","record":"start"}\n{"record":')
     assert len(read_worker_output(path)) == 1
+
+
+def test_region_labels_do_not_include_a_region_at_the_exclusive_end():
+    from dataclasses import replace
+
+    plan, speech_map = fixture()
+    a = plan.chunks[0]
+    other = replace(speech_map.regions[1], labels=(RegionLabel("singing", P, .9),))
+    speech_map = replace(speech_map, regions=(speech_map.regions[0], other))
+    row = segment(a)
+    row["native"].update(start=1, end=2)
+    utterance = projection(plan, speech_map, [start(a), row, end(a)]).utterances[0]
+    assert utterance.region_ids == (speech_map.regions[0].id,)
+    assert [label.label for label in utterance.labels] == ["music"]

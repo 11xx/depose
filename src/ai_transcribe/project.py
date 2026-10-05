@@ -86,6 +86,12 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     if plan.segmentation_id != speech_map.id or speech_map.duration != plan.samples / plan.sample_rate:
         raise invalid("projection", "Plan and map lineage or duration disagree")
     chunks = {chunk.id: chunk for chunk in plan.chunks}
+    regions_by_id = {region.id: region for region in speech_map.regions}
+    for chunk in plan.chunks:
+        region = regions_by_id.get(chunk.region_id)
+        if (region is None or region.selection is not Selection.SELECTED
+                or chunk.core_start < region.start or chunk.core_end > region.end):
+            raise invalid("projection", "Executable cores must belong to selected map regions")
     starts, ends = {}, {}
     sample_rate = None
     utterances, flags = [], []
@@ -143,7 +149,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             start, end = source(chunk.core_start), source(chunk.core_end)
             text, origin = native["text"], TimingOrigin.CHUNK_ONLY
         regions = tuple(region for region in speech_map.regions
-                        if source(region.start) <= end and source(region.end) > start)
+                        if (source(region.start) <= start < source(region.end) if start == end
+                            else source(region.start) < end and source(region.end) > start))
         labels = tuple(dict.fromkeys(label for region in regions for label in region.labels))
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
                               references, tuple(r.id for r in regions), tuple(words), labels)

@@ -251,7 +251,7 @@ class JobStore:
             return JobSnapshot(submission, status, attempts, problems, tuple(f for a in attempts for f in a.fallbacks))
 
     def register_attempt(self, job_id: OpaqueId, *, route: str, request: dict[str, Any],
-                         fallbacks: tuple[Fallback, ...] = ()) -> AttemptRecord:
+                         fallbacks: tuple[Fallback, ...] = (), require_unattempted: bool = False) -> AttemptRecord:
         require_kind(job_id, IdKind.JOB)
         body = _request_body(request)
         if not isinstance(route, str) or not route:
@@ -264,6 +264,9 @@ class JobStore:
             for existing in self._attempts(connection, job_id):
                 if existing.state is AttemptState.INDETERMINATE:
                     raise ProviderFailure(_indeterminate(existing))
+                if require_unattempted:
+                    raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Job has an established attempt",
+                        arguments={"job_id": str(job_id), "operation": "job status"}))
             connection.execute("INSERT INTO attempts(id, job_id, record) VALUES (?, ?, ?)",
                                (str(attempt.id), str(job_id), attempt.to_bytes()))
             status = replace(Status.from_bytes(job["status"]), processing=Processing.RUNNING)
@@ -287,11 +290,27 @@ class JobStore:
             connection.execute("UPDATE jobs SET status=? WHERE id=?", (outcome.status.to_bytes(), str(attempt.job_id)))
         return attempt
 
+    def record_fallbacks(self, attempt_id: OpaqueId, fallbacks: tuple[Fallback, ...]) -> AttemptRecord:
+        """Retain observed routing transitions before starting another local worker."""
+        require_kind(attempt_id, IdKind.ATTEMPT)
+        with self._transaction() as connection:
+            attempt = self._attempt(connection, attempt_id)
+            if attempt.state is not AttemptState.INDETERMINATE:
+                raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Attempt is already terminal",
+                                                   arguments={"attempt_id": str(attempt_id)}))
+            if attempt.fallbacks != fallbacks[:len(attempt.fallbacks)]:
+                raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Fallback history cannot be replaced",
+                                                   arguments={"attempt_id": str(attempt_id)}))
+            attempt = replace(attempt, fallbacks=fallbacks)
+            connection.execute("UPDATE attempts SET record=? WHERE id=?", (attempt.to_bytes(), str(attempt_id)))
+            return attempt
+
     def dispatch(self, job_id: OpaqueId, *, route: str, request: dict[str, Any],
                  executor: Callable[[AttemptRecord], AttemptOutcome],
                  authority: DispatchAuthority | None = None,
-                 fallbacks: tuple[Fallback, ...] = ()) -> AttemptRecord:
-        attempt = self.register_attempt(job_id, route=route, request=request, fallbacks=fallbacks)
+                 fallbacks: tuple[Fallback, ...] = (), require_unattempted: bool = False) -> AttemptRecord:
+        attempt = self.register_attempt(job_id, route=route, request=request, fallbacks=fallbacks,
+                                        require_unattempted=require_unattempted)
         authority = authority if authority is not None else LocalDispatchAuthority()
         try:
             grant = authority.authorize(attempt)

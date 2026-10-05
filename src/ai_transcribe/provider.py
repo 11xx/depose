@@ -42,7 +42,7 @@ class ProviderQuery(Wire):
 
 @dataclass(frozen=True)
 class ProviderPolicy:
-    price_max_age_days: int
+    price_max_age_days: int = 90
     max_cost_usd: float = 0.20
     offline: bool = False
     allow_cloud: bool = True
@@ -263,7 +263,8 @@ def _failure(code: ErrorCode, message: str, **arguments) -> ProviderEnvelope:
                             problems=(Problem(code, message, None, (Recovery("provider list", arguments),)),))
 
 
-def provider_list(query: ProviderQuery, policy: ProviderPolicy, *, bounds: ProviderBounds) -> ProviderEnvelope:
+def provider_list(query: ProviderQuery = ProviderQuery(0), policy: ProviderPolicy = ProviderPolicy(),
+                  *, bounds: ProviderBounds = ProviderBounds()) -> ProviderEnvelope:
     """Observe local assets and credential presence; never construct a provider client."""
     routes, snapshot_digest, scope = _observe(query, policy)
     offset = 0
@@ -296,3 +297,28 @@ def provider_list(query: ProviderQuery, policy: ProviderPolicy, *, bounds: Provi
               "routes": [{**route.to_dict(), "eligible": route.eligible, "reasons": list(route.reasons)} for route in page],
               "next_cursor": _cursor(scope, end) if end < len(routes) else None},
     )
+
+
+def submit(request, *, operation_key=None, store=None):
+    from .surface import submit as operation
+    return operation(request, operation_key=operation_key, store=store)
+
+
+def run(job_id, **options):
+    from .surface import run as operation
+    return operation(job_id, **options)
+
+
+def job_status(job_id, *, store=None):
+    from .surface import job_status as operation
+    return operation(job_id, store=store)
+
+
+def job_result(job_id, *, store=None):
+    from .surface import job_result as operation
+    return operation(job_id, store=store)
+
+
+def provide(request, *, wait=True, operation_key=None, store=None, **options):
+    from .surface import provide as operation
+    return operation(request, wait=wait, operation_key=operation_key, store=store, **options)

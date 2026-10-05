@@ -252,6 +252,8 @@ class ErrorCode(str, Enum):
     ROUTE_EXHAUSTED = "route-exhausted"
     ENGINE_NOT_INSTALLED = "engine-not-installed"
     MODEL_NOT_VERIFIED = "model-not-verified"
+    PREFLIGHT_UNAVAILABLE = "preflight-unavailable"
+    WORKER_START_FAILED = "worker-start-failed"
     INVALID_REQUEST = "invalid-request"
     AUTHORITY_MISSING = "authority-missing"
     DISPATCH_INDETERMINATE = "dispatch-indeterminate"
@@ -293,6 +295,8 @@ class Problem(Wire):
             ErrorCode.ROUTE_EXHAUSTED: ("provider list",),
             ErrorCode.ENGINE_NOT_INSTALLED: ("local install",),
             ErrorCode.MODEL_NOT_VERIFIED: ("models verify",),
+            ErrorCode.PREFLIGHT_UNAVAILABLE: ("local status",),
+            ErrorCode.WORKER_START_FAILED: ("local install",),
             ErrorCode.INVALID_REQUEST: ("submit",),
             ErrorCode.AUTHORITY_MISSING: ("authority open",),
             ErrorCode.DISPATCH_INDETERMINATE: ("job status",),

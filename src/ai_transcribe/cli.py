@@ -94,6 +94,10 @@ def main(argv: list[str] | None = None) -> int:
         from .local.cli import main as local_main
 
         return local_main(argv)
+    if argv and argv[0] in ("provide", "provider", "jobs"):
+        from .provider_cli import main as provider_main
+
+        return provider_main(argv)
     args = _parse_args(argv)
     try:
         return _run(args)
