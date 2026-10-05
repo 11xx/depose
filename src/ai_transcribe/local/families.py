@@ -1,6 +1,9 @@
 """Immutable local model formats and worker precision contracts."""
 
 COHERE_REVISION = "b1eacc2686a3d08ceaae5f24a88b1d519620bc09"
+COHERE_MAX_INPUT_SECONDS = 35.0
+COHERE_MAX_NEW_TOKENS = 1000
+COHERE_DECODER_POSITIONS = 1024
 ALIGNER_REVISION = "c07281df297b9905d24a508279258cccf987a064"
 ENGINES = ("faster-whisper", "cohere-transcribe", "qwen3-align")
 MODEL_PINS = {

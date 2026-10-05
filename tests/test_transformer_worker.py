@@ -18,6 +18,19 @@ from ai_transcribe.local.launch import worker_environment
 from test_local_assets import fake_installer
 
 
+class Tensor(np.ndarray):
+    def to(self, device):
+        assert device == "cpu"
+        return self
+
+    def cpu(self):
+        return self
+
+
+def tensor(values):
+    return np.asarray(values).view(Tensor)
+
+
 def model(tmp_path, engine="cohere-transcribe"):
     root = tmp_path / engine
     root.mkdir()
@@ -147,6 +160,14 @@ def test_native_api_adapter_accepts_prepared_pcm_and_offline_loads(job, monkeypa
             return [[1, 2]]
     class Processor:
         timestamp_segment_time = 80
+        tokenizer = SimpleNamespace(eos_token_id=3, batch_decode=lambda tokens, **options: [" Example text "])
+        def __call__(self, *, audio, text, **options):
+            assert audio[0].dtype == np.float32 and text == ["example prompt"]
+            assert options == {"sampling_rate": 16000, "return_tensors": "pt", "return_attention_mask": True}
+            calls.append("asr-input")
+            return {"input_ids": tensor([[7, 4, 6, 8, 8, 5, 9, 11, 12]]),
+                    "attention_mask": tensor([[1] * 9]), "input_features": tensor([[1, 2]]),
+                    "length": tensor([2])}
         def prepare_forced_aligner_inputs(self, *, audio, transcript, language, **options):
             assert isinstance(audio, np.ndarray) and audio.dtype == np.float32
             assert transcript == " Example text " and language == "pt"
@@ -167,13 +188,17 @@ def test_native_api_adapter_accepts_prepared_pcm_and_offline_loads(job, monkeypa
             return self
         def __call__(self, **inputs):
             return SimpleNamespace(logits=Logits())
-        def transcribe(self, **options):
-            assert options["batch_size"] == 1 and options["compile"] is False
-            assert options["pipeline_detokenization"] is False and options["language"] == "pt"
-            assert options["sample_rates"] == [16000]
-            assert options["audio_arrays"][0].dtype == np.float32
-            calls.append("asr-input")
-            return [" Example text "]
+        def build_prompt(self, **options):
+            assert options == {"language": "pt", "punctuation": True}
+            return "example prompt"
+        def generate(self, **options):
+            assert options["max_new_tokens"] == worker.COHERE_DECODING["max_new_tokens"] == 1000
+            assert options["do_sample"] is False and options["num_beams"] == 1
+            assert options["decoder_start_token_id"] == 7 and options["use_cache"] is True
+            assert options["return_dict_in_generate"] is False
+            assert "input_ids" not in options and "attention_mask" not in options
+            assert options["decoder_attention_mask"].tolist() == [[1] * 9]
+            return tensor([options["decoder_input_ids"][0].tolist() + [20, 21, 3]])
     def load_processor(path, **options):
         assert options["local_files_only"] and options["token"] is False
         assert options["trust_remote_code"] == (engine == "cohere-transcribe")
@@ -197,7 +222,83 @@ def test_native_api_adapter_accepts_prepared_pcm_and_offline_loads(job, monkeypa
     audio = worker.read_window(Path(json.loads(job["request_path"].read_text())["audio_path"]), 16000, 40000)
     backend = worker.load_backend(engine, job["model_path"], "cpu", "float32")
     result = backend.infer(audio, "pt", " Example text " if engine == "qwen3-align" else None)
-    assert result["text"] == " Example text "
+    assert result["text"] == (" Example text " if engine == "qwen3-align" else "Example text")
     if engine == "qwen3-align":
         assert len(result["units"]) == 2 and result["class_ids"] == [[1, 2]]
+    else:
+        assert result["generation"]["generated_tokens"] == 3
+        assert result["generation"]["stop_reason"] == "eos"
+        assert result["raw"]["sequences"][0][-3:] == [20, 21, 3]
     assert calls[0] == ("seed", 0)
+
+
+@pytest.fixture
+def generator():
+    prompt = [7, 4, 6, 8, 8, 5, 9, 11, 12]
+    decoded = []
+    state = SimpleNamespace(tokens=[20, 21, 3], prompt=prompt, decoded=decoded, calls=[])
+    def process(**options):
+        return {"input_ids": tensor([state.prompt]), "attention_mask": tensor([[1] * len(state.prompt)])}
+    def decode(tokens, **options):
+        assert options == {"skip_special_tokens": True}
+        decoded.extend(tokens)
+        return ["Example text"]
+    def generate(**options):
+        state.calls.append(options)
+        return tensor([state.prompt + state.tokens])
+    state.model = SimpleNamespace(device="cpu", build_prompt=lambda **options: "example prompt", generate=generate)
+    class Processor:
+        tokenizer = SimpleNamespace(eos_token_id=3, batch_decode=decode)
+        def __call__(self, **options):
+            return process(**options)
+    state.processor = Processor()
+    return state
+
+
+@pytest.mark.parametrize("count,eos", [(300, True), (1000, True), (1000, False)])
+def test_generation_counts_tokens_excluding_prompt_and_distinguishes_eos(generator, count, eos):
+    generator.tokens = [20] * (count - int(eos)) + ([3] if eos else [])
+    result = worker.cohere_hypothesis(generator.model, generator.processor, np.zeros(16000), "pt")
+    assert result["generation"] == {"generated_tokens": count, "max_new_tokens": 1000,
+        "limit_reached": count == 1000, "eos_reached": eos, "stop_reason": "eos" if eos else "max-new-tokens"}
+    assert len(result["raw"]["sequences"][0]) == 9 + count
+    assert generator.decoded == [[20] * (count - int(eos))]
+
+
+def test_generation_capacity_is_checked_before_inference(generator):
+    generator.prompt = [7] * 25
+    with pytest.raises(ValueError, match="decoder capacity"):
+        worker.cohere_hypothesis(generator.model, generator.processor, np.zeros(16000), "pt")
+    assert not generator.calls
+
+
+def test_generation_without_eos_or_bound_is_not_complete(generator):
+    generator.tokens = [20] * 300
+    with pytest.raises(ValueError, match="without EOS"):
+        worker.cohere_hypothesis(generator.model, generator.processor, np.zeros(16000), "pt")
+
+
+def test_truncation_retains_partial_text_and_continues_other_windows(job, monkeypatch):
+    request = json.loads(job["request_path"].read_text())
+    request["chunks"].append({"id": "second-window", "input_start": 2.0, "core_start": 2.0,
+                              "core_end": 2.5, "input_end": 3.0})
+    write_json(job["request_path"], request)
+    calls = []
+    class Backend:
+        def infer(self, audio, language):
+            calls.append(language)
+            return {"text": "Example text", "raw": [20], "generation": {
+                "generated_tokens": 1000 if len(calls) == 1 else 3, "max_new_tokens": 1000,
+                "limit_reached": len(calls) == 1, "eos_reached": len(calls) != 1,
+                "stop_reason": "max-new-tokens" if len(calls) == 1 else "eos"}}
+    monkeypatch.setattr(worker, "load_backend", lambda *args: Backend())
+    assert worker.run_worker(**job) == 3
+    rows = records(job)
+    assert len([row for row in rows if row["record"] == "hypothesis"]) == 2
+    assert len([row for row in rows if row["record"] == "segment"]) == 2
+    observation = next(row for row in rows if row["record"] == "truncation")
+    assert observation["chunk"]["id"] == "example-window"
+    assert observation["observation"]["code"] == "generation-truncated"
+    assert [row["status"] for row in rows if row["record"] == "chunk-end"] == ["partial", "complete"]
+    assert rows[-1]["status"] == "partial" and rows[-1]["completed_chunks"] == 1
+    assert rows[-1]["error"]["code"] == "generation-truncated"

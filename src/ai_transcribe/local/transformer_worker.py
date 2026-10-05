@@ -12,14 +12,14 @@ import wave
 from pathlib import Path
 
 from .assets import MODEL_MANIFEST, LocalError, read_json
-from .families import compute_types
+from .families import COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS, compute_types
 from .models import check_manifest
 from .snapshot import verify_snapshot
 from .worker import RecordWriter, WorkerInterrupted, WorkerRequest, _error, _interrupt, _version, configure_offline, serialize_native
 
 COHERE_DECODING = {"batch_size": 1, "compile": False, "pipeline_detokenization": False,
                    "punctuation": True, "do_sample": False, "num_beams": 1,
-                   "max_new_tokens": 256, "seed": 0}
+                   "max_new_tokens": COHERE_MAX_NEW_TOKENS, "seed": 0}
 COHERE_LANGUAGES = ("en", "fr", "de", "es", "it", "pt", "nl", "pl", "el", "ar", "ja", "zh", "vi", "ko")
 ALIGN_LANGUAGES = ("en", "pt", "zh", "yue", "fr", "de", "it", "ja", "ko", "ru", "es")
 ALIGN_DECODING = {"batch_size": 1, "compile": False, "seed": 0, "attention": "eager",
@@ -62,6 +62,36 @@ def alignment_units(words, timestamps, duration):
     return units
 
 
+def cohere_hypothesis(model, processor, audio, language):
+    prompt = model.build_prompt(language=language, punctuation=COHERE_DECODING["punctuation"])
+    inputs = processor(audio=[audio], text=[prompt], sampling_rate=16000, return_tensors="pt",
+                       return_attention_mask=True)
+    inputs = {key: value.to(model.device) for key, value in inputs.items()}
+    inputs["decoder_input_ids"] = inputs.pop("input_ids")
+    inputs["decoder_attention_mask"] = inputs.pop("attention_mask")
+    prompt_ids = inputs["decoder_input_ids"].cpu().tolist()[0]
+    limit = COHERE_DECODING["max_new_tokens"]
+    if len(prompt_ids) + limit > COHERE_DECODER_POSITIONS:
+        raise ValueError("Cohere prompt and generation bound exceed decoder capacity")
+    sequences = model.generate(**inputs, max_new_tokens=limit, do_sample=COHERE_DECODING["do_sample"],
+                               num_beams=COHERE_DECODING["num_beams"], use_cache=True,
+                               decoder_start_token_id=prompt_ids[0], return_dict_in_generate=False).cpu().tolist()
+    if len(sequences) != 1 or sequences[0][:len(prompt_ids)] != prompt_ids:
+        raise ValueError("Cohere generation must retain the single window's decoder prompt")
+    generated = sequences[0][len(prompt_ids):]
+    eos = processor.tokenizer.eos_token_id
+    eos_reached = eos in generated
+    count = generated.index(eos) + 1 if eos_reached else len(generated)
+    if count > limit or not eos_reached and count != limit:
+        raise ValueError("Cohere generation stopped without EOS or the recorded token bound")
+    tokens = generated[:count - 1] if eos_reached else generated
+    text = processor.tokenizer.batch_decode([tokens], skip_special_tokens=True)[0].strip()
+    return {"text": text, "raw": {"sequences": sequences},
+            "generation": {"generated_tokens": count, "max_new_tokens": limit,
+                           "limit_reached": count == limit, "eos_reached": eos_reached,
+                           "stop_reason": "eos" if eos_reached else "max-new-tokens"}}
+
+
 def load_backend(engine: str, model_path: Path, device: str, compute_type: str):
     torch = importlib.import_module("torch")
     transformers = importlib.import_module("transformers")
@@ -97,12 +127,7 @@ def load_backend(engine: str, model_path: Path, device: str, compute_type: str):
                         "timestamp_segment_time": processor.timestamp_segment_time,
                         "units": alignment_units(words[0], timestamps, len(audio) / 16000)}
             with torch.inference_mode():
-                result = model.transcribe(processor=processor, language=language, audio_arrays=[audio],
-                                          sample_rates=[16000], batch_size=1, compile=False,
-                                          pipeline_detokenization=False, punctuation=True)
-            if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], str):
-                raise ValueError("Cohere must return one text hypothesis per window")
-            return {"text": result[0], "raw": result}
+                return cohere_hypothesis(model, processor, audio, language)
 
     return Backend()
 
@@ -115,7 +140,7 @@ def validate_pcm(path: Path, chunks) -> int:
         samples = reader.getnframes()
     for chunk in chunks:
         first, last = round(chunk.input_start * 16000), round(chunk.input_end * 16000)
-        if not 0 <= first < last <= samples or last - first > 35 * 16000:
+        if not 0 <= first < last <= samples or last - first > COHERE_MAX_INPUT_SECONDS * 16000:
             raise ValueError("window must contain reference samples and fit the 35 second cap")
     return samples
 
@@ -186,16 +211,24 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
                           else backend.infer(audio, language))
                 writer.emit("alignment" if texts is not None else "hypothesis", chunk=current, sample_start=first, sample_end=last,
                             language=language, native=serialize_native(native))
+                truncation = None
+                if native.get("generation", {}).get("stop_reason") == "max-new-tokens":
+                    truncation = {"code": "generation-truncated", "message": "Cohere reached its token bound without EOS",
+                                  "recovery": "Submit a fresh job with shorter input windows.",
+                                  **native["generation"]}
+                    writer.emit("truncation", chunk=current, observation=truncation)
+                    status, error = "partial", truncation
                 if native["text"]:
                     writer.emit("segment", chunk=current, segment_index=0,
                                 native={"text": native["text"], "start": None, "end": None,
                                         "words": native.get("units", []),
                                         "timing_origin": "aligned" if texts is not None else "untimed",
                                         "word_joiner": "" if language == "zh" else " "})
-                writer.emit("chunk-end", chunk=current, status="complete", segment_count=int(bool(native["text"])),
+                writer.emit("chunk-end", chunk=current, status="partial" if truncation else "complete",
+                            error=truncation, segment_count=int(bool(native["text"])),
                             result_kind="nonempty" if native["text"] else "successful-empty",
                             inference_wall_seconds=time.perf_counter() - infer_started)
-                completed += 1
+                completed += int(truncation is None)
                 current, infer_started = None, None
         except (KeyboardInterrupt, WorkerInterrupted) as exc:
             status, error = "interrupted", _error(exc)

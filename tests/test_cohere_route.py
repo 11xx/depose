@@ -36,7 +36,11 @@ def engine_worker(policy, tmp_path, monkeypatch, calls, *, failure=None, null=Fa
         def infer(self, audio, language, text=None):
             assert len(audio) <= 35 * 16000 and language == "pt"
             if self.engine == "cohere-transcribe":
-                return {"text": " Example text ", "raw": [" Example text "]}
+                native = {"text": " Example text ", "raw": [" Example text "]}
+                if failure == "truncation":
+                    native["generation"] = {"generated_tokens": 1000, "max_new_tokens": 1000,
+                                            "limit_reached": True, "eos_reached": False, "stop_reason": "max-new-tokens"}
+                return native
             assert text == " Example text "
             if failure == "inference":
                 raise RuntimeError("example alignment failure")
@@ -141,6 +145,27 @@ def test_unset_language_refuses_composed_route_honestly(context, tmp_path):
                      worker=lambda *args, **kwargs: pytest.fail("worker launched without language"))
     assert result.status.processing is Processing.UNAVAILABLE
     assert any(problem.code is ErrorCode.LANGUAGE_REQUIRED for problem in result.problems)
+
+
+@pytest.mark.parametrize("engine", ["cohere-transcribe", "cohere+qwen3-align"])
+def test_generation_truncation_is_typed_and_preserves_partial_projection(context, tmp_path, monkeypatch, engine):
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine=engine, model=engine, profile="cpu", compute_type="float32",
+                      languages=("pt-BR",), timing="word" if engine == "cohere+qwen3-align" else "any")
+    calls = []
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
+                     worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure="truncation"))
+    assert calls == ["cohere-transcribe"]
+    assert result.status.processing is Processing.FAILED and result.status.result_kind is ResultKind.PARTIAL
+    problem = next(problem for problem in result.problems if problem.code is ErrorCode.GENERATION_TRUNCATED)
+    assert problem.recovery[0].arguments["windows"]
+    assert verify_bundle(request.bundle_dir) == ()
+    manifest = json.loads((Path(request.bundle_dir) / "manifest.json").read_text())
+    projection = Path(request.bundle_dir) / manifest["projections"][0]["path"]
+    rows = [json.loads(line) for line in projection.read_text().splitlines()]
+    assert any(row.get("kind") == "utterance" and "Example" in row["text"] for row in rows)
+    assert any(row.get("kind") == "coverage" and row["state"] == "failed" for row in rows)
 
 
 def test_missing_stage_lock_is_a_typed_listing_refusal(context, monkeypatch):

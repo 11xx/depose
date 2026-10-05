@@ -921,6 +921,13 @@ ai-transcribe /srv/media/recording.webm --model local:cohere+qwen3-align \
 ASR and alignment execute serially in separate worker processes. A recorded
 child plan partitions shared cores into inputs capped at 35 seconds. Hypotheses
 are retained before alignment; exact window text and PCM reach the aligner.
+ASR passes a 1000-token generation bound, retains generated token IDs and
+counts, and distinguishes EOS from bound exhaustion. A bound hit without EOS
+retains the text and a typed `generation-truncated` observation, yields partial
+result status and failed core coverage, and skips alignment. Other ASR windows
+are still attempted. EOS at the bound retains the limit-hit fact with a complete
+outcome. The bound and its tokenizer/frame-rate budget are documented in
+[the local runtime contract](local-runtime.md#transformer-runtime-families).
 Matched word or Chinese-character boundaries use the existing source-clock
 projector and midpoint ownership. Null units retain supplied text with `untimed`
 origin and an attributed review flag. An incomplete, refused or failed alignment

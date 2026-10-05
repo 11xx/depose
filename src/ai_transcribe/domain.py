@@ -260,6 +260,7 @@ class ErrorCode(str, Enum):
     WORKER_START_FAILED = "worker-start-failed"
     LANGUAGE_REQUIRED = "language-required"
     ALIGNMENT_FAILED = "alignment-failed"
+    GENERATION_TRUNCATED = "generation-truncated"
     INVALID_REQUEST = "invalid-request"
     AUTHORITY_MISSING = "authority-missing"
     DISPATCH_INDETERMINATE = "dispatch-indeterminate"
@@ -308,6 +309,7 @@ class Problem(Wire):
             ErrorCode.WORKER_START_FAILED: ("local install",),
             ErrorCode.LANGUAGE_REQUIRED: ("submit",),
             ErrorCode.ALIGNMENT_FAILED: ("submit", "models verify", "local status"),
+            ErrorCode.GENERATION_TRUNCATED: ("submit",),
             ErrorCode.INVALID_REQUEST: ("submit",),
             ErrorCode.AUTHORITY_MISSING: ("authority open",),
             ErrorCode.DISPATCH_INDETERMINATE: ("job status",),

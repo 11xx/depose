@@ -420,6 +420,32 @@ seeks each retained input window, and allocates only that window's float samples
 Every window is capped at 35 seconds; the shared planner supplies core ownership
 and padding. Batch size is one, compilation and pipelined detokenization are off,
 greedy decoding is fixed, and no hypothesis is discarded before alignment.
+The worker passes `max_new_tokens=1000` to Cohere's `generate()` with the
+processor's decoder prompt and mask. The pinned `transcribe()` convenience API
+hardcodes 256 tokens, accepts no bound override and returns only text.
+`generation_config.json` supplies token identities; the `config.json` decoding
+beam fields do not control this generation call. The nine-token prompt plus
+the 1000-token bound fits the decoder's fixed 1024-position table; an oversized
+prompt is refused before generation.
+
+Cohere uses a 16384-piece SentencePiece BPE tokenizer with byte fallback.
+A 35-second window has about 438 encoder frames: a 10 ms feature stride and
+eightfold subsampling yield 12.5 frames/second. A conservative planning budget
+of two text tokens per encoder frame is 875 tokens, or 25 tokens/second
+(600 words/minute averaging 2.5 BPE tokens/word). The 1000-token bound leaves
+room for punctuation and EOS at that rate. Encoder frames do not constrain
+autoregressive output length; unusual byte-fallback text or repeated output
+can still exhaust a finite bound.
+
+Every hypothesis retains the full generated sequence, generated-token count
+excluding the prompt but including EOS, the bound, `limit_reached`,
+`eos_reached` and `stop_reason`. A bound hit without EOS emits a typed
+`generation-truncated` observation and a partial chunk outcome. Other windows
+are attempted; the worker and provider result remain partial, yielded text is
+projected with failed coverage, and alignment is skipped. EOS at the bound is
+a complete hypothesis with `limit_reached: true`. A fresh job with shorter
+input windows is the explicit recovery; truncation never triggers another pass.
+
 An explicit supported language is required; regional hints retain their original
 value and select the corresponding base-language code. Cohere has no language
 identification and supplies no timing. Raw hypotheses retain actual sample

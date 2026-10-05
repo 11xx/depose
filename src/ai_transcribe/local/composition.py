@@ -7,6 +7,7 @@ from ..domain import ErrorCode, EvidenceRecord, IdKind, OpaqueId, Problem, Proce
 from ..engines import EngineResult
 from ..segment import bound_plan
 from ..stage_tools import record
+from .families import COHERE_MAX_INPUT_SECONDS
 
 PRODUCER = Producer("ai-transcribe.serial-alignment", "1")
 
@@ -36,7 +37,7 @@ class TransformerEngine:
     worker: object
 
     def infer(self, route, context, fallback_reason):
-        planned = bound_plan(context.prepared, context.planned, context.writer, max_input_seconds=35.0)
+        planned = bound_plan(context.prepared, context.planned, context.writer, max_input_seconds=COHERE_MAX_INPUT_SECONDS)
         stages = route.stages
         asr_route = stage_route(route, stages[0])
         failure, asr_ref, asr_rows, status = self.infer_worker(
@@ -45,7 +46,14 @@ class TransformerEngine:
             available_local_profiles=context.available_local_profiles, recovery_preset=context.recovery_preset,
             languages=context.languages, recovery_route=route)
         if failure is not None or status is not Processing.SUCCEEDED or len(stages) == 1:
-            return EngineResult(planned, asr_ref, asr_rows, status, failure)
+            truncations = [row for row in asr_rows if row["record"] == "truncation"]
+            problems = ()
+            if truncations:
+                problems = (Problem.make(ErrorCode.GENERATION_TRUNCATED,
+                    "ASR reached its generation bound; partial hypotheses are retained",
+                    arguments={"route": route.id, "windows": [{"chunk": row["chunk"], **row["observation"]}
+                               for row in truncations], "operation": "submit a fresh job with shorter input windows"}),)
+            return EngineResult(planned, asr_ref, asr_rows, status, failure, problems=problems)
         texts = {chunk.id: "" for chunk in planned.plan.chunks}
         for row in asr_rows:
             if row["record"] == "hypothesis":
@@ -72,7 +80,7 @@ class TransformerEngine:
         status = Processing.CANCELLED if align_status is Processing.CANCELLED else (
             Processing.FAILED if problems else Processing.SUCCEEDED)
         evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
-            {"serial": True, "language": context.languages, "max_input_seconds": 35.0},
+            {"serial": True, "language": context.languages, "max_input_seconds": COHERE_MAX_INPUT_SECONDS},
             Status(status, ResultKind.PARTIAL if problems else ResultKind.NONEMPTY if any(texts.values()) else ResultKind.SUCCESSFUL_EMPTY),
             (asr_ref, align_ref, planned.record, context.route_ref),
             {"engine": route.engine, "model": route.model, "route_kind": "local", "stages": list(stages),
