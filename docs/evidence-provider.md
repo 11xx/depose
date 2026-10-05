@@ -436,6 +436,7 @@ facts are null. The groups are:
 - `retained_audio`: file, digest, bytes, codec, bitrate, `native` or `transcode`
   derivation, and source digest when derived.
 - `inference`: engine/version, model/repository/revision/manifest digest,
+  model acquisition provenance (`hub-verified`, `supplier-asserted`, or unknown),
   observed device/compute type, decoding, language, local/cloud route kind,
   fallback reason, estimated/actual costs and attempt start/finish times.
 - `projection`: ID, file/digest, segmentation and plan IDs, and timing origins.

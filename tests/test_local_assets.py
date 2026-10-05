@@ -10,7 +10,7 @@ import pytest
 
 from ai_transcribe.cli import main
 from ai_transcribe.local.assets import (
-    MODEL_MANIFEST, LocalError, LocalPaths, digest, read_json, write_json,
+    MODEL_ACQUISITION, MODEL_MANIFEST, LocalError, LocalPaths, digest, read_json, write_json,
 )
 from ai_transcribe.local.models import (
     RemoteFile, build_manifest, fetch_model, import_model, model_status, verify_model,
@@ -125,6 +125,20 @@ def test_import_requires_manifest_and_preserves_source(paths, tmp_path):
     assert {path.name: path.read_bytes() for path in root.iterdir()} == original
     assert verify_model(imported["manifest_digest"], paths=paths) == imported
     assert import_model(root, paths=paths) == imported
+
+
+def test_acquisition_is_outside_digest_and_import_cannot_assert_hub_verification(paths, tmp_path):
+    root = model_directory(tmp_path)
+    write_json(root / MODEL_ACQUISITION, {"schema": "ai-transcribe-model-acquisition/1", "method": "hub-verified"})
+    imported = import_model(root, paths=paths)
+    assert imported["acquisition"]["method"] == "supplier-asserted"
+    assert build_manifest(root, repo=REPO, revision=REVISION) == imported["manifest"]
+    fetched = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
+    assert fetched["manifest_digest"] == imported["manifest_digest"]
+    assert fetched["acquisition"]["method"] == "hub-verified"
+    assert import_model(root, paths=paths)["acquisition"] == fetched["acquisition"]
+    (Path(fetched["path"]) / MODEL_ACQUISITION).unlink()
+    assert verify_model(fetched["manifest_digest"], paths=paths)["acquisition"] is None
 
 
 @pytest.mark.parametrize("asset", ["model.bin", "tokenizer.json", MODEL_MANIFEST])

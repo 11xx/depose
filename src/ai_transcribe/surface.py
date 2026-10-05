@@ -538,6 +538,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     code = None
     load_error = None
     admission = None
+    model_acquisition = None
 
     def observe_admission(value):
         nonlocal admission
@@ -545,8 +546,12 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
 
     try:
         assets = preflight(route.profile, route.model_digest, paths=policy.paths)
+        model_acquisition = assets.model["acquisition"]
         for role, value in (("model-manifest", assets.model["manifest"]), ("runtime-identity", assets.runtime["record"])):
             refs.append(published(writer.add_bytes(canonical_bytes(value), extension="json", role=role), role))
+        if model_acquisition is not None:
+            refs.append(published(writer.add_bytes(canonical_bytes(model_acquisition), extension="json",
+                                                   role="model-acquisition"), "model-acquisition"))
         if worker is launch_worker:
             options = {"log_path": worker_log, "model_name": route.model,
                        "gpu_memory_margin_mb": policy.gpu_memory_margin_mb,
@@ -602,6 +607,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         Status(Processing.UNAVAILABLE if failure else worker_status), tuple(refs),
         {"engine": route.engine, "engine_version": loaded.get("versions", {}).get("faster-whisper"),
          "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,
+         "model_acquisition": model_acquisition,
          "model_manifest_digest": route.model_digest, "device": loaded.get("device"),
          "compute_type": loaded.get("compute_type"), "decoding": worker_request.decoding,
          "gpu_admission": admission, "load_error": load_error, "problem": failure.to_dict() if failure else None,

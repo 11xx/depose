@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .assets import (
-    HEX_DIGEST, MODEL_MANIFEST, MODEL_SCHEMA, REVISION, LocalError, LocalPaths,
+    HEX_DIGEST, MODEL_ACQUISITION, MODEL_MANIFEST, MODEL_SCHEMA, REVISION, LocalError, LocalPaths,
     contained, digest, exclusive_lock, file_digest, inventory, read_json,
     safe_relative, verify_files, write_json,
 )
@@ -109,18 +109,46 @@ def check_manifest(root: Path, manifest: dict, expected_digest: str | None = Non
     return actual
 
 
-def _publish(stage: Path, manifest: dict, paths: LocalPaths, name: str | None) -> dict:
+def _acquisition(root: Path) -> dict | None:
+    path = contained(root, MODEL_ACQUISITION)
+    if not path.exists():
+        return None
+    value = read_json(path)
+    if (value.get("schema") != "ai-transcribe-model-acquisition/1"
+            or value.get("method") not in ("hub-verified", "supplier-asserted")):
+        raise ValueError("unsupported model acquisition record")
+    return value
+
+
+def _record_acquisition(root: Path, method: str) -> dict:
+    value = {"schema": "ai-transcribe-model-acquisition/1", "method": method}
+    with tempfile.NamedTemporaryFile(prefix=".acquisition-", dir=root, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        write_json(temporary, value)
+        os.replace(temporary, root / MODEL_ACQUISITION)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return value
+
+
+def _publish(stage: Path, manifest: dict, paths: LocalPaths, name: str | None, method: str) -> dict:
     model_digest = check_manifest(stage, manifest)
     destination = paths.models / model_digest
     write_json(stage / MODEL_MANIFEST, manifest)
+    acquisition = _record_acquisition(stage, method)
     with exclusive_lock(paths.models / ".publish.lock"):
         if destination.exists():
             check_manifest(destination, read_json(destination / MODEL_MANIFEST), model_digest)
+            existing = _acquisition(destination)
+            acquisition = (existing if existing and existing["method"] == "hub-verified"
+                           else _record_acquisition(destination, method))
         else:
             stage.rename(destination)
     if name is not None:
         _set_name(paths, name, model_digest)
-    return {"manifest_digest": model_digest, "path": str(destination), "manifest": manifest}
+    return {"manifest_digest": model_digest, "path": str(destination), "manifest": manifest,
+            "acquisition": acquisition}
 
 
 def _set_name(paths: LocalPaths, name: str, model_digest: str) -> None:
@@ -151,7 +179,7 @@ def fetch_model(repo: str, revision: str, *, paths: LocalPaths | None = None,
             stage = Path(directory)
             files = fetcher.files(repo, revision)
             names = [file.path for file in files]
-            if len(names) != len(set(names)) or MODEL_MANIFEST in names:
+            if len(names) != len(set(names)) or {MODEL_MANIFEST, MODEL_ACQUISITION}.intersection(names):
                 raise ValueError("duplicate or reserved model file")
             for file in files:
                 target = contained(stage, file.path)
@@ -167,7 +195,7 @@ def fetch_model(repo: str, revision: str, *, paths: LocalPaths | None = None,
                     if blob != file.git_blob:
                         raise ValueError(f"download Git blob mismatch: {file.path}")
             manifest = build_manifest(stage, repo=repo, revision=revision)
-            return _publish(stage, manifest, paths, name)
+            return _publish(stage, manifest, paths, name, "hub-verified")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("model-not-verified", str(exc), recovery) from exc
 
@@ -185,7 +213,7 @@ def import_model(directory: Path, *, paths: LocalPaths | None = None, name: str 
                 target = stage / safe_relative(record["path"])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(contained(directory, record["path"]), target)
-            return _publish(stage, manifest, paths, name)
+            return _publish(stage, manifest, paths, name, "supplier-asserted")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc
 
@@ -213,7 +241,8 @@ def verify_model(selector: str, *, paths: LocalPaths | None = None) -> dict:
     try:
         manifest = read_json(contained(root, MODEL_MANIFEST))
         check_manifest(root, manifest, model_digest)
-        return {"manifest_digest": model_digest, "path": str(root), "manifest": manifest}
+        return {"manifest_digest": model_digest, "path": str(root), "manifest": manifest,
+                "acquisition": _acquisition(root)}
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc
 

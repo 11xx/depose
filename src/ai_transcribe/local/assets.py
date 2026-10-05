@@ -12,6 +12,7 @@ from typing import Any
 RUNTIME_SCHEMA = "ai-transcribe-local-runtime/1"
 MODEL_SCHEMA = "ai-transcribe-model-manifest/1"
 MODEL_MANIFEST = "model-manifest.json"
+MODEL_ACQUISITION = "model-acquisition.json"
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 REVISION = re.compile(r"[0-9a-fA-F]{40}\Z")
 
@@ -85,7 +86,7 @@ def inventory(root: Path, *, runtime: bool = False) -> list[dict[str, Any]]:
         for name in sorted(files + links):
             path = base / name
             relative = path.relative_to(root).as_posix()
-            if relative == ("runtime.json" if runtime else MODEL_MANIFEST):
+            if relative in ({"runtime.json"} if runtime else {MODEL_MANIFEST, MODEL_ACQUISITION}):
                 continue
             if path.is_symlink():
                 if not runtime or not path.resolve().is_relative_to(root.resolve()):

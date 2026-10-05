@@ -122,7 +122,7 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
                         references=_references(prepared.retained_record, prepared.retained_audio,
                                                acquired.record, media_ref, acquired.facts.probe_output))
     inference = {key: None for key in ("engine", "engine_version", "model", "model_repo", "model_revision",
-                 "model_manifest_digest", "device", "compute_type", "decoding", "language", "route_kind",
+                 "model_manifest_digest", "model_acquisition", "device", "compute_type", "decoding", "language", "route_kind",
                  "fallback_reason", "estimated_cost_usd", "actual_cost_usd", "started_at", "finished_at")}
     if inference_ref:
         inference_record = _record(writer, inference_ref)

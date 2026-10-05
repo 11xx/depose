@@ -210,6 +210,9 @@ def test_summary_digests_and_identities_have_direct_evidence(context, tmp_path, 
     model = json.loads(inference_files["model-manifest"].read_bytes())
     assert data["inference"]["model_repo"] == model["repo"]
     assert data["inference"]["model_revision"] == model["revision"]
+    acquisition = json.loads(inference_files["model-acquisition"].read_bytes())
+    assert acquisition == data["inference"]["model_acquisition"]
+    assert acquisition["method"] == "supplier-asserted"
     projection_refs = {r["path"] for r in data["projection"]["references"]}
     assert f"projections/{data['projection']['id']}.jsonl" in projection_refs
     assert all(f"records/{data['projection'][key]}.json" in projection_refs for key in ("segmentation_id", "plan_id"))

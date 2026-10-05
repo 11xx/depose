@@ -115,6 +115,14 @@ that an imported model originated at that remote revision. A supplied manifest
 must match every file before anything is copied. Symlinks, path traversal,
 unlisted files and digest mismatches are refused.
 
+`model-acquisition.json` is installation metadata outside the manifest's content
+digest. Its `ai-transcribe-model-acquisition/1` record identifies `hub-verified`
+fetches or `supplier-asserted` imports. Import never trusts a supplied acquisition
+record. A verified fetch can establish hub provenance for identical imported
+bytes; importing identical bytes preserves an existing hub observation. Assets
+without this metadata have unknown acquisition provenance (`null`). Inference
+evidence retains an acquisition snapshot and the summary copies that fact.
+
 `ai-transcribe-model-manifest/1` contains `engine`, `repo`, `revision`, `files`
 and `licenses`. Every file has a relative `path`, byte `size` and `sha256`.
 Licence entries contain their file `path` and full UTF-8 `text`. The required
