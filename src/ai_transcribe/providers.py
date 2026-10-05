@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from .presets import AZURE_MAI_MODELS
+from .catalog.presets import AZURE_MAI_MODELS
 
 
 class TranscriptionError(RuntimeError):

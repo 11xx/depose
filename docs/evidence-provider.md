@@ -37,6 +37,23 @@ optional job ID, mutation receipt, status, handles, counts and typed problems.
 Bodies are opt-in through explicit reads of handles. A receipt identifies the
 mutation, job, operation key and request digest.
 
+## Route catalog
+
+`ai_transcribe.catalog` owns local routes and the cloud catalog and presets in
+`ai_transcribe.catalog.presets`. Compatibility imports through
+`ai_transcribe.presets` refer to the same objects. Cloud presets and the CLI's
+model table describe cloud routes. The local catalog contains faster-whisper
+`large-v3` and `turbo`, priced at zero USD and explicitly `unqualified`.
+Their native segment and word timing capabilities and English, Portuguese and
+Chinese language support are declarations, not qualification results; the
+language list is not exhaustive.
+
+`catalog_snapshot()` contains all route metadata, the snapshot date and ordered
+preset membership. `catalog_digest()` hashes its canonical JSON with SHA-256.
+Mapping and codec-set iteration order do not affect the digest; route metadata
+and preset candidate order do. Installed assets and credentials are separate
+observations and do not change catalog identity.
+
 ## Status and recovery
 
 Status fields stay independent:

@@ -49,7 +49,7 @@ from .providers import (
     UnsupportedMediaError,
     client_for_backend,
 )
-from .presets import (
+from .catalog.presets import (
     USE_CASES,
     ModelCandidate,
     ModelCapabilities,
