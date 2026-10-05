@@ -458,8 +458,10 @@ facts are null. The groups are:
 Acquisition time records the provider's observation of acquired bytes, not a
 supplier's original download time. `acquired_at`, `started_at` and `finished_at`
 are JSON numbers in UTC epoch seconds and may be fractional; unknown times are
-null. Native retained-audio bitrate comes from the ffprobe audio stream, falling
-back to its format observation when the stream has no usable bit rate. An
+null. Native and remuxed retained-audio bitrate comes from the retained file's
+ffprobe audio stream, falling back to its audio-only format observation when the
+stream has no usable bit rate. A remux's video-bearing source bitrate remains an
+acquisition observation. An
 unreported bitrate is null. Local actual provider cost is zero; cloud actual cost is the sum of
 provider-reported costs only when every request reports a cost. Unreported
 cloud cost stays null. Inference cost observations are cumulative through that

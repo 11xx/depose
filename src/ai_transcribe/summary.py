@@ -96,7 +96,7 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
         artifact = next((item for item in writer.manifest.files if item.sha256 == acquired.facts.content.sha256
                          and item.bytes == acquired.facts.content.bytes), None)
         media_ref = Reference(artifact.path) if artifact else None
-    bitrate = _observed_bitrate(writer, acquired) if acquired else None
+    bitrate = _observed_bitrate(writer, acquired.facts.probe_output) if acquired else None
     if acquired:
         media = {**(_file(writer, media_ref) or {"file": None, "sha256": str(acquired.facts.content.sha256)}),
                  "bytes": acquired.facts.content.bytes, "codec": acquired.facts.codec,
@@ -116,12 +116,16 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
         observation = _record(writer, prepared.retained_record)
         derived = observation.data["derived"]
         remuxed = observation.options["policy"] == "opus-remux"
+        retained_probe = (next(ref for ref in observation.references
+                               if _artifact(writer, ref).role == "ffprobe-observation")
+                          if remuxed else acquired.facts.probe_output)
+        retained_bitrate = _observed_bitrate(writer, retained_probe) if remuxed else bitrate
         retained.update(**_file(writer, prepared.retained_audio), bytes=prepared.retained_content.bytes,
                         codec="opus", bitrate_kbps=observation.options.get("opus_kbps") if derived and not remuxed
-                        else bitrate, derivation="remux" if remuxed else "transcode" if derived else "native",
+                        else retained_bitrate, derivation="remux" if remuxed else "transcode" if derived else "native",
                         derived_from_sha256=str(acquired.facts.content.sha256) if derived else None,
                         references=_references(prepared.retained_record, prepared.retained_audio,
-                                               acquired.record, media_ref, acquired.facts.probe_output))
+                                               acquired.record, media_ref, acquired.facts.probe_output, retained_probe))
     inference = {key: None for key in ("engine", "engine_version", "model", "model_repo", "model_revision",
                  "model_manifest_digest", "model_acquisition", "device", "compute_type", "decoding", "language", "route_kind",
                  "fallback_reason", "estimated_cost_usd", "actual_cost_usd", "started_at", "finished_at")}
@@ -151,11 +155,11 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
          "status": status, "coverage": coverage}))
 
 
-def _observed_bitrate(writer, acquired):
-    bitrate = _bitrate(acquired.facts.audio_stream)
+def _observed_bitrate(writer, reference):
+    probe = json.loads((writer.directory / reference.path).read_bytes())
+    bitrate = _bitrate(next(stream for stream in probe["streams"] if stream["codec_type"] == "audio"))
     if bitrate is not None:
         return bitrate
-    probe = json.loads((writer.directory / acquired.facts.probe_output.path).read_bytes())
     return _bitrate(probe.get("format", {}))
 
 

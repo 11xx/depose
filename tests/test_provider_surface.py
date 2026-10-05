@@ -222,6 +222,33 @@ def test_summary_digests_and_identities_have_direct_evidence(context, tmp_path, 
     assert verify_bundle(directory) == ()
 
 
+def test_remuxed_bitrate_uses_audio_only_probe_with_direct_reference(context):
+    request, policy, store = context
+    class Tools(FakeTools):
+        def __call__(self, argv):
+            result = super().__call__(argv)
+            if argv[0] == "ffprobe" and argv[1] != "-version":
+                probe = json.loads(result.stdout)
+                source = argv[-1] == request.source
+                if source:
+                    probe["streams"].append({"index": 1, "codec_type": "video", "codec_name": "vp9"})
+                probe["format"]["bit_rate"] = "900000" if source else "120000"
+                result.stdout = json.dumps(probe).encode()
+            return result
+    result = provide(request, store=store, policy=policy, runner=Tools(duration=1))
+    assert result.status.processing is Processing.UNAVAILABLE
+    directory = Path(request.bundle_dir)
+    data = summary(directory)
+    assert data["retained_audio"]["derivation"] == "remux"
+    assert data["retained_audio"]["bitrate_kbps"] == 120
+    assert data["acquisition"]["media"]["bitrate_kbps"] == 900
+    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    probes = {item.path for item in manifest.files if item.role == "ffprobe-observation"}
+    assert any(json.loads((directory / ref["path"]).read_bytes()).get("format", {}).get("bit_rate") == "120000"
+               for ref in data["retained_audio"]["references"] if ref["path"] in probes)
+    assert verify_bundle(directory) == ()
+
+
 @pytest.mark.parametrize("stream_rate,format_rate,expected", [("96000", "112000", 96),
     (None, "112000", 112), ("N/A", "112000", 112), (None, None, None), ("nan", "inf", None)])
 def test_native_opus_bitrate_uses_retained_probe_observations(context, stream_rate, format_rate, expected):
