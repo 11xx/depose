@@ -259,6 +259,7 @@ class ErrorCode(str, Enum):
     LOCAL_RESOURCES_UNAVAILABLE = "local-resources-unavailable"
     WORKER_START_FAILED = "worker-start-failed"
     LANGUAGE_REQUIRED = "language-required"
+    LANGUAGE_UNSUPPORTED = "language-unsupported"
     ALIGNMENT_FAILED = "alignment-failed"
     GENERATION_TRUNCATED = "generation-truncated"
     INVALID_REQUEST = "invalid-request"
@@ -308,6 +309,7 @@ class Problem(Wire):
             ErrorCode.LOCAL_RESOURCES_UNAVAILABLE: ("submit", "manual"),
             ErrorCode.WORKER_START_FAILED: ("local install",),
             ErrorCode.LANGUAGE_REQUIRED: ("submit",),
+            ErrorCode.LANGUAGE_UNSUPPORTED: ("submit", "enrich"),
             ErrorCode.ALIGNMENT_FAILED: ("submit", "models verify", "local status"),
             ErrorCode.GENERATION_TRUNCATED: ("submit",),
             ErrorCode.INVALID_REQUEST: ("submit",),

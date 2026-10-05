@@ -94,7 +94,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             raise invalid("projection", "Executable cores must belong to selected map regions")
     starts, ends = {}, {}
     sample_rate = None
-    utterances, flags = [], []
+    utterances, flags, source_units = [], [], {}
     by_chunk = {key: [] for key in chunks}
 
     def source(seconds):
@@ -165,6 +165,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
                               references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"))
         utterances.append(utterance)
+        source_units[str(utterance.id)] = {"window": identifier, "segment_index": row.get("segment_index")}
+
         by_chunk[identifier].append(utterance)
         if any(word.timing_origin is TimingOrigin.UNTIMED for word in words):
             flag(utterance, "alignment-unmatched-unit: null intervals retain supplied text without inferred timing")
@@ -228,5 +230,6 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), job_id, PRODUCER, references,
                               speech_map.id, plan.id,
                               {"review": review.to_dict(), "overlap_ownership": "word-midpoint-in-half-open-core",
-                               "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock"})
+                               "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock",
+                               "source_units": source_units})
     return Projection(header, tuple(utterances), tuple(coverage), tuple(flags))

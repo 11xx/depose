@@ -247,7 +247,7 @@ when its owned runtime and the same model are verified.
 The runtime usage lease spans log setup, execution and interruption cleanup.
 The worker inherits the lease fd.
 
-Requests contain exactly these fields, with bounds in seconds of the prepared
+Transcription requests contain these fields, with bounds in seconds of the prepared
 audio:
 
 ```json
@@ -465,8 +465,11 @@ projected with failed coverage, and alignment is skipped. EOS at the bound is
 a complete hypothesis with `limit_reached: true`. A fresh job with shorter
 input windows is the explicit recovery; truncation never triggers another pass.
 
-An explicit supported language is required; regional hints retain their original
-value and select the corresponding base-language code. Cohere has no language
+Cohere consumes one supported language per window; regional hints retain their
+original value and select the corresponding base-language code. Without a hint,
+an explicit faster-whisper identification pass supplies per-window codes and
+probabilities. Unsupported observations produce `language-unsupported` window
+outcomes while other windows are attempted. Cohere has no language
 identification and supplies no timing. Raw hypotheses retain actual sample
 start/end offsets, language and decoding options. Empty output and failures have
 separate outcomes. The worker verifies borrowed bytes again before importing
@@ -554,3 +557,20 @@ CPU uses the `/whl/cpu` index and CPU filenames. The Qwen family uses
 `qwen3-align` filenames. Each descriptor binds the resulting requirements hash,
 complete distribution-version map and immutable Python artifact. Installations
 require hashes and binary wheels for the entire closure.
+
+## Language identification
+
+A faster-whisper worker request with `mode: identify-language` uses the pinned
+[`WhisperModel.detect_language` API](https://github.com/SYSTRAN/faster-whisper/blob/v1.2.1/faster_whisper/transcribe.py).
+Its fixed options are `vad_filter: false`, `language_detection_segments: 1` and
+`language_detection_threshold: 0.5`. It performs no transcript decoding. Each
+window retains its language, probability, complete probability distribution and
+the actual sample interval observed (at most the first 30 seconds). Provider
+records bind those observations to the original window and model/runtime
+identities. Silence still has a model observation; the probability is not a
+guarantee that speech exists or that the language is correct.
+
+Transformer requests can carry `window_languages`, keyed by every chunk ID,
+with a code, probability and source-pass reference. Supplied hints and detected
+codes remain distinct evidence. Missing or unsupported observations have typed
+per-window outcomes and never trigger a guessed language or hidden recognizer.

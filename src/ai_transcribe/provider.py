@@ -285,7 +285,7 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
                               or query.timing == "word" and candidate.engine == "cohere-transcribe"))
             normalized = tuple(code.lower().split("-", 1)[0] for code in query.languages)
             explicit = candidate.engine != "faster-whisper"
-            language_ok = not explicit or bool(normalized) and all(code in candidate.languages for code in normalized)
+            language_ok = not explicit or not normalized or all(code in candidate.languages for code in normalized)
             undeclared = any(code not in ("auto", *(candidate.languages or ())) for code in query.languages)
             checks = (
                 _check("offline", True, "offline-mode"),

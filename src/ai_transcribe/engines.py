@@ -63,6 +63,8 @@ class EngineContext:
     keywords: tuple[str, ...] = ()
     timing: str = "any"
     diarization: bool = False
+    window_languages: dict | None = None
+    language_ref: Reference | None = None
 
 
 @dataclass(frozen=True)

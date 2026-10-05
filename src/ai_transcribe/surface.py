@@ -33,7 +33,7 @@ from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
 from .settings import effective_policy, validate
 from .summary import PRODUCER, write_summary
-from .passes import align, pass_record, select_layers, layer_outcomes
+from .passes import align, identify_language, pass_record, select_layers, layer_outcomes
 
 
 @dataclass(frozen=True)
@@ -385,6 +385,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             planned, projection, projection_ref, inference_ref = shared_planned, None, None, None
             pending_rows = ()
             text_entry = None
+            language_pass, window_languages = None, None
             status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
             resolved = resolve_plan(selection, policy)
             if resolved.data is None:
@@ -432,6 +433,15 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 if request.timing == "word" and route.word_timing != "native" and route.backend != "local":
                     from .segment import bound_plan
                     execution_plan = bound_plan(prepared, shared_planned, writer, max_input_seconds=35)
+                if route.engine == "cohere-transcribe" and not request.languages:
+                    from .segment import bound_plan
+                    execution_plan = bound_plan(prepared, shared_planned, writer, max_input_seconds=35)
+                    window_languages, lid_entry, language_pass, lid_problems = identify_language(
+                        writer, execution_plan, segmentation, prepared, policy=execution_policy, work=work,
+                        worker=worker, infer_worker=_infer, profile=route.profile)
+                    lid_entry["source_plan_id"] = str(shared_planned.plan.id)
+                    passes.append(lid_entry)
+                    problems.extend(lid_problems)
                 context = EngineContext(execution_policy, store, attempt, authority, writer, work, execution_plan, prepared,
                                         route_ref, price_refs[route.id], runner, cloud_budget,
                                         local_compute_type=request.compute_type if primary is None else None,
@@ -439,8 +449,15 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                             (*[s.route for s in route_plan.routes], *[s.route for s in route_plan.skipped])
                                             if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
                                         recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
-                                        keywords=request.keywords, timing=request.timing, diarization=request.diarization)
-                result = engine.infer(route, context, local_failure or failure)
+                                        keywords=request.keywords, timing=request.timing, diarization=request.diarization,
+                                        window_languages=window_languages, language_ref=language_pass)
+                if (language_pass is not None and not any(w["language"] for w in window_languages.values())):
+                    from .engines import EngineResult
+                    result = EngineResult(execution_plan, language_pass, (), Processing.UNAVAILABLE,
+                                          lid_problems[0] if lid_problems else Problem.make(ErrorCode.LANGUAGE_REQUIRED,
+                                          "No identified language is available", arguments={"operation": "enrich"}))
+                else:
+                    result = engine.infer(route, context, local_failure or failure)
                 failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status
                 planned = result.planned
                 pending_rows = rows
@@ -453,15 +470,25 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 problems.extend(result.problems)
                 text_entry, text_pass = pass_record(writer, "transcribe", route.id, planned, segmentation,
                     status=Status(worker_status, ResultKind.NONEMPTY if any(r["record"] == "segment" for r in rows)
-                                  else ResultKind.SUCCESSFUL_EMPTY), inference=inference_ref, consumed=(prepared.record,))
+                                  else ResultKind.SUCCESSFUL_EMPTY), inference=inference_ref,
+                    consumed=(prepared.record, *((language_pass,) if language_pass else ())))
                 text_entry["source_plan_id"] = str(shared_planned.plan.id)
                 passes.append(text_entry)
                 timing_pass = None
                 if (request.timing == "word" and worker_status is Processing.SUCCEEDED
-                        and route.word_timing != "native"):
+                        and any(r["record"] == "segment" and r["native"]["text"] and not r["native"].get("words")
+                                for r in rows)):
+                    if not request.languages and window_languages is None:
+                        window_languages, lid_entry, language_pass, lid_problems = identify_language(
+                            writer, planned, segmentation, prepared, policy=execution_policy, work=work,
+                            worker=worker, infer_worker=_infer)
+                        lid_entry["source_plan_id"] = str(shared_planned.plan.id)
+                        passes.append(lid_entry)
+                        problems.extend(lid_problems)
                     rows, align_entry, timing_pass, align_problems = align(writer, planned, segmentation, prepared, rows,
                         policy=execution_policy, work=work, worker=worker, infer_worker=_infer, text_ref=text_pass,
-                        language=request.languages, profile=route.profile if route.backend == "local" else None)
+                        language=request.languages, profile=route.profile if route.backend == "local" else None,
+                        window_languages=window_languages)
                     align_entry["source_plan_id"] = str(shared_planned.plan.id)
                     passes.append(align_entry)
                     problems.extend(align_problems)
@@ -469,7 +496,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                         worker_status = Processing.CANCELLED if align_entry["status"]["processing"] == "cancelled" else Processing.FAILED
                 projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
                                      references=(inference_ref, planned.record, segmentation.record))
-                projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass)
+                projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass, language_ref=language_pass or (text_pass if request.languages or route.engine == "faster-whisper" else None),
+                    language_basis="identified" if language_pass else "supplier-hint" if request.languages
+                                   else "native" if route.engine == "faster-whisper" else None)
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
                     "route": route.id, "source_plan_id": str(shared_planned.plan.id)}))
                 projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
@@ -530,7 +559,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 tuple(dict.fromkeys(r for p in passes for r in (Reference.from_dict(ref) for ref in p["references"]))),
                 {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))
             references.append(passes_ref)
-            references.append(layer_outcomes(writer, projection, timing=request.timing, languages=request.languages, passes=passes))
+            references.append(layer_outcomes(writer, projection, timing=request.timing, languages=request.languages, passes=passes,
+                                              diarization=request.diarization))
     except KeyboardInterrupt:
         status = Status(Processing.CANCELLED, ResultKind.PARTIAL, context_currency=ContextCurrency.CURRENT)
     except (ProviderFailure, OSError, ValueError, KeyError, TypeError) as exc:
@@ -559,12 +589,13 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
 
 def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason, *,
            compute_type=None, available_local_profiles=(), recovery_preset="balanced", languages=(), transcripts=None,
-           recovery_route=None, window_languages=None, mode=None):
+           recovery_route=None, window_languages=None, mode=None, language_ref=None):
     compute_type = compute_type or compute_types(route.engine, route.profile)[0]
     worker_output = work / f"worker-{OpaqueId.mint(IdKind.RECORD)}.jsonl"
     request_path = work / "request.json"
     worker_request = planned.worker_request(prepared, language=languages[0] if languages else "auto")
-    decoding = worker_request.decoding if route.engine == "faster-whisper" else (
+    from .local.worker import LID_DECODING
+    decoding = (LID_DECODING if mode == "identify-language" else worker_request.decoding) if route.engine == "faster-whisper" else (
         COHERE_DECODING if route.engine == "cohere-transcribe" else ALIGN_DECODING)
     request_record = {"audio_path": str(worker_request.audio_path),
         "language": worker_request.language, "decoding": decoding,
@@ -579,6 +610,8 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     request_ref = published(writer.add_file(request_path, extension="json", role="worker-request"), "worker-request")
     worker_log = work / f"worker-log-{OpaqueId.mint(IdKind.RECORD)}.txt"
     refs = [route_ref, price_ref, planned.record, request_ref]
+    if language_ref is not None:
+        refs.append(language_ref)
     started_at = time.time()
     failure = None
     rows = ()

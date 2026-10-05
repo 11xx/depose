@@ -131,6 +131,32 @@ def run(job):
                              device="cpu", compute_type="int8")
 
 
+def test_language_only_mode_uses_detection_api_without_transcription(job, monkeypatch):
+    job.request.update(mode="identify-language", decoding=dict(worker.LID_DECODING))
+    write_json(job.request_path, job.request)
+    calls = []
+
+    class Model:
+        def __init__(self, *args, **options):
+            self.model = SimpleNamespace(device="cpu", compute_type="int8")
+            self.feature_extractor = SimpleNamespace(sampling_rate=100)
+
+        def detect_language(self, *, audio, **options):
+            assert options == worker.LID_DECODING
+            calls.append(len(audio))
+            return "pt", .875, [("pt", .875), ("en", .125)]
+
+        def transcribe(self, *args, **kwargs):
+            pytest.fail("language detection decoded transcript text")
+
+    monkeypatch.setattr(worker, "load_engine", lambda: SimpleNamespace(WhisperModel=Model))
+    assert run(job) == 0
+    assert calls == [250, 300]
+    observed = records(job, "language-identification")
+    assert len(observed) == 2 and observed[0]["native"]["probabilities"] == [["pt", .875], ["en", .125]]
+    assert not records(job, "segment")
+
+
 def records(job, kind=None):
     result = [json.loads(line) for line in job.output.read_text().splitlines()]
     assert all(record["schema"] == worker.WORKER_SCHEMA for record in result)

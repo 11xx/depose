@@ -1,15 +1,12 @@
-"""Serial ASR and alignment with independently retained stage outcomes."""
+"""Bounded transformer transcription with attributed per-window inputs."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from ..domain import ErrorCode, EvidenceRecord, IdKind, OpaqueId, Problem, Processing, Producer, ResultKind, Status
+from ..domain import ErrorCode, Problem
 from ..engines import EngineResult
 from ..segment import bound_plan
-from ..stage_tools import record
 from .families import COHERE_MAX_INPUT_SECONDS
-
-PRODUCER = Producer("ai-transcribe.serial-alignment", "1")
 
 
 def stage_route(route, stage):
@@ -19,8 +16,13 @@ def stage_route(route, stage):
                    id=route.id + "/" + stage["engine"])
 
 
-def merge_alignment(asr_rows, alignment_rows):
+def merge_alignment(asr_rows, alignment_rows, *, preserve_native=True):
     aligned = {row["chunk"]["id"]: row for row in alignment_rows if row["record"] == "segment"}
+    if preserve_native:
+        native_windows = {r["chunk"]["id"] for r in asr_rows if r["record"] == "segment"
+                          and any(w.get("start") is not None and w.get("end") is not None
+                                  for w in r["native"].get("words", []))}
+        aligned = {key: row for key, row in aligned.items() if key not in native_windows}
     results, emitted = [], set()
     for row in asr_rows:
         key = row.get("chunk", {}).get("id")
@@ -46,7 +48,8 @@ class TransformerEngine:
             asr_route, context.policy, self.worker, context.writer, context.work, planned, context.prepared,
             context.route_ref, context.price_ref, fallback_reason, compute_type=context.local_compute_type,
             available_local_profiles=context.available_local_profiles, recovery_preset=context.recovery_preset,
-            languages=context.languages, recovery_route=route)
+            languages=context.languages, recovery_route=route, window_languages=context.window_languages,
+            language_ref=context.language_ref)
         truncations = [row for row in asr_rows if row["record"] == "truncation"]
         problems = ()
         if truncations:
@@ -54,4 +57,9 @@ class TransformerEngine:
                 "ASR reached its generation bound; partial hypotheses are retained",
                 arguments={"route": route.id, "windows": [{"chunk": row["chunk"], **row["observation"]}
                            for row in truncations], "operation": "submit a fresh job with shorter input windows"}),)
+        unsupported = [row for row in asr_rows if row["record"] == "window-outcome"]
+        if unsupported:
+            problems += (Problem.make(ErrorCode.LANGUAGE_UNSUPPORTED, "Observed languages are unsupported for some windows",
+                arguments={"route": route.id, "windows": [{"chunk": row["chunk"], **row["observation"]}
+                           for row in unsupported]}),)
         return EngineResult(planned, asr_ref, asr_rows, status, failure, problems=problems)

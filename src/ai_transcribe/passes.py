@@ -36,7 +36,17 @@ def auxiliary_route(policy, engine, *, profile=None, model=None):
 
 def inputs(writer, references):
     inventory = {a.path: a for a in (*writer.manifest.files, *writer.manifest.records, *writer.manifest.projections)}
-    return [inventory[ref.path].to_dict() for ref in dict.fromkeys(references)]
+    pending, seen = list(references), {}
+    while pending:
+        ref = pending.pop(0)
+        if ref.path in seen:
+            continue
+        artifact = inventory[ref.path]
+        seen[ref.path] = artifact.to_dict()
+        if ref.path.startswith("records/"):
+            prior = EvidenceRecord.from_bytes((writer.directory / ref.path).read_bytes())
+            pending.extend(prior.references)
+    return list(seen.values())
 
 
 def pass_record(writer, kind, route, planned, segmentation, *, status, inference=None,
@@ -65,8 +75,37 @@ def window_texts(rows, planned):
     return {key: hypotheses.get(key, "\n".join(value)) for key, value in texts.items()}
 
 
+def identify_language(writer, planned, segmentation, prepared, *, policy, work, worker,
+                      infer_worker, profile=None, route=None):
+    rows, inference, selected, state, problems = (), None, route, Processing.UNAVAILABLE, ()
+    try:
+        selected = selected or auxiliary_route(policy, "faster-whisper", profile=profile)
+        failure, inference, rows, state = infer_worker(
+            selected, policy, worker, writer, work, planned, prepared, planned.record, planned.record, None,
+            mode="identify-language")
+        if failure or state is not Processing.SUCCEEDED:
+            problems = (failure or Problem.make(ErrorCode.LANGUAGE_REQUIRED,
+                        "Language identification is incomplete", arguments={"operation": "enrich"}),)
+    except LocalError as exc:
+        problems = (Problem.make(ErrorCode(exc.code), exc.detail, arguments={"operation": "local status"}),)
+    observations = [{"window": row["chunk"]["id"], "sample_start": row["sample_start"],
+                     "sample_end": row["sample_end"], **row["native"]}
+                    for row in rows if row["record"] == "language-identification"]
+    observed_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "language-identification", PRODUCER,
+        {"mode": "identify-language"}, Status(state),
+        tuple(ref for ref in (planned.record, prepared.record, inference) if ref),
+        {"schema": "ai-transcribe-language-identification/1", "windows": observations}))
+    entry, ref = pass_record(writer, "identify-language", selected.id if selected else "local:faster-whisper", planned,
+        segmentation, status=Status(state), inference=inference, consumed=(prepared.record,),
+        outputs=(observed_ref,), problems=problems)
+    windows = {chunk.id: {"language": None, "probability": None, "source": ref.to_dict()} for chunk in planned.plan.chunks}
+    for item in observations:
+        windows[item["window"]] = {"language": item["language"], "probability": item["probability"], "source": ref.to_dict()}
+    return windows, entry, ref, problems
+
+
 def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker, infer_worker,
-          text_ref, language=(), profile=None, route=None, window_languages=None):
+          text_ref, language=(), profile=None, route=None, window_languages=None, explicit=False):
     from .local.composition import merge_alignment
     from .local.families import COHERE_MAX_INPUT_SECONDS
     align_rows, inference, problems, selected = (), None, (), route
@@ -94,16 +133,18 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
                                 arguments={"cause": exc.code, "operation": "enrich"}),)
     entry, ref = pass_record(writer, "align", selected.id if selected else "local:qwen3-align", planned, segmentation,
         status=Status(state), inference=inference, consumed=(text_ref,), problems=problems)
-    merged = merge_alignment(rows, align_rows)
+    merged = merge_alignment(rows, align_rows, preserve_native=not explicit)
     return merged, entry, ref, problems
 
 
-def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref=None):
+def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref=None, language_basis=None):
     units = []
     for utterance in projection.utterances:
         timing = timing_ref if utterance.timing_origin is TimingOrigin.ALIGNED and timing_ref else text_ref
-        units.append({"utterance_id": str(utterance.id), "text": text_ref.to_dict(), "timing": timing.to_dict(),
-                      "language": language_ref.to_dict() if language_ref else None,
+        units.append({"utterance_id": str(utterance.id),
+                      "source": projection.header.options.get("source_units", {}).get(str(utterance.id)),
+                      "text": text_ref.to_dict(), "timing": timing.to_dict(),
+                      "language": language_ref.to_dict() if language_ref else None, "language_basis": language_basis,
                       "timing_basis": utterance.timing_origin.value,
                       "words": [{"index": i, "text": text_ref.to_dict(),
                                  "timing": (timing_ref if word.timing_origin is TimingOrigin.ALIGNED and timing_ref
@@ -120,7 +161,7 @@ def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref
                          for u in projection.utterances))
 
 
-def layer_outcomes(writer, projection, *, timing, languages, passes):
+def layer_outcomes(writer, projection, *, timing, languages, passes, diarization=False):
     suppliers = [Reference.from_dict(p["record"]) for p in passes]
     align_passes = [p for p in passes if p["kind"] == "align"]
     origins = {w.timing_origin for u in projection.utterances for w in u.words} if projection else set()
@@ -131,10 +172,23 @@ def layer_outcomes(writer, projection, *, timing, languages, passes):
         timing_state = "unavailable" if all(p["status"]["processing"] == "unavailable" for p in align_passes) else "failed"
     elif timing == "word" and projection and projection.utterances and not origins - {TimingOrigin.UNTIMED}:
         timing_state = "unavailable"
-    layers = {"text": {"state": "available" if projection else "failed", "requested": True},
+    language_passes = [p for p in passes if p["kind"] == "identify-language"]
+    native_language = any(p["kind"] == "transcribe" and p["route"] and "faster-whisper" in p["route"]
+                          and p["status"]["processing"] == "succeeded" for p in passes)
+    language_state = "available" if languages or native_language or language_passes and all(
+        p["status"]["processing"] == "succeeded" for p in language_passes) else (
+        "unavailable" if language_passes and all(p["status"]["processing"] == "unavailable" for p in language_passes)
+        else "failed" if language_passes else "not-requested")
+    transcriptions = [p for p in passes if p["kind"] == "transcribe"]
+    text_state = "available" if projection and (projection.utterances or any(
+        p["status"]["processing"] == "succeeded" for p in transcriptions)) else (
+        "unavailable" if transcriptions and all(p["status"]["processing"] == "unavailable" for p in transcriptions)
+        else "failed")
+    layers = {"text": {"state": text_state, "requested": True},
               "timing": {"state": timing_state, "requested": timing, "reason": "finer timing deferred" if timing == "any" else None},
-              "language": {"state": "available" if languages else "not-requested", "requested": bool(languages)},
+              "language": {"state": language_state, "requested": bool(languages or language_passes)},
               "regions": {"state": "not-requested", "requested": False},
-              "speakers": {"state": "not-requested", "requested": False}}
+              "speakers": {"state": "available" if projection and any(u.speaker for u in projection.utterances)
+                           else "unavailable" if diarization else "not-requested", "requested": diarization}}
     return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,
         {}, Status(Processing.SUCCEEDED), tuple(suppliers), {"schema": "ai-transcribe-evidence-layers/1", "layers": layers}))

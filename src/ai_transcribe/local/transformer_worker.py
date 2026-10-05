@@ -37,7 +37,7 @@ def language_code(language: str | None, engine: str = "cohere-transcribe") -> st
 
 def parse_request(record: dict, engine: str):
     options = COHERE_DECODING if engine == "cohere-transcribe" else ALIGN_DECODING
-    base = {key: value for key, value in record.items() if key != "transcripts"}
+    base = {key: value for key, value in record.items() if key not in ("transcripts", "window_languages")}
     request = WorkerRequest.from_dict(base, decoding_options=options)
     texts = record.get("transcripts")
     if engine == "qwen3-align":
@@ -46,7 +46,14 @@ def parse_request(record: dict, engine: str):
             raise ValueError("alignment requires the exact text for every retained window")
     elif texts is not None:
         raise ValueError("ASR requests do not accept transcript inputs")
-    language_code(request.language, engine)
+    windows = record.get("window_languages")
+    if windows is not None:
+        if (not isinstance(windows, dict) or set(windows) != {c.id for c in request.chunks}
+                or any(not isinstance(item, dict) or set(item) - {"language", "source", "probability"}
+                       or "language" not in item for item in windows.values())):
+            raise ValueError("window_languages must identify every retained window and its source")
+    else:
+        language_code(request.language, engine)
     return request, texts
 
 
@@ -189,8 +196,10 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
                 raise LocalError("model-not-verified", str(exc), "Restore and verify the pinned model assets.") from exc
             writer.emit("model-verified", storage_kind=manifest.get("storage", {}).get("kind", "owned"),
                         verification=observation)
-            request, texts = parse_request(read_json(request_path), engine)
-            language = language_code(request.language, engine)
+            payload = read_json(request_path)
+            request, texts = parse_request(payload, engine)
+            window_languages = payload.get("window_languages")
+            language = language_code(request.language, engine) if window_languages is None else None
             writer.emit("request", audio_path=str(request.audio_path), language=language,
                         requested_language=request.language, chunks=[dataclasses.asdict(c) for c in request.chunks],
                         decoding=request.decoding)
@@ -208,11 +217,24 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
                 first, last = round(chunk.input_start * 16000), round(chunk.input_end * 16000)
                 writer.emit("chunk-start", chunk=current, bounds=dataclasses.asdict(chunk),
                             sample_start=first, sample_end=last, timing_origin="padded-input-relative")
+                language_source = window_languages.get(chunk.id) if window_languages is not None else None
+                if language_source is not None:
+                    try:
+                        language = language_code(language_source["language"], engine)
+                    except LocalError:
+                        error = {"code": "language-unsupported", "identified_language": language_source["language"],
+                                 "language_source": language_source, "engine": engine,
+                                 "recovery": "Select a route supporting the observed language."}
+                        writer.emit("window-outcome", chunk=current, observation=error)
+                        writer.emit("chunk-end", chunk=current, status="partial", result_kind="none", segment_count=0,
+                                    error=error, inference_wall_seconds=time.perf_counter() - infer_started)
+                        status, current, infer_started = "partial", None, None
+                        continue
                 audio = read_window(request.audio_path, first, last)
                 native = (backend.infer(audio, language, texts[chunk.id]) if texts is not None
                           else backend.infer(audio, language))
                 writer.emit("alignment" if texts is not None else "hypothesis", chunk=current, sample_start=first, sample_end=last,
-                            language=language, native=serialize_native(native))
+                            language=language, language_source=language_source, native=serialize_native(native))
                 truncation = None
                 if native.get("generation", {}).get("stop_reason") == "max-new-tokens":
                     truncation = {"code": "generation-truncated", "message": "Cohere reached its token bound without EOS",

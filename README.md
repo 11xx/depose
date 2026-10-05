@@ -141,3 +141,13 @@ Text and timing are independently attributed [evidence passes](docs/evidence-pas
 `--model local:cohere-transcribe --timestamps word --language pt` requests
 Cohere text and a separate local Qwen3 alignment pass. Cloud chunk-only routes
 can use the same explicit alignment when verified local assets are available.
+
+Cohere can consume an explicit language hint or an attributed language pass:
+
+```bash
+ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
+```
+
+Without `--language`, verified faster-whisper assets supply language evidence
+per window before Cohere recognition. Installation and model management remain
+explicit; missing assets and unsupported identified languages are recorded.

@@ -79,7 +79,7 @@ def test_native_word_timing_selects_local_or_whisper_without_alignment(context):
     request, policy, store = context
     calls = []
     result = provide(replace(request, timing="word"), store=store, policy=policy, runner=FakeTools(duration=1),
-        http_transport=lambda payload: calls.append(payload) or HTTPResponse(200, b'{"text":"Example"}'))
+        http_transport=lambda payload: calls.append(payload) or HTTPResponse(200, b'{"text":"Example","words":[{"word":"Example","start":0.1,"end":0.5}]}'))
     assert result.status.processing is Processing.SUCCEEDED
     assert len(calls) == 1 and b'\r\n\r\nwhisper-1\r\n' in calls[0].body
     assert b'name="timestamp_granularities[]"\r\n\r\nword' in calls[0].body

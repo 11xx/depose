@@ -141,14 +141,17 @@ def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context
     assert admissions["qwen3-align"]["requirement"]["provenance"] == "estimated"
 
 
-def test_unset_language_refuses_composed_route_honestly(context, tmp_path):
+def test_unset_language_records_unavailable_identification_without_loading_cohere(context, tmp_path):
     request, policy, store = context
     install(policy, tmp_path)
     request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu")
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=3),
                      worker=lambda *args, **kwargs: pytest.fail("worker launched without language"))
     assert result.status.processing is Processing.UNAVAILABLE
-    assert any(problem.code is ErrorCode.LANGUAGE_REQUIRED for problem in result.problems)
+    assert any(problem.code is ErrorCode.MODEL_NOT_VERIFIED for problem in result.problems)
+    inventory = next(r for r in records(Path(request.bundle_dir)) if r.kind == "transcription-passes")
+    assert inventory.data["passes"][0]["kind"] == "identify-language"
+    assert inventory.data["passes"][0]["status"]["processing"] == "unavailable"
 
 
 @pytest.mark.parametrize("timing", ["any", "word"])
@@ -184,3 +187,56 @@ def test_missing_stage_lock_is_a_typed_listing_refusal(context, monkeypatch):
     assert result.status.processing is Processing.UNAVAILABLE
     assert result.problems[0].code is ErrorCode.ENGINE_NOT_INSTALLED
     assert result.problems[0].field == "runtime.lock"
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_language_pass_supplies_cohere_windows_and_keeps_unsupported_outcomes(context, tmp_path, monkeypatch, mixed):
+    from types import SimpleNamespace
+    from ai_transcribe.local import worker as whisper_worker
+    request, policy, store = context
+    install(policy, tmp_path)
+    whisper = tmp_path / "whisper"
+    whisper.mkdir()
+    install_assets(policy, whisper, profile="cpu")
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu")
+    detected = []
+
+    class Model:
+        def __init__(self, *args, **kwargs):
+            self.model = SimpleNamespace(device="cpu", compute_type="int8")
+            self.feature_extractor = SimpleNamespace(sampling_rate=16000)
+
+        def detect_language(self, *, audio, **kwargs):
+            code = "ru" if mixed and detected else "pt"
+            detected.append(code)
+            return code, .9, [(code, .9), ("en", .1)]
+
+        def transcribe(self, *args, **kwargs):
+            pytest.fail("LID pass invoked ASR")
+
+    monkeypatch.setattr(whisper_worker, "load_engine", lambda: SimpleNamespace(WhisperModel=Model))
+    calls = []
+    transcribe = engine_worker(policy, tmp_path, monkeypatch, calls)
+
+    def run(request_path, output_path, **options):
+        if json.loads(request_path.read_bytes()).get("mode") != "identify-language":
+            return transcribe(request_path, output_path, **options)
+        calls.append("identify-language")
+        assets = verify_model(options["model_digest"], paths=policy.paths)
+        cache = tmp_path / "lid-cache"
+        cache.mkdir()
+        return whisper_worker.run_worker(request_path, output_path, model_path=Path(assets["path"]),
+            model_manifest_digest=options["model_digest"], hub_cache=cache, device="cpu", compute_type="int8")
+
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25), worker=run)
+    assert calls == ["identify-language", "cohere-transcribe"]
+    assert result.status.processing is (Processing.FAILED if mixed else Processing.SUCCEEDED)
+    assert any(p.code is ErrorCode.LANGUAGE_UNSUPPORTED for p in result.problems) is mixed
+    evidence = records(Path(request.bundle_dir))
+    passes = next(r for r in evidence if r.kind == "transcription-passes").data["passes"]
+    assert [p["kind"] for p in passes] == ["identify-language", "transcribe"]
+    lid = next(r for r in evidence if r.kind == "language-identification")
+    assert len(lid.data["windows"]) == 2 and lid.data["windows"][0]["probability"] == .9
+    selection = next(r for r in evidence if r.kind == "layer-selection")
+    assert all(u["language"] == passes[0]["record"] and u["source"]["window"] for u in selection.data["units"])
+    assert verify_bundle(request.bundle_dir) == ()

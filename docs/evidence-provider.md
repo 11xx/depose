@@ -263,7 +263,9 @@ Requests also accept `backend` (`auto`, `local`, `openai`, `openrouter`),
 `cookies_from_browser`. Presets filter candidates by the requested capabilities;
 explicit models and extra routes refuse unsupported flags with `invalid-request`
 before submission. Language, prompt and keyword values reach the engine request.
-The local worker accepts one language hint. OpenRouter accepts one language hint;
+The local worker accepts one language hint. Cohere without a hint plans a
+separate faster-whisper language-identification pass and consumes its per-window
+observations; unsupported languages retain typed window outcomes. OpenRouter accepts one language hint;
 OpenAI fields follow each catalog route's declared contract.
 
 All passes acquire and prepare once and share the segmentation and base chunk

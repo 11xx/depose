@@ -27,6 +27,8 @@ DECODING = {
     "word_timestamps": True,
 }
 
+LID_DECODING = {"vad_filter": False, "language_detection_segments": 1, "language_detection_threshold": 0.5}
+
 
 @dataclasses.dataclass(frozen=True)
 class Chunk:
@@ -51,14 +53,18 @@ class WorkerRequest:
     chunks: tuple[Chunk, ...]
     language: str | None
     decoding: dict[str, Any]
+    mode: str = "transcribe"
 
     @classmethod
     def from_dict(cls, record: dict, *, decoding_options: dict | None = None) -> WorkerRequest:
-        if set(record) != {"audio_path", "chunks", "language", "decoding"}:
+        if set(record) - {"mode"} != {"audio_path", "chunks", "language", "decoding"}:
             raise ValueError("request requires audio_path, chunks, language and decoding only")
         if not isinstance(record["audio_path"], str) or not Path(record["audio_path"]).is_absolute():
             raise ValueError("audio_path must be an absolute path")
-        expected = DECODING if decoding_options is None else decoding_options
+        mode = record.get("mode", "transcribe")
+        if mode not in ("transcribe", "identify-language"):
+            raise ValueError("unsupported worker mode")
+        expected = (LID_DECODING if mode == "identify-language" else DECODING) if decoding_options is None else decoding_options
         decoding = record["decoding"]
         if (not isinstance(decoding, dict) or decoding != expected
                 or any(type(decoding[key]) is not type(value) for key, value in expected.items())):
@@ -73,7 +79,7 @@ class WorkerRequest:
             raise ValueError("chunk IDs must be unique")
         if any(left.core_end > right.core_start for left, right in zip(chunks, chunks[1:])):
             raise ValueError("chunk cores must be ordered and non-overlapping")
-        return cls(Path(record["audio_path"]), chunks, language, dict(expected))
+        return cls(Path(record["audio_path"]), chunks, language, dict(expected), mode)
 
 
 def load_engine():
@@ -195,7 +201,7 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
         writer.emit("start", engine="faster-whisper", representation="native-object-serialization",
                     verbatim_response=False, model_manifest_digest=model_manifest_digest,
                     requested_device=device, requested_compute_type=compute_type,
-                    decoding=DECODING, temperature_fallback=False)
+                    temperature_fallback=False)
         stage = "preflight"
         current = None
         completed = 0
@@ -222,7 +228,7 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
                 raise ValueError("input audio does not exist")
             writer.emit("request", audio_path=str(request.audio_path), language=request.language,
                         chunks=[dataclasses.asdict(chunk) for chunk in request.chunks],
-                        decoding=request.decoding)
+                        decoding=request.decoding, mode=request.mode)
             stage = "load"
             load_started = time.perf_counter()
             engine = load_engine()
@@ -249,12 +255,22 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
                             sample_start=first, sample_end=last, timing_origin="padded-input-relative")
                 if last > len(audio) or first >= last:
                     raise ValueError("chunk input bounds exceed audio or contain no samples")
-                segments, info = model.transcribe(audio[first:last], language=request.language, **request.decoding)
-                writer.emit("chunk-info", chunk=current, native=serialize_native(info))
-                for segment in segments:
-                    writer.emit("segment", chunk=current, segment_index=segment_count,
-                                native=serialize_native(segment))
-                    segment_count += 1
+                if request.mode == "identify-language":
+                    language, probability, probabilities = model.detect_language(audio=audio[first:last], **request.decoding)
+                    if (not isinstance(language, str) or not language or not math.isfinite(probability)
+                            or not 0 <= probability <= 1 or any(not math.isfinite(p) or not 0 <= p <= 1 for _, p in probabilities)):
+                        raise ValueError("language identification must return finite probabilities")
+                    writer.emit("language-identification", chunk=current,
+                        native={"language": language, "probability": probability,
+                                "probabilities": serialize_native(probabilities)},
+                        sample_start=first, sample_end=min(last, first + sample_rate * 30))
+                else:
+                    segments, info = model.transcribe(audio[first:last], language=request.language, **request.decoding)
+                    writer.emit("chunk-info", chunk=current, native=serialize_native(info))
+                    for segment in segments:
+                        writer.emit("segment", chunk=current, segment_index=segment_count,
+                                    native=serialize_native(segment))
+                        segment_count += 1
                 infer_seconds = time.perf_counter() - inference_started
                 writer.emit("chunk-end", chunk=current, status="complete", segment_count=segment_count,
                             result_kind="nonempty" if segment_count else "successful-empty",
