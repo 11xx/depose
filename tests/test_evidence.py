@@ -1,0 +1,326 @@
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from ai_transcribe.domain import (
+    ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer,
+    ProviderFailure, Reference, ReferenceIntegrity, ReviewFlag, Sha256,
+    Status, TimingOrigin, TranscriptHeader, Utterance,
+)
+from ai_transcribe.evidence import EvidenceWriter, verify_bundle
+
+PRODUCER = Producer("example-producer", "1")
+
+
+def writer(directory):
+    return EvidenceWriter(directory, job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER)
+
+
+def record(*references, kind=IdKind.RECORD):
+    return EvidenceRecord(OpaqueId.mint(kind), "example-stage", PRODUCER, {}, Status(), references)
+
+
+def bundle(directory):
+    with writer(directory) as output:
+        audio = output.add_bytes(b' audio\x00\xff\n', extension="wav", role="source")
+        stage = output.add_record(record(audio))
+        segmentation = record(audio, kind=IdKind.SEGMENTATION)
+        plan = record(audio, kind=IdKind.PLAN)
+        output.add_record(segmentation)
+        output.add_record(plan)
+        header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), output.manifest.job_id,
+                                  PRODUCER, (stage,), segmentation.id, plan.id, {})
+        utterance = Utterance(OpaqueId.mint(IdKind.RECORD), "Example speech", 0, 1,
+                              TimingOrigin.ENGINE, (stage,), ())
+        output.add_projection(header, (utterance,))
+        return output.finish()
+
+
+def rewrite_manifest(directory, transform):
+    path = directory / "manifest.json"
+    value = json.loads(path.read_bytes())
+    transform(value)
+    path.write_text(json.dumps(value))
+
+
+def assert_invalid(directory, field=None):
+    problems = verify_bundle(directory)
+    assert problems
+    assert all(p.code is ErrorCode.BUNDLE_INVALID and p.field and not p.recovery for p in problems)
+    if field:
+        assert any(field in p.field for p in problems), problems
+    return problems
+
+
+def test_verbatim_bundle_closure_and_manifest_last(tmp_path):
+    directory = tmp_path / "bundle"
+    manifest = bundle(directory)
+    assert verify_bundle(directory) == ()
+    assert (directory / manifest.files[0].path).read_bytes() == b' audio\x00\xff\n'
+    assert manifest.status.reference_integrity is ReferenceIntegrity.INTACT
+    assert not list(tmp_path.glob("*.partial"))
+    with pytest.raises(ProviderFailure) as exc:
+        writer(directory)
+    assert exc.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
+
+
+def test_verbatim_record_bytes_and_identical_blob_reuse(tmp_path):
+    with writer(tmp_path / "bundle") as output:
+        first = output.add_bytes(b"Example", extension="bin", role="source")
+        assert output.add_bytes(b"Example", extension="bin", role="source") == first
+        stage = record(first)
+        data = json.dumps(stage.to_dict(), indent=4).encode()
+        ref = output.add_record_bytes(data)
+        assert (output.directory / ref.path).read_bytes() == data
+        assert len(output.manifest.files) == 1
+        output.finish()
+    assert verify_bundle(tmp_path / "bundle") == ()
+
+
+@pytest.mark.parametrize("folder", ["files", "records"])
+def test_conflicting_existing_file_is_refused_without_replacement(tmp_path, folder):
+    with writer(tmp_path / "bundle") as output:
+        stage = record()
+        name = f"sha256-{Sha256.of(b'Example')}.bin" if folder == "files" else f"{stage.id}.json"
+        target = output.directory / folder / name
+        target.write_bytes(b"conflict")
+        with pytest.raises(ProviderFailure) as exc:
+            if folder == "files":
+                output.add_bytes(b"Example", extension="bin", role="source")
+            else:
+                output.add_record(stage)
+        assert exc.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
+        assert target.read_bytes() == b"conflict"
+        assert not output.manifest.gaps
+
+
+def test_copy_failure_is_a_declared_gap_without_partial_bytes(tmp_path):
+    def broken():
+        yield b"partial"
+        raise OSError("Example read failure")
+    with writer(tmp_path / "bundle") as output:
+        assert output.add_chunks(broken(), extension="bin", role="source") is None
+        gap = output.manifest.gaps[0]
+        output.add_record(record(Reference(gap.path)))
+        manifest = output.finish()
+    assert not list((tmp_path / "bundle" / "files").iterdir())
+    assert manifest.status.reference_integrity is ReferenceIntegrity.MISSING
+    assert verify_bundle(tmp_path / "bundle") == ()
+    assert not list(tmp_path.glob("*.partial"))
+
+
+def test_generator_failure_during_projection_is_a_gap(tmp_path):
+    with writer(tmp_path / "bundle") as output:
+        header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), output.manifest.job_id,
+                                  PRODUCER, (), OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN), {})
+        def broken():
+            raise RuntimeError("Example worker failure")
+            yield
+        assert output.add_projection(header, broken()) is None
+        assert output.manifest.gaps[0].path.endswith(".jsonl")
+        output.finish()
+    assert verify_bundle(tmp_path / "bundle") == ()
+
+
+@pytest.mark.parametrize("mutation,field", [
+    ("missing", "path"), ("corrupt", "sha256"), ("truncated", "bytes"),
+    ("extra", "extra.bin"), ("schema", "schema"), ("traversal", "path"),
+    ("duplicate", "path"), ("digest-name", "sha256"), ("negative-length", "files"),
+])
+def test_bad_closure_members(tmp_path, mutation, field):
+    directory = tmp_path / "bundle"
+    manifest = bundle(directory)
+    target = directory / manifest.files[0].path
+    if mutation == "missing":
+        target.unlink()
+    elif mutation == "corrupt":
+        target.write_bytes(b'x' * target.stat().st_size)
+    elif mutation == "truncated":
+        target.write_bytes(b'x')
+    elif mutation == "extra":
+        (directory / "extra.bin").write_bytes(b"extra")
+    elif mutation == "schema":
+        rewrite_manifest(directory, lambda value: value.update(schema="unknown"))
+    elif mutation == "traversal":
+        rewrite_manifest(directory, lambda value: value["files"][0].update(path="../outside"))
+    elif mutation == "duplicate":
+        rewrite_manifest(directory, lambda value: value["files"].append(value["files"][0]))
+    elif mutation == "digest-name":
+        rewrite_manifest(directory, lambda value: value["files"][0].update(sha256=str(Sha256.of(b"other"))))
+    elif mutation == "negative-length":
+        rewrite_manifest(directory, lambda value: value["files"][0].update(bytes=-1))
+    assert_invalid(directory, field)
+
+
+@pytest.mark.parametrize("member", ["manifest", "file", "folder", "root", "ancestor", "extra", "fifo"])
+def test_symlinks_and_nonregular_files_are_never_followed(tmp_path, member):
+    directory = tmp_path / "bundle"
+    manifest = bundle(directory)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"Example outside file")
+    if member == "manifest":
+        target = directory / "manifest.json"
+    elif member == "file":
+        target = directory / manifest.files[0].path
+    elif member == "folder":
+        target = directory / "files"
+        target.rename(tmp_path / "saved-files")
+        target.symlink_to(tmp_path / "saved-files", target_is_directory=True)
+        assert_invalid(directory, "files")
+        return
+    elif member in ("root", "ancestor"):
+        alias = tmp_path / "alias"
+        alias.symlink_to(directory if member == "root" else tmp_path, target_is_directory=True)
+        assert_invalid(alias if member == "root" else alias / "bundle")
+        return
+    else:
+        target = directory / "files" / "extra.bin"
+    target.unlink(missing_ok=True)
+    if member == "fifo":
+        os.mkfifo(target)
+    else:
+        target.symlink_to(outside)
+    assert_invalid(directory)
+    assert outside.read_bytes() == b"Example outside file"
+
+
+def test_writer_refuses_symlink_destination_and_source_is_a_gap(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "alias").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        writer(tmp_path / "alias" / "bundle")
+    source = tmp_path / "audio.bin"
+    source.write_bytes(b"Example audio")
+    (tmp_path / "source-alias").symlink_to(source)
+    with writer(tmp_path / "bundle") as output:
+        assert output.add_file(tmp_path / "source-alias", extension="bin", role="source") is None
+        output.finish()
+    assert verify_bundle(tmp_path / "bundle") == ()
+    assert not list(outside.iterdir())
+
+
+def test_dangling_reference_prevents_manifest_publication(tmp_path):
+    with writer(tmp_path / "bundle") as output:
+        output.add_record(record(Reference("files/missing.bin")))
+        with pytest.raises(ProviderFailure) as exc:
+            output.finish()
+        assert exc.value.problem.code is ErrorCode.BUNDLE_INVALID
+        assert "references" in exc.value.problem.field
+        assert not (output.directory / "manifest.json").exists()
+
+
+def test_projection_implicit_references_and_review_flags_are_checked(tmp_path):
+    with writer(tmp_path / "bundle") as output:
+        header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), output.manifest.job_id,
+                                  PRODUCER, (), OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN), {})
+        flag = ReviewFlag(OpaqueId.mint(IdKind.RECORD), OpaqueId.mint(IdKind.RECORD), PRODUCER, "Example concern", ())
+        output.add_projection(header, (flag,))
+        with pytest.raises(ProviderFailure):
+            output.finish()
+
+
+def test_corrupt_record_shape_is_checked_even_with_matching_digest(tmp_path):
+    directory = tmp_path / "bundle"
+    manifest = bundle(directory)
+    artifact = manifest.records[0]
+    data = b'{"id": "invalid"}'
+    (directory / artifact.path).write_bytes(data)
+    rewrite_manifest(directory, lambda value: value["records"][0].update(bytes=len(data), sha256=str(Sha256.of(data))))
+    assert_invalid(directory, artifact.path)
+
+
+@pytest.mark.parametrize("fault", ["write", "fsync", "link", "unlink"])
+def test_io_failure_at_each_publication_step_leaves_gap_or_no_manifest(tmp_path, monkeypatch, fault):
+    original = getattr(os, fault)
+    for step in range(1, 12):
+        directory = tmp_path / f"{fault}-{step}"
+        count = 0
+        def fail_once(*args, **kwargs):
+            nonlocal count
+            count += 1
+            if count == step:
+                raise OSError("Example interruption")
+            return original(*args, **kwargs)
+        with writer(directory) as output:
+            with monkeypatch.context() as patch:
+                patch.setattr(os, fault, fail_once)
+                try:
+                    output.add_bytes(b"Example", extension="bin", role="source")
+                    output.finish()
+                except OSError:
+                    pass
+            if (directory / "manifest.json").exists():
+                assert verify_bundle(directory) == ()
+            for path in (directory / "files").iterdir():
+                assert path.read_bytes() == b"Example"
+        assert not list(tmp_path.glob("*.partial"))
+
+
+CRASH_SCRIPT = r'''
+import os, sys
+from pathlib import Path
+from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status, TranscriptHeader
+from ai_transcribe.evidence import EvidenceWriter
+count = 0
+stop = int(sys.argv[2])
+for name in ("write", "fsync", "link", "unlink"):
+    original = getattr(os, name)
+    def wrapped(*args, _original=original, **kwargs):
+        global count
+        result = _original(*args, **kwargs)
+        count += 1
+        if count == stop:
+            os._exit(77)
+        return result
+    setattr(os, name, wrapped)
+with EvidenceWriter(Path(sys.argv[1]), job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
+    audio = writer.add_bytes(b"Example bytes", extension="bin", role="source")
+    producer = Producer("example", "1")
+    segmentation = EvidenceRecord(OpaqueId.mint(IdKind.SEGMENTATION), "example", producer, {}, Status(), (audio,))
+    plan = EvidenceRecord(OpaqueId.mint(IdKind.PLAN), "example", producer, {}, Status(), (audio,))
+    writer.add_record(segmentation)
+    writer.add_record(plan)
+    header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), writer.manifest.job_id, producer,
+                              (audio,), segmentation.id, plan.id, {})
+    writer.add_projection(header, ())
+    writer.finish()
+print(count)
+'''
+
+
+def test_process_crash_at_every_durability_boundary(tmp_path):
+    completed = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(tmp_path / "complete"), "0"],
+                               capture_output=True, text=True, check=True)
+    boundaries = int(completed.stdout)
+    assert boundaries > 10
+    for step in range(1, boundaries + 1):
+        directory = tmp_path / f"crash-{step}"
+        result = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(directory), str(step)], capture_output=True)
+        assert result.returncode == 77
+        for path in (directory / "files").glob("*"):
+            assert path.read_bytes() == b"Example bytes"
+        for path in (directory / "records").glob("*"):
+            EvidenceRecord.from_bytes(path.read_bytes())
+        for path in (directory / "projections").glob("*"):
+            TranscriptHeader.from_bytes(path.read_bytes())
+        if (directory / "manifest.json").exists():
+            assert verify_bundle(directory) == ()
+        else:
+            assert_invalid(directory)
+
+
+def test_publication_refuses_an_existing_symlink(tmp_path):
+    with writer(tmp_path / "bundle") as output:
+        outside = tmp_path / "outside.bin"
+        outside.write_bytes(b"Example")
+        target = output.directory / "files" / f"sha256-{Sha256.of(b'Example')}.bin"
+        target.symlink_to(outside)
+        with pytest.raises(ProviderFailure) as exc:
+            output.add_bytes(b"Example", extension="bin", role="source")
+        assert exc.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
+        assert target.is_symlink()
+        assert outside.read_bytes() == b"Example"

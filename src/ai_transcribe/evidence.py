@@ -1,0 +1,305 @@
+"""Verbatim, manifest-last evidence publication and stdlib closure verification."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+from collections.abc import Iterable
+from dataclasses import replace
+from pathlib import Path
+
+from . import _durability as disk
+from .domain import (
+    Artifact, Coverage, ErrorCode, EvidenceManifest, EvidenceRecord, Gap, IdKind,
+    OpaqueId, Problem, Producer, ProviderFailure, Reference, ReferenceIntegrity,
+    ReviewFlag, SchemaError, Sha256, Status, TranscriptHeader, Utterance,
+)
+
+
+class EvidenceWriter:
+    def __init__(self, directory: Path, *, job_id: OpaqueId, producer: Producer,
+                 status: Status = Status()):
+        self.directory = Path(directory)
+        self.manifest = EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), job_id, producer, status)
+        self._closed = False
+        self._parent = disk.open_directory(self.directory.absolute().parent, create=True)
+        self._root = None
+        self._folders = {}
+        try:
+            self._root = disk.child_directory(self._parent, self.directory.name)
+            try:
+                os.stat("manifest.json", dir_fd=self._root, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise disk._conflict("manifest.json")
+            for folder in ("files", "records", "projections"):
+                self._folders[folder] = disk.child_directory(self._root, folder)
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        if not self._closed:
+            for descriptor in self._folders.values():
+                os.close(descriptor)
+            if self._root is not None:
+                os.close(self._root)
+            os.close(self._parent)
+            self._closed = True
+
+    def add_bytes(self, data: bytes, *, extension: str, role: str) -> Reference | None:
+        return self.add_chunks((data,), extension=extension, role=role)
+
+    def add_chunks(self, chunks: Iterable[bytes], *, extension: str, role: str) -> Reference | None:
+        if not re.fullmatch(r"[a-z0-9]{1,16}", extension):
+            raise ValueError("extension must be 1..16 lowercase letters or digits")
+        return self._publish("files", lambda digest: f"sha256-{digest}.{extension}", chunks,
+                             role, gap_path=f"files/unavailable-{OpaqueId.mint(IdKind.RECORD)}.{extension}")
+
+    def add_file(self, source: Path, *, extension: str, role: str) -> Reference | None:
+        def chunks():
+            parent = disk.open_directory(Path(source).absolute().parent)
+            try:
+                with os.fdopen(disk.open_regular(parent, Path(source).name), "rb") as handle:
+                    yield from iter(lambda: handle.read(1024 * 1024), b"")
+            finally:
+                os.close(parent)
+        return self.add_chunks(chunks(), extension=extension, role=role)
+
+    def add_record(self, record: EvidenceRecord) -> Reference | None:
+        return self.add_record_bytes(record.to_bytes())
+
+    def add_record_bytes(self, data: bytes) -> Reference | None:
+        record = EvidenceRecord.from_bytes(data)
+        return self._publish("records", lambda digest: f"{record.id}.json", (data,), record.kind,
+                             gap_path=f"records/{record.id}.json")
+
+    def add_projection(self, header: TranscriptHeader,
+                       records: Iterable[Utterance | Coverage | ReviewFlag]) -> Reference | None:
+        if header.job_id != self.manifest.job_id:
+            raise ValueError("projection job does not match publication")
+        def chunks():
+            yield header.to_bytes()
+            for record in records:
+                yield record.to_bytes()
+        return self._publish("projections", lambda digest: f"{header.id}.jsonl", chunks(), "transcript",
+                             gap_path=f"projections/{header.id}.jsonl")
+
+    def add_projection_bytes(self, identifier: OpaqueId, data: bytes) -> Reference | None:
+        header, _ = _projection(data)
+        if header.id != identifier or header.job_id != self.manifest.job_id:
+            raise ValueError("projection identity does not match publication")
+        return self._publish("projections", lambda digest: f"{identifier}.jsonl", (data,), "transcript",
+                             gap_path=f"projections/{identifier}.jsonl")
+
+    def _publish(self, folder, name, chunks, role, *, gap_path):
+        if self._closed:
+            raise ValueError("writer is closed")
+        try:
+            target, digest, length = disk.publish_chunks(self._parent, self._folders[folder], name, chunks)
+        except ProviderFailure:
+            raise
+        except Exception:
+            problem = Problem.make(ErrorCode.STORAGE_FAILURE, "Artifact could not be published",
+                                   field=gap_path, arguments={"path": gap_path})
+            self.manifest = replace(self.manifest, gaps=(*self.manifest.gaps, Gap(gap_path, problem)))
+            return None
+        path = f"{folder}/{target}"
+        inventory = getattr(self.manifest, folder)
+        artifact = Artifact(path, digest, length, role)
+        if any(item.path == path for item in inventory):
+            return Reference(path)
+        self.manifest = replace(self.manifest, **{folder: (*inventory, artifact)})
+        return Reference(path)
+
+    def finish(self) -> EvidenceManifest:
+        if self._closed:
+            raise ValueError("writer is closed")
+        integrity = ReferenceIntegrity.MISSING if self.manifest.gaps else ReferenceIntegrity.INTACT
+        self.manifest = replace(self.manifest, status=replace(self.manifest.status, reference_integrity=integrity))
+        problems = _verify(self._root, self.manifest, require_manifest=False)
+        if problems:
+            raise ProviderFailure(problems[0])
+        for descriptor in self._folders.values():
+            os.fsync(descriptor)
+        os.fsync(self._root)
+        disk.publish_chunks(self._parent, self._root, lambda digest: "manifest.json", (self.manifest.to_bytes(),))
+        self.close()
+        return self.manifest
+
+
+def _projection(data: bytes):
+    lines = data.splitlines()
+    if not lines:
+        raise SchemaError("header", "missing transcript header")
+    header = TranscriptHeader.from_bytes(lines[0])
+    rows = []
+    types = {"utterance": Utterance, "coverage": Coverage, "review-flag": ReviewFlag}
+    for index, line in enumerate(lines[1:], 1):
+        try:
+            kind = json.loads(line).get("kind")
+            record_type = types[kind]
+            rows.append(record_type.from_bytes(line))
+        except (ValueError, KeyError, AttributeError, TypeError) as exc:
+            if isinstance(exc, SchemaError):
+                raise SchemaError(f"line[{index}]{exc.field}", exc.reason) from exc
+            raise SchemaError(f"line[{index}].kind", "invalid transcript record") from exc
+    return header, rows
+
+
+def _invalid(field: str, reason: str) -> Problem:
+    return Problem.make(ErrorCode.BUNDLE_INVALID, reason, field=field)
+
+
+def verify_bundle(directory: Path) -> tuple[Problem, ...]:
+    """Return closure problems without trusting paths or following symlinks."""
+    try:
+        root = disk.open_directory(Path(directory))
+    except OSError:
+        return (_invalid("$", "Bundle root is missing or is not a contained directory"),)
+    try:
+        try:
+            manifest = EvidenceManifest.from_bytes(disk.read_regular(root, "manifest.json"))
+        except SchemaError as exc:
+            return (_invalid(f"manifest{exc.field}", exc.reason),)
+        except OSError:
+            return (_invalid("manifest.json", "Manifest is missing or is not a regular file"),)
+        return _verify(root, manifest, require_manifest=True)
+    finally:
+        os.close(root)
+
+
+def _artifact_path(path: str, folder: str) -> bool:
+    if folder == "files":
+        return bool(re.fullmatch(r"files/sha256-[0-9a-f]{64}\.[a-z0-9]{1,16}", path))
+    suffix = ".jsonl" if folder == "projections" else ".json"
+    parts = path.split("/")
+    if len(parts) != 2 or parts[0] != folder or not parts[1].endswith(suffix):
+        return False
+    try:
+        identifier = OpaqueId.parse(parts[1][:-len(suffix)])
+        return folder != "projections" or identifier.kind is IdKind.PROJECTION
+    except ValueError:
+        return False
+
+
+def _gap_path(path: str) -> bool:
+    parts = path.split("/")
+    return len(parts) == 2 and parts[0] in ("files", "records", "projections") and bool(
+        re.fullmatch(r"[a-zA-Z0-9_.-]+", parts[1])
+    ) and parts[1] not in (".", "..")
+
+
+def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) -> tuple[Problem, ...]:
+    problems, entries, gaps, contents = [], {}, set(), {}
+    folders = {}
+    for folder in ("files", "records", "projections"):
+        for index, artifact in enumerate(getattr(manifest, folder)):
+            field = f"{folder}[{index}]"
+            if not _artifact_path(artifact.path, folder):
+                problems.append(_invalid(f"{field}.path", "Invalid contained artifact path"))
+                continue
+            if artifact.path in entries:
+                problems.append(_invalid(f"{field}.path", "Duplicate artifact path"))
+                continue
+            if folder == "files" and artifact.path.split("/")[1].split(".")[0] != f"sha256-{artifact.sha256}":
+                problems.append(_invalid(f"{field}.sha256", "File name and digest differ"))
+            entries[artifact.path] = (artifact, field)
+    for index, gap in enumerate(manifest.gaps):
+        if not _gap_path(gap.path) or gap.path in entries or gap.path in gaps:
+            problems.append(_invalid(f"gaps[{index}].path", "Invalid, duplicate or inventoried gap"))
+        gaps.add(gap.path)
+    try:
+        for name in os.listdir(root):
+            if name not in ("files", "records", "projections") and not (name == "manifest.json" and require_manifest):
+                problems.append(_invalid(name, "Uninventoried bundle member"))
+        for folder in ("files", "records", "projections"):
+            try:
+                folders[folder] = os.open(folder, disk._DIRECTORY_FLAGS, dir_fd=root)
+            except OSError:
+                problems.append(_invalid(folder, "Artifact directory is missing or is not a directory"))
+                continue
+            for name in os.listdir(folders[folder]):
+                path = f"{folder}/{name}"
+                if path not in entries:
+                    problems.append(_invalid(path, "Uninventoried bundle member"))
+                mode = os.stat(name, dir_fd=folders[folder], follow_symlinks=False).st_mode
+                if not stat.S_ISREG(mode):
+                    problems.append(_invalid(path, "Artifact is not a regular file"))
+        for path, (artifact, field) in entries.items():
+            folder, name = path.split("/")
+            if folder not in folders:
+                continue
+            try:
+                descriptor = disk.open_regular(folders[folder], name)
+                with os.fdopen(descriptor, "rb") as source:
+                    digest, length = hashlib.sha256(), 0
+                    body = bytearray() if folder != "files" else None
+                    for block in iter(lambda: source.read(1024 * 1024), b""):
+                        digest.update(block)
+                        length += len(block)
+                        if body is not None:
+                            body.extend(block)
+                if length != artifact.bytes:
+                    problems.append(_invalid(f"{field}.bytes", "Artifact length differs"))
+                if digest.hexdigest() != str(artifact.sha256):
+                    problems.append(_invalid(f"{field}.sha256", "Artifact digest differs"))
+                if body is not None:
+                    contents[path] = bytes(body)
+            except OSError:
+                problems.append(_invalid(f"{field}.path", "Artifact is missing or is not a regular file"))
+        for path, body in contents.items():
+            try:
+                if path.startswith("records/"):
+                    record = EvidenceRecord.from_bytes(body)
+                    if path != f"records/{record.id}.json":
+                        problems.append(_invalid(path + ".id", "Record ID and file name differ"))
+                    rows = (record,)
+                else:
+                    header, records = _projection(body)
+                    if path != f"projections/{header.id}.jsonl" or header.job_id != manifest.job_id:
+                        problems.append(_invalid(path + ".id", "Projection ID or job differs"))
+                    for identifier in (header.segmentation_id, header.plan_id):
+                        _check_reference(f"records/{identifier}.json", path + ".header", entries, gaps, problems)
+                    identifiers = [record.id for record in records]
+                    if len(set(identifiers)) != len(identifiers):
+                        problems.append(_invalid(path + ".id", "Duplicate transcript record ID"))
+                    utterances = {r.id for r in records if isinstance(r, Utterance)}
+                    for record in records:
+                        if isinstance(record, ReviewFlag) and record.utterance_id not in utterances:
+                            problems.append(_invalid(path + ".utterance_id", "Review flag names an absent utterance"))
+                    rows = (header, *records)
+                for row_index, row in enumerate(rows):
+                    for index, reference in enumerate(row.references):
+                        _check_reference(reference.path, f"{path}.records[{row_index}].references[{index}]",
+                                         entries, gaps, problems)
+                    for index, fallback in enumerate(getattr(row, "fallbacks", ())):
+                        if fallback.estimate.price_evidence is not None:
+                            _check_reference(fallback.estimate.price_evidence.path,
+                                             f"{path}.fallbacks[{index}].estimate.price_evidence", entries, gaps, problems)
+            except SchemaError as exc:
+                problems.append(_invalid(f"{path}{exc.field}", exc.reason))
+        for index, fallback in enumerate(manifest.fallbacks):
+            if fallback.estimate.price_evidence is not None:
+                _check_reference(fallback.estimate.price_evidence.path,
+                                 f"fallbacks[{index}].estimate.price_evidence", entries, gaps, problems)
+    except OSError:
+        problems.append(_invalid("$", "Bundle changed or could not be read during verification"))
+    finally:
+        for descriptor in folders.values():
+            os.close(descriptor)
+    return tuple(problems)
+
+
+def _check_reference(path, field, entries, gaps, problems):
+    if path not in entries and path not in gaps:
+        problems.append(_invalid(field, "Reference names an absent artifact or declared gap"))

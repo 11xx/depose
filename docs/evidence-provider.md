@@ -69,3 +69,36 @@ Each region has a classification (`speech`, `non_speech`, `unclassified`,
 Each label carries a detector identity and a score in [0, 1]. Speech, music and
 singing may coexist; labels do not imply exclusion. A fixed segmenter can leave
 labels empty. Projection utterances carry the labels of their source regions.
+
+## Publication and closure
+
+`ai_transcribe.evidence.EvidenceWriter(directory, job_id=..., producer=...)`
+accepts bytes, chunk iterators, files, producer records and transcript projections.
+Use it as a context manager and call `finish()` to publish the manifest. File
+imports and byte imports preserve the supplied bytes, including JSON whitespace.
+Chunk iterators support large artifacts without loading them into memory.
+
+The layout is `manifest.json`, `files/sha256-<digest>.<ext>`,
+`records/<id>.json`, and `projections/<id>.jsonl`. Extensions are lowercase
+alphanumeric names. Files and directories are synchronized to disk. Temporary
+files are staged in the bundle's parent, outside the closure; a complete file is
+linked into place without replacement. Identical existing bytes can be reused.
+Conflicting bytes, symlinks or other member types cause a typed publication
+refusal. A bundle with an existing manifest refuses another writer.
+
+An artifact read or publication failure contributes a declared gap and no
+partial member. References may name a declared gap, whose absence is explicit.
+The manifest reports missing reference integrity when gaps exist. A process
+crash can leave complete members without a manifest, or a staging file outside
+the bundle. Such an unpublished directory has no valid bundle result; callers
+must retain or remove it deliberately. `finish()` checks closure and publishes
+the manifest last. A manifest publication failure leaves the bundle unpublished.
+
+`verify_bundle(directory)` uses only the standard library and returns a tuple of
+`bundle-invalid` problems, each with the failing field and no retry. It checks
+schema and enum values, relative layout, regular files, all byte lengths and
+hashes, ID/name agreement, transcript record IDs, job identity, explicit evidence
+references, segmentation and plan references, review-flag subjects, price
+evidence, declared gaps, and extra members. It rejects symlinks in the root,
+ancestors, artifact directories and files without traversing them. Unknown
+producer payloads stay opaque; their closure edges belong in `references`.
