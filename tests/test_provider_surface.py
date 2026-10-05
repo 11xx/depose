@@ -128,7 +128,7 @@ def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
     assert submit(request, operation_key="example-key", store=store) == submitted
     result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=121), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    assert result.counts["utterances"] == result.counts["words"] == 3
+    assert result.counts["utterances"] == result.counts["words"] == 2
     assert len(calls) == 1 and calls[0]["model_digest"] == model["manifest_digest"]
     assert "native" not in result.to_bytes().decode()
     assert " Example" not in result.to_bytes().decode()
@@ -237,7 +237,7 @@ def test_empty_poor_partial_and_cancelled_results_never_fallback(context, tmp_pa
     if worker_status != "complete":
         assert result.status.result_kind is ResultKind.PARTIAL
         assert data["coverage"]["counts"]["failed"] == 1
-        assert data["coverage"]["counts"]["not-attempted"] == 2
+        assert data["coverage"]["counts"]["not-attempted"] == 1
         assert data["coverage"]["missing"] == [[0, 121]]
 
 
@@ -541,3 +541,17 @@ def test_cli_invalid_arguments_use_json_envelope(tmp_path):
     assert process.returncode == 2
     assert json.loads(process.stdout)["problems"][0]["code"] == "invalid-request"
     assert not (tmp_path / "bundle").exists()
+
+
+def test_local_worker_receives_merged_tail_in_shared_plan(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    cores = []
+    def worker(request_path, output_path, **options):
+        cores.extend((c["core_start"], c["core_end"]) for c in json.loads(request_path.read_bytes())["chunks"])
+        return fake_worker(request_path, output_path, **options)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=120.0135), worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert cores == [(0, 60), (60, 120.0135)]
+    assert result.counts["utterances"] == 2
+    assert verify_bundle(Path(request.bundle_dir)) == ()

@@ -548,10 +548,12 @@ reference samples. `segment_audio(prepared, writer, segmenter=...)` validates
 full-duration coverage, unique region IDs and prepared-audio lineage, then
 publishes a `segmentation` record. `SpeechMap.options` holds effective detector
 options; it defaults to an empty object when absent from stored maps.
-`FixedSegmenter(region_seconds=60)` divides all reference samples into adjacent
-regions, including a final short region. Its classifications are `unclassified`,
-label sets are empty and every region is selected. Region widths are rounded
-to sample counts and both the requested width and effective count are recorded.
+`FixedSegmenter(region_seconds=60, min_region_seconds=2)` divides all reference
+samples into adjacent regions. A final region below the minimum merges into the
+previous region; a recording shorter than the minimum stays one region. Its
+classifications are `unclassified`, label sets are empty and every region is
+selected. Region widths and the minimum are rounded to sample counts; requested
+seconds, effective counts and the tail policy are recorded in the map options.
 
 `plan_chunks(prepared, segmentation, writer, limits=EngineLimits(engine),
 padding_seconds=1)` produces a `ChunkPlan` and its `chunk-plan` evidence record.
@@ -566,10 +568,13 @@ digest, sample rate/count, source clock, producer and effective options.
 Chunk IDs and intervals are deterministic for the same map, samples and
 options. Each plan observation receives a distinct opaque ID. A core that
 exceeds an engine input limit is split left to right with a core width of
-`input cap - 2 * padding`. The original interval is retained in `parents`,
-and each child names its parent and region. Children cover their parent core
-without gaps; the planner refuses limits that cannot accommodate a core sample
-and the padding margins. Subdivision changes neither the map nor selection.
+`input cap - 2 * padding`. Each child reserves enough samples for the remaining
+children to meet the map's minimum region duration (two seconds when absent).
+The original interval is retained in `parents`, and each child names its parent
+and region. Children cover their parent core without gaps; the planner refuses
+limits that cannot satisfy both the minimum core and the padded input cap.
+Subdivision changes neither the map nor selection; the minimum seconds and
+sample count are retained in the plan options.
 
 `PlannedAudio.worker_request(prepared, language="auto")` returns the existing
 `WorkerRequest`, with only executable chunks in the worker's ID/core/input

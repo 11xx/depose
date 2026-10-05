@@ -14,6 +14,8 @@ from .local.worker import DECODING, WorkerRequest
 from .prepare import PreparedAudio
 from .stage_tools import invalid, observe, record
 
+MIN_REGION_SECONDS = 2.0
+
 PLANNER = Producer("ai-transcribe.chunk-planner", "1")
 
 
@@ -26,20 +28,26 @@ class Segmenter(Protocol):
 @dataclass(frozen=True)
 class FixedSegmenter:
     region_seconds: float = 60.0
+    min_region_seconds: float = MIN_REGION_SECONDS
 
     def segment(self, reference: PreparedAudio) -> SpeechMap:
         width = _sample_option(self.region_seconds, reference.sample_rate, "region_seconds")
-        if width < 1:
-            raise invalid("region_seconds", "Fixed regions must contain at least one sample")
+        minimum = minimum_samples(self.min_region_seconds, reference.sample_rate)
+        if width < minimum:
+            raise invalid("region_seconds", "Fixed region width must meet the minimum duration")
+        bounds = [*range(0, reference.samples, width), reference.samples]
+        if len(bounds) > 2 and bounds[-1] - bounds[-2] < minimum:
+            bounds.pop(-2)
         regions = tuple(SpeechRegion(OpaqueId.mint(IdKind.RECORD), start / reference.sample_rate,
-                            min(start + width, reference.samples) / reference.sample_rate,
+                            end / reference.sample_rate,
                             Classification.UNCLASSIFIED, Selection.SELECTED,
                             "fixed full-duration selection")
-                        for start in range(0, reference.samples, width))
+                        for start, end in zip(bounds, bounds[1:]))
         return SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration,
                          Producer("ai-transcribe.fixed-segmenter", "1"), (reference.record,), regions,
                          {"region_seconds": self.region_seconds, "region_samples": width,
-                          "sample_rate": reference.sample_rate})
+                          "sample_rate": reference.sample_rate, "min_region_seconds": self.min_region_seconds,
+                          "min_region_samples": minimum, "short_tail": "merge-into-previous-region"})
 
 
 @dataclass(frozen=True)
@@ -103,6 +111,26 @@ def _sample_option(seconds: float, sample_rate: int, field: str) -> int:
     return round(samples)
 
 
+def minimum_samples(seconds: float, sample_rate: int) -> int:
+    minimum = _sample_option(seconds, sample_rate, "min_region_seconds")
+    if minimum < 1:
+        raise invalid("min_region_seconds", "Minimum region duration must contain reference samples")
+    return minimum
+
+
+def partition_samples(start: int, end: int, width: int, minimum: int):
+    if width < minimum:
+        raise invalid("engine_limits", "Input cap must fit the minimum core duration and padding margins")
+    count = (end - start + width - 1) // width
+    if end - start < count * minimum:
+        raise invalid("engine_limits", "Input cap cannot partition the core without sub-minimum children")
+    cursor = start
+    for remaining in range(count - 1, -1, -1):
+        right = min(cursor + width, end - remaining * minimum)
+        yield cursor, right
+        cursor = right
+
+
 def _bound(seconds: float, reference: PreparedAudio) -> int:
     sample = round(seconds * reference.sample_rate)
     if not math.isclose(sample, seconds * reference.sample_rate, abs_tol=1e-6, rel_tol=0):
@@ -116,6 +144,8 @@ def plan_chunks(reference: PreparedAudio, segmentation: SegmentedAudio, writer: 
     speech_map = segmentation.speech_map
     if speech_map.duration != reference.duration:
         raise invalid("segmentation", "Speech map duration differs from the prepared audio")
+    min_seconds = speech_map.options.get("min_region_seconds", MIN_REGION_SECONDS)
+    minimum = minimum_samples(min_seconds, reference.sample_rate)
     padding = _sample_option(padding_seconds, reference.sample_rate, "padding_seconds")
     try:
         limits = EngineLimits.from_bytes(limits.to_bytes())
@@ -148,16 +178,14 @@ def plan_chunks(reference: PreparedAudio, segmentation: SegmentedAudio, writer: 
             chunks.append(parent)
             continue
         width = cap - 2 * padding
-        if width < 1:
-            raise invalid("engine_limits", "Input limit must allow a core sample plus both padding margins")
         parents.append(parent)
-        for child_index, child_start in enumerate(range(start, end, width), 1):
-            chunks.append(interval(f"{identifier}.{child_index}", region, child_start,
-                                   min(end, child_start + width), identifier))
+        for child_index, (left, right) in enumerate(partition_samples(start, end, width, minimum), 1):
+            chunks.append(interval(f"{identifier}.{child_index}", region, left, right, identifier))
     plan = ChunkPlan(OpaqueId.mint(IdKind.PLAN), speech_map.id, PLANNER,
                      (reference.record, segmentation.record),
                      {"padding_seconds": padding_seconds, "padding_samples": padding,
-                      "subdivision": "left-to-right-core-cap-minus-two-padding-margins",
+                      "min_region_seconds": min_seconds, "min_region_samples": minimum,
+                      "subdivision": "left-to-right-capped-cores-with-minimum-tail-reservation",
                       "sample_bounds": "round(seconds*sample_rate)"},
                      limits, reference.content.sha256, reference.sample_rate, reference.samples,
                      reference.clock, tuple(chunks), tuple(parents))

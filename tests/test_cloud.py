@@ -224,7 +224,7 @@ def test_openrouter_uses_measured_catalog_contract(context, model, extension, ca
         assert len(base64.b64decode(data["input_audio"]["data"])) <= cap
         calls.append(payload)
         return HTTPResponse(200, b'{"text":"Example", "model":"reported-model", "usage":{"cost":0.003}}\n')
-    tools = TransportTools(duration=61)
+    tools = TransportTools(duration=62)
     result = provide(request, store=store, policy=policy, runner=tools, http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert len(calls) == 2
@@ -356,7 +356,7 @@ def test_cloud_word_ownership_keeps_token_separation(context):
             {"word":"Next", "start":1.5, "end":1.8}]}
         return HTTPResponse(200, json.dumps(raw).encode())
     result = provide(cloud_request(request, "whisper-1"), store=store, policy=policy,
-                     runner=TransportTools(duration=61), http_transport=transport)
+                     runner=TransportTools(duration=62), http_transport=transport)
     data = summary(Path(request.bundle_dir))
     rows = [json.loads(line) for line in (Path(request.bundle_dir) / data["projection"]["file"]).read_bytes().splitlines()]
     utterances = [r for r in rows if r["kind"] == "utterance"]
@@ -452,4 +452,27 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
     assert abs(float(probe["format"]["duration"]) - 2) < .1
     assert float(probe["format"].get("start_time", 0)) == 0
     assert probe["streams"][0]["codec_name"] == adaptation["codec"]
+    assert verify_bundle(directory) == ()
+
+
+def test_cloud_does_not_dispatch_a_final_sliver(context):
+    request, policy, store = context
+    request = replace(request, engine="openrouter", model="openai/whisper-large-v3-turbo", max_cost_usd=.01)
+    intervals = []
+    def transport(payload):
+        attempt = store.job_status(job_id).attempts[-1]
+        interval = attempt.request["chunk"]
+        assert interval["core_end"] - interval["core_start"] >= 2
+        intervals.append((interval["core_start"], interval["core_end"]))
+        return HTTPResponse(200, b'{"text":"Example"}')
+    submitted = provide(request, wait=False, store=store)
+    job_id = submitted.job_id
+    result = run(job_id, store=store, policy=policy, runner=TransportTools(duration=120.0135), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert intervals == [(0, 60), (60, 120.0135)]
+    assert len(store.job_status(job_id).attempts) == 3
+    directory = Path(request.bundle_dir)
+    segmentation = next(r for r in records(directory) if r.kind == "segmentation")
+    assert [(r["start"], r["end"]) for r in segmentation.data["speech_map"]["regions"]] == intervals
+    assert summary(directory)["coverage"]["missing"] == []
     assert verify_bundle(directory) == ()
