@@ -64,6 +64,27 @@ def copied_digests(value):
             yield from copied_digests(item)
 
 
+@pytest.mark.parametrize("metadata,platform,extractor_key", [
+    ({"extractor_key": "Youtube", "extractor": "other"}, "youtube", "Youtube"),
+    ({"extractor_key": "YouTube"}, "youtube", "YouTube"),
+    ({"extractor": "ExampleExtractor"}, "exampleextractor", None),
+    ({}, None, None),
+])
+def test_summary_platform_token_preserves_raw_extractor_key(context, metadata, platform, extractor_key):
+    request, policy, store = context
+    info_bytes = json.dumps({"id": "example-video", **metadata}).encode() + b"\n"
+    Path(request.info_json).write_bytes(info_bytes)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1))
+    assert result.status.processing is Processing.UNAVAILABLE
+    directory = Path(request.bundle_dir)
+    data = summary(directory)
+    assert data["source"]["platform"] == platform
+    assert data["source"]["extractor_key"] == extractor_key
+    info_path = data["acquisition"]["info_json"]["file"]
+    assert info_path in {ref["path"] for ref in data["source"]["references"]}
+    assert (directory / info_path).read_bytes() == info_bytes
+
+
 def fake_worker(request_path, output_path, *, status="complete", text=" Example", **options):
     request = json.loads(request_path.read_bytes())
     rows = [{"record": "start"},
@@ -452,7 +473,7 @@ def subprocess_assets(tmp_path, pause, *, fail=False, load_fail=False):
         out.setframerate(16000)
         out.writeframes(b"\x00\x00" * 16000)
     info = tmp_path / "info.json"
-    info.write_text('{"id":"example-video","title":"Example","extractor_key":"Example"}\n')
+    info.write_text('{"id":"example-video","title":"Example","extractor_key":"Youtube"}\n')
     return env, source, info
 
 
@@ -489,6 +510,8 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, l
     assert " Example" not in stdout.decode()
     assert verify_bundle(directory) == ()
     data = summary(directory)
+    assert data["source"]["platform"] == "youtube"
+    assert data["source"]["extractor_key"] == "Youtube"
     assert data["retained_audio"]["derivation"] == "transcode"
     assert data["projection"]["timing_origins"] == ([] if load_fail else ["engine"])
     assert data["inference"]["device"] == (None if load_fail else "cpu")

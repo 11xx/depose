@@ -78,7 +78,10 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
                   projection, projection_ref, inference_ref, outcome_ref):
     acquisition = _record(writer, acquisition_ref) if acquisition_ref else None
     info = json.loads((writer.directory / acquired.info_json.path).read_bytes()) if acquired and acquired.info_json else {}
-    source = {"platform": info.get("extractor_key") or info.get("extractor"),
+    extractor_key = info.get("extractor_key")
+    extractor = extractor_key or info.get("extractor")
+    source = {"platform": extractor.lower() if isinstance(extractor, str) else None,
+              "extractor_key": extractor_key,
               "video_id": info.get("id"), "url": info.get("webpage_url") or info.get("original_url")
               or (acquisition.data.get("url") if acquisition else None),
               "title": info.get("title"),

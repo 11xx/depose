@@ -275,7 +275,11 @@ record's closure references. Copied digests and identities are verifiable from
 each group's references without following another record's references. Unknown
 facts are null. The groups are:
 
-- `source`: platform, video ID, URL, title and supplier assertion status.
+- `source`: platform, raw `extractor_key`, video ID, URL, title and supplier
+  assertion status. `platform` is a lowercase token derived from yt-dlp's
+  extractor key (for example, `Youtube` becomes `youtube`), with `extractor`
+  as fallback when the key is absent. `extractor_key` preserves the supplied
+  key verbatim. Unknown values are null.
 - `acquisition`: observation time (UTC epoch seconds), acquisition tool and
   version, format ID, info JSON file/digest and media file/digest, byte length,
   codec, bitrate and duration in milliseconds.
