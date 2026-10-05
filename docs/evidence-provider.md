@@ -637,9 +637,15 @@ sample. The first resampled frame's integer PTS and sampling rate establish
 the offset. An Opus transcode resets its timestamps and records the source
 offset; preparation composes that offset with the retained file's decode
 offset. The reference WAV starts at sample zero. Codec skip, discard, padding,
-priming and delay reports remain in the verbatim debug logs and are listed in
+priming and delay reports remain in compact clock diagnostics and are listed in
 the derivation record. Decoder handling is already reflected in frame PTS;
-the mapping does not apply those reports twice. Missing timestamps, a
+the mapping does not apply those reports twice. `ai-transcribe-ffmpeg-clock/1`
+diagnostics retain first PTS, sample rate, frame/sample totals, deduplicated codec
+reports and runs of frames with identical sample counts and PTS corrections.
+Each run is `[frame_count, samples_per_frame, pts_correction]`.
+A run's `pts_correction` is relative to first PTS plus cumulative preceding
+samples; these runs reconstruct every `ashowinfo` clock fact. Unrelated debug
+and progress lines are omitted. Missing timestamps, a
 discontinuous clock or disagreement with the WAV sample count causes a typed
 refusal. Source time may be negative; prepared-audio chunk bounds are relative
 to reference sample zero.

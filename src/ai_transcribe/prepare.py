@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .acquire import AcquiredMedia, _extension, probe_media
 from .domain import (EvidenceRecord, IdKind, OpaqueId, Processing, Producer,
-                     Reference, SampleClock, Status)
+                     Reference, SampleClock, Status, json_bytes)
 from .evidence import EvidenceWriter
 from .stage_tools import (ByteObservation, Runner, identity, import_file, invalid,
                           observe, published, record, run, subprocess_runner)
@@ -50,22 +50,31 @@ class PreparedAudio:
         self.close()
 
 
-def _decode_reports(stderr: bytes) -> tuple[SampleClock, int, list[str]]:
+def _decode_reports(stderr: bytes) -> tuple[SampleClock, int, list[str], dict]:
     text = stderr.decode("utf-8", errors="replace")
     frames = [tuple(map(int, match)) for match in _FRAME.findall(text)]
     if not frames:
         raise invalid("clock", "ffmpeg did not report decoded audio timestamps")
     first_pts, sample_rate = frames[0][1:3]
     samples = 0
+    runs = []
     for index, (number, pts, rate, count) in enumerate(frames):
         if (number != index or rate != sample_rate or rate <= 0 or count <= 0
                 or abs(pts - first_pts - samples) > 1):
             raise invalid("clock", "Decoded audio requires a continuous sample clock")
+        correction = pts - first_pts - samples
+        if runs and runs[-1][1:] == [count, correction]:
+            runs[-1][0] += 1
+        else:
+            runs.append([1, count, correction])
         samples += count
-    reports = [line for line in text.splitlines()
+    reports = list(dict.fromkeys(line for line in text.splitlines()
                if re.search(r"\b(?:skip|discard|padding|priming|delay)\b", line, re.I)
-               and not line.startswith("Reading option")]
-    return SampleClock(first_pts / sample_rate, 1 / sample_rate), samples, reports
+               and not line.startswith("Reading option")))
+    evidence = {"schema": "ai-transcribe-ffmpeg-clock/1", "first_pts": first_pts,
+                "sample_rate": sample_rate, "frames": len(frames), "samples": samples,
+                "frame_runs": runs, "padding_priming_reports": reports}
+    return SampleClock(first_pts / sample_rate, 1 / sample_rate), samples, reports, evidence
 
 
 def _wav_samples(path: Path) -> int:
@@ -138,9 +147,9 @@ def prepare_audio(acquired: AcquiredMedia, writer: EvidenceWriter, *, work_direc
             filters = "aresample=48000,ashowinfo,asetpts=PTS-STARTPTS"
             argv = _ffmpeg(acquired.path, output, filters, ["-c:a", "libopus", "-b:a", f"{opus_kbps}k"])
             result = run(runner, argv)
-            source_clock, _, reports = _decode_reports(result.stderr)
+            source_clock, _, reports, diagnostics = _decode_reports(result.stderr)
             source_offset = source_clock.offset
-            log = published(writer.add_bytes(result.stderr, extension="txt", role="ffmpeg-transcode-log"), "ffmpeg")
+            log = published(writer.add_bytes(json_bytes(diagnostics), extension="json", role="ffmpeg-transcode-log"), "ffmpeg")
             facts = probe_media(output, writer, runner=runner)
             if facts.codec != "opus" or any(stream.get("codec_type") == "video" for stream in facts.streams):
                 raise invalid("retained_audio", "ffmpeg must produce audio-only Opus")
@@ -158,14 +167,14 @@ def prepare_audio(acquired: AcquiredMedia, writer: EvidenceWriter, *, work_direc
         filters = "aformat=sample_fmts=s16:channel_layouts=mono,aresample=16000,ashowinfo,asetpts=PTS-STARTPTS"
         argv = _ffmpeg(retained_path, path, filters, ["-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1"])
         result = run(runner, argv)
-        decoded_clock, reported_samples, reports = _decode_reports(result.stderr)
+        decoded_clock, reported_samples, reports, diagnostics = _decode_reports(result.stderr)
         clock = SampleClock(source_offset + decoded_clock.offset, decoded_clock.rate)
         samples = _wav_samples(path)
         if reported_samples != samples or clock.rate != 1 / SAMPLE_RATE:
             raise invalid("clock", "Decoded timestamps and reference WAV samples disagree")
         content = observe(path)
         pcm = import_file(writer, path, content, extension="wav", role="reference-pcm") if retain_pcm else None
-        log = published(writer.add_bytes(result.stderr, extension="txt", role="ffmpeg-reference-log"), "ffmpeg")
+        log = published(writer.add_bytes(json_bytes(diagnostics), extension="json", role="ffmpeg-reference-log"), "ffmpeg")
         reference = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "preparation", ffmpeg,
             {"retain_pcm": retain_pcm, "argv": argv, "filters": filters}, Status(Processing.SUCCEEDED),
             (acquired.record, retained_record, retained, log, *((pcm,) if pcm else ())),

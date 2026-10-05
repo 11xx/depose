@@ -19,6 +19,32 @@ PRODUCER = Producer("example-caller", "1")
 URL = "https://example.invalid/watch/VIDEO_ID"
 
 
+def test_compact_clock_diagnostics_reconstruct_frames_without_debug_noise():
+    from ai_transcribe.prepare import _decode_reports
+    frames = []
+    lines = []
+    for number in range(10000):
+        pts = 32000 + number * 320
+        frames.append((number, pts, 16000, 320))
+        lines.extend([f"[Parsed_ashowinfo_0 @ fixture] n:{number} pts:{pts} pts_time:0 "
+                      "fmt:s16 channels:1 rate:16000 nb_samples:320\n",
+                      f"unrelated debug packet {number}\n"])
+    lines.extend(["[opus @ fixture] skip 312 / discard 0 samples\n"] * 100)
+    raw = "".join(lines).encode()
+    clock, samples, reports, data = _decode_reports(raw)
+    reconstructed = []
+    preceding = 0
+    for count, samples_per_frame, correction in data["frame_runs"]:
+        for _ in range(count):
+            reconstructed.append((len(reconstructed), data["first_pts"] + preceding + correction,
+                                  data["sample_rate"], samples_per_frame))
+            preceding += samples_per_frame
+    assert reconstructed == frames
+    assert samples == preceding == 3200000 and clock.offset == 2
+    assert len(reports) == 1 and len(data["frame_runs"]) == 1
+    assert len(json.dumps(data)) < len(raw) / 1000
+
+
 def audio_format(identifier, codec, *, language="en", original=True):
     return {"format_id": identifier, "acodec": codec, "vcodec": "none", "language": language,
             "format_note": "original" if original else "dubbed",
@@ -224,6 +250,10 @@ def test_prepare_retained_policy_and_disposable_pcm(tmp_path, writer, native, re
         assert reference.data["input"] == prepared.retained_content.to_dict()
         assert reference.data["output"]["sha256"] == str(Sha256.of(prepared.path.read_bytes()))
         assert reference.data["padding_priming_reports"]
+        diagnostics = next(item for item in writer.manifest.files if item.role == "ffmpeg-reference-log")
+        clock_evidence = json.loads((writer.directory / diagnostics.path).read_bytes())
+        assert clock_evidence["schema"] == "ai-transcribe-ffmpeg-clock/1"
+        assert clock_evidence["samples"] == prepared.samples
         assert reference.data["pcm"] == (prepared.pcm.to_dict() if retain_pcm else None)
         if native:
             assert (writer.directory / prepared.retained_audio.path).read_bytes() == source.read_bytes()
