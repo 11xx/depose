@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import importlib
+import math
 import os
 import signal
 import time
@@ -20,28 +21,81 @@ COHERE_DECODING = {"batch_size": 1, "compile": False, "pipeline_detokenization":
                    "punctuation": True, "do_sample": False, "num_beams": 1,
                    "max_new_tokens": 256, "seed": 0}
 COHERE_LANGUAGES = ("en", "fr", "de", "es", "it", "pt", "nl", "pl", "el", "ar", "ja", "zh", "vi", "ko")
+ALIGN_LANGUAGES = ("en", "pt", "zh", "yue", "fr", "de", "it", "ja", "ko", "ru", "es")
+ALIGN_DECODING = {"batch_size": 1, "compile": False, "seed": 0, "attention": "eager",
+                  "normalization": "Qwen3ASRProcessor.split_words_for_alignment"}
 
 
-def language_code(language: str | None) -> str:
+def language_code(language: str | None, engine: str = "cohere-transcribe") -> str:
     code = (language or "").lower().split("-", 1)[0]
-    if code not in COHERE_LANGUAGES:
-        raise LocalError("language-required", "Cohere requires one explicit supported language and has no LID",
+    supported = COHERE_LANGUAGES if engine == "cohere-transcribe" else ALIGN_LANGUAGES
+    if code not in supported:
+        raise LocalError("language-required", "This stage requires one explicit supported language",
                          "Supply an explicit --language code, or select a language-identifying route.")
     return code
+
+
+def parse_request(record: dict, engine: str):
+    options = COHERE_DECODING if engine == "cohere-transcribe" else ALIGN_DECODING
+    base = {key: value for key, value in record.items() if key != "transcripts"}
+    request = WorkerRequest.from_dict(base, decoding_options=options)
+    texts = record.get("transcripts")
+    if engine == "qwen3-align":
+        if (not isinstance(texts, dict) or set(texts) != {chunk.id for chunk in request.chunks}
+                or any(not isinstance(text, str) for text in texts.values())):
+            raise ValueError("alignment requires the exact text for every retained window")
+    elif texts is not None:
+        raise ValueError("ASR requests do not accept transcript inputs")
+    language_code(request.language, engine)
+    return request, texts
+
+
+def alignment_units(words, timestamps, duration):
+    units = []
+    for index, word in enumerate(words):
+        item = timestamps[index] if index < len(timestamps) else {}
+        start, end = item.get("start_time"), item.get("end_time")
+        valid = (item.get("text") == word and type(start) in (int, float) and type(end) in (int, float)
+                 and math.isfinite(start) and math.isfinite(end) and 0 <= start < end <= duration)
+        units.append({"word": word, "start": start if valid else None, "end": end if valid else None,
+                      "matched": valid, "reason": None if valid else "missing-null-or-invalid-boundary"})
+    return units
 
 
 def load_backend(engine: str, model_path: Path, device: str, compute_type: str):
     torch = importlib.import_module("torch")
     transformers = importlib.import_module("transformers")
     torch.manual_seed(0)
-    processor = transformers.AutoProcessor.from_pretrained(str(model_path), trust_remote_code=True,
+    remote_code = engine == "cohere-transcribe"
+    processor = transformers.AutoProcessor.from_pretrained(str(model_path), trust_remote_code=remote_code,
                                                            local_files_only=True, token=False)
-    model = transformers.AutoModelForSpeechSeq2Seq.from_pretrained(
-        str(model_path), trust_remote_code=True, local_files_only=True, token=False,
-        torch_dtype=getattr(torch, compute_type)).to(device).eval()
+    if remote_code:
+        model = transformers.AutoModelForSpeechSeq2Seq.from_pretrained(
+            str(model_path), trust_remote_code=True, local_files_only=True, token=False,
+            torch_dtype=getattr(torch, compute_type)).to(device).eval()
+    else:
+        model = transformers.AutoModelForTokenClassification.from_pretrained(
+            str(model_path), local_files_only=True, token=False, trust_remote_code=False,
+            dtype=getattr(torch, compute_type), attn_implementation="eager").to(device).eval()
 
     class Backend:
         def infer(self, audio, language, text=None):
+            if engine == "qwen3-align":
+                if not text:
+                    return {"text": text, "raw": [], "word_lists": [[]], "units": []}
+                inputs, words = processor.prepare_forced_aligner_inputs(
+                    audio=audio, transcript=text, language=language, sampling_rate=16000, return_tensors="pt")
+                inputs = inputs.to(model.device, model.dtype)
+                with torch.inference_mode():
+                    outputs = model(**inputs)
+                timestamps = processor.decode_forced_alignment(
+                    logits=outputs.logits, input_ids=inputs["input_ids"], word_lists=words,
+                    timestamp_token_id=model.config.timestamp_token_id)[0]
+                return {"text": text, "raw": timestamps, "word_lists": words,
+                        "class_ids": outputs.logits.argmax(dim=-1).cpu().tolist(),
+                        "timestamp_token_id": model.config.timestamp_token_id,
+                        "timestamp_segment_time": processor.timestamp_segment_time,
+                        "units": alignment_units(words[0], timestamps, len(audio) / 16000)}
             with torch.inference_mode():
                 result = model.transcribe(processor=processor, language=language, audio_arrays=[audio],
                                           sample_rates=[16000], batch_size=1, compile=False,
@@ -81,8 +135,9 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
                manifest_path: Path | None = None, approved_hub: Path | None = None) -> int:
     with output_path.open("x", encoding="utf-8") as stream:
         writer = RecordWriter(stream)
+        decoding = COHERE_DECODING if engine == "cohere-transcribe" else ALIGN_DECODING
         writer.emit("start", engine=engine, requested_device=device, requested_compute_type=compute_type,
-                    model_manifest_digest=model_manifest_digest, decoding=COHERE_DECODING,
+                    model_manifest_digest=model_manifest_digest, decoding=decoding,
                     representation="native-object-serialization", verbatim_response=False)
         started = time.perf_counter()
         status, error, stage = "complete", None, "preflight"
@@ -90,7 +145,7 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
         try:
             configure_offline(hub_cache)
             os.environ["HF_MODULES_CACHE"] = str(hub_cache / "modules")
-            if engine != "cohere-transcribe" or compute_type not in compute_types(engine, device):
+            if engine not in ("cohere-transcribe", "qwen3-align") or compute_type not in compute_types(engine, device):
                 raise ValueError("runtime family requires an explicit supported precision")
             manifest = read_json(manifest_path or model_path / MODEL_MANIFEST)
             if manifest["engine"] != engine:
@@ -107,8 +162,8 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
                 raise LocalError("model-not-verified", str(exc), "Restore and verify the pinned model assets.") from exc
             writer.emit("model-verified", storage_kind=manifest.get("storage", {}).get("kind", "owned"),
                         verification=observation)
-            request = WorkerRequest.from_dict(read_json(request_path), decoding_options=COHERE_DECODING)
-            language = language_code(request.language)
+            request, texts = parse_request(read_json(request_path), engine)
+            language = language_code(request.language, engine)
             writer.emit("request", audio_path=str(request.audio_path), language=language,
                         requested_language=request.language, chunks=[dataclasses.asdict(c) for c in request.chunks],
                         decoding=request.decoding)
@@ -127,12 +182,16 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
                 writer.emit("chunk-start", chunk=current, bounds=dataclasses.asdict(chunk),
                             sample_start=first, sample_end=last, timing_origin="padded-input-relative")
                 audio = read_window(request.audio_path, first, last)
-                native = backend.infer(audio, language)
-                writer.emit("hypothesis", chunk=current, sample_start=first, sample_end=last,
+                native = (backend.infer(audio, language, texts[chunk.id]) if texts is not None
+                          else backend.infer(audio, language))
+                writer.emit("alignment" if texts is not None else "hypothesis", chunk=current, sample_start=first, sample_end=last,
                             language=language, native=serialize_native(native))
                 if native["text"]:
                     writer.emit("segment", chunk=current, segment_index=0,
-                                native={"text": native["text"], "start": None, "end": None, "words": []})
+                                native={"text": native["text"], "start": None, "end": None,
+                                        "words": native.get("units", []),
+                                        "timing_origin": "aligned" if texts is not None else "untimed",
+                                        "word_joiner": "" if language == "zh" else " "})
                 writer.emit("chunk-end", chunk=current, status="complete", segment_count=int(bool(native["text"])),
                             result_kind="nonempty" if native["text"] else "successful-empty",
                             inference_wall_seconds=time.perf_counter() - infer_started)
@@ -142,6 +201,8 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
             status, error = "interrupted", _error(exc)
         except Exception as exc:
             status, error = "partial", _error(exc)
+            if engine == "qwen3-align" and stage == "infer":
+                error.update(code="alignment-failed", recovery="Retain ASR text and rerun alignment explicitly.")
         if load_started is not None:
             writer.emit("load-failed", load_wall_seconds=time.perf_counter() - load_started, error=error)
         if current is not None:

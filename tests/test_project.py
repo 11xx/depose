@@ -58,6 +58,23 @@ def test_lift_once_and_boundary_midpoint_ownership():
     assert result.utterances[0].labels == speech_map.regions[0].labels
 
 
+def test_aligned_intervals_use_sample_clock_and_preserve_null_units():
+    plan, speech_map = fixture(clock=SampleClock(-2, .02))
+    chunk = plan.chunks[1]
+    row = segment(chunk, " example missing", words=[
+        {"word": "example", "start": 1.1, "end": 1.4},
+        {"word": "missing", "start": None, "end": None}], timing_origin="aligned")
+    result = projection(plan, speech_map, [start(chunk), row, end(chunk)])
+    utterance = result.utterances[0]
+    assert utterance.text == " example missing"
+    assert utterance.timing_origin is TimingOrigin.ALIGNED
+    assert utterance.words[0].start == pytest.approx(2.2)
+    assert utterance.words[0].end == pytest.approx(2.8)
+    assert utterance.words[1].timing_origin is TimingOrigin.UNTIMED
+    assert utterance.words[1].start is None
+    assert any(flag.reason.startswith("alignment-unmatched-unit") for flag in result.flags)
+
+
 def test_segment_only_overlap_is_retained_and_flagged():
     plan, speech_map = fixture()
     a, b = plan.chunks

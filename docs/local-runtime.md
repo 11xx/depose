@@ -431,3 +431,26 @@ module cache. The launcher removes that cache after worker exit.
 Runtime locks and estimated memory requirements are qualification candidates.
 Package imports establish dependency compatibility; GPU loading, bilingual
 recognition, timing, resource peaks and accuracy require separate qualification.
+
+## Qwen forced alignment
+
+`local install qwen3-align --profile cuda|cpu` selects its own PyTorch 2.10.0
+and Transformers 5.18.0 lock. It consumes the native
+`Qwen/Qwen3-ForcedAligner-0.6B-hf` format at its immutable catalog revision;
+legacy Qwen package checkpoints are a different format. Explicit
+`models fetch --engine qwen3-align` or `models borrow --engine qwen3-align`
+registers its complete tokenizer, processor, template and weight identity.
+CUDA uses BF16 and CPU uses FP32, with eager attention and compilation off.
+
+An alignment request includes `transcripts`, keyed by every retained chunk ID,
+containing the exact ASR text for that window, plus the same PCM and sample
+bounds. The worker retains the supplied text, processor word/character lists,
+predicted timestamp class IDs, timestamp grid, decoded boundaries and units.
+Missing, null, nonfinite, reversed, out-of-window and mismatched units have null
+intervals and an explicit reason; raw predictions remain available. The
+processor's normalization and decoder identity are recorded in the settings.
+The projector lifts matched intervals through the reference sample clock,
+labels them `aligned`, applies midpoint core ownership, and retains unmatched
+units as `untimed` with review flags. Alignment failures carry
+`alignment-failed`; they cannot turn ASR text into successful-empty output.
+ASR and alignment workers run as separate processes, serially.

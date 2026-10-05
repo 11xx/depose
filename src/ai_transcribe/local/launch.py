@@ -14,7 +14,7 @@ from .preflight import preflight
 from .runtime import isolated_environment, load_lock, runtime_lock
 from .worker import WorkerRequest
 from .families import compute_types
-from .transformer_worker import COHERE_DECODING, language_code
+from .transformer_worker import parse_request
 
 
 def worker_environment(runtime: dict, hub_cache: Path, *, gpu_uuid: str | None = None) -> dict[str, str]:
@@ -54,8 +54,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
         if engine == "faster-whisper":
             WorkerRequest.from_dict(read_json(request_path))
         else:
-            request = WorkerRequest.from_dict(read_json(request_path), decoding_options=COHERE_DECODING)
-            language_code(request.language)
+            parse_request(read_json(request_path), engine)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if output_path.exists():
             raise FileExistsError(output_path)

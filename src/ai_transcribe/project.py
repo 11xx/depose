@@ -131,21 +131,26 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         offset = starts[identifier]
         native_words = native.get("words") or []
         words = []
+        word_origin = TimingOrigin(native.get("word_timing_origin",
+            "aligned" if native.get("timing_origin") == "aligned" else "engine"))
         for word in native_words:
+            if word.get("start") is None or word.get("end") is None:
+                words.append(TranscriptWord(word["word"], None, None, TimingOrigin.UNTIMED))
+                continue
             start, end = offset + word["start"], offset + word["end"]
             midpoint = (start + end) / 2
             if chunk.core_start <= midpoint < chunk.core_end:
-                words.append(TranscriptWord(word["word"], source(start), source(end),
-                                            TimingOrigin(native.get("word_timing_origin", "engine"))))
+                words.append(TranscriptWord(word["word"], source(start), source(end), word_origin))
         if native_words and not words:
             continue
-        if native_words:
-            origin = words[0].timing_origin
+        timed_words = [word for word in words if word.start is not None]
+        if timed_words:
+            origin = word_origin
             if origin is TimingOrigin.CLOUD_WORD:
-                start, end = words[0].start, words[-1].end
+                start, end = timed_words[0].start, timed_words[-1].end
                 origin = TimingOrigin.CLOUD_WORD_DERIVED
             else:
-                start, end = min(w.start for w in words), max(w.end for w in words)
+                start, end = min(w.start for w in timed_words), max(w.end for w in timed_words)
             text = native["text"] if len(words) == len(native_words) else native.get("word_joiner", "").join(w.text for w in words)
         elif native.get("start") is not None and native.get("end") is not None:
             start, end = source(offset + native["start"]), source(offset + native["end"])
@@ -161,6 +166,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                               references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"))
         utterances.append(utterance)
         by_chunk[identifier].append(utterance)
+        if any(word.timing_origin is TimingOrigin.UNTIMED for word in words):
+            flag(utterance, "alignment-unmatched-unit: null intervals retain supplied text without inferred timing")
         if not native_words and (start < source(chunk.core_start) or end > source(chunk.core_end)):
             flag(utterance, "unresolved-overlap: segment-only timing cannot establish word ownership")
         tokens = _tokens(text)
