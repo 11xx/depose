@@ -557,7 +557,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     load_error = None
     admission = None
     model_acquisition = None
-    model_verification, storage_kind = None, None
+    model_verification, runtime_verification, storage_kind = None, None, None
 
     def observe_admission(value):
         nonlocal admission
@@ -571,6 +571,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         model_acquisition = assets.model["acquisition"]
         storage_kind = assets.model.get("storage_kind", "owned")
         model_verification = assets.model.get("verification")
+        runtime_verification = assets.runtime.get("verification")
         for role, value in (("model-manifest", assets.model["manifest"]), ("runtime-identity", assets.runtime["record"])):
             refs.append(published(writer.add_bytes(canonical_bytes(value), extension="json", role=role), role))
         licensing = assets.model["manifest"].get("licensing", {})
@@ -641,6 +642,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
          "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,
          "model_acquisition": model_acquisition,
          "model_storage_kind": storage_kind, "model_verification": model_verification,
+         "runtime_verification": runtime_verification,
          "model_manifest_digest": route.model_digest, "device": loaded.get("device"),
          "compute_type": loaded.get("compute_type"), "decoding": decoding,
          "gpu_admission": admission, "load_error": load_error, "problem": failure.to_dict() if failure else None,

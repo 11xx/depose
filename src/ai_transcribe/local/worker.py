@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .assets import HEX_DIGEST, MODEL_MANIFEST, LocalError, read_json
-from .models import check_manifest
+from .models import verify_manifest
 
 
 WORKER_SCHEMA = "ai-transcribe-worker-output/1"
@@ -187,7 +187,8 @@ class RecordWriter:
 
 
 def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
-               model_manifest_digest: str, hub_cache: Path, device: str, compute_type: str) -> int:
+               model_manifest_digest: str, hub_cache: Path, device: str, compute_type: str,
+               verification_dir: Path | None = None) -> int:
     """Stream native objects and explicit outcomes; never overwrite an attempt."""
     with output_path.open("x", encoding="utf-8") as stream:
         writer = RecordWriter(stream)
@@ -211,9 +212,11 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
             if not HEX_DIGEST.fullmatch(model_manifest_digest):
                 raise ValueError("model manifest digest must be SHA-256")
             try:
-                check_manifest(model_path, read_json(model_path / MODEL_MANIFEST), model_manifest_digest)
+                observation = verify_manifest(model_path, read_json(model_path / MODEL_MANIFEST), model_manifest_digest,
+                                              use_cache=True, verification_dir=verification_dir)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc
+            writer.emit("model-verified", storage_kind="owned", verification=observation)
             request = WorkerRequest.from_dict(read_json(request_path))
             if not request.audio_path.is_file():
                 raise ValueError("input audio does not exist")
@@ -282,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--model-manifest-digest", required=True)
     parser.add_argument("--hub-cache", type=Path, required=True)
+    parser.add_argument("--verification-dir", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--compute-type", required=True)
     args = parser.parse_args(argv)
@@ -289,7 +293,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return run_worker(args.request, args.output, model_path=args.model,
                           model_manifest_digest=args.model_manifest_digest,
-                          hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type)
+                          hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type,
+                          verification_dir=args.verification_dir)
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)

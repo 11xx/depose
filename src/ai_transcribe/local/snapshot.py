@@ -2,15 +2,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import stat
 import tempfile
-import time
-from functools import lru_cache
 from pathlib import Path
 
-from .assets import MODEL_MANIFEST, MODEL_SCHEMA, LocalError, LocalPaths, _inventory_stamp, canonical_bytes, contained, digest, file_digest, read_json, safe_relative, write_json
+from .assets import MODEL_MANIFEST, MODEL_SCHEMA, LocalError, LocalPaths, _inventory_stamp, contained, digest, file_digest, read_json, safe_relative, stat_fact, verify_inventory, write_json
 from .families import MODEL_PINS
 from .licensing import declaration, verify_declaration
 from .models import HubFetcher, _provenance, _required, _set_name, _sync_directory, _sync_model
@@ -58,8 +55,7 @@ def snapshot_inventory(root: Path, hub: Path) -> list[dict]:
             before = blob.stat()
             sha256 = file_digest(blob)
             after = blob.stat()
-            if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            if (stat_fact(str(blob), before) != stat_fact(str(blob), after)
                     or resolve_blob(root, relative, hub) != blob):
                 raise ValueError("snapshot blob changed during verification")
             records.append({"path": relative, "size": before.st_size, "sha256": sha256,
@@ -67,27 +63,15 @@ def snapshot_inventory(root: Path, hub: Path) -> list[dict]:
     return sorted(records, key=lambda row: row["path"])
 
 
-def _snapshot_stamp(root: Path, hub: Path) -> tuple:
+def _snapshot_stamp(root: Path, hub: Path) -> dict:
     entries = _inventory_stamp(root)
-    blobs = []
+    blobs = {}
     for name, _, _, mode, *_ in entries:
         if not name or stat.S_ISDIR(mode):
             continue
         blob = resolve_blob(root, name, hub)
-        value = blob.stat()
-        blobs.append((name, str(blob), value.st_dev, value.st_ino, value.st_mode, value.st_size,
-                      value.st_mtime_ns, value.st_ctime_ns))
-    return entries, tuple(blobs)
-
-
-@lru_cache(maxsize=64)
-def _verified_snapshot(root: str, hub: str, records: bytes, stamp: tuple) -> float:
-    path, approved = Path(root), Path(hub)
-    if snapshot_inventory(path, approved) != json.loads(records):
-        raise ValueError("snapshot inventory, blob identity, size or SHA-256 mismatch")
-    if _snapshot_stamp(path, approved) != stamp:
-        raise ValueError("snapshot changed during verification")
-    return time.time()
+        blobs[str(blob)] = stat_fact(str(blob), blob.stat())
+    return {"entries": entries, "blobs": sorted(blobs.values())}
 
 
 def _remote_identity(path: Path, remote) -> None:
@@ -104,18 +88,21 @@ def _remote_identity(path: Path, remote) -> None:
         raise ValueError(f"remote file has no immutable identity: {remote.path}")
 
 
-def verify_snapshot(manifest: dict, hub: Path, expected_digest: str, *, use_cache: bool = False) -> tuple[Path, dict]:
+def verify_snapshot(manifest: dict, hub: Path, expected_digest: str, *, use_cache: bool = False,
+                    verification_dir: Path | None = None) -> tuple[Path, dict]:
     if (manifest["schema"] != MODEL_SCHEMA or manifest["storage"] != {"kind": "borrowed-hf-snapshot"}
             or manifest["engine"] not in MODEL_PINS or digest(manifest) != expected_digest
             or (manifest["repo"], manifest["revision"]) != MODEL_PINS[manifest["engine"]]):
         raise ValueError("borrowed snapshot manifest identity mismatch")
     root = snapshot_path(hub, manifest["repo"], manifest["revision"])
-    if not use_cache:
-        _verified_snapshot.cache_clear()
-    stamp = _snapshot_stamp(root, hub)
-    hashed_at = _verified_snapshot(str(root.absolute()), str(hub.resolve()), canonical_bytes(manifest["files"]), stamp)
-    if _snapshot_stamp(root, hub) != stamp:
-        raise ValueError("snapshot changed during verification")
+    def rehash():
+        if snapshot_inventory(root, hub) != manifest["files"]:
+            raise ValueError("snapshot inventory, blob identity, size or SHA-256 mismatch")
+    observation = verify_inventory({"kind": "borrowed-hf-snapshot", "root": str(root.absolute()),
+                                    "hub": str(hub.resolve())}, manifest["files"],
+                                   lambda: _snapshot_stamp(root, hub), rehash,
+                                   verification_dir=verification_dir, use_cache=use_cache,
+                                   changed_error="snapshot changed during verification")
     _required(root, {row["path"] for row in manifest["files"]}, manifest["engine"],
               resolve=lambda directory, name: resolve_blob(directory, name, hub))
     if manifest["remote_code"] != {row["path"]: row["sha256"] for row in manifest["files"]
@@ -128,15 +115,14 @@ def verify_snapshot(manifest: dict, hub: Path, expected_digest: str, *, use_cach
             if entry is not None and ("--" in entry or entry.split(".")[0] + ".py" not in manifest["remote_code"]):
                 raise ValueError("remote-code module is not pinned in the snapshot")
     verify_declaration(manifest["licensing"], manifest["repo"], manifest["revision"])
-    return root, {"kind": "full-sha256", "verified": True, "observed_at": time.time(), "hashed_at": hashed_at,
-                  "manifest_digest": expected_digest, "storage_kind": "borrowed-hf-snapshot",
-                  "file_count": len(manifest["files"])}
+    return root, {**observation, "manifest_digest": expected_digest, "storage_kind": "borrowed-hf-snapshot"}
 
 
 def verify_borrowed(owned: Path, manifest: dict, model_digest: str, paths: LocalPaths, *, use_cache: bool = False) -> dict:
     if {path.name for path in owned.iterdir()} != {MODEL_MANIFEST}:
         raise ValueError("borrowed registration contains unexpected files")
-    root, observation = verify_snapshot(manifest, paths.hub, model_digest, use_cache=use_cache)
+    root, observation = verify_snapshot(manifest, paths.hub, model_digest, use_cache=use_cache,
+                                        verification_dir=paths.verifications)
     return {"manifest_digest": model_digest, "path": str(root), "manifest_path": str(owned / MODEL_MANIFEST),
             "manifest": manifest, "acquisition": {"schema": "ai-transcribe-model-acquisition/1",
             "method": "hub-verified"}, "storage_kind": "borrowed-hf-snapshot", "verification": observation}
@@ -174,7 +160,7 @@ def borrow_snapshot(repo: str, revision: str, *, engine: str, paths: LocalPaths 
                         "remote_code": {row["path"]: row["sha256"] for row in files if row["path"].endswith(".py")},
                         "licensing": declaration(repo, revision, card, getattr(fetcher, "metadata", None))}
             model_digest = digest(manifest)
-            verify_snapshot(manifest, paths.hub, model_digest)
+            verify_snapshot(manifest, paths.hub, model_digest, verification_dir=paths.verifications)
             write_json(stage / MODEL_MANIFEST, manifest)
             _sync_model(stage)
             destination = paths.models / model_digest

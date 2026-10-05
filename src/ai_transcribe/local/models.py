@@ -111,7 +111,8 @@ def build_manifest(root: Path, *, repo: str, revision: str, engine: str = "faste
             "licensing": declaration(repo, revision.lower(), card, metadata)}
 
 
-def check_manifest(root: Path, manifest: dict, expected_digest: str | None = None, *, use_cache: bool = False) -> str:
+def verify_manifest(root: Path, manifest: dict, expected_digest: str | None = None, *, use_cache: bool = False,
+                    verification_dir: Path | None = None) -> dict:
     if manifest["schema"] != MODEL_SCHEMA or manifest["engine"] not in REQUIRED:
         raise ValueError("unsupported model manifest")
     _provenance(manifest["repo"], manifest["revision"])
@@ -121,13 +122,17 @@ def check_manifest(root: Path, manifest: dict, expected_digest: str | None = Non
     actual = digest(manifest)
     if expected_digest is not None and actual != expected_digest:
         raise ValueError("model manifest digest mismatch")
-    verify_files(root, manifest["files"], use_cache=use_cache)
+    observation = verify_files(root, manifest["files"], use_cache=use_cache, verification_dir=verification_dir)
     _required(root, {record["path"] for record in manifest["files"]}, manifest["engine"])
     if _licenses(root, manifest["files"]) != manifest["licenses"]:
         raise ValueError("retained licence text mismatch")
     if "licensing" in manifest:
         verify_declaration(manifest["licensing"], manifest["repo"], manifest["revision"])
-    return actual
+    return {**observation, "manifest_digest": actual, "storage_kind": "owned"}
+
+
+def check_manifest(root: Path, manifest: dict, expected_digest: str | None = None, *, use_cache: bool = False) -> str:
+    return verify_manifest(root, manifest, expected_digest, use_cache=use_cache)["manifest_digest"]
 
 
 def _acquisition(root: Path) -> dict | None:
@@ -203,6 +208,7 @@ def _publish(stage: Path, manifest: dict, paths: LocalPaths, name: str | None, m
             _sync_directory(paths.models)
     if name is not None:
         _set_name(paths, name, model_digest)
+    verify_manifest(destination, manifest, model_digest, verification_dir=paths.verifications, use_cache=True)
     return {"manifest_digest": model_digest, "path": str(destination), "manifest": manifest,
             "acquisition": acquisition}
 
@@ -306,9 +312,10 @@ def verify_model(selector: str, *, paths: LocalPaths | None = None, force: bool 
             from .snapshot import verify_borrowed
 
             return verify_borrowed(root, manifest, model_digest, paths, use_cache=not force)
-        check_manifest(root, manifest, model_digest, use_cache=not force)
+        observation = verify_manifest(root, manifest, model_digest, use_cache=not force,
+                                      verification_dir=paths.verifications)
         return {"manifest_digest": model_digest, "path": str(root), "manifest": manifest,
-                "acquisition": _acquisition(root)}
+                "acquisition": _acquisition(root), "verification": observation}
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc
 

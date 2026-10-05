@@ -72,6 +72,10 @@ def model_directory(tmp_path):
     return root
 
 
+def asset_identity(value):
+    return {key: item for key, item in value.items() if key != "verification"}
+
+
 def test_fetch_pins_every_file_and_retains_licence(paths):
     fetcher = FakeFetcher()
     model = fetch_model(REPO, REVISION, paths=paths, name="example-model", fetcher=fetcher)
@@ -81,7 +85,7 @@ def test_fetch_pins_every_file_and_retains_licence(paths):
     assert manifest["licenses"] == [{"path": "LICENSE", "text": "Example licence text\n"}]
     assert model["manifest_digest"] == digest(manifest)
     assert Path(model["path"]).name == digest(manifest)
-    assert verify_model("example-model", paths=paths) == model
+    assert asset_identity(verify_model("example-model", paths=paths)) == model
     assert fetcher.attempts[0] == (REPO, REVISION)
 
 
@@ -124,10 +128,10 @@ def test_corrupt_publication_is_quarantined_and_fetch_recovers(paths):
     root = Path(fetched["path"])
     (root / "model.bin").write_bytes(b"corrupt")
     repaired = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="example-model")
-    assert verify_model("example-model", paths=paths) == repaired
+    assert asset_identity(verify_model("example-model", paths=paths)) == repaired
     quarantine, = paths.models.glob(".quarantine-*")
     assert (quarantine / "model.bin").read_bytes() == b"corrupt"
-    assert model_status(paths) == [{"verified": True, **repaired}]
+    assert [asset_identity(row) for row in model_status(paths)] == [{"verified": True, **repaired}]
 
 
 def test_model_files_are_synced_before_rename_and_parent_after(paths, monkeypatch):
@@ -168,7 +172,7 @@ def test_import_requires_manifest_and_preserves_source(paths, tmp_path):
     original = {path.name: path.read_bytes() for path in root.iterdir()}
     imported = import_model(root, paths=paths)
     assert {path.name: path.read_bytes() for path in root.iterdir()} == original
-    assert verify_model(imported["manifest_digest"], paths=paths) == imported
+    assert asset_identity(verify_model(imported["manifest_digest"], paths=paths)) == imported
     assert import_model(root, paths=paths) == imported
 
 
@@ -223,8 +227,8 @@ def test_install_records_owned_identity_and_is_idempotent(paths, profile):
     assert requirements.read_text().count("--hash=sha256:") >= len(lock["distributions"])
     package = Path(result["path"]) / result["record"]["site_packages"] / "ai_transcribe/local"
     assert (package / "__init__.py").is_file()
-    assert verify_runtime(profile, paths=paths) == result
-    assert install_runtime(profile, paths=paths, installer=installer) == result
+    assert asset_identity(verify_runtime(profile, paths=paths)) == asset_identity(result)
+    assert asset_identity(install_runtime(profile, paths=paths, installer=installer)) == asset_identity(result)
     assert len(calls) == 1
 
 
@@ -276,7 +280,7 @@ def test_packaged_worker_drift_refuses_assets_and_reinstall_repairs(paths, monke
     repaired = install_runtime("cpu", paths=paths, installer=fake_installer)
     assert repaired["path"] == installed["path"]
     assert repaired["record"]["worker_digest"] == "b" * 64
-    assert preflight("cpu", model["manifest_digest"], paths=paths).runtime == repaired
+    assert asset_identity(preflight("cpu", model["manifest_digest"], paths=paths).runtime) == asset_identity(repaired)
 
 
 def test_lock_hash_mismatch_never_calls_installer(paths, tmp_path):
@@ -344,7 +348,7 @@ def test_observations_and_preflight_reuse_inventory_hashes(paths, monkeypatch):
     policy = ProviderPolicy(paths=paths, credentials={})
     provider_list(policy=policy)
     first = len(calls)
-    assert first > 0
+    assert first == 0
     for _ in range(2):
         provider_list(policy=policy)
         preflight("cpu", model["manifest_digest"], paths=paths)
@@ -401,6 +405,8 @@ def test_explicit_cli_verification_bypasses_successful_cache(paths, monkeypatch,
 def test_inventory_changed_during_hash_is_never_cached_as_verified(paths, monkeypatch):
     from ai_transcribe.local import assets
     model = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
+    for record in paths.verifications.glob("*.json"):
+        record.unlink()
     original = assets.file_digest
     changed = False
     def hashed(path):
@@ -432,7 +438,7 @@ def test_cli_import_and_verify(paths, tmp_path, monkeypatch, capsys):
     assert main(["models", "import", str(root), "--name", "example-model"]) == 0
     model = json.loads(capsys.readouterr().out)
     assert main(["models", "verify", "example-model"]) == 0
-    assert json.loads(capsys.readouterr().out) == model
+    assert asset_identity(json.loads(capsys.readouterr().out)) == model
     (Path(model["path"]) / "model.bin").unlink()
     assert main(["models", "verify"]) == 1
     assert not json.loads(capsys.readouterr().out)[0]["verified"]
@@ -546,7 +552,7 @@ def test_install_refuses_runtime_held_by_worker(paths):
         with pytest.raises(LocalError) as error:
             install_runtime("cpu", paths=paths, installer=lambda *args: pytest.fail("installed"))
         assert error.value.code == "runtime-in-use"
-        assert verify_runtime("cpu", paths=paths) == installed
+        assert asset_identity(verify_runtime("cpu", paths=paths)) == asset_identity(installed)
 
 
 def test_cli_prune_requires_yes_and_reports_in_use(paths, monkeypatch, capsys):

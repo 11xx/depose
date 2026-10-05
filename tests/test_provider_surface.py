@@ -670,6 +670,11 @@ def test_load_resource_failure_preserves_cause_and_requested_settings(context, t
     assert any(r.operation == "manual" and r.arguments["action"] == action for r in problem.recovery)
     directory = Path(request.bundle_dir)
     inference = next(r for r in records(directory) if r.kind == "inference")
+    for asset in ("runtime_verification", "model_verification"):
+        observation = inference.data[asset]
+        assert observation["kind"] == "stat-matched-record"
+        assert observation["hash_method"] == "sha256"
+        assert observation["hashed_at"] <= observation["observed_at"]
     assert inference.data["load_error"]["message"] == message
     assert {key: value for key, value in inference.options.items() if key != "routing_policy"} == {
         "requested_device": "cuda", "requested_compute_type": "float16"}

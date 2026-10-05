@@ -15,7 +15,7 @@ from ai_transcribe.local.families import MODEL_PINS, REQUIRED
 from ai_transcribe.local.models import build_manifest, import_model
 from ai_transcribe.local.runtime import install_runtime, load_lock, verify_runtime
 from ai_transcribe.local.launch import worker_environment
-from test_local_assets import fake_installer
+from test_local_assets import asset_identity, fake_installer
 
 
 class Tensor(np.ndarray):
@@ -129,7 +129,7 @@ def test_cohere_runtime_locks_and_installation_are_isolated(tmp_path):
         assert "--hash=sha256:" in requirements.read_text()
         installed = install_runtime(profile, paths=paths, engine="cohere-transcribe", installer=fake_installer)
         assert Path(installed["path"]).parent.name == "cohere-transcribe"
-        assert verify_runtime(profile, paths=paths, engine="cohere-transcribe") == installed
+        assert asset_identity(verify_runtime(profile, paths=paths, engine="cohere-transcribe")) == asset_identity(installed)
 
 
 def test_worker_environment_drops_authentication_and_keeps_jit_caches_owned(tmp_path, monkeypatch):

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import stat
+import tempfile
+import time
 from contextlib import contextmanager
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,8 @@ MODEL_MANIFEST = "model-manifest.json"
 MODEL_ACQUISITION = "model-acquisition.json"
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 REVISION = re.compile(r"[0-9a-fA-F]{40}\Z")
+VERIFICATION_SCHEMA = "ai-transcribe-asset-verification/1"
+STAT_FIELDS = ["path", "device", "inode", "mode", "size", "mtime_ns", "ctime_ns"]
 
 
 class LocalError(Exception):
@@ -101,46 +106,118 @@ def inventory(root: Path, *, runtime: bool = False) -> list[dict[str, Any]]:
     return sorted(records, key=lambda record: record["path"])
 
 
-def _inventory_stamp(root: Path) -> tuple:
-    def fail(error):
-        raise error
-    entries = [("", root)]
-    for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
-        for name in dirs + files:
-            path = Path(directory) / name
-            entries.append((path.relative_to(root).as_posix(), path))
-    facts = []
-    for name, path in sorted(entries):
-        value = path.lstat()
-        facts.append((name, value.st_dev, value.st_ino, value.st_mode, value.st_size,
-                      value.st_mtime_ns, value.st_ctime_ns))
-    return tuple(facts)
+def stat_fact(name: str, value: os.stat_result) -> list:
+    return [name, value.st_dev, value.st_ino, value.st_mode, value.st_size,
+            value.st_mtime_ns, value.st_ctime_ns]
 
 
-@lru_cache(maxsize=64)
-def _verified_inventory(root: str, records: bytes, runtime: bool, stamp: tuple) -> None:
-    path = Path(root)
-    if inventory(path, runtime=runtime) != json.loads(records):
-        raise ValueError("asset inventory, size or SHA-256 mismatch")
-    if _inventory_stamp(path) != stamp:
-        raise ValueError("assets changed during verification")
+def _inventory_stamp(root: Path) -> list:
+    facts = [stat_fact("", root.lstat())]
+    directories = [("", str(root))]
+    while directories:
+        prefix, directory = directories.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = prefix + entry.name
+                value = entry.stat(follow_symlinks=False)
+                facts.append(stat_fact(name, value))
+                if stat.S_ISDIR(value.st_mode):
+                    directories.append((name + "/", entry.path))
+    return sorted(facts)
+
+
+def _read_verification(path: Path, identity: dict, inventory_digest: str, facts: dict) -> dict | None:
+    try:
+        record = read_json(path)
+        checksum = record.pop("record_digest")
+        if (checksum != digest(record) or record["schema"] != VERIFICATION_SCHEMA
+                or record["identity"] != identity or record["inventory_digest"] != inventory_digest
+                or record["stat_fields"] != STAT_FIELDS or record["stat_facts"] != facts
+                or record["hash_method"] != "sha256"
+                or type(record["hashed_at"]) not in (int, float)
+                or not math.isfinite(record["hashed_at"]) or record["hashed_at"] <= 0):
+            return None
+        for rows in record["stat_facts"].values():
+            if any(not isinstance(row, list) or len(row) != len(STAT_FIELDS)
+                   or not isinstance(row[0], str) or any(type(value) is not int for value in row[1:])
+                   for row in rows):
+                return None
+        return record
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return None
+
+
+def _write_verification(path: Path, record: dict) -> None:
+    with tempfile.NamedTemporaryFile(prefix=".verification-", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        write_json(temporary, {**record, "record_digest": digest(record)})
+        os.replace(temporary, path)
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def verify_inventory(identity: dict, records: list, observe, rehash, *, verification_dir: Path | None,
+                     use_cache: bool, changed_error: str = "assets changed during verification") -> dict:
+    """Bind a full hash to complete stat facts, with serialized atomic publication."""
+    inventory_digest = digest(records)
+    path = verification_dir / f"{digest(identity)}.json" if verification_dir is not None else None
+
+    def observation(record, kind):
+        return {"kind": kind, "verified": True, "observed_at": time.time(),
+                "hashed_at": record["hashed_at"], "hash_method": record["hash_method"],
+                "inventory_digest": inventory_digest, "file_count": len(records)}
+
+    def matched(facts):
+        record = _read_verification(path, identity, inventory_digest, facts) if path and use_cache else None
+        if record is not None and observe() != facts:
+            raise ValueError(changed_error)
+        return record
+
+    def verify_locked():
+        facts = observe()
+        record = matched(facts)
+        if record is not None:
+            return observation(record, "stat-matched-record")
+        if path is not None:
+            path.unlink(missing_ok=True)
+        rehash()
+        if observe() != facts:
+            raise ValueError(changed_error)
+        record = {"schema": VERIFICATION_SCHEMA, "identity": identity, "inventory_digest": inventory_digest,
+                  "stat_fields": STAT_FIELDS, "stat_facts": facts, "hash_method": "sha256",
+                  "hashed_at": time.time()}
+        if path is not None:
+            _write_verification(path, record)
+        return observation(record, "full-sha256")
+
+    if path is None:
+        return verify_locked()
+    if use_cache:
+        record = matched(observe())
+        if record is not None:
+            return observation(record, "stat-matched-record")
+    with exclusive_lock(path.with_suffix(".lock")):
+        return verify_locked()
 
 
 def verify_files(root: Path, records: list[dict[str, Any]], *, runtime: bool = False,
-                 use_cache: bool = False) -> None:
+                 use_cache: bool = False, verification_dir: Path | None = None) -> dict:
     if not records or len({record["path"] for record in records}) != len(records):
         raise ValueError("empty or duplicate asset inventory")
     for record in records:
         safe_relative(record["path"])
-    if use_cache:
-        stamp = _inventory_stamp(root)
-        _verified_inventory(str(root.absolute()), canonical_bytes(records), runtime, stamp)
-        if _inventory_stamp(root) != stamp:
-            raise ValueError("assets changed during verification")
-    else:
-        _verified_inventory.cache_clear()
+    def rehash():
         if inventory(root, runtime=runtime) != records:
             raise ValueError("asset inventory, size or SHA-256 mismatch")
+    return verify_inventory({"kind": "runtime" if runtime else "owned-model", "root": str(root.absolute())},
+                            records, lambda: {"entries": _inventory_stamp(root)}, rehash,
+                            verification_dir=verification_dir, use_cache=use_cache)
 
 
 @contextmanager
@@ -160,6 +237,7 @@ class LocalPaths:
         self.cache = cache or Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ai-transcribe"
         self.config = config or Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ai-transcribe"
         self.runtimes = self.data / "local/runtimes"
+        self.verifications = self.data / "local/verification"
         self.models = self.cache / "models"
         self.names = self.config / "model-names.json"
         hf_home = Path(os.environ.get("HF_HOME", Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))

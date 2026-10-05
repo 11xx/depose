@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .assets import MODEL_MANIFEST, LocalError, read_json
 from .families import COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS, compute_types
-from .models import check_manifest
+from .models import verify_manifest
 from .snapshot import verify_snapshot
 from .worker import RecordWriter, WorkerInterrupted, WorkerRequest, _error, _interrupt, _version, configure_offline, serialize_native
 
@@ -157,7 +157,8 @@ def read_window(path: Path, first: int, last: int):
 
 def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model_manifest_digest: str,
                hub_cache: Path, device: str, compute_type: str, engine: str = "cohere-transcribe",
-               manifest_path: Path | None = None, approved_hub: Path | None = None) -> int:
+               manifest_path: Path | None = None, approved_hub: Path | None = None,
+               verification_dir: Path | None = None) -> int:
     with output_path.open("x", encoding="utf-8") as stream:
         writer = RecordWriter(stream)
         decoding = COHERE_DECODING if engine == "cohere-transcribe" else ALIGN_DECODING
@@ -177,12 +178,13 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
                 raise ValueError("worker and model family differ")
             try:
                 if manifest.get("storage", {}).get("kind") == "borrowed-hf-snapshot":
-                    root, observation = verify_snapshot(manifest, approved_hub, model_manifest_digest)
+                    root, observation = verify_snapshot(manifest, approved_hub, model_manifest_digest,
+                                                         use_cache=True, verification_dir=verification_dir)
                     if root.resolve() != model_path.resolve():
                         raise ValueError("borrowed model path differs from the approved snapshot")
                 else:
-                    check_manifest(model_path, manifest, model_manifest_digest)
-                    observation = {"verified": True, "kind": "full-sha256", "observed_at": time.time()}
+                    observation = verify_manifest(model_path, manifest, model_manifest_digest,
+                                                  use_cache=True, verification_dir=verification_dir)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise LocalError("model-not-verified", str(exc), "Restore and verify the pinned model assets.") from exc
             writer.emit("model-verified", storage_kind=manifest.get("storage", {}).get("kind", "owned"),
@@ -251,6 +253,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Owned offline transformer worker")
     for name in ("request", "output", "model", "hub-cache", "manifest", "approved-hub"):
         parser.add_argument("--" + name, type=Path, required=name not in ("manifest", "approved-hub"))
+    parser.add_argument("--verification-dir", type=Path)
     parser.add_argument("--engine", default="cohere-transcribe")
     parser.add_argument("--model-manifest-digest", required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
@@ -260,7 +263,8 @@ def main(argv=None):
     try:
         return run_worker(args.request, args.output, model_path=args.model, model_manifest_digest=args.model_manifest_digest,
                           hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type,
-                          engine=args.engine, manifest_path=args.manifest, approved_hub=args.approved_hub)
+                          engine=args.engine, manifest_path=args.manifest, approved_hub=args.approved_hub,
+                          verification_dir=args.verification_dir)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)

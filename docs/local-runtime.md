@@ -13,17 +13,25 @@ selected by digest. Listing verifies bytes but does not probe a GPU or start a
 worker. Installation, verification and actual execution readiness remain
 separate checks.
 
-Successful inventory verification is cached per process for listing, status and
-preflight. Every reuse compares all entry names, device/inode identities, file
-types, sizes, modification times and change times; replacements, edits, additions
+Successful inventory verification is retained under the data root in
+`local/verification` for listing, status, preflight and workers across processes.
+Each asset record binds its inventory digest to every entry's path, device,
+inode, mode, size, `mtime_ns` and `ctime_ns`, including directories and metadata
+files. Every reuse requires an exact match; replacements, edits, additions
 and deletions invalidate it. Runtime identity, packaged locks and worker-source
 digests are checked on every observation. Borrowed snapshots also bind each
-resolved blob path and its device, inode, type, size, modification and change
+resolved blob path and its device, inode, mode, size, modification and change
 times. Snapshot symlink stat facts alone cannot detect edits to shared blobs.
-`local status --verify` and
-`models verify` clear cached success and rehash full inventories. Worker-side model
-verification also hashes all model bytes before engine import. Cached observations
-do not establish hardware readiness or authorize dispatch.
+Missing, unreadable or corrupt records require a full SHA-256 pass. Records
+are checksummed and published atomically under a per-asset writer lock.
+`local status --verify` and `models verify` discard the matching records and
+rehash full inventories; a failed full hash leaves no reusable record.
+Workers verify their models before engine import using the same records and
+rehash whenever stat facts differ. Verification observations identify
+`full-sha256` or `stat-matched-record`, retain the full pass's `hashed_at` and
+`hash_method`, and date each check with `observed_at`. Inference evidence retains
+both runtime and model observations. Cached observations do not establish
+hardware readiness or authorize dispatch.
 
 ```bash
 ai-transcribe local install faster-whisper --profile cuda
@@ -385,13 +393,14 @@ snapshot inventory binds every present file to its path, size, SHA-256 and
 resolved repository blob identity. Required files, remote-code modules and
 remote file identities are verified before registration. Directory symlinks,
 cache escapes, missing files and changed or additional files are refused.
-Listing, status and launch preflight reuse successful full verification within
-one process while complete snapshot and resolved-blob stat facts match.
+Listing, status, launch preflight and workers reuse persistent full verification
+while complete snapshot and resolved-blob stat facts match.
 Replacements, edits, relinking, inventory changes and a different approved root
 invalidate reuse; changes during verification are refused. Each observation
-retains `hashed_at` for the full SHA-256 pass and its own `observed_at`.
-`models verify` and `local status --verify` clear cached success and rehash all
-borrowed bytes. The worker also forces a full rehash before engine import.
+retains its verification method, `hashed_at` for the full SHA-256 pass and its own
+`observed_at`. `models verify` and `local status --verify` discard matching
+records and rehash all borrowed bytes. The worker checks the same complete stat
+facts before engine import and hashes the snapshot when they differ.
 Shared cache contents are never mutated or pruned. Repair requires restoring
 the pinned snapshot explicitly and registering it again.
 

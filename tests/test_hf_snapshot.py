@@ -129,7 +129,8 @@ def test_borrowed_observations_and_preflight_reuse_inventory_hashes(snapshot, mo
     paths, root, *_ = snapshot
     model = register(snapshot)
     install_runtime("cpu", paths=paths, engine="cohere-transcribe", installer=fake_installer)
-    storage._verified_snapshot.cache_clear()
+    for record in paths.verifications.glob("*.json"):
+        record.unlink()
     calls = []
     original = storage.file_digest
     def hashed(path):
@@ -217,7 +218,8 @@ def test_changes_during_snapshot_hashing_are_not_cached(snapshot, monkeypatch, m
     from ai_transcribe.local import snapshot as storage
     paths, root, *_ = snapshot
     register(snapshot)
-    storage._verified_snapshot.cache_clear()
+    for record in paths.verifications.glob("*.json"):
+        record.unlink()
     blob = (root / "model.safetensors").resolve()
     changed, calls = [], []
     original = storage.file_digest
@@ -244,7 +246,7 @@ def test_changes_during_snapshot_hashing_are_not_cached(snapshot, monkeypatch, m
 
 
 @pytest.mark.parametrize("bad_hash", [False, True])
-def test_worker_rehashes_cached_borrowed_snapshot_before_load(snapshot, tmp_path, monkeypatch, bad_hash):
+def test_worker_checks_persistent_borrowed_snapshot_before_load(snapshot, tmp_path, monkeypatch, bad_hash):
     from ai_transcribe.local import snapshot as storage, transformer_worker as worker
     paths, root, *_ = snapshot
     model = register(snapshot)
@@ -262,8 +264,11 @@ def test_worker_rehashes_cached_borrowed_snapshot_before_load(snapshot, tmp_path
     def hashed(path):
         calls.append(path)
         return "0" * 64 if bad_hash else original(path)
+    if bad_hash:
+        blob = (root / "model.safetensors").resolve()
+        blob.chmod(blob.stat().st_mode ^ 0o100)
     def load(*args):
-        assert not bad_hash and (root / "model.safetensors").resolve() in calls
+        assert not bad_hash and calls == []
         return SimpleNamespace(infer=lambda *args: {"text": "Example text", "raw": ["Example text"]})
     monkeypatch.setattr(storage, "file_digest", hashed)
     monkeypatch.setattr(worker, "load_backend", load)
@@ -272,15 +277,17 @@ def test_worker_rehashes_cached_borrowed_snapshot_before_load(snapshot, tmp_path
     cache.mkdir()
     result = worker.run_worker(request, output, model_path=root, model_manifest_digest=model["manifest_digest"],
         hub_cache=cache, device="cpu", compute_type="float32", approved_hub=paths.hub,
-        manifest_path=Path(model["manifest_path"]))
+        manifest_path=Path(model["manifest_path"]), verification_dir=paths.verifications)
     assert result == (3 if bad_hash else 0)
     rows = [json.loads(line) for line in output.read_text().splitlines()]
-    assert calls
+    assert bool(calls) == bad_hash
     if bad_hash:
         assert rows[-1]["error"]["code"] == "model-not-verified"
         assert not any(row["record"] == "loaded" for row in rows)
     else:
-        assert next(row for row in rows if row["record"] == "model-verified")["verification"]["hashed_at"]
+        observation = next(row for row in rows if row["record"] == "model-verified")["verification"]
+        assert observation["kind"] == "stat-matched-record"
+        assert observation["hashed_at"] == model["verification"]["hashed_at"]
 
 
 @pytest.mark.parametrize("damage", ["missing-required", "unlisted-required", "remote-code", "remote-hash"])

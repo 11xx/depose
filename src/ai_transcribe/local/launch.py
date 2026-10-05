@@ -66,6 +66,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                        "--request", str(request_path.resolve()), "--output", str(output_path.resolve()),
                        "--model", str(assets.model_path.resolve()), "--model-manifest-digest",
                        assets.model["manifest_digest"], "--hub-cache", str(hub_cache.resolve()),
+                       "--verification-dir", str(paths.verifications.absolute()),
                        "--device", profile, "--compute-type", compute_type]
             if engine != "faster-whisper":
                 command.extend(["--engine", engine, "--manifest",

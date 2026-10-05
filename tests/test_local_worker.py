@@ -20,6 +20,7 @@ from ai_transcribe.local.assets import MODEL_MANIFEST, LocalError, LocalPaths, r
 from ai_transcribe.local.launch import launch_worker
 from ai_transcribe.local.models import build_manifest, import_model
 from ai_transcribe.local.runtime import LOCKS, install_runtime, prune_runtimes, runtime_lock, verify_runtime
+from test_local_assets import asset_identity
 
 
 @dataclasses.dataclass
@@ -335,6 +336,7 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
             assert command[:5] == [runtime["python"], "-I", "-B", "-m", "ai_transcribe.local.worker"]
             assert command[command.index("--model") + 1] == model["path"]
             assert command[command.index("--model-manifest-digest") + 1] == model["manifest_digest"]
+            assert command[command.index("--verification-dir") + 1] == str(paths.verifications)
             cache = Path(command[command.index("--hub-cache") + 1])
             assert cache.is_dir() and list(cache.iterdir()) == []
             assert env["HF_HUB_OFFLINE"] == "1"
@@ -355,7 +357,7 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
             with pytest.raises(LocalError, match="runtime-in-use"):
                 with runtime_lock(Path(runtime["path"]), exclusive=True):
                     pytest.fail("unprotected runtime")
-            assert verify_runtime("cpu", paths=paths) == runtime
+            assert asset_identity(verify_runtime("cpu", paths=paths)) == asset_identity(runtime)
             caches.append(cache)
             self.waits = 0
             if outcome == "startup-error":
@@ -398,7 +400,7 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
     if capture_log:
         assert log_path.read_bytes() == b"example stdout\nexample stderr\n"
     with runtime_lock(Path(runtime["path"]), exclusive=True):
-        assert verify_runtime("cpu", paths=paths) == runtime
+        assert asset_identity(verify_runtime("cpu", paths=paths)) == asset_identity(runtime)
 
 
 def test_launcher_child_keeps_lease_after_launcher_failure(job, monkeypatch):
@@ -538,10 +540,12 @@ def test_owned_worker_subprocess_with_fake_engine(job, interrupt):
                              compute_type="int8", paths=paths) == 0
         assert records(job)[-1]["status"] == "complete"
         assert len(records(job, "segment")) == 2
+        assert records(job, "model-verified")[0]["verification"]["kind"] == "stat-matched-record"
     else:
         command = [runtime["python"], "-I", "-B", "-m", "ai_transcribe.local.worker",
                    "--request", str(job.request_path), "--output", str(job.output), "--model", model["path"],
                    "--model-manifest-digest", model["manifest_digest"], "--hub-cache", str(job.hub),
+                   "--verification-dir", str(paths.verifications),
                    "--device", "cpu", "--compute-type", "int8"]
         process = subprocess.Popen(command)
         try:
@@ -562,6 +566,47 @@ def test_owned_worker_subprocess_with_fake_engine(job, interrupt):
             if process.poll() is None:
                 process.kill()
                 process.wait()
+
+
+@pytest.mark.parametrize("damage", ["unchanged", "mode", "replacement", "corrupt"])
+def test_worker_verifies_persistent_model_before_loading(job, monkeypatch, damage):
+    from ai_transcribe.local import assets
+    from ai_transcribe.local.models import verify_manifest
+
+    verification_dir = job.tmp_path / "data/local/verification"
+    before = verify_manifest(job.root, read_json(job.root / MODEL_MANIFEST), job.manifest_digest,
+                             verification_dir=verification_dir)
+    target = job.root / "model.bin"
+    if damage == "mode":
+        target.chmod(target.stat().st_mode ^ 0o100)
+    elif damage == "replacement":
+        replacement = job.tmp_path / "replacement"
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
+    elif damage == "corrupt":
+        target.write_bytes(b"corrupt weights")
+    calls = []
+    original_digest = assets.file_digest
+
+    def hashed(path):
+        calls.append(path)
+        return original_digest(path)
+
+    engine = FakeEngine([[Segment()], [Segment()]])
+    monkeypatch.setattr(assets, "file_digest", hashed)
+    monkeypatch.setitem(sys.modules, "faster_whisper", engine)
+    result = worker.run_worker(job.request_path, job.output, model_path=job.root,
+                              model_manifest_digest=job.manifest_digest, hub_cache=job.hub,
+                              device="cpu", compute_type="int8", verification_dir=verification_dir)
+    assert bool(calls) == (damage != "unchanged")
+    if damage == "corrupt":
+        assert result == 3 and not engine.loads
+        assert records(job, "terminal")[0]["error"]["code"] == "model-not-verified"
+    else:
+        assert result == 0 and engine.loads
+        observation = records(job, "model-verified")[0]["verification"]
+        assert observation["kind"] == ("stat-matched-record" if damage == "unchanged" else "full-sha256")
+        assert observation["hashed_at"] >= before["hashed_at"]
 
 
 @pytest.mark.skipif(os.environ.get("AI_TRANSCRIBE_LOCAL_SMOKE") != "1",
