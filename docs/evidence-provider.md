@@ -111,7 +111,7 @@ unknown rates yield `cost-unverifiable` with a null estimate. A verifiable
 estimate above the ceiling yields `cost-ceiling-exceeded`. Local provider
 charges are invariant at zero; hardware and electricity costs are not estimated.
 
-Listing verifies owned runtime/model bytes with process-local reuse keyed by
+Listing verifies runtime and owned or borrowed model bytes with process-local reuse keyed by
 complete inventory stat facts, without constructing HTTP
 clients, importing engines, probing hardware, loading weights or starting
 workers. It reports CPU and CUDA profiles separately and accepts only runtime
@@ -123,6 +123,9 @@ memory sufficiency or worker startup; execution must check those separately.
 File changes invalidate reuse; packaged locks and the worker digest are checked
 on every observation. `models verify` and `local status --verify` force full
 rehashing; the worker independently rehashes its model before engine import.
+Borrowed verification also keys reuse on resolved blob identities and their
+complete stat facts, retaining the full hashing time separately from each
+observation time.
 
 Credential presence uses environment values and private plain authinfo/netrc
 files, returning no secrets or credential paths. Key commands, encrypted files
@@ -938,8 +941,9 @@ Each stage retains its request, raw output, log, runtime identity, model manifes
 model acquisition, licence text reference, storage kind and verification
 observation. Composition evidence links both stage records and the executed and
 shared plans. Rechecking a different runtime identity refuses the attempt rather
-than substituting it. Borrowed snapshots are fully rehashed on observation and
-inside the worker before engine import.
+than substituting it. Borrowed snapshot verification reuses unchanged inventory
+and resolved-blob stat facts within the observing process; forced verification
+and the worker rehash all borrowed bytes before engine import.
 
 GPU admission runs separately before each stage. The estimated batch-one peaks
 are 6656 MiB for Cohere BF16 and 3072 MiB for Qwen BF16; each adds the configured

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +14,7 @@ from ai_transcribe.local.families import MODEL_PINS, REQUIRED
 from ai_transcribe.local.licensing import apache_text, declaration, verify_declaration
 from ai_transcribe.local.models import RemoteFile, build_manifest, check_manifest
 from ai_transcribe.local.snapshot import borrow_snapshot
-from ai_transcribe.local.models import verify_model
+from ai_transcribe.local.models import model_status, verify_model
 from test_local_assets import model_directory
 
 
@@ -88,9 +92,10 @@ def test_redirected_repository_blob_directory_is_refused(snapshot, tmp_path):
 
 
 @pytest.mark.parametrize("damage", ["changed", "missing", "escape", "extra", "relinked", "directory-link"])
-def test_launch_observation_rehashes_and_rejects_changed_snapshot(snapshot, tmp_path, damage):
+def test_cached_observation_rejects_changed_snapshot(snapshot, tmp_path, damage):
     paths, root, *_ = snapshot
     register(snapshot)
+    verify_model("example-model", paths=paths, force=False)
     file = root / "model.safetensors"
     if damage == "changed":
         file.write_bytes(b"changed bytes")
@@ -113,6 +118,169 @@ def test_launch_observation_rehashes_and_rejects_changed_snapshot(snapshot, tmp_
         verify_model("example-model", paths=paths, force=False)
     assert error.value.code == "model-not-verified"
     assert error.value.recovery
+
+
+def test_borrowed_observations_and_preflight_reuse_inventory_hashes(snapshot, monkeypatch):
+    from ai_transcribe.local import snapshot as storage
+    from ai_transcribe.local.preflight import preflight
+    from ai_transcribe.local.runtime import install_runtime
+    from ai_transcribe.provider import ProviderPolicy, provider_list
+    from test_local_assets import fake_installer
+    paths, root, *_ = snapshot
+    model = register(snapshot)
+    install_runtime("cpu", paths=paths, engine="cohere-transcribe", installer=fake_installer)
+    storage._verified_snapshot.cache_clear()
+    calls = []
+    original = storage.file_digest
+    def hashed(path):
+        calls.append(path)
+        return original(path)
+    monkeypatch.setattr(storage, "file_digest", hashed)
+    policy = ProviderPolicy(paths=paths, credentials={})
+    provider_list(policy=policy)
+    first = len(calls)
+    assert first == len(model["manifest"]["files"])
+    before = verify_model("example-model", paths=paths, force=False)["verification"]
+    for _ in range(2):
+        provider_list(policy=policy)
+        preflight("cpu", model["manifest_digest"], paths=paths, engine="cohere-transcribe")
+        assert model_status(paths)[0]["verified"]
+    after = verify_model("example-model", paths=paths, force=False)["verification"]
+    assert len(calls) == first
+    assert before["hashed_at"] == after["hashed_at"] <= after["observed_at"]
+    verify_model("example-model", paths=paths)
+    assert len(calls) == 2 * first
+
+
+def test_blob_edit_invalidates_cache_even_with_same_size_and_restored_mtime(snapshot):
+    paths, root, *_ = snapshot
+    register(snapshot)
+    verify_model("example-model", paths=paths, force=False)
+    link = root / "model.safetensors"
+    link_stat, before = link.lstat(), link.stat()
+    link.write_bytes(b"x" * before.st_size)
+    os.utime(link.resolve(), ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert link.lstat() == link_stat
+    assert link.stat().st_size == before.st_size and link.stat().st_mtime_ns == before.st_mtime_ns
+    with pytest.raises(LocalError, match="SHA-256 mismatch"):
+        verify_model("example-model", paths=paths, force=False)
+
+
+@pytest.mark.parametrize("mutation", ["blob-replacement", "empty-directory", "permissions"])
+def test_stat_changes_rehash_even_when_snapshot_bytes_match(snapshot, monkeypatch, mutation):
+    from ai_transcribe.local import snapshot as storage
+    paths, root, *_ = snapshot
+    model = register(snapshot)
+    verify_model("example-model", paths=paths, force=False)
+    blob = (root / "model.safetensors").resolve()
+    if mutation == "blob-replacement":
+        replacement = blob.with_name("replacement")
+        replacement.write_bytes(blob.read_bytes())
+        replacement.replace(blob)
+    elif mutation == "permissions":
+        blob.chmod(0o600)
+    else:
+        (root / "empty").mkdir()
+    calls = []
+    original = storage.file_digest
+    def hashed(path):
+        calls.append(path)
+        return original(path)
+    monkeypatch.setattr(storage, "file_digest", hashed)
+    assert verify_model("example-model", paths=paths, force=False)["manifest_digest"] == model["manifest_digest"]
+    assert len(calls) == len(model["manifest"]["files"])
+
+
+@pytest.mark.parametrize("command", [["local", "status", "--verify"], ["models", "verify"],
+                                      ["models", "verify", "example-model"]])
+def test_explicit_borrowed_verification_bypasses_and_invalidates_cache(snapshot, monkeypatch, capsys, command):
+    from ai_transcribe.local.cli import main
+    paths, root, *_ = snapshot
+    register(snapshot)
+    verify_model("example-model", paths=paths, force=False)
+    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("ai_transcribe.local.snapshot.file_digest", lambda path: "0" * 64)
+    assert main(["local", "status"]) == 0
+    assert json.loads(capsys.readouterr().out)["models"][0]["verified"]
+    assert main(command) == (0 if command[0] == "local" else 1)
+    output = capsys.readouterr()
+    if len(command) == 3 and command[1] == "verify":
+        assert json.loads(output.err)["error"]["code"] == "model-not-verified"
+    else:
+        value = json.loads(output.out)
+        assert not (value["models"] if command[0] == "local" else value)[0]["verified"]
+    assert not model_status(paths)[0]["verified"]
+
+
+@pytest.mark.parametrize("mutation", ["blob", "inventory"])
+def test_changes_during_snapshot_hashing_are_not_cached(snapshot, monkeypatch, mutation):
+    from ai_transcribe.local import snapshot as storage
+    paths, root, *_ = snapshot
+    register(snapshot)
+    storage._verified_snapshot.cache_clear()
+    blob = (root / "model.safetensors").resolve()
+    changed, calls = [], []
+    original = storage.file_digest
+    def hashed(path):
+        calls.append(path)
+        result = original(path)
+        if path == blob and not changed:
+            changed.append(True)
+            if mutation == "blob":
+                blob.write_bytes(b"x" * blob.stat().st_size)
+            else:
+                (root / "empty").mkdir()
+        return result
+    monkeypatch.setattr(storage, "file_digest", hashed)
+    with pytest.raises(LocalError, match="changed during verification"):
+        verify_model("example-model", paths=paths, force=False)
+    first = len(calls)
+    if mutation == "blob":
+        with pytest.raises(LocalError, match="SHA-256 mismatch"):
+            verify_model("example-model", paths=paths, force=False)
+    else:
+        assert verify_model("example-model", paths=paths, force=False)["verification"]["verified"]
+    assert len(calls) > first
+
+
+@pytest.mark.parametrize("bad_hash", [False, True])
+def test_worker_rehashes_cached_borrowed_snapshot_before_load(snapshot, tmp_path, monkeypatch, bad_hash):
+    from ai_transcribe.local import snapshot as storage, transformer_worker as worker
+    paths, root, *_ = snapshot
+    model = register(snapshot)
+    verify_model("example-model", paths=paths, force=False)
+    audio = tmp_path / "reference.wav"
+    with wave.open(str(audio), "wb") as stream:
+        stream.setparams((1, 2, 16000, 16000, "NONE", "not compressed"))
+        stream.writeframes(b"\0" * 32000)
+    request, output = tmp_path / "request.json", tmp_path / "output.jsonl"
+    write_json(request, {"audio_path": str(audio), "language": "pt", "decoding": worker.COHERE_DECODING,
+                         "chunks": [{"id": "example-window", "input_start": 0.0, "core_start": 0.0,
+                                     "core_end": 1.0, "input_end": 1.0}]})
+    calls = []
+    original = storage.file_digest
+    def hashed(path):
+        calls.append(path)
+        return "0" * 64 if bad_hash else original(path)
+    def load(*args):
+        assert not bad_hash and (root / "model.safetensors").resolve() in calls
+        return SimpleNamespace(infer=lambda *args: {"text": "Example text", "raw": ["Example text"]})
+    monkeypatch.setattr(storage, "file_digest", hashed)
+    monkeypatch.setattr(worker, "load_backend", load)
+    monkeypatch.setattr(worker, "read_window", lambda *args: [0.0])
+    cache = tmp_path / "isolated-hub"
+    cache.mkdir()
+    result = worker.run_worker(request, output, model_path=root, model_manifest_digest=model["manifest_digest"],
+        hub_cache=cache, device="cpu", compute_type="float32", approved_hub=paths.hub,
+        manifest_path=Path(model["manifest_path"]))
+    assert result == (3 if bad_hash else 0)
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert calls
+    if bad_hash:
+        assert rows[-1]["error"]["code"] == "model-not-verified"
+        assert not any(row["record"] == "loaded" for row in rows)
+    else:
+        assert next(row for row in rows if row["record"] == "model-verified")["verification"]["hashed_at"]
 
 
 @pytest.mark.parametrize("damage", ["missing-required", "unlisted-required", "remote-code", "remote-hash"])

@@ -305,7 +305,7 @@ def verify_model(selector: str, *, paths: LocalPaths | None = None, force: bool 
         if manifest.get("storage", {}).get("kind") == "borrowed-hf-snapshot":
             from .snapshot import verify_borrowed
 
-            return verify_borrowed(root, manifest, model_digest, paths)
+            return verify_borrowed(root, manifest, model_digest, paths, use_cache=not force)
         check_manifest(root, manifest, model_digest, use_cache=not force)
         return {"manifest_digest": model_digest, "path": str(root), "manifest": manifest,
                 "acquisition": _acquisition(root)}

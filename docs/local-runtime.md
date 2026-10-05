@@ -17,7 +17,10 @@ Successful inventory verification is cached per process for listing, status and
 preflight. Every reuse compares all entry names, device/inode identities, file
 types, sizes, modification times and change times; replacements, edits, additions
 and deletions invalidate it. Runtime identity, packaged locks and worker-source
-digests are checked on every observation. `local status --verify` and
+digests are checked on every observation. Borrowed snapshots also bind each
+resolved blob path and its device, inode, type, size, modification and change
+times. Snapshot symlink stat facts alone cannot detect edits to shared blobs.
+`local status --verify` and
 `models verify` clear cached success and rehash full inventories. Worker-side model
 verification also hashes all model bytes before engine import. Cached observations
 do not establish hardware readiness or authorize dispatch.
@@ -382,8 +385,14 @@ snapshot inventory binds every present file to its path, size, SHA-256 and
 resolved repository blob identity. Required files, remote-code modules and
 remote file identities are verified before registration. Directory symlinks,
 cache escapes, missing files and changed or additional files are refused.
-Verification rehashes borrowed bytes on every observation, including launch;
-shared cache contents are never mutated or pruned. Repair requires restoring
+Listing, status and launch preflight reuse successful full verification within
+one process while complete snapshot and resolved-blob stat facts match.
+Replacements, edits, relinking, inventory changes and a different approved root
+invalidate reuse; changes during verification are refused. Each observation
+retains `hashed_at` for the full SHA-256 pass and its own `observed_at`.
+`models verify` and `local status --verify` clear cached success and rehash all
+borrowed bytes. The worker also forces a full rehash before engine import.
+Shared cache contents are never mutated or pruned. Repair requires restoring
 the pinned snapshot explicitly and registering it again.
 
 Registration observes pinned hub metadata and retrieves only the model card
