@@ -190,7 +190,7 @@ the listing's metadata and digest alone are not bundle closure artifacts.
 Status fields stay independent:
 
 - `processing`: `not-run`, `running`, `succeeded`, `abstained`, `failed`,
-  `unavailable`, `cancelled`.
+  `unavailable`, `cancelled`, `indeterminate`.
 - `result_kind`: `nonempty`, `successful-empty`, `partial`, `none`.
 - `reference_integrity`: `intact`, `missing`, `corrupt`, `erased`, `unknown`.
 - `context_currency`: `current`, `stale`, `unknown`.
@@ -774,13 +774,18 @@ standalone execution without an external service. An injected authority can
 refuse an attempt with a typed problem. A refusal is durably recorded as denied
 without reaching the executor. Authorization does not estimate cost or choose
 routes; callers perform those checks before dispatch.
+An exception before a grant is persisted records a denied attempt with
+`authority-missing`. An ungranted crash remnant can also be resolved through
+`record_outcome(..., denied=True)`; granted attempts cannot be marked denied.
 
 Attempts are registered as `indeterminate` until a terminal `AttemptOutcome` is
 recorded. This is conservative even during live execution: registration alone
 cannot establish whether a side effect occurred. A process crash before, during,
 or after execution without a committed outcome leaves that state intact.
 `job_status` reports `dispatch-indeterminate` with job and attempt IDs and the
-`job status` recovery operation. Any unresolved attempt blocks another dispatch
+`job status` recovery operation and `processing: indeterminate`. This state
+describes uncertainty rather than process liveness, including during execution.
+Any unresolved attempt blocks another dispatch
 for that job, including across processes. Receipt replay never starts execution.
 There is no background retry, restart redispatch or timeout reset.
 

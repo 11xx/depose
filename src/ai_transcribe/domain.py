@@ -208,6 +208,7 @@ def _decode(annotation, value, path):
 class Processing(str, Enum):
     NOT_RUN = "not-run"
     RUNNING = "running"
+    INDETERMINATE = "indeterminate"
     SUCCEEDED = "succeeded"
     ABSTAINED = "abstained"
     FAILED = "failed"

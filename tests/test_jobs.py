@@ -105,6 +105,7 @@ def test_registration_survives_restart_and_blocks_repeat_dispatch(tmp_path):
     with JobStore(tmp_path) as store:
         snapshot = store.job_status(receipt.job_id)
         assert snapshot.attempts == (attempt,)
+        assert snapshot.status.processing is Processing.INDETERMINATE
         assert snapshot.problems[0].code is ErrorCode.DISPATCH_INDETERMINATE
         assert snapshot.problems[0].recovery[0].operation == "job status"
         calls = []
@@ -158,6 +159,34 @@ def test_mismatched_grant_is_refused(tmp_path):
                                  authority=WrongAuthority(), executor=lambda attempt: pytest.fail("must not dispatch"))
         assert attempt.state is AttemptState.DENIED
         assert attempt.outcome.problems[0].code is ErrorCode.AUTHORITY_MISSING
+
+
+def test_authority_exception_is_denied_and_allows_another_dispatch(tmp_path):
+    class BrokenAuthority:
+        def authorize(self, attempt):
+            raise RuntimeError("Example authority failure")
+    with JobStore(tmp_path) as store:
+        receipt = store.submit(REQUEST)
+        attempt = store.dispatch(receipt.job_id, route="example-local", request=REQUEST,
+                                 authority=BrokenAuthority(), executor=lambda a: pytest.fail("unauthorized dispatch"))
+        assert attempt.state is AttemptState.DENIED and attempt.grant is None
+        assert attempt.outcome.problems[0].code is ErrorCode.AUTHORITY_MISSING
+        assert store.dispatch(receipt.job_id, route="example-local", request=REQUEST,
+                              executor=lambda a: SUCCESS).state is AttemptState.COMPLETED
+
+
+def test_only_ungranted_attempt_can_be_resolved_as_denied(tmp_path):
+    with JobStore(tmp_path) as store:
+        receipt = store.submit(REQUEST)
+        ungranted = store.register_attempt(receipt.job_id, route="example-local", request=REQUEST)
+        store.record_outcome(ungranted.id, AttemptOutcome(Status(Processing.UNAVAILABLE)), denied=True)
+        def crash(attempt):
+            raise OSError("Example interrupted dispatch")
+        with pytest.raises(ProviderFailure):
+            store.dispatch(receipt.job_id, route="example-local", request=REQUEST, executor=crash)
+        granted = store.job_status(receipt.job_id).attempts[-1]
+        with pytest.raises(ProviderFailure, match="Granted attempt"):
+            store.record_outcome(granted.id, AttemptOutcome(Status(Processing.UNAVAILABLE)), denied=True)
 
 
 def test_fallback_metadata_is_durable_before_dispatch(tmp_path):
@@ -365,7 +394,7 @@ def test_child_dispatch_preserves_pipeline_status_and_blocks_indeterminate_sibli
             child = store.dispatch(receipt.job_id, route="cloud", request={"model": "example"},
                                    parent_id=parent.id, executor=lambda a: SUCCESS)
             assert child.parent_id == parent.id
-            assert store.job_status(receipt.job_id).status.processing is Processing.RUNNING
+            assert store.job_status(receipt.job_id).status.processing is Processing.INDETERMINATE
             active = store.register_attempt(receipt.job_id, route="cloud", request={}, parent_id=parent.id)
             with pytest.raises(ProviderFailure) as error:
                 store.dispatch(receipt.job_id, route="other-cloud", request={}, parent_id=parent.id,
@@ -376,7 +405,8 @@ def test_child_dispatch_preserves_pipeline_status_and_blocks_indeterminate_sibli
         store.dispatch(receipt.job_id, route="pipeline", request=REQUEST, executor=pipeline)
     with JobStore(tmp_path) as observer:
         snapshot = observer.job_status(receipt.job_id)
-        assert snapshot.status == SUCCESS.status
+        assert snapshot.status == Status(Processing.INDETERMINATE, SUCCESS.status.result_kind,
+                                         SUCCESS.status.reference_integrity, SUCCESS.status.context_currency)
         assert len(snapshot.attempts) == 3
         assert snapshot.attempts[1].parent_id == snapshot.attempts[0].id
         assert snapshot.problems[0].code is ErrorCode.DISPATCH_INDETERMINATE

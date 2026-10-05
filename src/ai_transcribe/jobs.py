@@ -46,7 +46,7 @@ class AttemptOutcome(Wire):
     problems: tuple[Problem, ...] = ()
 
     def __post_init__(self):
-        if self.status.processing in (Processing.NOT_RUN, Processing.RUNNING):
+        if self.status.processing in (Processing.NOT_RUN, Processing.RUNNING, Processing.INDETERMINATE):
             raise ValueError("an outcome requires terminal processing state")
 
 
@@ -250,6 +250,8 @@ class JobStore:
                                     _request(row["request"]), Sha256.parse(row["request_sha256"]))
             status = Status.from_bytes(row["status"])
             problems = tuple(_indeterminate(a) for a in attempts if a.state is AttemptState.INDETERMINATE)
+            if problems:
+                status = replace(status, processing=Processing.INDETERMINATE)
             problems += tuple(p for a in attempts if a.outcome and a.parent_id is None for p in a.outcome.problems)
             problems = tuple({p.to_bytes(): p for p in problems}.values())
             return JobSnapshot(submission, status, attempts, problems, tuple(f for a in attempts for f in a.fallbacks))
@@ -294,6 +296,9 @@ class JobStore:
         state = AttemptState.DENIED if denied else AttemptState.COMPLETED
         with self._transaction() as connection:
             attempt = self._attempt(connection, attempt_id)
+            if denied and attempt.grant is not None:
+                raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Granted attempt cannot be denied",
+                                                   arguments={"attempt_id": str(attempt_id), "operation": "job status"}))
             if attempt.outcome is not None:
                 if attempt.outcome == outcome and attempt.state is state:
                     return attempt
@@ -336,6 +341,11 @@ class JobStore:
         except ProviderFailure as exc:
             return self.record_outcome(attempt.id, AttemptOutcome(Status(Processing.UNAVAILABLE),
                                                                   problems=(exc.problem,)), denied=True)
+        except Exception:
+            problem = Problem.make(ErrorCode.AUTHORITY_MISSING, "Authority failed before granting dispatch",
+                                   arguments={"attempt_id": str(attempt.id), "authority": "dispatch"})
+            return self.record_outcome(attempt.id, AttemptOutcome(Status(Processing.UNAVAILABLE),
+                                                                  problems=(problem,)), denied=True)
         with self._transaction() as connection:
             current = self._attempt(connection, attempt.id)
             if current.state is not AttemptState.INDETERMINATE or current.grant is not None:
