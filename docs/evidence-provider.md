@@ -258,6 +258,45 @@ discontinuous clock or disagreement with the WAV sample count causes a typed
 refusal. Source time may be negative; prepared-audio chunk bounds are relative
 to reference sample zero.
 
+## Segmentation and chunk plans
+
+`ai_transcribe.segment.Segmenter.segment(prepared)` returns a `SpeechMap` over
+reference samples. `segment_audio(prepared, writer, segmenter=...)` validates
+full-duration coverage, unique region IDs and prepared-audio lineage, then
+publishes a `segmentation` record. `SpeechMap.options` holds effective detector
+options; it defaults to an empty object when absent from stored maps.
+`FixedSegmenter(region_seconds=60)` divides all reference samples into adjacent
+regions, including a final short region. Its classifications are `unclassified`,
+label sets are empty and every region is selected. Region widths are rounded
+to sample counts and both the requested width and effective count are recorded.
+
+`plan_chunks(prepared, segmentation, writer, limits=EngineLimits(engine),
+padding_seconds=1)` produces a `ChunkPlan` and its `chunk-plan` evidence record.
+`EngineLimits` records an engine producer and optional maximum input seconds and
+samples; null limits mean unbounded. Both limits apply to the entire padded
+input. Padding is rounded to samples and clipped to reference audio bounds.
+Region bounds must lie on samples. Selected regions supply cores; all other
+selection decisions remain in the speech map and supply no inference chunk.
+
+Plans retain the map ID, explicit map/preparation references, reference WAV
+digest, sample rate/count, source clock, producer and effective options.
+Chunk IDs and intervals are deterministic for the same map, samples and
+options. Each plan observation receives a distinct opaque ID. A core that
+exceeds an engine input limit is split left to right with a core width of
+`input cap - 2 * padding`. The original interval is retained in `parents`,
+and each child names its parent and region. Children cover their parent core
+without gaps; the planner refuses limits that cannot accommodate a core sample
+and the padding margins. Subdivision changes neither the map nor selection.
+
+`PlannedAudio.worker_request(prepared, language="auto")` returns the existing
+`WorkerRequest`, with only executable chunks in the worker's ID/core/input
+shape and the worker's fixed decoding options. `PlanInterval.worker_chunk()`
+also exposes that JSON shape. Bounds are seconds of reference PCM; the worker
+recovers exact sample bounds with `round(seconds * sample_rate)`. Source times
+come from the recorded clock. Keep disposable PCM open through worker use.
+Unchanged reference bytes are checked before segmentation, planning and request
+construction. Invalid stage inputs raise typed problems with recovery operations.
+
 ## Publication and closure
 
 `ai_transcribe.evidence.EvidenceWriter(directory, job_id=..., producer=...)`

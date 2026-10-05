@@ -2,15 +2,18 @@ import json
 import shutil
 import subprocess
 import wave
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from ai_transcribe.acquire import SuppliedProvenance, acquire_local, acquire_url
-from ai_transcribe.domain import (ErrorCode, EvidenceRecord, IdKind, OpaqueId,
-                                 Producer, ProviderFailure, Sha256)
+from ai_transcribe.domain import (ChunkPlan, Classification, EngineLimits, ErrorCode,
+                                 EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure,
+                                 RegionLabel, SchemaError, Selection, Sha256, SpeechMap, SpeechRegion)
 from ai_transcribe.evidence import EvidenceWriter, verify_bundle
 from ai_transcribe.prepare import prepare_audio
+from ai_transcribe.segment import FixedSegmenter, plan_chunks, segment_audio
 
 PRODUCER = Producer("example-caller", "1")
 URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -289,3 +292,178 @@ def test_synthetic_ffmpeg_preparation_preserves_nonzero_clock(tmp_path, writer, 
         assert evidence.options["argv"][evidence.options["argv"].index("-i") + 1] == str(writer.directory / prepared.retained_audio.path)
         writer.finish()
         assert verify_bundle(writer.directory) == ()
+
+
+@pytest.fixture
+def prepared(tmp_path, writer):
+    source = tmp_path / "source.webm"
+    source.write_bytes(b"native audio")
+    tools = FakeTools(duration=121.25)
+    acquired = acquire_local(source, writer, runner=tools)
+    with prepare_audio(acquired, writer, work_directory=tmp_path, runner=tools) as reference:
+        yield reference
+
+
+def test_fixed_map_and_plan_cover_the_final_short_region(prepared, writer):
+    segmentation = segment_audio(prepared, writer)
+    regions = segmentation.speech_map.regions
+    assert [(region.start, region.end) for region in regions] == [(0, 60), (60, 120), (120, 121.25)]
+    assert all(region.classification is Classification.UNCLASSIFIED
+               and region.selection is Selection.SELECTED and region.labels == () for region in regions)
+    assert sum(round((region.end - region.start) * prepared.sample_rate) for region in regions) == prepared.samples
+    planned = plan_chunks(prepared, segmentation, writer, limits=EngineLimits(Producer("example-engine", "1")))
+    chunks = planned.worker_request(prepared).chunks
+    assert [(chunk.core_start, chunk.core_end, chunk.input_start, chunk.input_end) for chunk in chunks] == [
+        (0, 60, 0, 61), (60, 120, 59, 121), (120, 121.25, 119, 121.25)]
+    assert planned.plan.parents == ()
+    assert planned.plan.clock == prepared.clock
+    map_record = read_record(writer, segmentation.record)
+    plan_record = read_record(writer, planned.record)
+    assert map_record.producer.package == "ai-transcribe.fixed-segmenter"
+    assert map_record.options["region_seconds"] == 60
+    assert plan_record.options["padding_seconds"] == 1
+    assert map_record.id == segmentation.speech_map.id
+    assert plan_record.id == planned.plan.id
+    assert plan_record.data["plan"]["segmentation_id"] == str(segmentation.speech_map.id)
+    assert ChunkPlan.from_bytes(planned.plan.to_bytes()) == planned.plan
+    writer.finish()
+    assert verify_bundle(writer.directory) == ()
+
+
+@pytest.mark.parametrize("limit", [EngineLimits(PRODUCER, max_input_seconds=30),
+                                  EngineLimits(PRODUCER, max_input_samples=480000),
+                                  EngineLimits(PRODUCER, max_input_seconds=40, max_input_samples=480000)])
+def test_subdivision_is_deterministic_and_recorded(prepared, writer, limit):
+    segmentation = segment_audio(prepared, writer)
+    first = plan_chunks(prepared, segmentation, writer, limits=limit)
+    second = plan_chunks(prepared, segmentation, writer, limits=limit)
+    assert first.plan.chunks == second.plan.chunks
+    assert first.plan.parents == second.plan.parents
+    assert first.plan.options == second.plan.options
+    assert first.plan.id != second.plan.id
+    assert first.plan.engine_limits == limit
+    assert len(first.plan.parents) == 2
+    assert [(chunk.core_start, chunk.core_end) for chunk in first.plan.chunks] == [
+        (0, 28), (28, 56), (56, 60), (60, 88), (88, 116), (116, 120), (120, 121.25)]
+    for parent in first.plan.parents:
+        children = [chunk for chunk in first.plan.chunks if chunk.parent_id == parent.id]
+        assert children[0].core_start == parent.core_start
+        assert children[-1].core_end == parent.core_end
+        assert all(left.core_end == right.core_start for left, right in zip(children, children[1:]))
+    request = first.worker_request(prepared)
+    assert len(request.chunks) == len(first.plan.chunks)
+    assert all(round(chunk.input_end * 16000) - round(chunk.input_start * 16000) <= 480000 for chunk in request.chunks)
+    assert not {parent.id for parent in first.plan.parents}.intersection(chunk.id for chunk in request.chunks)
+    writer.finish()
+    assert verify_bundle(writer.directory) == ()
+
+
+def test_label_sets_and_unselected_intervals_survive_the_map(prepared, writer):
+    class LabelledSegmenter:
+        def segment(self, reference):
+            regions = (SpeechRegion(OpaqueId.mint(IdKind.RECORD), 0, 60, Classification.NON_SPEECH,
+                                    Selection.NOT_SELECTED, "detector classified non-speech"),
+                       SpeechRegion(OpaqueId.mint(IdKind.RECORD), 60, reference.duration,
+                                    Classification.SPEECH, Selection.SELECTED, "detector classified speech",
+                                    (RegionLabel("speech", PRODUCER, 0.8), RegionLabel("music", PRODUCER, 0.9),
+                                     RegionLabel("singing", PRODUCER, 0.7))))
+            return SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration, PRODUCER,
+                             (reference.record,), regions, {"threshold": 0.5})
+    segmentation = segment_audio(prepared, writer, segmenter=LabelledSegmenter())
+    planned = plan_chunks(prepared, segmentation, writer, limits=EngineLimits(PRODUCER))
+    assert len(planned.plan.chunks) == 1
+    assert planned.plan.chunks[0].core_start == 60
+    labels = read_record(writer, segmentation.record).data["speech_map"]["regions"][1]["labels"]
+    assert {label["label"] for label in labels} == {"speech", "music", "singing"}
+    assert segmentation.speech_map.regions[0].selection is Selection.NOT_SELECTED
+    writer.finish()
+    assert verify_bundle(writer.directory) == ()
+
+
+def test_no_selected_regions_produce_an_empty_plan(prepared, writer):
+    class Unselected:
+        def segment(self, reference):
+            value = FixedSegmenter().segment(reference)
+            return replace(value, regions=tuple(replace(region, selection=Selection.NOT_SELECTED,
+                                                        selection_reason="detector classified non-speech")
+                                                for region in value.regions))
+    segmentation = segment_audio(prepared, writer, segmenter=Unselected())
+    planned = plan_chunks(prepared, segmentation, writer, limits=EngineLimits(PRODUCER))
+    assert planned.plan.chunks == planned.plan.parents == ()
+    assert planned.worker_request(prepared).chunks == ()
+    writer.finish()
+    assert verify_bundle(writer.directory) == ()
+
+
+def test_last_single_sample_is_preserved(prepared, writer):
+    width = (prepared.samples - 1) / prepared.sample_rate
+    segmentation = segment_audio(prepared, writer, segmenter=FixedSegmenter(width))
+    planned = plan_chunks(prepared, segmentation, writer, limits=EngineLimits(PRODUCER), padding_seconds=0)
+    assert len(planned.plan.chunks) == 2
+    last = planned.plan.chunks[-1]
+    assert round(last.core_end * prepared.sample_rate) - round(last.core_start * prepared.sample_rate) == 1
+
+
+@pytest.mark.parametrize("case", ["padding", "tiny-limit", "invalid-limits", "corrupt-reference",
+                                  "wrong-duration", "missing-reference", "duplicate-region", "subsample-bounds"])
+def test_segmentation_and_planning_refusals_are_typed(prepared, writer, case):
+    class InvalidSegmenter:
+        def segment(self, reference):
+            value = FixedSegmenter().segment(reference)
+            if case == "wrong-duration":
+                return replace(value, duration=60, regions=value.regions[:1])
+            if case == "missing-reference":
+                return replace(value, references=())
+            if case == "duplicate-region":
+                return replace(value, regions=tuple(replace(region, id=value.regions[0].id) for region in value.regions))
+            if case == "subsample-bounds":
+                regions = (replace(value.regions[0], end=60.000001), replace(value.regions[1], start=60.000001), value.regions[2])
+                return replace(value, regions=regions)
+            return value
+    with pytest.raises(ProviderFailure) as exc:
+        if case == "corrupt-reference":
+            prepared.path.write_bytes(b"changed")
+        segmentation = segment_audio(prepared, writer, segmenter=InvalidSegmenter())
+        limits = None if case == "invalid-limits" else EngineLimits(PRODUCER, max_input_seconds=1 if case == "tiny-limit" else None)
+        plan_chunks(prepared, segmentation, writer, limits=limits, padding_seconds=-1 if case == "padding" else 1)
+    assert exc.value.problem.code is ErrorCode.INVALID_REQUEST
+    assert exc.value.problem.recovery
+
+
+@pytest.mark.parametrize("seconds", [0, -1, float("nan"), True, 1e308, 0.0000001])
+def test_fixed_segmenter_refuses_unusable_region_sizes(prepared, writer, seconds):
+    with pytest.raises(ProviderFailure):
+        segment_audio(prepared, writer, segmenter=FixedSegmenter(seconds))
+
+
+def test_plan_wire_refuses_unrecorded_children_and_exceeded_limits(prepared, writer):
+    segmentation = segment_audio(prepared, writer)
+    plan = plan_chunks(prepared, segmentation, writer, limits=EngineLimits(PRODUCER, max_input_seconds=30)).plan
+    bad = plan.to_dict()
+    bad["parents"] = []
+    with pytest.raises(SchemaError, match="parent"):
+        ChunkPlan.from_dict(bad)
+    bad = plan.to_dict()
+    bad["engine_limits"]["max_input_seconds"] = 10
+    with pytest.raises(SchemaError, match="limits"):
+        ChunkPlan.from_dict(bad)
+
+
+def test_fractional_limits_and_padding_preserve_sample_math(prepared, writer):
+    segmentation = segment_audio(prepared, writer)
+    planned = plan_chunks(prepared, segmentation, writer,
+                          limits=EngineLimits(PRODUCER, max_input_seconds=2.0000625), padding_seconds=1 / 3)
+    assert planned.plan.options["padding_samples"] == 5333
+    for chunk in planned.worker_request(prepared).chunks:
+        first = round(chunk.input_start * prepared.sample_rate)
+        last = round(chunk.input_end * prepared.sample_rate)
+        assert 0 <= first < last <= prepared.samples
+        assert last - first <= 32001
+
+
+def test_worker_request_refuses_invalid_language(prepared, writer):
+    segmentation = segment_audio(prepared, writer)
+    planned = plan_chunks(prepared, segmentation, writer, limits=EngineLimits(PRODUCER))
+    with pytest.raises(ProviderFailure) as exc:
+        planned.worker_request(prepared, language="")
+    assert exc.value.problem.field == "worker_request"

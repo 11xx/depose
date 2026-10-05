@@ -85,6 +85,9 @@ def test_multilabel_map_and_selection_are_independent():
                           Selection.SELECTED, "full-duration selection", labels)
     speech_map = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), 60, PRODUCER, (), (region,))
     assert SpeechMap.from_bytes(speech_map.to_bytes()) == speech_map
+    legacy = speech_map.to_dict()
+    legacy.pop("options")
+    assert SpeechMap.from_dict(legacy).options == {}
     with pytest.raises(ValueError, match="set"):
         SpeechRegion(region.id, 0, 60, region.classification, region.selection, "example", labels + labels)
     with pytest.raises(ValueError, match="whole duration"):

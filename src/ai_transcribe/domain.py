@@ -7,7 +7,7 @@ import math
 import re
 import secrets
 import types
-from dataclasses import MISSING, dataclass, fields, is_dataclass
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from enum import Enum
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
@@ -451,6 +451,7 @@ class SpeechMap(Wire):
     producer: Producer
     references: tuple[Reference, ...]
     regions: tuple[SpeechRegion, ...]
+    options: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         require_kind(self.id, IdKind.SEGMENTATION)
@@ -478,6 +479,100 @@ class SampleClock(Wire):
         if type(sample) is not int or sample < 0:
             raise ValueError("sample index must be a nonnegative integer")
         return self.offset + sample * self.rate
+
+
+@dataclass(frozen=True)
+class EngineLimits(Wire):
+    engine: Producer
+    max_input_seconds: float | None = None
+    max_input_samples: int | None = None
+
+    def __post_init__(self):
+        if self.max_input_seconds is not None and (
+            not math.isfinite(self.max_input_seconds) or self.max_input_seconds <= 0
+        ):
+            raise ValueError("engine duration limit must be finite and positive")
+        if self.max_input_samples is not None and (
+            type(self.max_input_samples) is not int or self.max_input_samples <= 0
+        ):
+            raise ValueError("engine sample limit must be a positive integer")
+
+
+@dataclass(frozen=True)
+class PlanInterval(Wire):
+    id: str
+    region_id: OpaqueId
+    core_start: float
+    core_end: float
+    input_start: float
+    input_end: float
+    parent_id: str | None = None
+
+    def __post_init__(self):
+        _interval(self.core_start, self.core_end)
+        if (not self.id or not math.isfinite(self.input_start) or not math.isfinite(self.input_end)
+                or not 0 <= self.input_start <= self.core_start < self.core_end <= self.input_end):
+            raise ValueError("plan interval requires ordered core and input bounds")
+
+    def worker_chunk(self) -> dict[str, Any]:
+        return {key: getattr(self, key) for key in
+                ("id", "core_start", "core_end", "input_start", "input_end")}
+
+
+@dataclass(frozen=True)
+class ChunkPlan(Wire):
+    id: OpaqueId
+    segmentation_id: OpaqueId
+    producer: Producer
+    references: tuple[Reference, ...]
+    options: dict[str, Any]
+    engine_limits: EngineLimits
+    reference_sha256: Sha256
+    sample_rate: int
+    samples: int
+    clock: SampleClock
+    chunks: tuple[PlanInterval, ...]
+    parents: tuple[PlanInterval, ...] = ()
+
+    def __post_init__(self):
+        require_kind(self.id, IdKind.PLAN)
+        require_kind(self.segmentation_id, IdKind.SEGMENTATION)
+        if (type(self.sample_rate) is not int or self.sample_rate <= 0
+                or type(self.samples) is not int or self.samples <= 0):
+            raise ValueError("plan requires a positive reference rate and sample count")
+        if len({chunk.id for chunk in (*self.chunks, *self.parents)}) != len(self.chunks) + len(self.parents):
+            raise ValueError("plan interval IDs must be unique")
+        if any(left.core_end > right.core_start for left, right in zip(self.chunks, self.chunks[1:])):
+            raise ValueError("chunk cores must be ordered and non-overlapping")
+        for chunk in (*self.chunks, *self.parents):
+            if chunk.input_end > self.samples / self.sample_rate:
+                raise ValueError("plan interval exceeds reference samples")
+            if any(not math.isclose(bound * self.sample_rate, round(bound * self.sample_rate),
+                                    abs_tol=1e-6, rel_tol=0)
+                   for bound in (chunk.core_start, chunk.core_end, chunk.input_start, chunk.input_end)):
+                raise ValueError("plan interval bounds must lie on reference samples")
+        for chunk in self.chunks:
+            count = round(chunk.input_end * self.sample_rate) - round(chunk.input_start * self.sample_rate)
+            if ((self.engine_limits.max_input_samples is not None and count > self.engine_limits.max_input_samples)
+                    or (self.engine_limits.max_input_seconds is not None
+                        and count / self.sample_rate > self.engine_limits.max_input_seconds)):
+                raise ValueError("chunk input exceeds recorded engine limits")
+        parents = {parent.id: parent for parent in self.parents}
+        if any(parent.parent_id is not None for parent in self.parents):
+            raise ValueError("subdivision parents must be root intervals")
+        for chunk in self.chunks:
+            if chunk.parent_id is not None and chunk.parent_id not in parents:
+                raise ValueError("child interval requires its recorded parent")
+        for parent in self.parents:
+            children = tuple(chunk for chunk in self.chunks if chunk.parent_id == parent.id)
+            cursor = parent.core_start
+            for child in children:
+                if (child.region_id != parent.region_id or child.core_start != cursor
+                        or child.input_start < parent.input_start or child.input_end > parent.input_end):
+                    raise ValueError("children must cover the parent without changing its region")
+                cursor = child.core_end
+            if not children or cursor != parent.core_end:
+                raise ValueError("children must cover their recorded parent")
 
 
 class TimingOrigin(str, Enum):
