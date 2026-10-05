@@ -1,0 +1,131 @@
+# Evidence passes
+
+Text, timing, language, region labels and speakers are independent evidence
+layers. A pass has an attributed producer, an explicit kind, exact inputs,
+effective options, outputs and an outcome. A request authorizes its recorded
+pass plan; missing capabilities never authorize an unrecorded model invocation.
+
+## Passes and requests
+
+| Kind | Inputs | Outputs |
+| --- | --- | --- |
+| `transcribe` | Reference PCM, segmentation, chunk plan, optional language evidence | Raw hypotheses, text, native timing and language when supplied by the engine |
+| `align` | The same reference PCM and executed windows, exact retained hypotheses, language hints or observations | Raw alignment predictions, matched word intervals and unmatched units |
+| `identify-language` | Reference PCM and executed windows | Per-window language code, probability and full language probability distribution |
+| `classify-regions` | Reference PCM and segmentation | Attributed region labels; reserved for additional detectors |
+| `identify-speakers` | Reference PCM and windows | Attributed speaker observations; reserved for additional diarizers |
+
+`--timestamps chunk` requests text with the available timing; finer timing is
+deferred. `segment` and `word` request those timing layers explicitly. Native
+timing satisfies the request directly. An untimed or chunk-only text route plans
+an explicit Qwen3 `align` pass for a word request. Segment requests retain the
+route's native eligibility contract. A supplied `--language` is a supplier hint,
+not model identification. With no hint, Cohere plans an `identify-language` pass
+using verified faster-whisper assets. No runtime installs or model downloads
+occur during these operations. Missing assets are recorded as unavailable.
+
+Each `transcription-passes` entry includes `kind`, route, inference reference,
+executed and source plan IDs, inputs with artifact SHA-256 and byte lengths,
+output references and status. References establish bundle closure; digests bind
+the exact consumed bytes. Alignment consumes a transcription inference record
+and its retained worker output, not a rendered Markdown transcript. Language
+consumption binds the language pass record and the window ID. Workers execute
+serially, with independent preflight and resource admission.
+
+The `evidence-layers` record uses `ai-transcribe-evidence-layers/1`. Each layer
+records its requested detail, state, reason and supplier references. States are
+`available`, `not-requested`, `deferred`, `unavailable` and `failed`.
+`not-requested` means an optional layer has no request; `deferred` means its
+request is intentionally postponed (including finer timing with chunk output).
+`unavailable` means a planned producer could not run; `failed` means it ran but
+did not supply the requested evidence. Successful text survives a timing failure.
+Partial recognition, truncation and unsupported identified languages retain
+their own per-window outcomes and never become successful-empty text.
+
+## Selection and projection
+
+Layer selection is independent: explicit supplier selection, then native,
+aligned, derived and chunk evidence, in that order. A tie keeps the earlier
+successful pass in the recorded pass order. Failed observations cannot replace
+successful evidence; usable matched units from a partial alignment may contribute
+while unmatched units retain their original text and timing. A language hint
+has explicit precedence but remains identified as a hint. Selecting timing never
+substitutes another recognizer's text.
+
+`layer-selection` records use `ai-transcribe-layer-selection/1`. They map each
+projected utterance and word index to the supplying text, timing and language
+pass references, exact source utterance or window, and selection basis.
+Utterance references and projection header references include the supplying
+records. Header options name the selection record. Existing transcript wire
+fields retain their meanings; language observations live in referenced evidence.
+Region labels and speakers retain their existing attributed representation.
+
+Converters use the selected projection's richest qualified timing. Alignment
+word spans provide aligned utterance spans; unmatched words remain null rather
+than interpolated. Markdown marks approximate chunk timing, VTT carries a NOTE,
+and SRT records the chunk-only limitation in its conversion descriptor.
+Segments JSONL retains timing origins and evidence references. Conversion
+descriptors bind the merged projection and its containing manifest, preserving
+the path to per-unit supplier evidence. The transcription-summary record's
+options name the text, timing and language supplier records; its data retains
+`ai-transcribe-transcription-summary/1` and its established fields.
+
+## Contributions over retained evidence
+
+`enrich` accepts a job handle or bundle directory, verifies its complete closure,
+and submits a separately keyed provider job. Its request freezes the source
+manifest digest, selected projection digest, pass options and selected runtime
+and model identities. The same inputs and operation key replay the established
+job; indeterminate attempts cannot redispatch. Default enrichment keys are
+derived from the complete request identity. An explicit key with different
+inputs receives `operation-key-conflict`.
+
+A contribution uses `ai-transcribe-evidence/1` as its immutable containing
+manifest. It preserves the source content job ID and inherited artifacts
+verbatim, has a distinct bundle ID, and adds a record of kind `contribution`
+with data schema `ai-transcribe-contribution/1`:
+
+- `source`: original bundle ID, content job ID, manifest SHA-256, and a
+  retained source-manifest artifact reference;
+- `consumed`: exact source projection, preparation, segmentation, executed
+  plan and inference artifacts, including path, SHA-256 and byte length;
+- `operation_job_id`: the job receipt that authorized this contribution;
+- `passes`: contributed pass references and outcomes;
+- `projection`: merged projection reference and ID;
+- `summary`: an `enrichment-summary` record using the consumer summary data
+  schema and explicit supplier options.
+
+Inherited summaries describe their original projections. The contribution
+record selects its merged projection and enrichment summary. Consumers verify
+the source-manifest digest and every inherited artifact against that manifest,
+then the contribution's ordinary closure and consumed digests before merging.
+The source directory need not remain accessible because its exact closure is
+retained in the contribution. Chained contributions preserve these bindings.
+Primary bundles stay unchanged; consumers that ignore contributions continue
+to read their existing summary and projection contract. Contribution ingestion
+is a separate consumer operation and never overwrites source evidence.
+
+Retained reference PCM is reused verbatim. If it is disposable, preparation
+decodes retained audio with the recorded preparation recipe and composes the
+recorded source offset. PCM digest, sample count, sample rate and source clock
+must equal the original preparation before a pass runs. Clock equality alone
+cannot authorize different samples. A mismatch is a typed refusal with no
+inference. Windows exceeding an aligner's admitted input limit are explicit
+unavailable outcomes; text is never divided by guessed character timestamps.
+
+## Everyday workflows
+
+```bash
+ai-transcribe /srv/media/recording.webm --timestamps chunk
+ai-transcribe enrich /srv/media/evidence --align --language pt
+ai-transcribe /srv/media/recording.webm --model openai:gpt-transcribe \
+  --timestamps word --language pt
+ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
+```
+
+The first command defers word timing. Enrichment prints the contribution bundle
+and selected projection handles for conversion. Cloud text with word timing
+requires explicitly installed Qwen assets. Cohere without a hint requires
+explicitly installed faster-whisper assets and records per-window language
+probabilities before recognition. Unsupported identified languages are typed
+window failures, retained alongside any successful windows.

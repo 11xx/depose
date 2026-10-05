@@ -1,5 +1,8 @@
 # Evidence provider library
 
+[Evidence passes](evidence-passes.md) defines independent layers, explicit
+alignment and language passes, and immutable contribution bundles.
+
 `ai_transcribe.domain` defines stdlib dataclasses and string enums. Wire objects
 support `to_dict`, `to_bytes`, `from_dict`, and `from_bytes`. JSON uses UTF-8,
 finite numbers, unique object keys, and deterministic key order. Readers reject
