@@ -21,7 +21,7 @@ from .local.preflight import preflight
 from .prepare import prepare_audio
 from .project import project, read_worker_output
 from .provider import ProviderPolicy, ProviderQuery, _observe
-from .resolution import PlanRequest, RoutePlan, resolve_plan
+from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan
 from .segment import plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
 from .summary import PRODUCER, write_summary
@@ -357,7 +357,9 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
                       compute_type="int8" if route.profile == "cpu" else "float16", paths=policy.paths, **options)
     except LocalError as exc:
-        reason = "worker-start-failed" if exc.detail.startswith("worker cannot start") else exc.code
+        reason = exc.code if cloud_fallback_allowed(exc.code) else "worker-start-failed"
+        if exc.detail.startswith("worker cannot start"):
+            reason = "worker-start-failed"
         failure = _unavailable(reason, exc.detail, route.id)
     except OSError:
         if not worker_output.exists():

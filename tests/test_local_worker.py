@@ -312,7 +312,8 @@ def test_output_is_not_overwritten(job):
 
 
 @pytest.mark.parametrize("outcome", ["complete", "startup-error", "interrupted", "killed"])
-def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypatch, outcome):
+@pytest.mark.parametrize("capture_log", [False, True])
+def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypatch, outcome, capture_log):
     paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
     model = import_model(job.root, paths=paths)
 
@@ -327,9 +328,10 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
     runtime = install_runtime("cpu", paths=paths, installer=installer)
     caches = []
     signals = []
+    log_path = job.tmp_path / "worker.log" if capture_log else None
 
     class Process:
-        def __init__(self, command, env, start_new_session, pass_fds):
+        def __init__(self, command, env, start_new_session, pass_fds, stdout=None, stderr=None):
             assert command[:5] == [runtime["python"], "-I", "-B", "-m", "ai_transcribe.local.worker"]
             assert command[command.index("--model") + 1] == model["path"]
             assert command[command.index("--model-manifest-digest") + 1] == model["manifest_digest"]
@@ -341,6 +343,15 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
             assert start_new_session is True
             assert len(pass_fds) == 1
             os.fstat(pass_fds[0])
+            self.lease = pass_fds[0]
+            if capture_log:
+                assert stdout is stderr and Path(stdout.name) == log_path
+                assert stdout.fileno() != self.lease
+                stdout.write(b"example stdout\n")
+                stderr.write(b"example stderr\n")
+                self.log = stdout
+            else:
+                assert stdout is stderr is None
             with pytest.raises(LocalError, match="runtime-in-use"):
                 with runtime_lock(Path(runtime["path"]), exclusive=True):
                     pytest.fail("unprotected runtime")
@@ -351,6 +362,12 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
                 raise OSError("example start failure")
 
         def wait(self, timeout=None):
+            os.fstat(self.lease)
+            if capture_log:
+                assert not self.log.closed
+            with pytest.raises(LocalError, match="runtime-in-use"):
+                with runtime_lock(Path(runtime["path"]), exclusive=True):
+                    pytest.fail("runtime unlocked while worker was active")
             self.waits += 1
             if outcome in ("interrupted", "killed") and self.waits == 1:
                 raise KeyboardInterrupt
@@ -370,14 +387,16 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
     if outcome == "startup-error":
         with pytest.raises(LocalError, match="worker cannot start"):
             launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
-                          compute_type="int8", paths=paths)
+                          compute_type="int8", paths=paths, log_path=log_path)
     else:
         expected = 130 if outcome in ("interrupted", "killed") else 0
         assert launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
-                             compute_type="int8", paths=paths) == expected
+                             compute_type="int8", paths=paths, log_path=log_path) == expected
     assert signals == ([signal.SIGINT, "kill"] if outcome == "killed" else
                        [signal.SIGINT] if outcome == "interrupted" else [])
     assert caches and not caches[0].exists()
+    if capture_log:
+        assert log_path.read_bytes() == b"example stdout\nexample stderr\n"
     with runtime_lock(Path(runtime["path"]), exclusive=True):
         assert verify_runtime("cpu", paths=paths) == runtime
 

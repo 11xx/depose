@@ -242,8 +242,11 @@ def test_cost_refusals_are_typed(context, as_of, ceiling, code):
     assert not result.data["fallbacks"]
 
 
-@pytest.mark.parametrize("reason", ["preflight-unavailable", "worker-start-failed", "model-not-verified"])
-def test_local_unavailability_activates_only_guarded_remaining_routes(context, tmp_path, reason):
+@pytest.mark.parametrize("reason,expected", [("preflight-unavailable", "preflight-unavailable"),
+    ("worker-start-failed", "worker-start-failed"), ("model-not-verified", "model-not-verified"),
+    ("runtime-in-use", "worker-start-failed"), ("runtime-lock-invalid", "worker-start-failed"),
+    ("runtime-invalid", "worker-start-failed")])
+def test_local_unavailability_activates_only_guarded_remaining_routes(context, tmp_path, reason, expected):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
 
@@ -256,8 +259,8 @@ def test_local_unavailability_activates_only_guarded_remaining_routes(context, t
 
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker)
     assert result.status.processing is Processing.UNAVAILABLE
-    assert result.data["fallbacks"][0]["reason"]["code"] == reason
-    assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == reason
+    assert result.data["fallbacks"][0]["reason"]["code"] == expected
+    assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == expected
 
 
 def test_explicit_model_does_not_expand_to_cloud_and_request_conflict_is_invalid(context, tmp_path):

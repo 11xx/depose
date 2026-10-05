@@ -231,8 +231,9 @@ Preset selection uses the resolver's local-first order. Explicit local engine
 and model selection chooses the first eligible profile for that model, retaining
 its manifest digest; it does not expand into a preset. Asset preflight is
 repeated before worker start. A load failure before chunk inference is
-`preflight-unavailable`; inability to start is `worker-start-failed`. Engine
-absence or model verification failure are the other fallback triggers. A
+`preflight-unavailable`; inability to start is `worker-start-failed`. Runtime
+usage-lock refusals before launch are `worker-start-failed`. Engine absence or
+model verification failure are the other fallback triggers. A
 started chunk's failed, partial, poor, empty or cancelled result cannot activate
 fallback. Observed transitions and their referenced cost estimates are retained
 in both the job and bundle. Costs and price age are configurable per request;

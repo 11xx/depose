@@ -146,6 +146,8 @@ each attempt owns a separate JSONL file.
 An optional `log_path` captures worker stdout and stderr in a fresh file. The
 provider retains this log separately from native output and keeps command stdout
 reserved for its JSON result envelope.
+The runtime usage lease spans log setup, execution and interruption cleanup.
+The worker inherits the lease fd.
 
 Requests contain exactly these fields, with bounds in seconds of the prepared
 audio:
