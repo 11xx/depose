@@ -10,6 +10,7 @@ import math
 import os
 import signal
 import time
+import wave
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -77,6 +78,18 @@ class WorkerRequest:
 def load_engine():
     """The import seam used by the owned runtime and fake-engine tests."""
     return importlib.import_module("faster_whisper")
+
+
+def read_reference_audio(path: Path, sample_rate: int):
+    """The prepared reference audio as float samples: 16-bit mono PCM WAV at the
+    engine's rate, read here so no second decoder stands between it and the model."""
+    with wave.open(str(path), "rb") as reader:
+        if (reader.getcomptype() != "NONE" or reader.getnchannels() != 1
+                or reader.getsampwidth() != 2 or reader.getframerate() != sample_rate):
+            raise ValueError(f"input audio must be 16-bit mono PCM WAV at {sample_rate} Hz")
+        frames = reader.readframes(reader.getnframes())
+    numpy = importlib.import_module("numpy")
+    return numpy.frombuffer(frames, dtype="<i2").astype(numpy.float32) / 32768.0
 
 
 def serialize_native(value: Any) -> Any:
@@ -216,8 +229,8 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
             stage = "decode-audio"
             decode_started = time.perf_counter()
             sample_rate = model.feature_extractor.sampling_rate
-            audio = engine.decode_audio(str(request.audio_path), sampling_rate=sample_rate)
-            writer.emit("audio", sample_rate=sample_rate, samples=len(audio),
+            audio = read_reference_audio(request.audio_path, sample_rate)
+            writer.emit("audio", reader="wav-pcm-s16le-mono", sample_rate=sample_rate, samples=len(audio),
                         decode_wall_seconds=time.perf_counter() - decode_started)
             for index, chunk in enumerate(request.chunks):
                 current = {"index": index, "id": chunk.id}

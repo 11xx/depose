@@ -17,6 +17,7 @@ ai-transcribe = "ai_transcribe.cli:main"
 
 [dependency-groups]
 dev = [
+  "numpy>=2.0",
   "pytest>=8.0",
 ]
 
