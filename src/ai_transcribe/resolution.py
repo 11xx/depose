@@ -9,6 +9,7 @@ from .domain import (
     ContextCurrency, ErrorCode, Problem, Processing, ProviderEnvelope, Recovery,
     ReferenceIntegrity, ResultKind, Sha256, Status, Wire,
 )
+from .settings import validate
 from .provider import ProviderPolicy, ProviderQuery, RouteObservation, _observe
 
 
@@ -31,7 +32,13 @@ class PlanRequest(Wire):
     sort: str = "preset"
     use_case: str | None = None
 
+    prefer: str | None = None
+    fallback: bool | None = None
+
     def __post_init__(self):
+        for key in ("prefer", "fallback"):
+            if getattr(self, key) is not None:
+                validate(key, getattr(self, key))
         if self.preset is not None and self.route is not None:
             raise ValueError("select a preset or an explicit route")
         if self.backend not in ("auto", "local", "openai", "openrouter"):
@@ -50,7 +57,7 @@ class PlannedRoute(Wire):
 @dataclass(frozen=True)
 class SkippedRoute(Wire):
     route: RouteObservation
-    reason: Literal["ineligible", "outside-preset", "not-requested"]
+    reason: Literal["ineligible", "outside-preset", "not-requested", "fallback-disabled"]
     eligibility_reasons: tuple[str, ...]
 
 
@@ -73,6 +80,11 @@ def _invalid(message: str, **arguments) -> ProviderEnvelope:
 
 def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelope:
     """Resolve a request without dispatch; cloud routes retain explicit activation conditions."""
+    policy = policy.with_overrides(prefer=request.prefer, fallback=request.fallback)
+    if request.backend != "auto" or request.route is not None:
+        kind = ("local" if request.route.startswith("local:") else "cloud") if request.route else (
+            "local" if request.backend == "local" else "cloud")
+        policy = policy.with_overrides(prefer=kind, fallback=False)
     policy = replace(policy, as_of=policy.scope()["as_of"])
     if request.route is None:
         preset = request.preset or "balanced"
@@ -95,27 +107,29 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
             candidates = tuple(sorted(candidates, key=lambda row: row.speed_factor or 0, reverse=True))
         if request.use_case:
             candidates = tuple(sorted(candidates, key=lambda row: row.use_cases.get(request.use_case, 0), reverse=True))
-        selected = tuple(route.id for route in observations if route.backend == "local"
-                         and request.backend in ("auto", "local")) + tuple(
-            f"{row.backend}:{row.model}" for row in candidates if request.backend in ("auto", row.backend)
-        )
+        local = tuple(route.id for route in observations if route.backend == "local"
+                      and request.backend in ("auto", "local"))
+        cloud = tuple(f"{row.backend}:{row.model}" for row in candidates
+                      if request.backend in ("auto", row.backend))
+        preferred, alternative = (local, cloud) if policy.prefer == "local" else (cloud, local)
+        selected = preferred + (alternative if policy.fallback else ())
+        disabled = set(alternative) if not policy.fallback else set()
     ordered = []
-    local_count = 0
-    cloud_count = 0
+    counts = {"local": 0, "cloud": 0}
     for identifier in selected:
         route = by_id[identifier]
         if not route.eligible:
             continue
-        if request.route is not None:
-            activation, rationale = "initial", "Eligible explicit route; no preset expansion"
-        elif route.backend == "local":
-            activation = "local-unavailable" if local_count else "initial"
-            rationale = "Eligible local assets precede cloud; catalog model and CUDA/CPU profile order"
-            local_count += 1
+        kind = "local" if route.backend == "local" else "cloud"
+        if request.route is not None or kind == policy.prefer and not counts[kind]:
+            activation = "initial"
+        elif counts[kind]:
+            activation = "local-unavailable" if kind == "local" else "cloud-route-unavailable"
         else:
-            activation = "cloud-route-unavailable" if cloud_count else "local-unavailable"
-            rationale = f"Eligible {request.preset} cloud candidate; sort={request.sort}, use_case={request.use_case}; verifiable cost within ceiling"
-            cloud_count += 1
+            activation = "local-unavailable" if policy.prefer == "local" else "cloud-route-unavailable"
+        rationale = (f"Eligible {kind} candidate; prefer={policy.prefer}, fallback={policy.fallback}; "
+                     f"sort={request.sort}, use_case={request.use_case}")
+        counts[kind] += 1
         ordered.append(PlannedRoute(route, activation, rationale))
     included = {entry.route.id for entry in ordered}
     skipped = []
@@ -124,6 +138,8 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
             continue
         if route.id in selected:
             reason = "ineligible"
+        elif request.route is None and route.id in disabled:
+            reason = "fallback-disabled"
         else:
             reason = "not-requested" if request.route is not None else "outside-preset"
         skipped.append(SkippedRoute(route, reason, route.reasons))
@@ -132,9 +148,44 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
         Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No requested route is eligible", arguments={"selection": request.to_dict()},
                      remaining_capabilities=("provider list", "local status", "models verify")),
     )
+    if not ordered and not policy.fallback and request.route is None:
+        refusal = first_refusal(plan)
+        if refusal:
+            problems = (with_routing_recovery(refusal[1], policy.prefer),)
     return ProviderEnvelope(
         "plan resolve", status=Status(Processing.SUCCEEDED if ordered else Processing.UNAVAILABLE,
                                       ResultKind.NONEMPTY if ordered else ResultKind.NONE,
                                       ReferenceIntegrity.UNKNOWN, ContextCurrency.CURRENT),
         counts={"selected": len(ordered), "skipped": len(skipped)}, problems=problems, data=plan.to_dict(),
     )
+
+
+def route_refusal(route):
+    for code in ("cost-ceiling-exceeded", "cost-unverifiable", *LOCAL_UNAVAILABILITY):
+        if code in route.reasons:
+            return Problem.make(ErrorCode(code),
+                "Cloud estimate exceeds --max-cost; raise --max-cost or use local" if code == "cost-ceiling-exceeded" else
+                "Cloud price cannot be verified" if code == "cost-unverifiable" else "Requested local assets are unavailable",
+                arguments={"route": route.id, "estimate": route.cost.to_dict(), "max_cost_usd": route.cost.ceiling_usd})
+    if any(reason in route.reasons for reason in ("credential-absent", "credential-unchecked")):
+        return Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, "Cloud credentials are unavailable",
+                            arguments={"route": route.id})
+    return Problem.make(ErrorCode.ROUTE_EXHAUSTED, "Requested route is unavailable",
+                        arguments={"route": route.id, "reasons": list(route.reasons)})
+
+
+def first_refusal(plan):
+    preferred = plan.policy["prefer"]
+    skipped = [entry.route for entry in plan.skipped if entry.reason == "ineligible"
+               and (entry.route.backend == "local") == (preferred == "local")
+               and "input-unsupported" not in entry.eligibility_reasons]
+    return (skipped[0].id, route_refusal(skipped[0])) if skipped else None
+
+
+def with_routing_recovery(problem, preferred):
+    arguments = problem.recovery[0].arguments
+    changes = {"engine": None, "model": None, "profile": None, "compute_type": None, "backend": "auto"}
+    recovery = tuple(Recovery("submit", {**arguments, "request_changes": {**changes, **override},
+                                        "bundle_dir": "fresh", "operation_key": "mint"}) for override in (
+        {"fallback": True}, {"prefer": "cloud" if preferred == "local" else "local", "fallback": False}))
+    return replace(problem, recovery=(*problem.recovery, *recovery))

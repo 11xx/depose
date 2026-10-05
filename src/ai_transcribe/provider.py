@@ -73,6 +73,12 @@ class ProviderPolicy:
         if self.credentials is not None and any(type(value) is not bool for value in self.credentials.values()):
             raise ValueError("credential observations must be booleans")
 
+    def with_overrides(self, **values):
+        values = {key: value for key, value in values.items() if value is not None}
+        sources = {**self.policy_sources, **{key: {"value": value, "source": "request"}
+                                            for key, value in values.items()}}
+        return replace(self, **values, policy_sources=sources)
+
     def scope(self) -> dict:
         return {"price_max_age_days": self.price_max_age_days, "max_cost_usd": self.max_cost_usd,
                 "offline": self.offline, "allow_cloud": self.allow_cloud, "require_zdr": self.require_zdr,

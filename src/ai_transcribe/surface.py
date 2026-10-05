@@ -24,7 +24,7 @@ from .local.preflight import preflight
 from .prepare import prepare_audio
 from .project import project, read_worker_output
 from .provider import ProviderPolicy, ProviderQuery, _observe
-from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan
+from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan, first_refusal, with_routing_recovery
 from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
 from .settings import effective_policy, validate
@@ -205,6 +205,7 @@ def job_status(job_id, *, store: JobStore | None = None):
         handles=handles, counts={"attempts": len(snapshot.attempts)}, problems=snapshot.problems,
         data={"request_sha256": str(snapshot.submission.request_sha256),
               "bundle_dir": snapshot.submission.request["bundle_dir"],
+              "policy": snapshot.submission.request.get("policy_sources"),
               "fallbacks": [item.to_dict() for item in snapshot.fallbacks]})
 
 
@@ -376,6 +377,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             if resolved.data is None:
                 raise ProviderFailure(resolved.problems[0])
             route_plan = RoutePlan.from_dict(resolved.data)
+            execution_policy = replace(policy, prefer=route_plan.policy["prefer"], fallback=route_plan.policy["fallback"],
+                                       policy_sources=route_plan.policy["routing_policy"])
             snapshot = published(writer.add_bytes(json_bytes(catalog.catalog_snapshot()), extension="json", role="catalog-snapshot"), "catalog")
             route_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
                 policy.scope(), resolved.status, (snapshot,), route_plan.to_dict()))
@@ -385,30 +388,32 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 route = selected.route
                 price_refs[route.id] = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
                     policy.scope(), Status(Processing.SUCCEEDED), (snapshot, route_ref), route.price_evidence))
-            skipped_local = [s.route for s in route_plan.skipped if s.reason == "ineligible" and s.route.backend == "local"
-                             and "input-unsupported" not in s.route.reasons]
             failure = None
             previous = None
-            for route in skipped_local if not any(s.route.backend == "local" for s in route_plan.routes) else ():
-                reason = next((r for r in route.reasons if r in route_plan.cloud_fallback_triggers), None)
-                if reason:
-                    failure = _unavailable(reason, "Requested local assets are unavailable", route.id)
-                    previous = route.id
-                    break
-            local_failure = failure
+            if not any((entry.route.backend == "local") == (execution_policy.prefer == "local")
+                       for entry in route_plan.routes):
+                refusal = first_refusal(route_plan)
+                if refusal:
+                    previous, failure = refusal
+            local_failure = failure if previous and previous.startswith("local:") else None
             for selected in route_plan.routes:
                 route = selected.route
-                if selected.activation == "local-unavailable" and failure is None and any(
-                        s.route.backend == "local" for s in route_plan.routes):
+                if failure and route.backend == "local" and previous.startswith("local:") and (
+                        failure.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE):
                     continue
                 if previous is not None:
+                    crossing = previous.startswith("local:") != (route.backend == "local")
+                    if crossing and (not execution_policy.fallback or previous.startswith("local:")
+                                     and not cloud_fallback_allowed(failure.code.value)):
+                        problems.append(failure)
+                        break
                     fallback = Fallback(previous, route.id, failure, replace(route.cost, price_evidence=price_refs[route.id]))
                     fallbacks.append(fallback)
                     store.record_fallbacks(attempt.id, tuple(fallbacks))
                 transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
                 engine = {"local": LocalEngine(_infer, worker), "openai": OpenAIEngine(transport),
                           "openrouter": OpenRouterEngine(transport)}[route.backend]
-                context = EngineContext(policy, store, attempt, authority, writer, work, shared_planned, prepared,
+                context = EngineContext(execution_policy, store, attempt, authority, writer, work, shared_planned, prepared,
                                         route_ref, price_refs[route.id], runner, cloud_budget,
                                         local_compute_type=request.compute_type if primary is None else None,
                                         available_local_profiles=tuple(dict.fromkeys(r.profile for r in
@@ -416,7 +421,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                             if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
                                         recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
                                         keywords=request.keywords, timing=request.timing, diarization=request.diarization)
-                result = engine.infer(route, context, local_failure)
+                result = engine.infer(route, context, local_failure or failure)
                 failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status
                 planned = result.planned
                 pending_rows = rows
@@ -438,12 +443,14 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 break
             else:
                 if failure:
+                    if not execution_policy.fallback and selection.route is None:
+                        failure = with_routing_recovery(failure, execution_policy.prefer)
                     problems.append(failure)
-                problems.extend(resolved.problems)
+                problems.extend(p for p in resolved.problems if p.code not in {item.code for item in problems})
                 for skipped in route_plan.skipped:
                     if skipped.reason == "ineligible" and skipped.route.backend != "local":
                         for code in ("cost-ceiling-exceeded", "cost-unverifiable"):
-                            if code in skipped.eligibility_reasons:
+                            if code in skipped.eligibility_reasons and ErrorCode(code) not in {p.code for p in problems}:
                                 problems.append(Problem.make(ErrorCode(code),
                                     "Cloud price cannot be verified" if code == "cost-unverifiable" else
                                     "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available",
@@ -499,7 +506,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     status = replace(status, reference_integrity=ReferenceIntegrity.MISSING if writer.manifest.gaps else ReferenceIntegrity.INTACT)
     writer.manifest = replace(writer.manifest, status=status, fallbacks=tuple(fallbacks))
     outcome_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-outcome", PRODUCER,
-        {}, status, tuple(dict.fromkeys((*references, *((projection_ref,) if projection_ref else ()),
+        policy.scope(), status, tuple(dict.fromkeys((*references, *((projection_ref,) if projection_ref else ()),
                                         *((inference_ref,) if inference_ref else ())))),
         {"status": status.to_dict(), "problems": [p.to_dict() for p in problems],
          "estimated_cost_usd": float(cloud_budget.committed_usd),
@@ -577,7 +584,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     loaded = next((row for row in rows if row["record"] == "loaded"), {})
     language = next((row["native"].get("language") for row in rows if row["record"] == "chunk-info"), None)
     evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
-        {"requested_device": route.profile, "requested_compute_type": compute_type},
+        {"requested_device": route.profile, "requested_compute_type": compute_type, "routing_policy": policy.policy_sources},
         Status(Processing.UNAVAILABLE if failure else worker_status), tuple(refs),
         {"engine": route.engine, "engine_version": loaded.get("versions", {}).get("faster-whisper"),
          "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,

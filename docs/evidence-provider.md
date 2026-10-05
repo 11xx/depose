@@ -139,9 +139,9 @@ activation and rationale, and every skipped route's selection and eligibility
 reasons. It performs the same local observations as listing and dispatches
 nothing. Qualification remains `unqualified`; eligibility does not promote it.
 
-A preset request places eligible local models first, in catalog model order
+A preset request orders kinds by `prefer` (`local` or `cloud`). Local models use catalog model order
 and then CUDA/CPU profile order, followed by other retained local manifests in
-digest order. Cloud candidates follow the preset's declared order, filtered by
+digest order. Cloud candidates use the preset's declared order, filtered by
 credentials, input, data policy and the per-job price ceiling. A request with
 neither selector uses `balanced`. An explicit request uses the full
 route ID returned by listing, such as `local:faster-whisper:cuda:large-v3` or
@@ -150,12 +150,15 @@ a preset. Unknown selections produce `invalid-request`; an empty eligible plan
 produces `route-exhausted` with the deterministic operations that remain.
 
 `PlanRequest` also accepts `backend`, `sort`, and `use_case`. Backend selection
-restricts routes; cloud speed/material ordering preserves local-first priority.
+restricts routes and disables cross-kind fallback; cloud speed/material ordering
+preserves kind preference. Optional `prefer` and `fallback` request fields
+override policy defaults. With fallback disabled, only the preferred kind is
+planned; its typed refusal offers allowing fallback or using the other kind.
 Capability requirements select the declared native timestamp or speaker route
 when the ordinary preset has none. Local routes incompatible with the requested
 capabilities are skipped, rather than receiving unsupported hints.
 
-`initial` activates the first eligible local route or an explicit route.
+`initial` activates the first eligible preferred route or an explicit route.
 `local-unavailable` activates subsequent local routes and the first cloud
 candidate only when local execution is unavailable. Unavailability is absence
 of an installed engine, an unverified model, failed hardware preflight,
@@ -163,7 +166,11 @@ inability to start the worker, or insufficient resources during model load.
 These conditions are recorded as `engine-not-installed`, `model-not-verified`,
 `preflight-unavailable`, `worker-start-failed` and `local-resources-unavailable`;
 `cloud_fallback_allowed(reason)` accepts only that set.
-Subsequent cloud candidates use `cloud-route-unavailable` activation. Poor,
+Cloud-preferred plans place local routes after the cloud candidates with
+`cloud-route-unavailable` activation. Missing credentials, failed connection
+setup, provider unavailability, excessive cost and unverifiable or stale prices
+can activate those local routes. Subsequent cloud candidates also use
+`cloud-route-unavailable` activation. Poor,
 empty, partial, cancelled or failed inference results never activate cloud
 fallback. A plan's cloud candidates are conditional options, not authorization
 to retry successful-empty output or to send another indeterminate attempt.
@@ -272,7 +279,7 @@ Absent supplier metadata stays unknown; local acquisition does not fabricate an
 info JSON file. No operation installs engines or downloads models. OpenAI and
 OpenRouter routes execute through the cloud engine.
 
-Preset selection uses the resolver's local-first order. Explicit local engine
+Preset selection uses the resolver's configured kind preference and fallback policy. Explicit local engine
 and model selection chooses the first eligible profile for that model, retaining
 its manifest digest; it does not expand into a preset. Asset preflight is
 repeated before worker start. Hardware or engine setup failures before chunk
@@ -302,10 +309,14 @@ A started chunk's failed, partial, poor, empty or cancelled result cannot activa
 fallback. Observed transitions and their referenced cost estimates are retained
 in both the job and bundle. Costs and price age are configurable per request;
 unverifiable or excessive cloud estimates produce the corresponding typed
-refusal. Cloud requests follow the resolver's candidate order after local
-unavailability. Missing credentials or a 404 before any successful chunk can
-activate the next cloud candidate. A 4xx media rejection, 5xx error, successful-empty response,
-partial inference or indeterminate dispatch stops that transition. Explicit
+refusal. Cloud requests follow the resolver's candidate order. Credential refusals,
+connection setup failures and HTTP 401, 403, 404, 429, 500, 502, 503 or 504 before
+any successful chunk can activate another eligible route. Those failures carry
+`credential-unavailable` or `cloud-unavailable`. A media rejection,
+successful-empty response, partial inference or indeterminate dispatch stops
+that transition. Read/write timeouts and interrupted responses preserve an
+indeterminate attempt because remote delivery cannot be established; only a
+confirmed connection setup failure permits network fallback. Explicit
 cloud selection executes only that route, subject to the same cost policy.
 Actual cost stays null when a dispatched request reports none.
 

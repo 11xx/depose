@@ -7,7 +7,7 @@ each passage, or where a run stopped. ai-transcribe keeps those facts beside the
 text so a recording can be checked, compared and transcribed again.
 
 The command acquires URL or local media, retains native Opus or a recorded Opus
-transcode, and runs verified local assets first. Cloud fallback requires a dated
+transcode, and tries the configured preferred kind, local by default. Cloud execution requires a dated
 price estimate within the job's cost ceiling, $0.20 by default. Transcription
 never installs an engine or downloads a model.
 
@@ -62,6 +62,23 @@ value and its source (`default`, `settings` or `request`); it accepts the same
 policy overrides as transcription. `provider list` also reports the policy.
 Submissions retain the effective values and sources, so pending jobs keep their
 policy even if the settings file changes. Request reuse includes that policy.
+
+Local-first and cloud-first one-off requests use the same shared ceiling:
+
+```bash
+ai-transcribe /srv/media/recording.webm --prefer local --max-cost 0.20
+ai-transcribe /srv/media/recording.webm --prefer cloud --max-cost 0.20
+ai-transcribe /srv/media/recording.webm --prefer cloud --no-fallback
+ai-transcribe /srv/media/recording.webm --backend local
+```
+
+Set `routing.prefer = "cloud"` for a cloud-first default. With fallback enabled,
+cloud cost refusals, unavailable credentials, connection failures and provider
+unavailability activate local execution. Local setup or resource refusals can
+activate cloud execution. `routing.fallback = false` or `--no-fallback` restricts
+automatic selection to the preferred kind. `--backend local|openai|openrouter`
+restricts selection to that backend; an explicit model selects one route.
+Empty, poor, partial and indeterminate results do not activate fallback.
 
 ## Transcribe and compare
 

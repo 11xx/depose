@@ -48,7 +48,7 @@ class HTTPResponse:
 
 
 class TransportUnavailable(Exception):
-    """Credential resolution failed before any request could be sent."""
+    """Local authorization or connection setup prevented dispatch."""
 
 
 class HTTPTransport:
@@ -237,10 +237,14 @@ class CloudEngine:
                 status = Processing.UNAVAILABLE
                 reason = check.reason if not check.passed else "cost-ceiling-exceeded"
                 message = "Cloud price cannot be verified" if reason == "cost-unverifiable" else "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available"
-                problems.append(Problem.make(ErrorCode(reason), message,
+                problem = Problem.make(ErrorCode(reason), message,
                     arguments={"route": route.id, "flag": "--max-cost", "max_cost_usd": context.policy.max_cost_usd,
                                "estimate": cost.to_dict(), "committed_usd": float(context.budget.committed_usd),
-                               "request_estimate_usd": request_estimate}))
+                               "request_estimate_usd": request_estimate})
+                if not any(row.get("status") == "complete" for row in rows):
+                    unavailable = problem
+                else:
+                    problems.append(problem)
                 break
             audio = (context.writer.directory / adaptation["audio"]["path"]).read_bytes()
             request = self.request(route, audio, adaptation["format"], context)
@@ -256,8 +260,14 @@ class CloudEngine:
                 except TransportUnavailable:
                     sent = False
                     context.budget.refund(request_estimate)
-                    unavailable = Problem.make(ErrorCode.ROUTE_EXHAUSTED, "Cloud credentials are unavailable",
+                    unavailable = Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, "Cloud credentials are unavailable",
                         arguments={"route": route.id}, remaining_capabilities=(route.id,))
+                    return AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(unavailable,))
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    sent = False
+                    context.budget.refund(request_estimate)
+                    unavailable = Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud connection is unavailable",
+                        arguments={"route": route.id, "failure_type": type(exc).__name__})
                     return AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(unavailable,))
                 truncated = response.truncated or len(response.body) > RESPONSE_MAX_BYTES
                 body = response.body[:RESPONSE_MAX_BYTES]
@@ -281,10 +291,12 @@ class CloudEngine:
                 if not 200 <= response.status < 300:
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
-                    if response.status == 404 and not any(row.get("status") == "complete" for row in rows):
-                        unavailable = problem
+                    if response.status in (401, 403, 404, 429, 500, 502, 503, 504) and not any(
+                            row.get("status") == "complete" for row in rows):
+                        code = ErrorCode.CREDENTIAL_UNAVAILABLE if response.status in (401, 403) else ErrorCode.CLOUD_UNAVAILABLE
+                        unavailable = replace(problem, code=code)
                     return AttemptOutcome(Status(Processing.UNAVAILABLE if unavailable else Processing.FAILED),
-                                          (response_ref,), (problem,))
+                                          (response_ref,), (unavailable or problem,))
                 if truncated:
                     return AttemptOutcome(Status(Processing.FAILED), (response_ref,),
                         (Problem.make(ErrorCode.INVALID_REQUEST, "Cloud response exceeds retained byte limit",
@@ -355,10 +367,11 @@ class CloudEngine:
                 "actual_cost_usd": context.budget.actual_cost_usd,
                 "committed_cost_usd": float(context.budget.committed_usd),
                 "started_at": started_at, "finished_at": time.time(),
+                "problem": unavailable.to_dict() if unavailable else None,
                 "requested_model": route.model, "reported_models": [r.get("reported_model") for r in requests],
                 "usage": [r.get("usage") for r in requests], "language": next((r.get("language") for r in requests if r.get("language")), None)}
         evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
-            {}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data))
+            {"routing_policy": context.policy.policy_sources}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data))
         return EngineResult(planned, evidence, tuple(rows), status, unavailable, tuple(problems))
 
 

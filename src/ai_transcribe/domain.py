@@ -250,6 +250,8 @@ class ErrorCode(str, Enum):
     COST_UNVERIFIABLE = "cost-unverifiable"
     BUNDLE_INVALID = "bundle-invalid"
     ROUTE_EXHAUSTED = "route-exhausted"
+    CLOUD_UNAVAILABLE = "cloud-unavailable"
+    CREDENTIAL_UNAVAILABLE = "credential-unavailable"
     ENGINE_NOT_INSTALLED = "engine-not-installed"
     MODEL_NOT_VERIFIED = "model-not-verified"
     PREFLIGHT_UNAVAILABLE = "preflight-unavailable"
@@ -296,6 +298,8 @@ class Problem(Wire):
             ErrorCode.ROUTE_EXHAUSTED: ("provider list",),
             ErrorCode.ENGINE_NOT_INSTALLED: ("local install",),
             ErrorCode.MODEL_NOT_VERIFIED: ("models verify",),
+            ErrorCode.CLOUD_UNAVAILABLE: ("provider list",),
+            ErrorCode.CREDENTIAL_UNAVAILABLE: ("provider list",),
             ErrorCode.PREFLIGHT_UNAVAILABLE: ("local status",),
             ErrorCode.LOCAL_RESOURCES_UNAVAILABLE: ("submit", "manual"),
             ErrorCode.WORKER_START_FAILED: ("local install",),

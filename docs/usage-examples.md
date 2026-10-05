@@ -33,11 +33,16 @@ ai-transcribe /path/to/recording.webm --backend openai --preset balanced --max-c
 ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2
 ```
 
-`auto` uses verified local models in catalog order, with CUDA before CPU, then
-the preset's eligible cloud candidates. Local absence, verification failure,
-hardware preflight or worker startup/load resource failure can activate fallback.
-Poor, empty, partial or failed inference cannot. Local routes remain unqualified
-until benchmark evidence establishes their accuracy.
+`auto` follows [routing settings](../README.md#configuration), with local-first,
+fallback enabled and a $0.20 ceiling as built-in defaults. `--prefer local|cloud`
+and `--no-fallback` override preference and cross-kind fallback per request.
+Local models use catalog order and CUDA before CPU; cloud routes use preset
+order. Local absence, verification failure, hardware preflight or worker
+startup/load resource failure can activate cloud. Cloud cost refusals,
+unavailable credentials, failed connection setup or provider unavailability
+before any successful chunk can activate local. Poor, empty, partial or failed
+inference and ambiguous remote delivery cannot activate fallback. Local routes
+remain unqualified until benchmark evidence establishes their accuracy.
 
 `--backend local|openai|openrouter` restricts selection. `--model` selects exactly
 one catalog route or an imported local model; an explicit route has no preset
@@ -47,16 +52,18 @@ Unknown cloud models are refused because their capabilities and prices are not
 verified. `--sort speed` reorders cloud candidates by catalog speed observations;
 `AI_TRANSCRIBE_SORT` supplies its default. `--for technical|verbatim|readable`
 reorders them by dated material-fitness observations and excludes none. Neither
-ordering option changes explicit model selection or local-first priority.
+ordering option changes explicit model selection or kind preference.
 
 ## Cloud cost and credentials
 
-The default ceiling is $0.20 per job, shared by all passes, uploads, padding and
+The built-in ceiling is $0.20 per job, with operator defaults in `settings.toml`, shared by all passes, uploads, padding and
 fallback attempts. Every cloud request rechecks price evidence and remaining
 budget. `--max-cost` changes the ceiling; `--price-max-age-days` defaults to 90.
 Missing, future-dated or stale prices produce `cost-unverifiable`; excessive
 estimates produce `cost-ceiling-exceeded`. Recovery is to raise the ceiling or
-make the local route available. Provider-reported charges may exceed estimates;
+make the local route available; cloud-preferred requests can fall back to local.
+Fallback-disabled refusals also offer allowing fallback or using the other kind.
+Provider-reported charges may exceed estimates;
 the guard controls further dispatch rather than promising a final invoice.
 `--offline` requires a local source and prevents cloud dispatch.
 

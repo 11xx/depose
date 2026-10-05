@@ -246,7 +246,7 @@ def test_cloud_credentials_unavailable_retains_durable_fallback(context):
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
                      worker=lambda *a, **k: pytest.fail("no local engine"))
     assert result.status.processing is Processing.UNAVAILABLE
-    assert result.problems[0].code is ErrorCode.ROUTE_EXHAUSTED
+    assert result.problems[0].code is ErrorCode.CREDENTIAL_UNAVAILABLE
     assert result.problems[0].remaining_capabilities[0].startswith("openai:")
     assert result.data["fallbacks"][0]["to_route"].startswith("openrouter:")
     assert result.data["fallbacks"][0]["reason"]["code"] == "engine-not-installed"
@@ -610,7 +610,9 @@ def test_load_resource_failure_preserves_cause_and_requested_settings(context, t
     directory = Path(request.bundle_dir)
     inference = next(r for r in records(directory) if r.kind == "inference")
     assert inference.data["load_error"]["message"] == message
-    assert inference.options == {"requested_device": "cuda", "requested_compute_type": "float16"}
+    assert {key: value for key, value in inference.options.items() if key != "routing_policy"} == {
+        "requested_device": "cuda", "requested_compute_type": "float16"}
+    assert inference.options["routing_policy"]["fallback"] == {"value": False, "source": "request"}
     assert inference.data["problem"] == problem.to_dict()
     assert summary(directory)["inference"]["device"] is None
     assert summary(directory)["inference"]["compute_type"] is None

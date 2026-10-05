@@ -73,7 +73,7 @@ def test_http_error_bodies_are_retained_verbatim(context, status, backend):
     body = b'  <error>Example upstream failure\x00\xff</error>\n'
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1),
                      http_transport=lambda r: HTTPResponse(status, body))
-    assert result.status.processing is (Processing.UNAVAILABLE if status == 404 else Processing.FAILED)
+    assert result.status.processing is (Processing.UNAVAILABLE if status in (401, 404, 500, 503) else Processing.FAILED)
     directory = Path(request.bundle_dir)
     native = next(r for r in records(directory) if r.kind == "cloud-request")
     assert (directory / native.data["response"]["path"]).read_bytes() == body
@@ -296,7 +296,7 @@ def test_local_unavailability_executes_cloud_and_fills_summary(context, tmp_path
 
 
 @pytest.mark.parametrize("status,expected_calls,processing", [(404, 2, Processing.SUCCEEDED),
-    (500, 1, Processing.FAILED), (200, 1, Processing.SUCCEEDED), (None, 1, Processing.FAILED)])
+    (500, 2, Processing.SUCCEEDED), (200, 1, Processing.SUCCEEDED), (None, 1, Processing.FAILED)])
 def test_cloud_fallback_order_and_terminal_results(context, status, expected_calls, processing):
     request, policy, store = context
     calls = []
@@ -310,7 +310,7 @@ def test_cloud_fallback_order_and_terminal_results(context, status, expected_cal
     assert result.status.processing is processing, result.to_dict()
     assert calls == ["microsoft/mai-transcribe-2", "mistralai/voxtral-mini-transcribe"][:expected_calls]
     assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == "engine-not-installed"
-    if status == 404:
+    if status in (404, 500):
         assert not result.problems
         assert len(result.data["fallbacks"]) == 2
     if status is None:
