@@ -58,6 +58,11 @@ class EngineContext:
     local_compute_type: str | None = None
     available_local_profiles: tuple[str, ...] = ()
     recovery_preset: str = "balanced"
+    languages: tuple[str, ...] = ()
+    prompt: str | None = None
+    keywords: tuple[str, ...] = ()
+    timing: str = "any"
+    diarization: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,5 +90,5 @@ class LocalEngine:
             route, context.policy, self.worker, context.writer, context.work,
             context.planned, context.prepared, context.route_ref, context.price_ref, fallback_reason,
             compute_type=context.local_compute_type, available_local_profiles=context.available_local_profiles,
-            recovery_preset=context.recovery_preset)
+            recovery_preset=context.recovery_preset, languages=context.languages)
         return EngineResult(context.planned, evidence, rows, status, failure)

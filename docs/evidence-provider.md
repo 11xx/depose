@@ -208,6 +208,25 @@ with JobStore("/path/to/job-store") as store:
 Each operation returns `ai-transcribe-provider/1`. A request accepts `source`,
 `bundle_dir`, optional `info_json`, either `engine` and `model` together or
 `preset`, `max_cost_usd` (0.20), `price_max_age_days` (90), and `offline` (false).
+Requests also accept `backend` (`auto`, `local`, `openai`, `openrouter`),
+`also` (explicit catalog routes), `sort` (`preset` or `speed`), `use_case`,
+`timing` (`any`, `segment`, `word`), `languages`, `prompt`, `keywords`,
+`diarization`, `region_seconds` (60), `retain_pcm` (false), and
+`cookies_from_browser`. Presets filter candidates by the requested capabilities;
+explicit models and extra routes refuse unsupported flags with `invalid-request`
+before submission. Language, prompt and keyword values reach the engine request.
+The local worker accepts one language hint. OpenRouter accepts one language hint;
+OpenAI fields follow each catalog route's declared contract.
+
+All passes acquire and prepare once and share the segmentation and base chunk
+plan. Cloud upload subdivisions are recorded child intervals of that plan.
+A `transcription-passes` record identifies the primary projection and every
+route's projection, inference, processing status, segmentation, executed plan
+and shared source plan. The consumer summary describes the primary pass;
+`provider-outcome` records total estimated and reported job cost. Every extra
+route shares the job's cumulative cloud budget. Repeated extra routes and an
+extra route already executed as the primary are reused within the job.
+
 Explicit faster-whisper requests also accept `profile` (`cuda` or `cpu`) and
 `compute_type`: CUDA supports `float16` and `int8_float16`; CPU supports `int8`.
 A compute override requires an explicit profile. Defaults are FLOAT16 on CUDA
@@ -233,6 +252,7 @@ Execution acquires media, prepares retained audio and reference PCM, builds a
 full-duration map and chunk plan, resolves routes, runs the selected engine,
 projects its output, writes a summary, and publishes the manifest last.
 Disposable PCM and stage scratch files are removed after publication or failure.
+`retain_pcm=True` keeps the reference PCM as an inventoried evidence artifact.
 The bundle keeps source media, retained Opus, supplied or downloaded info JSON
 when available, native worker JSONL and logs, worker requests, model/runtime
 identity snapshots, catalog and price evidence, map, both plans and projection.
@@ -311,12 +331,15 @@ and explicit unavailability or problems. The projector uses the executed plan
 and the same speech map for either engine.
 
 OpenRouter requests carry `model`, base64 `input_audio` and temperature zero,
-without unverified context fields. Its routes use the catalog's per-model safe
+with the catalog-verified language field. Its routes use the catalog's per-model safe
 encoding and upload cap: WAV for AssemblyAI and Meta, Ogg/Opus for the other
 routes. AssemblyAI's cap is 3.5 MiB. Native AAC is not sent to OpenRouter.
 
 OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
-for segment and word timestamps; plain routes ask for JSON. The transport plan
+for native timestamps; an explicit segment request asks for segment timing.
+Diarization-capable routes ask for diarized JSON. Plain routes ask for JSON.
+A timing requirement filters routes; text from another route is never aligned
+to a hidden timing pass. The transport plan
 re-encodes exact sample intervals from the shared reference PCM into the
 route's safe encoding. Each upload is retained with its digest, codec options,
 ffmpeg identity and interval. Oversized encodings are retained with the cap

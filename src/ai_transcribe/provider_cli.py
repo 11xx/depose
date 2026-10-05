@@ -63,6 +63,18 @@ def main(argv):
     execution.add_argument("--max-cost", type=float, default=.20)
     execution.add_argument("--price-max-age-days", type=int, default=90)
     execution.add_argument("--offline", action="store_true")
+    execution.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto")
+    execution.add_argument("--also", action="append", default=[])
+    execution.add_argument("--sort", choices=("preset", "speed"), default="preset")
+    execution.add_argument("--for", dest="use_case", choices=("technical", "verbatim", "readable"))
+    execution.add_argument("--timestamps", choices=("chunk", "segment", "word"), default="chunk")
+    execution.add_argument("--language", action="append", default=[])
+    execution.add_argument("--prompt")
+    execution.add_argument("--keyword", action="append", default=[])
+    execution.add_argument("--diarize", action="store_true")
+    execution.add_argument("--chunk-seconds", type=float, default=60)
+    execution.add_argument("--keep-temp-media", action="store_true")
+    execution.add_argument("--cookies-from-browser")
     execution.add_argument("--operation-key")
     execution.add_argument("--json", action="store_true")
     previous = signal.signal(signal.SIGTERM, _interrupt)
@@ -77,7 +89,12 @@ def main(argv):
         else:
             result = provide(ProvideRequest(args.source, args.bundle_dir, args.info_json, args.engine,
                 args.model, args.preset, args.max_cost, args.price_max_age_days, args.offline,
-                profile=args.profile, compute_type=args.compute_type),
+                profile=args.profile, compute_type=args.compute_type, backend=args.backend,
+                also=tuple(args.also), sort=args.sort, use_case=args.use_case,
+                timing="any" if args.timestamps == "chunk" else args.timestamps, languages=tuple(args.language),
+                prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize,
+                region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,
+                cookies_from_browser=args.cookies_from_browser),
                 operation_key=args.operation_key)
     except ProviderFailure as exc:
         result = ProviderEnvelope(argv[0], status=Status(Processing.FAILED), problems=(exc.problem,))

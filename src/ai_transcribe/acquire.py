@@ -139,12 +139,13 @@ def select_audio(metadata: dict) -> dict:
 
 
 def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
-                runner: Runner = subprocess_runner) -> AcquiredMedia:
+                runner: Runner = subprocess_runner, cookies_from_browser: str | None = None) -> AcquiredMedia:
     parsed = urlparse(url)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
         raise invalid("source", "URL acquisition requires an HTTP or HTTPS URL")
     downloader, ffmpeg = identity(runner, "yt-dlp"), identity(runner, "ffmpeg")
-    metadata_argv = ["yt-dlp", "--ignore-config", "--no-playlist", "--dump-single-json", "--", url]
+    cookie_args = ["--cookies-from-browser", cookies_from_browser] if cookies_from_browser else []
+    metadata_argv = ["yt-dlp", "--ignore-config", "--no-playlist", "--dump-single-json", *cookie_args, "--", url]
     metadata_bytes = run(runner, metadata_argv).stdout
     selected = select_audio(json_object(metadata_bytes, "metadata"))
     format_id = selected["format_id"]
@@ -153,7 +154,7 @@ def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
             directory = Path(temporary).absolute()
             argv = ["yt-dlp", "--ignore-config", "--no-playlist", "--no-simulate", "--no-overwrites",
                     "--fixup", "never", "--write-info-json", "--no-clean-info-json", "-f", format_id,
-                    "-o", str(directory / "source.%(ext)s"), "--print", "after_move:filepath", "--", url]
+                    "-o", str(directory / "source.%(ext)s"), "--print", "after_move:filepath", *cookie_args, "--", url]
             result = run(runner, argv)
             paths = result.stdout.decode("utf-8").splitlines()
             if len(paths) != 1:

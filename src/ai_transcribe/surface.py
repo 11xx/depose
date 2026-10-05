@@ -25,7 +25,7 @@ from .prepare import prepare_audio
 from .project import project, read_worker_output
 from .provider import ProviderPolicy, ProviderQuery, _observe
 from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan
-from .segment import plan_chunks, segment_audio
+from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
 from .summary import PRODUCER, write_summary
 
@@ -43,11 +43,27 @@ class ProvideRequest(Wire):
     offline: bool = False
     profile: str | None = None
     compute_type: str | None = None
+    backend: str = "auto"
+    also: tuple[str, ...] = ()
+    sort: str = "preset"
+    use_case: str | None = None
+    timing: str = "any"
+    languages: tuple[str, ...] = ()
+    prompt: str | None = None
+    keywords: tuple[str, ...] = ()
+    diarization: bool = False
+    region_seconds: float = 60.0
+    retain_pcm: bool = False
+    cookies_from_browser: str | None = None
 
     def to_dict(self):
         value = super().to_dict()
-        for key in ("profile", "compute_type"):
-            if value[key] is None:
+        defaults = {"profile": None, "compute_type": None, "backend": "auto", "also": [],
+                    "sort": "preset", "use_case": None, "timing": "any", "languages": [],
+                    "prompt": None, "keywords": [], "diarization": False, "region_seconds": 60.0,
+                    "retain_pcm": False, "cookies_from_browser": None}
+        for key, default in defaults.items():
+            if value[key] == default:
                 del value[key]
         return value
 
@@ -77,7 +93,57 @@ class ProvideRequest(Wire):
         if self.info_json and urlparse(self.source).scheme in ("http", "https"):
             raise ValueError("supplier info JSON requires a local source")
         ProviderPolicy(self.price_max_age_days, self.max_cost_usd, self.offline)
+        PlanRequest(ProviderQuery(0, timing=self.timing, languages=self.languages), backend=self.backend,
+                    sort=self.sort, use_case=self.use_case)
+        if not isinstance(self.region_seconds, (int, float)) or not 2 <= self.region_seconds < float("inf"):
+            raise ValueError("--chunk-seconds must be finite and at least 2 seconds")
+        if self.engine:
+            if self.backend not in ("auto", "local" if self.engine == "faster-whisper" else self.engine):
+                raise ValueError("--backend conflicts with the explicit model")
+            _validate_hints(self, self.engine, self.model)
+        for spec in self.also:
+            engine, model, _ = route_selector(spec)
+            _validate_hints(self, engine, model)
+        if self.diarization and self.timing == "word":
+            raise ValueError("--diarize does not support --timestamps word")
 
+
+
+def route_selector(spec):
+    """Resolve a catalog model or explicit route without inspecting credentials."""
+    if spec.startswith("local:faster-whisper:"):
+        parts = spec.split(":", 3)
+        if len(parts) == 4 and parts[2] in ("cpu", "cuda") and parts[3]:
+            return "faster-whisper", parts[3], parts[2]
+        raise ValueError("Invalid local route")
+    prefix, separator, model = spec.partition(":")
+    if separator:
+        engine = prefix
+    else:
+        model = spec
+        engine = "faster-whisper" if any(row.model == model for row in catalog.LOCAL_CANDIDATES) else (
+            "openrouter" if "/" in model else "openai")
+    if engine == "faster-whisper" and model:
+        return engine, model, None
+    if not any(row.backend == engine and row.model == model for row in catalog.cloud_candidates()):
+        raise ValueError(f"Unknown catalog route: {spec}")
+    return engine, model, None
+
+
+def _validate_hints(request, engine, model):
+    candidate = next((row for row in catalog.cloud_candidates() if row.backend == engine and row.model == model), None)
+    capabilities = candidate.capabilities if candidate else None
+    unsupported = [flag for flag, enabled, supported in (
+        ("--prompt", bool(request.prompt), capabilities is not None and capabilities.prompt),
+        ("--keyword", bool(request.keywords), capabilities is not None and capabilities.keywords),
+        ("--language", bool(request.languages), len(request.languages) <= (capabilities.language_hints or len(request.languages))
+         if capabilities is not None else len(request.languages) <= 1),
+        ("--diarize", request.diarization, capabilities is not None and capabilities.diarization),
+        ("--timestamps", request.timing != "any", engine == "faster-whisper" or capabilities is not None
+         and (capabilities.timestamps or request.timing == "segment" and request.diarization and capabilities.diarization)),
+    ) if enabled and not supported]
+    if unsupported:
+        raise ValueError(f"{engine}:{model} cannot honor {', '.join(unsupported)}")
 
 def _request(request):
     try:
@@ -196,7 +262,7 @@ def provide(request: ProvideRequest | dict, *, wait=True, operation_key=None, st
 
 def _selection(request, query, policy):
     if not request.engine:
-        return PlanRequest(query, preset=request.preset)
+        return PlanRequest(query, preset=request.preset, backend=request.backend, sort=request.sort, use_case=request.use_case)
     if request.engine != "faster-whisper":
         return PlanRequest(query, route=f"{request.engine}:{request.model}")
     routes, _, _ = _observe(query, policy)
@@ -242,7 +308,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     pending_rows = ()
     try:
         if urlparse(request.source).scheme in ("http", "https"):
-            acquired = acquire_url(request.source, writer, work_directory=work, runner=runner)
+            acquired = acquire_url(request.source, writer, work_directory=work, runner=runner,
+                                   cookies_from_browser=request.cookies_from_browser)
         else:
             provenance = None
             if request.info_json:
@@ -259,90 +326,140 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
              "format_id": acquired.format_id, "url": acquisition_record.options.get("url"),
              "supplier_asserted": bool(acquisition_record.data.get("provenance"))}))
         references.append(acquisition_ref)
-        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner)
-        segmentation = segment_audio(prepared, writer)
+        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner, retain_pcm=request.retain_pcm)
+        segmentation = segment_audio(prepared, writer, segmenter=FixedSegmenter(request.region_seconds))
         planned = plan_chunks(prepared, segmentation, writer,
                               limits=EngineLimits(Producer("ai-transcribe.faster-whisper-worker", "1")))
         shared_planned = planned
-        query = ProviderQuery(acquired.facts.duration)
-        resolved = resolve_plan(_selection(request, query, policy), policy)
-        if resolved.data is None:
-            raise ProviderFailure(resolved.problems[0])
-        route_plan = RoutePlan.from_dict(resolved.data)
-        snapshot = published(writer.add_bytes(json_bytes(catalog.catalog_snapshot()), extension="json", role="catalog-snapshot"), "catalog")
-        route_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
-            policy.scope(), resolved.status, (snapshot,), route_plan.to_dict()))
-        references.append(route_ref)
-        price_refs = {}
-        for selected in route_plan.routes:
-            route = selected.route
-            price_refs[route.id] = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
-                policy.scope(), Status(Processing.SUCCEEDED), (snapshot, route_ref), route.price_evidence))
-        skipped_local = [s.route for s in route_plan.skipped if s.reason == "ineligible" and s.route.backend == "local"]
-        failure = None
-        previous = None
-        for route in skipped_local if not any(s.route.backend == "local" for s in route_plan.routes) else ():
-            reason = next((r for r in route.reasons if r in route_plan.cloud_fallback_triggers), None)
-            if reason:
-                failure = _unavailable(reason, "Requested local assets are unavailable", route.id)
-                previous = route.id
+        query = ProviderQuery(acquired.facts.duration, timing=request.timing, languages=request.languages,
+                              prompt=bool(request.prompt), keywords=bool(request.keywords), diarization=request.diarization)
+        selections = [_selection(request, query, policy)]
+        for spec in dict.fromkeys(request.also):
+            engine, model, profile = route_selector(spec)
+            extra = replace(request, engine=engine, model=model, profile=profile, compute_type=None,
+                            preset=None, backend="auto", also=())
+            selection = _selection(extra, query, policy)
+            if selection not in selections:
+                selections.append(selection)
+        passes = []
+        primary = None
+        completed_routes = set()
+        for selection in selections:
+            if selection.route in completed_routes:
+                continue
+            if primary is not None and status.processing is Processing.CANCELLED:
                 break
-        local_failure = failure
-        for selected in route_plan.routes:
-            route = selected.route
-            if selected.activation == "local-unavailable" and failure is None:
-                continue
-            if previous is not None:
-                fallback = Fallback(previous, route.id, failure, replace(route.cost, price_evidence=price_refs[route.id]))
-                fallbacks.append(fallback)
-                store.record_fallbacks(attempt.id, tuple(fallbacks))
-            transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
-            engine = {"local": LocalEngine(_infer, worker), "openai": OpenAIEngine(transport),
-                      "openrouter": OpenRouterEngine(transport)}[route.backend]
-            context = EngineContext(policy, store, attempt, authority, writer, work, shared_planned, prepared,
-                                    route_ref, price_refs[route.id], runner, cloud_budget,
-                                    local_compute_type=request.compute_type,
-                                    available_local_profiles=tuple(dict.fromkeys(r.profile for r in
-                                        (*[s.route for s in route_plan.routes], *[s.route for s in route_plan.skipped])
-                                        if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
-                                    recovery_preset=request.preset or "balanced")
-            result = engine.infer(route, context, local_failure)
-            failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status
-            planned = result.planned
-            pending_rows = rows
-            if failure is not None:
-                if route.backend == "local":
-                    local_failure = failure
-                previous = route.id
-                references.append(inference_ref)
-                continue
-            problems.extend(result.problems)
-            projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
-                                 references=(inference_ref, planned.record, segmentation.record))
-            projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
-            status = Status(worker_status, ResultKind.PARTIAL if worker_status is not Processing.SUCCEEDED else
-                            ResultKind.NONEMPTY if projection.utterances else ResultKind.SUCCESSFUL_EMPTY,
-                            context_currency=ContextCurrency.CURRENT)
-            break
-        else:
-            if failure:
-                problems.append(failure)
-            problems.extend(resolved.problems)
-            for skipped in route_plan.skipped:
-                if skipped.reason == "ineligible" and skipped.route.backend != "local":
-                    for code in ("cost-ceiling-exceeded", "cost-unverifiable"):
-                        if code in skipped.eligibility_reasons:
-                            problems.append(Problem.make(ErrorCode(code),
-                                "Cloud price cannot be verified" if code == "cost-unverifiable" else
-                                "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available",
-                                arguments={"route": skipped.route.id, "flag": "--max-cost", "max_cost_usd": policy.max_cost_usd,
-                                           "estimate": skipped.route.cost.to_dict()}))
-            if not problems:
-                problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No executable route remains"))
-        if projection is None:
-            projection = project(pending_rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
-                                 references=tuple(dict.fromkeys((*references, planned.record, segmentation.record))))
-            projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
+            planned, projection, projection_ref, inference_ref = shared_planned, None, None, None
+            pending_rows = ()
+            status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
+            resolved = resolve_plan(selection, policy)
+            if resolved.data is None:
+                raise ProviderFailure(resolved.problems[0])
+            route_plan = RoutePlan.from_dict(resolved.data)
+            snapshot = published(writer.add_bytes(json_bytes(catalog.catalog_snapshot()), extension="json", role="catalog-snapshot"), "catalog")
+            route_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
+                policy.scope(), resolved.status, (snapshot,), route_plan.to_dict()))
+            references.append(route_ref)
+            price_refs = {}
+            for selected in route_plan.routes:
+                route = selected.route
+                price_refs[route.id] = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
+                    policy.scope(), Status(Processing.SUCCEEDED), (snapshot, route_ref), route.price_evidence))
+            skipped_local = [s.route for s in route_plan.skipped if s.reason == "ineligible" and s.route.backend == "local"
+                             and "input-unsupported" not in s.route.reasons]
+            failure = None
+            previous = None
+            for route in skipped_local if not any(s.route.backend == "local" for s in route_plan.routes) else ():
+                reason = next((r for r in route.reasons if r in route_plan.cloud_fallback_triggers), None)
+                if reason:
+                    failure = _unavailable(reason, "Requested local assets are unavailable", route.id)
+                    previous = route.id
+                    break
+            local_failure = failure
+            for selected in route_plan.routes:
+                route = selected.route
+                if selected.activation == "local-unavailable" and failure is None and any(
+                        s.route.backend == "local" for s in route_plan.routes):
+                    continue
+                if previous is not None:
+                    fallback = Fallback(previous, route.id, failure, replace(route.cost, price_evidence=price_refs[route.id]))
+                    fallbacks.append(fallback)
+                    store.record_fallbacks(attempt.id, tuple(fallbacks))
+                transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
+                engine = {"local": LocalEngine(_infer, worker), "openai": OpenAIEngine(transport),
+                          "openrouter": OpenRouterEngine(transport)}[route.backend]
+                context = EngineContext(policy, store, attempt, authority, writer, work, shared_planned, prepared,
+                                        route_ref, price_refs[route.id], runner, cloud_budget,
+                                        local_compute_type=request.compute_type if primary is None else None,
+                                        available_local_profiles=tuple(dict.fromkeys(r.profile for r in
+                                            (*[s.route for s in route_plan.routes], *[s.route for s in route_plan.skipped])
+                                            if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
+                                        recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
+                                        keywords=request.keywords, timing=request.timing, diarization=request.diarization)
+                result = engine.infer(route, context, local_failure)
+                failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status
+                planned = result.planned
+                pending_rows = rows
+                if failure is not None:
+                    if route.backend == "local":
+                        local_failure = failure
+                    previous = route.id
+                    references.append(inference_ref)
+                    continue
+                problems.extend(result.problems)
+                projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
+                                     references=(inference_ref, planned.record, segmentation.record))
+                projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
+                    "route": route.id, "source_plan_id": str(shared_planned.plan.id)}))
+                projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
+                status = Status(worker_status, ResultKind.PARTIAL if worker_status is not Processing.SUCCEEDED else
+                                ResultKind.NONEMPTY if projection.utterances else ResultKind.SUCCESSFUL_EMPTY,
+                                context_currency=ContextCurrency.CURRENT)
+                break
+            else:
+                if failure:
+                    problems.append(failure)
+                problems.extend(resolved.problems)
+                for skipped in route_plan.skipped:
+                    if skipped.reason == "ineligible" and skipped.route.backend != "local":
+                        for code in ("cost-ceiling-exceeded", "cost-unverifiable"):
+                            if code in skipped.eligibility_reasons:
+                                problems.append(Problem.make(ErrorCode(code),
+                                    "Cloud price cannot be verified" if code == "cost-unverifiable" else
+                                    "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available",
+                                    arguments={"route": skipped.route.id, "flag": "--max-cost", "max_cost_usd": policy.max_cost_usd,
+                                               "estimate": skipped.route.cost.to_dict()}))
+                if not problems:
+                    problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No executable route remains"))
+            if projection is None:
+                projection = project(pending_rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
+                                     references=tuple(dict.fromkeys((*references, planned.record, segmentation.record))))
+                projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
+            if projection.header.options.get("route"):
+                completed_routes.add(projection.header.options["route"])
+            pass_refs = tuple(r for r in (projection_ref, inference_ref, planned.record, segmentation.record) if r)
+            references.extend(pass_refs)
+            passes.append({"route": projection.header.options.get("route") if projection else None,
+                "projection_id": str(projection.header.id) if projection else None,
+                "projection": projection_ref.to_dict() if projection_ref else None,
+                "inference": inference_ref.to_dict() if inference_ref else None,
+                "segmentation_id": str(segmentation.speech_map.id), "plan_id": str(planned.plan.id),
+                "source_plan_id": str(shared_planned.plan.id), "status": status.to_dict(),
+                "references": [r.to_dict() for r in pass_refs]})
+            if primary is None:
+                primary = (planned, projection, projection_ref, inference_ref, status)
+        if primary:
+            final_status = status
+            planned, projection, projection_ref, inference_ref, status = primary
+            if any(p["status"]["processing"] != "succeeded" for p in passes):
+                status = replace(status, processing=Processing.CANCELLED if final_status.processing is Processing.CANCELLED
+                                 else status.processing if status.processing is not Processing.SUCCEEDED else Processing.FAILED,
+                                 result_kind=ResultKind.PARTIAL)
+            passes_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
+                {"primary_projection_id": str(projection.header.id) if projection else None}, status,
+                tuple(dict.fromkeys(r for p in passes for r in (Reference.from_dict(ref) for ref in p["references"]))),
+                {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))
+            references.append(passes_ref)
     except KeyboardInterrupt:
         status = Status(Processing.CANCELLED, ResultKind.PARTIAL, context_currency=ContextCurrency.CURRENT)
     except (ProviderFailure, OSError, ValueError, KeyError, TypeError) as exc:
@@ -359,7 +476,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     outcome_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-outcome", PRODUCER,
         {}, status, tuple(dict.fromkeys((*references, *((projection_ref,) if projection_ref else ()),
                                         *((inference_ref,) if inference_ref else ())))),
-        {"status": status.to_dict(), "problems": [p.to_dict() for p in problems]}, tuple(fallbacks)))
+        {"status": status.to_dict(), "problems": [p.to_dict() for p in problems],
+         "estimated_cost_usd": float(cloud_budget.committed_usd),
+         "actual_cost_usd": cloud_budget.actual_cost_usd if cloud_budget.reported_costs else 0.0}, tuple(fallbacks)))
     write_summary(writer, acquired=acquired, acquisition_ref=acquisition_ref, prepared=prepared,
                   segmentation=segmentation, planned=planned, projection=projection, projection_ref=projection_ref,
                   inference_ref=inference_ref, outcome_ref=outcome_ref)
@@ -368,11 +487,11 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
 
 
 def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason, *,
-           compute_type=None, available_local_profiles=(), recovery_preset="balanced"):
+           compute_type=None, available_local_profiles=(), recovery_preset="balanced", languages=()):
     compute_type = compute_type or COMPUTE_TYPES[route.profile][0]
     worker_output = work / f"worker-{OpaqueId.mint(IdKind.RECORD)}.jsonl"
     request_path = work / "request.json"
-    worker_request = planned.worker_request(prepared)
+    worker_request = planned.worker_request(prepared, language=languages[0] if languages else "auto")
     request_path.write_bytes(json_bytes({"audio_path": str(worker_request.audio_path),
         "language": worker_request.language, "decoding": worker_request.decoding,
         "chunks": [chunk.worker_chunk() for chunk in planned.plan.chunks]}))

@@ -80,8 +80,8 @@ def _candidate(route):
     return next(c for c in catalog.cloud_candidates() if c.backend == route.backend and c.model == route.model)
 
 
-def _multipart(model, response_kind, audio, extension):
-    fields = _openai_form_data(model=model, response_kind=response_kind, language=(), prompt=None, keywords=())
+def _multipart(model, response_kind, audio, extension, *, languages=(), prompt=None, keywords=()):
+    fields = _openai_form_data(model=model, response_kind=response_kind, language=languages, prompt=prompt, keywords=keywords)
     boundary = "ai-transcribe-" + str(Sha256.of(json_bytes(fields) + audio))
     parts = []
     for name, value in fields.items():
@@ -206,7 +206,7 @@ class CloudEngine:
     def __init__(self, transport):
         self.transport = transport
 
-    def request(self, route, audio, extension):
+    def request(self, route, audio, extension, context):
         raise NotImplementedError
 
     def infer(self, route, context, fallback_reason):
@@ -243,7 +243,7 @@ class CloudEngine:
                                "request_estimate_usd": request_estimate}))
                 break
             audio = (context.writer.directory / adaptation["audio"]["path"]).read_bytes()
-            request = self.request(route, audio, adaptation["format"])
+            request = self.request(route, audio, adaptation["format"], context)
             request_ref = published(context.writer.add_bytes(request.body, extension="bin", role="http-request-body"), "http-request")
             refs.append(request_ref)
             raw, response_ref, child, sent = None, None, None, False
@@ -363,13 +363,18 @@ class CloudEngine:
 
 
 class OpenAIEngine(CloudEngine):
-    def request(self, route, audio, extension):
-        kind = "verbose_word" if _candidate(route).capabilities.timestamps else "json"
-        return _multipart(route.model, kind, audio, extension)
+    def request(self, route, audio, extension, context):
+        kind = "diarized" if context.diarization else (
+            "verbose_segment" if context.timing == "segment" else "verbose_word"
+        ) if _candidate(route).capabilities.timestamps else "json"
+        return _multipart(route.model, kind, audio, extension, languages=context.languages,
+                          prompt=context.prompt, keywords=context.keywords)
 
 
 class OpenRouterEngine(CloudEngine):
-    def request(self, route, audio, extension):
+    def request(self, route, audio, extension, context):
         payload = {"model": route.model, "input_audio": {
             "data": base64.b64encode(audio).decode("ascii"), "format": extension}, "temperature": 0}
+        if context.languages:
+            payload["language"] = context.languages[0]
         return HTTPRequest("openrouter", OpenRouterTranscriber.endpoint, "application/json", json_bytes(payload))
