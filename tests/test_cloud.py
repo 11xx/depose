@@ -245,24 +245,24 @@ def test_upload_subdivision_retains_parent_intervals_and_projection_lineage(cont
     model = "assemblyai/universal-3-5-pro"
     original = catalog.cloud_candidates
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c,
-        media_policy=replace(c.media_policy, max_chunk_bytes=20000)) if c.model == model else c for c in original()))
+        media_policy=replace(c.media_policy, max_chunk_bytes=70000)) if c.model == model else c for c in original()))
     calls = []
     def transport(payload):
         calls.append(json.loads(payload.body))
         return HTTPResponse(200, b'{"text":"Example", "words":[{"word":"Example", "start":0.1,"end":0.2}]}')
     result = provide(replace(request, engine="openrouter", model=model), store=store, policy=policy,
-                     runner=TransportTools(duration=1), http_transport=transport)
+                     runner=TransportTools(duration=4), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert len(calls) == 2 and result.counts["words"] == 2
     directory = Path(request.bundle_dir)
     plan_record = next(r for r in records(directory) if r.kind == "transport-plan")
     plan = plan_record.data["plan"]
-    assert [(c["core_start"], c["core_end"]) for c in plan["chunks"]] == [(0, .5), (.5, 1)]
+    assert [(c["core_start"], c["core_end"]) for c in plan["chunks"]] == [(0, 2), (2, 4)]
     assert plan["parents"][0]["id"] == "chunk-1"
-    assert plan_record.data["rejected_adaptations"][0]["bytes"] > 20000
+    assert plan_record.data["rejected_adaptations"][0]["bytes"] > 70000
     assert all(c["parent_id"] == "chunk-1" for c in plan["chunks"])
     assert summary(directory)["projection"]["plan_id"] == plan["id"]
-    assert all(len(base64.b64decode(c["input_audio"]["data"])) <= 20000 for c in calls)
+    assert all(len(base64.b64decode(c["input_audio"]["data"])) <= 70000 for c in calls)
     assert verify_bundle(directory) == ()
 
 
@@ -475,4 +475,57 @@ def test_cloud_does_not_dispatch_a_final_sliver(context):
     segmentation = next(r for r in records(directory) if r.kind == "segmentation")
     assert [(r["start"], r["end"]) for r in segmentation.data["speech_map"]["regions"]] == intervals
     assert summary(directory)["coverage"]["missing"] == []
+    assert verify_bundle(directory) == ()
+
+
+def test_transport_balances_three_children_above_the_minimum(context, monkeypatch):
+    from ai_transcribe import catalog
+    request, policy, store = context
+    model = "assemblyai/universal-3-5-pro"
+    original = catalog.cloud_candidates
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c,
+        media_policy=replace(c.media_policy, max_chunk_bytes=70000)) if c.model == model else c for c in original()))
+    intervals = []
+    def transport(payload):
+        attempt = store.job_status(job_id).attempts[-1]
+        intervals.append(attempt.request["chunk"])
+        assert len(base64.b64decode(json.loads(payload.body)["input_audio"]["data"])) <= 70000
+        return HTTPResponse(200, b'{"text":"Example"}')
+    request = replace(request, engine="openrouter", model=model)
+    submitted = provide(request, wait=False, store=store)
+    job_id = submitted.job_id
+    result = run(job_id, store=store, policy=policy, runner=TransportTools(duration=6.0135), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert len(intervals) == 3
+    assert all(c["core_end"] - c["core_start"] >= 2 for c in intervals)
+    assert intervals[0]["core_start"] == 0 and intervals[-1]["core_end"] == 6.0135
+    assert all(left["core_end"] == right["core_start"] for left, right in zip(intervals, intervals[1:]))
+    directory = Path(request.bundle_dir)
+    plan = next(r for r in records(directory) if r.kind == "transport-plan")
+    assert plan.options["min_region_seconds"] == 2 and plan.options["min_region_samples"] == 32000
+    assert all(c["parent_id"] == "chunk-1" for c in plan.data["plan"]["chunks"])
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("duration,cap", [(1, 20000), (3.5, 100000), (4.0135, 64044)])
+def test_transport_refuses_uploads_that_require_subminimum_children(context, monkeypatch, duration, cap):
+    from ai_transcribe import catalog
+    request, policy, store = context
+    model = "assemblyai/universal-3-5-pro"
+    original = catalog.cloud_candidates
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c,
+        media_policy=replace(c.media_policy, max_chunk_bytes=cap)) if c.model == model else c for c in original()))
+    result = provide(replace(request, engine="openrouter", model=model), store=store, policy=policy,
+                     runner=TransportTools(duration=duration), http_transport=lambda r: pytest.fail("sub-minimum upload dispatched"))
+    assert result.status.processing is Processing.FAILED
+    assert len(store.job_status(result.job_id).attempts) == 1
+    problem = next(p for p in result.problems if p.code is ErrorCode.INVALID_REQUEST)
+    assert problem.field == "transport" and "sub-minimum" in problem.message
+    directory = Path(request.bundle_dir)
+    refusal = next(r for r in records(directory) if r.kind == "transport-refusal")
+    assert refusal.options["min_region_seconds"] == 2 and refusal.options["min_region_samples"] == 32000
+    assert refusal.data["adaptations"] == []
+    rejected = refusal.data["rejected_adaptations"][0]
+    assert rejected["bytes"] > cap
+    assert len((directory / rejected["audio"]["path"]).read_bytes()) == rejected["bytes"]
     assert verify_bundle(directory) == ()

@@ -293,8 +293,12 @@ re-encodes exact sample intervals from the shared reference PCM into the
 route's safe encoding. Each upload is retained with its digest, codec options,
 ffmpeg identity and interval. Oversized encodings are retained with the cap
 refusal; their inputs subdivide parent cores on sample boundaries, with recorded
-children and clipped child inputs. Plain Ogg encoding starts at zero rather than
-using the segment muxer.
+children and clipped child inputs. Subdivision uses the measured upload-size
+ratio to balance sample counts, and inherits the recorded minimum core duration.
+A cap requiring shorter children refuses before HTTP dispatch, retaining the
+rejected encoding and a `transport-refusal` record with the effective minimum.
+A short recording remains one input; its upload must fit without subdivision.
+Plain Ogg encoding starts at zero rather than using the segment muxer.
 
 Every HTTP attempt stores a credential-free snapshot with method, endpoint,
 nonsecret headers, exact payload in base64, its SHA-256, plan and interval.

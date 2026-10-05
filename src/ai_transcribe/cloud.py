@@ -17,7 +17,7 @@ from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, Opaqu
 from .engines import EngineResult
 from .jobs import AttemptOutcome
 from .providers import OpenAITranscriber, OpenRouterTranscriber, _openai_form_data
-from .segment import PlannedAudio, _same_reference
+from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
 from .provider import ProviderQuery, _price
 from .stage_tools import identity, invalid, published, record, run
 
@@ -96,6 +96,8 @@ def _multipart(model, response_kind, audio, extension):
 def transport_plan(route, context):
     source = context.planned.plan
     media = _candidate(route).media_policy
+    min_seconds = source.options.get("min_region_seconds", MIN_REGION_SECONDS)
+    minimum = minimum_samples(min_seconds, source.sample_rate)
     _same_reference(context.prepared, source.reference_sha256, source.samples, source.sample_rate)
     ffmpeg = identity(context.runner, "ffmpeg")
     chunks, parents, adaptations, references = [], list(source.parents), [], [context.planned.record]
@@ -117,18 +119,22 @@ def transport_plan(route, context):
                       "filters": filters, "codec": media.safe_codec, "format": media.safe_extension,
                       "codec_args": list(media.safe_codec_args), "max_upload_bytes": media.max_chunk_bytes,
                       "audio": audio_ref.to_dict(), "audio_sha256": str(Sha256.of(audio)), "bytes": len(audio),
-                      "log": log_ref.to_dict()}
+                      "log": log_ref.to_dict(), "min_region_seconds": min_seconds,
+                      "min_region_samples": minimum}
         if len(audio) > media.max_chunk_bytes:
             rejected.append({**adaptation, "reason": "upload-cap-exceeded"})
             path.unlink()
             first, last = round(chunk.core_start * source.sample_rate), round(chunk.core_end * source.sample_rate)
-            middle = (first + last) // 2
-            if middle <= first:
-                raise invalid("transport", "Upload cap cannot contain one reference sample")
+            count = max(2, (len(audio) + media.max_chunk_bytes - 1) // media.max_chunk_bytes)
+            width = (last - first + count - 1) // count
+            try:
+                bounds = tuple(partition_samples(first, last, width, minimum))
+            except ProviderFailure as exc:
+                raise invalid("transport", "Upload cap cannot partition the core without sub-minimum children") from exc
             root = chunk.parent_id or chunk.id
             if chunk.parent_id is None:
                 parents.append(chunk)
-            for index, (left, right) in enumerate(((first, middle), (middle, last)), 1):
+            for index, (left, right) in enumerate(bounds, 1):
                 child = PlanInterval(f"{chunk.id}.{index}", chunk.region_id, left / source.sample_rate,
                     right / source.sample_rate, left / source.sample_rate, right / source.sample_rate, root)
                 encode(child)
@@ -137,13 +143,23 @@ def transport_plan(route, context):
         adaptations.append(adaptation)
         path.unlink()
 
-    for chunk in source.chunks:
-        encode(chunk)
+    try:
+        for chunk in source.chunks:
+            encode(chunk)
+    except ProviderFailure as exc:
+        record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transport-refusal", ffmpeg,
+            {"min_region_seconds": min_seconds, "min_region_samples": minimum,
+             "max_upload_bytes": media.max_chunk_bytes, "format": media.safe_extension},
+            Status(Processing.FAILED), tuple(dict.fromkeys(references)),
+            {"route": route.id, "source_plan_id": str(source.id), "problem": exc.problem.to_dict(),
+             "adaptations": adaptations, "rejected_adaptations": rejected}))
+        raise
     plan = replace(source, id=OpaqueId.mint(IdKind.PLAN), producer=PRODUCER,
         references=tuple(dict.fromkeys(references)), chunks=tuple(chunks), parents=tuple(parents),
         engine_limits=EngineLimits(PRODUCER),
         options={**source.options, "transport": route.id, "source_plan_id": str(source.id),
-                 "subdivision": "binary-sample-core-partition-with-child-inputs-clipped-to-cores"})
+                 "min_region_seconds": min_seconds, "min_region_samples": minimum,
+                 "subdivision": "size-ratio-balanced-sample-cores-with-minimum-duration"})
     evidence = record(context.writer, EvidenceRecord(plan.id, "transport-plan", ffmpeg, plan.options,
         Status(Processing.SUCCEEDED), plan.references,
         {"plan": plan.to_dict(), "adaptations": adaptations, "rejected_adaptations": rejected, "route": route.id}))
