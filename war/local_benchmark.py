@@ -21,6 +21,7 @@ from ai_transcribe.local.launch import launch_worker
 from ai_transcribe.local.models import verify_model
 from ai_transcribe.local.preflight import preflight
 from ai_transcribe.local.worker import DECODING, WORKER_SCHEMA
+from ai_transcribe.local.families import compute_types
 from ai_transcribe.prepare import prepare_audio
 from ai_transcribe.segment import plan_chunks, segment_audio
 from ai_transcribe.stage_tools import subprocess_runner
@@ -50,7 +51,10 @@ def variants(settings):
         raise ValueError("profile must be cuda or cpu")
     models = settings.get("models", ["large-v3", "turbo"])
     computes = settings.get("compute_types", ["float16", "int8_float16"])
-    if (not isinstance(models, list) or not models or any(not isinstance(model, str) or not model for model in models)
+    routes = settings.get("routes", [])
+    if not isinstance(routes, list) or any(route != "local:cohere+qwen3-align" for route in routes):
+        raise ValueError("routes accepts local:cohere+qwen3-align")
+    if (not isinstance(models, list) or not models and not routes or any(not isinstance(model, str) or not model for model in models)
             or not isinstance(computes, list) or not computes
             or any(compute not in ("float16", "int8_float16") for compute in computes)):
         raise ValueError("models must be names/digests and compute_types float16 or int8_float16")
@@ -61,7 +65,11 @@ def variants(settings):
     return [{"engine": "faster-whisper", "model": model, "compute_type": compute,
              "profile": profile, "batch_size": 1, "repeat": repeat}
             for model, compute, repeat in itertools.product(dict.fromkeys(models), dict.fromkeys(computes),
-                                                          range(1, repeats + 1))]
+                                                          range(1, repeats + 1))] + [
+        {"engine": "cohere+qwen3-align", "model": "cohere+qwen3-align", "route": route,
+         "compute_type": compute_types("cohere-transcribe", profile)[0], "profile": profile,
+         "batch_size": 1, "repeat": repeat}
+        for route, repeat in itertools.product(dict.fromkeys(routes), range(1, repeats + 1))]
 
 
 def lifted_words(records, reference):
@@ -102,7 +110,13 @@ def read_records(path):
 
 
 def run_attempt(clip, variant, assets, reference, plan, directory, settings, preparation,
-                *, paths=None, launcher=launch_worker, sampler_factory=ResourceSampler):
+                *, paths=None, launcher=launch_worker, sampler_factory=ResourceSampler, writer=None, segmentation=None):
+    if variant["engine"] == "cohere+qwen3-align":
+        from local_route import run_composed
+
+        return run_composed(clip, variant, assets, reference, plan, directory, settings, preparation,
+                            paths=paths, launcher=launcher, sampler_factory=sampler_factory,
+                            writer=writer, segmentation=segmentation)
     directory.mkdir()
     request = plan.worker_request(reference, language=LANGUAGES[clip["language"]])
     request_path, output_path = directory / "request.json", directory / "worker.jsonl"
@@ -167,8 +181,12 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
     for variant in matrix:
         key = variant["model"]
         if key not in assets:
-            model = verify_model(key, paths=paths)
-            assets[key] = preflight(variant["profile"], model["manifest_digest"], paths=paths)
+            if variant["engine"] == "cohere+qwen3-align":
+                assets[key] = tuple(preflight(variant["profile"], verify_model(engine, paths=paths)["manifest_digest"],
+                                             paths=paths, engine=engine) for engine in ("cohere-transcribe", "qwen3-align"))
+            else:
+                model = verify_model(key, paths=paths)
+                assets[key] = preflight(variant["profile"], model["manifest_digest"], paths=paths)
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "settings.json", settings)
     (output / "corpus.json").write_bytes(corpus["manifest_bytes"])
@@ -186,18 +204,20 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
                     raise ValueError("manifest source_start disagrees with the prepared source clock by more than 0.1 seconds")
                 segmentation = segment_audio(reference, writer)
                 plan = plan_chunks(reference, segmentation, writer, limits=EngineLimits(Producer("faster-whisper", "1")))
-                writer.finish()
                 preparation = {"wall_seconds": time.perf_counter() - started, "evidence": "../media/manifest.json",
                                "manifest_sha256": hashlib.sha256(corpus["manifest_bytes"]).hexdigest(),
                                "speech_map_id": str(segmentation.speech_map.id)}
                 for index, variant in enumerate(matrix, 1):
                     report = run_attempt(clip, variant, assets[variant["model"]], reference, plan,
                                          clip_directory / f"run-{index:03}", settings, preparation,
-                                         paths=paths, launcher=launcher, sampler_factory=sampler_factory)
+                                         paths=paths, launcher=launcher, sampler_factory=sampler_factory,
+                                         writer=writer, segmentation=segmentation)
                     reports.append(report)
                     write_summary(output / "summary.md", reports)
                     if report["status"] == "interrupted":
+                        writer.finish()
                         return reports
+                writer.finish()
     return reports
 
 

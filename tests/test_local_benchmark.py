@@ -271,6 +271,41 @@ def no_gpu_sampler(interval):
     return ResourceSampler(interval, rss_reader=lambda: 1024 ** 2, gpu_reader=lambda: {})
 
 
+def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path, monkeypatch):
+    from test_cohere_route import install as install_stages, engine_worker
+    from ai_transcribe.provider import ProviderPolicy
+    from test_media_stages import FakeTools
+
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    policy = ProviderPolicy(paths=paths, credentials={})
+    install_stages(policy, tmp_path)
+    path, clip = manifest(tmp_path)
+    clip["language"] = "pt-BR"
+    clip["reference_segments"][0]["text"] = "Example text"
+    manifest(tmp_path, [clip])
+    corpus = load_corpus(path, repository=tmp_path / "repository")
+    settings = {"models": [], "routes": ["local:cohere+qwen3-align"], "profile": "cpu", "repeats": 1}
+    output, calls = tmp_path / "results", []
+    reports = bench.run_matrix(corpus, settings, output, paths=paths, runner=FakeTools(duration=61.25),
+        launcher=engine_worker(policy, tmp_path, monkeypatch, calls), sampler_factory=no_gpu_sampler)
+    assert calls == ["cohere-transcribe", "qwen3-align"]
+    report, = reports
+    assert report["status"] == "complete" and report["qualification_eligible"]
+    assert report["plan_id"] != report["source_plan_id"]
+    assert [stage["engine"] for stage in report["stages"]] == ["cohere-transcribe", "qwen3-align"]
+    assert all(word["timing_origin"] == "aligned" for word in report["words"])
+    assert verify_bundle(output / "synthetic/media") == ()
+    assert (output / "summary.md").is_file()
+
+
+def test_matrix_appends_explicit_composition_without_reordering_baselines():
+    settings = {"repeats": 1}
+    before = bench.variants(settings)
+    after = bench.variants({**settings, "routes": ["local:cohere+qwen3-align"]})
+    assert after[:-1] == before
+    assert after[-1]["compute_type"] == "bfloat16"
+
+
 @pytest.mark.parametrize("silent,fail", [(False, False), (True, False), (False, True)])
 def test_matrix_through_media_owned_launcher_and_fake_engine(tmp_path, owned, silent, fail):
     paths, install = owned

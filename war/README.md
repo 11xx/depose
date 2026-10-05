@@ -295,3 +295,23 @@ resident-load comparisons, bounded batching and warm reload experiments require
 operator-run measurements. Reports support dated catalog observations; they
 do not change defaults automatically. The cloud runner and `bench.toml` retain
 their independent paid-pass controls.
+
+### Cohere with serial Qwen alignment
+
+Add `routes = ["local:cohere+qwen3-align"]` to the local benchmark settings to
+append the composed route beside the faster-whisper matrix. Use `models = []`
+for a composition-only run. CUDA selects BF16; a CPU profile selects FP32.
+Preview mode does not import an engine, install assets or load models.
+The route requires already verified `cohere-transcribe` and `qwen3-align` aliases
+and both installed runtime families. Setup is documented in
+[local runtime management](../docs/local-runtime.md#composed-route-setup).
+
+The adapter calls the provider's serial engine over the recording's shared PCM,
+speech map and source plan. It retains the capped child plan, raw stage requests,
+hypotheses, alignment units, model/runtime/licence identities and projections in
+the recording's evidence bundle. Reports identify both stages, their load and
+inference times, their separate admission observations, and the shared source
+plan. Stage identity mismatches, refusals, null units and incomplete alignment
+exclude the attempt from qualification totals. Memory sampling covers the full
+serial pipeline and remains total device usage rather than isolated per-stage
+allocation. No corpus or model weights belong in this workspace.
