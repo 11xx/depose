@@ -58,6 +58,12 @@ Owned local engine and model management is available through `ai-transcribe
 local` and `ai-transcribe models`. See [local runtime documentation](docs/local-runtime.md)
 for explicit installation, pinned model imports and offline verification.
 
+Evidence bundle projections can be exported without inference through
+`ai-transcribe convert BUNDLE --projection ID --format md|segments-jsonl --output PATH`.
+Every export carries a digest, loss inventory and utterance mappings in a companion
+descriptor. See [evidence provider documentation](docs/evidence-provider.md#transcript-conversions)
+for the library interface and verification contract.
+
 ## Quick Start
 
 ```bash

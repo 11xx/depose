@@ -90,6 +90,10 @@ class SelectedRoute:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "convert":
+        from .convert_cli import main as convert_main
+
+        return convert_main(argv[1:])
     if argv and argv[0] in ("local", "models"):
         from .local.cli import main as local_main
 

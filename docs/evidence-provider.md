@@ -304,6 +304,65 @@ actual cost remains unknown without execution. Consumers verify that group
 references resolve and copied file digests agree with the manifest inventory.
 The summary is never the sole source of a fact.
 
+## Transcript conversions
+
+```python
+from ai_transcribe.convert import convert, verify_conversion
+
+descriptor = convert(
+    "/path/to/bundle", projection="projection-00000000000000000000000000000001",
+    format="md", output="/path/to/exports/transcript.md",
+)
+assert verify_conversion("/path/to/bundle", "/path/to/exports/transcript.md") == ()
+```
+
+```bash
+ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
+  --format md --output /path/to/exports/transcript.md --json
+ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
+  --format segments-jsonl --output /path/to/exports/segments.jsonl
+```
+
+Conversions verify the entire `ai-transcribe-evidence/1` closure before selecting
+an inventoried `ai-transcribe-transcript/1` projection. They read that projection
+without inference, credential lookup, subprocesses or bundle mutation. Outputs
+and descriptors must be outside the bundle. Each output has a companion named
+`<output-name>.conversion.json`; existing identical pairs can be reused, and
+conflicting bytes or file types are refused without replacement. Publication
+writes the output before its descriptor; an interrupted pair requires completion
+through the same conversion and cannot pass verification with a missing descriptor.
+
+`ai-transcribe-conversion/1` records the exact manifest digest, projection ID and
+artifact (path, digest, length and role), converter name/version/effective options,
+output artifact, loss inventory and output mappings. Descriptors use only a
+basename for the output and bundle-relative paths for source artifacts. Mapping
+byte ranges are zero-based, half-open UTF-8 offsets into the output. Each mapping
+names the source records and any utterance subjects; coverage notes have no
+utterance subject. Inventories describe format losses, including fields absent
+from a particular projection. Empty loss arrays mean the format retains that
+category. `verify_conversion` checks closure, regenerates the expected bytes and
+descriptor, and compares the full derivation, including mappings and losses.
+
+Markdown preserves utterance order, text, speakers, timing origins and timestamp
+headings, with coverage and attributed review notes. It escapes Markdown syntax
+in source strings and renders source intervals to milliseconds, rounding half
+away from zero. Word structure, word timing origins, evidence references, region
+IDs/labels and detailed producer build coordinates are listed as losses.
+Segment JSONL writes one full utterance object per line with its `review_flags`
+array, including word timing, labels and evidence references. It omits coverage
+records and the projection header, and records those losses. Both formats accept
+untimed text; Markdown identifies it as untimed and JSONL retains null endpoints.
+
+Partial coverage stays explicit; a conversion does not certify transcript
+completeness or accuracy. Output ordering follows the projection's utterance
+order and each note category's record order. All files use deterministic UTF-8
+with LF endings and no generated wall-clock timestamps. JSON keys have stable
+ordering. `--json` prints the descriptor on success and a provider problem envelope
+on failure; without it, the command prints output paths or a diagnostic. Exit 0
+means a published conversion, 2 an invalid request, and 1 a closure, storage or
+publication failure. Library failures expose a `ProviderFailure.problem` with a
+typed code, field and recovery operation where recovery is possible.
+
 ## Speech maps
 
 `SpeechMap` covers its full duration with adjacent, non-overlapping regions.

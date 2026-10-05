@@ -1,0 +1,213 @@
+import json
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from ai_transcribe.convert import (ConversionDescriptor, convert, descriptor_path,
+                                  verify_conversion)
+from ai_transcribe.domain import ErrorCode, EvidenceManifest, ProviderFailure, Sha256
+from ai_transcribe.evidence import verify_bundle
+
+FIXTURE = Path(__file__).parent / "fixtures" / "conversion"
+TIMED = "projection-00000000000000000000000000000004"
+UNTIMED = "projection-00000000000000000000000000000005"
+SYNTHESIZED = "projection-00000000000000000000000000000006"
+OUTPUTS = {"md": "transcript.md", "segments-jsonl": "segments.jsonl"}
+
+
+@pytest.fixture
+def bundle(tmp_path):
+    directory = tmp_path / "bundle"
+    shutil.copytree(FIXTURE / "bundle", directory)
+    assert verify_bundle(directory) == ()
+    return directory
+
+
+def snapshot(directory):
+    return {str(path.relative_to(directory)): path.read_bytes()
+            for path in directory.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("format", OUTPUTS)
+def test_golden_bytes_descriptors_determinism_and_immutable_bundle(bundle, tmp_path, format):
+    before = snapshot(bundle)
+    output = tmp_path / OUTPUTS[format]
+    descriptor = convert(bundle, projection=TIMED, format=format, output=output)
+    expected = (FIXTURE / output.name).read_bytes()
+    assert output.read_bytes() == expected
+    assert descriptor_path(output).read_bytes() == descriptor_path(FIXTURE / output.name).read_bytes()
+    assert descriptor == ConversionDescriptor.from_bytes(descriptor_path(output).read_bytes())
+    assert descriptor.source.manifest_sha256 == Sha256.of(before["manifest.json"])
+    assert descriptor.source.projection.sha256 == Sha256.of(before[f"projections/{TIMED}.jsonl"])
+    assert descriptor.output.sha256 == Sha256.of(expected)
+    assert descriptor.output.bytes == len(expected)
+    assert b"\r" not in expected and expected.endswith(b"\n")
+    assert verify_conversion(bundle, output) == ()
+    companion = descriptor_path(output).read_bytes()
+    assert convert(bundle, projection=TIMED, format=format, output=output) == descriptor
+    assert output.read_bytes() == expected and descriptor_path(output).read_bytes() == companion
+    elsewhere = tmp_path / "elsewhere" / output.name
+    convert(bundle, projection=TIMED, format=format, output=elsewhere)
+    assert elsewhere.read_bytes() == expected and descriptor_path(elsewhere).read_bytes() == companion
+    assert snapshot(bundle) == before
+
+
+def test_utf8_mappings_and_actual_loss_inventory(bundle, tmp_path):
+    for format, name in OUTPUTS.items():
+        output = tmp_path / name
+        descriptor = convert(bundle, projection=TIMED, format=format, output=output)
+        body = output.read_bytes()
+        utterance_mappings = [m for m in descriptor.mappings if m.utterance_ids]
+        assert {str(m.utterance_ids[0]) for m in utterance_mappings} == {
+            "record-0000000000000000000000000000000a", "record-0000000000000000000000000000000b"}
+        assert all(body[m.byte_start:m.byte_end].decode("utf-8") for m in descriptor.mappings)
+        assert all(left.byte_end <= right.byte_start for left, right in zip(descriptor.mappings, descriptor.mappings[1:]))
+        assert "café" in body[utterance_mappings[0].byte_start:utterance_mappings[0].byte_end].decode()
+        if format == "segments-jsonl":
+            rows = [json.loads(line) for line in body.splitlines()]
+            assert rows[0]["words"][1]["timing_origin"] == "aligned"
+            assert rows[0]["labels"][0]["detector"]["package"] == "example-engine"
+            assert rows[1]["review_flags"][0]["reason"].startswith("marker-phrase")
+            assert not descriptor.losses["words"] and not descriptor.losses["review_flags"]
+            assert descriptor.losses["coverage"]
+        else:
+            assert "## Coverage notes" in body.decode() and "## Review notes" in body.decode()
+            assert descriptor.losses["words"] and descriptor.losses["attribution"]
+
+
+@pytest.mark.parametrize("format", OUTPUTS)
+def test_untimed_non_timed_formats_preserve_null_timing(bundle, tmp_path, format):
+    output = tmp_path / OUTPUTS[format]
+    convert(bundle, projection=UNTIMED, format=format, output=output)
+    if format == "md":
+        assert "### [untimed]" in output.read_text()
+    else:
+        assert all(row["start"] is None and row["end"] is None and row["timing_origin"] == "untimed"
+                   for row in map(json.loads, output.read_bytes().splitlines()))
+    assert verify_conversion(bundle, output) == ()
+
+
+def test_closure_is_verified_before_projection_selection_or_render(bundle, tmp_path, monkeypatch):
+    manifest = EvidenceManifest.from_bytes((bundle / "manifest.json").read_bytes())
+    (bundle / manifest.files[0].path).write_bytes(b"corrupt unrelated evidence")
+    monkeypatch.setattr("ai_transcribe.convert._md", lambda *args: pytest.fail("rendered invalid closure"))
+    output = tmp_path / "absent" / "transcript.md"
+    with pytest.raises(ProviderFailure) as failure:
+        convert(bundle, projection="invalid", format="md", output=output)
+    assert failure.value.problem.code is ErrorCode.BUNDLE_INVALID
+    assert not output.parent.exists()
+
+
+@pytest.mark.parametrize("projection,format", [("invalid", "md"),
+    ("record-00000000000000000000000000000004", "md"),
+    ("projection-000000000000000000000000000000ff", "md"), (TIMED, "pdf")])
+def test_invalid_requests_are_typed_and_create_no_output(bundle, tmp_path, projection, format):
+    output = tmp_path / "absent" / "result"
+    with pytest.raises(ProviderFailure) as failure:
+        convert(bundle, projection=projection, format=format, output=output)
+    assert failure.value.problem.code is ErrorCode.INVALID_REQUEST
+    assert failure.value.problem.recovery[0].operation == "convert"
+    assert not output.parent.exists()
+
+
+@pytest.mark.parametrize("location", ["transcript.md", "projections/transcript.md", "files/transcript.md"])
+def test_output_inside_bundle_is_refused_without_mutation(bundle, location):
+    before = snapshot(bundle)
+    with pytest.raises(ProviderFailure) as failure:
+        convert(bundle, projection=TIMED, format="md", output=bundle / location)
+    assert failure.value.problem.field == "output"
+    assert snapshot(bundle) == before
+
+
+def test_bundle_alias_and_output_alias_are_never_followed(bundle, tmp_path):
+    alias = tmp_path / "alias"
+    alias.symlink_to(bundle, target_is_directory=True)
+    output = tmp_path / "transcript.md"
+    with pytest.raises(ProviderFailure):
+        convert(alias, projection=TIMED, format="md", output=output)
+    assert not output.exists()
+    with pytest.raises(ProviderFailure):
+        convert(bundle, projection=TIMED, format="md", output=alias / "transcript.md")
+    assert verify_bundle(bundle) == ()
+
+
+@pytest.mark.parametrize("member", ["output", "descriptor"])
+def test_conflicting_output_pair_is_refused_before_publication(bundle, tmp_path, member):
+    output = tmp_path / "transcript.md"
+    conflicting = output if member == "output" else descriptor_path(output)
+    conflicting.write_bytes(b"existing bytes")
+    with pytest.raises(ProviderFailure) as failure:
+        convert(bundle, projection=TIMED, format="md", output=output)
+    assert failure.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
+    assert conflicting.read_bytes() == b"existing bytes"
+    assert not (descriptor_path(output) if member == "output" else output).exists()
+    assert not list(tmp_path.glob("*.partial"))
+
+
+@pytest.mark.parametrize("mutation", ["bytes", "source", "digest", "mapping", "loss", "converter", "missing", "schema"])
+def test_descriptor_verification_rejects_tampering(bundle, tmp_path, mutation):
+    output = tmp_path / "transcript.md"
+    convert(bundle, projection=TIMED, format="md", output=output)
+    companion = descriptor_path(output)
+    value = json.loads(companion.read_bytes())
+    if mutation == "bytes":
+        output.write_bytes(b"altered output\n")
+        value["output"].update(sha256=str(Sha256.of(output.read_bytes())), bytes=len(output.read_bytes()))
+    elif mutation == "source":
+        value["source"]["manifest_sha256"] = "0" * 64
+    elif mutation == "digest":
+        value["output"]["sha256"] = "0" * 64
+    elif mutation == "mapping":
+        value["mappings"][0]["byte_end"] += 1
+    elif mutation == "loss":
+        value["losses"]["words"] = []
+    elif mutation == "converter":
+        value["converter"]["version"] = "unknown"
+    elif mutation == "schema":
+        value["schema"] = "ai-transcribe-conversion/99"
+    if mutation == "missing":
+        companion.unlink()
+    else:
+        companion.write_text(json.dumps(value))
+    assert verify_conversion(bundle, output)
+
+
+def test_conversion_requires_no_inference_credentials_network_or_subprocess(bundle, tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("conversion reached an external operation")
+    monkeypatch.setattr(socket, "socket", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr("ai_transcribe.auth.try_resolve_api_key", forbidden)
+    monkeypatch.setattr("ai_transcribe.surface.provide", forbidden)
+    monkeypatch.setattr("ai_transcribe.render.write_transcript", forbidden)
+    convert(bundle, projection=TIMED, format="md", output=tmp_path / "transcript.md")
+
+
+@pytest.mark.parametrize("format", OUTPUTS)
+def test_cli_subprocess_acceptance(bundle, tmp_path, format):
+    output = tmp_path / OUTPUTS[format]
+    command = [sys.executable, "-m", "ai_transcribe", "convert", str(bundle), "--projection", TIMED,
+               "--format", format, "--output", str(output)]
+    process = subprocess.run([*command, "--json"], capture_output=True)
+    assert process.returncode == 0, process.stderr.decode()
+    assert process.stdout == descriptor_path(output).read_bytes()
+    assert json.loads(process.stdout)["schema"] == "ai-transcribe-conversion/1"
+    again = subprocess.run(command, capture_output=True)
+    assert again.returncode == 0 and b"Wrote" in again.stdout
+    assert verify_conversion(bundle, output) == ()
+
+
+def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path):
+    command = [sys.executable, "-m", "ai_transcribe", "convert", str(bundle), "--json"]
+    invalid = subprocess.run(command, capture_output=True)
+    assert invalid.returncode == 2
+    assert json.loads(invalid.stdout)["problems"][0]["code"] == "invalid-request"
+    (bundle / "manifest.json").unlink()
+    corrupt = subprocess.run([*command, "--projection", TIMED, "--format", "md",
+                              "--output", str(tmp_path / "result.md")], capture_output=True)
+    assert corrupt.returncode == 1
+    assert json.loads(corrupt.stdout)["problems"][0]["code"] == "bundle-invalid"
