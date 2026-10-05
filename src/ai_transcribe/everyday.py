@@ -1,0 +1,350 @@
+"""Everyday exports over immutable provider jobs and evidence bundles."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import sys
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+from uuid import uuid4
+
+from . import _durability as disk
+from .auth import try_resolve_api_key
+from .convert import convert, descriptor_path
+from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, Problem, Processing,
+                     ProviderFailure, Sha256, json_bytes)
+from .evidence import _verify
+from .inputs import inspect_source, output_directory
+from .jobs import JobStore
+from .local.launch import launch_worker
+from .provider import ProviderPolicy, job_result, run as run_job, submit
+from .provider_cli import exit_code
+from .stage_tools import invalid, observe, subprocess_runner
+from .surface import ProvideRequest, route_selector
+
+CURRENT = "current.json"
+
+
+def _request(args, source, info, bundle):
+    engine, model, profile = route_selector(args.model) if args.model else (None, None, None)
+    if profile and args.profile and profile != args.profile:
+        raise invalid("--profile", "Profile conflicts with the explicit local route")
+    return ProvideRequest(source, str(bundle), info, engine, model, None if engine else args.preset,
+        args.max_cost, args.price_max_age_days, args.offline, profile=profile or args.profile,
+        compute_type=args.compute_type, backend=args.backend, also=tuple(args.also), sort=args.sort,
+        use_case=args.for_use_case, timing="any" if args.timestamps == "chunk" else args.timestamps,
+        languages=tuple(args.language), prompt=args.prompt, keywords=tuple(args.keyword),
+        diarization=args.diarize, region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,
+        retain_source=args.keep_temp_media,
+        cookies_from_browser=args.cookies_from_browser)
+
+
+def _signature(request):
+    value = request.to_dict()
+    del value["bundle_dir"]
+    if not request.source.startswith(("https://", "http://")):
+        value["source_sha256"] = str(observe(Path(request.source)).sha256)
+    if request.info_json:
+        value["info_sha256"] = str(observe(Path(request.info_json)).sha256)
+    return str(Sha256.of(json_bytes(value)))
+
+
+def _v1_guard(directory):
+    if os.path.lexists(directory / "transcript.bundle.json"):
+        raise ProviderFailure(Problem.make(ErrorCode.PUBLICATION_CONFLICT,
+            "Directory contains a v1 bundle; choose another --output-dir", field="output",
+            arguments={"flag": "--output-dir"}))
+
+
+@contextmanager
+def _lock(directory):
+    _v1_guard(directory)
+    root = disk.open_directory(directory, create=True)
+    try:
+        descriptor = os.open(".everyday.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=root)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            _v1_guard(directory)
+            yield
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(root)
+
+
+def _replace(path, body):
+    root = disk.open_directory(path.absolute().parent, create=True)
+    temporary = f".export-{uuid4().hex}"
+    descriptor = None
+    try:
+        try:
+            disk.read_regular(root, path.name)
+        except FileNotFoundError:
+            pass
+        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=root)
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = None
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path.name, src_dir_fd=root, dst_dir_fd=root)
+        os.fsync(root)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary, dir_fd=root)
+        except FileNotFoundError:
+            pass
+        os.close(root)
+
+
+def _current(directory):
+    try:
+        root = disk.open_directory(directory)
+        try:
+            return json.loads(disk.read_regular(root, CURRENT))
+        finally:
+            os.close(root)
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError) as exc:
+        raise invalid(CURRENT, "Output index must be readable JSON") from exc
+
+
+def _bundle_path(directory, entry):
+    relative = Path(entry["bundle"])
+    if relative.is_absolute() or ".." in relative.parts or relative.parts[:1] != ("runs",):
+        raise invalid(CURRENT, "Bundle handle must name a contained run")
+    bundle = directory / relative
+    disk_root = disk.open_directory(bundle.parent)
+    os.close(disk_root)
+    if os.path.lexists(bundle):
+        disk_root = disk.open_directory(bundle)
+        os.close(disk_root)
+    return bundle
+
+
+def _artifact_bytes(bundle, manifest, path):
+    artifact = next((item for item in (*manifest.files, *manifest.records, *manifest.projections)
+                     if item.path == path), None)
+    if artifact is None:
+        raise invalid("bundle", "Consumer file must name an inventoried artifact")
+    parent = disk.open_directory(bundle / Path(path).parent)
+    try:
+        body = disk.read_regular(parent, Path(path).name)
+    finally:
+        os.close(parent)
+    if len(body) != artifact.bytes or Sha256.of(body) != artifact.sha256:
+        raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Consumer artifact changed after verification", field=path))
+    return body
+
+
+def _records(bundle):
+    root = disk.open_directory(bundle)
+    try:
+        body = disk.read_regular(root, "manifest.json")
+        manifest = EvidenceManifest.from_bytes(body)
+        problems = _verify(root, manifest, require_manifest=True)
+        if problems:
+            raise ProviderFailure(problems[0])
+        records = [EvidenceRecord.from_bytes(_artifact_bytes(bundle, manifest, item.path)) for item in manifest.records]
+        if disk.read_regular(root, "manifest.json") != body:
+            raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Bundle changed during export", field="manifest.json"))
+        return manifest, records
+    finally:
+        os.close(root)
+
+
+def _names(passes):
+    def slug(value):
+        return re.sub(r"[^a-z0-9.]+", "-", value.lower()).strip("-.") or "model"
+    names = {p["projection_id"]: slug((p["route"] or "unavailable").rsplit(":", 1)[-1].rsplit("/", 1)[-1]) for p in passes}
+    collisions = {name for name in names.values() if list(names.values()).count(name) > 1}
+    names = {p["projection_id"]: re.sub(r"[^a-z0-9.]+", "-", (p["route"] or p["projection_id"]).lower()).strip("-.")
+             if names[p["projection_id"]] in collisions else names[p["projection_id"]] for p in passes}
+    if len(set(names.values())) != len(names):
+        names = {identifier: f"{name}-{identifier[-8:]}" for identifier, name in names.items()}
+    return names
+
+
+def render(bundle, directory):
+    manifest, records = _records(bundle)
+    inventory = next((r for r in records if r.kind == "transcription-passes"), None)
+    summary = next((r for r in records if r.kind == "transcription-summary"), None)
+    if summary is None:
+        raise invalid("bundle", "Everyday rendering requires a provider transcription summary")
+    if inventory is None:
+        primary = summary.data["projection"]["id"]
+        inference = summary.data["inference"]
+        route = f"{inference['engine']}:{inference['model']}" if inference["engine"] else None
+        passes = [{"projection_id": primary, "route": route, "inference": None,
+                   "status": manifest.status.to_dict()}] if primary else []
+    else:
+        passes = [p for p in inventory.data["passes"] if p["projection_id"]]
+        primary = inventory.options["primary_projection_id"]
+    if primary is None:
+        return None
+    export = bundle.parent / "exports" / f"render-{uuid4().hex}"
+    names = _names(passes)
+    outputs = []
+    for p in passes:
+        for format, name in (("md", f"transcript-{names[p['projection_id']]}.md"),
+                             ("segments-jsonl", f"segments-{names[p['projection_id']]}.jsonl")):
+            convert(bundle, projection=p["projection_id"], format=format, output=export / name)
+            outputs.extend((export / name, descriptor_path(export / name)))
+    for format, name in (("md", "transcript.md"), ("segments-jsonl", "segments.jsonl")):
+        convert(bundle, projection=primary, format=format, output=export / name)
+        outputs.extend((export / name, descriptor_path(export / name)))
+    others = tuple(p["projection_id"] for p in passes if p["projection_id"] != primary)
+    if others:
+        output = export / "transcript.diff.md"
+        convert(bundle, projection=primary, comparisons=others, format="diff-md", output=output)
+        outputs.extend((output, descriptor_path(output)))
+    info = summary.data["acquisition"]["info_json"]
+    metadata = json.loads(_artifact_bytes(bundle, manifest, info["file"])) if info else summary.data["source"]
+    outcome = next(r for r in records if r.kind == "provider-outcome")
+    primary_pass = next(p for p in passes if p["projection_id"] == primary)
+    inference = next((r for r in records if primary_pass["inference"]
+                      and f"records/{r.id}.json" == primary_pass["inference"]["path"]), None)
+    usage = {"backend": primary_pass["route"].split(":", 1)[0] if primary_pass["route"] else None,
+             "model": inference.data.get("model") if inference else None,
+             "chunks": inference.data.get("usage", []) if inference else [],
+             "total_cost": outcome.data.get("actual_cost_usd"), "job_id": str(manifest.job_id), "bundle_id": str(manifest.id),
+             "estimated_cost_usd": outcome.data.get("estimated_cost_usd"),
+             "actual_cost_usd": outcome.data.get("actual_cost_usd"),
+             "references": [{"path": f"records/{outcome.id}.json"}],
+             "passes": [{"route": p["route"], "projection_id": p["projection_id"], "inference": p["inference"],
+                         "status": p["status"]} for p in passes]}
+    for name, value in (("meta.json", metadata), ("usage.json", usage)):
+        _replace(export / name, json_bytes(value))
+        outputs.append(export / name)
+    _v1_guard(directory)
+    old_exports = directory / "exports.json"
+    parent = disk.open_directory(directory)
+    try:
+        try:
+            prior = json.loads(disk.read_regular(parent, old_exports.name))
+        except FileNotFoundError:
+            prior = {}
+    finally:
+        os.close(parent)
+    names = {output.name for output in outputs}
+    for name in prior.get("files", ()):
+        if Path(name).name != name or not name.startswith(("transcript", "segments", "meta.", "usage.")):
+            raise invalid("exports.json", "Export index must contain derived file basenames")
+    for output in outputs:
+        _replace(directory / output.name, output.read_bytes())
+    for name in set(prior.get("files", ())) - names:
+        (directory / name).unlink(missing_ok=True)
+    _replace(old_exports, json_bytes({"bundle": str(bundle.relative_to(directory)) if bundle.is_relative_to(directory)
+                                     else str(bundle), "files": sorted(names)}))
+    if not others:
+        for name in ("transcript.diff.md", "transcript.diff.md.conversion.json"):
+            (directory / name).unlink(missing_ok=True)
+    return directory / "transcript.md"
+
+
+def _cost(records, *, reused):
+    if reused:
+        amount, detail = "$0", "reused job"
+    else:
+        outcome = next((r for r in records if r.kind == "provider-outcome"), None)
+        actual = outcome.data.get("actual_cost_usd") if outcome else None
+        estimate = outcome.data.get("estimated_cost_usd") if outcome else None
+        amount = f"${actual:.6f}" if actual is not None else f"${estimate:.6f}" if estimate is not None else "unavailable"
+        detail = "provider-reported" if actual is not None else "estimated"
+    print(f"Task cost: {amount} ({detail})", file=sys.stderr)
+
+
+def render_only(source):
+    if not source:
+        raise invalid("source", "--render-only requires an output directory or evidence bundle")
+    target = Path(source).expanduser().absolute()
+    if target.name == "transcript.bundle.json":
+        raise invalid("bundle", "Rendering requires ai-transcribe-evidence/1")
+    if target.name == "manifest.json":
+        target = target.parent
+    if (target / "manifest.json").is_file():
+        bundle = target
+        directory = target.parents[2] if (target.parent / "run.json").is_file() and target.parents[1].name == "runs" else target.parent / "rendered"
+    else:
+        _v1_guard(target)
+        entry = _current(target)
+        if entry is None:
+            raise invalid("bundle", "Output directory has no provider job")
+        bundle, directory = _bundle_path(target, entry), target
+    with _lock(directory):
+        path = render(bundle, directory)
+    if path is None:
+        raise invalid("bundle", "Bundle has no transcript projection to render")
+    print(path, flush=True)
+    _cost((), reused=True)
+    return 0
+
+
+def run(args, *, store=None, policy=None, runner=None, worker=None, http_transport=None):
+    runner, worker = runner or subprocess_runner, worker or launch_worker
+    if args.render_only:
+        return render_only(args.source)
+    if not args.source:
+        raise invalid("source", "URL or local media is required")
+    _request(args, args.source, str(args.info_json) if args.info_json else None, "unused")
+    source, info, metadata = inspect_source(args.source, args.info_json, runner,
+                                          cookies_from_browser=args.cookies_from_browser)
+    directory = output_directory(args.output_dir, metadata).absolute()
+    request = _request(args, source, info, directory / "unused")
+    signature = _signature(request)
+    if store is None:
+        with JobStore() as owned:
+            return _run(request, signature, directory, args, owned, policy, runner, worker, http_transport)
+    return _run(request, signature, directory, args, store, policy, runner, worker, http_transport)
+
+
+def _run(request, signature, directory, args, store, policy, runner, worker, http_transport):
+    with _lock(directory):
+        entry = _current(directory)
+        reused = entry is not None and entry["request_sha256"] == signature and not args.force
+        if reused:
+            bundle = _bundle_path(directory, entry)
+            result = job_result(entry["job_id"], store=store)
+            if Path(result.data["bundle_dir"]) != bundle:
+                raise invalid(CURRENT, "Job and bundle handles disagree")
+            if result.problems and any(p.code is ErrorCode.BUNDLE_INVALID for p in result.problems):
+                raise ProviderFailure(next(p for p in result.problems if p.code is ErrorCode.BUNDLE_INVALID))
+        else:
+            bundle = directory / "runs" / f"run-{uuid4().hex}" / "evidence"
+            request = replace(request, bundle_dir=str(bundle))
+            submitted = submit(request, store=store)
+            entry = {"job_id": str(submitted.job_id), "bundle": str(bundle.relative_to(directory)),
+                     "request_sha256": signature}
+            _replace(bundle.parent / "run.json", json_bytes(entry))
+            _replace(directory / CURRENT, json_bytes(entry))
+            print(f"Job: {submitted.job_id}", file=sys.stderr)
+        if not reused or result.status.processing is Processing.NOT_RUN:
+            reused = False
+            if policy is None:
+                backends = set()
+                if not request.offline:
+                    backends.update(("openai", "openrouter") if request.backend == "auto" and request.engine is None
+                                    else (request.engine or request.backend,))
+                    backends.update(route_selector(spec)[0] for spec in request.also)
+                credentials = {backend: try_resolve_api_key(backend, args.authinfo) is not None
+                               for backend in backends if backend in ("openai", "openrouter")}
+                policy = ProviderPolicy(credentials=credentials, authinfo_path=args.authinfo)
+            result = run_job(entry["job_id"], store=store, policy=policy, runner=runner,
+                             worker=worker, http_transport=http_transport)
+        if (bundle / "manifest.json").exists():
+            path = render(bundle, directory)
+            _, evidence = _records(bundle)
+            if path:
+                print(path, flush=True)
+            _cost(evidence, reused=reused)
+        else:
+            _cost((), reused=reused)
+        for problem in result.problems:
+            print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
+        return exit_code(result)

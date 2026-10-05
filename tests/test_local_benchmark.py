@@ -375,3 +375,22 @@ def test_dry_run_does_not_verify_or_load_and_cloud_preview_still_works(tmp_path,
 def test_matrix_refuses_uncontrolled_settings(settings):
     with pytest.raises(ValueError):
         bench.variants(settings)
+
+
+def test_cloud_benchmark_counts_native_timing_as_one_pass():
+    for mode in ("chunk", "segment", "word"):
+        assert cloud.pass_count({"timestamps":mode}) == 1
+
+
+def test_cloud_benchmark_recognizes_successful_provider_manifest(tmp_path):
+    output = tmp_path / "output"
+    directory = output / "example"
+    bundle = directory / "runs" / "run-example" / "evidence"
+    bundle.mkdir(parents=True)
+    (directory / "current.json").write_text('{"bundle":"runs/run-example/evidence"}')
+    manifest = bundle / "manifest.json"
+    manifest.write_text('{"status":{"processing":"failed"}}')
+    assert cloud.existing_skip_reason(tmp_path / "run", output, False) is None
+    manifest.write_text('{"status":{"processing":"succeeded"}}')
+    assert cloud.existing_skip_reason(tmp_path / "run", output, False) == "successful provider bundle exists"
+    assert cloud.existing_skip_reason(tmp_path / "run", output, True) is None

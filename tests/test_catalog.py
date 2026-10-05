@@ -3,15 +3,6 @@ from dataclasses import replace
 from ai_transcribe import catalog
 from ai_transcribe.catalog import presets
 from ai_transcribe.domain import Sha256, json_bytes
-from ai_transcribe.presets import ModelCandidate, _listed_candidates, format_presets
-
-
-def test_compatibility_imports_share_library_objects():
-    assert ModelCandidate is presets.ModelCandidate
-    assert format_presets is presets.format_presets
-    assert _listed_candidates is presets._listed_candidates
-
-
 def test_local_rows_are_free_unqualified_and_outside_cloud_presets():
     assert [row.model for row in catalog.LOCAL_CANDIDATES] == ["large-v3", "turbo"]
     for row in catalog.LOCAL_CANDIDATES:

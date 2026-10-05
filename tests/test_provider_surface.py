@@ -157,7 +157,7 @@ def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
 def test_summary_digests_and_identities_have_direct_evidence(context, tmp_path, codec):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    result = provide(request, store=store, policy=policy, runner=FakeTools(codec=codec, duration=1), worker=fake_worker)
+    result = provide(replace(request, retain_source=True), store=store, policy=policy, runner=FakeTools(codec=codec, duration=1), worker=fake_worker)
     assert result.status.processing is Processing.SUCCEEDED
     directory = Path(request.bundle_dir)
     data = summary(directory)

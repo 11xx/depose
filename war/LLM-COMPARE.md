@@ -15,8 +15,8 @@ For each benchmark variant, provide:
 - `transcript.md`
 - optionally `segments.jsonl`
 
-Do not provide `transcript.bundle.json` unless the comparison needs raw provider
-responses, pass history, or alignment internals. The bundle is usually too noisy
+Provide the evidence bundle only when the comparison needs raw provider
+responses, pass history or projection attribution. The bundle is usually too noisy
 for normal quality review.
 
 ## Comparison Prompt

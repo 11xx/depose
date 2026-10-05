@@ -83,3 +83,29 @@ def test_native_word_timing_selects_local_or_whisper_without_alignment(context):
     assert result.status.processing is Processing.SUCCEEDED
     assert len(calls) == 1 and b'\r\n\r\nwhisper-1\r\n' in calls[0].body
     assert b'name="timestamp_granularities[]"\r\n\r\nword' in calls[0].body
+
+
+def test_empty_primary_with_nonempty_extra_is_a_nonempty_job_without_fallback(context, tmp_path):
+    from ai_transcribe.domain import ResultKind
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    result = provide(replace(request, also=("openai:gpt-transcribe",)), store=store, policy=policy,
+        runner=FakeTools(duration=1), worker=lambda *args, **kwargs: fake_worker(*args, text=None, **kwargs),
+        http_transport=lambda payload: HTTPResponse(200, b'{"text":"Extra reading"}'))
+    assert result.status.result_kind is ResultKind.NONEMPTY
+    assert not result.data["fallbacks"]
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_cloud_passes_receive_identical_base_core_and_padding_bounds(context):
+    request, policy, store = context
+    result = provide(replace(request, engine="openai", model="gpt-transcribe",
+                             also=("openrouter:microsoft/mai-transcribe-2",)),
+        store=store, policy=policy, runner=FakeTools(duration=121),
+        http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
+    evidence = records(Path(request.bundle_dir))
+    plans = [r.data["plan"] for r in evidence if r.kind == "transport-plan"]
+    assert len(plans) == 2 and plans[0]["chunks"] == plans[1]["chunks"]
+    assert plans[0]["segmentation_id"] == plans[1]["segmentation_id"]
+    assert plans[0]["options"]["source_plan_id"] == plans[1]["options"]["source_plan_id"]
+    assert result.status.processing is Processing.SUCCEEDED

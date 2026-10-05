@@ -56,9 +56,9 @@ For normal quality comparison, test:
 - `balanced`
 - `best`
 
-Use `--timestamps chunk` first so each variant is one transcription pass.
-Only add `segment` timestamps once you have chosen the accuracy preset you want
-to use, because `segment` adds a Whisper timestamp pass.
+Every timestamp mode is one transcription pass with a declared native timing
+requirement for segment/word modes. Use an explicit backend to benchmark cloud
+preset differences; otherwise verified local assets take priority.
 
 ## Direct-Use Recommendations
 
@@ -66,10 +66,10 @@ Use these as starting points when benchmarking `ai-transcribe` directly:
 
 | Category | Suggested preset/settings | Why |
 |---|---|---|
-| Default use | `--preset balanced --timestamps chunk` | Good speed/quality tradeoff and a single paid transcription pass. |
+| Default use | `--preset balanced --timestamps chunk` | Local-first selection with cost-guarded cloud fallback. |
 | Highest quality | `--backend openai --preset best --timestamps chunk --chunk-seconds 300` | Keeps chunks short enough to avoid long-output truncation on providers with small completion limits. |
 | Low cost | `--preset cheap --timestamps chunk` | Useful for bulk drafts where minor cleanup is acceptable. |
-| Timestamp citations | Chosen quality preset plus `--timestamps segment` | Adds alignment detail after you know which text-quality setting wins. |
+| Timestamp citations | Chosen quality preset plus `--timestamps segment` | Requires a route with native segment timing. |
 
 ## Output Layout
 
@@ -109,8 +109,8 @@ when comparing models.
 Rough pass count:
 
 - `--timestamps chunk`: one transcription pass;
-- `--timestamps segment`: accuracy pass plus Whisper timestamp pass;
-- `--timestamps word`: accuracy pass plus Whisper timestamp pass.
+- `--timestamps segment`: one pass with a native segment timing requirement;
+- `--timestamps word`: one pass with a native word timing requirement.
 
 Avoid `--force` during benchmarking unless you intentionally want to pay again.
 

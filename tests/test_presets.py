@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ai_transcribe.presets import (
+from ai_transcribe.catalog.presets import (
     CATALOG_CANDIDATES,
     OPENROUTER_WAV_MEDIA_POLICY,
     PRESETS,

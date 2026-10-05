@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ai-transcribe"
 version = "0.1.0"
-description = "Cloud-first transcription CLI with cached transcript outputs."
+description = "Local-first transcription evidence provider with cost-guarded cloud routes."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

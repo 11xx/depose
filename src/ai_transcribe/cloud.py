@@ -16,7 +16,7 @@ from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, Opaqu
                      Sha256, Status, json_bytes)
 from .engines import EngineResult
 from .jobs import AttemptOutcome
-from .providers import OpenAITranscriber, OpenRouterTranscriber, _openai_form_data
+from .providers import OPENAI_ENDPOINT, OPENROUTER_ENDPOINT, _openai_form_data
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
 from .provider import ProviderQuery, _price
 from .stage_tools import identity, invalid, published, record, run
@@ -90,7 +90,7 @@ def _multipart(model, response_kind, audio, extension, *, languages=(), prompt=N
     mime = {"m4a": "audio/mp4", "ogg": "audio/ogg", "wav": "audio/wav"}[extension]
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.{extension}"\r\nContent-Type: {mime}\r\n\r\n'.encode() + audio + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
-    return HTTPRequest("openai", OpenAITranscriber.endpoint, f"multipart/form-data; boundary={boundary}", b"".join(parts))
+    return HTTPRequest("openai", OPENAI_ENDPOINT, f"multipart/form-data; boundary={boundary}", b"".join(parts))
 
 
 def transport_plan(route, context):
@@ -377,4 +377,4 @@ class OpenRouterEngine(CloudEngine):
             "data": base64.b64encode(audio).decode("ascii"), "format": extension}, "temperature": 0}
         if context.languages:
             payload["language"] = context.languages[0]
-        return HTTPRequest("openrouter", OpenRouterTranscriber.endpoint, "application/json", json_bytes(payload))
+        return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))

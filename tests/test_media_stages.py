@@ -16,7 +16,7 @@ from ai_transcribe.prepare import prepare_audio
 from ai_transcribe.segment import FixedSegmenter, plan_chunks, segment_audio
 
 PRODUCER = Producer("example-caller", "1")
-URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+URL = "https://example.invalid/watch/VIDEO_ID"
 
 
 def audio_format(identifier, codec, *, language="en", original=True):

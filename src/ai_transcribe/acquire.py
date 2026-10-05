@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,7 +140,7 @@ def select_audio(metadata: dict) -> dict:
 
 
 def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
-                runner: Runner = subprocess_runner, cookies_from_browser: str | None = None) -> AcquiredMedia:
+                runner: Runner = subprocess_runner, cookies_from_browser: str | None = None, retain_source: bool = True) -> AcquiredMedia:
     parsed = urlparse(url)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
         raise invalid("source", "URL acquisition requires an HTTP or HTTPS URL")
@@ -149,43 +150,47 @@ def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
     metadata_bytes = run(runner, metadata_argv).stdout
     selected = select_audio(json_object(metadata_bytes, "metadata"))
     format_id = selected["format_id"]
+    directory = Path(tempfile.mkdtemp(prefix="acquire-", dir=work_directory)).absolute()
+    keep_download = False
     try:
-        with tempfile.TemporaryDirectory(prefix="acquire-", dir=work_directory) as temporary:
-            directory = Path(temporary).absolute()
-            argv = ["yt-dlp", "--ignore-config", "--no-playlist", "--no-simulate", "--no-overwrites",
-                    "--fixup", "never", "--write-info-json", "--no-clean-info-json", "-f", format_id,
-                    "-o", str(directory / "source.%(ext)s"), "--print", "after_move:filepath", *cookie_args, "--", url]
-            result = run(runner, argv)
-            paths = result.stdout.decode("utf-8").splitlines()
-            if len(paths) != 1:
-                raise invalid("download", "Acquisition must produce exactly one audio file")
-            path = Path(paths[0]).absolute()
-            if path.parent != directory or path.is_symlink() or not path.name.startswith("source."):
-                raise invalid("download", "Downloader output must be a contained audio file")
-            info_path = directory / "source.info.json"
-            if info_path.is_symlink():
-                raise invalid("info_json", "Downloader info JSON must be a regular file")
-            info_bytes = info_path.read_bytes()
-            actual = json_object(info_bytes, "info_json")
-            if (actual.get("format_id") != format_id or actual.get("vcodec") != "none"
-                    or actual.get("acodec") != selected["acodec"] or _dub(actual)
-                    or (selected.get("language") and actual.get("language") != selected["language"])):
-                raise invalid("download", "Actual download does not match the selected audio format")
-            facts = probe_media(path, writer, runner=runner)
-            if any(stream.get("codec_type") == "video" for stream in facts.streams):
-                raise invalid("download", "Downloaded media must be audio-only")
-            source = import_file(writer, path, facts.content, extension=_extension(path), role="acquired-media")
-            info = published(writer.add_bytes(info_bytes, extension="json", role="download-info-json"), "info_json")
-            selection = published(writer.add_bytes(metadata_bytes, extension="json", role="format-selection-info"), "metadata")
-            identifier = OpaqueId.mint(IdKind.ACQUISITION)
-            reference = record(writer, EvidenceRecord(identifier, "acquisition", PRODUCER,
-                {"source_type": "url", "url": url, "metadata_argv": metadata_argv, "download_argv": argv,
-                 "format_policy": "original-audio-native-opus-else-best", "retain_source": True},
-                Status(Processing.SUCCEEDED), (facts.probe_output, source, info, selection),
-                {"observation": facts.to_dict(), "selected_format": selected,
-                 "format_id": format_id, "yt_dlp": downloader.to_dict(), "ffmpeg": ffmpeg.to_dict(),
-                 "info_json": info.to_dict(), "selection_info": selection.to_dict()}))
-            return AcquiredMedia(identifier, writer.directory.absolute() / source.path,
-                                 facts, reference, source, info, format_id)
+        argv = ["yt-dlp", "--ignore-config", "--no-playlist", "--no-simulate", "--no-overwrites",
+                "--fixup", "never", "--write-info-json", "--no-clean-info-json", "-f", format_id,
+                "-o", str(directory / "source.%(ext)s"), "--print", "after_move:filepath", *cookie_args, "--", url]
+        result = run(runner, argv)
+        paths = result.stdout.decode("utf-8").splitlines()
+        if len(paths) != 1:
+            raise invalid("download", "Acquisition must produce exactly one audio file")
+        path = Path(paths[0]).absolute()
+        if path.parent != directory or path.is_symlink() or not path.name.startswith("source."):
+            raise invalid("download", "Downloader output must be a contained audio file")
+        info_path = directory / "source.info.json"
+        if info_path.is_symlink():
+            raise invalid("info_json", "Downloader info JSON must be a regular file")
+        info_bytes = info_path.read_bytes()
+        actual = json_object(info_bytes, "info_json")
+        if (actual.get("format_id") != format_id or actual.get("vcodec") != "none"
+                or actual.get("acodec") != selected["acodec"] or _dub(actual)
+                or (selected.get("language") and actual.get("language") != selected["language"])):
+            raise invalid("download", "Actual download does not match the selected audio format")
+        facts = probe_media(path, writer, runner=runner)
+        if any(stream.get("codec_type") == "video" for stream in facts.streams):
+            raise invalid("download", "Downloaded media must be audio-only")
+        source = import_file(writer, path, facts.content, extension=_extension(path), role="acquired-media") if retain_source else None
+        info = published(writer.add_bytes(info_bytes, extension="json", role="download-info-json"), "info_json")
+        selection = published(writer.add_bytes(metadata_bytes, extension="json", role="format-selection-info"), "metadata")
+        identifier = OpaqueId.mint(IdKind.ACQUISITION)
+        reference = record(writer, EvidenceRecord(identifier, "acquisition", PRODUCER,
+            {"source_type": "url", "url": url, "metadata_argv": metadata_argv, "download_argv": argv,
+             "format_policy": "original-audio-native-opus-else-best", "retain_source": retain_source},
+            Status(Processing.SUCCEEDED), tuple(ref for ref in (facts.probe_output, source, info, selection) if ref),
+            {"observation": facts.to_dict(), "selected_format": selected,
+             "format_id": format_id, "yt_dlp": downloader.to_dict(), "ffmpeg": ffmpeg.to_dict(),
+             "info_json": info.to_dict(), "selection_info": selection.to_dict()}))
+        keep_download = source is None
+        return AcquiredMedia(identifier, writer.directory.absolute() / source.path if source else path,
+                             facts, reference, source, info, format_id)
     except (OSError, UnicodeError) as exc:
         raise invalid("download", "Downloader did not produce readable audio and info JSON") from exc
+    finally:
+        if not keep_download:
+            shutil.rmtree(directory)

@@ -30,7 +30,7 @@ class ModelCapabilities:
 #   readable   clean sentence segmentation and normalized disfluencies
 #
 # Chunk granularity is deliberately absent: it follows the route's MediaPolicy
-# copy budget and --chunk-seconds, not the model, so attributing it to a model
+# upload budget and the engine-independent chunk plan, not the model, so attributing it to a model
 # would be wrong.
 USE_CASES = ("technical", "verbatim", "readable")
 
@@ -185,7 +185,7 @@ OPENAI_WHISPER_1 = ModelCandidate(
     aa_wer="not preferred for quality",
     speed="medium",
     speed_factor=None,
-    note="Used only for segment or word timestamp passes.",
+    note="Native segment and word timing through the OpenAI adapter.",
     capabilities=ModelCapabilities(prompt=True, language_hints=1, timestamps=True),
     media_policy=OPENAI_MEDIA_POLICY,
     usd_per_1000min=6.0,
@@ -670,12 +670,12 @@ def format_presets() -> str:
         lines.append("")
 
     lines.append("SPECIAL MODES")
-    lines.append(f"  --timestamps segment|word   adds openai:{SPECIAL_CANDIDATES['timestamps'].model} timestamp pass")
-    lines.append(f"  --diarize                   forces openai:{SPECIAL_CANDIDATES['diarized'].model} for speaker labels")
+    lines.append(f"  --timestamps segment|word   requires native timing; local engines or openai:{SPECIAL_CANDIDATES['timestamps'].model}")
+    lines.append(f"  --diarize                   selects openai:{SPECIAL_CANDIDATES['diarized'].model}, subject to verified price")
     lines.append("")
 
     lines.append("USAGE")
-    lines.append("  Auto provider, balanced quality   ai-transcribe URL")
+    lines.append("  Local first, balanced cloud routes   ai-transcribe URL")
     lines.append("  Force a provider within a preset  ai-transcribe --backend openai --preset best URL")
     lines.append("  Pick one exact model              ai-transcribe --model gpt-transcribe URL")
     lines.append("  Context-aware transcript          ai-transcribe --prompt '…' --keyword TERM URL")

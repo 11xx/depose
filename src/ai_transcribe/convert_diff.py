@@ -25,7 +25,8 @@ def _tokens(rows):
 
 
 def _label(header):
-    return _md_text(header.options.get("route") or str(header.id))
+    route = header.options.get("route")
+    return _md_text(route if isinstance(route, str) and route else str(header.id))
 
 
 def _lineage(header):

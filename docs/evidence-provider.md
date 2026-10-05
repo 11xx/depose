@@ -42,8 +42,7 @@ it does not contain acquired media or transcript bodies.
 ## Route catalog
 
 `ai_transcribe.catalog` owns local routes and the cloud catalog and presets in
-`ai_transcribe.catalog.presets`. Compatibility imports through
-`ai_transcribe.presets` refer to the same objects. Cloud presets and the CLI's
+`ai_transcribe.catalog.presets`. Cloud presets and the CLI's
 model table describe cloud routes. The local catalog contains faster-whisper
 `large-v3` and `turbo`, priced at zero USD and explicitly `unqualified`.
 Their native segment and word timing capabilities and English, Portuguese and
@@ -146,6 +145,12 @@ route ID returned by listing, such as `local:faster-whisper:cuda:large-v3` or
 a preset. Unknown selections produce `invalid-request`; an empty eligible plan
 produces `route-exhausted` with the deterministic operations that remain.
 
+`PlanRequest` also accepts `backend`, `sort`, and `use_case`. Backend selection
+restricts routes; cloud speed/material ordering preserves local-first priority.
+Capability requirements select the declared native timestamp or speaker route
+when the ordinary preset has none. Local routes incompatible with the requested
+capabilities are skipped, rather than receiving unsupported hints.
+
 `initial` activates the first eligible local route or an explicit route.
 `local-unavailable` activates subsequent local routes and the first cloud
 candidate only when local execution is unavailable. Unavailability is absence
@@ -211,7 +216,7 @@ Each operation returns `ai-transcribe-provider/1`. A request accepts `source`,
 Requests also accept `backend` (`auto`, `local`, `openai`, `openrouter`),
 `also` (explicit catalog routes), `sort` (`preset` or `speed`), `use_case`,
 `timing` (`any`, `segment`, `word`), `languages`, `prompt`, `keywords`,
-`diarization`, `region_seconds` (60), `retain_pcm` (false), and
+`diarization`, `region_seconds` (60), `retain_pcm` (false), `retain_source` (false), and
 `cookies_from_browser`. Presets filter candidates by the requested capabilities;
 explicit models and extra routes refuse unsupported flags with `invalid-request`
 before submission. Language, prompt and keyword values reach the engine request.
@@ -253,9 +258,12 @@ full-duration map and chunk plan, resolves routes, runs the selected engine,
 projects its output, writes a summary, and publishes the manifest last.
 Disposable PCM and stage scratch files are removed after publication or failure.
 `retain_pcm=True` keeps the reference PCM as an inventoried evidence artifact.
-The bundle keeps source media, retained Opus, supplied or downloaded info JSON
+The bundle keeps retained Opus, supplied or downloaded info JSON
 when available, native worker JSONL and logs, worker requests, model/runtime
-identity snapshots, catalog and price evidence, map, both plans and projection.
+identity snapshots, catalog and price evidence, map, plans and projections.
+For transcoded inputs, original source bytes are retained only with
+`retain_source=True`; acquisition always records their observed digest and byte
+length. Native Opus retention keeps the original audio bytes through preparation.
 Absent supplier metadata stays unknown; local acquisition does not fabricate an
 info JSON file. No operation installs engines or downloads models. OpenAI and
 OpenRouter routes execute through the cloud engine.
@@ -418,9 +426,12 @@ null. Native retained-audio bitrate comes from the ffprobe audio stream, falling
 back to its format observation when the stream has no usable bit rate. An
 unreported bitrate is null. Local actual provider cost is zero; cloud actual cost is the sum of
 provider-reported costs only when every request reports a cost. Unreported
-cloud cost stays null. Consumers verify that group
+cloud cost stays null. Inference cost observations are cumulative through that
+stage; `provider-outcome` holds the final total across all passes. Consumers verify that group
 references resolve and copied file digests agree with the manifest inventory.
-The summary is never the sole source of a fact.
+Original source digests with no retained source file are observations from the
+referenced acquisition record; source-byte verification requires explicit source
+retention. The summary is never the sole source of a fact.
 
 ## Transcript conversions
 
@@ -552,11 +563,13 @@ the best eligible audio in yt-dlp's format ordering. Original-language markers
 (`language_preference=10` or an original format note) restrict the eligible
 tracks. Explicit dub tracks are excluded; unmarked multiple languages are
 refused. A reported original language also restricts selection. yt-dlp's actual
-download info JSON, the format-selection metadata and downloaded bytes are kept
-verbatim. The selected format, yt-dlp/ffmpeg identities and exact command
+download info JSON and the format-selection metadata are kept verbatim.
+`retain_source=True` keeps downloaded bytes verbatim; `False` leaves the download
+in the caller-owned work directory for preparation and cleanup. The selected format, yt-dlp/ffmpeg identities and exact command
 arguments are acquisition evidence. Extraction, transcoding and automatic
-fixups are disabled during download. Temporary acquisition files are removed
-after evidence import; returned paths name retained bundle files.
+fixups are disabled during download. With source retention, temporary acquisition files are removed after evidence
+import and returned paths name retained bundle files. Provider execution retains
+source bytes only when explicitly requested.
 
 Both entry points return `AcquiredMedia` with facts, acquisition record,
 optional source and info JSON references, selected format ID and a usable path.

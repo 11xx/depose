@@ -1,312 +1,211 @@
-# Usage Examples
+# Everyday transcription
 
-These examples are generic. Replace paths, password-store entries, and URLs with
-local values.
+`ai-transcribe SOURCE [options]` submits a provider job and exports its rich
+projections. Sources are HTTP/HTTPS URLs supported by yt-dlp, local media files,
+or yt-dlp `.info.json` sidecars with media beside them. Paths and URLs below are
+placeholders.
 
-## Install
-
-Run from a checkout without installing:
-
-```bash
-cd /path/to/ai-transcribe
-uv sync
-uv run ai-transcribe --help
-```
-
-Install the `ai-transcribe` command on `PATH` with uv:
+## Install and local assets
 
 ```bash
 uv tool install -e /path/to/ai-transcribe
-ai-transcribe --help
+ai-transcribe local install faster-whisper --profile cpu
+ai-transcribe models import /path/to/converted-model --name large-v3
+ai-transcribe models verify large-v3
+ai-transcribe local status
 ```
 
-The editable install is best for a personal checkout because code changes are
-reflected without reinstalling. If uv's tool bin directory is not on `PATH`, run:
+An import requires a pinned `model-manifest.json`. Fetching a model requires an
+explicit repository and immutable revision. [Local assets](local-runtime.md)
+explains those contracts and CUDA installation. Transcription runs offline with
+respect to model assets and never downloads missing weights.
+
+## Everyday usage and selection
 
 ```bash
-uv tool update-shell
+ai-transcribe 'https://example.invalid/watch/VIDEO_ID'
+ai-transcribe /path/to/recording.webm
+ai-transcribe /path/to/recording.info.json
+ai-transcribe /path/to/recording.webm --info-json /path/to/source.info.json
+ai-transcribe /path/to/recording.webm --preset best --for technical
+ai-transcribe /path/to/recording.webm --model faster-whisper:large-v3 --profile cpu --offline
+ai-transcribe /path/to/recording.webm --backend openai --preset balanced --max-cost 0.20
+ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2
 ```
 
-## Environment
+`auto` uses verified local models in catalog order, with CUDA before CPU, then
+the preset's eligible cloud candidates. Local absence, verification failure,
+hardware preflight or worker startup/load resource failure can activate fallback.
+Poor, empty, partial or failed inference cannot. Local routes remain unqualified
+until benchmark evidence establishes their accuracy.
 
-The CLI can read provider keys from environment variables, key commands,
-Secret Service, or authinfo/netrc files. For command-backed secrets:
+`--backend local|openai|openrouter` restricts selection. `--model` selects exactly
+one catalog route or an imported local model; an explicit route has no preset
+fallback. A bare cloud model infers its backend; `--also` uses the same syntax.
+Full local route IDs such as `local:faster-whisper:cpu:large-v3` select a profile.
+Unknown cloud models are refused because their capabilities and prices are not
+verified. `--sort speed` reorders cloud candidates by catalog speed observations;
+`AI_TRANSCRIBE_SORT` supplies its default. `--for technical|verbatim|readable`
+reorders them by dated material-fitness observations and excludes none. Neither
+ordering option changes explicit model selection or local-first priority.
+
+## Cloud cost and credentials
+
+The default ceiling is $0.20 per job, shared by all passes, uploads, padding and
+fallback attempts. Every cloud request rechecks price evidence and remaining
+budget. `--max-cost` changes the ceiling; `--price-max-age-days` defaults to 90.
+Missing, future-dated or stale prices produce `cost-unverifiable`; excessive
+estimates produce `cost-ceiling-exceeded`. Recovery is to raise the ceiling or
+make the local route available. Provider-reported charges may exceed estimates;
+the guard controls further dispatch rather than promising a final invoice.
+`--offline` requires a local source and prevents cloud dispatch.
+
+Credential lookup checks, in order:
+
+1. `AI_TRANSCRIBE_OPENAI_API_KEY` or `AI_TRANSCRIBE_OPENROUTER_API_KEY`.
+2. `OPENAI_API_KEY` or `OPENROUTER_API_KEY`.
+3. `AI_TRANSCRIBE_OPENAI_API_KEY_CMD` or `AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD`.
+4. Freedesktop Secret Service through `secret-tool`.
+5. `~/.authinfo.gpg`, `~/.authinfo` and `~/.netrc`.
+
+`--authinfo /path/to/private.authinfo` selects a file. Plain credential files
+require private permissions. Example key-command configuration:
 
 ```bash
-AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD='pass show api/openrouter' \
-ai-transcribe --backend openrouter --check-auth
+AI_TRANSCRIBE_OPENAI_API_KEY_CMD='pass show api/example-provider' \
+  ai-transcribe --backend openai --check-auth
+ai-transcribe --check-auth
+ai-transcribe --list-presets
 ```
 
-For a durable per-user setup, put the command variable in a private
-`environment.d` file:
+Authinfo entries use the provider host and a placeholder key:
 
-```conf
-AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD='pass show api/openrouter'
-AI_TRANSCRIBE_OPENAI_API_KEY_CMD='pass show api/openai'
+```netrc
+machine api.openai.com login apikey password EXAMPLE_API_KEY
+machine openrouter.ai login apikey password EXAMPLE_API_KEY
 ```
 
-New shells or user services that import `environment.d` can then use the command
-without repeating those variables.
+Secret Service entries use `service ai-transcribe provider openai` or
+`provider openrouter` attributes.
 
-## Transcription
+These commands acquire no media and call no transcription API. Provider listing
+uses local presence observations rather than running secret commands; everyday
+execution performs full credential resolution for its eligible cloud backends.
 
-Evidence bundles with an installed local engine and verified model:
+## Hints, timing and segmentation
 
 ```bash
-ai-transcribe provide /path/to/audio.webm --bundle-dir /path/to/evidence \
-  --engine faster-whisper --model large-v3 --info-json /path/to/audio.info.json \
-  --offline --json
-ai-transcribe jobs status JOB_ID --json
-ai-transcribe provider list --json
+ai-transcribe /path/to/recording.webm --model gpt-transcribe \
+  --prompt 'Example support conversation' --keyword TERM --language en --language pt
+ai-transcribe /path/to/recording.webm --language pt --timestamps word
+ai-transcribe /path/to/recording.webm --model whisper-1 --timestamps segment
 ```
 
-The result envelope contains handles, digests and counts. Rich transcripts,
-retained audio, coverage and the consumer summary live in the bundle. See the
-[provider library contract](evidence-provider.md) for receipts, cost policy,
-partial results and library operations.
+Presets filter candidates by capabilities. Explicit models and extra routes
+refuse unsupported `--prompt`, `--keyword`, `--language`, `--timestamps` or
+`--diarize` with `invalid-request` before acquisition. GPT Transcribe accepts
+literal keywords and multiple language hints; OpenRouter accepts one language
+hint and has no verified prompt/keyword contract. The local worker accepts one
+language hint and has no prompt, keyword or diarization capability.
 
-Default run. This uses `--preset balanced` and chunk-level timestamps. With
-`--backend auto`, provider choice depends on configured credentials and the
-preset's candidate order:
+`--timestamps chunk` accepts the route's available timing, including native
+local word times. `segment` and `word` require declared native timing and select
+capable local routes or OpenAI Whisper. They do not align text from another
+route. Rich projections retain the timing actually returned; responses without
+native intervals remain explicitly chunk-only. `--diarize` selects a declared
+speaker-capable route, subject to price verification; an unverifiable price is
+a refusal. It cannot be combined with word timing.
+
+The fixed segmenter selects the full recording in 60-second regions, marking
+them `unclassified` because it makes no speech claim. `--chunk-seconds` sets
+that region width, with a two-second minimum. Short tails merge with the previous
+region. Each plan pads selected cores by one second, clipped to the reference
+samples. Upload caps may subdivide a core into recorded child intervals; they
+do not redefine the base plan. A failed detector's `unknown` classification is
+separate from intentional `unclassified` regions. Coverage records identify
+failed, unattempted, empty and unselected regions without deleting yielded text.
+
+## Compare readings
 
 ```bash
-ai-transcribe 'https://www.youtube.com/watch?v=VIDEO_ID'
+ai-transcribe /path/to/recording.webm --also openai:gpt-transcribe \
+  --also openrouter:microsoft/mai-transcribe-2
 ```
 
-Recommended direct choices:
+All passes in the job share acquired audio, reference samples, segmentation and
+base chunk plan. Extra routes do not create independent jobs. Each route gets
+Markdown and segment JSONL with conversion descriptors. `transcript.diff.md`
+lists divergent spans, nearby reference words and normalized word-agreement
+rates against the primary projection. Its descriptor identifies every compared
+projection and maps displayed readings to their utterances. Separate jobs are
+not compared automatically.
 
-```bash
-# Final/high-accuracy transcript.
-ai-transcribe --backend openai --preset best URL
-
-# Everyday quality/speed.
-ai-transcribe --backend openai --preset balanced URL
-
-# Domain vocabulary, code-switching, or prompt-guided formatting.
-ai-transcribe --backend openai --preset best \
-  --prompt 'Customer-support call about account AC-42.' \
-  --keyword AC-42 --keyword 'premium plan' \
-  --language en --language fr URL
-
-# Cheap bulk context.
-ai-transcribe --backend openrouter --preset cheap URL
-
-# OpenRouter-only quality baseline.
-ai-transcribe --backend openrouter --preset best URL
-```
-
-Cheaper or faster preset shortcuts:
-
-```bash
-ai-transcribe --preset cheap URL
-ai-transcribe --preset fast URL
-```
-
-The `fast` preset should be treated as environment-sensitive rather than
-automatically best for throughput. In current benchmark data, the cheap
-OpenRouter route was slightly faster, cheaper, and cleaner than the fast route.
-
-## Context Hints
-
-`--prompt` is recording context or transcription-formatting guidance, not an
-instruction to rewrite the speaker. It selects only candidates with a verified
-prompt contract. `--keyword` is repeatable and uses GPT Transcribe's documented
-literal-term biasing. `--language` is repeatable; multiple values select GPT
-Transcribe's `languages[]` API field. A single language hint can use the
-OpenRouter routes, but their provider-specific context behavior is not assumed.
-
-An explicit `--model` is plain-transcription-only unless it is in the built-in
-roster. This prevents an unknown model from silently accepting then ignoring
-advanced context fields.
-
-Local media and yt-dlp sidecars:
-
-```bash
-ai-transcribe '/path/to/video.m4a'
-ai-transcribe '/path/to/video.info.json'
-ai-transcribe --info-json '/path/to/video.info.json' '/path/to/video.m4a'
-```
-
-## Matching a Model to the Material
-
-```bash
-ai-transcribe --preset best --for technical URL
-ai-transcribe --preset best --for verbatim URL
-```
-
-`technical` favors proper nouns, product names, and acronym casing; `verbatim`
-favors keeping hesitations; `readable` favors clean sentences and normalized
-disfluencies. `--list-presets` shows each model's leanings and the dated
-observation behind them.
-
-These are field observations, not benchmark results, so `--for` reorders a
-preset's candidates and never excludes one. It has no effect on `--model`.
-
-When the choice matters, transcribe both and read `transcript.diff.md`:
-
-```bash
-ai-transcribe --preset best --for technical \
-  --also openrouter:microsoft/mai-transcribe-1.5 URL
-```
-
-## Timestamp Modes
-
-Chunk timestamps are cheapest because they require one STT pass:
-
-```bash
-ai-transcribe --timestamps chunk URL
-```
-
-Segment timestamps are the best default for LLM context with citations. The CLI
-runs the selected accuracy model, then adds a Whisper timestamp pass, then
-deterministically aligns the accurate text to the timed transcript:
-
-```bash
-ai-transcribe --timestamps segment URL
-```
-
-Word timestamps are heavier and should be reserved for precise quote or clip
-alignment:
-
-```bash
-ai-transcribe --timestamps word URL
-```
-
-For important material where quality is worth the extra cost:
-
-```bash
-ai-transcribe --backend openai --preset best --timestamps segment URL
-```
-
-## Chunk Length Notes
-
-The default chunk size is 20 minutes. That is efficient for many providers, but
-it can be too large for the legacy OpenAI `gpt-4o-transcribe` model on dense
-speech. Benchmark runs showed that model returning successful responses that
-hit exactly `2048` output tokens for a chunk, leaving the transcript truncated
-even though the command exited successfully. `--backend openai --preset best`
-now selects `gpt-transcribe`, so this warning applies only when the older model
-is selected explicitly or reached as a fallback.
-
-Chunk preparation starts with the first selected accuracy route. An
-OpenRouter-first run therefore preserves size-capped Opus/Ogg for MAI; a later
-OpenAI fallback or Whisper timestamp pass gets a cached AAC/M4A adaptation of
-the same chunk. MAI's opaque media rejection can arrive as HTTP 400 or 422, so
-both statuses get one bounded Opus/Ogg recovery retry for MAI models only. The
-recovery is observed behavior, not a published MAI capability.
-
-Incomplete runs retain `.retry-media` under the output directory: downloaded
-audio for URL inputs, plus canonical chunks and route adaptations for every
-input. Re-running the same command reuses valid media. The manifest records the
-source, policy, and chunk inventory hashes, so changed, missing, or truncated
-chunks rebuild instead of silently omitting audio. Identical concurrent commands
-serialize per output directory, so a second process reuses the first completed
-bundle instead of reading in-progress chunks or paying for a duplicate pass. The
-cache is deleted after successful output unless `--keep-temp-media` is set;
-`--force` discards it before a new attempt.
-
-Use `usage.json` as a sanity check. If a `gpt-4o-transcribe` run shows a chunk
-with `"output_tokens": 2048`, treat that transcript as suspect and rerun with a
-shorter `--chunk-seconds` value.
-
-## Output Files
-
-Each run writes an output directory under:
+## Evidence and output layout
 
 ```text
-~/.local/share/ai-transcribe/<domain>/<uploader> __ <date> __ <title> [<id>]/
+$XDG_DATA_HOME/ai-transcribe/<domain>/<uploader> __ <date> __ <title> [<id>]/
+  current.json
+  exports.json
+  transcript.md                    # primary projection
+  transcript-<model>.md             # per-route projection
+  transcript.diff.md               # two or more projections
+  segments.jsonl
+  segments-<model>.jsonl
+  *.conversion.json
+  meta.json
+  usage.json
+  runs/run-<id>/
+    run.json                       # job handle and request fingerprint
+    evidence/
+      manifest.json
+      files/sha256-<digest>.<ext>
+      records/<id>.json
+      projections/<id>.jsonl
+    exports/render-<id>/            # retained conversion outputs and descriptors
 ```
 
-Important files:
+`XDG_DATA_HOME` defaults to `~/.local/share`; `--output-dir` changes the output
+root. `current.json` names the latest submitted job, while `exports.json` names
+the bundle behind the visible exports. A job that fails before projection can
+leave earlier visible exports in place. Evidence manifests publish last and
+are verified before rendering. The job store lives under
+`$XDG_STATE_HOME/ai-transcribe/jobs/`, with `~/.local/state` as the state default.
 
-- `transcript.bundle.json`: canonical machine-readable source of truth.
-- `transcript.md`: default human and LLM context file.
-- `transcript-<model>.md`: one render per model transcribed for this source.
-- `transcript.diff.md`: where the models disagree; only with two or more.
-- `segments.jsonl`: structured timestamp blocks for scripts and retrieval.
-- `segments-<model>.jsonl`: the same blocks per model transcribed.
-- `usage.json`: provider/model/cost summary.
-- `meta.json`: source metadata snapshot.
+Native Opus bytes are retained verbatim. Other inputs produce a recorded Opus
+transcode at 64 kbps, whose bytes are decoded to reference PCM for every pass.
+Original source digests and tool arguments remain recorded. Original bytes of
+transcoded inputs and reference PCM are disposable; `--keep-temp-media` retains
+both. Native Opus stays retained regardless of that flag.
+HTTP payloads, raw responses and cloud audio adaptations remain evidence.
+`meta.json` derives from retained source metadata; `usage.json` identifies the
+job, primary route, pass projections and total estimated/reported charges.
+Absent provider billing stays null. Task cost uses provider reports when complete,
+otherwise the conservative estimate, and prints zero for a reused job.
 
-The bundle stores pass history, raw provider responses, usage, timestamp tracks,
-and alignment data. It does not embed human-readable views; those are derived
-files and can be regenerated.
-
-`usage.json` describes the canonical model, which is the one the most recent run
-selected. `transcript.md` and `segments.jsonl` are byte copies of that model's
-per-model files.
-
-## Multiple Models Over One Source
-
-Transcribe several models in one run with `--also`, which reuses the same
-canonical chunks so the passes stay comparable and the audio is fetched once:
+## Reuse and re-render
 
 ```bash
-ai-transcribe --backend openai --preset best \
-  --also openrouter:microsoft/mai-transcribe-2 URL
+ai-transcribe /path/to/recording.webm
+ai-transcribe /path/to/recording.webm --force
+ai-transcribe --render-only /path/to/output-directory
+ai-transcribe --render-only /path/to/evidence/manifest.json
 ```
 
-Read `transcript.diff.md` for the spans where the models disagree, rather than
-diffing the full renders yourself.
+A request matching the current job reuses its result without inference. Local
+media and sidecar byte digests participate in the match. Failed or indeterminate
+jobs are observed, never automatically resent; `--force` submits a separate job.
+Changing request options also creates a separate job. Prior bundles and exports
+are retained. Concurrent identical commands serialize at the output directory.
+URL identity lookup can contact yt-dlp even when a job is reused.
 
-A second model in a later run also adds a pass rather than replacing the first:
+`--render-only` selects no route, resolves no credential and contacts no provider.
+It accepts a per-video directory, an evidence directory or `manifest.json`.
+A standalone bundle exports beside itself under `rendered/`; an everyday bundle
+exports into its per-video directory. Every rendering retains its own export
+snapshot. Current derived files can be rebuilt, and stale per-route views are
+removed using the export inventory. Back up the evidence directories and job
+store for results and receipts; the visible Markdown alone omits evidence.
 
-```bash
-ai-transcribe --preset best URL
-ai-transcribe --backend openai --preset best URL
-```
-
-An `--also` model that cannot honor an active `--prompt`, `--keyword`,
-`--language`, or `--diarize` is an error naming the model and the flag. The
-roster declares only verified request capabilities, so the CLI never returns a
-transcript that silently ignored a hint.
-
-Rerunning a model that is already recorded costs nothing and calls no provider;
-it re-renders from the bundle and reports `Task cost: $0`. Use `--force` to
-discard the recorded passes and transcribe again.
-
-Chunk boundaries follow the first selected route's media policy, so models
-transcribed in separate runs may split the same audio differently. Prefer
-`--also` when comparability matters; across separate runs, pass an explicit
-`--chunk-seconds` to each and `--keep-temp-media` on the first.
-
-## Re-rendering Without Transcribing
-
-```bash
-ai-transcribe --render-only ~/.local/share/ai-transcribe/DOMAIN/DIRECTORY
-ai-transcribe --render-only /path/to/transcript.bundle.json
-```
-
-Rebuilds every derived file from the bundle with no route selection, no
-credential lookup, and no provider call. Use it to restore deleted Markdown or
-to pick up render changes from a new version of this CLI.
-
-## LLM Ingest
-
-Default: give the agent `transcript.md`.
-
-Use `segments.jsonl` when the agent or a retrieval script needs structured
-timestamp chunks.
-
-Use `transcript.bundle.json` only when the consumer needs provenance, raw
-provider responses, usage, or alignment internals. It is intentionally too noisy
-for normal prompt context.
-
-Recommended ingestion patterns:
-
-```text
-Summarization, Q&A, notes:
-  transcript.md from --backend openai --preset balanced
-  or --backend openai --preset best
-
-Timestamped citations or retrieval:
-  transcript.md + segments.jsonl
-
-Audit, rerendering, debugging, or future passes:
-  transcript.bundle.json
-```
-
-The bundle should be treated as the canonical state file. Human-readable files
-are disposable derived artifacts. In timestamp modes, context hints are used by
-the accuracy pass only; the Whisper timing pass stays context-free so it uses
-only fields supported by that specialized route.
+The everyday command uses provider exits: 0 complete, 1 failed, 2 invalid,
+3 partial, 4 unavailable and 130 interrupted. Typed refusals identify recovery;
+partial evidence and successful empty transcripts remain explicit.

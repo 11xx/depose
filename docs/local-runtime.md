@@ -1,8 +1,8 @@
 # Owned local transcription assets
 
 The local subsystem owns its Python environment, engine libraries, worker code
-and model files. Asset management is separate from the cloud transcription
-command and its presets. Status, verification and preflight require no network
+and model files. Asset management is explicit; provider jobs and everyday transcription only
+consume verified assets. Status, verification and preflight require no network
 and do not import an engine or load a model.
 
 `ai_transcribe.provider.provider_list` uses those observations for local route
@@ -145,7 +145,7 @@ The cache is removed when the subprocess exits. Output paths must not exist;
 each attempt owns a separate JSONL file.
 An optional `log_path` captures worker stdout and stderr in a fresh file. The
 provider retains this log separately from native output and keeps command stdout
-reserved for its JSON result envelope.
+reserved for the result envelope or everyday transcript path.
 The provider's explicit local selection accepts `--profile cuda|cpu` and
 `--compute-type float16|int8_float16|int8`. CUDA uses FLOAT16 by default, with
 INT8_FLOAT16 as a lower-memory recovery option; CPU uses INT8. Effective requests

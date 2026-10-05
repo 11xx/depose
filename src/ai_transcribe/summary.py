@@ -91,9 +91,14 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
     if not source["references"]:
         source["references"] = _references(outcome_ref)
     media = None
+    media_ref = acquired.source if acquired else None
+    if acquired and media_ref is None:
+        artifact = next((item for item in writer.manifest.files if item.sha256 == acquired.facts.content.sha256
+                         and item.bytes == acquired.facts.content.bytes), None)
+        media_ref = Reference(artifact.path) if artifact else None
     bitrate = _observed_bitrate(writer, acquired) if acquired else None
     if acquired:
-        media = {**(_file(writer, acquired.source) or {"file": None, "sha256": str(acquired.facts.content.sha256)}),
+        media = {**(_file(writer, media_ref) or {"file": None, "sha256": str(acquired.facts.content.sha256)}),
                  "bytes": acquired.facts.content.bytes, "codec": acquired.facts.codec,
                  "bitrate_kbps": bitrate,
                  "duration_ms": round(acquired.facts.duration * 1000)}
@@ -103,7 +108,7 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
     acquisition_group.update(info_json=_file(writer, acquired.info_json) if acquired else None,
                              media=media, references=_references(
                                  *(Reference(item["path"]) for item in source["references"]),
-                                 acquired.source if acquired else None,
+                                 media_ref,
                                  acquired.facts.probe_output if acquired else None))
     retained = {"file": None, "sha256": None, "bytes": None, "codec": None, "bitrate_kbps": None,
                 "derivation": None, "derived_from_sha256": None, "references": _references(outcome_ref)}
@@ -115,7 +120,7 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
                         else bitrate, derivation="transcode" if derived else "native",
                         derived_from_sha256=str(acquired.facts.content.sha256) if derived else None,
                         references=_references(prepared.retained_record, prepared.retained_audio,
-                                               acquired.record, acquired.source, acquired.facts.probe_output))
+                                               acquired.record, media_ref, acquired.facts.probe_output))
     inference = {key: None for key in ("engine", "engine_version", "model", "model_repo", "model_revision",
                  "model_manifest_digest", "device", "compute_type", "decoding", "language", "route_kind",
                  "fallback_reason", "estimated_cost_usd", "actual_cost_usd", "started_at", "finished_at")}

@@ -241,13 +241,18 @@ def existing_skip_reason(run_dir: Path, output_dir: Path, force: bool) -> str | 
             result = {}
         if result.get("returncode") == 0:
             return "success marker exists"
-    if next(output_dir.rglob("transcript.bundle.json"), None):
-        return "bundle exists"
+    for current in output_dir.rglob("current.json"):
+        entry = read_json_safely(current)
+        relative = Path(entry.get("bundle", ""))
+        if not relative.is_absolute() and ".." not in relative.parts and relative.parts[:1] == ("runs",):
+            manifest = read_json_safely(current.parent / relative / "manifest.json")
+            if manifest.get("status", {}).get("processing") == "succeeded":
+                return "successful provider bundle exists"
     return None
 
 
 def pass_count(variant: dict[str, Any]) -> int:
-    return 1 if variant.get("timestamps") == "chunk" else 2
+    return 1
 
 
 def run_item(item: PlanItem, *, force: bool) -> dict[str, Any]:
@@ -284,7 +289,12 @@ def run_item(item: PlanItem, *, force: bool) -> dict[str, Any]:
 
     transcript_path = transcript_from_stdout(completed.stdout)
     usage = read_json_safely(transcript_path.parent / "usage.json") if transcript_path else None
-    bundle_path = transcript_path.parent / "transcript.bundle.json" if transcript_path else None
+    bundle_path = None
+    if transcript_path:
+        entry = read_json_safely(transcript_path.parent / "current.json")
+        relative = Path(entry.get("bundle", ""))
+        if not relative.is_absolute() and ".." not in relative.parts and relative.parts[:1] == ("runs",):
+            bundle_path = transcript_path.parent / relative / "manifest.json"
     result = {
         "video_id": item.video_id,
         "variant_id": item.variant_id,

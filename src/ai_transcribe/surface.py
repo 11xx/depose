@@ -54,6 +54,7 @@ class ProvideRequest(Wire):
     diarization: bool = False
     region_seconds: float = 60.0
     retain_pcm: bool = False
+    retain_source: bool = False
     cookies_from_browser: str | None = None
 
     def to_dict(self):
@@ -61,7 +62,7 @@ class ProvideRequest(Wire):
         defaults = {"profile": None, "compute_type": None, "backend": "auto", "also": [],
                     "sort": "preset", "use_case": None, "timing": "any", "languages": [],
                     "prompt": None, "keywords": [], "diarization": False, "region_seconds": 60.0,
-                    "retain_pcm": False, "cookies_from_browser": None}
+                    "retain_pcm": False, "retain_source": False, "cookies_from_browser": None}
         for key, default in defaults.items():
             if value[key] == default:
                 del value[key]
@@ -136,7 +137,7 @@ def _validate_hints(request, engine, model):
     unsupported = [flag for flag, enabled, supported in (
         ("--prompt", bool(request.prompt), capabilities is not None and capabilities.prompt),
         ("--keyword", bool(request.keywords), capabilities is not None and capabilities.keywords),
-        ("--language", bool(request.languages), len(request.languages) <= (capabilities.language_hints or len(request.languages))
+        ("--language", bool(request.languages), (capabilities.language_hints is None or len(request.languages) <= capabilities.language_hints)
          if capabilities is not None else len(request.languages) <= 1),
         ("--diarize", request.diarization, capabilities is not None and capabilities.diarization),
         ("--timestamps", request.timing != "any", engine == "faster-whisper" or capabilities is not None
@@ -309,7 +310,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     try:
         if urlparse(request.source).scheme in ("http", "https"):
             acquired = acquire_url(request.source, writer, work_directory=work, runner=runner,
-                                   cookies_from_browser=request.cookies_from_browser)
+                                   cookies_from_browser=request.cookies_from_browser, retain_source=request.retain_source)
         else:
             provenance = None
             if request.info_json:
@@ -317,7 +318,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 info = json_object(info_bytes, "info_json")
                 format_id = info.get("format_id")
                 provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
-            acquired = acquire_local(Path(request.source), writer, provenance=provenance, retain_source=True, runner=runner)
+            acquired = acquire_local(Path(request.source), writer, provenance=provenance, retain_source=request.retain_source, runner=runner)
         acquisition_record = EvidenceRecord.from_bytes((writer.directory / acquired.record.path).read_bytes())
         tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()
         acquisition_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
@@ -434,6 +435,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             if projection is None:
                 projection = project(pending_rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
                                      references=tuple(dict.fromkeys((*references, planned.record, segmentation.record))))
+                projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
+                    "source_plan_id": str(shared_planned.plan.id), "route": selection.route}))
                 projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
             if projection.header.options.get("route"):
                 completed_routes.add(projection.header.options["route"])
@@ -455,6 +458,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 status = replace(status, processing=Processing.CANCELLED if final_status.processing is Processing.CANCELLED
                                  else status.processing if status.processing is not Processing.SUCCEEDED else Processing.FAILED,
                                  result_kind=ResultKind.PARTIAL)
+            else:
+                status = replace(status, result_kind=ResultKind.NONEMPTY if any(
+                    p["status"]["result_kind"] == "nonempty" for p in passes) else ResultKind.SUCCESSFUL_EMPTY)
             passes_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
                 {"primary_projection_id": str(projection.header.id) if projection else None}, status,
                 tuple(dict.fromkeys(r for p in passes for r in (Reference.from_dict(ref) for ref in p["references"]))),

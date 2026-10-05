@@ -258,7 +258,7 @@ def test_preflight_checks_tokenizer_even_if_manifest_inventory_omits_it(paths):
 
 def test_asset_cli_dispatch_leaves_transcription_path_unused(paths, monkeypatch, capsys):
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
-    monkeypatch.setattr("ai_transcribe.cli._run", lambda args: pytest.fail("transcription dispatched"))
+    monkeypatch.setattr("ai_transcribe.cli.run_everyday", lambda args: pytest.fail("transcription dispatched"))
     assert main(["local", "status"]) == 0
     assert json.loads(capsys.readouterr().out) == {"models": [], "runtimes": []}
     assert main(["models", "verify", "example-model"]) == 1
