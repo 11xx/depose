@@ -69,3 +69,34 @@ def test_explicit_info_json_selects_its_own_media_for_sidecar_input(tmp_path):
     media.write_bytes(b"second")
     source, info, metadata = inspect_source(str(supplied), selected, forbidden)
     assert source == str(media) and info == str(selected) and metadata["id"] == "SECOND"
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.youtube.com/watch?v=VIDEO_ID&t=12",
+    "https://youtu.be/VIDEO_ID?si=EXAMPLE",
+    "https://m.youtube.com/watch?v=VIDEO_ID",
+    "https://www.youtube.com/shorts/VIDEO_ID",
+    "https://www.youtube.com/live/VIDEO_ID",
+    "https://www.youtube.com/embed/VIDEO_ID",
+])
+def test_youtube_source_id_requires_no_downloader(url):
+    from ai_transcribe.inputs import offline_source_id
+    assert offline_source_id(url) == "VIDEO_ID"
+
+
+def test_unknown_url_identity_uses_retained_observations():
+    from ai_transcribe.inputs import offline_source_id
+    assert offline_source_id("https://example.invalid/player?clip=EXAMPLE") is None
+
+
+def test_local_source_id_survives_deleted_media(tmp_path):
+    from ai_transcribe.inputs import offline_source_id
+    media = tmp_path / "recording.webm"
+    media.write_bytes(b"example")
+    info = media.with_suffix(".info.json")
+    info.write_text('{"id":"VIDEO_ID"}')
+    media.unlink()
+    assert offline_source_id(str(media)) == offline_source_id(str(info)) == "VIDEO_ID"
+    info.unlink()
+    identifier = offline_source_id(str(media))
+    assert len(identifier) == 12 and identifier == offline_source_id(media.as_uri())

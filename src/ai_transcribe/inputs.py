@@ -6,7 +6,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .stage_tools import invalid, json_object, run
 
@@ -46,6 +46,36 @@ def inspect_source(source, info_json, runner, *, cookies_from_browser=None):
     metadata.setdefault("local_media_path", str(path))
     metadata.setdefault("timestamp", path.stat().st_mtime)
     return str(path), str(info) if info else None, metadata
+
+
+
+def offline_source_id(source, info_json=None):
+    """Read a source identity without acquiring or probing media."""
+    parsed = urlparse(source)
+    if parsed.scheme in ("http", "https"):
+        host = (parsed.hostname or "").removeprefix("www.")
+        parts = unquote(parsed.path).strip("/").split("/")
+        identifier = None
+        if host == "youtu.be" and len(parts) == 1:
+            identifier = parts[0]
+        elif host == "youtube.com" or host.endswith(".youtube.com"):
+            if parts == ["watch"]:
+                values = parse_qs(parsed.query).get("v", ())
+                identifier = values[0] if len(values) == 1 else None
+            elif len(parts) == 2 and parts[0] in ("shorts", "live", "embed", "v"):
+                identifier = parts[1]
+        return _safe_name(identifier, limit=45) if identifier else None
+    path = Path(unquote(parsed.path) if parsed.scheme == "file" else source).expanduser().absolute()
+    info = Path(info_json).expanduser() if info_json else (
+        path if path.name.endswith(".info.json") else path.with_suffix(".info.json"))
+    if info_json or info.is_file():
+        metadata = json_object(info.read_bytes(), "info_json")
+        if metadata.get("id"):
+            return _safe_name(str(metadata["id"]), limit=45)
+    if path.name.endswith(".info.json"):
+        _, _, metadata = inspect_source(source, info_json, None)
+        return _safe_name(str(metadata["id"]), limit=45)
+    return _hash_url(str(path.resolve()))
 
 
 def output_directory(base_dir: Path, metadata: dict[str, Any]) -> Path:

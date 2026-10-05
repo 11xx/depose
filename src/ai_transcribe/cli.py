@@ -43,7 +43,7 @@ def _parse_args(argv):
     parser.add_argument("--compute-type", choices=("float16", "int8_float16", "int8"))
     parser.add_argument("--force", action="store_true", help="Start a separate job and retain prior evidence and exports")
     parser.add_argument("--keep-temp-media", action="store_true", help="Retain original source and reference PCM alongside the evidence")
-    parser.add_argument("--render-only", action="store_true", help="Export the recorded provider bundle without inference")
+    parser.add_argument("--render-only", action="store_true", help="Export an existing source, directory or bundle without network or inference")
     parser.add_argument("--check-auth", action="store_true")
     parser.add_argument("--list-presets", action="store_true")
     args = parser.parse_args(argv)

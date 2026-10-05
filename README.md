@@ -45,7 +45,7 @@ with its manifest. CPU runtimes are available through `--profile cpu`. See
 ```bash
 ai-transcribe 'https://example.invalid/watch/VIDEO_ID'
 ai-transcribe /path/to/audio.webm --language en --also openai:gpt-transcribe
-ai-transcribe --render-only /path/to/output-directory
+ai-transcribe 'https://example.invalid/watch/VIDEO_ID' --render-only
 ```
 
 Outputs live under
@@ -53,8 +53,8 @@ Outputs live under
 with `~/.local/share` as the XDG default. V1 directories remain under
 `$XDG_DATA_HOME/ai-transcribe/<domain>/` and are left untouched.
 An explicit `--output-dir` selects the root beneath which domain directories live.
-The command prints `transcript.md` and
-the task cost. Extra routes share one segmentation and base chunk plan; their
+The command prints `transcript.md` and the task cost. Extra routes share one
+segmentation and base chunk plan; their
 readings appear in per-route files and `transcript.diff.md`. Repeated identical
 requests reuse a job. `--force` creates a separate job and keeps prior evidence
 and exports. [Everyday usage](docs/usage-examples.md) covers selection, credentials,

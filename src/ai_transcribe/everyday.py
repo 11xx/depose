@@ -5,19 +5,21 @@ import fcntl
 import json
 import os
 import re
+import stat
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
+from urllib.parse import urlparse
 
 from . import _durability as disk
 from .auth import try_resolve_api_key
 from .convert import convert, descriptor_path
 from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, Problem, Processing,
-                     ProviderFailure, Sha256, json_bytes)
-from .evidence import _verify
-from .inputs import inspect_source, output_directory
+                     ProviderFailure, Recovery, Sha256, json_bytes)
+from .evidence import _artifact_path, _verify
+from .inputs import _safe_name, inspect_source, offline_source_id, output_directory
 from .jobs import JobStore
 from .local.launch import launch_worker
 from .provider import ProviderPolicy, job_result, run as run_job, submit
@@ -133,6 +135,9 @@ def _artifact_bytes(bundle, manifest, path):
                      if item.path == path), None)
     if artifact is None:
         raise invalid("bundle", "Consumer file must name an inventoried artifact")
+    folder = path.split("/", 1)[0]
+    if folder not in ("files", "records", "projections") or not _artifact_path(path, folder):
+        raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Consumer artifact path is not contained", field=path))
     parent = disk.open_directory(bundle / Path(path).parent)
     try:
         body = disk.read_regular(parent, Path(path).name)
@@ -260,14 +265,108 @@ def _cost(records, *, reused):
     print(f"Task cost: {amount} ({detail})", file=sys.stderr)
 
 
-def render_only(source):
+def _transcript_directories(output_dir):
+    try:
+        root = disk.open_directory(output_dir)
+    except FileNotFoundError:
+        return ()
+    directories = []
+    try:
+        for domain in os.listdir(root):
+            try:
+                folder = os.open(domain, disk._DIRECTORY_FLAGS, dir_fd=root)
+            except OSError:
+                continue
+            try:
+                for name in os.listdir(folder):
+                    if " [" not in name or not name.endswith("]"):
+                        continue
+                    try:
+                        child = os.open(name, disk._DIRECTORY_FLAGS, dir_fd=folder)
+                    except OSError:
+                        continue
+                    try:
+                        try:
+                            mode = os.stat(CURRENT, dir_fd=child, follow_symlinks=False).st_mode
+                            if stat.S_ISREG(mode):
+                                directories.append(output_dir / domain / name)
+                        except FileNotFoundError:
+                            pass
+                    finally:
+                        os.close(child)
+            finally:
+                os.close(folder)
+        return tuple(sorted(directories))
+    finally:
+        os.close(root)
+
+
+def _recorded_source_id(directory, source):
+    entry = _current(directory)
+    if entry is None:
+        return None
+    bundle = _bundle_path(directory, entry)
+    root = disk.open_directory(bundle)
+    try:
+        body = disk.read_regular(root, "manifest.json")
+        manifest = EvidenceManifest.from_bytes(body)
+        records = [EvidenceRecord.from_bytes(_artifact_bytes(bundle, manifest, item.path)) for item in manifest.records]
+        if disk.read_regular(root, "manifest.json") != body:
+            raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Bundle changed during source lookup", field="manifest.json"))
+    finally:
+        os.close(root)
+    summary = next((r.data for r in records if r.kind == "transcription-summary"), None)
+    if summary is None:
+        return None
+    identity = summary["source"]
+    urls = {identity.get("url")}
+    for record in records:
+        if record.kind == "provider-acquisition":
+            urls.add(record.data.get("url"))
+    if source not in urls or identity.get("video_id") is None:
+        return None
+    return _safe_name(str(identity["video_id"]), limit=45)
+
+
+def _resolve_render_source(source, output_dir, info_json):
+    output_dir = Path(output_dir).expanduser().absolute()
+    directories = _transcript_directories(output_dir)
+    identifier = offline_source_id(source, info_json)
+    identifiers = {identifier} if identifier is not None else set()
+    if identifier is None:
+        for directory in directories:
+            try:
+                observed = _recorded_source_id(directory, source)
+            except OSError:
+                continue
+            if observed is not None:
+                identifiers.add(observed)
+    matches = tuple(directory for directory in directories
+                    if any(directory.name.endswith(f" [{value}]") for value in identifiers))
+    if len(matches) == 1:
+        return matches[0]
+    candidates = [str(directory) for directory in matches]
+    available = [str(directory) for directory in directories]
+    message = "Source matches multiple transcript directories" if matches else "No transcript directory matches the source offline"
+    detail = "; ".join(candidates) if candidates else "none"
+    if not candidates and available:
+        detail += ". Available directories: " + "; ".join(available)
+    raise ProviderFailure(Problem(ErrorCode.INVALID_REQUEST, f"{message}. Candidates: {detail}", "source",
+        (Recovery("render-only", {"output_dir": str(output_dir), "source_ids": sorted(identifiers),
+                                  "candidates": candidates, "available": available}),)))
+
+
+def render_only(source, *, output_dir, info_json=None):
     if not source:
-        raise invalid("source", "--render-only requires an output directory or evidence bundle")
+        raise invalid("source", "--render-only requires a source, output directory or evidence bundle")
+    is_url = urlparse(source).scheme in ("http", "https")
     target = Path(source).expanduser().absolute()
-    if target.name == "transcript.bundle.json":
+    if not is_url and target.name == "transcript.bundle.json":
         raise invalid("bundle", "Rendering requires ai-transcribe-evidence/1")
-    if target.name == "manifest.json":
+    if not is_url and target.name == "manifest.json":
         target = target.parent
+    elif is_url or not target.is_dir():
+        target = _resolve_render_source(source, output_dir, info_json)
     if (target / "manifest.json").is_file():
         bundle = target
         directory = target.parents[2] if (target.parent / "run.json").is_file() and target.parents[1].name == "runs" else target.parent / "rendered"
@@ -276,8 +375,13 @@ def render_only(source):
         entry = _current(target)
         if entry is None:
             raise invalid("bundle", "Output directory has no provider job")
-        bundle, directory = _bundle_path(target, entry), target
+        bundle, directory = None, target
     with _lock(directory):
+        if bundle is None:
+            entry = _current(directory)
+            if entry is None:
+                raise invalid("bundle", "Output directory has no provider job")
+            bundle = _bundle_path(directory, entry)
         path = render(bundle, directory)
     if path is None:
         raise invalid("bundle", "Bundle has no transcript projection to render")
@@ -289,7 +393,7 @@ def render_only(source):
 def run(args, *, store=None, policy=None, runner=None, worker=None, http_transport=None):
     runner, worker = runner or subprocess_runner, worker or launch_worker
     if args.render_only:
-        return render_only(args.source)
+        return render_only(args.source, output_dir=args.output_dir, info_json=args.info_json)
     if not args.source:
         raise invalid("source", "URL or local media is required")
     _request(args, args.source, str(args.info_json) if args.info_json else None, "unused")

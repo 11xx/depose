@@ -323,6 +323,9 @@ def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command,
     assert path.parent == output_directory(data / "ai-transcribe" / "transcripts", metadata)
     assert tree(old_directory) == original
     assert len(calls["worker"]) == 1 and not calls["http"]
+    assert cli.main([request.source, "--render-only"]) == 0
+    assert transcript(capsys)[0] == path
+    assert tree(old_directory) == original and len(calls["worker"]) == 1
     assert cli.main(argv) == 0
     explicit_path, _ = transcript(capsys)
     assert explicit_path.parent == output_directory(Path(argv[-1]), metadata)
@@ -332,3 +335,132 @@ def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command,
 def test_default_root_uses_xdg_data_fallback(monkeypatch):
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     assert cli._parse_args([]).output_dir.expanduser() == Path.home() / ".local/share/ai-transcribe/transcripts"
+
+
+@pytest.mark.parametrize("source_form", ["media", "file-uri", "info-json", "explicit-info", "deleted-media"])
+def test_render_only_original_local_source_is_offline(command, tmp_path, capsys, monkeypatch, source_form):
+    import socket
+    import subprocess
+    argv, request, policy, _, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    assert cli.main(argv) == 0
+    path, _ = transcript(capsys)
+    expected = path.read_bytes()
+    source = request.source
+    options = []
+    if source_form == "file-uri":
+        source = Path(source).as_uri()
+    elif source_form == "info-json":
+        source = request.info_json
+    elif source_form == "explicit-info":
+        options = ["--info-json", request.info_json]
+    elif source_form == "deleted-media":
+        Path(source).unlink()
+    tools.argv.clear()
+    path.unlink()
+    def forbidden(*args, **kwargs):
+        pytest.fail("render-only reached an external operation")
+    monkeypatch.setattr(socket, "socket", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(everyday, "try_resolve_api_key", forbidden)
+    monkeypatch.setattr(everyday, "JobStore", forbidden)
+    assert cli.main([source, "--render-only", *argv[1:], *options]) == 0
+    rendered, stderr = transcript(capsys)
+    assert rendered == path and rendered.read_bytes() == expected
+    assert "Task cost: $0" in stderr
+    assert not tools.argv and len(calls["worker"]) == 1 and not calls["http"]
+
+
+def test_render_only_local_path_hash_is_independent_of_media_presence(command, tmp_path, capsys):
+    argv, _, policy, _, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    source = tmp_path / "without-sidecar.webm"
+    source.write_bytes(b"example")
+    assert cli.main([str(source), *argv[1:]]) == 0
+    path, _ = transcript(capsys)
+    source.unlink()
+    tools.argv.clear()
+    assert cli.main([str(source), "--render-only", *argv[1:]]) == 0
+    assert transcript(capsys)[0] == path
+    assert not tools.argv and len(calls["worker"]) == 1
+
+
+@pytest.mark.parametrize("source", ["https://www.youtube.com/watch?v=VIDEO_ID&t=10", "https://youtu.be/VIDEO_ID",
+                                      "https://www.youtube.com/shorts/VIDEO_ID", "https://example.invalid/player?clip=EXAMPLE"])
+def test_render_only_url_restores_files_without_network(command, capsys, monkeypatch, source):
+    import socket
+    import subprocess
+    argv, _, policy, store, _, _ = command
+    metadata = {"id":"VIDEO_ID", "title":"Example", "uploader":"Example channel", "upload_date":"20260102",
+                "webpage_url":"https://example.invalid/canonical/VIDEO_ID"}
+    original = "https://example.invalid/player?clip=EXAMPLE"
+    class URLTools(FakeTools):
+        def __call__(self, args):
+            result = super().__call__(args)
+            if args[0] == "yt-dlp" and "--dump-single-json" in args:
+                result.stdout = json.dumps({**metadata, "formats":self.formats}).encode()
+            return result
+    tools = URLTools(duration=1)
+    tools.actual_override = metadata
+    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=store, policy=policy, runner=tools,
+        worker=fake_worker, http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}')))
+    assert cli.main([original, *argv[1:]]) == 0
+    path, _ = transcript(capsys)
+    expected = path.read_bytes()
+    path.unlink()
+    tools.argv.clear()
+    def forbidden(*args, **kwargs):
+        pytest.fail("render-only reached the network, credentials or a subprocess")
+    monkeypatch.setattr(socket, "socket", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(everyday, "try_resolve_api_key", forbidden)
+    monkeypatch.setattr(everyday, "JobStore", forbidden)
+    assert cli.main([source, "--render-only", *argv[1:]]) == 0
+    rendered, stderr = transcript(capsys)
+    assert rendered == path and path.read_bytes() == expected and "Task cost: $0" in stderr
+    assert not tools.argv
+
+
+def test_render_only_source_reports_ambiguous_and_missing_candidates(command, tmp_path, capsys, monkeypatch):
+    import shutil
+    from ai_transcribe.domain import ErrorCode, ProviderFailure
+    argv, request, policy, _, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    assert cli.main(argv) == 0
+    path, _ = transcript(capsys)
+    root = Path(argv[-1])
+    duplicate = path.parent.with_name("Another title [example-video]")
+    shutil.copytree(path.parent, duplicate)
+    before = tree(root)
+    tools.argv.clear()
+    with pytest.raises(ProviderFailure) as failure:
+        everyday._resolve_render_source(request.source, root, None)
+    problem = failure.value.problem
+    assert problem.code is ErrorCode.INVALID_REQUEST
+    assert problem.recovery[0].operation == "render-only"
+    assert set(problem.recovery[0].arguments["candidates"]) == {str(path.parent), str(duplicate)}
+    assert cli.main([request.source, "--render-only", *argv[1:]]) == 2
+    stderr = capsys.readouterr().err
+    assert "invalid-request" in stderr and str(path.parent) in stderr and str(duplicate) in stderr
+    assert cli.main(["https://youtu.be/MISSING_ID", "--render-only", *argv[1:]]) == 2
+    stderr = capsys.readouterr().err
+    assert "Candidates: none" in stderr and str(path.parent) in stderr and str(duplicate) in stderr
+    assert tree(root) == before and not tools.argv and len(calls["worker"]) == 1
+
+
+def test_render_only_missing_root_creates_no_storage(command, tmp_path, capsys):
+    _, _, _, _, tools, calls = command
+    root = tmp_path / "missing-output"
+    assert cli.main(["https://youtu.be/MISSING_ID", "--render-only", "--output-dir", str(root)]) == 2
+    assert "invalid-request" in capsys.readouterr().err
+    assert not root.exists() and not tools.argv and not calls["worker"] and not calls["http"]
+
+
+def test_source_lookup_never_reads_uncontained_record_artifacts(tmp_path, monkeypatch):
+    from ai_transcribe.domain import Artifact, ErrorCode, EvidenceManifest, IdKind, OpaqueId, Producer, ProviderFailure, Status
+    manifest = EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), OpaqueId.mint(IdKind.JOB), Producer("example", "1"),
+                                Status(), records=(Artifact("records/../../outside.json", Sha256.of(b"example"), 7, "record"),))
+    monkeypatch.setattr(everyday.disk, "open_directory", lambda *args, **kwargs: pytest.fail("uncontained path was opened"))
+    with pytest.raises(ProviderFailure) as failure:
+        everyday._artifact_bytes(tmp_path, manifest, manifest.records[0].path)
+    assert failure.value.problem.code is ErrorCode.BUNDLE_INVALID

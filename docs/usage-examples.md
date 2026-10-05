@@ -188,6 +188,9 @@ otherwise the conservative estimate, and prints zero for a reused job.
 ```bash
 ai-transcribe /path/to/recording.webm
 ai-transcribe /path/to/recording.webm --force
+ai-transcribe 'https://example.invalid/watch/VIDEO_ID' --render-only
+ai-transcribe /path/to/recording.webm --render-only
+ai-transcribe /path/to/recording.info.json --render-only
 ai-transcribe --render-only /path/to/output-directory
 ai-transcribe --render-only /path/to/evidence/manifest.json
 ```
@@ -200,7 +203,15 @@ are retained. Concurrent identical commands serialize at the output directory.
 URL identity lookup can contact yt-dlp even when a job is reused.
 
 `--render-only` selects no route, resolves no credential and contacts no provider.
-It accepts a per-video directory, an evidence directory or `manifest.json`.
+It accepts the original URL, local media or info JSON, as well as a per-video
+directory, evidence directory or `manifest.json`. Source lookup reads local IDs
+and retained URL observations, then matches the directory's `[<id>]` suffix
+under the output root. It ignores changes to title and date. Missing or ambiguous
+matches produce `invalid-request` with candidate directories; select a directory
+explicitly when an ID has several matches. URL lookup runs no downloader or
+other subprocess. `--output-dir` selects the root to search, and `--info-json`
+supplies a local source's identity.
+
 A standalone bundle exports beside itself under `rendered/`; an everyday bundle
 exports into its per-video directory. Every rendering retains its own export
 snapshot. Current derived files can be rebuilt, and stale per-route views are
