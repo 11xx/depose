@@ -129,7 +129,8 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
         plan_ref = plan_pass(writer, "align", selected, planned, segmentation, prepared, consumed=(text_ref, *language_refs),
                              options={"languages": list(language), "window_languages": window_languages})
         consumed = (*consumed, plan_ref)
-        if any(c.input_end - c.input_start > COHERE_MAX_INPUT_SECONDS for c in planned.plan.chunks):
+        if any(round(c.input_end * prepared.sample_rate) - round(c.input_start * prepared.sample_rate)
+               > COHERE_MAX_INPUT_SECONDS * prepared.sample_rate for c in planned.plan.chunks):
             raise LocalError("alignment-failed", "Alignment windows exceed the admitted 35 second input limit",
                              "Transcribe with shorter windows before requesting alignment.")
         failure, inference, align_rows, state = infer_worker(

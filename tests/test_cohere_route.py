@@ -141,6 +141,22 @@ def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context
     assert admissions["qwen3-align"]["requirement"]["provenance"] == "estimated"
 
 
+def test_fractional_source_windows_at_exact_sample_cap_are_alignable(context, tmp_path, monkeypatch):
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu",
+                      languages=("pt",), timing="word", region_seconds=60.001)
+    calls = []
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121.25),
+                     worker=engine_worker(policy, tmp_path, monkeypatch, calls))
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == ["cohere-transcribe", "qwen3-align"]
+    plans = [r.data["plan"] for r in records(Path(request.bundle_dir)) if r.kind == "chunk-plan"]
+    assert any(c["input_end"] - c["input_start"] > 35 and
+               round(c["input_end"] * 16000) - round(c["input_start"] * 16000) == 560000
+               for plan in plans for c in plan["chunks"])
+
+
 def test_unset_language_records_unavailable_identification_without_loading_cohere(context, tmp_path):
     request, policy, store = context
     install(policy, tmp_path)

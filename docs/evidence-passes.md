@@ -119,7 +119,8 @@ decodes retained audio with the recorded preparation recipe and composes the
 recorded source offset. PCM digest, sample count, sample rate and source clock
 must equal the original preparation before a pass runs. Clock equality alone
 cannot authorize different samples. A mismatch is a typed refusal with no
-inference. Alignment admits windows of at most 35 seconds. Cloud text prepared for later
+inference. Alignment admits windows of at most 35 seconds, measured from the
+worker's rounded reference-sample bounds. Cloud text prepared for later
 alignment uses `--chunk-seconds 30` so padding fits that limit. Windows exceeding
 an aligner's admitted input limit are explicit
 unavailable outcomes; text is never divided by guessed character timestamps.
