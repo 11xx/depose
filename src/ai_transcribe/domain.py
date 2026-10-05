@@ -97,7 +97,7 @@ class Wire:
         try:
             value = json.loads(data, object_pairs_hook=_unique_object,
                                parse_constant=_invalid_constant)
-        except (ValueError, UnicodeError) as exc:
+        except (ValueError, UnicodeError, RecursionError) as exc:
             raise SchemaError("$", "invalid JSON") from exc
         return cls.from_dict(value)
 
@@ -116,8 +116,22 @@ def _invalid_constant(value):
 
 
 def json_bytes(value: Any) -> bytes:
+    _json_value(value)
     return (json.dumps(value, sort_keys=True, ensure_ascii=False,
                        separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+def _json_value(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("JSON object keys must be strings")
+            _json_value(item)
+    elif isinstance(value, list):
+        for item in value:
+            _json_value(item)
+    elif value is not None and type(value) not in (str, int, float, bool):
+        raise ValueError("value is not a JSON value")
 
 
 def _encode(value):
@@ -187,7 +201,7 @@ def _decode(annotation, value, path):
         return value
     except SchemaError:
         raise
-    except (ValueError, TypeError, OverflowError) as exc:
+    except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError) as exc:
         raise SchemaError(path, str(exc)) from exc
 
 
@@ -458,7 +472,6 @@ class TimingOrigin(str, Enum):
 
 
 class CoverageState(str, Enum):
-    TRANSCRIBED = "transcribed"
     NOT_SELECTED = "not-selected"
     TRANSCRIBED_EMPTY = "transcribed-empty"
     FAILED = "failed"

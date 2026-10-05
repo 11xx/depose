@@ -1,0 +1,358 @@
+"""Durable job receipts and explicit dispatch with conservative crash recovery."""
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from enum import Enum
+from pathlib import Path
+from typing import Any, Protocol
+
+from . import _durability as disk
+from .domain import (
+    ErrorCode, Fallback, IdKind, OpaqueId, Problem, Processing, ProviderFailure,
+    Receipt, Reference, SchemaError, Sha256, Status, Wire, json_bytes, require_kind,
+)
+
+
+class AttemptState(str, Enum):
+    INDETERMINATE = "indeterminate"
+    COMPLETED = "completed"
+    DENIED = "denied"
+
+
+@dataclass(frozen=True)
+class DispatchGrant(Wire):
+    attempt_id: OpaqueId
+    authority: str
+    token: str
+
+    def __post_init__(self):
+        require_kind(self.attempt_id, IdKind.ATTEMPT)
+        if not self.authority or not self.token:
+            raise ValueError("dispatch grant requires authority and token")
+
+
+@dataclass(frozen=True)
+class AttemptOutcome(Wire):
+    status: Status
+    handles: tuple[Reference, ...] = ()
+    problems: tuple[Problem, ...] = ()
+
+    def __post_init__(self):
+        if self.status.processing in (Processing.NOT_RUN, Processing.RUNNING):
+            raise ValueError("an outcome requires terminal processing state")
+
+
+@dataclass(frozen=True)
+class AttemptRecord(Wire):
+    id: OpaqueId
+    job_id: OpaqueId
+    route: str
+    request: dict[str, Any]
+    request_sha256: Sha256
+    state: AttemptState = AttemptState.INDETERMINATE
+    grant: DispatchGrant | None = None
+    outcome: AttemptOutcome | None = None
+    fallbacks: tuple[Fallback, ...] = ()
+
+    def __post_init__(self):
+        require_kind(self.id, IdKind.ATTEMPT)
+        require_kind(self.job_id, IdKind.JOB)
+        if self.grant is not None and self.grant.attempt_id != self.id:
+            raise ValueError("grant names a different attempt")
+        if (self.state is AttemptState.INDETERMINATE) != (self.outcome is None):
+            raise ValueError("attempt state and outcome disagree")
+        if not self.route or Sha256.of(json_bytes(self.request)) != self.request_sha256:
+            raise ValueError("attempt route or request digest is invalid")
+
+
+@dataclass(frozen=True)
+class Submission(Wire):
+    job_id: OpaqueId
+    receipt_id: OpaqueId
+    request: dict[str, Any]
+    request_sha256: Sha256
+
+    def __post_init__(self):
+        require_kind(self.job_id, IdKind.JOB)
+        require_kind(self.receipt_id, IdKind.RECEIPT)
+        if Sha256.of(json_bytes(self.request)) != self.request_sha256:
+            raise SchemaError("submission.request_sha256", "submission digest differs")
+
+
+@dataclass(frozen=True)
+class JobSnapshot(Wire):
+    submission: Submission
+    status: Status
+    attempts: tuple[AttemptRecord, ...]
+    problems: tuple[Problem, ...]
+    fallbacks: tuple[Fallback, ...]
+
+
+class DispatchAuthority(Protocol):
+    def authorize(self, attempt: AttemptRecord) -> DispatchGrant:
+        """Grant this registered attempt or raise a typed refusal."""
+        ...
+
+
+class LocalDispatchAuthority:
+    """Standalone authorization without an external authority service."""
+    def authorize(self, attempt: AttemptRecord) -> DispatchGrant:
+        return DispatchGrant(attempt.id, "standalone-local", secrets.token_hex(16))
+
+
+def default_job_directory() -> Path:
+    state = os.environ.get("XDG_STATE_HOME")
+    root = Path(state) if state and Path(state).is_absolute() else Path.home() / ".local" / "state"
+    return root / "ai-transcribe" / "jobs"
+
+
+def _indeterminate(attempt: AttemptRecord) -> Problem:
+    return Problem.make(
+        ErrorCode.DISPATCH_INDETERMINATE, "Attempt has no recorded outcome; dispatch cannot be repeated",
+        arguments={"job_id": str(attempt.job_id), "attempt_id": str(attempt.id)},
+    )
+
+
+class JobStore:
+    def __init__(self, directory: Path | None = None):
+        self.directory = Path(directory) if directory is not None else default_job_directory()
+        self._directory = None
+        self._closed = False
+        self.database = self.directory.absolute() / "jobs.sqlite3"
+        try:
+            self._directory = disk.open_directory(self.directory, create=True)
+            try:
+                descriptor = os.open("jobs.sqlite3", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o600, dir_fd=self._directory)
+            except FileExistsError:
+                descriptor = disk.open_regular(self._directory, "jobs.sqlite3")
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            os.fsync(self._directory)
+            with self._transaction() as connection:
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, 1):
+                    raise ProviderFailure(Problem.make(ErrorCode.STORAGE_FAILURE, "Unsupported job store version",
+                                                       arguments={"directory": str(self.directory)}))
+                connection.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value BLOB NOT NULL)")
+                connection.execute("INSERT OR IGNORE INTO metadata VALUES ('operation-key-secret', ?)", (secrets.token_bytes(32),))
+                connection.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, receipt_id TEXT UNIQUE NOT NULL, key_hash BLOB UNIQUE NOT NULL,
+                    request_sha256 TEXT NOT NULL, request BLOB NOT NULL, status BLOB NOT NULL)""")
+                connection.execute("""CREATE TABLE IF NOT EXISTS attempts (
+                    ordinal INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+                    job_id TEXT NOT NULL REFERENCES jobs(id), record BLOB NOT NULL)""")
+                connection.execute("CREATE INDEX IF NOT EXISTS attempts_by_job ON attempts(job_id, ordinal)")
+                connection.execute("PRAGMA user_version=1")
+        except OSError as exc:
+            self.close()
+            raise self._storage_failure() from exc
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        if not self._closed:
+            if self._directory is not None:
+                os.close(self._directory)
+            self._closed = True
+
+    def _storage_failure(self):
+        return ProviderFailure(Problem.make(
+            ErrorCode.STORAGE_FAILURE, "Job store could not be read or durably written",
+            arguments={"directory": str(self.directory)},
+        ))
+
+    @contextmanager
+    def _connection(self):
+        if self._closed:
+            raise ValueError("job store is closed")
+        connection = None
+        try:
+            descriptor = disk.open_regular(self._directory, "jobs.sqlite3")
+            os.close(descriptor)
+            connection = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA journal_mode=DELETE")
+            yield connection
+        except (sqlite3.Error, OSError, SchemaError) as exc:
+            raise self._storage_failure() from exc
+        finally:
+            if connection is not None:
+                connection.close()
+
+    @contextmanager
+    def _transaction(self):
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+                connection.commit()
+                os.fsync(self._directory)
+            except BaseException:
+                connection.rollback()
+                raise
+
+    def submit(self, request: dict[str, Any], *, operation_key: str | None = None) -> Receipt:
+        try:
+            body = _request_body(request)
+            key = operation_key if operation_key is not None else secrets.token_hex(16)
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key):
+                raise ValueError("operation key must be 1..128 ASCII letters, digits or _.:-")
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, str(exc),
+                                               arguments={"operation_key": "mint", "request": "valid JSON object"})) from exc
+        digest = Sha256.of(body)
+        with self._transaction() as connection:
+            secret = connection.execute("SELECT value FROM metadata WHERE name='operation-key-secret'").fetchone()[0]
+            key_hash = hmac.digest(secret, key.encode("ascii"), "sha256")
+            previous = connection.execute("SELECT * FROM jobs WHERE key_hash=?", (key_hash,)).fetchone()
+            if previous is not None:
+                if previous["request_sha256"] != str(digest) or previous["request"] != body:
+                    raise ProviderFailure(Problem.make(
+                        ErrorCode.OPERATION_KEY_CONFLICT, "Operation key is already bound to a different request",
+                        arguments={"operation_key": "mint", "existing_job_id": previous["id"]},
+                    ))
+                return Receipt(OpaqueId.parse(previous["receipt_id"]), OpaqueId.parse(previous["id"]), key, digest)
+            job_id, receipt_id = OpaqueId.mint(IdKind.JOB), OpaqueId.mint(IdKind.RECEIPT)
+            connection.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?)",
+                               (str(job_id), str(receipt_id), key_hash, str(digest), body, Status().to_bytes()))
+            return Receipt(receipt_id, job_id, key, digest)
+
+    def job_status(self, job_id: OpaqueId) -> JobSnapshot:
+        require_kind(job_id, IdKind.JOB)
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            row = self._job(connection, job_id)
+            attempts = self._attempts(connection, job_id)
+            submission = Submission(job_id, OpaqueId.parse(row["receipt_id"]),
+                                    _request(row["request"]), Sha256.parse(row["request_sha256"]))
+            status = Status.from_bytes(row["status"])
+            problems = tuple(_indeterminate(a) for a in attempts if a.state is AttemptState.INDETERMINATE)
+            problems += tuple(p for a in attempts if a.outcome for p in a.outcome.problems)
+            return JobSnapshot(submission, status, attempts, problems, tuple(f for a in attempts for f in a.fallbacks))
+
+    def register_attempt(self, job_id: OpaqueId, *, route: str, request: dict[str, Any],
+                         fallbacks: tuple[Fallback, ...] = ()) -> AttemptRecord:
+        require_kind(job_id, IdKind.JOB)
+        body = _request_body(request)
+        if not isinstance(route, str) or not route:
+            raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Attempt requires a route",
+                                               arguments={"route": "available route"}))
+        attempt = AttemptRecord(OpaqueId.mint(IdKind.ATTEMPT), job_id, route, _request(body), Sha256.of(body),
+                                fallbacks=fallbacks)
+        with self._transaction() as connection:
+            job = self._job(connection, job_id)
+            for existing in self._attempts(connection, job_id):
+                if existing.state is AttemptState.INDETERMINATE:
+                    raise ProviderFailure(_indeterminate(existing))
+            connection.execute("INSERT INTO attempts(id, job_id, record) VALUES (?, ?, ?)",
+                               (str(attempt.id), str(job_id), attempt.to_bytes()))
+            status = replace(Status.from_bytes(job["status"]), processing=Processing.RUNNING)
+            connection.execute("UPDATE jobs SET status=? WHERE id=?", (status.to_bytes(), str(job_id)))
+        return attempt
+
+    def record_outcome(self, attempt_id: OpaqueId, outcome: AttemptOutcome, *, denied: bool = False) -> AttemptRecord:
+        """Persist an observed outcome; identical recordings replay without replacement."""
+        require_kind(attempt_id, IdKind.ATTEMPT)
+        outcome = AttemptOutcome.from_bytes(outcome.to_bytes())
+        state = AttemptState.DENIED if denied else AttemptState.COMPLETED
+        with self._transaction() as connection:
+            attempt = self._attempt(connection, attempt_id)
+            if attempt.outcome is not None:
+                if attempt.outcome == outcome and attempt.state is state:
+                    return attempt
+                raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Attempt already has a different outcome",
+                                                   arguments={"attempt_id": str(attempt_id), "operation": "job status"}))
+            attempt = replace(attempt, state=state, outcome=outcome)
+            connection.execute("UPDATE attempts SET record=? WHERE id=?", (attempt.to_bytes(), str(attempt_id)))
+            connection.execute("UPDATE jobs SET status=? WHERE id=?", (outcome.status.to_bytes(), str(attempt.job_id)))
+        return attempt
+
+    def dispatch(self, job_id: OpaqueId, *, route: str, request: dict[str, Any],
+                 executor: Callable[[AttemptRecord], AttemptOutcome],
+                 authority: DispatchAuthority | None = None,
+                 fallbacks: tuple[Fallback, ...] = ()) -> AttemptRecord:
+        attempt = self.register_attempt(job_id, route=route, request=request, fallbacks=fallbacks)
+        authority = authority if authority is not None else LocalDispatchAuthority()
+        try:
+            grant = authority.authorize(attempt)
+            if not isinstance(grant, DispatchGrant) or grant.attempt_id != attempt.id:
+                raise ProviderFailure(Problem.make(ErrorCode.AUTHORITY_MISSING, "Authority did not grant this attempt",
+                                                   arguments={"attempt_id": str(attempt.id), "authority": "dispatch"}))
+        except ProviderFailure as exc:
+            return self.record_outcome(attempt.id, AttemptOutcome(Status(Processing.UNAVAILABLE),
+                                                                  problems=(exc.problem,)), denied=True)
+        with self._transaction() as connection:
+            current = self._attempt(connection, attempt.id)
+            if current.state is not AttemptState.INDETERMINATE or current.grant is not None:
+                raise ProviderFailure(_indeterminate(current))
+            attempt = replace(current, grant=grant)
+            connection.execute("UPDATE attempts SET record=? WHERE id=?", (attempt.to_bytes(), str(attempt.id)))
+        try:
+            outcome = executor(attempt)
+            if not isinstance(outcome, AttemptOutcome):
+                raise TypeError("executor must return an AttemptOutcome")
+        except Exception as exc:
+            raise ProviderFailure(_indeterminate(attempt)) from exc
+        return self.record_outcome(attempt.id, outcome)
+
+    @staticmethod
+    def _job(connection, identifier):
+        row = connection.execute("SELECT * FROM jobs WHERE id=?", (str(identifier),)).fetchone()
+        if row is None:
+            raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Unknown job identifier",
+                                               arguments={"job_id": str(identifier), "operation": "submit"}))
+        return row
+
+    @staticmethod
+    def _attempts(connection, job_id):
+        return tuple(AttemptRecord.from_bytes(row[0]) for row in connection.execute(
+            "SELECT record FROM attempts WHERE job_id=? ORDER BY ordinal", (str(job_id),)))
+
+    @staticmethod
+    def _attempt(connection, identifier):
+        row = connection.execute("SELECT record FROM attempts WHERE id=?", (str(identifier),)).fetchone()
+        if row is None:
+            raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Unknown attempt identifier",
+                                               arguments={"attempt_id": str(identifier), "operation": "job status"}))
+        return AttemptRecord.from_bytes(row[0])
+
+
+def _request(body: bytes) -> dict[str, Any]:
+    try:
+        value = json.loads(body)
+        if not isinstance(value, dict):
+            raise ValueError("request is not an object")
+        json_bytes(value)
+        return value
+    except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        raise SchemaError("request", "invalid persisted request") from exc
+
+
+def _request_body(request: dict[str, Any]) -> bytes:
+    try:
+        if not isinstance(request, dict):
+            raise ValueError("request must be a JSON object")
+        return json_bytes(request)
+    except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Request must contain valid JSON values",
+                                           arguments={"request": "valid JSON object"})) from exc

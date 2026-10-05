@@ -103,3 +103,8 @@ def test_transcript_header_and_record_shapes():
         TranscriptWord("Example", None, None, TimingOrigin.ENGINE)
     with pytest.raises(ValueError):
         CostEstimate(60, None, float("nan"))
+
+
+def test_excessively_nested_json_is_a_typed_schema_problem():
+    with pytest.raises(SchemaError):
+        ProviderEnvelope.from_bytes(b'[' * 1100 + b'0' + b']' * 1100)

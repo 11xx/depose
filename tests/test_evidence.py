@@ -324,3 +324,14 @@ def test_publication_refuses_an_existing_symlink(tmp_path):
         assert exc.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
         assert target.is_symlink()
         assert outside.read_bytes() == b"Example"
+
+
+def test_deep_projection_json_returns_a_typed_problem(tmp_path):
+    directory = tmp_path / "bundle"
+    manifest = bundle(directory)
+    projection = manifest.projections[0]
+    target = directory / projection.path
+    data = target.read_bytes().splitlines()[0] + b'\n' + b'[' * 1100 + b'0' + b']' * 1100 + b'\n'
+    target.write_bytes(data)
+    rewrite_manifest(directory, lambda value: value["projections"][0].update(bytes=len(data), sha256=str(Sha256.of(data))))
+    assert_invalid(directory, "line[1]")

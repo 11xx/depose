@@ -28,7 +28,7 @@ projection, job, segmentation, plan, producer, options and evidence references.
 Utterances preserve text, speaker, words, source-time intervals, timing origins,
 region IDs and attributed region labels. Timing origins are `engine`, `aligned`,
 `interpolated`, `chunk-only`, or `untimed`; untimed text has null endpoints.
-Coverage names `transcribed`, `not-selected`, `transcribed-empty`, `failed`,
+Coverage names `not-selected`, `transcribed-empty`, `failed`,
 `not-attempted`, or `classification-unknown`. A review flag attributes a concern
 to a producer and an utterance; it does not remove text.
 
@@ -102,3 +102,50 @@ references, segmentation and plan references, review-flag subjects, price
 evidence, declared gaps, and extra members. It rejects symlinks in the root,
 ancestors, artifact directories and files without traversing them. Unknown
 producer payloads stay opaque; their closure edges belong in `references`.
+
+## Job receipts and dispatch
+
+`ai_transcribe.jobs.JobStore(directory)` stores durable submissions and attempts
+in `jobs.sqlite3` with SQLite transactions, FULL synchronization and directory
+barriers. The library accepts a caller-provided directory. Its default is
+`$XDG_STATE_HOME/ai-transcribe/jobs`, or `~/.local/state/ai-transcribe/jobs` when
+XDG state home is absent or relative. Opening the store, submitting a request,
+and reading status do not run engines or contact providers.
+
+`submit(request, operation_key=...)` commits the JSON request before returning a
+`Receipt`. Identical canonical JSON under the same key replays the same receipt;
+different JSON under that key raises `operation-key-conflict`. Object key order
+does not affect equality; numeric encodings such as 1 and 1.0 remain distinct.
+Requests contain JSON values with string object keys. Omitted operation keys
+are minted from 128 random bits and returned in the receipt. Caller-supplied
+keys must be content-free and contain 1..128 ASCII letters, digits or `_.:-`.
+The store retains keyed hashes of keys under a per-store secret rather than
+plaintext keys. The key syntax provides no confidentiality guarantee.
+
+`dispatch(job_id, route=..., request=..., executor=..., authority=...)` registers
+an `AttemptRecord` in a committed transaction before invoking authority or
+executor code. It persists the authority's `DispatchGrant` before the executor
+runs. `DispatchAuthority` is a protocol; `LocalDispatchAuthority` grants
+standalone execution without an external service. An injected authority can
+refuse an attempt with a typed problem. A refusal is durably recorded as denied
+without reaching the executor. Authorization does not estimate cost or choose
+routes; callers perform those checks before dispatch.
+
+Attempts are registered as `indeterminate` until a terminal `AttemptOutcome` is
+recorded. This is conservative even during live execution: registration alone
+cannot establish whether a side effect occurred. A process crash before, during,
+or after execution without a committed outcome leaves that state intact.
+`job_status` reports `dispatch-indeterminate` with job and attempt IDs and the
+`job status` recovery operation. Any unresolved attempt blocks another dispatch
+for that job, including across processes. Receipt replay never starts execution.
+There is no background retry, restart redispatch or timeout reset.
+
+An executor returns `AttemptOutcome` with terminal status, artifact handles and
+problems. Exceptions preserve indeterminacy because transport errors do not
+establish whether the provider acted. `record_outcome(attempt_id, outcome)`
+records an externally established result; identical outcomes replay and a
+conflicting outcome is refused. The caller must establish the result rather
+than infer it from elapsed time. Completed attempts remain retained; a caller
+can explicitly register another attempt after a terminal outcome. Fallback
+reason and cost observations are persisted with registration and exposed in the
+job snapshot, independently of outcome status.

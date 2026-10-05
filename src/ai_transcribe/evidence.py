@@ -149,7 +149,7 @@ def _projection(data: bytes):
             kind = json.loads(line).get("kind")
             record_type = types[kind]
             rows.append(record_type.from_bytes(line))
-        except (ValueError, KeyError, AttributeError, TypeError) as exc:
+        except (ValueError, KeyError, AttributeError, TypeError, RecursionError) as exc:
             if isinstance(exc, SchemaError):
                 raise SchemaError(f"line[{index}]{exc.field}", exc.reason) from exc
             raise SchemaError(f"line[{index}].kind", "invalid transcript record") from exc
