@@ -225,6 +225,39 @@ optional source and info JSON references, selected format ID and a usable path.
 `runner(argv) -> CompletedProcess[bytes]` is the subprocess seam for yt-dlp,
 ffprobe and ffmpeg; failures expose a `ProviderFailure` with a recovery operation.
 
+## Retained audio and reference samples
+
+`ai_transcribe.prepare.prepare_audio(acquired, writer, work_directory=...,
+retain_pcm=False, opus_kbps=64)` retains native Opus bytes unchanged. Other
+codecs produce audio-only Opus with libopus; the bitrate accepts integers from
+1 through 64 kbps. The `retained-audio` record distinguishes verbatim and derived
+artifacts. A derived artifact records source format ID and container, input and
+output digests and lengths, ffmpeg identity, exact arguments and filters.
+
+The retained file is decoded to 16-bit mono PCM WAV at 16 kHz. Preparation
+records its input/output digests, sample count, format and retention policy.
+The WAV is disposable by default: `PreparedAudio.path` stays available in an
+owned temporary directory until `close()` or context-manager exit. With
+`retain_pcm=True` it names a retained bundle artifact. Logs and digest records
+are retained in both cases; an intentionally disposable WAV is not a closure
+reference or a missing-artifact gap. Retained audio is available through
+`retained_audio`, and its derivation through `retained_record`.
+
+`SampleClock(offset, rate)` maps a reference sample index to source audio
+presentation time: `offset + index * rate`, with rate in seconds per sample.
+The source clock uses ffmpeg's decoded presentation timestamps with `-copyts`;
+zero is the source timestamp origin, which can differ from the first audio
+sample. The first resampled frame's integer PTS and sampling rate establish
+the offset. An Opus transcode resets its timestamps and records the source
+offset; preparation composes that offset with the retained file's decode
+offset. The reference WAV starts at sample zero. Codec skip, discard, padding,
+priming and delay reports remain in the verbatim debug logs and are listed in
+the derivation record. Decoder handling is already reflected in frame PTS;
+the mapping does not apply those reports twice. Missing timestamps, a
+discontinuous clock or disagreement with the WAV sample count causes a typed
+refusal. Source time may be negative; prepared-audio chunk bounds are relative
+to reference sample zero.
+
 ## Publication and closure
 
 `ai_transcribe.evidence.EvidenceWriter(directory, job_id=..., producer=...)`

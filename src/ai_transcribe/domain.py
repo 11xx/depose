@@ -465,6 +465,21 @@ class SpeechMap(Wire):
             raise ValueError("regions must cover the whole duration")
 
 
+@dataclass(frozen=True)
+class SampleClock(Wire):
+    offset: float
+    rate: float
+
+    def __post_init__(self):
+        if not math.isfinite(self.offset) or not math.isfinite(self.rate) or self.rate <= 0:
+            raise ValueError("sample clock requires a finite offset and positive seconds per sample")
+
+    def source_time(self, sample: int) -> float:
+        if type(sample) is not int or sample < 0:
+            raise ValueError("sample index must be a nonnegative integer")
+        return self.offset + sample * self.rate
+
+
 class TimingOrigin(str, Enum):
     ENGINE = "engine"
     ALIGNED = "aligned"

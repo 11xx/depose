@@ -4,7 +4,7 @@ from ai_transcribe.domain import (
     Classification, ContextCurrency, CostEstimate, Coverage, CoverageState,
     ErrorCode, EvidenceManifest, IdKind, OpaqueId, Problem, Producer,
     ProviderEnvelope, Processing, Receipt, ReferenceIntegrity, RegionLabel, ResultKind,
-    SchemaError, Selection, Sha256, SpeechMap, SpeechRegion, Status,
+    SampleClock, SchemaError, Selection, Sha256, SpeechMap, SpeechRegion, Status,
     TimingOrigin, TranscriptHeader, TranscriptWord, Utterance,
 )
 
@@ -108,3 +108,15 @@ def test_transcript_header_and_record_shapes():
 def test_excessively_nested_json_is_a_typed_schema_problem():
     with pytest.raises(SchemaError):
         ProviderEnvelope.from_bytes(b'[' * 1100 + b'0' + b']' * 1100)
+
+
+def test_sample_clock_math_and_wire_contract():
+    clock = SampleClock(-0.25, 1 / 16000)
+    assert clock.source_time(0) == -0.25
+    assert clock.source_time(4000) == 0
+    assert SampleClock.from_bytes(clock.to_bytes()) == clock
+    for offset, rate in ((float("nan"), 1), (0, 0), (0, float("inf"))):
+        with pytest.raises(ValueError):
+            SampleClock(offset, rate)
+    with pytest.raises(ValueError):
+        clock.source_time(-1)

@@ -1,5 +1,7 @@
 import json
+import shutil
 import subprocess
+import wave
 from pathlib import Path
 
 import pytest
@@ -8,6 +10,7 @@ from ai_transcribe.acquire import SuppliedProvenance, acquire_local, acquire_url
 from ai_transcribe.domain import (ErrorCode, EvidenceRecord, IdKind, OpaqueId,
                                  Producer, ProviderFailure, Sha256)
 from ai_transcribe.evidence import EvidenceWriter, verify_bundle
+from ai_transcribe.prepare import prepare_audio
 
 PRODUCER = Producer("example-caller", "1")
 URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -29,6 +32,11 @@ class FakeTools:
         self.actual_info = None
         self.failed_tool = None
         self.actual_override = {}
+        self.transcode_offset = 0.0
+        self.decode_offset = 0.0
+        self.no_timestamps = False
+        self.discontinuous = False
+        self.bad_wav = False
 
     def __call__(self, argv):
         self.argv.append(list(argv))
@@ -50,9 +58,34 @@ class FakeTools:
             self.codec = selected["acodec"]
             output = (str(path) + "\n").encode()
         elif argv[0] == "ffprobe":
+            codec = "opus" if Path(argv[-1]).suffix == ".opus" else self.codec
             output = json.dumps({"format": {"format_name": "matroska,webm", "duration": str(self.duration)},
-                                 "streams": [{"index": 0, "codec_type": "audio", "codec_name": self.codec,
+                                 "streams": [{"index": 0, "codec_type": "audio", "codec_name": codec,
                                               "sample_rate": "48000", "channels": 2}]}).encode()
+        elif argv[0] == "ffmpeg":
+            path = Path(argv[-1])
+            pcm = path.suffix == ".wav"
+            rate = 16000 if pcm else 48000
+            offset = self.decode_offset if pcm else self.transcode_offset
+            samples = round(self.duration * rate)
+            if pcm:
+                with wave.open(str(path), "wb") as target:
+                    target.setnchannels(2 if self.bad_wav else 1)
+                    target.setsampwidth(2)
+                    target.setframerate(rate)
+                    target.writeframes(b"\x00\x00" * samples)
+            else:
+                path.write_bytes(b"derived opus audio")
+            pts = round(offset * rate)
+            stderr = (f"[Parsed_ashowinfo_0 @ fixture] n:0 pts:{pts} pts_time:{offset} "
+                      f"fmt:s16 channels:1 rate:{rate} nb_samples:{samples}\n"
+                      "[opus @ fixture] skip 312 / discard 0 samples due to side data\n").encode()
+            if self.no_timestamps:
+                stderr = b"no timestamp evidence\n"
+            if self.discontinuous:
+                stderr += (f"[Parsed_ashowinfo_0 @ fixture] n:1 pts:{pts + samples + 99} pts_time:999 "
+                           f"fmt:s16 channels:1 rate:{rate} nb_samples:100\n").encode()
+            return subprocess.CompletedProcess(argv, 0, b"", stderr)
         else:
             raise AssertionError(argv)
         return subprocess.CompletedProcess(argv, 0, output, b"")
@@ -163,3 +196,96 @@ def test_acquisition_refusals_are_typed(tmp_path, writer, case):
     assert exc.value.problem.code is ErrorCode.INVALID_REQUEST
     assert exc.value.problem.field
     assert exc.value.problem.recovery
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("retain_pcm", [True, False])
+def test_prepare_retained_policy_and_disposable_pcm(tmp_path, writer, native, retain_pcm):
+    source = tmp_path / ("source.webm" if native else "source.m4a")
+    source.write_bytes(b"original audio")
+    tools = FakeTools(codec="opus" if native else "aac", duration=1.25)
+    tools.decode_offset = 0.25
+    tools.transcode_offset = 2.0
+    acquired = acquire_local(source, writer, runner=tools)
+    with prepare_audio(acquired, writer, work_directory=tmp_path, retain_pcm=retain_pcm, runner=tools) as prepared:
+        assert prepared.samples == 20000
+        assert prepared.duration == 1.25
+        assert prepared.clock.source_time(16000) == (1.25 if native else 3.25)
+        with wave.open(str(prepared.path)) as pcm:
+            assert (pcm.getnchannels(), pcm.getsampwidth(), pcm.getframerate()) == (1, 2, 16000)
+        retained = read_record(writer, prepared.retained_record)
+        reference = read_record(writer, prepared.record)
+        assert retained.data["derived"] is (not native)
+        assert reference.producer.package == "ffmpeg"
+        assert reference.options["argv"] in tools.argv
+        assert reference.data["input"] == prepared.retained_content.to_dict()
+        assert reference.data["output"]["sha256"] == str(Sha256.of(prepared.path.read_bytes()))
+        assert reference.data["padding_priming_reports"]
+        assert reference.data["pcm"] == (prepared.pcm.to_dict() if retain_pcm else None)
+        if native:
+            assert (writer.directory / prepared.retained_audio.path).read_bytes() == source.read_bytes()
+            assert len([argv for argv in tools.argv if argv[0] == "ffmpeg" and "-i" in argv]) == 1
+        else:
+            assert retained.data["input"]["sha256"] == str(Sha256.of(source.read_bytes()))
+            assert retained.data["output"] == prepared.retained_content.to_dict()
+            assert retained.options["argv"] in tools.argv
+            assert retained.options["argv"][retained.options["argv"].index("-b:a") + 1] == "64k"
+            assert acquired.source is None
+        path = prepared.path
+        writer.finish()
+        assert verify_bundle(writer.directory) == ()
+    assert path.exists() is retain_pcm
+    assert not list(tmp_path.glob("prepare-*"))
+
+
+@pytest.mark.parametrize("case", ["no-timestamps", "discontinuous", "bad-wav", "changed-source", "bitrate", "ffmpeg"])
+def test_preparation_refusals_are_typed_and_clean_temporary_files(tmp_path, writer, case):
+    source = tmp_path / "source.webm"
+    source.write_bytes(b"native opus")
+    tools = FakeTools(duration=0.25)
+    acquired = acquire_local(source, writer, runner=tools)
+    tools.no_timestamps = case == "no-timestamps"
+    tools.discontinuous = case == "discontinuous"
+    tools.bad_wav = case == "bad-wav"
+    if case == "ffmpeg":
+        tools.failed_tool = "ffmpeg"
+    if case == "changed-source":
+        source.write_bytes(b"changed audio")
+    with pytest.raises(ProviderFailure) as exc:
+        prepare_audio(acquired, writer, work_directory=tmp_path,
+                      opus_kbps=65 if case == "bitrate" else 64, runner=tools)
+    assert exc.value.problem.code is ErrorCode.INVALID_REQUEST
+    assert exc.value.problem.recovery
+    assert not list(tmp_path.glob("prepare-*"))
+
+
+def test_lower_opus_bitrate_is_recorded(tmp_path, writer):
+    source = tmp_path / "source.m4a"
+    source.write_bytes(b"aac")
+    tools = FakeTools(codec="aac", duration=0.25)
+    acquired = acquire_local(source, writer, provenance=SuppliedProvenance(b'{}', format_id="140"), runner=tools)
+    with prepare_audio(acquired, writer, work_directory=tmp_path, opus_kbps=32, runner=tools) as prepared:
+        retained = read_record(writer, prepared.retained_record)
+        assert retained.options["opus_kbps"] == 32
+        assert retained.data["source_format_id"] == "140"
+
+
+@pytest.mark.parametrize("codec,extension", [("libopus", "webm"), ("aac", "m4a")])
+def test_synthetic_ffmpeg_preparation_preserves_nonzero_clock(tmp_path, writer, codec, extension):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("synthetic media check requires ffmpeg and ffprobe")
+    source = tmp_path / f"source.{extension}"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+                    "-af", "asetpts=PTS+2/TB", "-c:a", codec, str(source)],
+                   check=True, capture_output=True)
+    acquired = acquire_local(source, writer)
+    with prepare_audio(acquired, writer, work_directory=tmp_path) as prepared:
+        assert 1.97 < prepared.clock.offset < 2.01
+        assert 3.0 <= prepared.clock.source_time(prepared.samples) < 3.01
+        assert prepared.sample_rate == 16000
+        evidence = read_record(writer, prepared.record)
+        assert evidence.data["padding_priming_reports"]
+        assert evidence.options["argv"][evidence.options["argv"].index("-i") + 1] == str(writer.directory / prepared.retained_audio.path)
+        writer.finish()
+        assert verify_bundle(writer.directory) == ()
