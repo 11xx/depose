@@ -276,6 +276,10 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) ->
                     record = EvidenceRecord.from_bytes(body)
                     if path != f"records/{record.id}.json":
                         problems.append(_invalid(path + ".id", "Record ID and file name differ"))
+                    if record.kind == "contribution":
+                        _check_contribution(root, record, entries, problems)
+                    if record.kind == "evidence-pass":
+                        _check_pass(record, entries, problems)
                     rows = (record,)
                 else:
                     header, records = _projection(body)
@@ -316,3 +320,52 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) ->
 def _check_reference(path, field, entries, gaps, problems):
     if path not in entries and path not in gaps:
         problems.append(_invalid(field, "Reference names an absent artifact or declared gap"))
+
+
+def _check_contribution(root, record, entries, problems):
+    field = f"records/{record.id}.json.contribution"
+    try:
+        data = record.data
+        if data["schema"] != "ai-transcribe-contribution/1":
+            raise ValueError("Unsupported contribution schema")
+        ref = Reference.from_dict(data["source"]["manifest"])
+        if ref not in record.references or ref.path not in entries or not ref.path.startswith("files/"):
+            raise ValueError("Source manifest must be an inventoried closure reference")
+        folder = os.open("files", disk._DIRECTORY_FLAGS, dir_fd=root)
+        try:
+            body = disk.read_regular(folder, Path(ref.path).name)
+        finally:
+            os.close(folder)
+        if str(Sha256.of(body)) != data["source"]["manifest_sha256"]:
+            raise ValueError("Source manifest digest differs")
+        source = EvidenceManifest.from_bytes(body)
+        if str(source.id) != data["source"]["bundle_id"] or str(source.job_id) != data["source"]["job_id"]:
+            raise ValueError("Source manifest identities differ")
+        source_entries = {a.path: a for a in (*source.files, *source.records, *source.projections)}
+        for path, artifact in source_entries.items():
+            if path not in entries or entries[path][0] != artifact:
+                raise ValueError("Inherited source artifact differs")
+        for item in data["consumed"]:
+            artifact = Artifact.from_dict(item)
+            if source_entries.get(artifact.path) != artifact:
+                raise ValueError("Consumed evidence differs from source inventory")
+        merged = Reference(data["projection"]["path"])
+        summary = Reference.from_dict(data["summary"])
+        if merged not in record.references or summary not in record.references:
+            raise ValueError("Contribution outputs must be closure references")
+        OpaqueId.parse(data["operation_job_id"])
+        Sha256.parse(data["request_sha256"])
+    except (KeyError, ValueError, TypeError, OSError) as exc:
+        problems.append(_invalid(field, str(exc)))
+
+
+def _check_pass(record, entries, problems):
+    try:
+        if record.data["kind"] not in ("transcribe", "align", "identify-language", "classify-regions", "identify-speakers"):
+            raise ValueError("Unsupported evidence pass kind")
+        for item in (*record.data["inputs"], *record.data["outputs"]):
+            artifact = Artifact.from_dict(item)
+            if artifact.path not in entries or entries[artifact.path][0] != artifact:
+                raise ValueError("Pass artifact digest or identity differs")
+    except (KeyError, ValueError, TypeError) as exc:
+        problems.append(_invalid(f"records/{record.id}.json.pass", str(exc)))

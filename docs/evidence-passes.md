@@ -89,7 +89,8 @@ with data schema `ai-transcribe-contribution/1`:
   retained source-manifest artifact reference;
 - `consumed`: exact source projection, preparation, segmentation, executed
   plan and inference artifacts, including path, SHA-256 and byte length;
-- `operation_job_id`: the job receipt that authorized this contribution;
+- `operation_job_id` and `request_sha256`: the job and exact request that
+  authorized this contribution;
 - `passes`: contributed pass references and outcomes;
 - `projection`: merged projection reference and ID;
 - `summary`: an `enrichment-summary` record using the consumer summary data
@@ -110,13 +111,16 @@ decodes retained audio with the recorded preparation recipe and composes the
 recorded source offset. PCM digest, sample count, sample rate and source clock
 must equal the original preparation before a pass runs. Clock equality alone
 cannot authorize different samples. A mismatch is a typed refusal with no
-inference. Windows exceeding an aligner's admitted input limit are explicit
+inference. Alignment admits windows of at most 35 seconds. Cloud text prepared for later
+alignment uses `--chunk-seconds 30` so padding fits that limit. Windows exceeding
+an aligner's admitted input limit are explicit
 unavailable outcomes; text is never divided by guessed character timestamps.
 
 ## Everyday workflows
 
 ```bash
-ai-transcribe /srv/media/recording.webm --timestamps chunk
+ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe \
+  --language pt --timestamps chunk
 ai-transcribe enrich /srv/media/evidence --align --language pt
 ai-transcribe /srv/media/recording.webm --model openai:gpt-transcribe \
   --timestamps word --language pt

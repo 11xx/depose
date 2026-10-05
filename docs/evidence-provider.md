@@ -479,7 +479,7 @@ successful-empty result and cannot activate fallback.
 
 ## Transcription summary
 
-Every provider bundle contains exactly one `transcription-summary` evidence
+Every primary provider bundle contains exactly one `transcription-summary` evidence
 record with data schema `ai-transcribe-transcription-summary/1`. It is a small
 consumer view over the records and files that establish its facts. Every group
 has direct `references` to those records and files, also flattened into the
@@ -958,3 +958,46 @@ are 6656 MiB for Cohere BF16 and 3072 MiB for Qwen BF16; each adds the configure
 margin once. Admission is a point-in-time check, not a reservation. The routes
 remain `unqualified`; matched alignment predicts where supplied text fits and
 cannot establish that the text was audible.
+
+## Enrichment operations
+
+```python
+from ai_transcribe.provider import enrich
+
+result = enrich("/srv/media/evidence", align=True, language="pt")
+```
+
+```bash
+ai-transcribe enrich JOB_ID --align --language pt --json
+ai-transcribe enrich /srv/media/evidence --identify-language --profile cpu --json
+```
+
+`enrich` accepts a verified source job or bundle and explicit alignment and/or
+language identification. `--route` selects the aligner when alignment is
+requested, or the language detector otherwise. Full local route IDs bind a
+profile and model; `local:qwen3-align` selects its verified catalog model.
+`--projection` selects a source projection; the source's primary or latest
+contribution projection is the default. `--bundle-dir` selects a fresh external
+destination. Without it, storage uses a deterministic sibling contribution
+directory. A source digest, selected projection, pass options, verified model
+and runtime identities and policy bind the operation key. Replaying the same
+request observes its established job without inference. `wait=False` submits
+only; `run` executes that job under the usual dispatch authority.
+
+Contributions preserve the original content job ID; the operation receipt has
+a separate job ID. `job_result` names both and verifies contribution source
+bindings before returning handles. An `enrichment-summary` describes the
+selected merged projection while the inherited `transcription-summary` retains
+its original meaning. The [contribution schema](evidence-passes.md#contributions-over-retained-evidence)
+contains the exact source manifest, consumed artifacts, pass outcomes and output
+references. Source artifacts are retained verbatim; the original directory is
+never mutated. A consumer can verify and convert the contribution independently
+of source storage. Consumers ingesting only primary bundles retain their
+existing contract.
+
+Alignment uses admitted inputs of at most 35 seconds. Cohere's executed windows
+meet this limit. For cloud text intended for later local alignment, select
+`--chunk-seconds 30`; padding still belongs to the retained windows. Larger
+source windows retain explicit unavailable alignment outcomes and their text.
+Retained PCM is reused; disposable PCM is decoded from retained audio with
+exact digest, sample and clock equality required before a worker starts.

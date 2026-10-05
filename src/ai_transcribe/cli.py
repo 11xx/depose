@@ -16,7 +16,7 @@ from .provider_cli import Parser, _interrupt
 
 def _parse_args(argv):
     parser = Parser(prog="ai-transcribe", description="Transcribe a URL or local media into retained evidence and readable exports.",
-        epilog="Commands: provide, jobs status, provider list, convert, local, models.")
+        epilog="Commands: provide, enrich, jobs status, provider list, convert, local, models.")
     parser.add_argument("source", nargs="?", help="yt-dlp URL, local media, or local .info.json")
     parser.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto",
                         help="auto follows routing settings; an explicit backend restricts selection")
@@ -26,7 +26,7 @@ def _parse_args(argv):
     parser.add_argument("--sort", choices=("preset", "speed"), default=os.environ.get("AI_TRANSCRIBE_SORT") or "preset")
     parser.add_argument("--for", dest="for_use_case", choices=USE_CASES, help="Reorder cloud candidates by observed material fitness")
     parser.add_argument("--timestamps", choices=("chunk", "segment", "word"), default="chunk",
-                        help="Require native timing; chunk accepts the route's available timing")
+                        help="Request timing evidence; word timing can use an explicit align pass")
     parser.add_argument("--diarize", action="store_true", help="Require verified speaker diarization and verifiable price")
     parser.add_argument("--language", action="append", default=[])
     parser.add_argument("--keyword", action="append", default=[])
@@ -64,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] in ("local", "models"):
         from .local.cli import main as local_main
         return local_main(argv)
-    if argv and argv[0] in ("provide", "provider", "jobs"):
+    if argv and argv[0] in ("provide", "provider", "jobs", "enrich"):
         from .provider_cli import main as provider_main
         return provider_main(argv)
     previous = signal.signal(signal.SIGTERM, _interrupt)

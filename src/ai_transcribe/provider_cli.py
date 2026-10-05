@@ -5,7 +5,7 @@ import argparse
 import signal
 
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status
-from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status, provide, provider_list
+from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status, provide, provider_list, enrich
 from .settings import add_policy_arguments, effective_policy, settings_path
 from .stage_tools import invalid
 from .surface import ProvideRequest
@@ -79,6 +79,17 @@ def main(argv):
     execution.add_argument("--cookies-from-browser")
     execution.add_argument("--operation-key")
     execution.add_argument("--json", action="store_true")
+    enrichment = commands.add_parser("enrich")
+    enrichment.add_argument("source")
+    enrichment.add_argument("--align", action="store_true")
+    enrichment.add_argument("--identify-language", action="store_true")
+    enrichment.add_argument("--language")
+    enrichment.add_argument("--route")
+    enrichment.add_argument("--profile", choices=("cpu", "cuda"))
+    enrichment.add_argument("--projection")
+    enrichment.add_argument("--bundle-dir")
+    enrichment.add_argument("--operation-key")
+    enrichment.add_argument("--json", action="store_true")
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
         args = parser.parse_args(argv)
@@ -87,6 +98,10 @@ def main(argv):
                 ProviderPolicy(args.price_max_age_days, args.max_cost, args.offline, prefer=args.prefer,
                                fallback=args.fallback, gpu_memory_margin_mb=args.gpu_memory_margin_mb),
                 bounds=ProviderBounds(args.limit, args.cursor))
+        elif args.command == "enrich":
+            result = enrich(args.source, align=args.align, identify_language=args.identify_language,
+                            language=args.language, route=args.route, profile=args.profile,
+                            projection=args.projection, bundle_dir=args.bundle_dir, operation_key=args.operation_key)
         elif args.command == "jobs":
             result = job_status(args.job)
         else:

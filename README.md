@@ -151,3 +151,18 @@ ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
 Without `--language`, verified faster-whisper assets supply language evidence
 per window before Cohere recognition. Installation and model management remain
 explicit; missing assets and unsupported identified languages are recorded.
+
+To keep text immediately and request word timing later:
+
+```bash
+ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe \
+  --language pt --timestamps chunk
+ai-transcribe enrich JOB_ID --align --language pt
+```
+
+The job handle is printed during transcription. Enrichment publishes an immutable
+contribution bundle and a merged projection, leaving the source bundle intact.
+Cloud text can follow the same flow with `--chunk-seconds 30`, or request local
+word timing immediately with `--timestamps word`. The aligner and language
+detector use separately installed, verified assets. See the
+[pass and contribution contract](docs/evidence-passes.md).

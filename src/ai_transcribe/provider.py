@@ -396,3 +396,8 @@ def job_result(job_id, *, store=None):
 def provide(request, *, wait=True, operation_key=None, store=None, **options):
     from .surface import provide as operation
     return operation(request, wait=wait, operation_key=operation_key, store=store, **options)
+
+
+def enrich(source, **options):
+    from .enrich import enrich as operation
+    return operation(source, **options)

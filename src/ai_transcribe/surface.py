@@ -234,10 +234,21 @@ def job_result(job_id, *, store: JobStore | None = None):
         return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=integrity),
                        problems=(*envelope.problems, *problems))
     manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
-    if manifest.job_id != envelope.job_id:
+    submission = store.job_status(envelope.job_id).submission.request
+    expected_job = submission.get("source_job_id", str(envelope.job_id))
+    if str(manifest.job_id) != expected_job:
         problem = Problem.make(ErrorCode.BUNDLE_INVALID, "Result bundle belongs to another job", field="manifest.job_id")
         return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=ReferenceIntegrity.CORRUPT),
                        problems=(*envelope.problems, problem))
+    contribution = None
+    if submission.get("operation") == "enrich":
+        candidates = [EvidenceRecord.from_bytes((directory / a.path).read_bytes()) for a in manifest.records if a.role == "contribution"]
+        contribution = next((r for r in candidates if r.data["operation_job_id"] == str(envelope.job_id)), None)
+        if (contribution is None or contribution.data["source"]["manifest_sha256"] != submission["source_manifest_sha256"]
+                or contribution.data["request_sha256"] != str(store.job_status(envelope.job_id).submission.request_sha256)):
+            problem = Problem.make(ErrorCode.BUNDLE_INVALID, "Contribution differs from the authorized job inputs", field="contribution")
+            return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=ReferenceIntegrity.CORRUPT),
+                           problems=(*envelope.problems, problem))
     artifacts = (*manifest.files, *manifest.records, *manifest.projections)
     counts = {"files": len(manifest.files), "records": len(manifest.records), "projections": len(manifest.projections),
               "gaps": len(manifest.gaps), "utterances": 0, "words": 0, "coverage": 0, "review_flags": 0}
@@ -253,7 +264,9 @@ def job_result(job_id, *, store: JobStore | None = None):
     return replace(envelope, operation="job result", status=manifest.status, counts=counts,
                    data={**envelope.data, "bundle_id": str(manifest.id),
                          "manifest_sha256": str(observe(directory / "manifest.json").sha256),
-                         "artifacts": [item.to_dict() for item in artifacts]})
+                         "artifacts": [item.to_dict() for item in artifacts],
+                         "content_job_id": str(manifest.job_id),
+                         **({"projection_id": contribution.data["projection"]["id"]} if contribution else {})})
 
 
 def run(job_id, *, store: JobStore | None = None, authority=None, policy: ProviderPolicy | None = None,
@@ -265,6 +278,10 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
     snapshot = store.job_status(identifier)
     if snapshot.attempts:
         return replace(job_result(identifier, store=store), operation="run")
+    if snapshot.submission.request.get("operation") == "enrich":
+        from .enrich import run_enrichment
+        return run_enrichment(identifier, snapshot, store=store, policy=policy, runner=runner,
+                              worker=worker, authority=authority)
     request = _request(snapshot.submission.request)
     policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline,
                                       prefer=request.prefer, fallback=request.fallback,

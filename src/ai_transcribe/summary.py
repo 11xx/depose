@@ -147,6 +147,9 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
     status = {**writer.manifest.status.to_dict(), "references": _references(outcome_ref)}
     coverage = coverage_summary(projection, references=_references(projection_ref, outcome_ref), planned=planned)
     groups = (source, acquisition_group, retained, inference, projection_group, status, coverage)
+    if projection:
+        projection_group["references"] = _references(
+            *(Reference.from_dict(r) for r in projection_group["references"]), *projection.header.references)
     refs = tuple(dict.fromkeys(Reference(r["path"]) for group in groups for r in group["references"]))
     suppliers = {}
     selection_ref = projection.header.options.get("layer_selection") if projection else None

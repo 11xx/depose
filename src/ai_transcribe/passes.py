@@ -137,20 +137,28 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
     return merged, entry, ref, problems
 
 
-def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref=None, language_basis=None):
+def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref=None, language_basis=None, prior_units=None):
     units = []
     for utterance in projection.utterances:
+        prior = (prior_units or {}).get(str(utterance.id), {})
+        unit_text = Reference.from_dict(prior["text"]) if prior.get("text") else text_ref
+        unit_language = language_ref or (Reference.from_dict(prior["language"]) if prior.get("language") else None)
         timing = timing_ref if utterance.timing_origin is TimingOrigin.ALIGNED and timing_ref else text_ref
+        if prior.get("timing"):
+            timing = Reference.from_dict(prior["timing"])
         units.append({"utterance_id": str(utterance.id),
                       "source": projection.header.options.get("source_units", {}).get(str(utterance.id)),
-                      "text": text_ref.to_dict(), "timing": timing.to_dict(),
-                      "language": language_ref.to_dict() if language_ref else None, "language_basis": language_basis,
+                      "text": unit_text.to_dict(), "timing": timing.to_dict(),
+                      "language": unit_language.to_dict() if unit_language else None,
+                      "language_basis": language_basis if language_ref else prior.get("language_basis", language_basis),
                       "timing_basis": utterance.timing_origin.value,
-                      "words": [{"index": i, "text": text_ref.to_dict(),
-                                 "timing": (timing_ref if word.timing_origin is TimingOrigin.ALIGNED and timing_ref
+                      "words": [{"index": i, "text": unit_text.to_dict(),
+                                 "timing": (Reference.from_dict(prior["words"][i]["timing"]) if prior.get("words") else
+                                            timing_ref if word.timing_origin is TimingOrigin.ALIGNED and timing_ref
                                             else text_ref).to_dict(), "timing_basis": word.timing_origin.value}
                                 for i, word in enumerate(utterance.words)]})
-    refs = tuple(dict.fromkeys(ref for ref in (text_ref, timing_ref, language_ref) if ref))
+    supplier_refs = [Reference.from_dict(unit[layer]) for unit in units for layer in ("text", "timing", "language") if unit.get(layer)]
+    refs = tuple(dict.fromkeys((text_ref, *supplier_refs)))
     selection = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "layer-selection", PRODUCER,
         {"precedence": ["explicit", "native", "aligned", "derived", "chunk"]}, Status(Processing.SUCCEEDED), refs,
         {"schema": "ai-transcribe-layer-selection/1", "units": units}))

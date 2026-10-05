@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
@@ -41,6 +41,23 @@ class Projection:
     @property
     def records(self):
         return (*self.utterances, *self.coverage, *self.flags)
+
+
+def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=()) -> Projection:
+    original_units = source.header.options.get("source_units", {})
+    candidate_units = candidate.header.options.get("source_units", {})
+    windows = set(aligned_windows) | {candidate_units[str(u.id)]["window"] for u in candidate.utterances
+               if u.timing_origin is TimingOrigin.ALIGNED and str(u.id) in candidate_units}
+    original = tuple(u for u in source.utterances
+                     if original_units.get(str(u.id), {}).get("window") not in windows)
+    contributed = tuple(u for u in candidate.utterances
+                        if candidate_units.get(str(u.id), {}).get("window") in windows)
+    utterances = tuple(sorted((*original, *contributed), key=lambda u: (u.start is None, u.start or 0)))
+    ids = {u.id for u in utterances}
+    flags = tuple(f for f in (*source.flags, *candidate.flags) if f.utterance_id in ids)
+    units = {str(u.id): original_units.get(str(u.id), candidate_units.get(str(u.id))) for u in utterances}
+    return replace(candidate, utterances=utterances, coverage=source.coverage, flags=flags,
+                   header=replace(candidate.header, options={**candidate.header.options, "source_units": units}))
 
 
 def read_worker_output(path: Path) -> tuple[dict, ...]:
