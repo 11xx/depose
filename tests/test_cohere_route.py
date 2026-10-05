@@ -34,7 +34,7 @@ def engine_worker(policy, tmp_path, monkeypatch, calls, *, failure=None, null=Fa
         def __init__(self, engine):
             self.engine = engine
         def infer(self, audio, language, text=None):
-            assert len(audio) <= 35 * 16000 and language == "pt"
+            assert len(audio) <= (35 if self.engine == "cohere-transcribe" else 300) * 16000 and language == "pt"
             if self.engine == "cohere-transcribe":
                 native = {"text": " Example text ", "raw": [" Example text "]}
                 if failure == "truncation":

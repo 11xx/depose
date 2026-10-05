@@ -447,9 +447,6 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 engine = {"local": local_engine, "openai": OpenAIEngine(transport),
                           "openrouter": OpenRouterEngine(transport)}[route.backend]
                 execution_plan = shared_planned
-                if request.timing == "word" and route.word_timing != "native" and route.backend != "local":
-                    from .segment import bound_plan
-                    execution_plan = bound_plan(prepared, shared_planned, writer, max_input_seconds=35)
                 if route.engine == "cohere-transcribe" and not request.languages:
                     from .segment import bound_plan
                     execution_plan = bound_plan(prepared, shared_planned, writer, max_input_seconds=35)
@@ -665,8 +662,10 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
                        "gpu_memory_margin_mb": policy.gpu_memory_margin_mb,
                        "admission_observer": observe_admission}
         else:
+            from .local.families import window_seconds
+            duration = {"input_seconds": window_seconds(planned.plan.chunks, planned.plan.sample_rate)} if route.engine == "qwen3-align" else {}
             admit_gpu(route.profile, route.model, compute_type, policy.gpu_memory_margin_mb,
-                      observer=observe_admission)
+                      observer=observe_admission, **duration)
             options = {}
         if route.engine != "faster-whisper":
             options["engine"] = route.engine

@@ -119,26 +119,31 @@ decodes retained audio with the recorded preparation recipe and composes the
 recorded source offset. PCM digest, sample count, sample rate and source clock
 must equal the original preparation before a pass runs. Clock equality alone
 cannot authorize different samples. A mismatch is a typed refusal with no
-inference. Alignment admits windows of at most 35 seconds, measured from the
-worker's rounded reference-sample bounds. Cloud text prepared for later
-alignment uses `--chunk-seconds 30` so padding fits that limit. Windows exceeding
-an aligner's admitted input limit are explicit
+inference. Qwen3 alignment admits inputs of at most 300 seconds, measured from
+the worker's rounded reference-sample bounds. The
+[pinned model card](https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B-hf/blob/c07281df297b9905d24a508279258cccf987a064/README.md)
+declares five minutes. Cohere's 35-second ASR limit is independent. Default
+60-second cloud cores and their padding fit the aligner's limit. Windows
+exceeding an aligner's input limit are explicit
 unavailable outcomes; text is never divided by guessed character timestamps.
 
 ## Everyday workflows
 
+MAI-Transcribe-2 text and Qwen3 word timing are complementary evidence layers:
+
 ```bash
-ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe \
-  --language pt --timestamps chunk
-ai-transcribe enrich /srv/media/evidence --align --language pt
-ai-transcribe /srv/media/recording.webm --model openai:gpt-transcribe \
-  --timestamps word --language pt
+ai-transcribe /srv/media/recording.webm \
+  --model openrouter:microsoft/mai-transcribe-2 --language pt --timestamps word
+ai-transcribe /srv/media/recording.webm \
+  --model openrouter:microsoft/mai-transcribe-2 --timestamps chunk
+ai-transcribe enrich JOB_ID --align --language pt
 ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
 ```
 
-The first command defers word timing. Enrichment prints the contribution bundle
-and selected projection handles for conversion. Cloud text with word timing
-requires explicitly installed Qwen assets. Cohere without a hint requires
-explicitly installed faster-whisper assets and records per-window language
-probabilities before recognition. Unsupported identified languages are typed
-window failures, retained alongside any successful windows.
+The first request plans transcription followed by local alignment; each retains
+its producer and exact inputs. The second defers word timing. Enrichment accepts
+the existing cloud job's default windows and prints contribution and selected
+projection handles for conversion. The source closure remains immutable.
+Cohere without a hint requires installed faster-whisper assets and records
+per-window language probabilities before recognition. Unsupported identified
+languages are typed window outcomes alongside any successful windows.

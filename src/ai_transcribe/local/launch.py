@@ -13,7 +13,7 @@ from .assets import LocalError, LocalPaths, read_json
 from .preflight import preflight
 from .runtime import isolated_environment, load_lock, runtime_lock
 from .worker import WorkerRequest
-from .families import compute_types
+from .families import compute_types, window_seconds
 from .transformer_worker import parse_request
 
 
@@ -55,7 +55,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
         if engine == "faster-whisper":
             WorkerRequest.from_dict(read_json(request_path))
         else:
-            parse_request(read_json(request_path), engine)
+            request, _ = parse_request(read_json(request_path), engine)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if output_path.exists():
             raise FileExistsError(output_path)
@@ -80,8 +80,9 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                 margin = (effective_policy().values["gpu_memory_margin_mb"] if gpu_memory_margin_mb is None
                           else gpu_memory_margin_mb)
                 memory_model = engine if engine != "faster-whisper" else model_name or model_digest
+                duration = {"input_seconds": window_seconds(request.chunks)} if engine == "qwen3-align" else {}
                 admission = admit_gpu(profile, memory_model, compute_type, margin,
-                                      observer=admission_observer)
+                                      observer=admission_observer, **duration)
                 process = subprocess.Popen(command, env=worker_environment(assets.runtime, hub_cache,
                                            gpu_uuid=admission.get("device_uuid")),
                                            start_new_session=True, pass_fds=(lease,), **streams)

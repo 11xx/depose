@@ -305,3 +305,49 @@ def test_unavailable_later_pass_is_recorded_without_discarding_text(context, tmp
     assert contribution.data["passes"][0]["status"]["processing"] == "unavailable"
     assert "Example" in (destination / contribution.data["projection"]["path"]).read_text()
     assert verify_bundle(destination) == ()
+
+
+@pytest.mark.parametrize("retain_pcm", [False, True])
+def test_existing_mai_cloud_windows_align_later_with_exact_text_and_stage_provenance(context, tmp_path, monkeypatch, retain_pcm):
+    from ai_transcribe.cloud import HTTPResponse
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", retain_pcm=retain_pcm)
+    tools = FakeTools(duration=121)
+    calls = []
+    original = provide(request, store=store, policy=policy, runner=tools,
+        http_transport=lambda payload: HTTPResponse(200, b'{"text":" Example text "}'))
+    assert original.status.processing is Processing.SUCCEEDED
+    before = tree(Path(request.bundle_dir))
+    worker = engine_worker(policy, tmp_path, monkeypatch, calls)
+    result = enrich(original.job_id, align=True, language="pt", profile="cpu", store=store, policy=policy,
+                    runner=tools, worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == ["qwen3-align"] and tree(Path(request.bundle_dir)) == before
+    destination = Path(result.data["bundle_dir"])
+    evidence = records(destination)
+    contribution = next(r for r in evidence if r.kind == "contribution")
+    inherited = next(r for r in evidence if r.kind == "transcription-passes").data["passes"]
+    assert inherited[0]["route"] == "openrouter:microsoft/mai-transcribe-2"
+    assert contribution.data["passes"][0]["kind"] == "align"
+    selected = next(r for r in evidence if r.kind == "layer-selection" and
+                    r.data["projection_id"] == result.data["projection_id"])
+    assert selected.data["units"] and all(u["text"] != u["timing"] for u in selected.data["units"])
+    assert verify_bundle(destination) == ()
+
+
+def test_cloud_window_above_aligner_limit_retains_text_with_unavailable_pass(context, tmp_path, monkeypatch):
+    from ai_transcribe.cloud import HTTPResponse
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", region_seconds=301)
+    original = provide(request, store=store, policy=policy, runner=FakeTools(duration=301),
+        http_transport=lambda payload: HTTPResponse(200, b'{"text":" Example text "}'))
+    result = enrich(original.job_id, align=True, language="pt", profile="cpu", store=store, policy=policy,
+                    runner=FakeTools(duration=301), worker=lambda *args, **kwargs: pytest.fail("oversized input ran"))
+    assert result.status.result_kind is ResultKind.PARTIAL
+    destination = Path(result.data["bundle_dir"])
+    contribution = next(r for r in records(destination) if r.kind == "contribution")
+    assert contribution.data["passes"][0]["status"]["processing"] == "unavailable"
+    assert "Example" in (destination / contribution.data["projection"]["path"]).read_text()
+    assert verify_bundle(destination) == ()

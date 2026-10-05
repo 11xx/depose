@@ -482,6 +482,22 @@ recognition, timing, resource peaks and accuracy require separate qualification.
 
 ## Qwen forced alignment
 
+Qwen3's [pinned model card](https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B-hf/blob/c07281df297b9905d24a508279258cccf987a064/README.md)
+declares inputs up to five minutes. The worker accepts at most 4,800,000
+reference samples at 16000 Hz, independently of Cohere's 35-second ASR cap.
+Windows exceeding that bound are refused before model loading. Cloud text from
+MAI-Transcribe-2 can consume its original default 60-second plan for alignment.
+
+CUDA BF16 admission uses an estimated fixed allowance of 2048 MiB and a variable
+allowance of 1024 MiB at 35 seconds. For the longest actual padded input, the
+variable allowance is `ceil(1024 * max(1, seconds / 35)^2)` MiB. The configured
+margin is added once. This is a conservative eager-attention planning estimate,
+not a measured long-window peak; runtime resource failures remain the backstop.
+The admission record retains input duration, fixed and variable allowances,
+reference duration, scaling method, estimated peak, margin and observed memory.
+CPU records retain input duration with GPU admission marked not applicable.
+
+
 `local install qwen3-align --profile cuda|cpu` selects its own PyTorch 2.10.0
 and Transformers 5.18.0 lock. It consumes the native
 `Qwen/Qwen3-ForcedAligner-0.6B-hf` format at its immutable catalog revision;

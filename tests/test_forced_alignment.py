@@ -64,3 +64,34 @@ def test_native_aligner_locks_have_separate_transformers_identity():
         lock, digest, _ = load_lock(profile, engine="qwen3-align")
         assert lock["distributions"]["transformers"] == "5.18.0"
         assert digest != load_lock(profile, engine="cohere-transcribe")[1]
+
+
+@pytest.mark.parametrize("seconds", [62, 300, 300 + 1 / 16000])
+def test_aligner_uses_its_own_sample_limit_before_model_loading(job, tmp_path, monkeypatch, seconds):
+    import wave
+    job = alignment_job(job, tmp_path)
+    request = json.loads(job["request_path"].read_text())
+    samples = round(seconds * 16000)
+    with wave.open(request["audio_path"], "wb") as stream:
+        stream.setparams((1, 2, 16000, samples, "NONE", "not compressed"))
+        stream.writeframes(b"\0\0" * samples)
+    request["chunks"] = [{"id": "example-window", "input_start": 0, "core_start": 0,
+                          "core_end": seconds, "input_end": seconds}]
+    write_json(job["request_path"], request)
+    loaded = []
+
+    class Backend:
+        def infer(self, audio, language, text):
+            assert len(audio) == samples and language == "pt" and text == "Example missing"
+            return {"text": text, "units": [{"word": "Example", "start": .2, "end": .7, "matched": True},
+                                            {"word": "missing", "start": .8, "end": 1.2, "matched": True}]}
+
+    def load(*args):
+        loaded.append(True)
+        return Backend()
+
+    monkeypatch.setattr(worker, "load_backend", load)
+    assert worker.run_worker(**job) == (0 if seconds <= 300 else 3)
+    assert bool(loaded) is (seconds <= 300)
+    if seconds > 300:
+        assert "300 second qwen3-align cap" in records(job)[-1]["error"]["message"]

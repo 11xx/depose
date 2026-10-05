@@ -137,37 +137,32 @@ results. [Provider documentation](docs/evidence-provider.md) describes evidence,
 receipts, status axes and conversion descriptors. Command options are available
 through `--help`; `--list-presets` prints the cloud catalog and selection order.
 
-Text and timing are independently attributed [evidence passes](docs/evidence-passes.md).
-`--model local:cohere-transcribe --timestamps word --language pt` requests
-Cohere text and a separate local Qwen3 alignment pass. Cloud chunk-only routes
-can use the same explicit alignment when verified local assets are available.
+## Cloud text with local word timing
 
-Cohere can consume an explicit language hint or an attributed language pass:
+MAI-Transcribe-2 supplies transcript text; the local Qwen3 forced aligner
+contributes word timing in a separate, attributed [evidence pass](docs/evidence-passes.md).
+With verified Qwen assets, request both layers in one job:
 
 ```bash
-ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
+ai-transcribe /srv/media/recording.webm \
+  --model openrouter:microsoft/mai-transcribe-2 --language pt --timestamps word
 ```
 
-Without `--language`, verified faster-whisper assets supply language evidence
-per window before Cohere recognition. Installation and model management remain
-explicit; missing assets and unsupported identified languages are recorded.
-
-To keep text immediately and request word timing later:
+To retain cloud text immediately and add word timing later:
 
 ```bash
-ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe \
-  --language pt --timestamps chunk
+ai-transcribe /srv/media/recording.webm \
+  --model openrouter:microsoft/mai-transcribe-2 --timestamps chunk
 ai-transcribe enrich JOB_ID --align --language pt
 ```
 
-The job handle is printed during transcription. Enrichment publishes an immutable
-contribution bundle and a merged projection, leaving the source bundle intact.
-Cloud text can follow the same flow with `--chunk-seconds 30`, or request local
-word timing immediately with `--timestamps word`. The aligner and language
-detector use separately installed, verified assets. See the
-[pass and contribution contract](docs/evidence-passes.md).
+The job handle is printed during transcription. Enrichment verifies the retained
+source and publishes a contribution bundle and merged projection. Default
+60-second cloud chunks fit the aligner's 300-second input limit, including
+padding. GPU admission scales its memory estimate to the longest input window.
+Runtime and model installation remain explicit; transcription performs neither.
 
-Convert a contribution's selected projection without choosing an ID:
+Convert a contribution's selected projection:
 
 ```bash
 ai-transcribe convert /srv/media/contribution --format vtt \
@@ -176,3 +171,14 @@ ai-transcribe convert /srv/media/contribution --format vtt \
 
 Markdown and VTT identify chunk-only timing; every conversion descriptor records
 timing quality and the per-unit evidence suppliers.
+
+Cohere can consume an explicit language hint or an attributed language pass:
+
+```bash
+ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
+```
+
+Without `--language`, verified faster-whisper assets supply language evidence
+per window before Cohere recognition. Cohere ASR uses 35-second inputs; its
+alignment pass follows the aligner's own limit. Missing assets and unsupported
+identified languages have explicit outcomes.

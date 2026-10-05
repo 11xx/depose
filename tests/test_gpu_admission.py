@@ -98,6 +98,24 @@ def test_compute_model_and_unknown_requirements_are_explicit():
     assert catalog.catalog_snapshot()["local"][0]["gpu_memory"][0]["units"] == "MiB"
 
 
+def test_alignment_memory_admission_scales_with_padded_window_and_records_estimate(monkeypatch):
+    monkeypatch.setattr(admission, "measure_gpu", lambda: measured(8192))
+    short = admission.admit_gpu("cuda", "qwen3-align", "bfloat16", 512, input_seconds=35)
+    cloud = admission.admit_gpu("cuda", "qwen3-align", "bfloat16", 512, input_seconds=62)
+    assert short["model_peak_mb"] == 3072 and short["required_mb"] == 3584
+    assert cloud["model_peak_mb"] > short["model_peak_mb"]
+    assert cloud["required_mb"] == cloud["model_peak_mb"] + 512
+    assert cloud["input_seconds"] == cloud["window_scaling"]["input_seconds"] == 62
+    assert cloud["window_scaling"]["method"] == "quadratic-above-reference"
+    assert cloud["requirement"]["provenance"] == "estimated"
+    observed = []
+    with pytest.raises(LocalError) as refused:
+        admission.admit_gpu("cuda", "qwen3-align", "bfloat16", 512, input_seconds=300, observer=observed.append)
+    assert refused.value.code == "local-resources-unavailable"
+    assert observed[0]["window_scaling"]["input_seconds"] == 300
+    assert observed[0]["required_mb"] > 8192
+
+
 @pytest.mark.parametrize("fallback", [True, False])
 def test_gpu_refusal_never_starts_worker_or_silently_switches_cpu(context, tmp_path, monkeypatch, fallback):
     request, policy, store = context

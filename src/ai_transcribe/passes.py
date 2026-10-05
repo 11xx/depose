@@ -119,7 +119,7 @@ def identify_language(writer, planned, segmentation, prepared, *, policy, work, 
 def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker, infer_worker,
           text_ref, language=(), profile=None, route=None, window_languages=None, explicit=False):
     from .local.composition import merge_alignment
-    from .local.families import COHERE_MAX_INPUT_SECONDS
+    from .local.families import ALIGNER_MAX_INPUT_SECONDS, ALIGNER_LIMIT_SOURCE
     align_rows, inference, problems, selected = (), None, (), route
     language_refs = tuple(dict.fromkeys(Reference.from_dict(w["source"]) for w in (window_languages or {}).values() if w.get("source")))
     consumed = (prepared.record, text_ref, *language_refs)
@@ -127,12 +127,13 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
     try:
         selected = selected or auxiliary_route(policy, "qwen3-align", profile=profile)
         plan_ref = plan_pass(writer, "align", selected, planned, segmentation, prepared, consumed=(text_ref, *language_refs),
-                             options={"languages": list(language), "window_languages": window_languages})
+                             options={"languages": list(language), "window_languages": window_languages,
+                                      "max_input_seconds": ALIGNER_MAX_INPUT_SECONDS, "input_limit_source": ALIGNER_LIMIT_SOURCE})
         consumed = (*consumed, plan_ref)
         if any(round(c.input_end * prepared.sample_rate) - round(c.input_start * prepared.sample_rate)
-               > COHERE_MAX_INPUT_SECONDS * prepared.sample_rate for c in planned.plan.chunks):
-            raise LocalError("alignment-failed", "Alignment windows exceed the admitted 35 second input limit",
-                             "Transcribe with shorter windows before requesting alignment.")
+               > ALIGNER_MAX_INPUT_SECONDS * prepared.sample_rate for c in planned.plan.chunks):
+            raise LocalError("alignment-failed", "Alignment windows exceed the published 300 second input limit",
+                             "Select a pass supporting the retained window length.")
         failure, inference, align_rows, state = infer_worker(
             selected, policy, worker, writer, work, planned, prepared, plan_ref, planned.record, None,
             languages=language, transcripts=window_texts(rows, planned), window_languages=window_languages)

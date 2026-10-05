@@ -956,8 +956,10 @@ borrowed bytes; workers check the same facts and rehash on a mismatch before
 engine import.
 
 GPU admission runs separately before each stage. The estimated batch-one peaks
-are 6656 MiB for Cohere BF16 and 3072 MiB for Qwen BF16; each adds the configured
-margin once. Admission is a point-in-time check, not a reservation. The routes
+are 6656 MiB for Cohere BF16 and 3072 MiB for Qwen BF16 at 35 seconds.
+Qwen's variable allowance scales with the longest padded window as documented in
+[local alignment admission](local-runtime.md#qwen-forced-alignment); the configured
+margin is added once. Admission is a point-in-time check, not a reservation. The routes
 remain `unqualified`; matched alignment predicts where supplied text fits and
 cannot establish that the text was audible.
 
@@ -997,10 +999,13 @@ never mutated. A consumer can verify and convert the contribution independently
 of source storage. Consumers ingesting only primary bundles retain their
 existing contract.
 
-Alignment uses admitted inputs of at most 35 seconds. Cohere's executed windows
-meet this limit. For cloud text intended for later local alignment, select
-`--chunk-seconds 30`; padding still belongs to the retained windows. Larger
-source windows retain explicit unavailable alignment outcomes and their text.
+Qwen3 alignment accepts inputs up to the pinned model card's 300-second limit.
+Cohere's independent ASR limit is 35 seconds. Default cloud windows, including
+padding, can be aligned in the same job or enriched later without changing
+their plan. Oversized windows retain unavailable alignment outcomes and text.
+The primary cloud composition is `openrouter:microsoft/mai-transcribe-2` for
+text and `local:qwen3-align` for words; either `--timestamps word` or a later
+`enrich JOB_ID --align --language pt` requests the separate timing pass.
 Retained PCM is reused; disposable PCM is decoded from retained audio with
 exact digest, sample and clock equality required before a worker starts.
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 from typing import Any
 
 from ..domain import Sha256, json_bytes
@@ -30,7 +31,10 @@ UNKNOWN_MEMORY = (
     GPUMemoryRequirement("int8_float16", 3500, "estimated", "Largest catalog Whisper peak plus headroom for unclassified manifests"),
 )
 COHERE_MEMORY = (GPUMemoryRequirement("bfloat16", 6656, "estimated", "Batch one with at most 35 seconds of PCM; unqualified"),)
-ALIGNER_MEMORY = (GPUMemoryRequirement("bfloat16", 3072, "estimated", "Batch one with at most 35 seconds of PCM; unqualified"),)
+ALIGNER_REFERENCE_SECONDS = 35.0
+ALIGNER_FIXED_MEMORY_MB = 2048
+ALIGNER_VARIABLE_MEMORY_MB = 1024
+ALIGNER_MEMORY = (GPUMemoryRequirement("bfloat16", 3072, "estimated", "Batch one at 35 seconds of PCM; unqualified"),)
 
 
 @dataclass(frozen=True)
@@ -66,9 +70,25 @@ LOCAL_CANDIDATES = (
 )
 
 
-def gpu_memory_requirement(model: str, compute_type: str) -> GPUMemoryRequirement:
-    if model in ("cohere-transcribe", "qwen3-align") and compute_type == "bfloat16":
-        return (COHERE_MEMORY if model == "cohere-transcribe" else ALIGNER_MEMORY)[0]
+def aligner_memory_scaling(input_seconds):
+    seconds = ALIGNER_REFERENCE_SECONDS if input_seconds is None else input_seconds
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("input duration must be finite and nonnegative")
+    ratio = max(1.0, seconds / ALIGNER_REFERENCE_SECONDS)
+    variable = math.ceil(ALIGNER_VARIABLE_MEMORY_MB * ratio ** 2)
+    return {"method": "quadratic-above-reference", "input_seconds": seconds,
+            "reference_seconds": ALIGNER_REFERENCE_SECONDS, "fixed_mb": ALIGNER_FIXED_MEMORY_MB,
+            "variable_reference_mb": ALIGNER_VARIABLE_MEMORY_MB, "variable_mb": variable}
+
+
+def gpu_memory_requirement(model: str, compute_type: str, *, input_seconds=None) -> GPUMemoryRequirement:
+    if model == "qwen3-align" and compute_type == "bfloat16":
+        scaling = aligner_memory_scaling(input_seconds)
+        return GPUMemoryRequirement(compute_type, scaling["fixed_mb"] + scaling["variable_mb"], "estimated",
+            f"Batch one, eager attention, {scaling['input_seconds']:g} second input; "
+            "2048 MiB fixed plus 1024 MiB at 35 seconds scaled quadratically; unqualified")
+    if model == "cohere-transcribe" and compute_type == "bfloat16":
+        return COHERE_MEMORY[0]
     requirements = next((row.gpu_memory for row in LOCAL_CANDIDATES if row.model == model), UNKNOWN_MEMORY)
     return next(row for row in requirements if row.compute_type == compute_type)
 

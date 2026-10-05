@@ -12,7 +12,7 @@ import wave
 from pathlib import Path
 
 from .assets import MODEL_MANIFEST, LocalError, read_json
-from .families import COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS, compute_types
+from .families import COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS, ALIGNER_MAX_INPUT_SECONDS, compute_types
 from .models import verify_manifest
 from .snapshot import verify_snapshot
 from .worker import RecordWriter, WorkerInterrupted, WorkerRequest, _error, _interrupt, _version, configure_offline, serialize_native
@@ -139,7 +139,8 @@ def load_backend(engine: str, model_path: Path, device: str, compute_type: str):
     return Backend()
 
 
-def validate_pcm(path: Path, chunks) -> int:
+def validate_pcm(path: Path, chunks, *, engine="cohere-transcribe") -> int:
+    cap = COHERE_MAX_INPUT_SECONDS if engine == "cohere-transcribe" else ALIGNER_MAX_INPUT_SECONDS
     with wave.open(str(path), "rb") as reader:
         if (reader.getcomptype() != "NONE" or reader.getnchannels() != 1
                 or reader.getsampwidth() != 2 or reader.getframerate() != 16000):
@@ -147,8 +148,8 @@ def validate_pcm(path: Path, chunks) -> int:
         samples = reader.getnframes()
     for chunk in chunks:
         first, last = round(chunk.input_start * 16000), round(chunk.input_end * 16000)
-        if not 0 <= first < last <= samples or last - first > COHERE_MAX_INPUT_SECONDS * 16000:
-            raise ValueError("window must contain reference samples and fit the 35 second cap")
+        if not 0 <= first < last <= samples or last - first > cap * 16000:
+            raise ValueError(f"window must contain reference samples and fit the {cap:g} second {engine} cap")
     return samples
 
 
@@ -203,7 +204,7 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
             writer.emit("request", audio_path=str(request.audio_path), language=language,
                         requested_language=request.language, chunks=[dataclasses.asdict(c) for c in request.chunks],
                         decoding=request.decoding)
-            samples = validate_pcm(request.audio_path, request.chunks)
+            samples = validate_pcm(request.audio_path, request.chunks, engine=engine)
             writer.emit("audio", reader="wav-pcm-s16le-mono", sample_rate=16000, samples=samples,
                         decode_wall_seconds=0.0, allocation="bounded-window")
             stage, load_started = "load", time.perf_counter()

@@ -111,10 +111,15 @@ def test_cloud_passes_receive_identical_base_core_and_padding_bounds(context):
     assert result.status.processing is Processing.SUCCEEDED
 
 
-def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, monkeypatch):
+@pytest.mark.parametrize("engine,model", [("openai", "gpt-transcribe"), ("openrouter", "microsoft/mai-transcribe-2")])
+@pytest.mark.parametrize("profile", ["cpu", "cuda"])
+def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, monkeypatch, engine, model, profile):
     from test_cohere_route import install, engine_worker
     request, policy, store = context
-    install(policy, tmp_path)
+    install(policy, tmp_path, profile)
+    if profile == "cuda":
+        from test_gpu_admission import measured
+        monkeypatch.setattr("ai_transcribe.local.admission.measure_gpu", lambda: measured(8192))
     calls, uploads = [], []
     aligned_worker = engine_worker(policy, tmp_path, monkeypatch, calls)
 
@@ -125,8 +130,8 @@ def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, mon
         assert any(a["role"] == "evidence-pass" for a in planned[0].data["inputs"])
         return aligned_worker(request_path, output_path, **options)
 
-    result = provide(replace(request, engine="openai", model="gpt-transcribe", timing="word", languages=("pt",)),
-        store=store, policy=policy, runner=FakeTools(duration=61.25),
+    result = provide(replace(request, engine=engine, model=model, timing="word", languages=("pt",)),
+        store=store, policy=policy, runner=FakeTools(duration=121),
         worker=worker,
         http_transport=lambda payload: uploads.append(payload) or HTTPResponse(200, b'{"text":" Example text "}'))
     assert result.status.processing is Processing.SUCCEEDED
@@ -134,10 +139,17 @@ def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, mon
     evidence = records(Path(request.bundle_dir))
     passes = next(r for r in evidence if r.kind == "transcription-passes").data["passes"]
     assert [p["kind"] for p in passes] == ["transcribe", "align"]
-    assert passes[0]["route"] == "openai:gpt-transcribe"
+    assert passes[0]["route"] == f"{engine}:{model}"
+    transport = next(r.data["plan"] for r in evidence if r.kind == "transport-plan")
+    assert max(c["input_end"] - c["input_start"] for c in transport["chunks"]) == 62
     assert passes[1]["route"].startswith("local:qwen3-align:")
     selection = next(r for r in evidence if r.kind == "layer-selection")
     assert all(u["text"] != u["timing"] and u["timing_basis"] == "aligned" for u in selection.data["units"])
+    align_inference = next(r for r in evidence if r.kind == "inference" and r.data["engine"] == "qwen3-align")
+    admission = align_inference.data["gpu_admission"]
+    assert admission["input_seconds"] == 62
+    if profile == "cuda":
+        assert admission["window_scaling"]["input_seconds"] == 62 and admission["model_peak_mb"] > 3072
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 

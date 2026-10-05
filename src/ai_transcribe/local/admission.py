@@ -7,7 +7,7 @@ import subprocess
 import time
 from dataclasses import asdict
 
-from ..catalog import gpu_memory_requirement
+from ..catalog import gpu_memory_requirement, aligner_memory_scaling
 from .assets import LocalError
 
 
@@ -42,14 +42,18 @@ def measure_gpu(*, runner=None, environ=None):
         return {**unknown, "reason": f"GPU memory query unavailable ({type(exc).__name__})"}
 
 
-def admit_gpu(profile, model, compute_type, margin_mb, *, observer=None):
+def admit_gpu(profile, model, compute_type, margin_mb, *, observer=None, input_seconds=None):
     if type(margin_mb) is not int or margin_mb < 0:
         raise ValueError("GPU memory margin must be a nonnegative integer")
     observation = {"status": "not-applicable", "device": profile, "model": model,
                    "compute_type": compute_type, "margin_mb": margin_mb, "observed_at": time.time(),
                    "free_mb": None, "required_mb": None, "model_peak_mb": None, "units": "MiB"}
+    if input_seconds is not None:
+        observation["input_seconds"] = input_seconds
     if profile == "cuda":
-        requirement = gpu_memory_requirement(model, compute_type)
+        requirement = gpu_memory_requirement(model, compute_type, input_seconds=input_seconds)
+        if model == "qwen3-align":
+            observation["window_scaling"] = aligner_memory_scaling(input_seconds)
         observation.update(measure_gpu(), requirement=asdict(requirement), model_peak_mb=requirement.peak_mb,
                            required_mb=requirement.peak_mb + margin_mb)
         observation["status"] = ("unmeasured" if observation["free_mb"] is None else

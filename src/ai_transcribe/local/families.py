@@ -5,6 +5,8 @@ COHERE_MAX_INPUT_SECONDS = 35.0
 COHERE_MAX_NEW_TOKENS = 1000
 COHERE_DECODER_POSITIONS = 1024
 ALIGNER_REVISION = "c07281df297b9905d24a508279258cccf987a064"
+ALIGNER_MAX_INPUT_SECONDS = 300.0
+ALIGNER_LIMIT_SOURCE = f"https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B-hf/blob/{ALIGNER_REVISION}/README.md"
 ENGINES = ("faster-whisper", "cohere-transcribe", "qwen3-align")
 MODEL_PINS = {
     "cohere-transcribe": ("CohereLabs/cohere-transcribe-03-2026", COHERE_REVISION),
@@ -25,3 +27,8 @@ def compute_types(engine: str, profile: str) -> tuple[str, ...]:
     if engine == "faster-whisper":
         return {"cuda": ("float16", "int8_float16"), "cpu": ("int8",)}[profile]
     return {"cuda": ("bfloat16",), "cpu": ("float32",)}[profile]
+
+
+def window_seconds(chunks, sample_rate=16000):
+    return max(((round(c.input_end * sample_rate) - round(c.input_start * sample_rate)) / sample_rate
+                for c in chunks), default=0.0)
