@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import socket
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from ai_transcribe.local.models import (
     RemoteFile, build_manifest, fetch_model, import_model, model_status, verify_model,
 )
 from ai_transcribe.local.preflight import preflight
-from ai_transcribe.local.runtime import install_runtime, load_lock, runtime_status, verify_runtime
+from ai_transcribe.local.runtime import LOCKS, install_runtime, load_lock, runtime_status, verify_runtime
 
 
 REVISION = "a" * 40
@@ -272,3 +273,38 @@ def test_cli_import_and_verify(paths, tmp_path, monkeypatch, capsys):
     (Path(model["path"]) / "model.bin").unlink()
     assert main(["models", "verify"]) == 1
     assert not json.loads(capsys.readouterr().out)[0]["verified"]
+
+
+@pytest.mark.parametrize("profile", ["cpu", "cuda"])
+def test_cli_install_summary_and_full_identity(paths, monkeypatch, capsys, profile):
+    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("ai_transcribe.local.cli.install_runtime",
+                        lambda profile, paths: install_runtime(profile, paths=paths, installer=fake_installer))
+    arguments = ["local", "install", "faster-whisper", "--profile", profile]
+    assert main(arguments) == 0
+    summary = json.loads(capsys.readouterr().out)
+    _, lock_digest, _ = load_lock(profile)
+    root = paths.runtimes / "faster-whisper" / lock_digest
+    assert summary == {"engine": "faster-whisper", "profile": profile, "lock_digest": lock_digest,
+                       "path": str(root), "verified": True}
+    assert main([*arguments, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == read_json(root / "runtime.json")
+
+
+def test_status_reports_current_lock_selection_even_when_invalid(paths, tmp_path):
+    cpu = install_runtime("cpu", paths=paths, installer=fake_installer)
+    cuda = install_runtime("cuda", paths=paths, installer=fake_installer)
+    locks = tmp_path / "locks"
+    shutil.copytree(LOCKS, locks)
+    lock_path = locks / "faster-whisper-cpu.json"
+    lock = read_json(lock_path)
+    lock["python"]["version"] = "3.12.16"
+    write_json(lock_path, lock)
+    current = install_runtime("cpu", paths=paths, locks=locks, installer=fake_installer)
+    Path(current["python"]).write_bytes(b"corrupt executable")
+    statuses = {record["path"]: record for record in runtime_status(paths, locks=locks)}
+    assert statuses[cpu["path"]]["selected_by"] == []
+    assert statuses[cuda["path"]]["selected_by"] == ["cuda"]
+    assert statuses[current["path"]]["selected_by"] == ["cpu"]
+    assert not statuses[current["path"]]["verified"]
+    assert statuses[current["path"]]["lock_digest"] == current["record"]["lock_digest"]

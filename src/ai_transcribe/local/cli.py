@@ -18,6 +18,7 @@ def main(argv: list[str]) -> int:
     install = commands.add_parser("install")
     install.add_argument("engine", choices=("faster-whisper",))
     install.add_argument("--profile", choices=("cuda", "cpu"), required=True)
+    install.add_argument("--json", action="store_true", help="Emit the full runtime.json identity")
     commands.add_parser("status")
     models = groups.add_parser("models", help="Manage pinned model manifests")
     commands = models.add_subparsers(dest="command", required=True)
@@ -36,7 +37,12 @@ def main(argv: list[str]) -> int:
         paths = LocalPaths()
         if args.group == "local":
             if args.command == "install":
-                result = install_runtime(args.profile, paths=paths)
+                runtime = install_runtime(args.profile, paths=paths)
+                record = runtime["record"]
+                result = record if args.json else {
+                    "engine": record["lock"]["engine"], "profile": record["lock"]["profile"],
+                    "lock_digest": record["lock_digest"], "path": runtime["path"], "verified": True,
+                }
             else:
                 result = {"runtimes": runtime_status(paths), "models": model_status(paths)}
         elif args.command == "fetch":

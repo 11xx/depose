@@ -173,19 +173,33 @@ def verify_runtime(profile: str, *, paths: LocalPaths | None = None, locks: Path
                          f"ai-transcribe local install faster-whisper --profile {profile}") from exc
 
 
-def runtime_status(paths: LocalPaths) -> list[dict]:
+def _current_selections(locks: Path) -> dict[str, list[str]]:
+    selections: dict[str, list[str]] = {}
+    try:
+        for profile in ("cpu", "cuda"):
+            _, lock_digest, _ = load_lock(profile, locks=locks)
+            selections.setdefault(lock_digest, []).append(profile)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise LocalError("runtime-lock-invalid", str(exc),
+                         "Restore the packaged runtime locks and requirements.") from exc
+    return selections
+
+
+def runtime_status(paths: LocalPaths, *, locks: Path = LOCKS) -> list[dict]:
     from .assets import HEX_DIGEST
 
+    selections = _current_selections(locks)
     records = []
     for root in sorted((paths.runtimes / "faster-whisper").glob("*")):
         if not HEX_DIGEST.fullmatch(root.name):
             continue
+        selection = {"lock_digest": root.name, "selected_by": selections.get(root.name, [])}
         try:
             installed = read_json(contained(root, "runtime.json"))
             record = _verify_root(root, installed["lock"], root.name)
             if digest(installed["lock"]) != root.name:
                 raise ValueError("runtime directory differs from lock digest")
-            records.append({"verified": True, **record})
+            records.append({"verified": True, **selection, **record})
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            records.append({"verified": False, "path": str(root), "error": str(exc)})
+            records.append({"verified": False, **selection, "path": str(root), "error": str(exc)})
     return records

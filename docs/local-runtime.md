@@ -34,6 +34,14 @@ A repeated installation reuses a verified matching worker or rebuilds an
 incomplete, corrupt or different worker installation. A failed rebuild retains
 the previous directory. Stop workers before reinstalling their runtime.
 
+`local install` prints a short JSON summary containing `engine`, `profile`,
+`lock_digest`, `path` and `verified`. `local install ... --json` prints the full
+installed identity retained in `runtime.json`, including its file inventory.
+`local status` includes each runtime's `lock_digest` and `selected_by` list of
+profiles whose packaged locks select that directory. Selection is independent
+of verification; an invalid selected runtime remains selected. Superseded
+runtimes have an empty `selected_by` list.
+
 Runtime locations are
 `$XDG_DATA_HOME/ai-transcribe/local/runtimes/faster-whisper/<lock-digest>/`.
 `env/bin/python` runs the worker; `interpreter/` contains the owned Python
