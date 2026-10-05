@@ -25,7 +25,7 @@ class EvidenceWriter:
         self.directory = Path(directory)
         self.manifest = EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), job_id, producer, status)
         self._closed = False
-        self._parent = disk.open_directory(self.directory.absolute().parent, create=True)
+        self._parent = disk.open_directory(self.directory.absolute().parent.resolve(), create=True)
         self._root = None
         self._folders = {}
         try:
@@ -68,9 +68,10 @@ class EvidenceWriter:
 
     def add_file(self, source: Path, *, extension: str, role: str) -> Reference | None:
         def chunks():
-            parent = disk.open_directory(Path(source).absolute().parent)
+            path = Path(source).resolve(strict=True)
+            parent = disk.open_directory(path.parent)
             try:
-                with os.fdopen(disk.open_regular(parent, Path(source).name), "rb") as handle:
+                with os.fdopen(disk.open_regular(parent, path.name), "rb") as handle:
                     yield from iter(lambda: handle.read(1024 * 1024), b"")
             finally:
                 os.close(parent)
@@ -109,7 +110,13 @@ class EvidenceWriter:
             target, digest, length = disk.publish_chunks(self._parent, self._folders[folder], name, chunks)
         except ProviderFailure:
             raise
-        except Exception:
+        except disk.SourceFailure as exc:
+            cause = exc.__cause__
+            if not isinstance(cause, (OSError, ValueError, TypeError)):
+                raise cause from exc
+            raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Artifact source could not supply valid bytes",
+                                               field=gap_path, arguments={"path": gap_path})) from exc
+        except OSError:
             problem = Problem.make(ErrorCode.STORAGE_FAILURE, "Artifact could not be published",
                                    field=gap_path, arguments={"path": gap_path})
             self.manifest = replace(self.manifest, gaps=(*self.manifest.gaps, Gap(gap_path, problem)))
@@ -164,7 +171,12 @@ def _invalid(field: str, reason: str) -> Problem:
 def verify_bundle(directory: Path) -> tuple[Problem, ...]:
     """Return closure problems without trusting paths or following symlinks."""
     try:
-        root = disk.open_directory(Path(directory))
+        directory = Path(directory).absolute()
+        parent = disk.open_directory(directory.parent.resolve())
+        try:
+            root = os.open(directory.name, disk._DIRECTORY_FLAGS, dir_fd=parent)
+        finally:
+            os.close(parent)
     except OSError:
         return (_invalid("$", "Bundle root is missing or is not a contained directory"),)
     try:

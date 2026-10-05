@@ -13,6 +13,22 @@ from .domain import ErrorCode, Problem, ProviderFailure, Sha256
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
+class SourceFailure(Exception):
+    """Failure obtaining or validating artifact bytes before publication."""
+
+
+def _source_chunks(chunks):
+    try:
+        for chunk in chunks:
+            if not isinstance(chunk, bytes):
+                raise TypeError("artifact chunks must be bytes")
+            yield chunk
+    except ProviderFailure:
+        raise
+    except Exception as exc:
+        raise SourceFailure from exc
+
+
 def open_directory(path: Path, *, create: bool = False) -> int:
     path = Path(os.path.abspath(path))
     descriptor = os.open(path.anchor, _DIRECTORY_FLAGS)
@@ -79,9 +95,7 @@ def publish_chunks(staging: int, destination: int, name: Callable[[Sha256], str]
     target = None
     try:
         digest, length = hashlib.sha256(), 0
-        for chunk in chunks:
-            if not isinstance(chunk, bytes):
-                raise TypeError("artifact chunks must be bytes")
+        for chunk in _source_chunks(chunks):
             digest.update(chunk)
             length += len(chunk)
             remaining = memoryview(chunk)

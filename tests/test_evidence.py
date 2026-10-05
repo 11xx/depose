@@ -130,30 +130,32 @@ def test_conflicting_existing_file_is_refused_without_replacement(tmp_path, fold
         assert not output.manifest.gaps
 
 
-def test_copy_failure_is_a_declared_gap_without_partial_bytes(tmp_path):
+def test_source_failure_is_invalid_without_partial_bytes_or_storage_gap(tmp_path):
     def broken():
         yield b"partial"
         raise OSError("Example read failure")
     with writer(tmp_path / "bundle") as output:
-        assert output.add_chunks(broken(), extension="bin", role="source") is None
-        gap = output.manifest.gaps[0]
-        output.add_record(record(Reference(gap.path)))
+        with pytest.raises(ProviderFailure) as error:
+            output.add_chunks(broken(), extension="bin", role="source")
+        assert error.value.problem.code is ErrorCode.INVALID_REQUEST
+        assert not output.manifest.gaps
         manifest = output.finish()
     assert not list((tmp_path / "bundle" / "files").iterdir())
-    assert manifest.status.reference_integrity is ReferenceIntegrity.MISSING
+    assert manifest.status.reference_integrity is ReferenceIntegrity.INTACT
     assert verify_bundle(tmp_path / "bundle") == ()
     assert not list(tmp_path.glob("*.partial"))
 
 
-def test_generator_failure_during_projection_is_a_gap(tmp_path):
+def test_generator_programming_failure_propagates_without_storage_gap(tmp_path):
     with writer(tmp_path / "bundle") as output:
         header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), output.manifest.job_id,
                                   PRODUCER, (), OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN), {})
         def broken():
             raise RuntimeError("Example worker failure")
             yield
-        assert output.add_projection(header, broken()) is None
-        assert output.manifest.gaps[0].path.endswith(".jsonl")
+        with pytest.raises(RuntimeError, match="Example worker failure"):
+            output.add_projection(header, broken())
+        assert not output.manifest.gaps
         output.finish()
     assert verify_bundle(tmp_path / "bundle") == ()
 
@@ -207,7 +209,10 @@ def test_symlinks_and_nonregular_files_are_never_followed(tmp_path, member):
     elif member in ("root", "ancestor"):
         alias = tmp_path / "alias"
         alias.symlink_to(directory if member == "root" else tmp_path, target_is_directory=True)
-        assert_invalid(alias if member == "root" else alias / "bundle")
+        if member == "root":
+            assert_invalid(alias)
+        else:
+            assert verify_bundle(alias / "bundle") == ()
         return
     else:
         target = directory / "files" / "extra.bin"
@@ -220,20 +225,43 @@ def test_symlinks_and_nonregular_files_are_never_followed(tmp_path, member):
     assert outside.read_bytes() == b"Example outside file"
 
 
-def test_writer_refuses_symlink_destination_and_source_is_a_gap(tmp_path):
+def test_writer_accepts_external_symlinks_but_refuses_bundle_root_symlink(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (tmp_path / "alias").symlink_to(outside, target_is_directory=True)
+    with writer(tmp_path / "alias" / "bundle") as output:
+        output.finish()
     with pytest.raises(OSError):
-        writer(tmp_path / "alias" / "bundle")
+        writer(tmp_path / "alias")
     source = tmp_path / "audio.bin"
     source.write_bytes(b"Example audio")
     (tmp_path / "source-alias").symlink_to(source)
     with writer(tmp_path / "bundle") as output:
-        assert output.add_file(tmp_path / "source-alias", extension="bin", role="source") is None
+        ref = output.add_file(tmp_path / "source-alias", extension="bin", role="source")
+        assert (output.directory / ref.path).read_bytes() == source.read_bytes()
         output.finish()
     assert verify_bundle(tmp_path / "bundle") == ()
-    assert not list(outside.iterdir())
+    assert verify_bundle(outside / "bundle") == ()
+
+
+def test_source_under_symlinked_ancestor_and_invalid_chunks(tmp_path):
+    source_dir = tmp_path / "media"
+    source_dir.mkdir()
+    (source_dir / "audio.bin").write_bytes(b"Example audio")
+    alias = tmp_path / "home-alias"
+    alias.symlink_to(source_dir, target_is_directory=True)
+    with writer(tmp_path / "bundle") as output:
+        assert output.add_file(alias / "audio.bin", extension="bin", role="source")
+        for chunks in (("invalid bytes",),):
+            with pytest.raises(ProviderFailure) as error:
+                output.add_chunks(chunks, extension="bin", role="source")
+            assert error.value.problem.code is ErrorCode.INVALID_REQUEST
+        with pytest.raises(ProviderFailure) as error:
+            output.add_file(alias / "missing.bin", extension="bin", role="source")
+        assert error.value.problem.code is ErrorCode.INVALID_REQUEST
+        assert not output.manifest.gaps
+        output.finish()
+    assert verify_bundle(tmp_path / "bundle") == ()
 
 
 def test_dangling_reference_prevents_manifest_publication(tmp_path):

@@ -730,8 +730,10 @@ exclusive OS lock on that directory until close. Concurrent writers and
 unpublished crash remnants are refused before acquisition or provider dispatch.
 The lock creates no closure member and is released when the process exits.
 
-An artifact read or publication failure contributes a declared gap and no
-partial member. References may name a declared gap, whose absence is explicit.
+Source read and byte-validation failures refuse with `invalid-request`;
+producer programming exceptions propagate to the caller. Storage I/O failures
+contribute a declared `storage-failure` gap and no partial member.
+References may name a declared gap, whose absence is explicit.
 The manifest reports missing reference integrity when gaps exist. A process
 crash can leave complete members without a manifest, or a staging file outside
 the bundle. Such an unpublished directory has no valid bundle result; callers
@@ -744,7 +746,8 @@ schema and enum values, relative layout, regular files, all byte lengths and
 hashes, ID/name agreement, transcript record IDs, job identity, explicit evidence
 references, segmentation and plan references, review-flag subjects, price
 evidence, declared gaps, and extra members. It rejects symlinks in the root,
-ancestors, artifact directories and files without traversing them. Unknown
+artifact directories and files without traversing them. Source paths and
+ancestors outside the bundle may resolve through symlinks. Unknown
 producer payloads stay opaque; their closure edges belong in `references`.
 
 ## Job receipts and dispatch
