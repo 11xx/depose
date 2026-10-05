@@ -16,7 +16,9 @@ from ai_transcribe.local.models import (
     RemoteFile, build_manifest, fetch_model, import_model, model_status, verify_model,
 )
 from ai_transcribe.local.preflight import preflight
-from ai_transcribe.local.runtime import LOCKS, install_runtime, load_lock, runtime_status, verify_runtime
+from ai_transcribe.local.runtime import (
+    LOCKS, install_runtime, load_lock, prune_runtimes, runtime_lock, runtime_status, verify_runtime,
+)
 
 
 REVISION = "a" * 40
@@ -308,3 +310,102 @@ def test_status_reports_current_lock_selection_even_when_invalid(paths, tmp_path
     assert statuses[current["path"]]["selected_by"] == ["cpu"]
     assert not statuses[current["path"]]["verified"]
     assert statuses[current["path"]]["lock_digest"] == current["record"]["lock_digest"]
+
+
+def test_prune_dry_run_then_removes_only_unselected_runtimes(paths, tmp_path):
+    old = install_runtime("cpu", paths=paths, installer=fake_installer)
+    cuda = install_runtime("cuda", paths=paths, installer=fake_installer)
+    locks = tmp_path / "locks"
+    shutil.copytree(LOCKS, locks)
+    lock_path = locks / "faster-whisper-cpu.json"
+    lock = read_json(lock_path)
+    lock["python"]["version"] = "3.12.16"
+    write_json(lock_path, lock)
+    current = install_runtime("cpu", paths=paths, locks=locks, installer=fake_installer)
+    Path(old["python"]).write_bytes(b"corrupt superseded runtime")
+    Path(current["python"]).write_bytes(b"corrupt selected runtime")
+    unrelated = paths.runtimes / "faster-whisper" / ".replaced-example"
+    unrelated.mkdir()
+
+    candidate = {"lock_digest": old["record"]["lock_digest"], "path": old["path"], "removed": False}
+    assert prune_runtimes(paths=paths, locks=locks) == {"dry_run": True, "runtimes": [candidate]}
+    assert Path(old["path"]).is_dir()
+    assert prune_runtimes(paths=paths, locks=locks, yes=True) == {
+        "dry_run": False, "runtimes": [{**candidate, "removed": True}],
+    }
+    assert not Path(old["path"]).exists()
+    assert Path(current["path"]).is_dir() and Path(cuda["path"]).is_dir()
+    assert unrelated.is_dir()
+    assert prune_runtimes(paths=paths, locks=locks, yes=True)["runtimes"] == []
+
+
+@pytest.mark.parametrize("yes", [False, True])
+def test_prune_refuses_all_candidates_when_one_is_in_use(paths, yes):
+    parent = paths.runtimes / "faster-whisper"
+    idle, busy = parent / ("a" * 64), parent / ("b" * 64)
+    idle.mkdir(parents=True)
+    busy.mkdir()
+    with runtime_lock(busy):
+        with pytest.raises(LocalError) as error:
+            prune_runtimes(paths=paths, yes=yes)
+        assert error.value.code == "runtime-in-use"
+        assert idle.is_dir() and busy.is_dir()
+    assert len(prune_runtimes(paths=paths, yes=True)["runtimes"]) == 2
+
+
+def test_prune_refuses_invalid_current_locks_before_deleting(paths, tmp_path):
+    candidate = paths.runtimes / "faster-whisper" / ("b" * 64)
+    candidate.mkdir(parents=True)
+    locks = tmp_path / "locks"
+    shutil.copytree(LOCKS, locks)
+    (locks / "faster-whisper-cpu.txt").write_text("corrupt requirements")
+    with pytest.raises(LocalError) as error:
+        prune_runtimes(paths=paths, locks=locks, yes=True)
+    assert error.value.code == "runtime-lock-invalid"
+    assert candidate.is_dir()
+
+
+def test_prune_refuses_symlink_candidates(paths, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel"
+    sentinel.write_text("retain")
+    parent = paths.runtimes / "faster-whisper"
+    parent.mkdir(parents=True)
+    candidate = parent / ("b" * 64)
+    candidate.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(LocalError, match="not a real directory"):
+        prune_runtimes(paths=paths, yes=True)
+    assert candidate.is_symlink() and sentinel.read_text() == "retain"
+
+
+def test_install_refuses_runtime_held_by_worker(paths):
+    installed = install_runtime("cpu", paths=paths, installer=fake_installer)
+    with runtime_lock(Path(installed["path"])):
+        with pytest.raises(LocalError) as error:
+            install_runtime("cpu", paths=paths, installer=lambda *args: pytest.fail("installed"))
+        assert error.value.code == "runtime-in-use"
+        assert verify_runtime("cpu", paths=paths) == installed
+
+
+def test_cli_prune_requires_yes_and_reports_in_use(paths, monkeypatch, capsys):
+    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
+    root = paths.runtimes / "faster-whisper" / ("b" * 64)
+    root.mkdir(parents=True)
+    assert main(["local", "prune"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["dry_run"] and not result["runtimes"][0]["removed"]
+    assert root.is_dir()
+    with runtime_lock(root):
+        assert main(["local", "prune", "--yes"]) == 1
+        assert json.loads(capsys.readouterr().err)["error"]["code"] == "runtime-in-use"
+        assert root.is_dir()
+    assert main(["local", "prune", "--yes"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert not result["dry_run"] and result["runtimes"][0]["removed"]
+    assert not root.exists()
+
+
+def test_prune_with_no_runtimes_does_not_create_directories(paths):
+    assert prune_runtimes(paths=paths) == {"dry_run": True, "runtimes": []}
+    assert not paths.runtimes.exists()

@@ -17,6 +17,8 @@ separate checks.
 ai-transcribe local install faster-whisper --profile cuda
 ai-transcribe local install faster-whisper --profile cpu
 ai-transcribe local status
+ai-transcribe local prune
+ai-transcribe local prune --yes
 ai-transcribe models fetch --engine faster-whisper --repo example/whisper-model \
   --revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --name example-model
 ai-transcribe models import /path/to/converted-model --name example-model
@@ -32,7 +34,7 @@ the NVIDIA driver. Installation checks observed distribution versions, copies
 the worker package into the environment and writes the runtime identity last.
 A repeated installation reuses a verified matching worker or rebuilds an
 incomplete, corrupt or different worker installation. A failed rebuild retains
-the previous directory. Stop workers before reinstalling their runtime.
+the previous directory. Installation refuses while a worker holds the runtime.
 
 `local install` prints a short JSON summary containing `engine`, `profile`,
 `lock_digest`, `path` and `verified`. `local install ... --json` prints the full
@@ -41,6 +43,22 @@ installed identity retained in `runtime.json`, including its file inventory.
 profiles whose packaged locks select that directory. Selection is independent
 of verification; an invalid selected runtime remains selected. Superseded
 runtimes have an empty `selected_by` list.
+
+`local prune` prints a JSON dry run listing runtime directories selected by
+neither packaged CPU nor CUDA lock. `local prune --yes` removes those directories;
+its result sets `dry_run` to false and marks each removed runtime with
+`removed: true`. Selected directories are retained even if verification fails.
+Invalid packaged locks prevent pruning. Both modes refuse if any candidate is
+in use, and check all candidates before removing any. Digest directories must
+be real directories; symlinks are refused. Other entries are left alone.
+
+The launcher holds a shared OS file lock on
+`runtimes/faster-whisper/.<lock-digest>.use.lock` from preflight through worker
+exit and passes the descriptor to the child. An exclusive lock protects
+installation and pruning. The worker's inherited descriptor keeps its runtime
+protected if the launcher dies. The OS releases locks when their last holder
+exits; a leftover lock file does not indicate use. Sidecar lock files remain at
+stable paths outside runtime inventories and are retained by pruning.
 
 Runtime locations are
 `$XDG_DATA_HOME/ai-transcribe/local/runtimes/faster-whisper/<lock-digest>/`.

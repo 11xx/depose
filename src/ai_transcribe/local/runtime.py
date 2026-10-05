@@ -7,17 +7,38 @@ import subprocess
 import tarfile
 import tempfile
 import urllib.request
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Callable
 
 from .assets import (
-    RUNTIME_SCHEMA, LocalError, LocalPaths, contained, digest, exclusive_lock,
+    HEX_DIGEST, RUNTIME_SCHEMA, LocalError, LocalPaths, contained, digest, exclusive_lock,
     file_digest, inventory, read_json, safe_relative, verify_files, write_json,
 )
 
 
 LOCKS = Path(__file__).parent / "locks"
 Installer = Callable[[Path, dict, Path], dict]
+
+
+@contextmanager
+def runtime_lock(root: Path, *, exclusive: bool = False):
+    """Keep the stable sidecar inode locked for runtime use or maintenance."""
+    import fcntl
+
+    root.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        lock_path = contained(root.parent, f".{root.name}.use.lock")
+    except ValueError as exc:
+        raise LocalError("runtime-invalid", str(exc), "Inspect the runtime usage lock path.") from exc
+    with lock_path.open("a") as stream:
+        try:
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            fcntl.flock(stream.fileno(), mode | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LocalError("runtime-in-use", f"runtime is in use: {root.name}",
+                             "Retry after workers and runtime maintenance finish.") from exc
+        yield stream.fileno()
 
 
 def load_lock(profile: str, *, locks: Path = LOCKS) -> tuple[dict, str, Path]:
@@ -106,7 +127,7 @@ def install_runtime(profile: str, *, paths: LocalPaths | None = None,
         lock, lock_digest, requirements = load_lock(profile, locks=locks)
         parent = paths.runtimes / "faster-whisper"
         root = parent / lock_digest
-        with exclusive_lock(parent / ".install.lock"):
+        with exclusive_lock(parent / ".install.lock"), runtime_lock(root, exclusive=True):
             backup = None
             if root.exists():
                 try:
@@ -186,8 +207,6 @@ def _current_selections(locks: Path) -> dict[str, list[str]]:
 
 
 def runtime_status(paths: LocalPaths, *, locks: Path = LOCKS) -> list[dict]:
-    from .assets import HEX_DIGEST
-
     selections = _current_selections(locks)
     records = []
     for root in sorted((paths.runtimes / "faster-whisper").glob("*")):
@@ -203,3 +222,30 @@ def runtime_status(paths: LocalPaths, *, locks: Path = LOCKS) -> list[dict]:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             records.append({"verified": False, **selection, "path": str(root), "error": str(exc)})
     return records
+
+
+def prune_runtimes(*, paths: LocalPaths | None = None, yes: bool = False, locks: Path = LOCKS) -> dict:
+    """Remove unselected runtime directories only when every candidate is idle."""
+    paths = paths or LocalPaths()
+    selections = _current_selections(locks)
+    parent = paths.runtimes / "faster-whisper"
+    result = {"dry_run": not yes, "runtimes": []}
+    if not parent.exists():
+        return result
+    try:
+        lock_path = contained(parent, ".install.lock")
+    except ValueError as exc:
+        raise LocalError("runtime-invalid", str(exc), "Inspect the runtime installation lock path.") from exc
+    with exclusive_lock(lock_path), ExitStack() as leases:
+        roots = [root for root in sorted(parent.iterdir())
+                 if HEX_DIGEST.fullmatch(root.name) and root.name not in selections]
+        for root in roots:
+            if root.is_symlink() or not root.is_dir():
+                raise LocalError("runtime-invalid", f"runtime is not a real directory: {root.name}",
+                                 "Inspect the runtime directory before pruning.")
+            leases.enter_context(runtime_lock(root, exclusive=True))
+        for root in roots:
+            if yes:
+                shutil.rmtree(root)
+            result["runtimes"].append({"lock_digest": root.name, "path": str(root), "removed": yes})
+    return result

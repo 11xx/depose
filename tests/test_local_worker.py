@@ -4,6 +4,7 @@ import dataclasses
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,10 +16,10 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from ai_transcribe.local import worker
-from ai_transcribe.local.assets import MODEL_MANIFEST, LocalError, LocalPaths, write_json
+from ai_transcribe.local.assets import MODEL_MANIFEST, LocalError, LocalPaths, read_json, write_json
 from ai_transcribe.local.launch import launch_worker
 from ai_transcribe.local.models import build_manifest, import_model
-from ai_transcribe.local.runtime import install_runtime
+from ai_transcribe.local.runtime import LOCKS, install_runtime, prune_runtimes, runtime_lock, verify_runtime
 
 
 @dataclasses.dataclass
@@ -310,7 +311,8 @@ def test_output_is_not_overwritten(job):
     assert job.output.read_text() == "existing attempt\n"
 
 
-def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypatch):
+@pytest.mark.parametrize("outcome", ["complete", "startup-error", "interrupted", "killed"])
+def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypatch, outcome):
     paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
     model = import_model(job.root, paths=paths)
 
@@ -324,9 +326,10 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
 
     runtime = install_runtime("cpu", paths=paths, installer=installer)
     caches = []
+    signals = []
 
     class Process:
-        def __init__(self, command, env, start_new_session):
+        def __init__(self, command, env, start_new_session, pass_fds):
             assert command[:5] == [runtime["python"], "-I", "-B", "-m", "ai_transcribe.local.worker"]
             assert command[command.index("--model") + 1] == model["path"]
             assert command[command.index("--model-manifest-digest") + 1] == model["manifest_digest"]
@@ -336,17 +339,114 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
             assert env["HF_HOME"] == str(cache)
             assert "PYTHONPATH" not in env and env["LD_LIBRARY_PATH"] == ""
             assert start_new_session is True
+            assert len(pass_fds) == 1
+            os.fstat(pass_fds[0])
+            with pytest.raises(LocalError, match="runtime-in-use"):
+                with runtime_lock(Path(runtime["path"]), exclusive=True):
+                    pytest.fail("unprotected runtime")
+            assert verify_runtime("cpu", paths=paths) == runtime
             caches.append(cache)
+            self.waits = 0
+            if outcome == "startup-error":
+                raise OSError("example start failure")
 
-        def wait(self):
+        def wait(self, timeout=None):
+            self.waits += 1
+            if outcome in ("interrupted", "killed") and self.waits == 1:
+                raise KeyboardInterrupt
+            if outcome == "killed" and timeout is not None:
+                raise subprocess.TimeoutExpired("worker", timeout)
             return 0
+
+        def send_signal(self, sig):
+            signals.append(sig)
+
+        def kill(self):
+            signals.append("kill")
 
     monkeypatch.setenv("PYTHONPATH", "/example/unrelated")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/example/unrelated")
     monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", Process)
-    assert launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
-                         compute_type="int8", paths=paths) == 0
+    if outcome == "startup-error":
+        with pytest.raises(LocalError, match="worker cannot start"):
+            launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
+                          compute_type="int8", paths=paths)
+    else:
+        expected = 130 if outcome in ("interrupted", "killed") else 0
+        assert launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
+                             compute_type="int8", paths=paths) == expected
+    assert signals == ([signal.SIGINT, "kill"] if outcome == "killed" else
+                       [signal.SIGINT] if outcome == "interrupted" else [])
     assert caches and not caches[0].exists()
+    with runtime_lock(Path(runtime["path"]), exclusive=True):
+        assert verify_runtime("cpu", paths=paths) == runtime
+
+
+def test_launcher_child_keeps_lease_after_launcher_failure(job, monkeypatch):
+    paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
+    model = import_model(job.root, paths=paths)
+
+    def installer(root, lock, requirements):
+        binary = root / "env/bin/python"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("example executable")
+        binary.chmod(0o700)
+        return {"python_path": "env/bin/python", "site_packages": "env/lib/python3.12/site-packages",
+                "python_version": lock["python"]["version"], "versions": lock["distributions"]}
+
+    runtime = install_runtime("cpu", paths=paths, installer=installer)
+    locks = job.tmp_path / "locks"
+    shutil.copytree(LOCKS, locks)
+    lock_path = locks / "faster-whisper-cpu.json"
+    lock = read_json(lock_path)
+    lock["python"]["version"] = "3.12.16"
+    write_json(lock_path, lock)
+    children = []
+    popen = subprocess.Popen
+
+    class Process:
+        def __init__(self, command, env, start_new_session, pass_fds):
+            child = popen([sys.executable, "-I", "-B", "-c",
+                           "import sys;print('ready',flush=True);sys.stdin.buffer.read(1)"],
+                          pass_fds=pass_fds, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            children.append(child)
+            assert child.stdout.readline() == b"ready\n"
+
+        def wait(self):
+            raise RuntimeError("example launcher failure")
+
+    monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", Process)
+    try:
+        with pytest.raises(RuntimeError, match="launcher failure"):
+            launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
+                          compute_type="int8", paths=paths)
+        with pytest.raises(LocalError, match="runtime-in-use"):
+            prune_runtimes(paths=paths, locks=locks, yes=True)
+        assert Path(runtime["path"]).is_dir()
+    finally:
+        for child in children:
+            child.stdin.close()
+            try:
+                child.wait(timeout=5)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+                child.stdout.close()
+    assert prune_runtimes(paths=paths, locks=locks, yes=True)["runtimes"][0]["removed"]
+
+
+def test_launcher_refuses_runtime_selection_changed_during_preflight(job, monkeypatch):
+    from ai_transcribe.local.preflight import LocalAssets
+
+    paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
+    changed = LocalAssets(runtime={"record": {"lock_digest": "b" * 64}}, model={})
+    monkeypatch.setattr("ai_transcribe.local.launch.preflight", lambda *args, **kwargs: changed)
+    monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", lambda *args, **kwargs: pytest.fail("started"))
+    with pytest.raises(LocalError, match="lock changed during preflight"):
+        launch_worker(job.request_path, job.output, profile="cpu", model_digest=job.manifest_digest,
+                      compute_type="int8", paths=paths)
+    assert not job.output.exists()
 
 
 def test_launcher_does_not_start_without_offline_preflight(job, monkeypatch):

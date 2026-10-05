@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .assets import LocalError, LocalPaths
 from .models import fetch_model, import_model, model_status, verify_model
-from .runtime import install_runtime, runtime_status
+from .runtime import install_runtime, prune_runtimes, runtime_status
 
 
 def main(argv: list[str]) -> int:
@@ -20,6 +20,8 @@ def main(argv: list[str]) -> int:
     install.add_argument("--profile", choices=("cuda", "cpu"), required=True)
     install.add_argument("--json", action="store_true", help="Emit the full runtime.json identity")
     commands.add_parser("status")
+    prune = commands.add_parser("prune", help="Remove runtimes selected by no current lock")
+    prune.add_argument("--yes", action="store_true", help="Remove candidates; otherwise only list them")
     models = groups.add_parser("models", help="Manage pinned model manifests")
     commands = models.add_subparsers(dest="command", required=True)
     fetch = commands.add_parser("fetch")
@@ -43,6 +45,8 @@ def main(argv: list[str]) -> int:
                     "engine": record["lock"]["engine"], "profile": record["lock"]["profile"],
                     "lock_digest": record["lock_digest"], "path": runtime["path"], "verified": True,
                 }
+            elif args.command == "prune":
+                result = prune_runtimes(paths=paths, yes=args.yes)
             else:
                 result = {"runtimes": runtime_status(paths), "models": model_status(paths)}
         elif args.command == "fetch":
