@@ -269,7 +269,9 @@ can leave an indeterminate job and an unpublished directory; neither is success.
 Every provider bundle contains exactly one `transcription-summary` evidence
 record with data schema `ai-transcribe-transcription-summary/1`. It is a small
 consumer view over the records and files that establish its facts. Every group
-has `references`, also flattened into the record's closure references. Unknown
+has direct `references` to those records and files, also flattened into the
+record's closure references. Copied digests and identities are verifiable from
+each group's references without following another record's references. Unknown
 facts are null. The groups are:
 
 - `source`: platform, video ID, URL, title and supplier assertion status.
@@ -288,7 +290,11 @@ facts are null. The groups are:
   unresolved selection; yielded partial text remains retained.
 
 Acquisition time records the provider's observation of acquired bytes, not a
-supplier's original download time. Local actual provider cost is zero; cloud
+supplier's original download time. `acquired_at`, `started_at` and `finished_at`
+are JSON numbers in UTC epoch seconds and may be fractional; unknown times are
+null. Native retained-audio bitrate comes from the ffprobe audio stream, falling
+back to its format observation when the stream has no usable bit rate. An
+unreported bitrate is null. Local actual provider cost is zero; cloud
 actual cost remains unknown without execution. Consumers verify that group
 references resolve and copied file digests agree with the manifest inventory.
 The summary is never the sole source of a fact.

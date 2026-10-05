@@ -52,6 +52,18 @@ def summary(directory):
     return rows[0].data
 
 
+def copied_digests(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if item is not None and (key == "sha256" or key.endswith(("_sha256", "_digest"))):
+                yield item
+            else:
+                yield from copied_digests(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from copied_digests(item)
+
+
 def fake_worker(request_path, output_path, *, status="complete", text=" Example", **options):
     request = json.loads(request_path.read_bytes())
     rows = [{"record": "start"},
@@ -114,6 +126,70 @@ def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
         assert group["sha256"] == str(artifact.sha256) == hashlib.sha256((directory / group["file"]).read_bytes()).hexdigest()
     assert data["acquisition"]["info_json"]["sha256"] == hashlib.sha256(Path(request.info_json).read_bytes()).hexdigest()
     assert {k: v for k, v in data["status"].items() if k != "references"} == manifest.status.to_dict()
+
+
+@pytest.mark.parametrize("codec", ["opus", "aac"])
+def test_summary_digests_and_identities_have_direct_evidence(context, tmp_path, codec):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(codec=codec, duration=1), worker=fake_worker)
+    assert result.status.processing is Processing.SUCCEEDED
+    directory = Path(request.bundle_dir)
+    data = summary(directory)
+    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    inventory = {a.path: a for a in (*manifest.files, *manifest.records, *manifest.projections)}
+    for group_name in ("source", "acquisition", "retained_audio", "inference", "projection", "status", "coverage"):
+        group = data[group_name]
+        direct = {r["path"]: inventory[r["path"]] for r in group["references"]}
+        for digest in copied_digests(group):
+            matches = [artifact for artifact in direct.values() if str(artifact.sha256) == digest]
+            assert matches, f"{group_name}: copied digest has no direct reference"
+            assert all(hashlib.sha256((directory / artifact.path).read_bytes()).hexdigest() == digest for artifact in matches)
+        for member in (group, group.get("info_json"), group.get("media")):
+            if member and member.get("file"):
+                assert member["file"] in direct
+    inference_files = {inventory[r["path"]].role: directory / r["path"] for r in data["inference"]["references"]
+                       if r["path"].startswith("files/")}
+    assert {"model-manifest", "runtime-identity", "worker-output", "worker-request"} <= inference_files.keys()
+    model = json.loads(inference_files["model-manifest"].read_bytes())
+    assert data["inference"]["model_repo"] == model["repo"]
+    assert data["inference"]["model_revision"] == model["revision"]
+    projection_refs = {r["path"] for r in data["projection"]["references"]}
+    assert f"projections/{data['projection']['id']}.jsonl" in projection_refs
+    assert all(f"records/{data['projection'][key]}.json" in projection_refs for key in ("segmentation_id", "plan_id"))
+    summary_record = next(r for r in records(directory) if r.kind == "transcription-summary")
+    assert {r.path for r in summary_record.references} == {r["path"] for group in data.values()
+                                                        if isinstance(group, dict) for r in group["references"]}
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("stream_rate,format_rate,expected", [("96000", "112000", 96),
+    (None, "112000", 112), ("N/A", "112000", 112), (None, None, None), ("nan", "inf", None)])
+def test_native_opus_bitrate_uses_retained_probe_observations(context, stream_rate, format_rate, expected):
+    request, policy, store = context
+
+    class Tools(FakeTools):
+        def __call__(self, argv):
+            result = super().__call__(argv)
+            if argv[0] == "ffprobe" and argv[1] != "-version":
+                probe = json.loads(result.stdout)
+                if stream_rate is not None:
+                    probe["streams"][0]["bit_rate"] = stream_rate
+                if format_rate is not None:
+                    probe["format"]["bit_rate"] = format_rate
+                result.stdout = json.dumps(probe).encode()
+            return result
+
+    result = provide(request, store=store, policy=policy, runner=Tools(duration=1))
+    assert result.status.processing is Processing.UNAVAILABLE
+    directory = Path(request.bundle_dir)
+    data = summary(directory)
+    assert data["retained_audio"]["bitrate_kbps"] == data["acquisition"]["media"]["bitrate_kbps"] == expected
+    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    probe_paths = {artifact.path for artifact in manifest.files if artifact.role == "ffprobe-observation"}
+    for group_name in ("retained_audio", "acquisition"):
+        probes = [ref for ref in data[group_name]["references"] if ref["path"] in probe_paths]
+        assert len(probes) == 1
 
 
 @pytest.mark.parametrize("worker_status,text", [("complete", None), ("complete", "Thanks for watching!"),

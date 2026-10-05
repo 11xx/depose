@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+
 from .domain import EvidenceRecord, IdKind, OpaqueId, Producer, Reference
 from .project import Projection
 from .stage_tools import record
@@ -87,16 +88,20 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
     if not source["references"]:
         source["references"] = _references(outcome_ref)
     media = None
+    bitrate = _observed_bitrate(writer, acquired) if acquired else None
     if acquired:
         media = {**(_file(writer, acquired.source) or {"file": None, "sha256": str(acquired.facts.content.sha256)}),
                  "bytes": acquired.facts.content.bytes, "codec": acquired.facts.codec,
-                 "bitrate_kbps": _bitrate(acquired.facts.audio_stream),
+                 "bitrate_kbps": bitrate,
                  "duration_ms": round(acquired.facts.duration * 1000)}
     acquisition_data = acquisition.data if acquisition else {}
     acquisition_group = {key: acquisition_data.get(key) for key in
                          ("acquired_at", "tool", "tool_version", "format_id")}
     acquisition_group.update(info_json=_file(writer, acquired.info_json) if acquired else None,
-                             media=media, references=source["references"])
+                             media=media, references=_references(
+                                 *(Reference(item["path"]) for item in source["references"]),
+                                 acquired.source if acquired else None,
+                                 acquired.facts.probe_output if acquired else None))
     retained = {"file": None, "sha256": None, "bytes": None, "codec": None, "bitrate_kbps": None,
                 "derivation": None, "derived_from_sha256": None, "references": _references(outcome_ref)}
     if prepared:
@@ -104,15 +109,19 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
         derived = observation.data["derived"]
         retained.update(**_file(writer, prepared.retained_audio), bytes=prepared.retained_content.bytes,
                         codec="opus", bitrate_kbps=observation.options.get("opus_kbps") if derived
-                        else _bitrate(acquired.facts.audio_stream), derivation="transcode" if derived else "native",
+                        else bitrate, derivation="transcode" if derived else "native",
                         derived_from_sha256=str(acquired.facts.content.sha256) if derived else None,
-                        references=_references(prepared.retained_record, prepared.retained_audio))
+                        references=_references(prepared.retained_record, prepared.retained_audio,
+                                               acquired.record, acquired.source, acquired.facts.probe_output))
     inference = {key: None for key in ("engine", "engine_version", "model", "model_repo", "model_revision",
                  "model_manifest_digest", "device", "compute_type", "decoding", "language", "route_kind",
                  "fallback_reason", "estimated_cost_usd", "actual_cost_usd", "started_at", "finished_at")}
     if inference_ref:
-        inference.update(_record(writer, inference_ref).data)
-    inference["references"] = _references(inference_ref or outcome_ref)
+        inference_record = _record(writer, inference_ref)
+        inference.update(inference_record.data)
+        inference["references"] = _references(inference_ref, *inference_record.references)
+    else:
+        inference["references"] = _references(outcome_ref)
     projection_group = {"id": str(projection.header.id) if projection else None,
                         **(_file(writer, projection_ref) or {"file": None, "sha256": None}),
                         "segmentation_id": str(segmentation.speech_map.id) if segmentation else None,
@@ -133,9 +142,17 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
          "status": status, "coverage": coverage}))
 
 
-def _bitrate(stream):
+def _observed_bitrate(writer, acquired):
+    bitrate = _bitrate(acquired.facts.audio_stream)
+    if bitrate is not None:
+        return bitrate
+    probe = json.loads((writer.directory / acquired.facts.probe_output.path).read_bytes())
+    return _bitrate(probe.get("format", {}))
+
+
+def _bitrate(observation):
     try:
-        value = float(stream["bit_rate"]) / 1000
+        value = float(observation["bit_rate"]) / 1000
         return value if math.isfinite(value) and value >= 0 else None
     except (KeyError, TypeError, ValueError):
         return None
