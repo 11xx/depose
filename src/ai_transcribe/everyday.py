@@ -26,6 +26,7 @@ from .provider import ProviderPolicy, job_result, run as run_job, submit
 from .provider_cli import exit_code
 from .stage_tools import invalid, observe, subprocess_runner
 from .surface import ProvideRequest, route_selector, _request as normalize_request
+from .region_policy import region_arguments
 
 CURRENT = "current.json"
 
@@ -42,7 +43,7 @@ def _request(args, source, info, bundle):
         languages=tuple(args.language), prompt=args.prompt, keywords=tuple(args.keyword),
         diarization=args.diarize, region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,
         retain_source=args.keep_temp_media,
-        cookies_from_browser=args.cookies_from_browser))
+        cookies_from_browser=args.cookies_from_browser, **region_arguments(args)))
 
 
 def _signature(request):

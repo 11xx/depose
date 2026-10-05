@@ -10,6 +10,7 @@ from .domain import (
     ReferenceIntegrity, ResultKind, Sha256, Status, Wire,
 )
 from .settings import validate
+from .region_policy import effective_region_policies, route_region_policy
 from .provider import ProviderPolicy, ProviderQuery, RouteObservation, _observe
 
 
@@ -34,8 +35,11 @@ class PlanRequest(Wire):
 
     prefer: str | None = None
     fallback: bool | None = None
+    region_policies: dict | None = None
 
     def __post_init__(self):
+        if self.region_policies is not None:
+            effective_region_policies(sources=self.region_policies)
         for key in ("prefer", "fallback"):
             if getattr(self, key) is not None:
                 validate(key, getattr(self, key))
@@ -52,6 +56,7 @@ class PlannedRoute(Wire):
     route: RouteObservation
     activation: Literal["initial", "local-unavailable", "cloud-route-unavailable"]
     rationale: str
+    region_policy: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,7 @@ def _invalid(message: str, **arguments) -> ProviderEnvelope:
 def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelope:
     """Resolve a request without dispatch; cloud routes retain explicit activation conditions."""
     policy = policy.with_overrides(prefer=request.prefer, fallback=request.fallback)
+    request = replace(request, region_policies=effective_region_policies(sources=request.region_policies))
     if request.backend != "auto" or request.route is not None:
         kind = ("local" if request.route.startswith("local:") else "cloud") if request.route else (
             "local" if request.backend == "local" else "cloud")
@@ -144,7 +150,7 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
         if route.warnings:
             rationale += "; " + "; ".join(route.warnings)
         counts[kind] += 1
-        ordered.append(PlannedRoute(route, activation, rationale))
+        ordered.append(PlannedRoute(route, activation, rationale, route_region_policy(request.region_policies, route.engine)))
     included = {entry.route.id for entry in ordered}
     skipped = []
     for route in observations:

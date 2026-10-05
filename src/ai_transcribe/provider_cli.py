@@ -7,6 +7,7 @@ import signal
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status
 from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status, provide, provider_list, enrich
 from .settings import add_policy_arguments, effective_policy, settings_path
+from .region_policy import add_region_arguments, region_arguments, effective_region_policies
 from .stage_tools import invalid
 from .surface import ProvideRequest
 
@@ -62,6 +63,7 @@ def main(argv):
     execution.add_argument("--profile", "--device", dest="profile", choices=("cpu", "cuda"))
     execution.add_argument("--compute-type", choices=("int8", "float16", "int8_float16", "bfloat16", "float32"))
     add_policy_arguments(execution)
+    add_region_arguments(execution)
     execution.add_argument("--price-max-age-days", type=int, default=90)
     execution.add_argument("--offline", action="store_true")
     execution.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto")
@@ -113,7 +115,7 @@ def main(argv):
                 timing="any" if args.timestamps == "chunk" else args.timestamps, languages=tuple(args.language),
                 prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize,
                 region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media, retain_source=args.keep_source or args.keep_temp_media,
-                cookies_from_browser=args.cookies_from_browser),
+                cookies_from_browser=args.cookies_from_browser, **region_arguments(args)),
                 operation_key=args.operation_key)
     except ProviderFailure as exc:
         result = ProviderEnvelope(argv[0], status=Status(Processing.FAILED), problems=(exc.problem,))
@@ -132,12 +134,14 @@ def settings_view(argv):
     parser = Parser(prog="ai-transcribe settings")
     parser.add_argument("--json", action="store_true")
     add_policy_arguments(parser)
+    add_region_arguments(parser)
     try:
         args = parser.parse_args(argv)
         policy = effective_policy(prefer=args.prefer, fallback=args.fallback, max_cost_usd=args.max_cost,
                                   gpu_memory_margin_mb=args.gpu_memory_margin_mb)
         result = ProviderEnvelope("settings", status=Status(Processing.SUCCEEDED),
-                                  data={"file": str(settings_path()), "policy": policy.evidence()})
+                                  data={"file": str(settings_path()), "policy": policy.evidence(),
+                                        "regions": effective_region_policies(**region_arguments(args))})
     except ProviderFailure as exc:
         result = ProviderEnvelope("settings", status=Status(Processing.FAILED), problems=(exc.problem,))
     except ValueError as exc:

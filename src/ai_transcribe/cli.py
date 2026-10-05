@@ -11,6 +11,7 @@ from .catalog.presets import USE_CASES, format_presets, preset_names
 from .domain import ErrorCode, ProviderFailure
 from .everyday import run as run_everyday
 from .settings import add_policy_arguments
+from .region_policy import add_region_arguments
 from .provider_cli import Parser, _interrupt
 
 
@@ -38,6 +39,7 @@ def _parse_args(argv):
     parser.add_argument("--chunk-seconds", type=float, default=60, help="Fixed segmentation region width, at least 2 seconds")
     parser.add_argument("--cookies-from-browser")
     add_policy_arguments(parser)
+    add_region_arguments(parser)
     parser.add_argument("--price-max-age-days", type=int, default=90)
     parser.add_argument("--offline", action="store_true", help="Local source and engines only; no model downloads")
     parser.add_argument("--profile", "--device", dest="profile", choices=("cpu", "cuda"))

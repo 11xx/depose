@@ -73,6 +73,13 @@ policy overrides as transcription. `provider list` also reports the policy.
 Submissions retain the effective values and sources, so pending jobs keep their
 policy even if the settings file changes. Request reuse includes that policy.
 
+Region selection has separate defaults per engine family: Cohere uses `gate`,
+faster-whisper and cloud use `observe`. `--regions off|observe|gate` overrides
+the mode. To require a registered region provider for Cohere, configure
+`requires_regions = true` under `[regions.cohere-transcribe]`.
+The [region policy reference](docs/evidence-provider.md#operator-settings-and-submissions)
+describes thresholds, provider registration and retained provenance.
+
 Local-first and cloud-first one-off requests use the same shared ceiling:
 
 ```bash

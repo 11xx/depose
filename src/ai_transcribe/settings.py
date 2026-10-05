@@ -38,6 +38,13 @@ def read_settings(path: Path | None = None) -> dict:
         raise ValueError(f"{path}: settings: {exc}") from exc
     result = {}
     for section, fields in value.items():
+        if section == "regions":
+            from .region_policy import validate_region_settings
+            try:
+                result[section] = validate_region_settings(fields)
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+            continue
         if section not in SECTIONS or not isinstance(fields, dict):
             raise ValueError(f"{path}: {section}: unknown section or invalid table")
         for key, item in fields.items():

@@ -32,6 +32,7 @@ from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_
 from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
 from .settings import effective_policy, validate
+from .region_policy import effective_region_policies, region_overrides
 from .summary import PRODUCER, write_summary
 from .passes import align, identify_language, pass_record, select_layers, layer_outcomes, partial_windows, controlled_partial, job_outcome
 
@@ -67,17 +68,26 @@ class ProvideRequest(Wire):
     fallback: bool | None = None
     gpu_memory_margin_mb: int | None = None
     policy_sources: dict | None = None
+    region_mode: str | None = None
+    requires_regions: bool | None = None
+    region_provider: str | None = None
+    region_options: dict | None = None
+    region_policy_sources: dict | None = None
 
     def to_dict(self):
         value = super().to_dict()
         resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
                                     max_cost_usd=self.max_cost_usd, gpu_memory_margin_mb=self.gpu_memory_margin_mb)
         value.update(resolved.values, policy_sources=resolved.evidence())
+        value["region_policy_sources"] = effective_region_policies(sources=self.region_policy_sources,
+            region_mode=self.region_mode, requires_regions=self.requires_regions,
+            region_provider=self.region_provider, region_options=self.region_options)
         defaults = {"profile": None, "compute_type": None, "backend": "auto", "also": [],
                     "sort": "preset", "use_case": None, "timing": "any", "languages": [],
                     "prompt": None, "keywords": [], "diarization": False, "region_seconds": 60.0,
                     "prefer": None, "fallback": None, "gpu_memory_margin_mb": None, "policy_sources": None,
                     "retain_pcm": False, "retain_source": False, "cookies_from_browser": None}
+        defaults.update(region_mode=None, requires_regions=None, region_provider=None, region_options=None)
         for key, default in defaults.items():
             if value[key] == default:
                 del value[key]
@@ -86,6 +96,10 @@ class ProvideRequest(Wire):
     def __post_init__(self):
         if not self.source or not self.bundle_dir:
             raise ValueError("source and bundle directory are required")
+        region_overrides(region_mode=self.region_mode, requires_regions=self.requires_regions,
+                         region_provider=self.region_provider, region_options=self.region_options)
+        if self.region_policy_sources is not None:
+            effective_region_policies(sources=self.region_policy_sources)
         if bool(self.engine) != bool(self.model) or self.preset and self.engine:
             raise ValueError("select engine and model together, or a preset")
         if self.preset is not None and self.preset not in catalog.PRESETS:
@@ -309,10 +323,12 @@ def provide(request: ProvideRequest | dict, *, wait=True, operation_key=None, st
 
 
 def _selection(request, query, policy):
+    region_options = {"region_policies": request.region_policy_sources}
     if not request.engine:
-        return PlanRequest(query, preset=request.preset, backend=request.backend, sort=request.sort, use_case=request.use_case)
+        return PlanRequest(query, preset=request.preset, backend=request.backend, sort=request.sort,
+                           use_case=request.use_case, **region_options)
     if request.engine not in {row.engine for row in catalog.LOCAL_CANDIDATES}:
-        return PlanRequest(query, route=f"{request.engine}:{request.model}")
+        return PlanRequest(query, route=f"{request.engine}:{request.model}", **region_options)
     routes, _, _ = _observe(query, policy)
     model = request.model
     matches = [r for r in routes if r.backend == "local" and r.engine == request.engine and r.model == model]
@@ -330,7 +346,7 @@ def _selection(request, query, policy):
     if not matches:
         raise invalid("profile", "Local route has no matching runtime profile")
     route = next((r for r in matches if r.eligible), matches[0])
-    return PlanRequest(query, route=route.id)
+    return PlanRequest(query, route=route.id, **region_options)
 
 
 def _unavailable(code, detail, route=None):

@@ -917,6 +917,34 @@ request reuse and produces a different request fingerprint.
 credentials or local assets. `--prefer`, `--fallback` / `--no-fallback`, `--max-cost` and
 `--gpu-memory-margin-mb` show the same precedence used for a request.
 
+Region policy is resolved per engine family and frozen in
+`region_policy_sources`, independently of routing preferences. Request fields
+`region_mode`, `requires_regions`, `region_provider` and `region_options`
+override the `[regions]` table, then its family tables (`cohere-transcribe`,
+`faster-whisper`, `cloud`) override common settings. Every option retains
+`default`, `settings` or `request` provenance. Route plans include the selected
+family's policy, so a fallback or an additional route has its own decision.
+
+Modes are `off`, `observe` and `gate`. Cohere defaults to `gate`; faster-whisper
+and cloud default to `observe`. `requires_regions` is an operator opt-in:
+
+```toml
+[regions.cohere-transcribe]
+mode = "gate"
+requires_regions = true
+```
+
+The starting options are `vocal_threshold = 0.15`, `min_skip_seconds = 10`,
+`bridge_seconds = 2`, `padding_seconds = 1` and `provider = "phonotope"`.
+Gate uses `max(speech, singing)` and excludes only continuously low vocal
+scores in sufficiently long runs after short-gap bridging; music cannot
+cause exclusion. Uncertain, failed and unavailable classifications stay
+selected. These thresholds are recorded options, not calibrated guarantees.
+`--regions`, `--requires-regions` / `--no-requires-regions`, `--region-provider`
+and `--region-vocal-threshold`, `--region-min-skip-seconds`,
+`--region-bridge-seconds`, `--region-padding-seconds` supply request overrides.
+`settings --json` reports all family policies without loading assets.
+
 ## Serial local ASR and alignment
 
 `local:cohere-transcribe` selects an untimed transcription provider. A word
