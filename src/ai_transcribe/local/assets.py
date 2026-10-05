@@ -155,10 +155,13 @@ def exclusive_lock(path: Path):
 
 class LocalPaths:
     def __init__(self, *, data: Path | None = None, cache: Path | None = None,
-                 config: Path | None = None):
+                 config: Path | None = None, hub: Path | None = None):
         self.data = data or Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "ai-transcribe"
         self.cache = cache or Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ai-transcribe"
         self.config = config or Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ai-transcribe"
         self.runtimes = self.data / "local/runtimes"
         self.models = self.cache / "models"
         self.names = self.config / "model-names.json"
+        hf_home = Path(os.environ.get("HF_HOME", Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+                                     / "huggingface"))
+        self.hub = hub or Path(os.environ.get("HF_HUB_CACHE", os.environ.get("HUGGINGFACE_HUB_CACHE", hf_home / "hub")))

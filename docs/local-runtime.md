@@ -1,7 +1,7 @@
-# Owned local transcription assets
+# Verified local transcription assets
 
 The local subsystem owns its Python environment, engine libraries, worker code
-and model files. Asset management is explicit; provider jobs and everyday transcription only
+and owned model files or manifests for borrowed snapshots. Asset management is explicit; provider jobs and everyday transcription only
 consume verified assets. Status, verification and preflight require no network
 and do not import an engine or load a model.
 
@@ -370,3 +370,36 @@ JSON measurements and a Markdown summary. Scores, source-clock timestamp
 errors, memory scopes and the external manifest format are documented in
 [the benchmark workspace](../war/README.md#local-qualification-benchmark).
 Benchmark observations require qualification before catalog defaults change.
+
+## Borrowed Hugging Face snapshots and licence provenance
+
+`models borrow --engine cohere-transcribe|qwen3-align --repo OWNER/NAME
+--revision COMMIT --name NAME` registers a complete pinned snapshot in the
+standard Hugging Face hub cache. The approved root follows `HF_HUB_CACHE`,
+`HUGGINGFACE_HUB_CACHE`, `HF_HOME`, then the XDG cache default. Only an owned
+manifest is published in the model registry; weights remain in place. The
+snapshot inventory binds every present file to its path, size, SHA-256 and
+resolved repository blob identity. Required files, remote-code modules and
+remote file identities are verified before registration. Directory symlinks,
+cache escapes, missing files and changed or additional files are refused.
+Verification rehashes borrowed bytes on every observation, including launch;
+shared cache contents are never mutated or pruned. Repair requires restoring
+the pinned snapshot explicitly and registering it again.
+
+Registration observes pinned hub metadata and retrieves only the model card
+when it is absent locally. Explicit downloads use `huggingface_hub` token
+resolution (`HF_TOKEN`, then the saved token). Tokens are excluded from workers,
+manifests and evidence. Download failures retain an actionable, credential-free
+message. Transcription performs no downloads or token lookup.
+
+The optional manifest `licensing` field links a declared SPDX identifier to
+observations from pinned `README.md` front matter and hub `cardData.license`.
+Each observation retains its content, pinned coordinates, field and digest;
+the model-card observation includes its repository-relative file path. Missing
+model-card declarations remain `unknown`; conflicting declarations are refused.
+A canonical Apache-2.0 text artifact is packaged once, independently hashed,
+and shared across manifests declaring that identifier. Its descriptor records
+source URL, retrieval date and `shipped_by_model_repository: false`. The
+repository's own licence files remain in `licenses`. Fetches and newly built
+manifests use this shape, including faster-whisper; manifests without the
+optional field retain their existing verification contract.

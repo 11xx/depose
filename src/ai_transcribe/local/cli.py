@@ -8,6 +8,8 @@ from pathlib import Path
 from .assets import LocalError, LocalPaths
 from .models import fetch_model, import_model, model_status, verify_model
 from .runtime import install_runtime, prune_runtimes, runtime_status
+from .snapshot import borrow_snapshot
+from .families import ENGINES
 
 
 def main(argv: list[str]) -> int:
@@ -26,10 +28,15 @@ def main(argv: list[str]) -> int:
     models = groups.add_parser("models", help="Manage pinned model manifests")
     commands = models.add_subparsers(dest="command", required=True)
     fetch = commands.add_parser("fetch")
-    fetch.add_argument("--engine", choices=("faster-whisper",), required=True)
+    fetch.add_argument("--engine", choices=ENGINES, required=True)
     fetch.add_argument("--repo", required=True)
     fetch.add_argument("--revision", required=True)
     fetch.add_argument("--name")
+    borrow = commands.add_parser("borrow", help="Register a verified shared Hugging Face snapshot without copying weights")
+    borrow.add_argument("--engine", choices=("cohere-transcribe", "qwen3-align"), required=True)
+    borrow.add_argument("--repo", required=True)
+    borrow.add_argument("--revision", required=True)
+    borrow.add_argument("--name")
     importing = commands.add_parser("import")
     importing.add_argument("directory", type=Path)
     importing.add_argument("--name")
@@ -51,7 +58,9 @@ def main(argv: list[str]) -> int:
             else:
                 result = {"runtimes": runtime_status(paths, force=args.verify), "models": model_status(paths, force=args.verify)}
         elif args.command == "fetch":
-            result = fetch_model(args.repo, args.revision, paths=paths, name=args.name)
+            result = fetch_model(args.repo, args.revision, paths=paths, name=args.name, engine=args.engine)
+        elif args.command == "borrow":
+            result = borrow_snapshot(args.repo, args.revision, engine=args.engine, paths=paths, name=args.name)
         elif args.command == "import":
             result = import_model(args.directory, paths=paths, name=args.name)
         else:

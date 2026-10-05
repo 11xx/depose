@@ -19,6 +19,8 @@ from .assets import (
     contained, digest, exclusive_lock, file_digest, inventory, read_json,
     safe_relative, verify_files, write_json,
 )
+from .families import REQUIRED, MODEL_PINS
+from .licensing import declaration, verify_declaration
 
 
 REQUIRED_FILES = {"model.bin", "config.json", "tokenizer.json", "preprocessor_config.json"}
@@ -41,7 +43,7 @@ class ModelFetcher(Protocol):
 
 
 class HubFetcher:
-    """Anonymous, explicit downloads from an exact Hugging Face revision."""
+    """Explicit revision downloads using standard Hugging Face authentication."""
 
     def files(self, repo: str, revision: str) -> list[RemoteFile]:
         url = f"https://huggingface.co/api/models/{urllib.parse.quote(repo, safe='/')}/revision/{revision}?blobs=true"
@@ -49,6 +51,8 @@ class HubFetcher:
             metadata = json.load(response)
         if metadata["sha"].lower() != revision:
             raise ValueError("repository revision mismatch")
+        self.metadata = {"repo": repo, "revision": revision,
+                         "license": metadata.get("cardData", {}).get("license")}
         files = []
         for entry in metadata["siblings"]:
             lfs = entry.get("lfs")
@@ -58,10 +62,15 @@ class HubFetcher:
         return files
 
     def download(self, repo: str, revision: str, file: RemoteFile, target: Path) -> None:
-        url = (f"https://huggingface.co/{urllib.parse.quote(repo, safe='/')}/resolve/"
-               f"{revision}/{urllib.parse.quote(file.path, safe='/')}")
-        with urllib.request.urlopen(url, timeout=60) as response, target.open("wb") as stream:
-            shutil.copyfileobj(response, stream)
+        from huggingface_hub import hf_hub_download
+
+        with tempfile.TemporaryDirectory(prefix=".hub-download-", dir=target.parent) as cache:
+            try:
+                source = hf_hub_download(repo, file.path, revision=revision, cache_dir=cache)
+                shutil.copyfile(source, target)
+            except Exception as exc:
+                raise ValueError("explicit Hugging Face download failed; check access acceptance, "
+                                 "HF_TOKEN or the saved Hugging Face token") from None
 
 
 def _provenance(repo: str, revision: str) -> None:
@@ -71,14 +80,14 @@ def _provenance(repo: str, revision: str) -> None:
         raise ValueError("revision must be an exact 40-hex commit")
 
 
-def _required(root: Path, paths: set[str]) -> None:
-    missing = REQUIRED_FILES - paths
-    if missing or not paths.intersection(VOCABULARIES):
+def _required(root: Path, paths: set[str], engine: str = "faster-whisper", *, resolve=contained) -> None:
+    missing = REQUIRED[engine] - paths
+    if missing or engine == "faster-whisper" and not paths.intersection(VOCABULARIES):
         raise ValueError(f"missing model assets: {', '.join(sorted(missing)) or 'vocabulary'}")
-    for name in REQUIRED_FILES | paths.intersection(VOCABULARIES):
-        if contained(root, name).stat().st_size == 0:
+    for name in REQUIRED[engine] | paths.intersection(VOCABULARIES):
+        if resolve(root, name).stat().st_size == 0:
             raise ValueError(f"empty model asset: {name}")
-    tokenizer = read_json(contained(root, "tokenizer.json"))
+    tokenizer = read_json(resolve(root, "tokenizer.json"))
     if not isinstance(tokenizer, dict) or not tokenizer:
         raise ValueError("tokenizer.json must contain a tokenizer object")
 
@@ -89,26 +98,35 @@ def _licenses(root: Path, files: list[dict]) -> list[dict[str, str]]:
             if Path(record["path"]).name.lower().split(".")[0] in ("license", "licence", "copying")]
 
 
-def build_manifest(root: Path, *, repo: str, revision: str) -> dict:
+def build_manifest(root: Path, *, repo: str, revision: str, engine: str = "faster-whisper",
+                   metadata: dict | None = None, card: bytes | None = None) -> dict:
     """Observe a converted model's complete file inventory for offline import."""
     _provenance(repo, revision)
     files = inventory(root)
-    _required(root, {record["path"] for record in files})
-    return {"schema": MODEL_SCHEMA, "engine": "faster-whisper", "repo": repo,
-            "revision": revision.lower(), "files": files, "licenses": _licenses(root, files)}
+    _required(root, {record["path"] for record in files}, engine)
+    if card is None and (root / "README.md").is_file():
+        card = contained(root, "README.md").read_bytes()
+    return {"schema": MODEL_SCHEMA, "engine": engine, "repo": repo,
+            "revision": revision.lower(), "files": files, "licenses": _licenses(root, files),
+            "licensing": declaration(repo, revision.lower(), card, metadata)}
 
 
 def check_manifest(root: Path, manifest: dict, expected_digest: str | None = None, *, use_cache: bool = False) -> str:
-    if manifest["schema"] != MODEL_SCHEMA or manifest["engine"] != "faster-whisper":
+    if manifest["schema"] != MODEL_SCHEMA or manifest["engine"] not in REQUIRED:
         raise ValueError("unsupported model manifest")
     _provenance(manifest["repo"], manifest["revision"])
+    pin = MODEL_PINS.get(manifest["engine"])
+    if pin is not None and (manifest["repo"], manifest["revision"]) != pin:
+        raise ValueError("model family requires its immutable catalog revision")
     actual = digest(manifest)
     if expected_digest is not None and actual != expected_digest:
         raise ValueError("model manifest digest mismatch")
     verify_files(root, manifest["files"], use_cache=use_cache)
-    _required(root, {record["path"] for record in manifest["files"]})
+    _required(root, {record["path"] for record in manifest["files"]}, manifest["engine"])
     if _licenses(root, manifest["files"]) != manifest["licenses"]:
         raise ValueError("retained licence text mismatch")
+    if "licensing" in manifest:
+        verify_declaration(manifest["licensing"], manifest["repo"], manifest["revision"])
     return actual
 
 
@@ -206,9 +224,10 @@ def _set_name(paths: LocalPaths, name: str, model_digest: str) -> None:
 
 
 def fetch_model(repo: str, revision: str, *, paths: LocalPaths | None = None,
-                name: str | None = None, fetcher: ModelFetcher | None = None) -> dict:
+                name: str | None = None, fetcher: ModelFetcher | None = None,
+                engine: str = "faster-whisper") -> dict:
     paths = paths or LocalPaths()
-    recovery = f"ai-transcribe models fetch --engine faster-whisper --repo {repo} --revision {revision}"
+    recovery = f"ai-transcribe models fetch --engine {engine} --repo {repo} --revision {revision}"
     try:
         _provenance(repo, revision)
         revision = revision.lower()
@@ -233,7 +252,8 @@ def fetch_model(repo: str, revision: str, *, paths: LocalPaths | None = None,
                     blob = hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
                     if blob != file.git_blob:
                         raise ValueError(f"download Git blob mismatch: {file.path}")
-            manifest = build_manifest(stage, repo=repo, revision=revision)
+            manifest = build_manifest(stage, repo=repo, revision=revision, engine=engine,
+                                      metadata=getattr(fetcher, "metadata", None))
             return _publish(stage, manifest, paths, name, "hub-verified")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("model-not-verified", str(exc), recovery) from exc
@@ -279,6 +299,10 @@ def verify_model(selector: str, *, paths: LocalPaths | None = None, force: bool 
     root = paths.models / model_digest
     try:
         manifest = read_json(contained(root, MODEL_MANIFEST))
+        if manifest.get("storage", {}).get("kind") == "borrowed-hf-snapshot":
+            from .snapshot import verify_borrowed
+
+            return verify_borrowed(root, manifest, model_digest, paths)
         check_manifest(root, manifest, model_digest, use_cache=not force)
         return {"manifest_digest": model_digest, "path": str(root), "manifest": manifest,
                 "acquisition": _acquisition(root)}

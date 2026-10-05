@@ -113,10 +113,13 @@ def _install_worker(root: Path, site_packages: str) -> None:
     destination.mkdir()
     for source in Path(__file__).parent.glob("*.py"):
         shutil.copyfile(source, destination / source.name)
+    shutil.copytree(Path(__file__).parent / "licenses", destination / "licenses")
 
 
 def _worker_digest() -> str:
-    return digest({path.name: file_digest(path) for path in sorted(Path(__file__).parent.glob("*.py"))})
+    root = Path(__file__).parent
+    sources = [*root.glob("*.py"), *(root / "licenses").glob("*")]
+    return digest({path.relative_to(root).as_posix(): file_digest(path) for path in sorted(sources)})
 
 
 def install_runtime(profile: str, *, paths: LocalPaths | None = None,
