@@ -216,6 +216,11 @@ An interrupted or indeterminate attempt is observed rather than redispatched.
 
 The pipeline attempt is persisted and granted by `DispatchAuthority` before
 acquisition or execution. Standalone calls use `LocalDispatchAuthority`.
+Remote requests are separate child attempts under the authorized pipeline.
+Each child is durably registered and granted before its transport is called.
+Only one child may be active; an indeterminate child blocks further dispatch.
+Child outcomes describe requests, while the pipeline outcome owns job status
+and result handles. Parent linkage is retained in the job store.
 Execution acquires media, prepares retained audio and reference PCM, builds a
 full-duration map and chunk plan, resolves routes, runs an owned local worker,
 projects its output, writes a summary, and publishes the manifest last.

@@ -341,3 +341,44 @@ def test_corrupt_or_symlinked_store_has_typed_recovery(tmp_path):
     with pytest.raises(ProviderFailure) as exc:
         JobStore(directory)
     assert exc.value.problem.code is ErrorCode.STORAGE_FAILURE
+
+
+def test_child_attempts_require_active_same_job_authority(tmp_path):
+    with JobStore(tmp_path) as store:
+        receipt = store.submit(REQUEST)
+        parent = store.register_attempt(receipt.job_id, route="pipeline", request=REQUEST)
+        with pytest.raises(ProviderFailure) as error:
+            store.register_attempt(receipt.job_id, route="cloud", request={}, parent_id=parent.id)
+        assert error.value.problem.code is ErrorCode.AUTHORITY_MISSING
+        store.record_outcome(parent.id, SUCCESS)
+        with pytest.raises(ProviderFailure):
+            store.register_attempt(receipt.job_id, route="cloud", request={}, parent_id=parent.id)
+
+
+def test_child_dispatch_preserves_pipeline_status_and_blocks_indeterminate_siblings(tmp_path):
+    with JobStore(tmp_path) as store:
+        receipt = store.submit(REQUEST)
+        def pipeline(parent):
+            other = store.submit({"source": "other.wav"})
+            with pytest.raises(ProviderFailure):
+                store.register_attempt(other.job_id, route="cloud", request={}, parent_id=parent.id)
+            child = store.dispatch(receipt.job_id, route="cloud", request={"model": "example"},
+                                   parent_id=parent.id, executor=lambda a: SUCCESS)
+            assert child.parent_id == parent.id
+            assert store.job_status(receipt.job_id).status.processing is Processing.RUNNING
+            active = store.register_attempt(receipt.job_id, route="cloud", request={}, parent_id=parent.id)
+            with pytest.raises(ProviderFailure) as error:
+                store.dispatch(receipt.job_id, route="other-cloud", request={}, parent_id=parent.id,
+                               executor=lambda a: pytest.fail("must not resend"))
+            assert error.value.problem.code is ErrorCode.DISPATCH_INDETERMINATE
+            assert str(active.id) in error.value.problem.recovery[0].arguments.values()
+            return SUCCESS
+        store.dispatch(receipt.job_id, route="pipeline", request=REQUEST, executor=pipeline)
+    with JobStore(tmp_path) as observer:
+        snapshot = observer.job_status(receipt.job_id)
+        assert snapshot.status == SUCCESS.status
+        assert len(snapshot.attempts) == 3
+        assert snapshot.attempts[1].parent_id == snapshot.attempts[0].id
+        assert snapshot.problems[0].code is ErrorCode.DISPATCH_INDETERMINATE
+        with pytest.raises(ProviderFailure):
+            observer.register_attempt(receipt.job_id, route="cloud", request={})

@@ -61,10 +61,13 @@ class AttemptRecord(Wire):
     grant: DispatchGrant | None = None
     outcome: AttemptOutcome | None = None
     fallbacks: tuple[Fallback, ...] = ()
+    parent_id: OpaqueId | None = None
 
     def __post_init__(self):
         require_kind(self.id, IdKind.ATTEMPT)
         require_kind(self.job_id, IdKind.JOB)
+        if self.parent_id is not None:
+            require_kind(self.parent_id, IdKind.ATTEMPT)
         if self.grant is not None and self.grant.attempt_id != self.id:
             raise ValueError("grant names a different attempt")
         if (self.state is AttemptState.INDETERMINATE) != (self.outcome is None):
@@ -251,17 +254,27 @@ class JobStore:
             return JobSnapshot(submission, status, attempts, problems, tuple(f for a in attempts for f in a.fallbacks))
 
     def register_attempt(self, job_id: OpaqueId, *, route: str, request: dict[str, Any],
-                         fallbacks: tuple[Fallback, ...] = (), require_unattempted: bool = False) -> AttemptRecord:
+                         fallbacks: tuple[Fallback, ...] = (), require_unattempted: bool = False,
+                         parent_id: OpaqueId | None = None) -> AttemptRecord:
         require_kind(job_id, IdKind.JOB)
         body = _request_body(request)
         if not isinstance(route, str) or not route:
             raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Attempt requires a route",
                                                arguments={"route": "available route"}))
         attempt = AttemptRecord(OpaqueId.mint(IdKind.ATTEMPT), job_id, route, _request(body), Sha256.of(body),
-                                fallbacks=fallbacks)
+                                fallbacks=fallbacks, parent_id=parent_id)
         with self._transaction() as connection:
             job = self._job(connection, job_id)
+            if parent_id is not None:
+                parent = self._attempt(connection, parent_id)
+                if (parent.job_id != job_id or parent.parent_id is not None or parent.grant is None
+                        or parent.state is not AttemptState.INDETERMINATE):
+                    raise ProviderFailure(Problem.make(ErrorCode.AUTHORITY_MISSING,
+                        "Child dispatch requires an active authorized parent in the same job",
+                        arguments={"attempt_id": str(parent_id), "authority": "dispatch"}))
             for existing in self._attempts(connection, job_id):
+                if existing.id == parent_id:
+                    continue
                 if existing.state is AttemptState.INDETERMINATE:
                     raise ProviderFailure(_indeterminate(existing))
                 if require_unattempted:
@@ -287,11 +300,12 @@ class JobStore:
                                                    arguments={"attempt_id": str(attempt_id), "operation": "job status"}))
             attempt = replace(attempt, state=state, outcome=outcome)
             connection.execute("UPDATE attempts SET record=? WHERE id=?", (attempt.to_bytes(), str(attempt_id)))
-            connection.execute("UPDATE jobs SET status=? WHERE id=?", (outcome.status.to_bytes(), str(attempt.job_id)))
+            if attempt.parent_id is None:
+                connection.execute("UPDATE jobs SET status=? WHERE id=?", (outcome.status.to_bytes(), str(attempt.job_id)))
         return attempt
 
     def record_fallbacks(self, attempt_id: OpaqueId, fallbacks: tuple[Fallback, ...]) -> AttemptRecord:
-        """Retain observed routing transitions before starting another local worker."""
+        """Retain observed routing transitions before starting another route."""
         require_kind(attempt_id, IdKind.ATTEMPT)
         with self._transaction() as connection:
             attempt = self._attempt(connection, attempt_id)
@@ -308,9 +322,10 @@ class JobStore:
     def dispatch(self, job_id: OpaqueId, *, route: str, request: dict[str, Any],
                  executor: Callable[[AttemptRecord], AttemptOutcome],
                  authority: DispatchAuthority | None = None,
-                 fallbacks: tuple[Fallback, ...] = (), require_unattempted: bool = False) -> AttemptRecord:
+                 fallbacks: tuple[Fallback, ...] = (), require_unattempted: bool = False,
+                 parent_id: OpaqueId | None = None) -> AttemptRecord:
         attempt = self.register_attempt(job_id, route=route, request=request, fallbacks=fallbacks,
-                                        require_unattempted=require_unattempted)
+                                        require_unattempted=require_unattempted, parent_id=parent_id)
         authority = authority if authority is not None else LocalDispatchAuthority()
         try:
             grant = authority.authorize(attempt)

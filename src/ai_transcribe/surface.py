@@ -97,7 +97,8 @@ def job_status(job_id, *, store: JobStore | None = None):
         with JobStore() as owned:
             return job_status(job_id, store=owned)
     snapshot = store.job_status(_identifier(job_id))
-    handles = snapshot.attempts[-1].outcome.handles if snapshot.attempts and snapshot.attempts[-1].outcome else ()
+    root = next((a for a in reversed(snapshot.attempts) if a.parent_id is None), None)
+    handles = root.outcome.handles if root and root.outcome else ()
     return ProviderEnvelope("job status", snapshot.submission.job_id, status=snapshot.status,
         handles=handles, counts={"attempts": len(snapshot.attempts)}, problems=snapshot.problems,
         data={"request_sha256": str(snapshot.submission.request_sha256),
