@@ -304,3 +304,31 @@ def test_unattempted_submission_resumes_safely_from_output_index(command, tmp_pa
     path, _ = transcript(capsys)
     assert current(path.parent)[0]["job_id"] == str(submitted.job_id)
     assert len(calls["worker"]) == 1 and verify_bundle(bundle) == ()
+
+
+def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command, tmp_path, capsys, monkeypatch):
+    argv, request, policy, _, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    data = tmp_path / "xdg-data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    metadata = json.loads(Path(request.info_json).read_bytes())
+    metadata["timestamp"] = Path(request.source).stat().st_mtime
+    old_directory = output_directory(data / "ai-transcribe", metadata)
+    old_directory.mkdir(parents=True)
+    (old_directory / "transcript.bundle.json").write_bytes(b"unread v1 bundle")
+    (old_directory / "transcript.md").write_bytes(b"retained v1 transcript")
+    original = tree(old_directory)
+    assert cli.main([request.source]) == 0
+    path, _ = transcript(capsys)
+    assert path.parent == output_directory(data / "ai-transcribe" / "transcripts", metadata)
+    assert tree(old_directory) == original
+    assert len(calls["worker"]) == 1 and not calls["http"]
+    assert cli.main(argv) == 0
+    explicit_path, _ = transcript(capsys)
+    assert explicit_path.parent == output_directory(Path(argv[-1]), metadata)
+    assert tree(old_directory) == original
+
+
+def test_default_root_uses_xdg_data_fallback(monkeypatch):
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    assert cli._parse_args([]).output_dir.expanduser() == Path.home() / ".local/share/ai-transcribe/transcripts"

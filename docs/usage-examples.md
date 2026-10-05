@@ -143,7 +143,7 @@ not compared automatically.
 ## Evidence and output layout
 
 ```text
-$XDG_DATA_HOME/ai-transcribe/<domain>/<uploader> __ <date> __ <title> [<id>]/
+$XDG_DATA_HOME/ai-transcribe/transcripts/<domain>/<uploader> __ <date> __ <title> [<id>]/
   current.json
   exports.json
   transcript.md                    # primary projection
@@ -165,7 +165,8 @@ $XDG_DATA_HOME/ai-transcribe/<domain>/<uploader> __ <date> __ <title> [<id>]/
 ```
 
 `XDG_DATA_HOME` defaults to `~/.local/share`; `--output-dir` changes the output
-root. `current.json` names the latest submitted job, while `exports.json` names
+root. V1 directories remain under `$XDG_DATA_HOME/ai-transcribe/<domain>/` and
+are left untouched. `current.json` names the latest submitted job, while `exports.json` names
 the bundle behind the visible exports. A job that fails before projection can
 leave earlier visible exports in place. Evidence manifests publish last and
 are verified before rendering. The job store lives under

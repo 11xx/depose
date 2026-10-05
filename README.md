@@ -13,9 +13,7 @@ never installs an engine or downloads a model.
 
 Provider jobs retain raw responses, stage records, projections and explicit
 coverage gaps. Markdown, subtitles, segment JSONL and model disagreement views
-are conversions with source digests and loss inventories. Directories containing
-v1 `transcript.bundle.json` artifacts are left untouched; use another output root
-for provider jobs.
+are conversions with source digests and loss inventories.
 
 ## Install
 
@@ -51,8 +49,11 @@ ai-transcribe --render-only /path/to/output-directory
 ```
 
 Outputs live under
-`$XDG_DATA_HOME/ai-transcribe/<domain>/<uploader> __ <date> __ <title> [<id>]/`,
-with `~/.local/share` as the XDG default. The command prints `transcript.md` and
+`$XDG_DATA_HOME/ai-transcribe/transcripts/<domain>/<uploader> __ <date> __ <title> [<id>]/`,
+with `~/.local/share` as the XDG default. V1 directories remain under
+`$XDG_DATA_HOME/ai-transcribe/<domain>/` and are left untouched.
+An explicit `--output-dir` selects the root beneath which domain directories live.
+The command prints `transcript.md` and
 the task cost. Extra routes share one segmentation and base chunk plan; their
 readings appear in per-route files and `transcript.diff.md`. Repeated identical
 requests reuse a job. `--force` creates a separate job and keeps prior evidence
@@ -74,5 +75,3 @@ The Python library exposes the same durable submissions, job handles and verifie
 results. [Provider documentation](docs/evidence-provider.md) describes evidence,
 receipts, status axes and conversion descriptors. Command options are available
 through `--help`; `--list-presets` prints the cloud catalog and selection order.
-
-No repository license is declared.

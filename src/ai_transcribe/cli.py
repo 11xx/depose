@@ -31,7 +31,7 @@ def _parse_args(argv):
     parser.add_argument("--keyword", action="append", default=[])
     parser.add_argument("--prompt")
     parser.add_argument("--output-dir", type=Path,
-                        default=Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")) / "ai-transcribe")
+                        default=Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")) / "ai-transcribe" / "transcripts")
     parser.add_argument("--authinfo", type=Path)
     parser.add_argument("--info-json", type=Path)
     parser.add_argument("--chunk-seconds", type=float, default=60, help="Fixed segmentation region width, at least 2 seconds")
