@@ -197,6 +197,34 @@ Each label carries a detector identity and a score in [0, 1]. Speech, music and
 singing may coexist; labels do not imply exclusion. A fixed segmenter can leave
 labels empty. Projection utterances carry the labels of their source regions.
 
+## Acquisition
+
+`ai_transcribe.acquire.acquire_local(path, writer, provenance=..., retain_source=False)`
+observes the entire regular file's SHA-256 and byte length. `MediaFacts` retains
+duration, container, all stream facts, the first audio stream, ffprobe identity,
+effective arguments and a reference to the verbatim ffprobe JSON. A changing
+file, absent audio or unknown duration causes a typed `invalid-request` refusal.
+`SuppliedProvenance(info_json, yt_dlp_version, format_id)` records caller assertions
+separately from observed facts. Its exact JSON bytes are retained; assertions do
+not establish the file's origin. Source retention is an explicit local option.
+
+`acquire_url(url, writer, work_directory=...)` runs yt-dlp with configuration
+disabled, selects an audio-only format, prefers native Opus and otherwise uses
+the best eligible audio in yt-dlp's format ordering. Original-language markers
+(`language_preference=10` or an original format note) restrict the eligible
+tracks. Explicit dub tracks are excluded; unmarked multiple languages are
+refused. A reported original language also restricts selection. yt-dlp's actual
+download info JSON, the format-selection metadata and downloaded bytes are kept
+verbatim. The selected format, yt-dlp/ffmpeg identities and exact command
+arguments are acquisition evidence. Extraction, transcoding and automatic
+fixups are disabled during download. Temporary acquisition files are removed
+after evidence import; returned paths name retained bundle files.
+
+Both entry points return `AcquiredMedia` with facts, acquisition record,
+optional source and info JSON references, selected format ID and a usable path.
+`runner(argv) -> CompletedProcess[bytes]` is the subprocess seam for yt-dlp,
+ffprobe and ffmpeg; failures expose a `ProviderFailure` with a recovery operation.
+
 ## Publication and closure
 
 `ai_transcribe.evidence.EvidenceWriter(directory, job_id=..., producer=...)`
