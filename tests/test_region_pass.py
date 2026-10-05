@@ -106,7 +106,7 @@ def test_instrumental_control_abstains_without_asr_or_language_dispatch(context,
     assert verify_bundle(directory) == ()
 
 
-def test_missing_provider_is_unavailable_and_uses_fixed_windows(context, tmp_path):
+def test_missing_provider_disables_default_regions_and_uses_fixed_windows(context, tmp_path):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     seen = []
@@ -115,23 +115,57 @@ def test_missing_provider_is_unavailable_and_uses_fixed_windows(context, tmp_pat
         seen.extend(json.loads(path.read_text())["chunks"])
         return fake_worker(path, *args, **kwargs)
 
-    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+    result = provide(replace(request, region_mode=None), store=store, policy=policy,
                      runner=FakeTools(duration=100), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED
-    assert result.status.result_kind is ResultKind.PARTIAL
+    assert result.status.result_kind is ResultKind.NONEMPTY
+    assert not result.problems
     assert [(c["core_start"], c["core_end"]) for c in seen] == [(0, 60), (60, 100)]
     layers = next(r.data["layers"] for r in records(Path(request.bundle_dir)) if r.kind == "evidence-layers")
+    assert layers["regions"]["state"] == "not-requested" and not layers["regions"]["requested"]
+    evidence = records(Path(request.bundle_dir))
+    assert not any(r.kind == "evidence-pass" and r.data["kind"] == "classify-regions" for r in evidence)
+    resolved = next(r for r in evidence if r.kind == "route-plan").data
+    assert resolved["routes"][0]["region_policy"]["mode"] == {
+        "value": "off", "source": "default: no region provider registered"}
+    assert resolved["request"]["region_policies"]["faster-whisper"]["mode"] == {
+        "value": "observe", "source": "default"}
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("mode", ["observe", "gate"])
+@pytest.mark.parametrize("origin", ["request", "settings", "family-settings"])
+def test_missing_explicit_region_provider_is_unavailable_and_partial(context, tmp_path, mode, origin):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    if origin != "request":
+        path = settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        section = "regions.faster-whisper" if origin == "family-settings" else "regions"
+        path.write_text(f'[{section}]\nmode = "{mode}"')
+    request = replace(request, region_mode=mode if origin == "request" else None)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=100), worker=fake_worker)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.status.result_kind is ResultKind.PARTIAL
+    assert any(p.code is ErrorCode.REGIONS_UNAVAILABLE for p in result.problems)
+    evidence = records(Path(request.bundle_dir))
+    layers = next(r.data["layers"] for r in evidence if r.kind == "evidence-layers")
     assert layers["regions"]["state"] == "unavailable" and layers["regions"]["requested"]
+    resolved = next(r for r in evidence if r.kind == "route-plan").data
+    assert resolved["routes"][0]["region_policy"]["mode"] == {
+        "value": mode, "source": "request" if origin == "request" else "settings"}
+    assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-def test_requirement_refuses_with_recovery_before_inference(context, tmp_path):
+@pytest.mark.parametrize("mode", [None, "gate"])
+def test_requirement_refuses_with_recovery_before_inference(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
 
     def forbidden(*args, **kwargs):
         pytest.fail("ASR dispatch without required region provider")
 
-    result = provide(replace(request, region_mode="gate", requires_regions=True, fallback=False),
+    result = provide(replace(request, region_mode=mode, requires_regions=True, fallback=False),
                      store=store, policy=policy, runner=FakeTools(duration=10), worker=forbidden)
     assert result.status.processing is Processing.UNAVAILABLE
     problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_UNAVAILABLE)
@@ -167,11 +201,12 @@ def test_changed_binary_is_refused_and_requires_reregistration(context, tmp_path
     assert "Re-register" in problem.recovery[0].arguments["recovery"]
 
 
-def test_wire_seam_is_explicitly_unavailable_even_for_registered_provider(context, tmp_path):
+@pytest.mark.parametrize("mode", [None, "observe"])
+def test_wire_seam_is_explicitly_unavailable_even_for_registered_provider(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     register(policy, tmp_path)
-    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+    result = provide(replace(request, region_mode=mode), store=store, policy=policy,
                      runner=FakeTools(duration=10), worker=fake_worker)
     assert result.status.processing is Processing.SUCCEEDED
     assert any(p.code is ErrorCode.REGIONS_UNAVAILABLE and "wire adapter" in p.message for p in result.problems)

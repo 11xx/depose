@@ -6,7 +6,8 @@ import pytest
 from ai_transcribe.cli import main, _parse_args
 from ai_transcribe.domain import ProviderFailure
 from ai_transcribe.jobs import JobStore
-from ai_transcribe.region_policy import RegionPolicy, effective_region_policies, policy_values
+from ai_transcribe.region_policy import RegionPolicy, effective_region_policies, policy_values, route_region_policy
+from ai_transcribe.local.assets import LocalPaths
 from ai_transcribe.settings import read_settings, settings_path
 from ai_transcribe.surface import ProvideRequest, submit
 
@@ -27,6 +28,32 @@ def test_route_defaults_and_operator_requirement():
     policies = effective_region_policies()
     assert policies["cohere-transcribe"]["requires_regions"] == {"value": True, "source": "settings"}
     assert not policy_values(policies["cloud"]).requires_regions
+
+
+def test_default_modes_require_a_registration_and_keep_requested_provenance(tmp_path):
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    policies = effective_region_policies()
+    for engine in ("faster-whisper", "cohere-transcribe", "cloud"):
+        effective = route_region_policy(policies, engine, paths=paths)
+        assert effective["mode"] == {"value": "off", "source": "default: no region provider registered"}
+        assert policies[engine]["mode"]["source"] == "default"
+    paths.executables.mkdir(parents=True)
+    registration = paths.executables / "phonotope.json"
+    registration.write_text("{}")
+    for engine in ("faster-whisper", "cohere-transcribe", "cloud"):
+        assert route_region_policy(policies, engine, paths=paths) == policies[engine]
+    registration.unlink()
+    registration.symlink_to(paths.executables / "missing.json")
+    assert route_region_policy(policies, "cloud", paths=paths) == policies["cloud"]
+
+
+def test_explicit_mode_equal_to_a_frozen_default_still_counts_as_requested(tmp_path):
+    request = ProvideRequest("/srv/media/example.wav", str(tmp_path / "bundle")).to_dict()
+    request["region_mode"] = "observe"
+    with JobStore(tmp_path / "jobs") as store:
+        submitted = submit(request, store=store)
+        policies = store.job_status(submitted.job_id).submission.request["region_policy_sources"]
+        assert all(p["mode"] == {"value": "observe", "source": "request"} for p in policies.values())
 
 
 def test_common_family_and_request_precedence():

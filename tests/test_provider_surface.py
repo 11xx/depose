@@ -549,8 +549,7 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, l
     env, source, info = subprocess_assets(tmp_path, interrupt is not None, fail=fail, load_fail=load_fail)
     directory = tmp_path / "bundle"
     command = [sys.executable, "-m", "ai_transcribe", "provide", str(source), "--bundle-dir", str(directory),
-               "--engine", "faster-whisper", "--model", "large-v3", "--info-json", str(info), "--offline", "--json",
-               "--regions", "off"]
+               "--engine", "faster-whisper", "--model", "large-v3", "--info-json", str(info), "--offline", "--json"]
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         if interrupt:

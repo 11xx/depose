@@ -90,7 +90,7 @@ def effective_region_policies(*, sources=None, **request):
                 value, origin = settings.get(key, default), "settings" if key in settings else "default"
             if key in overrides and overrides[key] != value:
                 value, origin = overrides[key], "request"
-            elif key in overrides and sources is None:
+            elif key in overrides and (sources is None or key == "mode"):
                 origin = "request"
             policy[key] = {"value": value, "source": origin}
         RegionPolicy.from_dict({key: item["value"] for key, item in policy.items()})
@@ -98,8 +98,21 @@ def effective_region_policies(*, sources=None, **request):
     return policies
 
 
-def route_region_policy(policies, engine):
-    return policies[engine if engine in FAMILIES else "cloud"]
+def route_region_policy(policies, engine, *, paths=None):
+    from .local.assets import LocalPaths
+
+    evidence = policies[engine if engine in FAMILIES else "cloud"]
+    if (evidence["mode"]["source"] != "default" or evidence["mode"]["value"] == "off"
+            or evidence["requires_regions"]["value"]):
+        return evidence
+    registry = (paths or LocalPaths()).executables / f"{evidence['provider']['value']}.json"
+    try:
+        registry.lstat()
+    except FileNotFoundError:
+        return {**evidence, "mode": {"value": "off", "source": "default: no region provider registered"}}
+    except OSError:
+        pass
+    return evidence
 
 
 def policy_values(evidence):

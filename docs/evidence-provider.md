@@ -967,6 +967,18 @@ mode = "gate"
 requires_regions = true
 ```
 
+Route planning uses those family defaults when the selected provider is
+registered. Without registration, an inherited mode resolves to `off` with
+source `default: no region provider registered`; fixed segmentation applies,
+regions are `not-requested`, and the layer does not make transcription partial.
+The request snapshot retains the configured mode and its source, while the
+route plan records this effective resolution. An explicit mode in a request,
+CLI flag, `[regions]` or a family settings table still requests regions:
+an absent provider yields `unavailable` and partial evidence. A true
+`requires_regions` prevents automatic disabling and refuses the route without
+a provider. Registration presence is observed without hashing or invoking the
+executable; registered providers retain their independent verification contract.
+
 The starting options are `vocal_threshold = 0.15`, `min_skip_seconds = 10`,
 `bridge_seconds = 2`, `padding_seconds = 1` and `provider = "phonotope"`.
 Gate uses `max(speech, singing)` and excludes only continuously low vocal

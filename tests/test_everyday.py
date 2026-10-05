@@ -31,7 +31,7 @@ def command(context, tmp_path, monkeypatch):
     def execute(args):
         return everyday.run(args, store=store, policy=policy, runner=tools, worker=worker, http_transport=transport)
     monkeypatch.setattr(cli, "run_everyday", execute)
-    argv = [request.source, "--regions", "off", "--output-dir", str(tmp_path / "output")]
+    argv = [request.source, "--output-dir", str(tmp_path / "output")]
     return argv, request, policy, store, tools, calls
 
 
@@ -273,7 +273,7 @@ def test_everyday_subprocess_runs_owned_fake_engine_and_exports_without_gpu(tmp_
     from test_provider_surface import subprocess_assets
     env, source, info = subprocess_assets(tmp_path, False)
     command = [sys.executable, "-m", "ai_transcribe", str(source), "--info-json", str(info),
-               "--model", "faster-whisper:large-v3", "--profile", "cpu", "--offline", "--regions", "off"]
+               "--model", "faster-whisper:large-v3", "--profile", "cpu", "--offline"]
     result = subprocess.run(command, env=env, capture_output=True, timeout=15)
     assert result.returncode == 0, result.stderr.decode()
     path = Path(result.stdout.decode().strip())
@@ -318,7 +318,7 @@ def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command,
     (old_directory / "transcript.bundle.json").write_bytes(b"unread v1 bundle")
     (old_directory / "transcript.md").write_bytes(b"retained v1 transcript")
     original = tree(old_directory)
-    assert cli.main([request.source, "--regions", "off"]) == 0
+    assert cli.main([request.source]) == 0
     path, _ = transcript(capsys)
     assert path.parent == output_directory(data / "ai-transcribe" / "transcripts", metadata)
     assert tree(old_directory) == original

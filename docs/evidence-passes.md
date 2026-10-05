@@ -63,10 +63,20 @@ justify exclusion. Raw evidence and consumer selections remain separate.
 `PhonotopeRegionsAdapter` is the named integration seam for the phonotope wire
 contract. It reports `regions-unavailable` until its contract reader and
 invocation are implemented. Registration alone does not supply that adapter.
-An unavailable provider records an unavailable regions layer and uses fixed
-segmentation. With `requires_regions`, the route refuses before ASR with
+If a mode comes from built-in family defaults and no provider is registered,
+route planning resolves it to `off` with provenance
+`default: no region provider registered`. No region pass is requested; the
+regions layer is `not-requested` and transcription completeness is unaffected.
+The submitted request retains its configured intent; the route plan records
+the registration-dependent effective mode. A registered provider activates
+the family default. Registration errors and changed binaries retain that mode
+and their typed verification errors.
+
+A mode explicitly supplied in the request or operator settings requests the
+region pass even without registration: the layer is unavailable and fixed
+segmentation applies. With `requires_regions`, the route refuses before ASR with
 registration or explicit policy-change recovery. Actual detector failures
-fail open even when regions are required. Optional unavailable or failed
+fail open even when regions are required. Requested unavailable or failed
 regions make a successful transcription partial; their recorded cause remains
 visible. `--regions off` requests the fixed pipeline without a region pass.
 

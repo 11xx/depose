@@ -151,7 +151,8 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
         if route.warnings:
             rationale += "; " + "; ".join(route.warnings)
         counts[kind] += 1
-        ordered.append(PlannedRoute(route, activation, rationale, route_region_policy(request.region_policies, route.engine)))
+        ordered.append(PlannedRoute(route, activation, rationale,
+                                   route_region_policy(request.region_policies, route.engine, paths=policy.paths)))
     included = {entry.route.id for entry in ordered}
     skipped = []
     for route in observations:
