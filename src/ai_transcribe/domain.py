@@ -698,6 +698,13 @@ class Coverage(Wire):
     references: tuple[Reference, ...]
     reason: str
     kind: Literal["coverage"] = "coverage"
+    decision: dict[str, Any] | None = None
+
+    def to_dict(self):
+        value = super().to_dict()
+        if self.decision is None:
+            del value["decision"]
+        return value
 
     def __post_init__(self):
         if self.kind != "coverage":

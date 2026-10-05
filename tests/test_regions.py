@@ -1,0 +1,163 @@
+from dataclasses import replace
+
+import pytest
+
+from ai_transcribe.acquire import acquire_local
+from ai_transcribe.domain import (Classification, CoverageState, EngineLimits, EvidenceRecord, IdKind,
+                                 OpaqueId, Producer, RegionLabel, Selection, SpeechMap, SpeechRegion)
+from ai_transcribe.evidence import EvidenceWriter, verify_bundle
+from ai_transcribe.prepare import prepare_audio
+from ai_transcribe.project import project
+from ai_transcribe.region_policy import RegionPolicy, effective_region_policies
+from ai_transcribe.regions import RegionSegmenter
+from ai_transcribe.segment import FixedSegmenter, bound_plan, plan_chunks, segment_audio
+from test_media_stages import FakeTools
+
+DETECTOR = Producer("example-detector", "1")
+
+
+@pytest.fixture
+def audio(tmp_path):
+    source = tmp_path / "example.webm"
+    source.write_bytes(b"example audio")
+    tools = FakeTools(duration=100)
+    with EvidenceWriter(tmp_path / "bundle", job_id=OpaqueId.mint(IdKind.JOB), producer=DETECTOR) as writer:
+        acquired = acquire_local(source, writer, runner=tools)
+        prepared = prepare_audio(acquired, writer, work_directory=tmp_path, runner=tools)
+        yield prepared, writer
+        prepared.close()
+
+
+def region_map(reference, cells, *, aggregation="maximum"):
+    regions, start = [], 0
+    for end, scores, classification in cells:
+        labels = tuple(RegionLabel(label, DETECTOR, score) for label, score in scores.items())
+        regions.append(SpeechRegion(OpaqueId.mint(IdKind.RECORD), start, end, classification,
+                                    Selection.SELECTED, "detector observation", labels))
+        start = end
+    return SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration, DETECTOR,
+                     (reference.record,), tuple(regions), {"score_aggregation": aggregation})
+
+
+class MapSegmenter:
+    def __init__(self, speech_map):
+        self.speech_map = speech_map
+
+    def segment(self, reference):
+        return self.speech_map
+
+
+def selected(audio, cells, *, policy=None, aggregation="maximum"):
+    reference, writer = audio
+    detected = segment_audio(reference, writer, segmenter=MapSegmenter(region_map(reference, cells, aggregation=aggregation)))
+    policy = policy or RegionPolicy(mode="gate")
+    evidence = effective_region_policies(region_mode=policy.mode)["cohere-transcribe"]
+    return segment_audio(reference, writer, segmenter=RegionSegmenter(detected, policy, evidence))
+
+
+def low(end, speech=.01, singing=.02, music=.95):
+    return end, {"speech": speech, "singing": singing, "music": music}, Classification.NON_SPEECH
+
+
+def vocal(end, *, singing=False):
+    return end, {"speech": .01 if singing else .9, "singing": .9 if singing else .01}, Classification.SPEECH
+
+
+def test_gate_bridges_short_gaps_keeps_islands_and_pads_long_nonvocal_runs(audio):
+    segmentation = selected(audio, [vocal(5), low(7), vocal(8, singing=True), low(30), vocal(31), low(100)])
+    regions = segmentation.speech_map.regions
+    assert [(r.start, r.end, r.selection) for r in regions] == [
+        (0, 9, Selection.SELECTED), (9, 29, Selection.NOT_SELECTED),
+        (29, 32, Selection.SELECTED), (32, 100, Selection.NOT_SELECTED)]
+    reference, writer = audio
+    planned = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR, max_input_seconds=35))
+    assert [(c.core_start, c.core_end) for c in planned.plan.chunks] == [(0, 9), (29, 32)]
+    projection = project((), planned.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
+                         references=(segmentation.record, planned.record))
+    skipped = [c for c in projection.coverage if c.state is CoverageState.NOT_SELECTED]
+    assert all(c.reason == "not-transcribed-non-vocal" and c.decision["vocal_score"] == .02 for c in skipped)
+    assert skipped[0].decision["decider"]["package"] == "ai-transcribe.region-policy"
+    assert skipped[0].decision["detectors"] == [DETECTOR.to_dict()]
+    assert skipped[0].decision["context_only"] == [
+        {"window": "chunk-1", "start": 9, "end": 10}, {"window": "chunk-3", "start": 28, "end": 29}]
+    writer.add_projection(projection.header, projection.records)
+    writer.finish()
+    assert verify_bundle(writer.directory) == ()
+
+
+@pytest.mark.parametrize("score,expected", [(.149, Selection.NOT_SELECTED), (.15, Selection.SELECTED), (.9, Selection.SELECTED)])
+def test_strict_threshold_and_music_never_vetoes_voice(audio, score, expected):
+    segmentation = selected(audio, [low(100, singing=score)])
+    assert segmentation.speech_map.regions[0].selection is expected
+
+
+def test_skip_duration_boundary_and_large_bridge(audio):
+    cells = [low(9.99), vocal(10), low(20), vocal(100)]
+    segmentation = selected(audio, cells)
+    assert [(r.start, r.end) for r in segmentation.speech_map.regions if r.selection is Selection.NOT_SELECTED] == [(11, 19)]
+    segmentation = selected(audio, cells, policy=RegionPolicy(mode="gate", bridge_seconds=10))
+    assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)
+
+
+@pytest.mark.parametrize("aggregation,cell", [
+    ("mean", low(100)), ("maximum", (100, {"music": .99}, Classification.NON_SPEECH)),
+    ("maximum", (100, {"speech": .01, "singing": .01}, Classification.UNKNOWN)),
+])
+def test_incomplete_uncertain_or_mean_evidence_fails_open(audio, aggregation, cell):
+    segmentation = selected(audio, [cell], aggregation=aggregation)
+    assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)
+
+
+def test_observe_preserves_fixed_cores_and_retains_fine_labels(audio):
+    reference, writer = audio
+    segmentation = selected(audio, [vocal(10), vocal(30, singing=True), low(100)], policy=RegionPolicy())
+    fixed = FixedSegmenter().segment(reference)
+    assert [(r.start, r.end, r.selection) for r in segmentation.speech_map.regions] == [
+        (r.start, r.end, r.selection) for r in fixed.regions]
+    planned = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR))
+    chunk = planned.plan.chunks[0]
+    rows = ({"record": "audio", "sample_rate": 16000},
+            {"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
+             "sample_start": 0, "sample_end": round(chunk.input_end * 16000)},
+            {"record": "segment", "chunk": {"id": chunk.id}, "native": {"text": "Example", "start": 20, "end": 21}},
+            {"record": "chunk-end", "chunk": {"id": chunk.id}, "status": "complete"})
+    projection = project(rows, planned.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
+                         references=(segmentation.record, planned.record))
+    assert {label.label: label.score for label in projection.utterances[0].labels} == {"speech": .01, "singing": .9}
+
+
+def test_off_and_absent_regions_preserve_fixed_planning(audio):
+    reference, writer = audio
+    for mode in ("off", "observe", "gate"):
+        policy = RegionPolicy(mode=mode)
+        segmentation = segment_audio(reference, writer, segmenter=RegionSegmenter(None, policy, {}))
+        fixed = FixedSegmenter().segment(reference)
+        assert [(r.start, r.end, r.classification) for r in segmentation.speech_map.regions] == [
+            (r.start, r.end, r.classification) for r in fixed.regions]
+
+
+def test_long_runs_split_at_low_vocal_points_under_padded_cap(audio):
+    segmentation = selected(audio, [vocal(20), low(22), vocal(50), low(52), vocal(80), low(82), vocal(100)])
+    reference, writer = audio
+    planned = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR, max_input_seconds=35))
+    assert planned.plan.chunks[0].core_end == 22 - 1 / 16000
+    assert all(round((c.input_end - c.input_start) * 16000) <= 35 * 16000 for c in planned.plan.chunks)
+    assert all(left.core_end == right.core_start for left, right in zip(planned.plan.chunks, planned.plan.chunks[1:]))
+    assert planned.plan.chunks[-1].core_end == 100
+    assert len(planned.plan.parents) == 1
+    bounded = bound_plan(reference, planned, writer, max_input_seconds=20)
+    assert all(round((c.input_end - c.input_start) * 16000) <= 20 * 16000 for c in bounded.plan.chunks)
+
+
+def test_detector_failure_keeps_unknown_coverage_even_for_empty_asr(audio):
+    segmentation = selected(audio, [(100, {}, Classification.UNKNOWN)], policy=RegionPolicy())
+    reference, writer = audio
+    planned = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR))
+    rows = [{"record": "audio", "sample_rate": 16000}]
+    for chunk in planned.plan.chunks:
+        rows.extend([{"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
+                      "sample_start": round(chunk.input_start * 16000), "sample_end": round(chunk.input_end * 16000)},
+                     {"record": "chunk-end", "chunk": {"id": chunk.id}, "status": "complete"}])
+    projection = project(tuple(rows), planned.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
+                         references=(segmentation.record, planned.record))
+    assert {c.state for c in projection.coverage} == {CoverageState.CLASSIFICATION_UNKNOWN, CoverageState.TRANSCRIBED_EMPTY}

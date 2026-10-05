@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from dataclasses import dataclass
 from dataclasses import replace
 from fractions import Fraction
@@ -132,6 +133,32 @@ def partition_samples(start: int, end: int, width: int, minimum: int):
         cursor = right
 
 
+def partition_vocal_samples(start, end, width, minimum, track, starts=None):
+    if width < minimum:
+        raise invalid("engine_limits", "Input cap must fit the minimum core duration and padding margins")
+    starts = starts if starts is not None else [cell["start"] for cell in track]
+    cursor = start
+    while end - cursor > width:
+        latest = min(cursor + width, end - minimum)
+        candidates = []
+        for cell in track[max(0, bisect_right(starts, cursor + minimum) - 1):bisect_right(starts, latest)]:
+            if cell["score"] is None:
+                continue
+            point = min(latest, cell["end"] - 1)
+            remaining = end - point
+            if (cell["start"] <= point < cell["end"] and
+                    remaining >= ((remaining + width - 1) // width) * minimum):
+                candidates.append((cell["score"], -point))
+        if candidates:
+            right = -min(candidates)[1]
+        else:
+            right = next(partition_samples(cursor, end, width, minimum))[1]
+        yield cursor, right
+        cursor = right
+    if cursor < end:
+        yield cursor, end
+
+
 def _bound(seconds: float, reference: PreparedAudio) -> int:
     sample = round(seconds * reference.sample_rate)
     if not math.isclose(sample, seconds * reference.sample_rate, abs_tol=1e-6, rel_tol=0):
@@ -167,6 +194,8 @@ def plan_chunks(reference: PreparedAudio, segmentation: SegmentedAudio, writer: 
                             min(reference.samples, end + padding) / reference.sample_rate, parent)
 
     chunks, parents = [], []
+    track = speech_map.options.get("vocal_track")
+    track_starts = [cell["start"] for cell in track] if track else None
     for index, region in enumerate(speech_map.regions, 1):
         if region.selection is not Selection.SELECTED:
             continue
@@ -180,14 +209,19 @@ def plan_chunks(reference: PreparedAudio, segmentation: SegmentedAudio, writer: 
             continue
         width = cap - 2 * padding
         parents.append(parent)
-        for child_index, (left, right) in enumerate(partition_samples(start, end, width, minimum), 1):
+        partitions = (partition_vocal_samples(start, end, width, minimum, track, track_starts) if track else
+                      partition_samples(start, end, width, minimum))
+        for child_index, (left, right) in enumerate(partitions, 1):
             chunks.append(interval(f"{identifier}.{child_index}", region, left, right, identifier))
+    region_options = {key: speech_map.options[key] for key in ("vocal_track", "region_policy", "region_policy_sources")
+                      if key in speech_map.options}
     plan = ChunkPlan(OpaqueId.mint(IdKind.PLAN), speech_map.id, PLANNER,
                      (reference.record, segmentation.record),
                      {"padding_seconds": padding_seconds, "padding_samples": padding,
                       "min_region_seconds": min_seconds, "min_region_samples": minimum,
-                      "subdivision": "left-to-right-capped-cores-with-minimum-tail-reservation",
-                      "sample_bounds": "round(seconds*sample_rate)"},
+                      "subdivision": "low-vocal-capped-cores" if speech_map.options.get("vocal_track") else
+                                     "left-to-right-capped-cores-with-minimum-tail-reservation",
+                      "sample_bounds": "round(seconds*sample_rate)", **region_options},
                      limits, reference.content.sha256, reference.sample_rate, reference.samples,
                      reference.clock, tuple(chunks), tuple(parents))
     evidence = record(writer, EvidenceRecord(plan.id, "chunk-plan", plan.producer, plan.options,
@@ -203,6 +237,8 @@ def bound_plan(reference: PreparedAudio, base: PlannedAudio, writer: EvidenceWri
     padding = source.options.get("padding_samples", 0)
     minimum = source.options.get("min_region_samples", minimum_samples(MIN_REGION_SECONDS, source.sample_rate))
     chunks, parents = [], list(source.parents)
+    track = source.options.get("vocal_track")
+    track_starts = [cell["start"] for cell in track] if track else None
     for chunk in source.chunks:
         if round((chunk.input_end - chunk.input_start) * source.sample_rate) <= cap:
             chunks.append(chunk)
@@ -210,7 +246,9 @@ def bound_plan(reference: PreparedAudio, base: PlannedAudio, writer: EvidenceWri
         if chunk.parent_id is None:
             parents.append(chunk)
         first, last = round(chunk.core_start * source.sample_rate), round(chunk.core_end * source.sample_rate)
-        for index, (left, right) in enumerate(partition_samples(first, last, cap - 2 * padding, minimum), 1):
+        partitions = (partition_vocal_samples(first, last, cap - 2 * padding, minimum, track, track_starts) if track else
+                      partition_samples(first, last, cap - 2 * padding, minimum))
+        for index, (left, right) in enumerate(partitions, 1):
             chunks.append(PlanInterval(f"{chunk.id}.{index}", chunk.region_id,
                 left / source.sample_rate, right / source.sample_rate,
                 max(0, left - padding) / source.sample_rate, min(source.samples, right + padding) / source.sample_rate,

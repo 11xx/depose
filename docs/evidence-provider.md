@@ -637,6 +637,10 @@ Each region has a classification (`speech`, `non_speech`, `unclassified`,
 Each label carries a detector identity and a score in [0, 1]. Speech, music and
 singing may coexist; labels do not imply exclusion. A fixed segmenter can leave
 labels empty. Projection utterances carry the labels of their source regions.
+Consumer selection maps retain the detector's finer partition in
+`options.label_regions`. Timed utterances take labels from its intersecting
+cells; chunk timing uses the owned core interval. Label boundaries do not
+fragment executable windows.
 
 ## Acquisition
 
@@ -745,6 +749,25 @@ limits that cannot satisfy both the minimum core and the padded input cap.
 Subdivision changes neither the map nor selection; the minimum seconds and
 sample count are retained in the plan options.
 
+`RegionSegmenter(detected, policy, policy_sources)` derives a separate consumer
+selection map while retaining the attributed detector map by reference.
+`off` and absent regions use fixed segmentation. `observe` keeps the same fixed
+cores and attaches labels. `gate` merges adjacent selected cells into core
+runs, retaining every short vocal island. Non-vocal gaps at most
+`bridge_seconds` stay selected. Longer runs qualify for exclusion only if they
+meet `min_skip_seconds` and both speech and singing have evaluated interval
+maximum scores below `vocal_threshold` throughout. The input map declares
+`options.score_aggregation = "maximum"`; a mean, missing vocal score or unknown
+classification cannot establish continuous absence and stays selected.
+Music scores do not participate in this decision.
+
+Selection retains `padding_seconds` at each boundary adjacent to selected
+audio; a fully non-vocal recording has no cores. Gated long runs split at the
+lowest retained vocal score within the padded input cap, preferring the latest
+eligible sample on a tie and reserving a valid minimum tail. Missing scores use
+the fixed capped subdivision rule. Plans retain that score track and policy
+through further cap reductions. Cohere's padded input cap is 35 seconds.
+
 `PlannedAudio.worker_request(prepared, language="auto")` returns the existing
 `WorkerRequest`, with only executable chunks in the worker's ID/core/input
 shape and the worker's fixed decoding options. `PlanInterval.worker_chunk()`
@@ -777,6 +800,14 @@ it records unselected regions and completed cores with text. A complete
 segmentation reference establish that no classification was made. Classified
 cores record intervals without emitted text as `transcribed-empty`. Coverage
 describes observations, not a guarantee of silence or transcript accuracy.
+
+Policy exclusions have reason `not-transcribed-non-vocal` with an optional
+`decision` object naming the consumer decider, options, detectors, maximum
+vocal score and source cells. `decision.context_only` lists excluded core
+samples that entered a neighboring padded input, with window IDs and source
+times. Exclusion does not claim those context samples were never submitted.
+Region-policy maps also retain `classification-unknown` coverage for the exact
+detector-failed spans while attempting their audio, including empty ASR output.
 
 `ReviewPolicy` records every threshold in the projection header. Marker phrases
 match whole utterances after case folding and punctuation/whitespace

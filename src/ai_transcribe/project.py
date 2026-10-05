@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
-                     OpaqueId, Producer, ProviderFailure, Reference, ReviewFlag, Selection, SpeechMap,
+                     OpaqueId, Producer, ProviderFailure, Reference, ReviewFlag, Selection, SpeechMap, SpeechRegion,
                      TimingOrigin, TranscriptHeader, TranscriptWord, Utterance, Wire)
 from .stage_tools import invalid, json_object
 
@@ -159,6 +160,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         raise invalid("projection", "Plan and map lineage or duration disagree")
     chunks = {chunk.id: chunk for chunk in plan.chunks}
     regions_by_id = {region.id: region for region in speech_map.regions}
+    label_regions = tuple(SpeechRegion.from_dict(r) for r in speech_map.options.get("label_regions", [])) or speech_map.regions
+    label_starts = [plan.clock.offset + r.start * plan.sample_rate * plan.clock.rate for r in label_regions]
     for chunk in plan.chunks:
         region = regions_by_id.get(chunk.region_id)
         if (region is None or region.selection is not Selection.SELECTED
@@ -233,7 +236,11 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         regions = tuple(region for region in speech_map.regions
                         if (source(region.start) <= start < source(region.end) if start == end
                             else source(region.start) < end and source(region.end) > start))
-        labels = tuple(dict.fromkeys(label for region in regions for label in region.labels))
+        label_end = bisect_right(label_starts, end) if start == end else bisect_left(label_starts, end)
+        labelled = tuple(r for r in label_regions[max(0, bisect_right(label_starts, start) - 1):label_end]
+                         if (source(r.start) <= start < source(r.end) if start == end
+                             else source(r.start) < end and source(r.end) > start))
+        labels = tuple(dict.fromkeys(label for region in labelled for label in region.labels))
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
                               references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"))
         utterances.append(utterance)
@@ -256,9 +263,9 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
 
     coverage = []
 
-    def cover(start, end, state, reason):
+    def cover(start, end, state, reason, decision=None):
         if end > start:
-            coverage.append(Coverage(OpaqueId.mint(IdKind.RECORD), start, end, state, references, reason))
+            coverage.append(Coverage(OpaqueId.mint(IdKind.RECORD), start, end, state, references, reason, decision=decision))
 
     for region in speech_map.regions:
         if region.selection is not Selection.SELECTED:
@@ -268,8 +275,21 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                 state = CoverageState.NOT_SELECTED
             else:
                 state = CoverageState.NOT_ATTEMPTED
-            cover(source(region.start), source(region.end), state, region.selection_reason)
+            decision = speech_map.options.get("selection_decisions", {}).get(str(region.id))
+            if decision is not None:
+                context = [{"window": c.id, "start": source(max(region.start, c.input_start)),
+                            "end": source(min(region.end, c.input_end))} for c in plan.chunks
+                           if c.input_start < region.end and c.input_end > region.start]
+                decision = {**decision, "context_only": context}
+            cover(source(region.start), source(region.end), state, region.selection_reason, decision)
             continue
+        failed_detector = region.classification is Classification.UNKNOWN and "region_policy" in speech_map.options
+        if failed_detector:
+            for failed in label_regions:
+                if failed.classification is Classification.UNKNOWN:
+                    cover(source(max(region.start, failed.start)), source(min(region.end, failed.end)),
+                          CoverageState.CLASSIFICATION_UNKNOWN,
+                          "detector could not classify this region; audio remains selected")
         region_chunks = [chunk for chunk in plan.chunks if chunk.region_id == region.id]
         cursor = region.start
         for chunk in region_chunks:
@@ -285,6 +305,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             elif not by_chunk[chunk.id]:
                 state, reason = CoverageState.TRANSCRIBED_EMPTY, "completed core has no owned text"
             elif region.classification is Classification.UNKNOWN:
+                if failed_detector:
+                    continue
                 state, reason = CoverageState.CLASSIFICATION_UNKNOWN, "text retained; detector could not classify this region"
             elif region.classification is Classification.UNCLASSIFIED:
                 continue
