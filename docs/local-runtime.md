@@ -18,8 +18,9 @@ Successful inventory verification is retained under the data root in
 Each asset record binds its inventory digest to every entry's path, device,
 inode, mode, size, `mtime_ns` and `ctime_ns`, including directories and metadata
 files. Every reuse requires an exact match; replacements, edits, additions
-and deletions invalidate it. Runtime identity, packaged locks and worker-source
-digests are checked on every observation. Borrowed snapshots also bind each
+and deletions invalidate it. Record identity uses the resolved asset root so
+cache-directory aliases share verification. Runtime identity, packaged locks and
+worker-source digests are checked on every observation. Borrowed snapshots bind each
 resolved blob path and its device, inode, mode, size, modification and change
 times. Snapshot symlink stat facts alone cannot detect edits to shared blobs.
 Missing, unreadable or corrupt records require a full SHA-256 pass. Records

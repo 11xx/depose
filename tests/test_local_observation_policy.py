@@ -18,6 +18,3 @@ def test_cloud_only_plans_do_not_observe_local_assets(paths, monkeypatch, plan_r
     assert all(row["route"]["backend"] != "local" for row in result.data["routes"])
     assert all(row["route"]["backend"] != "local" for row in result.data["skipped"])
     assert not paths.verifications.exists()
-
-
-

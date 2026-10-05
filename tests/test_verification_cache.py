@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from ai_transcribe.local import assets, snapshot as snapshots
-from ai_transcribe.local.assets import LocalError, digest, read_json, write_json
-from ai_transcribe.local.models import fetch_model, verify_model
+from ai_transcribe.local.assets import LocalError, LocalPaths, digest, read_json, write_json
+from ai_transcribe.local.models import fetch_model, verify_manifest, verify_model
 from ai_transcribe.local.runtime import install_runtime, verify_runtime
 from ai_transcribe.provider import ProviderPolicy, ProviderQuery, provider_list
 from ai_transcribe.resolution import PlanRequest, resolve_plan
@@ -132,6 +132,45 @@ print(json.dumps(value['verification']))
                                   "" if asset == "runtime" else model["manifest_digest"]))
     assert observation["kind"] == "stat-matched-record"
     assert observation["hashed_at"] == record["hashed_at"] <= observation["observed_at"]
+
+
+@pytest.mark.parametrize("asset", ["runtime", "owned-model", "borrowed-hf-snapshot"])
+def test_cache_directory_aliases_share_parent_and_worker_records(paths, snapshot, tmp_path, monkeypatch, asset):
+    if asset == "borrowed-hf-snapshot":
+        paths, *_ = snapshot
+        model = register(snapshot)
+        original = paths.hub
+    elif asset == "runtime":
+        installed = install_runtime("cpu", paths=paths, installer=fake_installer)
+        original = paths.data
+    else:
+        model = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
+        original = paths.cache
+    alias = tmp_path / "cache-alias"
+    alias.symlink_to(original, target_is_directory=True)
+    aliased = LocalPaths(data=alias if asset == "runtime" else paths.data,
+                         cache=alias if asset == "owned-model" else paths.cache,
+                         config=paths.config, hub=alias if asset == "borrowed-hf-snapshot" else paths.hub)
+    before = read_json(records(paths)[asset])
+    monkeypatch.setattr(assets, "file_digest", lambda *args: pytest.fail("alias caused inventory hashing"))
+    monkeypatch.setattr(snapshots, "file_digest", lambda *args: pytest.fail("alias caused blob hashing"))
+    if asset == "runtime":
+        observation = verify_runtime("cpu", paths=aliased)["verification"]
+        assert before["identity"]["root"] == str(Path(installed["path"]).resolve())
+    else:
+        observation = verify_model(model["manifest_digest"], paths=aliased, force=False)["verification"]
+        if asset == "borrowed-hf-snapshot":
+            root, worker_observation = snapshots.verify_snapshot(model["manifest"], aliased.hub.resolve(),
+                model["manifest_digest"], use_cache=True, verification_dir=aliased.verifications)
+            assert root == Path(model["path"]).resolve()
+        else:
+            worker_observation = verify_manifest(Path(model["path"]).resolve(), model["manifest"],
+                model["manifest_digest"], use_cache=True, verification_dir=aliased.verifications)
+        assert worker_observation["kind"] == "stat-matched-record"
+        assert worker_observation["hashed_at"] == before["hashed_at"]
+    assert observation["kind"] == "stat-matched-record"
+    assert observation["hashed_at"] == before["hashed_at"]
+    assert len(list(paths.verifications.glob("*.json"))) == 1
 
 
 @pytest.mark.parametrize("damage", ["missing", "invalid-json", "schema", "checksum", "inventory",

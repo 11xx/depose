@@ -215,7 +215,7 @@ def verify_files(root: Path, records: list[dict[str, Any]], *, runtime: bool = F
     def rehash():
         if inventory(root, runtime=runtime) != records:
             raise ValueError("asset inventory, size or SHA-256 mismatch")
-    return verify_inventory({"kind": "runtime" if runtime else "owned-model", "root": str(root.absolute())},
+    return verify_inventory({"kind": "runtime" if runtime else "owned-model", "root": str(root.resolve())},
                             records, lambda: {"entries": _inventory_stamp(root)}, rehash,
                             verification_dir=verification_dir, use_cache=use_cache)
 

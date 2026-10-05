@@ -98,7 +98,7 @@ def verify_snapshot(manifest: dict, hub: Path, expected_digest: str, *, use_cach
     def rehash():
         if snapshot_inventory(root, hub) != manifest["files"]:
             raise ValueError("snapshot inventory, blob identity, size or SHA-256 mismatch")
-    observation = verify_inventory({"kind": "borrowed-hf-snapshot", "root": str(root.absolute()),
+    observation = verify_inventory({"kind": "borrowed-hf-snapshot", "root": str(root.resolve()),
                                     "hub": str(hub.resolve())}, manifest["files"],
                                    lambda: _snapshot_stamp(root, hub), rehash,
                                    verification_dir=verification_dir, use_cache=use_cache,
