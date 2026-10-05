@@ -59,7 +59,7 @@ def main(argv):
     selection.add_argument("--engine")
     selection.add_argument("--preset")
     execution.add_argument("--model")
-    execution.add_argument("--profile", choices=("cpu", "cuda"))
+    execution.add_argument("--profile", "--device", dest="profile", choices=("cpu", "cuda"))
     execution.add_argument("--compute-type", choices=("int8", "float16", "int8_float16"))
     add_policy_arguments(execution)
     execution.add_argument("--price-max-age-days", type=int, default=90)

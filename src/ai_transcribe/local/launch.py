@@ -7,14 +7,18 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
+from ..settings import effective_policy
+from .admission import admit_gpu
 from .assets import LocalError, LocalPaths, read_json
 from .preflight import preflight
 from .runtime import isolated_environment, load_lock, runtime_lock
 from .worker import WorkerRequest
 
 
-def worker_environment(runtime: dict, hub_cache: Path) -> dict[str, str]:
+def worker_environment(runtime: dict, hub_cache: Path, *, gpu_uuid: str | None = None) -> dict[str, str]:
     env = isolated_environment()
+    if gpu_uuid is not None:
+        env["CUDA_VISIBLE_DEVICES"] = gpu_uuid
     env.update(HF_HOME=str(hub_cache), HF_HUB_CACHE=str(hub_cache / "hub"),
                HUGGINGFACE_HUB_CACHE=str(hub_cache / "hub"),
                TRANSFORMERS_CACHE=str(hub_cache / "transformers"))
@@ -26,7 +30,9 @@ def worker_environment(runtime: dict, hub_cache: Path) -> dict[str, str]:
 
 
 def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_digest: str,
-                  compute_type: str, paths: LocalPaths | None = None, log_path: Path | None = None) -> int:
+                  compute_type: str, paths: LocalPaths | None = None, log_path: Path | None = None,
+                  model_name: str | None = None, gpu_memory_margin_mb: int | None = None,
+                  admission_observer=None) -> int:
     """Run one verified attempt in the owned interpreter and a fresh hub cache."""
     paths = paths or LocalPaths()
     try:
@@ -56,7 +62,12 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                 if log_path is not None:
                     log = stack.enter_context(log_path.open("xb"))
                     streams = {"stdout": log, "stderr": log}
-                process = subprocess.Popen(command, env=worker_environment(assets.runtime, hub_cache),
+                margin = (effective_policy().values["gpu_memory_margin_mb"] if gpu_memory_margin_mb is None
+                          else gpu_memory_margin_mb)
+                admission = admit_gpu(profile, model_name or model_digest, compute_type, margin,
+                                      observer=admission_observer)
+                process = subprocess.Popen(command, env=worker_environment(assets.runtime, hub_cache,
+                                           gpu_uuid=admission.get("device_uuid")),
                                            start_new_session=True, pass_fds=(lease,), **streams)
             except OSError as exc:
                 raise LocalError("engine-not-installed", f"worker cannot start: {exc}",

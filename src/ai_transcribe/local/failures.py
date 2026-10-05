@@ -40,6 +40,6 @@ def load_problem(error, route, compute_type, policy, *, cpu_available=False, pre
         "then": "submit a new job with a fresh bundle directory and operation key"}))
     if policy.allow_cloud and not policy.offline:
         retry({"engine": None, "model": None, "profile": None, "compute_type": None,
-               "preset": preset, "max_cost_usd": policy.max_cost_usd,
+               "preset": preset, "backend": "auto", "prefer": "cloud", "fallback": False, "max_cost_usd": policy.max_cost_usd,
                "price_max_age_days": policy.price_max_age_days, "offline": False})
     return Problem(ErrorCode.LOCAL_RESOURCES_UNAVAILABLE, message, "worker.load", tuple(recovery))

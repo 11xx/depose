@@ -134,6 +134,55 @@ returns nonzero if any selected manifest fails.
 XDG defaults are `~/.local/share`, `~/.cache` and `~/.config`. Management
 commands print JSON. No asset command dispatches a transcription request.
 
+## GPU memory admission
+
+Before CUDA worker startup, the parent queries `nvidia-smi` for the selected
+GPU's index, UUID, free and total memory. The first `CUDA_VISIBLE_DEVICES`
+selector is used when present; otherwise the selected physical index is 0.
+A successful observation pins the worker's visible device to that UUID, so the
+worker loads on the measured GPU. CPU attempts perform no GPU probe. Admission
+imports no engine stack and allocates no GPU memory.
+
+Memory values use MiB (the catalog fields use the `_mb` suffix). The catalog
+retains requirements by model and compute type:
+
+| Model | FLOAT16 peak | INT8_FLOAT16 peak | Basis |
+| --- | ---: | ---: | --- |
+| large-v3 | 4200 MiB | 2300 MiB | Approximate measured peaks on RTX 3080, rounded upward |
+| turbo | 3000 MiB | 1800 MiB | Conservative estimate from large-v3 and fewer decoder layers |
+| Unclassified manifest | 6000 MiB | 3500 MiB | Largest catalog model plus headroom, estimated |
+
+The configured `local.gpu_memory_margin_mb` (512 by default) is added to the
+model peak. `--gpu-memory-margin-mb` or `gpu_memory_margin_mb` overrides it for a
+request. Admission is a point-in-time observation, not a reservation against
+concurrent allocations. The load-error mapping remains the backstop.
+
+Insufficient free memory refuses before starting the worker with
+`local-resources-unavailable`, naming the device, required and free memory.
+Recovery offers the lower-memory compute type, `--device cpu` (an alias for
+`--profile cpu`) when verified CPU assets exist, freeing GPU memory, or cloud.
+For example:
+
+```bash
+ai-transcribe /srv/media/recording.webm --model faster-whisper:large-v3 \
+  --profile cuda --compute-type int8_float16
+ai-transcribe /srv/media/recording.webm --model faster-whisper:large-v3 --device cpu
+```
+
+The provider never silently changes device or precision after a resource
+refusal. Remaining local candidates are bypassed; cloud execution remains
+subject to preference, fallback and cost policy. Neither admission nor recovery
+stops another application or changes its allocations.
+
+A missing, failed, malformed or timed-out probe allows startup with admission
+`unmeasured`. Each local inference record retains `gpu_admission`: status,
+device selector/index/UUID, free/total memory, model peak, margin, combined
+requirement, requirement provenance and observation time. CPU attempts retain
+`not-applicable`; failures before asset preflight can have no admission record.
+The launcher accepts `gpu_memory_margin_mb`, `model_name` and an optional
+`admission_observer` callback. A standalone launch with an unclassified model
+uses the conservative catalog requirement.
+
 ## Worker requests and output
 
 `ai_transcribe.local.launch.launch_worker(request_path, output_path,

@@ -16,6 +16,7 @@ from .evidence import EvidenceWriter, verify_bundle
 from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine
 from .engines import CloudBudget, EngineContext, LocalEngine
 from .jobs import AttemptOutcome, JobStore
+from .local.admission import admit_gpu
 from .local.assets import LocalError, LocalPaths, canonical_bytes
 from .local.launch import launch_worker
 from .local.failures import COMPUTE_TYPES, load_problem
@@ -536,11 +537,24 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     worker_status = Processing.FAILED
     code = None
     load_error = None
+    admission = None
+
+    def observe_admission(value):
+        nonlocal admission
+        admission = value
+
     try:
         assets = preflight(route.profile, route.model_digest, paths=policy.paths)
         for role, value in (("model-manifest", assets.model["manifest"]), ("runtime-identity", assets.runtime["record"])):
             refs.append(published(writer.add_bytes(canonical_bytes(value), extension="json", role=role), role))
-        options = {"log_path": worker_log} if worker is launch_worker else {}
+        if worker is launch_worker:
+            options = {"log_path": worker_log, "model_name": route.model,
+                       "gpu_memory_margin_mb": policy.gpu_memory_margin_mb,
+                       "admission_observer": observe_admission}
+        else:
+            admit_gpu(route.profile, route.model, compute_type, policy.gpu_memory_margin_mb,
+                      observer=observe_admission)
+            options = {}
         code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
                       compute_type=compute_type, paths=policy.paths, **options)
     except LocalError as exc:
@@ -548,7 +562,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         if exc.detail.startswith("worker cannot start"):
             reason = "worker-start-failed"
         if reason == "local-resources-unavailable":
-            load_error = {"code": reason, "message": exc.detail}
+            load_error = {"code": reason, "message": exc.detail, "gpu_admission": admission}
             failure = load_problem(load_error, route, compute_type, policy,
                                    cpu_available="cpu" in available_local_profiles, preset=recovery_preset)
         else:
@@ -590,7 +604,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
          "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,
          "model_manifest_digest": route.model_digest, "device": loaded.get("device"),
          "compute_type": loaded.get("compute_type"), "decoding": worker_request.decoding,
-         "load_error": load_error, "problem": failure.to_dict() if failure else None,
+         "gpu_admission": admission, "load_error": load_error, "problem": failure.to_dict() if failure else None,
          "language": language, "route_kind": "local", "fallback_reason": fallback_reason.code.value if fallback_reason else None,
          "estimated_cost_usd": route.cost.estimated_usd, "actual_cost_usd": 0.0,
          "started_at": started_at, "finished_at": time.time()},

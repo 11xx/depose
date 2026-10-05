@@ -80,6 +80,15 @@ automatic selection to the preferred kind. `--backend local|openai|openrouter`
 restricts selection to that backend; an explicit model selects one route.
 Empty, poor, partial and indeterminate results do not activate fallback.
 
+CUDA execution checks the selected GPU's free memory before worker startup.
+The catalog's model/compute requirement plus `local.gpu_memory_margin_mb` must
+fit; insufficient memory produces `local-resources-unavailable`. Recovery can
+select `--compute-type int8_float16`, `--device cpu`, free GPU memory or cloud.
+The provider retains admission observations and applies the routing policy; a
+resource refusal never silently changes device or precision. An unavailable
+memory query is recorded as unmeasured and allows startup with load failures as
+the backstop. See [local resources](docs/local-runtime.md#gpu-memory-admission).
+
 ## Transcribe and compare
 
 ```bash

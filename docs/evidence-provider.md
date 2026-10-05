@@ -285,7 +285,12 @@ its manifest digest; it does not expand into a preset. Asset preflight is
 repeated before worker start. Hardware or engine setup failures before chunk
 inference are `preflight-unavailable`; inability to start is `worker-start-failed`. Runtime
 usage-lock refusals before launch are `worker-start-failed`. Engine absence or
-model verification failure are the other fallback triggers. Worker load
+model verification failure are the other fallback triggers. CUDA admission
+checks free memory against catalog requirements plus the configured margin
+before worker startup; refusals carry `local-resources-unavailable`. Local
+inference evidence retains the observation in `gpu_admission`; unavailable
+probes are explicitly unmeasured. [Local resources](local-runtime.md#gpu-memory-admission)
+describes measurement, units and requirement provenance. Worker load
 allocation failures produce `local-resources-unavailable`, preserving the exact
 worker message and requested device/compute type in recovery arguments and
 inference evidence. CUDA out-of-memory errors, cuDNN/cuBLAS allocation failures,
@@ -302,7 +307,8 @@ available, or a preset with the effective cloud ceiling and price-age policy.
 Cloud recovery is offered only when the current policy permits cloud.
 `manual` requests freeing GPU or system memory; it never stops applications.
 Retries require a new submission, operation key and bundle directory. The
-provider never automatically changes precision, and explicit local selection
+provider never automatically changes precision or device after a resource
+refusal, and explicit local selection
 never expands into cloud routes. Resource failures before any chunk starts can
 activate the plan's remaining routes; cost checks still govern cloud dispatch.
 A started chunk's failed, partial, poor, empty or cancelled result cannot activate

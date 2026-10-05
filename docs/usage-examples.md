@@ -17,7 +17,10 @@ ai-transcribe local status
 
 An import requires a pinned `model-manifest.json`. Fetching a model requires an
 explicit repository and immutable revision. [Local assets](local-runtime.md)
-explains those contracts and CUDA installation. Transcription runs offline with
+explains those contracts, CUDA installation and
+[GPU memory admission](local-runtime.md#gpu-memory-admission). Insufficient free
+GPU memory refuses worker startup; `--device cpu` aliases `--profile cpu` for
+an explicit local model. Device and compute type changes require a request. Transcription runs offline with
 respect to model assets and never downloads missing weights.
 
 ## Everyday usage and selection

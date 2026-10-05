@@ -9,6 +9,29 @@ from .presets import CATALOG_CANDIDATES, PRESETS, PRESET_SNAPSHOT_DATE, SPECIAL_
 
 
 @dataclass(frozen=True)
+class GPUMemoryRequirement:
+    compute_type: str
+    peak_mb: int
+    provenance: str
+    basis: str
+    units: str = "MiB"
+
+
+LARGE_V3_MEMORY = (
+    GPUMemoryRequirement("float16", 4200, "measured", "Approximate 4.2 GB peak on RTX 3080; rounded upward in MiB"),
+    GPUMemoryRequirement("int8_float16", 2300, "measured", "Approximate 2.3 GB peak on RTX 3080; rounded upward in MiB"),
+)
+TURBO_MEMORY = (
+    GPUMemoryRequirement("float16", 3000, "estimated", "Conservative large-v3 scaling for fewer decoder layers"),
+    GPUMemoryRequirement("int8_float16", 1800, "estimated", "Conservative large-v3 scaling for fewer decoder layers"),
+)
+UNKNOWN_MEMORY = (
+    GPUMemoryRequirement("float16", 6000, "estimated", "Largest catalog Whisper peak plus headroom for unclassified manifests"),
+    GPUMemoryRequirement("int8_float16", 3500, "estimated", "Largest catalog Whisper peak plus headroom for unclassified manifests"),
+)
+
+
+@dataclass(frozen=True)
 class LocalCandidate:
     model: str
     label: str
@@ -19,12 +42,18 @@ class LocalCandidate:
     segment_timing: str = "native"
     word_timing: str = "native"
     languages: tuple[str, ...] = ("en", "pt", "zh")
+    gpu_memory: tuple[GPUMemoryRequirement, ...] = LARGE_V3_MEMORY
 
 
 LOCAL_CANDIDATES = (
     LocalCandidate("large-v3", "Whisper Large V3"),
-    LocalCandidate("turbo", "Whisper Large V3 Turbo"),
+    LocalCandidate("turbo", "Whisper Large V3 Turbo", gpu_memory=TURBO_MEMORY),
 )
+
+
+def gpu_memory_requirement(model: str, compute_type: str) -> GPUMemoryRequirement:
+    requirements = next((row.gpu_memory for row in LOCAL_CANDIDATES if row.model == model), UNKNOWN_MEMORY)
+    return next(row for row in requirements if row.compute_type == compute_type)
 
 
 def cloud_candidates() -> tuple[ModelCandidate, ...]:
@@ -49,6 +78,7 @@ def catalog_snapshot() -> dict[str, Any]:
         "date": PRESET_SNAPSHOT_DATE,
         "cloud": [_json(asdict(candidate)) for candidate in cloud_candidates()],
         "local": [_json(asdict(candidate)) for candidate in LOCAL_CANDIDATES],
+        "unclassified_local_gpu_memory": [_json(asdict(row)) for row in UNKNOWN_MEMORY],
         "presets": {name: [f"{candidate.backend}:{candidate.model}" for candidate in preset.candidates]
                     for name, preset in PRESETS.items()},
     }
