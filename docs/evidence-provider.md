@@ -321,6 +321,10 @@ ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
   --format md --output /path/to/exports/transcript.md --json
 ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
   --format segments-jsonl --output /path/to/exports/segments.jsonl
+ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
+  --format vtt --output /path/to/exports/transcript.vtt
+ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
+  --format srt --output /path/to/exports/transcript.srt
 ```
 
 Conversions verify the entire `ai-transcribe-evidence/1` closure before selecting
@@ -352,6 +356,29 @@ Segment JSONL writes one full utterance object per line with its `review_flags`
 array, including word timing, labels and evidence references. It omits coverage
 records and the projection header, and records those losses. Both formats accept
 untimed text; Markdown identifies it as untimed and JSONL retains null endpoints.
+
+WebVTT and SRT write one cue per utterance, with millisecond endpoints rounded
+half away from zero. Cue starts must be nonnegative and nondecreasing after
+rounding, and each rounded end must exceed its start; overlaps are retained.
+`UnrepresentableTimingError` refuses incompatible intervals without shifting,
+clipping, extending or synthesizing them. Any untimed utterance, including in a
+mixed projection, causes `UntimedProjectionError`, an `invalid-request` problem
+with `convert` recovery. A caller can select a separately recorded timed
+projection explicitly, including one with interpolated timing origins. Conversion
+does not create that projection or infer timing from coverage, words or core
+bounds. Empty projections produce an empty SRT file or a WebVTT header.
+
+WebVTT uses utterance IDs as cue identifiers and voice annotations for speakers.
+Coverage and review flags are retained as full JSON objects in
+[`NOTE` blocks](https://www.w3.org/TR/webvtt1/#webvtt-comment-block), with JSON
+escaping to prevent arrow strings from violating note syntax. Those notes carry
+their original intervals, reasons, producers and references; players ignore
+notes. SRT uses consecutive cue numbers and speaker text prefixes. It omits
+coverage and review records, and its descriptor lists those losses. Both formats
+omit structured words, timing origins, utterance evidence references and region
+labels. Payload markup characters are entity-escaped, blank payload lines are
+removed to protect cue boundaries, and speaker whitespace is collapsed. The
+descriptor records these text and timing reductions and effective options.
 
 Partial coverage stays explicit; a conversion does not certify transcript
 completeness or accuracy. Output ordering follows the projection's utterance

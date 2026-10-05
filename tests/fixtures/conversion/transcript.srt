@@ -1,0 +1,9 @@
+1
+00:00:00,125 --> 00:00:01,875
+Speaker A:  Hello, café &amp; &lt;world&gt;!
+Second line.
+
+2
+00:00:02,000 --> 00:00:03,250
+Thanks for watching!
+

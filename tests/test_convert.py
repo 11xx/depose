@@ -3,20 +3,23 @@ import shutil
 import socket
 import subprocess
 import sys
+from decimal import localcontext
 from pathlib import Path
 
 import pytest
 
 from ai_transcribe.convert import (ConversionDescriptor, convert, descriptor_path,
-                                  verify_conversion)
-from ai_transcribe.domain import ErrorCode, EvidenceManifest, ProviderFailure, Sha256
+                                  UntimedProjectionError, UnrepresentableTimingError, verify_conversion)
+from ai_transcribe.domain import ErrorCode, EvidenceManifest, ProviderFailure, Sha256, json_bytes
 from ai_transcribe.evidence import verify_bundle
 
 FIXTURE = Path(__file__).parent / "fixtures" / "conversion"
 TIMED = "projection-00000000000000000000000000000004"
 UNTIMED = "projection-00000000000000000000000000000005"
 SYNTHESIZED = "projection-00000000000000000000000000000006"
-OUTPUTS = {"md": "transcript.md", "segments-jsonl": "segments.jsonl"}
+OUTPUTS = {"md": "transcript.md", "vtt": "transcript.vtt", "srt": "transcript.srt",
+           "segments-jsonl": "segments.jsonl"}
+NON_TIMED = ("md", "segments-jsonl")
 
 
 @pytest.fixture
@@ -74,12 +77,20 @@ def test_utf8_mappings_and_actual_loss_inventory(bundle, tmp_path):
             assert rows[1]["review_flags"][0]["reason"].startswith("marker-phrase")
             assert not descriptor.losses["words"] and not descriptor.losses["review_flags"]
             assert descriptor.losses["coverage"]
-        else:
+        elif format == "md":
             assert "## Coverage notes" in body.decode() and "## Review notes" in body.decode()
             assert descriptor.losses["words"] and descriptor.losses["attribution"]
+        elif format == "vtt":
+            assert body.startswith(b"WEBVTT\n\n")
+            assert b"NOTE coverage\n" in body and b"NOTE review-flag\n" in body
+            assert not descriptor.losses["review_flags"] and not descriptor.losses["coverage"]
+        else:
+            assert body.startswith(b"1\n00:00:00,125 --> 00:00:01,875\n")
+            assert b"NOTE" not in body
+            assert descriptor.losses["review_flags"] and descriptor.losses["coverage"]
 
 
-@pytest.mark.parametrize("format", OUTPUTS)
+@pytest.mark.parametrize("format", NON_TIMED)
 def test_untimed_non_timed_formats_preserve_null_timing(bundle, tmp_path, format):
     output = tmp_path / OUTPUTS[format]
     convert(bundle, projection=UNTIMED, format=format, output=output)
@@ -211,3 +222,177 @@ def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path):
                               "--output", str(tmp_path / "result.md")], capture_output=True)
     assert corrupt.returncode == 1
     assert json.loads(corrupt.stdout)["problems"][0]["code"] == "bundle-invalid"
+
+
+def rewrite_projection(bundle, projection, transform):
+    path = bundle / f"projections/{projection}.jsonl"
+    rows = list(map(json.loads, path.read_bytes().splitlines()))
+    transform(rows)
+    body = b"".join(json_bytes(row) for row in rows)
+    path.write_bytes(body)
+    manifest_path = bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    artifact = next(row for row in manifest["projections"] if row["path"] == f"projections/{projection}.jsonl")
+    artifact.update(sha256=str(Sha256.of(body)), bytes=len(body))
+    manifest_path.write_bytes(json_bytes(manifest))
+    assert verify_bundle(bundle) == ()
+
+
+@pytest.mark.parametrize("format", ["vtt", "srt"])
+def test_untimed_refusal_and_explicit_synthesized_projection(bundle, tmp_path, format):
+    output = tmp_path / OUTPUTS[format]
+    before = snapshot(bundle)
+    with pytest.raises(UntimedProjectionError) as failure:
+        convert(bundle, projection=UNTIMED, format=format, output=output)
+    assert failure.value.problem.code is ErrorCode.INVALID_REQUEST
+    assert failure.value.problem.field == "projection"
+    assert failure.value.problem.recovery[0].arguments["requires"] == "recorded-timed-projection"
+    assert not output.exists() and not descriptor_path(output).exists()
+    convert(bundle, projection=SYNTHESIZED, format=format, output=output)
+    assert verify_conversion(bundle, output) == ()
+    assert snapshot(bundle) == before
+
+
+@pytest.mark.parametrize("format", ["vtt", "srt"])
+def test_mixed_timed_and_untimed_rows_are_refused(bundle, tmp_path, format):
+    def mixed(rows):
+        rows[2].update(start=None, end=None, timing_origin="untimed")
+    rewrite_projection(bundle, TIMED, mixed)
+    with pytest.raises(UntimedProjectionError):
+        convert(bundle, projection=TIMED, format=format, output=tmp_path / OUTPUTS[format])
+
+
+@pytest.mark.parametrize("format", ["vtt", "srt"])
+@pytest.mark.parametrize("start,end", [(-.0001, 1), (-1, 1), (1, 1), (.0001, .0002)])
+def test_unrepresentable_intervals_are_refused_without_output(bundle, tmp_path, format, start, end):
+    rewrite_projection(bundle, TIMED, lambda rows: rows[1].update(start=start, end=end))
+    output = tmp_path / OUTPUTS[format]
+    with pytest.raises(UnrepresentableTimingError) as failure:
+        convert(bundle, projection=TIMED, format=format, output=output)
+    assert failure.value.problem.code is ErrorCode.INVALID_REQUEST
+    assert not output.exists() and not descriptor_path(output).exists()
+
+
+@pytest.mark.parametrize("format", ["vtt", "srt"])
+def test_decreasing_cue_starts_are_refused(bundle, tmp_path, format):
+    rewrite_projection(bundle, TIMED, lambda rows: rows.__setitem__(slice(1, 3), rows[1:3][::-1]))
+    with pytest.raises(UnrepresentableTimingError):
+        convert(bundle, projection=TIMED, format=format, output=tmp_path / OUTPUTS[format])
+
+
+@pytest.mark.parametrize("format,separator", [("vtt", "."), ("srt", ",")])
+def test_millisecond_rounding_hour_boundaries_and_overlapping_cues(bundle, tmp_path, format, separator):
+    def intervals(rows):
+        rows[1].update(start=3599.9995, end=3601.0005)
+        rows[2].update(start=3600.5005, end=3602)
+    rewrite_projection(bundle, TIMED, intervals)
+    output = tmp_path / OUTPUTS[format]
+    convert(bundle, projection=TIMED, format=format, output=output)
+    body = output.read_text()
+    assert f"01:00:00{separator}000 --> 01:00:01{separator}001" in body
+    assert f"01:00:00{separator}501 --> 01:00:02{separator}000" in body
+    assert verify_conversion(bundle, output) == ()
+
+
+def test_webvtt_notes_retain_exact_flags_and_coverage_without_block_injection(bundle, tmp_path):
+    output = tmp_path / "transcript.vtt"
+    convert(bundle, projection=TIMED, format="vtt", output=output)
+    body = output.read_text()
+    blocks = body.strip().split("\n\n")
+    notes = [block.split("\n", 1)[1] for block in blocks if block.startswith("NOTE ")]
+    assert len(notes) == 6
+    assert all("-->" not in note for note in notes)
+    source = list(map(json.loads, (bundle / f"projections/{TIMED}.jsonl").read_bytes().splitlines()))
+    assert list(map(json.loads, notes)) == [row for row in source if row["kind"] in ("coverage", "review-flag")]
+    assert len([block for block in blocks if block.startswith("record-")]) == 2
+    assert "&amp; &lt;world&gt;" in body and "<v Speaker A>" in body
+    assert "Thanks for watching!" in body
+
+
+@pytest.mark.parametrize("format", ["vtt", "srt"])
+def test_cue_payload_markup_and_speaker_block_injection_are_escaped(bundle, tmp_path, format):
+    def text(rows):
+        rows[1].update(text='<i>Literal & text</i> -->\r\n\r\nNOTE\n00:00:05.000 --> 00:00:06.000',
+                       speaker='A >\r\n\r\nB & <C>')
+    rewrite_projection(bundle, TIMED, text)
+    output = tmp_path / OUTPUTS[format]
+    convert(bundle, projection=TIMED, format=format, output=output)
+    body = output.read_text()
+    assert "&lt;i&gt;Literal &amp; text&lt;/i&gt; --&gt;" in body
+    assert "A &gt; B &amp; &lt;C&gt;" in body
+    assert "\n\nNOTE\n" not in body
+    assert verify_conversion(bundle, output) == ()
+
+
+@pytest.mark.parametrize("format", OUTPUTS)
+def test_successful_empty_projection_has_deterministic_conversion(bundle, tmp_path, format):
+    rewrite_projection(bundle, TIMED, lambda rows: rows.__setitem__(slice(1, None), []))
+    output = tmp_path / OUTPUTS[format]
+    descriptor = convert(bundle, projection=TIMED, format=format, output=output)
+    assert not descriptor.mappings
+    assert verify_conversion(bundle, output) == ()
+    if format == "vtt":
+        assert output.read_bytes() == b"WEBVTT\n\n"
+    elif format != "md":
+        assert output.read_bytes() == b""
+
+
+@pytest.mark.parametrize("format", ["vtt", "srt"])
+def test_cli_untimed_refusal_is_a_typed_problem(bundle, tmp_path, format):
+    output = tmp_path / OUTPUTS[format]
+    process = subprocess.run([sys.executable, "-m", "ai_transcribe", "convert", str(bundle),
+        "--projection", UNTIMED, "--format", format, "--output", str(output), "--json"], capture_output=True)
+    assert process.returncode == 2
+    problem = json.loads(process.stdout)["problems"][0]
+    assert problem["code"] == "invalid-request" and problem["field"] == "projection"
+    assert problem["recovery"][0]["operation"] == "convert"
+    assert not output.exists() and not descriptor_path(output).exists()
+
+
+@pytest.mark.parametrize("output", [None, Path("."), Path(".."), Path("/"), "invalid\x00path"])
+def test_invalid_output_paths_are_typed_requests(bundle, output):
+    with pytest.raises(ProviderFailure) as failure:
+        convert(bundle, projection=TIMED, format="md", output=output)
+    assert failure.value.problem.code is ErrorCode.INVALID_REQUEST
+    assert failure.value.problem.field == "output"
+
+
+def test_cli_invalid_output_path_is_a_typed_problem(bundle):
+    process = subprocess.run([sys.executable, "-m", "ai_transcribe", "convert", str(bundle),
+        "--projection", TIMED, "--format", "md", "--output", ".", "--json"], capture_output=True)
+    assert process.returncode == 2
+    assert json.loads(process.stdout)["problems"][0]["field"] == "output"
+
+
+def test_timestamp_rounding_is_independent_of_callers_decimal_context(bundle, tmp_path):
+    with localcontext() as context:
+        context.prec = 1
+        context.rounding = "ROUND_DOWN"
+        for format in ("md", "vtt", "srt"):
+            output = tmp_path / OUTPUTS[format]
+            convert(bundle, projection=TIMED, format=format, output=output)
+            assert output.read_bytes() == (FIXTURE / output.name).read_bytes()
+            assert descriptor_path(output).read_bytes() == descriptor_path(FIXTURE / output.name).read_bytes()
+
+
+def test_interrupted_pair_is_detectable_and_completes_on_rerun(bundle, tmp_path, monkeypatch):
+    from ai_transcribe import _durability as disk
+
+    output = tmp_path / "transcript.md"
+    original = disk.publish_chunks
+    calls = []
+    def interrupted(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("example interrupted descriptor publication")
+        return original(*args)
+    with monkeypatch.context() as patch:
+        patch.setattr(disk, "publish_chunks", interrupted)
+        with pytest.raises(ProviderFailure) as failure:
+            convert(bundle, projection=TIMED, format="md", output=output)
+    assert failure.value.problem.code is ErrorCode.STORAGE_FAILURE
+    assert output.read_bytes() == (FIXTURE / output.name).read_bytes()
+    assert not descriptor_path(output).exists()
+    assert verify_conversion(bundle, output)
+    convert(bundle, projection=TIMED, format="md", output=output)
+    assert verify_conversion(bundle, output) == ()

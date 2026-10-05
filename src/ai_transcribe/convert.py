@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import os
+from html import escape
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,7 +14,7 @@ from .domain import (Artifact, Coverage, ErrorCode, EvidenceManifest, IdKind, Op
     Utterance, Wire, json_bytes)
 from .evidence import _projection, _verify
 
-FORMATS = ("md", "segments-jsonl")
+FORMATS = ("md", "vtt", "srt", "segments-jsonl")
 CONVERSION_SCHEMA = "ai-transcribe-conversion/1"
 
 
@@ -61,6 +62,10 @@ class ConversionDescriptor(Wire):
 
 class UntimedProjectionError(ProviderFailure):
     """Timed conversion requires a separately recorded timed projection."""
+
+
+class UnrepresentableTimingError(ProviderFailure):
+    """Source intervals must fit the subtitle format without fabrication."""
 
 
 def _request_error(field, message):
@@ -136,7 +141,8 @@ def _markdown(text):
 
 
 def _milliseconds(seconds):
-    return int((Decimal(str(seconds)) * 1000).to_integral_value(rounding=ROUND_HALF_UP))
+    with localcontext(Context(prec=32, rounding=ROUND_HALF_UP)):
+        return int((Decimal(str(seconds)) * 1000).to_integral_value())
 
 
 def _stamp(seconds, separator="."):
@@ -191,17 +197,82 @@ def _segments(header, rows):
     return output
 
 
+def _timed(rows):
+    utterances = [row for row in rows if isinstance(row, Utterance)]
+    if any(row.start is None for row in utterances):
+        raise UntimedProjectionError(Problem(ErrorCode.INVALID_REQUEST,
+            "Timed formats require timed utterances; name a separately recorded timed projection or use md/segments-jsonl",
+            "projection", (Recovery("convert", {"requires": "recorded-timed-projection",
+                                                  "formats": ["md", "segments-jsonl"]}),)))
+    previous = -1
+    for row in utterances:
+        start, end = _milliseconds(row.start), _milliseconds(row.end)
+        if row.start < 0 or start < previous or end <= start:
+            raise UnrepresentableTimingError(Problem(ErrorCode.INVALID_REQUEST,
+                "Subtitle cues require nonnegative ordered starts and positive duration after millisecond rounding",
+                "projection", (Recovery("convert", {"requires": "representable-timed-projection",
+                                                       "formats": ["md", "segments-jsonl"]}),)))
+        previous = start
+    return utterances
+
+
+def _cue_text(text):
+    return escape("\n".join(line for line in _lf(text).split("\n") if line.strip()), quote=False)
+
+
+def _speaker(speaker):
+    return escape(" ".join(_lf(speaker).split()), quote=False)
+
+
+def _vtt(header, rows):
+    utterances = _timed(rows)
+    output = _Output()
+    output.add("WEBVTT\n\n")
+    for row in utterances:
+        text = _cue_text(row.text)
+        if row.speaker is not None:
+            text = f"<v {_speaker(row.speaker)}>{text}</v>"
+        output.add(f"{row.id}\n{_stamp(row.start)} --> {_stamp(row.end)}\n{text}\n\n", row)
+    for row in rows:
+        if isinstance(row, (Coverage, ReviewFlag)):
+            note = row.to_bytes().decode("utf-8").replace("-->", "--\\u003e")
+            output.add(f"NOTE {row.kind}\n{note}\n", row)
+    return output
+
+
+def _srt(header, rows):
+    output = _Output()
+    for index, row in enumerate(_timed(rows), 1):
+        text = _cue_text(row.text)
+        if row.speaker is not None:
+            text = f"{_speaker(row.speaker)}: {text}"
+        output.add(f"{index}\n{_stamp(row.start, ',')} --> {_stamp(row.end, ',')}\n{text}\n\n", row)
+    return output
+
+
 def _losses(format):
     if format == "segments-jsonl":
         return {"words": (), "timing_origins": (), "review_flags": (),
                 "coverage": ("All coverage records.",),
-                "attribution": ("Projection header producer, options and references.",)}
+                "attribution": ("Projection header identity, producer, options and references.",)}
+    if format in ("vtt", "srt"):
+        return {"words": ("Structured word text and intervals.",),
+                "timing_origins": ("Utterance and word timing origins.",),
+                "review_flags": () if format == "vtt" else ("All review flag records.",),
+                "coverage": () if format == "vtt" else ("All coverage records.",),
+                "attribution": ("Utterance evidence references, region IDs and attributed region labels.",
+                                "Projection header identity, producer, options and references.",
+                                *(("Utterance IDs.",) if format == "srt" else ())),
+                "timing": ("Utterance intervals rounded to milliseconds, half away from zero.",),
+                "text": ("Blank payload lines removed; CR and CRLF normalized to LF.",
+                         "Speaker whitespace collapsed; speaker represented as "
+                         + ("a voice annotation." if format == "vtt" else "a text prefix."))}
     return {"words": ("Structured word text and intervals.",),
             "timing_origins": ("Word timing origins.",),
             "review_flags": ("Review flag structure and evidence references.",),
             "coverage": ("Coverage structure and evidence references.",),
             "attribution": ("Evidence references, region IDs and attributed region labels.",
-                            "Producer revisions, build state and projection options."),
+                            "Projection job, segmentation and plan IDs, producer revisions, build state and options."),
             "timing": ("Source intervals rounded to milliseconds, half away from zero.",),
             "text": ("CR and CRLF line endings normalized to LF.",)}
 
@@ -209,11 +280,15 @@ def _losses(format):
 def _render(source, header, rows, format, name):
     if format not in FORMATS:
         raise _request_error("format", "Unsupported conversion format")
-    output = {"md": _md, "segments-jsonl": _segments}[format](header, rows)
+    output = {"md": _md, "vtt": _vtt, "srt": _srt, "segments-jsonl": _segments}[format](header, rows)
     body = bytes(output.body)
+    options = {"format": format, "ordering": "projection", "line_endings": "LF"}
+    if format in ("vtt", "srt"):
+        options.update(timestamp_precision="milliseconds", rounding="half-away-from-zero",
+                       blank_payload_lines="remove", markup="entity-escaped",
+                       speaker="voice-annotation" if format == "vtt" else "text-prefix")
     descriptor = ConversionDescriptor(source,
-        Converter(f"ai-transcribe.convert.{format}", "1", {"format": format, "ordering": "projection",
-                  "line_endings": "LF"}),
+        Converter(f"ai-transcribe.convert.{format}", "1", options),
         Artifact(name, Sha256.of(body), len(body), format), _losses(format), tuple(output.mappings))
     return body, descriptor
 
@@ -223,7 +298,11 @@ def descriptor_path(output: Path) -> Path:
 
 
 def _outside_bundle(bundle, output):
-    if output.resolve().is_relative_to(Path(bundle).resolve()):
+    try:
+        inside = output.resolve().is_relative_to(Path(bundle).resolve())
+    except (OSError, RuntimeError) as exc:
+        raise _request_error("output", "Conversion requires a resolvable output path") from exc
+    if inside:
         raise _request_error("output", "Conversion output and descriptor must be outside the bundle")
 
 
@@ -260,7 +339,12 @@ def convert(bundle: Path, *, projection: str | OpaqueId, format: str,
             output: Path) -> ConversionDescriptor:
     """Verify closure, convert one projection, and publish output plus descriptor."""
     source, header, rows = _load(bundle, projection)
-    output = Path(output)
+    try:
+        output = Path(output)
+    except (TypeError, ValueError) as exc:
+        raise _request_error("output", "Expected a regular-file output path") from exc
+    if output.name in ("", ".", "..") or "\x00" in str(output):
+        raise _request_error("output", "Expected a regular-file output path")
     body, descriptor = _render(source, header, rows, format, output.name)
     _publish(bundle, output, body, descriptor)
     return descriptor
