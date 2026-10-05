@@ -1,0 +1,97 @@
+"""Small, strict operator defaults with retained value provenance."""
+from __future__ import annotations
+
+import math
+import os
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULTS = {"prefer": "local", "fallback": True, "max_cost_usd": 0.20, "gpu_memory_margin_mb": 512}
+SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd",),
+            "local": ("gpu_memory_margin_mb",)}
+
+
+def settings_path() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ai-transcribe" / "settings.toml"
+
+
+def validate(key, value):
+    valid = {
+        "prefer": lambda: value in ("local", "cloud") and isinstance(value, str),
+        "fallback": lambda: type(value) is bool,
+        "max_cost_usd": lambda: type(value) in (int, float) and math.isfinite(value) and value >= 0,
+        "gpu_memory_margin_mb": lambda: type(value) is int and value >= 0,
+    }[key]()
+    if not valid:
+        raise ValueError(f"{key}: invalid value")
+
+
+def read_settings(path: Path | None = None) -> dict:
+    path = path or settings_path()
+    try:
+        with path.open("rb") as stream:
+            value = tomllib.load(stream)
+    except FileNotFoundError:
+        return {}
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"{path}: settings: {exc}") from exc
+    result = {}
+    for section, fields in value.items():
+        if section not in SECTIONS or not isinstance(fields, dict):
+            raise ValueError(f"{path}: {section}: unknown section or invalid table")
+        for key, item in fields.items():
+            if key not in SECTIONS[section]:
+                raise ValueError(f"{path}: {section}.{key}: unknown key")
+            try:
+                validate(key, item)
+            except ValueError as exc:
+                raise ValueError(f"{path}: {section}.{key}: invalid value") from exc
+            result[key] = item
+    return result
+
+
+@dataclass(frozen=True)
+class EffectivePolicy:
+    values: dict
+    sources: dict
+
+    def evidence(self):
+        return {key: {"value": value, "source": self.sources[key]} for key, value in self.values.items()}
+
+
+def effective_policy(*, sources=None, **overrides) -> EffectivePolicy:
+    """Resolve request > settings > defaults; a retained snapshot freezes a job's policy."""
+    if set(overrides) - DEFAULTS.keys():
+        raise ValueError("unknown policy override")
+    retained = sources is not None
+    if retained and (not isinstance(sources, dict) or set(sources) != DEFAULTS.keys()):
+        raise ValueError("policy_sources: expected every routing setting")
+    configured = {} if retained else read_settings()
+    values, origins = {}, {}
+    for key, default in DEFAULTS.items():
+        value = overrides.get(key)
+        if value is not None:
+            validate(key, value)
+            origin = "request"
+            if retained:
+                prior = sources[key]
+                if not isinstance(prior, dict) or set(prior) != {"value", "source"} or prior["source"] not in ("default", "settings", "request"):
+                    raise ValueError(f"policy_sources.{key}: invalid provenance")
+                if prior["value"] == value:
+                    origin = prior["source"]
+        else:
+            if retained:
+                raise ValueError(f"policy_sources.{key}: missing retained value")
+            value = configured.get(key, default)
+            origin = "settings" if key in configured else "default"
+        values[key], origins[key] = value, origin
+    return EffectivePolicy(values, origins)
+
+
+def add_policy_arguments(parser):
+    parser.add_argument("--prefer", choices=("local", "cloud"), help="Preferred kind for automatic routing")
+    parser.add_argument("--no-fallback", dest="fallback", action="store_false", default=None,
+                        help="Restrict automatic routing to the preferred kind")
+    parser.add_argument("--max-cost", type=float, help="USD ceiling shared by all cloud passes; defaults from settings")
+    parser.add_argument("--gpu-memory-margin-mb", type=int, help="Free GPU memory reserved beyond the model requirement")

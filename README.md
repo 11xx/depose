@@ -40,6 +40,29 @@ Use a real converted model repository and immutable revision, or import a model
 with its manifest. CPU runtimes are available through `--profile cpu`. See
 [local assets](docs/local-runtime.md) for installation and model contracts.
 
+## Configuration
+
+`$XDG_CONFIG_HOME/ai-transcribe/settings.toml` supplies operator defaults;
+`XDG_CONFIG_HOME` defaults to `~/.config`. An absent file uses these values:
+
+```toml
+[routing]
+prefer = "local"
+fallback = true
+[cloud]
+max_cost_usd = 0.20
+[local]
+gpu_memory_margin_mb = 512
+```
+
+Explicit request fields and command flags override settings. Unknown keys,
+invalid values and malformed TOML refuse with the file and key. Cloud passes
+share one job ceiling. `ai-transcribe settings --json` prints each effective
+value and its source (`default`, `settings` or `request`); it accepts the same
+policy overrides as transcription. `provider list` also reports the policy.
+Submissions retain the effective values and sources, so pending jobs keep their
+policy even if the settings file changes. Request reuse includes that policy.
+
 ## Transcribe and compare
 
 ```bash

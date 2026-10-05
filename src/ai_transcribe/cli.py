@@ -10,6 +10,7 @@ from .auth import AuthError, try_resolve_api_key
 from .catalog.presets import USE_CASES, format_presets, preset_names
 from .domain import ErrorCode, ProviderFailure
 from .everyday import run as run_everyday
+from .settings import add_policy_arguments
 from .provider_cli import Parser, _interrupt
 
 
@@ -18,7 +19,7 @@ def _parse_args(argv):
         epilog="Commands: provide, jobs status, provider list, convert, local, models.")
     parser.add_argument("source", nargs="?", help="yt-dlp URL, local media, or local .info.json")
     parser.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto",
-                        help="auto prefers local assets; an explicit backend restricts selection")
+                        help="auto follows routing settings; an explicit backend restricts selection")
     parser.add_argument("--model", help="Catalog model or [backend:]model; local:faster-whisper:PROFILE:MODEL is accepted")
     parser.add_argument("--also", action="append", default=[], help="Additional explicit route over the same map and base plan")
     parser.add_argument("--preset", choices=preset_names(), default="balanced")
@@ -36,7 +37,7 @@ def _parse_args(argv):
     parser.add_argument("--info-json", type=Path)
     parser.add_argument("--chunk-seconds", type=float, default=60, help="Fixed segmentation region width, at least 2 seconds")
     parser.add_argument("--cookies-from-browser")
-    parser.add_argument("--max-cost", type=float, default=.20, help="USD ceiling shared by all cloud passes in the job")
+    add_policy_arguments(parser)
     parser.add_argument("--price-max-age-days", type=int, default=90)
     parser.add_argument("--offline", action="store_true", help="Local source and engines only; no model downloads")
     parser.add_argument("--profile", choices=("cpu", "cuda"))
@@ -54,6 +55,9 @@ def _parse_args(argv):
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "settings":
+        from .provider_cli import settings_view
+        return settings_view(argv[1:])
     if argv and argv[0] == "convert":
         from .convert_cli import main as convert_main
         return convert_main(argv[1:])

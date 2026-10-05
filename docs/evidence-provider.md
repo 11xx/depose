@@ -70,7 +70,8 @@ page = provider_list(
 Listing returns an `ai-transcribe-provider/1` envelope. Its `data` contains route
 metadata, the catalog and observation scope digests, the effective page limit,
 omitted counts before and after the page, and a continuation cursor. Envelope
-counts state total, returned, omitted and eligible routes. Limits are 1..100;
+counts state total, returned, omitted and eligible routes. The page also retains
+the effective policy with each configurable value and its source. Limits are 1..100;
 each cursor binds the query, effective policy, catalog and observed route state.
 Asset, credential, price or policy changes refuse continuation with
 `scope-advanced`, naming `provider list` as recovery. Invalid cursors receive
@@ -91,7 +92,10 @@ input support, data policy and price. Cloud is allowed by default; offline mode,
 `allow_cloud=False` or an unmet `require_zdr` restriction disallows it. Costs are
 estimated from media duration and the catalog's comparable per-minute rate,
 including rates labelled as observed estimates. The default ceiling is 0.20
-USD per job. `price_max_age_days` defaults to 90; `as_of` defaults to the
+USD per job, with request fields taking precedence over
+`settings.toml` and built-in defaults. `ProviderPolicy` accepts `prefer`,
+`fallback`, `max_cost_usd` and `gpu_memory_margin_mb`; absent values use settings.
+`price_max_age_days` defaults to 90; `as_of` defaults to the
 local calendar date. Evidence older than that limit, future-dated evidence and
 unknown rates yield `cost-unverifiable` with a null estimate. A verifiable
 estimate above the ceiling yields `cost-ceiling-exceeded`. Local provider
@@ -791,3 +795,16 @@ sides, including their timing origins. Full transcripts, coverage, review flags,
 word timing, speakers and evidence attribution remain in the bundle and are
 listed as losses. Verification regenerates both the disagreement view and its
 complete descriptor from the verified sources.
+
+## Operator settings and submissions
+
+The [configuration file](../README.md#configuration) is read with stdlib TOML.
+`ProvideRequest` accepts optional `prefer`, `fallback`, `max_cost_usd` and
+`gpu_memory_margin_mb` overrides. Submission resolves them before storing the
+request and freezes their values and provenance in `policy_sources`. Running
+that job uses the retained snapshot. Changing settings participates in everyday
+request reuse and produces a different request fingerprint.
+
+`ai-transcribe settings --json` observes the effective defaults without reading
+credentials or local assets. `--prefer`, `--no-fallback`, `--max-cost` and
+`--gpu-memory-margin-mb` show the same precedence used for a request.

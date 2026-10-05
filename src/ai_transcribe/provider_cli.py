@@ -6,6 +6,7 @@ import signal
 
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status
 from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status, provide, provider_list
+from .settings import add_policy_arguments, effective_policy, settings_path
 from .stage_tools import invalid
 from .surface import ProvideRequest
 
@@ -41,7 +42,7 @@ def main(argv):
     listing = provider.add_subparsers(dest="operation", required=True).add_parser("list")
     listing.add_argument("--json", action="store_true")
     listing.add_argument("--duration-seconds", type=float, default=0)
-    listing.add_argument("--max-cost", type=float, default=.20)
+    add_policy_arguments(listing)
     listing.add_argument("--price-max-age-days", type=int, default=90)
     listing.add_argument("--offline", action="store_true")
     listing.add_argument("--limit", type=int, default=20)
@@ -60,7 +61,7 @@ def main(argv):
     execution.add_argument("--model")
     execution.add_argument("--profile", choices=("cpu", "cuda"))
     execution.add_argument("--compute-type", choices=("int8", "float16", "int8_float16"))
-    execution.add_argument("--max-cost", type=float, default=.20)
+    add_policy_arguments(execution)
     execution.add_argument("--price-max-age-days", type=int, default=90)
     execution.add_argument("--offline", action="store_true")
     execution.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto")
@@ -83,7 +84,8 @@ def main(argv):
         args = parser.parse_args(argv)
         if args.command == "provider":
             result = provider_list(ProviderQuery(args.duration_seconds),
-                ProviderPolicy(args.price_max_age_days, args.max_cost, args.offline),
+                ProviderPolicy(args.price_max_age_days, args.max_cost, args.offline, prefer=args.prefer,
+                               fallback=args.fallback, gpu_memory_margin_mb=args.gpu_memory_margin_mb),
                 bounds=ProviderBounds(args.limit, args.cursor))
         elif args.command == "jobs":
             result = job_status(args.job)
@@ -91,6 +93,7 @@ def main(argv):
             result = provide(ProvideRequest(args.source, args.bundle_dir, args.info_json, args.engine,
                 args.model, args.preset, args.max_cost, args.price_max_age_days, args.offline,
                 profile=args.profile, compute_type=args.compute_type, backend=args.backend,
+                prefer=args.prefer, fallback=args.fallback, gpu_memory_margin_mb=args.gpu_memory_margin_mb,
                 also=tuple(args.also), sort=args.sort, use_case=args.use_case,
                 timing="any" if args.timestamps == "chunk" else args.timestamps, languages=tuple(args.language),
                 prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize,
@@ -106,5 +109,24 @@ def main(argv):
         result = ProviderEnvelope(argv[0], status=Status(Processing.CANCELLED))
     finally:
         signal.signal(signal.SIGTERM, previous)
+    print(result.to_bytes().decode(), end="")
+    return exit_code(result)
+
+
+def settings_view(argv):
+    parser = Parser(prog="ai-transcribe settings")
+    parser.add_argument("--json", action="store_true")
+    add_policy_arguments(parser)
+    try:
+        args = parser.parse_args(argv)
+        policy = effective_policy(prefer=args.prefer, fallback=args.fallback, max_cost_usd=args.max_cost,
+                                  gpu_memory_margin_mb=args.gpu_memory_margin_mb)
+        result = ProviderEnvelope("settings", status=Status(Processing.SUCCEEDED),
+                                  data={"file": str(settings_path()), "policy": policy.evidence()})
+    except ProviderFailure as exc:
+        result = ProviderEnvelope("settings", status=Status(Processing.FAILED), problems=(exc.problem,))
+    except ValueError as exc:
+        result = ProviderEnvelope("settings", status=Status(Processing.FAILED),
+            problems=(Problem.make(ErrorCode.INVALID_REQUEST, str(exc), field="settings"),))
     print(result.to_bytes().decode(), end="")
     return exit_code(result)

@@ -17,6 +17,7 @@ from .domain import (
     ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope,
     Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, json_bytes,
 )
+from .settings import effective_policy
 from .local.assets import LocalError, LocalPaths
 from .local.models import model_status, resolve_model
 from .local.runtime import load_lock, runtime_status
@@ -43,7 +44,7 @@ class ProviderQuery(Wire):
 @dataclass(frozen=True)
 class ProviderPolicy:
     price_max_age_days: int = 90
-    max_cost_usd: float = 0.20
+    max_cost_usd: float | None = None
     offline: bool = False
     allow_cloud: bool = True
     require_zdr: bool = False
@@ -52,7 +53,17 @@ class ProviderPolicy:
     credentials: Mapping[str, bool] | None = None
     authinfo_path: Path | None = None
 
+    prefer: str | None = None
+    fallback: bool | None = None
+    gpu_memory_margin_mb: int | None = None
+    policy_sources: dict | None = None
+
     def __post_init__(self):
+        resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
+                                    max_cost_usd=self.max_cost_usd, gpu_memory_margin_mb=self.gpu_memory_margin_mb)
+        for key, value in resolved.values.items():
+            object.__setattr__(self, key, value)
+        object.__setattr__(self, "policy_sources", resolved.evidence())
         if type(self.price_max_age_days) is not int or self.price_max_age_days < 0:
             raise ValueError("price age must be a nonnegative number of days")
         if not math.isfinite(self.max_cost_usd) or self.max_cost_usd < 0:
@@ -65,7 +76,9 @@ class ProviderPolicy:
     def scope(self) -> dict:
         return {"price_max_age_days": self.price_max_age_days, "max_cost_usd": self.max_cost_usd,
                 "offline": self.offline, "allow_cloud": self.allow_cloud, "require_zdr": self.require_zdr,
-                "as_of": self.as_of or date.today().isoformat()}
+                "as_of": self.as_of or date.today().isoformat(),
+                "prefer": self.prefer, "fallback": self.fallback, "gpu_memory_margin_mb": self.gpu_memory_margin_mb,
+                "routing_policy": self.policy_sources}
 
 
 @dataclass(frozen=True)
@@ -263,9 +276,10 @@ def _failure(code: ErrorCode, message: str, **arguments) -> ProviderEnvelope:
                             problems=(Problem(code, message, None, (Recovery("provider list", arguments),)),))
 
 
-def provider_list(query: ProviderQuery = ProviderQuery(0), policy: ProviderPolicy = ProviderPolicy(),
+def provider_list(query: ProviderQuery = ProviderQuery(0), policy: ProviderPolicy | None = None,
                   *, bounds: ProviderBounds = ProviderBounds()) -> ProviderEnvelope:
     """Observe local assets and credential presence; never construct a provider client."""
+    policy = policy or ProviderPolicy()
     routes, snapshot_digest, scope = _observe(query, policy)
     offset = 0
     if bounds.cursor is not None:
@@ -292,7 +306,7 @@ def provider_list(query: ProviderQuery = ProviderQuery(0), policy: ProviderPolic
                                        ReferenceIntegrity.UNKNOWN, ContextCurrency.CURRENT),
         counts={"total": len(routes), "returned": len(page), "omitted": len(routes) - len(page),
                 "eligible": sum(route.eligible for route in routes)},
-        data={"bounds": {"limit": bounds.limit}, "catalog_sha256": str(snapshot_digest), "scope_sha256": str(scope),
+        data={"policy": policy.scope(), "bounds": {"limit": bounds.limit}, "catalog_sha256": str(snapshot_digest), "scope_sha256": str(scope),
               "offset": offset, "omitted_before": offset, "omitted_after": len(routes) - end,
               "routes": [{**route.to_dict(), "eligible": route.eligible, "reasons": list(route.reasons)} for route in page],
               "next_cursor": _cursor(scope, end) if end < len(routes) else None},

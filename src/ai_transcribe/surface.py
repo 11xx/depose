@@ -27,6 +27,7 @@ from .provider import ProviderPolicy, ProviderQuery, _observe
 from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan
 from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
+from .settings import effective_policy, validate
 from .summary import PRODUCER, write_summary
 
 
@@ -38,7 +39,7 @@ class ProvideRequest(Wire):
     engine: str | None = None
     model: str | None = None
     preset: str | None = None
-    max_cost_usd: float = 0.20
+    max_cost_usd: float | None = None
     price_max_age_days: int = 90
     offline: bool = False
     profile: str | None = None
@@ -57,11 +58,20 @@ class ProvideRequest(Wire):
     retain_source: bool = False
     cookies_from_browser: str | None = None
 
+    prefer: str | None = None
+    fallback: bool | None = None
+    gpu_memory_margin_mb: int | None = None
+    policy_sources: dict | None = None
+
     def to_dict(self):
         value = super().to_dict()
+        resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
+                                    max_cost_usd=self.max_cost_usd, gpu_memory_margin_mb=self.gpu_memory_margin_mb)
+        value.update(resolved.values, policy_sources=resolved.evidence())
         defaults = {"profile": None, "compute_type": None, "backend": "auto", "also": [],
                     "sort": "preset", "use_case": None, "timing": "any", "languages": [],
                     "prompt": None, "keywords": [], "diarization": False, "region_seconds": 60.0,
+                    "prefer": None, "fallback": None, "gpu_memory_margin_mb": None, "policy_sources": None,
                     "retain_pcm": False, "retain_source": False, "cookies_from_browser": None}
         for key, default in defaults.items():
             if value[key] == default:
@@ -93,7 +103,11 @@ class ProvideRequest(Wire):
             raise ValueError("offline acquisition requires a local source")
         if self.info_json and urlparse(self.source).scheme in ("http", "https"):
             raise ValueError("supplier info JSON requires a local source")
-        ProviderPolicy(self.price_max_age_days, self.max_cost_usd, self.offline)
+        for key in ("prefer", "fallback", "max_cost_usd", "gpu_memory_margin_mb"):
+            if getattr(self, key) is not None:
+                validate(key, getattr(self, key))
+        if type(self.price_max_age_days) is not int or self.price_max_age_days < 0:
+            raise ValueError("price age must be a nonnegative number of days")
         PlanRequest(ProviderQuery(0, timing=self.timing, languages=self.languages), backend=self.backend,
                     sort=self.sort, use_case=self.use_case)
         if not isinstance(self.region_seconds, (int, float)) or not 2 <= self.region_seconds < float("inf"):
@@ -150,7 +164,9 @@ def _request(request):
     try:
         value = request if isinstance(request, ProvideRequest) else ProvideRequest.from_dict(request)
         value = ProvideRequest.from_bytes(value.to_bytes())
-        return replace(value, source=str(Path(value.source).expanduser().absolute())
+        resolved = effective_policy(sources=value.policy_sources, prefer=value.prefer, fallback=value.fallback,
+                                    max_cost_usd=value.max_cost_usd, gpu_memory_margin_mb=value.gpu_memory_margin_mb)
+        return replace(value, **resolved.values, policy_sources=resolved.evidence(), source=str(Path(value.source).expanduser().absolute())
                        if urlparse(value.source).scheme not in ("http", "https") else value.source,
                        bundle_dir=str(Path(value.bundle_dir).expanduser().absolute()),
                        info_json=str(Path(value.info_json).expanduser().absolute()) if value.info_json else None)
@@ -239,9 +255,12 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
     if snapshot.attempts:
         return replace(job_result(identifier, store=store), operation="run")
     request = _request(snapshot.submission.request)
-    policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline)
+    policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline,
+                                      prefer=request.prefer, fallback=request.fallback,
+                                      gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources)
     policy = replace(policy, max_cost_usd=request.max_cost_usd, price_max_age_days=request.price_max_age_days,
-                     offline=request.offline, as_of=policy.scope()["as_of"])
+                     offline=request.offline, as_of=policy.scope()["as_of"], prefer=request.prefer, fallback=request.fallback,
+                     gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources)
     try:
         store.dispatch(identifier, route="provider-pipeline", request=request.to_dict(), authority=authority,
                        require_unattempted=True,
