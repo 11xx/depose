@@ -121,7 +121,7 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
                  "fallback_reason", "estimated_cost_usd", "actual_cost_usd", "started_at", "finished_at")}
     if inference_ref:
         inference_record = _record(writer, inference_ref)
-        inference.update(inference_record.data)
+        inference.update({key: inference_record.data.get(key) for key in inference})
         inference["references"] = _references(inference_ref, *inference_record.references)
     else:
         inference["references"] = _references(outcome_ref)

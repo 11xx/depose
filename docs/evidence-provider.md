@@ -229,8 +229,8 @@ The bundle keeps source media, retained Opus, supplied or downloaded info JSON
 when available, native worker JSONL and logs, worker requests, model/runtime
 identity snapshots, catalog and price evidence, map, both plans and projection.
 Absent supplier metadata stays unknown; local acquisition does not fabricate an
-info JSON file. No operation installs engines, downloads models or invokes a
-cloud transcription API.
+info JSON file. No operation installs engines or downloads models. OpenAI routes execute
+through the cloud engine; OpenRouter routes require an available executor.
 
 Preset selection uses the resolver's local-first order. Explicit local engine
 and model selection chooses the first eligible profile for that model, retaining
@@ -243,9 +243,8 @@ started chunk's failed, partial, poor, empty or cancelled result cannot activate
 fallback. Observed transitions and their referenced cost estimates are retained
 in both the job and bundle. Costs and price age are configurable per request;
 unverifiable or excessive cloud estimates produce the corresponding typed
-refusal. Eligible cloud candidates have no executor and produce `unavailable`
-with `route-exhausted` naming their route IDs. This is a retained route plan,
-not an executed cloud attempt; actual cost and execution timestamps are null.
+refusal. An unavailable cloud executor produces `unavailable` with `route-exhausted`
+naming its route IDs. Actual cost stays null when the provider reports none.
 
 `job_status` reads persisted attempt status, problems and fallbacks.
 `job_result` verifies bundle closure before returning artifact inventories,
@@ -269,6 +268,44 @@ are 0 for complete, 1 for failed, 2 for invalid, 3 for partial, 4 for unavailabl
 and 130 for interrupted. SIGINT and SIGTERM during local inference signal the
 worker and retain its flushed output in a partial bundle. A crash or forced kill
 can leave an indeterminate job and an unpublished directory; neither is success.
+
+## Cloud execution
+
+Local and cloud engines consume `EngineContext` and return `EngineResult`:
+a retained inference record, native rows, the executed plan, processing state,
+and explicit unavailability or problems. The projector uses the executed plan
+and the same speech map for either engine.
+
+OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
+for segment and word timestamps; plain routes ask for JSON. The transport plan
+re-encodes exact sample intervals from the shared reference PCM into the
+route's safe encoding. Each upload is retained with its digest, codec options,
+ffmpeg identity and interval. Oversized uploads subdivide their parent cores
+on sample boundaries, with recorded children and clipped child inputs. Plain
+Ogg encoding starts at zero rather than using the segment muxer.
+
+Every HTTP attempt stores a credential-free snapshot with method, endpoint,
+nonsecret headers, exact payload in base64, its SHA-256, plan and interval.
+The bundle retains those same payload bytes. Credentials are resolved inside
+the production transport and appear only in the authorization header.
+`run(..., http_transport=callable)` injects a transport without resolving keys.
+The transport receives `HTTPRequest` and returns `HTTPResponse`.
+
+Response bodies are retained verbatim before interpretation, including 4xx and
+5xx errors. Retention is bounded at 4 MiB per request; the retained prefix and
+a declared gap describe a truncated or interrupted body. Redirects are not
+followed. Requested and reported models, usage, provider-reported cost, HTTP
+status and dispatch identity are retained in `cloud-request` records. Failed
+JSON interpretation cannot remove the response artifact. Transport exceptions
+leave the child attempt indeterminate and prevent further automatic dispatch.
+A response interrupted during reading retains its prefix with the same rule.
+
+Price evidence and the duration estimate are rechecked before every request.
+Missing or stale rates refuse with `cost-unverifiable`; an estimate exceeding
+the ceiling refuses with `cost-ceiling-exceeded`, naming `--max-cost`.
+Provider segment/word timestamps keep `engine` timing through the reference
+clock; responses without them use `chunk-only` timing. Empty output is a
+successful-empty result and cannot activate fallback.
 
 ## Transcription summary
 
@@ -304,8 +341,9 @@ supplier's original download time. `acquired_at`, `started_at` and `finished_at`
 are JSON numbers in UTC epoch seconds and may be fractional; unknown times are
 null. Native retained-audio bitrate comes from the ffprobe audio stream, falling
 back to its format observation when the stream has no usable bit rate. An
-unreported bitrate is null. Local actual provider cost is zero; cloud
-actual cost remains unknown without execution. Consumers verify that group
+unreported bitrate is null. Local actual provider cost is zero; cloud actual cost is the sum of
+provider-reported costs only when every request reports a cost. Unreported
+cloud cost stays null. Consumers verify that group
 references resolve and copied file digests agree with the manifest inventory.
 The summary is never the sole source of a fact.
 

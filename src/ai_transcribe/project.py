@@ -153,7 +153,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                             else source(region.start) < end and source(region.end) > start))
         labels = tuple(dict.fromkeys(label for region in regions for label in region.labels))
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
-                              references, tuple(r.id for r in regions), tuple(words), labels)
+                              references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"))
         utterances.append(utterance)
         by_chunk[identifier].append(utterance)
         if not native_words and (start < source(chunk.core_start) or end > source(chunk.core_end)):

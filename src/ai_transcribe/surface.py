@@ -1,4 +1,4 @@
-"""Durable provider operations over the local evidence pipeline."""
+"""Durable provider operations over the transcription evidence pipeline."""
 from __future__ import annotations
 
 import tempfile
@@ -13,6 +13,8 @@ from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecor
     IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
     ReferenceIntegrity, ResultKind, Status, Wire, json_bytes, EngineLimits)
 from .evidence import EvidenceWriter, verify_bundle
+from .cloud import HTTPTransport, OpenAIEngine
+from .engines import EngineContext, LocalEngine
 from .jobs import AttemptOutcome, JobStore
 from .local.assets import LocalError, LocalPaths, canonical_bytes
 from .local.launch import launch_worker
@@ -144,10 +146,10 @@ def job_result(job_id, *, store: JobStore | None = None):
 
 
 def run(job_id, *, store: JobStore | None = None, authority=None, policy: ProviderPolicy | None = None,
-        runner=subprocess_runner, worker=launch_worker):
+        runner=subprocess_runner, worker=launch_worker, http_transport=None):
     if store is None:
         with JobStore() as owned:
-            return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker)
+            return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker, http_transport=http_transport)
     identifier = _identifier(job_id)
     snapshot = store.job_status(identifier)
     if snapshot.attempts:
@@ -159,7 +161,7 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
     try:
         store.dispatch(identifier, route="provider-pipeline", request=request.to_dict(), authority=authority,
                        require_unattempted=True,
-                       executor=lambda attempt: _execute(request, policy, store, attempt, runner, worker))
+                       executor=lambda attempt: _execute(request, policy, store, attempt, runner, worker, authority, http_transport))
     except ProviderFailure as exc:
         if exc.problem.code not in (ErrorCode.INVALID_REQUEST, ErrorCode.DISPATCH_INDETERMINATE) or not store.job_status(identifier).attempts:
             raise
@@ -200,11 +202,11 @@ def _unavailable(code, detail, route=None):
     return Problem.make(ErrorCode(code), detail, arguments={"route": route, "operation": "local status"})
 
 
-def _execute(request, policy, store, attempt, runner, worker):
+def _execute(request, policy, store, attempt, runner, worker, authority, http_transport):
     try:
         with EvidenceWriter(Path(request.bundle_dir), job_id=attempt.job_id, producer=PRODUCER) as writer:
             with tempfile.TemporaryDirectory(prefix=".provider-", dir=writer.directory.parent) as work:
-                return _pipeline(request, policy, store, attempt, runner, worker, writer, Path(work))
+                return _pipeline(request, policy, store, attempt, runner, worker, writer, Path(work), authority, http_transport)
     except ProviderFailure as exc:
         return AttemptOutcome(Status(Processing.FAILED), problems=(exc.problem,))
     except OSError:
@@ -212,7 +214,7 @@ def _execute(request, policy, store, attempt, runner, worker):
             "Pipeline requires writable bundle storage", arguments={"operation": "store open"}),))
 
 
-def _pipeline(request, policy, store, attempt, runner, worker, writer, work):
+def _pipeline(request, policy, store, attempt, runner, worker, writer, work, authority, http_transport):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
@@ -271,7 +273,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work):
                 fallback = Fallback(previous, route.id, failure, replace(route.cost, price_evidence=price_refs[route.id]))
                 fallbacks.append(fallback)
                 store.record_fallbacks(attempt.id, tuple(fallbacks))
-            if route.backend != "local":
+            if route.backend not in ("local", "openai"):
                 remaining = tuple(s.route.id for s in route_plan.routes if s.route.backend != "local")
                 problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED,
                     "Eligible cloud routes have no provider executor", remaining_capabilities=remaining))
@@ -281,8 +283,14 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work):
                      "fallback_reason": failure.code.value if failure else None,
                      "estimated_cost_usd": route.cost.estimated_usd}))
                 break
-            failure, inference_ref, rows, worker_status = _infer(route, policy, worker, writer, work, planned,
-                                                               prepared, route_ref, price_refs[route.id], failure)
+            engine = LocalEngine(_infer, worker) if route.backend == "local" else OpenAIEngine(
+                http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path))
+            context = EngineContext(policy, store, attempt, authority, writer, work, planned, prepared,
+                                    route_ref, price_refs[route.id], runner)
+            result = engine.infer(route, context, failure)
+            failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status
+            planned = result.planned
+            problems.extend(result.problems)
             if failure is not None:
                 previous = route.id
                 references.append(inference_ref)
@@ -302,8 +310,10 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work):
                 if skipped.reason == "ineligible" and skipped.route.backend != "local":
                     for code in ("cost-ceiling-exceeded", "cost-unverifiable"):
                         if code in skipped.eligibility_reasons:
-                            problems.append(Problem.make(ErrorCode(code), "Cloud route fails the job cost policy",
-                                arguments={"route": skipped.route.id, "max_cost_usd": policy.max_cost_usd,
+                            problems.append(Problem.make(ErrorCode(code),
+                                "Cloud price cannot be verified" if code == "cost-unverifiable" else
+                                "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available",
+                                arguments={"route": skipped.route.id, "flag": "--max-cost", "max_cost_usd": policy.max_cost_usd,
                                            "estimate": skipped.route.cost.to_dict()}))
             if not problems:
                 problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No executable local route remains"))
