@@ -1,7 +1,7 @@
 {
   "distributions": {
     "anyio": "4.15.1",
-    "av": "19.0.1",
+    "av": "18.1.0",
     "certifi": "2026.7.22",
     "click": "8.5.0",
     "ctranslate2": "4.8.2",
@@ -37,7 +37,7 @@
   },
   "requirements": {
     "path": "faster-whisper-cpu.txt",
-    "sha256": "fd07480dde177ffce315896a4000e99aceff4188ed83fff5cbdcadb402083602"
+    "sha256": "8cc6f5bf4cb37ac6ca77e4248e8a91aaf8464ec78fd9c788168b2bdb642e18bc"
   },
   "schema": "ai-transcribe-local-runtime/1"
 }

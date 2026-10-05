@@ -3,3 +3,5 @@ ctranslate2==4.8.2
 nvidia-cublas-cu12==12.9.2.10
 nvidia-cudnn-cu12==9.27.0.42
 nvidia-cuda-runtime-cu12==12.9.79
+# faster-whisper 1.2.1 passes av.open a metadata_errors argument PyAV 19 no longer accepts
+av<19

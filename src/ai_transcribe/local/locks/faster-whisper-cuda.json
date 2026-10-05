@@ -1,7 +1,7 @@
 {
   "distributions": {
     "anyio": "4.15.1",
-    "av": "19.0.1",
+    "av": "18.1.0",
     "certifi": "2026.7.22",
     "click": "8.5.0",
     "ctranslate2": "4.8.2",
@@ -41,7 +41,7 @@
   },
   "requirements": {
     "path": "faster-whisper-cuda.txt",
-    "sha256": "81349176c53ec4ac39256236918bf00b71da7409dcc1c01d87bf13e7520caa7f"
+    "sha256": "29851000ae34c6812032e1d06d301271b09d04a0a204af8e245a6fc80a2beda1"
   },
   "schema": "ai-transcribe-local-runtime/1"
 }
