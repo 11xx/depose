@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,8 @@ def test_interleaved_flat_words_never_replace_segment_text(adapter):
         native = _native(raw, chunk, observed)
         assert observed["word_assignment"]["reason"] == "ambiguous-word-segment-overlap"
     else:
-        native, timing = normalize(qualified() if adapter == "qualified" else OPENROUTER_MAI_2, raw, chunk)
+        native, timing = normalize(qualified() if adapter == "qualified" else
+                                  replace(OPENROUTER_MAI_2, structured_timing=None), raw, chunk)
         assert timing.basis is (TimingOrigin.CLOUD_SEGMENT if adapter == "qualified" else TimingOrigin.CHUNK_ONLY)
         assert timing.reason == ("ambiguous-word-segment-overlap" if adapter == "qualified" else "route-not-qualified")
     result = projection(plan, speech_map, [start(chunk), *[

@@ -8,7 +8,12 @@ remain separate when speaker ownership is absent.
 MAI-Transcribe-2 requests `verbose_json`, segment and word granularities, and
 `provider.options.azure.diarization.enabled = true`. Diarization supplies
 chunk-local IDs for text assembly; it does not qualify native timing or establish
-speaker identities across uploads. `--no-mai-diarization` disables the default
+speaker identities across uploads. The independent timing qualification accepts
+segment and word timing only with generation-lookup identity
+`microsoft/mai-transcribe-2-20260903` from Azure and valid response intervals.
+Missing identity or invalid timing retains the text; word timing requests use
+the local alignment fallback when native words cannot be accepted.
+`--no-mai-diarization` disables the default
 request by omitting the diarization key, retaining `provider.options.azure: {}`.
 `--mai-diarization` enables it. An explicit `--diarize` requires the
 speaker request and exposes labels containing both chunk and speaker IDs.

@@ -56,7 +56,7 @@ change the charge; every request retains reported billing separately.
 | `openrouter:google/gemini-3.5-transcribe` | 3 | no | no | 1 | chunk-only | ogg |
 | `openrouter:meta/muse-voice-transcribe-1.0` | 3 | no | no | 1 | chunk-only | wav |
 | `openrouter:microsoft/mai-transcribe-1.5` | 6 | no | no | 1 | chunk-only | ogg |
-| `openrouter:microsoft/mai-transcribe-2` | 1.666667 | no | no | 1 | chunk-only | ogg |
+| `openrouter:microsoft/mai-transcribe-2` | 1.666667 | no | no | 1 | qualified segment/word | ogg |
 | `openrouter:mistralai/voxtral-mini-3b-2507` | 1 | no | no | 1 | chunk-only | ogg |
 | `openrouter:mistralai/voxtral-mini-transcribe` | 3 | no | no | 1 | chunk-only | ogg |
 | `openrouter:mistralai/voxtral-small-24b-2507-stt` | 3 | no | no | 1 | chunk-only | ogg |
@@ -75,15 +75,17 @@ change the charge; every request retains reported billing separately.
 
 OpenRouter payloads use `input_audio`, temperature zero and at most one
 language hint. Provider-specific prompt, keyword and diarization fields are
-not declared by these routes. Direct OpenAI GPT Transcribe uses `languages[]`
+not declared by these routes except MAI-Transcribe-2's Azure diarization option.
+Direct OpenAI GPT Transcribe uses `languages[]`
 and `keywords[]`; other direct routes accept only their declared fields.
 
 OpenRouter `verbose_json` requests require an individual model/provider timing
 qualification in the catalog, including observed identities, granularities,
-date and sanitized fixture digest. No OpenRouter route in this snapshot has
-such a qualification. Missing or invalid word timing retains independently
+date and sanitized fixture digest. MAI-Transcribe-2's qualification identifies
+`microsoft/mai-transcribe-2-20260903` from Azure through the generation lookup.
+Missing or invalid word timing retains independently
 valid segment timing with a reason; invalid segment timing retains chunk-only
-text. Unsolicited timing on an unqualified route stays chunk-only, with an
+text. Unsolicited timing on an unqualified route stays chunk-only, with
 provider span metadata for [regrouped speaker turns](cloud-text.md). [Cloud execution](evidence-provider.md#cloud-execution) defines
 validation and projection rules.
 
@@ -93,10 +95,47 @@ MAI-Transcribe-2 has a 2026-10-05 qualification refusal: one 5.319875-second cli
 generated locally with `espeak-ng` requested `verbose_json`, segment and word
 granularities and intended provider `azure`. HTTP 429 returned no timing or
 reported provider/model. The catalog references a sanitized response fixture
-and its digest; the route remains chunk-only. Estimated request cost was
+and its digest; that observation supplies no timing qualification. Estimated request cost was
 $0.0001477743; billed cost was not reported. The refusal was not retried.
-All successful structured adapter examples in the test suite are synthetic
-offline fixtures, not live qualifications.
+
+The 2026-10-06 observation returned HTTP 200 for an 8.31-second synthetic clip
+generated locally with `espeak-ng -v en-us -s 150`, encoded as Ogg/Opus,
+16 kHz mono. The request used `microsoft/mai-transcribe-2`, intended provider
+`azure`, `verbose_json`, segment and word granularities, language `en`, temperature
+zero and `provider.options.azure.diarization.enabled: true`. Its exact text,
+one segment and 18 speaker-attributed words pass the production structured-timing
+validators offline. The generation lookup reports model
+`microsoft/mai-transcribe-2-20260903`, provider `Azure`, API type `stt` and total
+cost $0.00025. The transcription body contains no provider/model identity.
+
+The sanitized live response and the lookup's identity, API type and cost are in
+[`mai-qualification-2026-10-06.json`](../tests/fixtures/cloud/mai-qualification-2026-10-06.json),
+SHA-256 `6eb7b0064bb61ee979c11fb37ee459f42cbd83c442b31fba3176c573d25e5ddb`.
+Account, request and generation identifiers are omitted. Other structured
+adapter fixtures are synthetic offline examples, rather than live qualifications.
+
+An offline replay of retained real-speech HTTP 200 responses uses the production
+`normalize` validator with that qualification identity and each request's retained
+chunk input bounds. Segment checks use the same production `_units` validator,
+independent of words. Counts describe response payload validity, not accuracy or
+the availability of runtime lookup identity:
+
+| Retained run | Responses | Word pass / fail | Segment pass / fail | Failure reasons |
+|---|---:|---:|---:|---|
+| `cli-gen-001` | 19 | 19 / 0 | 19 / 0 | none |
+| `cli-long-004` | 50 | 48 / 2 | 50 / 0 | `nonmonotonic-words` in two responses |
+| Total | 69 | 67 / 2 | 69 / 0 | both word failures retain valid segments |
+
+The word pass rate is 97.1%; the segment pass rate is 100%. These observations
+support both granularities with per-response validation. Eleven HTTP 429 attempts
+in the first run and one in the second supply no timing and are excluded from
+the payload denominator. Eighteen successful responses in the first run retain
+matching generation-lookup identity; one has no confirmed identity. The second
+run has no retained lookup identity. Payload replay cannot qualify those individual
+executions retroactively. Production accepts timing only after a matching lookup;
+missing lookup or a substituted dated model retains text and uses local alignment
+for a word request. Word validation failures preserve valid segment timing and
+also use alignment when words are requested.
 
 OpenAI direct `whisper-1` supplies native word and segment timing. OpenAI
 announced its API shutdown on 2026-08-26 for 2027-02-26. Whisper-1 roster entries

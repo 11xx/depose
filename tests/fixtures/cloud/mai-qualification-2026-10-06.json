@@ -1,0 +1,158 @@
+{
+  "http_status": 200,
+  "audio_seconds": 8.31,
+  "requested_model": "microsoft/mai-transcribe-2",
+  "requested_provider": "azure",
+  "response_format": "verbose_json",
+  "granularities": [
+    "segment",
+    "word"
+  ],
+  "observed_on": "2026-10-06",
+  "provenance": "live-synthetic-speech",
+  "response": {
+    "text": "The quick brown fox jumps over the lazy dog. Synthetic speech provides a public timing fixture for qualification.",
+    "usage": {
+      "seconds": 9,
+      "cost": 0.00025
+    },
+    "language": "en",
+    "duration": 8.3,
+    "segments": [
+      {
+        "id": 0,
+        "start": 0.08,
+        "end": 7.96,
+        "text": "The quick brown fox jumps over the lazy dog. Synthetic speech provides a public timing fixture for qualification.",
+        "speaker": 0
+      }
+    ],
+    "words": [
+      {
+        "word": "The",
+        "start": 0.08,
+        "end": 0.179,
+        "speaker": 0
+      },
+      {
+        "word": "quick",
+        "start": 0.24,
+        "end": 0.48,
+        "speaker": 0
+      },
+      {
+        "word": "brown",
+        "start": 0.64,
+        "end": 0.859,
+        "speaker": 0
+      },
+      {
+        "word": "fox",
+        "start": 1,
+        "end": 1.26,
+        "speaker": 0
+      },
+      {
+        "word": "jumps",
+        "start": 1.44,
+        "end": 1.76,
+        "speaker": 0
+      },
+      {
+        "word": "over",
+        "start": 1.88,
+        "end": 2.059,
+        "speaker": 0
+      },
+      {
+        "word": "the",
+        "start": 2.12,
+        "end": 2.22,
+        "speaker": 0
+      },
+      {
+        "word": "lazy",
+        "start": 2.32,
+        "end": 2.6,
+        "speaker": 0
+      },
+      {
+        "word": "dog.",
+        "start": 2.76,
+        "end": 3.079,
+        "speaker": 0
+      },
+      {
+        "word": "Synthetic",
+        "start": 3.56,
+        "end": 4.12,
+        "speaker": 0
+      },
+      {
+        "word": "speech",
+        "start": 4.24,
+        "end": 4.52,
+        "speaker": 0
+      },
+      {
+        "word": "provides",
+        "start": 4.68,
+        "end": 5.1,
+        "speaker": 0
+      },
+      {
+        "word": "a",
+        "start": 5.16,
+        "end": 5.24,
+        "speaker": 0
+      },
+      {
+        "word": "public",
+        "start": 5.36,
+        "end": 5.659,
+        "speaker": 0
+      },
+      {
+        "word": "timing",
+        "start": 5.8,
+        "end": 6.14,
+        "speaker": 0
+      },
+      {
+        "word": "fixture",
+        "start": 6.28,
+        "end": 6.679,
+        "speaker": 0
+      },
+      {
+        "word": "for",
+        "start": 6.72,
+        "end": 6.86,
+        "speaker": 0
+      },
+      {
+        "word": "qualification.",
+        "start": 6.96,
+        "end": 7.96,
+        "speaker": 0
+      }
+    ]
+  },
+  "generation": {
+    "model": "microsoft/mai-transcribe-2-20260903",
+    "provider_name": "Azure",
+    "api_type": "stt",
+    "total_cost": 0.00025
+  },
+  "input": {
+    "generator": "espeak-ng",
+    "voice": "en-us",
+    "words_per_minute": 150,
+    "container": "ogg",
+    "codec": "opus",
+    "sample_rate": 16000,
+    "channels": 1,
+    "text": "The quick brown fox jumps over the lazy dog. Synthetic speech provides a public timing fixture for qualification.",
+    "sha256": "25acf8f0dbe9c1644ddae51626627e3f1637e2284b2513cfc0116e53263ad316"
+  }
+}

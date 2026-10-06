@@ -183,12 +183,102 @@ def test_dated_qualification_uses_lookup_identity(context, monkeypatch, served_m
     assert verify_bundle(directory) == ()
 
 
+@pytest.mark.parametrize('timing', ['word', 'segment'])
+def test_live_mai_qualification_projects_lookup_verified_timing(context, timing):
+    retained = response('mai-qualification-2026-10-06')
+    request, policy, store = context
+    calls = []
+    class Replay(Transport):
+        def __call__(self, payload):
+            calls.append(json.loads(payload.body))
+            return super().__call__(payload)
+    transport = Replay([HTTPResponse(retained['http_status'], json.dumps(retained['response']).encode(),
+                                   headers={'x-generation-id': 'gen-example'})],
+                       lambda identifier: metadata(identifier, **retained['generation']))
+    result = provide(replace(request, engine='openrouter', model='microsoft/mai-transcribe-2',
+                             timing=timing, languages=('en',)), store=store, policy=policy,
+                     runner=TransportTools(duration=retained['audio_seconds']), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert result.counts['words'] == 18
+    assert calls[0]['response_format'] == retained['response_format']
+    assert calls[0]['timestamp_granularities'] == retained['granularities']
+    assert calls[0]['provider'] == {'options': {'azure': {'diarization': {'enabled': True}}}}
+    assert calls[0]['language'] == 'en' and calls[0]['temperature'] == 0
+    directory = Path(request.bundle_dir)
+    initial = next(r.data for r in records(directory) if r.kind == 'cloud-request')
+    assert initial['timing']['reason'] == 'missing-reported-provider'
+    enriched = next(r.data for r in records(directory) if r.kind == 'cloud-generation-inference')
+    observation = enriched['timing_observations'][0]
+    assert observation['status'] == 'accepted' and observation['basis'] == 'native-cloud-word'
+    assert observation['reported_model'] == retained['generation']['model']
+    assert observation['reported_provider'] == retained['generation']['provider_name']
+    assert enriched['requests'][0]['identity_source'] == 'generation-lookup'
+    data = summary(directory)
+    rows = [json.loads(line) for line in (directory / data['projection']['file']).read_text().splitlines()]
+    utterance = next(r for r in rows if r['kind'] == 'utterance')
+    assert utterance['text'] == retained['response']['text']
+    assert (utterance['start'], utterance['end']) == (.08, 7.96)
+    assert [w['text'] for w in utterance['words']] == [w['word'] for w in retained['response']['words']]
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize('failure,reason', [
+    ('new-version', 'reported-model-substitution'),
+    ('failed-lookup', 'missing-reported-provider'),
+    ('no-lookup', 'missing-reported-provider'),
+    ('body-identity-only', 'missing-reported-provider'),
+    ('nonmonotonic-words', 'nonmonotonic-words'),
+])
+def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatch, failure, reason):
+    from test_cohere_route import install, engine_worker
+    from ai_transcribe.local import transformer_worker
+    retained = response('mai-qualification-2026-10-06')
+    raw = retained['response']
+    request, policy, store = context
+    install(policy, tmp_path, 'cpu')
+    calls = []
+    worker = engine_worker(policy, tmp_path, monkeypatch, calls)
+    class Backend:
+        def infer(self, audio, language, text=None):
+            assert language == 'en' and text == retained['response']['text']
+            units = [{**w, 'matched': True} for w in response('mai-qualification-2026-10-06')['response']['words']]
+            return {'text': text, 'raw': units, 'units': units, 'word_lists': [[w['word'] for w in units]]}
+    monkeypatch.setattr(transformer_worker, 'load_backend', lambda *args: Backend())
+    if failure == 'body-identity-only':
+        raw.update(model=retained['generation']['model'], provider=retained['generation']['provider_name'])
+    if failure == 'nonmonotonic-words':
+        raw['words'][1]['start'] = .01
+    def lookup(identifier):
+        if failure == 'failed-lookup':
+            return HTTPResponse(401, b'{"error":{}}')
+        fields = dict(retained['generation'])
+        if failure == 'new-version':
+            fields['model'] = 'microsoft/mai-transcribe-2-other'
+        return metadata(identifier, **fields)
+    headers = {} if failure in ('no-lookup', 'body-identity-only') else {'x-generation-id': 'gen-example'}
+    transport = Transport([HTTPResponse(200, json.dumps(raw).encode(), headers=headers)], lookup)
+    result = provide(replace(request, engine='openrouter', model='microsoft/mai-transcribe-2',
+                             timing='word', languages=('en',)), store=store, policy=policy,
+                     runner=TransportTools(duration=retained['audio_seconds']), worker=worker,
+                     http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == ['qwen3-align'] and result.counts['words'] == 18
+    directory = Path(request.bundle_dir)
+    inference = next(r.data for r in records(directory) if r.kind == 'cloud-generation-inference')
+    assert inference['timing_observations'][0]['reason'] == reason
+    assert summary(directory)['projection']['timing_origins'] == ['aligned']
+    assert verify_bundle(directory) == ()
+
+
 def test_unqualified_route_stays_chunk_timed(context):
     raw = response("word-timing")
     raw.pop("model")
     raw.pop("provider")
-    result, directory = execute(context, Transport([
+    request, policy, store = context
+    request = replace(request, engine='openrouter', model='microsoft/mai-transcribe-1.5')
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=1), http_transport=Transport([
         HTTPResponse(200, json.dumps(raw).encode(), headers={"x-generation-id": "gen-timing"})]))
+    directory = Path(request.bundle_dir)
     assert result.status.processing is Processing.SUCCEEDED and result.counts["words"] == 0
     enriched = next(r.data for r in records(directory) if r.kind == "cloud-generation-inference")
     assert enriched["timing_observations"][0]["status"] == "unqualified"

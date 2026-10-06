@@ -59,8 +59,21 @@ def test_dated_primary_price_evidence_and_failed_timing_attempt():
     assert raw['provenance'] == 'live-synthetic-speech' and raw['http_status'] == 429
     assert raw['estimated_cost_usd'] < .02 and raw['reported_cost_usd'] is None
     assert attempt['reason'] == 'http-429' and attempt['reported_provider'] is None
-    assert mai.structured_timing is None and not mai.supports_timing('word')
-    assert all(row.structured_timing is None for row in rows.values() if row.backend == 'openrouter')
+    qualification = mai.structured_timing
+    retained = Path(__file__).parents[1] / qualification.fixture
+    assert qualification.fixture_sha256 == str(Sha256.of(retained.read_bytes()))
+    live = json.loads(retained.read_bytes())
+    assert live['provenance'] == 'live-synthetic-speech' and live['http_status'] == 200
+    assert qualification.reported_model == live['generation']['model']
+    assert qualification.reported_provider == live['generation']['provider_name']
+    assert qualification.observed_on == live['observed_on'] == '2026-10-06'
+    assert qualification.requested_model == live['requested_model'] == mai.model
+    assert qualification.requested_provider == live['requested_provider'] == 'azure'
+    assert qualification.response_format == live['response_format'] == 'verbose_json'
+    assert qualification.granularities == tuple(live['granularities']) == ('segment', 'word')
+    assert mai.supports_timing('word') and mai.supports_timing('segment')
+    assert all(row.structured_timing is None for row in rows.values()
+               if row.backend == 'openrouter' and row.model != mai.model)
     snapshot = catalog.catalog_snapshot()
     assert snapshot['date'] == '2026-10-05'
     assert next(row for row in snapshot['cloud'] if row['model'] == mai.model)['timing_qualification_attempt']['fixture_sha256'] == attempt['fixture_sha256']

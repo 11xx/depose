@@ -17,8 +17,10 @@ are conversions with source digests and loss inventories.
 
 OpenAI direct `whisper-1` supplies native cloud word and segment timing.
 OpenRouter timing requires a per-model qualification with the requested and
-reported provider, format, granularities, date and response fixture. Unqualified
-routes, including MAI-Transcribe-2, remain chunk-only. Qualified responses with
+reported provider, format, granularities, date and response fixture. MAI-Transcribe-2
+qualifies for word and segment timing when its generation lookup identifies
+`microsoft/mai-transcribe-2-20260903` from Azure. Unqualified routes remain
+chunk-only. Qualified responses with
 missing or inconsistent word timing retain valid segment timing with a recorded
 reason; invalid segment timing retains chunk-only text. MAI uses chunk-local
 speakers for [text regrouping](docs/cloud-text.md) and exposes labels only with

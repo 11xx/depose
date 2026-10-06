@@ -295,6 +295,13 @@ OPENROUTER_MAI_2 = ModelCandidate(
     usd_per_1000min=5 / 3,
     price_observed_on="2026-10-05",
     price_sources=(OPENROUTER_PRICE_SOURCE, "https://microsoft.ai/models/mai-transcribe-2/"),
+    structured_timing=StructuredTimingQualification(
+        requested_model="microsoft/mai-transcribe-2", requested_provider="azure",
+        response_format="verbose_json", granularities=("segment", "word"),
+        reported_model="microsoft/mai-transcribe-2-20260903", reported_provider="Azure",
+        observed_on="2026-10-06", fixture="tests/fixtures/cloud/mai-qualification-2026-10-06.json",
+        fixture_sha256="6eb7b0064bb61ee979c11fb37ee459f42cbd83c442b31fba3176c573d25e5ddb",
+    ),
     timing_qualification_attempt={
         "status": "unavailable", "reason": "http-429", "observed_on": "2026-10-05",
         "requested_model": "microsoft/mai-transcribe-2", "requested_provider": "azure",

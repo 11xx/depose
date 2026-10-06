@@ -154,9 +154,10 @@ requests `response_format: "verbose_json"` and
 at the top level. Azure diarization is a provider option. Request evidence
 records the forwarded `provider_options`, such as `{ "azure": {} }`, separately
 from the reported provider. These options select neither Azure nor any other
-provider. The MAI adapter requests this shape even before qualification, retaining
-structure in response evidence. Projection remains chunk-timed until a live
-qualification establishes returned provider/model identity and valid timing.
+provider. The MAI adapter retains structure in response evidence. Native timing
+requires the catalog qualification, matching generation-lookup provider/model
+identity and valid timing. Missing or substituted identity retains chunk-timed
+text; word requests use the separate local alignment fallback.
 
 Transcription automatically balances providers. Chat provider controls such as
 `order`, `only`, `allow_fallbacks`, `data_collection` and `sort` do not select

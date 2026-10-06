@@ -96,7 +96,8 @@ def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
     request_record = next(r for r in records(directory) if r.kind == "cloud-request")
     assembly = request_record.data["text_assembly"]
     assert len(assembly["groups"]) == 2
-    assert request_record.data["timing"]["status"] == "unqualified"
+    assert request_record.data["timing"]["status"] == "degraded"
+    assert request_record.data["timing"]["reason"] == "missing-reported-provider"
     data = summary(directory)
     rows = [json.loads(line) for line in (directory / data["projection"]["file"]).read_bytes().splitlines()]
     utterances = [r for r in rows if r["kind"] == "utterance"]

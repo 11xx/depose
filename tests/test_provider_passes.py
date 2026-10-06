@@ -75,14 +75,22 @@ def test_also_shares_cumulative_job_cost_ceiling(context):
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-def test_native_word_timing_selects_local_or_whisper_without_alignment(context):
+def test_native_word_timing_selects_qualified_mai_without_alignment(context):
+    from test_cloud_generation import Transport, metadata
     request, policy, store = context
     calls = []
+    class Replay(Transport):
+        def __call__(self, payload):
+            calls.append(payload)
+            return super().__call__(payload)
+    transport = Replay([HTTPResponse(200, b'{"text":"Example","segments":[{"text":"Example","start":0.1,"end":0.5}],"words":[{"word":"Example","start":0.1,"end":0.5}]}',
+                                    headers={'x-generation-id': 'gen-example'})], metadata)
     result = provide(replace(request, timing="word"), store=store, policy=policy, runner=FakeTools(duration=1),
-        http_transport=lambda payload: calls.append(payload) or HTTPResponse(200, b'{"text":"Example","words":[{"word":"Example","start":0.1,"end":0.5}]}'))
+        http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED
-    assert len(calls) == 1 and b'\r\n\r\nwhisper-1\r\n' in calls[0].body
-    assert b'name="timestamp_granularities[]"\r\n\r\nword' in calls[0].body
+    assert len(calls) == 1 and json.loads(calls[0].body)['model'] == 'microsoft/mai-transcribe-2'
+    assert result.counts['words'] == 1
+    assert json.loads(calls[0].body)['timestamp_granularities'] == ['segment', 'word']
 
 
 def test_empty_primary_with_nonempty_extra_is_a_nonempty_job_without_fallback(context, tmp_path):

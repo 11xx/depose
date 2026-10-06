@@ -58,27 +58,31 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     tools.decode_offset = 4
     body = (FIXTURES / f'{name}.json').read_bytes()
     calls = []
-    def transport(payload):
-        calls.append(json.loads(payload.body))
-        return HTTPResponse(200, body)
-    result = provide(request, store=store, policy=policy, runner=tools, http_transport=transport)
+    class Transport:
+        def __call__(self, payload):
+            calls.append(json.loads(payload.body))
+            return HTTPResponse(200, body, headers={'x-generation-id': 'gen-example'})
+        def generation(self, identifier, *, timeout):
+            return HTTPResponse(200, json.dumps({'data': {'id': identifier, 'api_type': 'stt',
+                'model': response(name)['model'], 'provider_name': response(name)['provider']}}).encode())
+    result = provide(request, store=store, policy=policy, runner=tools, http_transport=Transport())
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert result.status.result_kind.value == ("partial" if reason else "nonempty")
     assert calls[0]['response_format'] == 'verbose_json'
     assert calls[0]['timestamp_granularities'] == list(grains)
     assert calls[0]['provider'] == {'options': {'azure': {'diarization': {'enabled': True}}}}
     directory = Path(request.bundle_dir)
-    record = next(row for row in records(directory) if row.kind == 'cloud-request')
-    timing = TimingObservation.from_dict(record.data['timing'])
+    record = next(row for row in records(directory) if row.kind == 'cloud-generation-inference').data['requests'][0]
+    timing = TimingObservation.from_dict(record['timing'])
     assert timing.basis is origin and timing.reason == reason
     assert timing.status == ('degraded' if reason else 'accepted')
     assert timing.provider_options == {'azure': {'diarization': {'enabled': True}}}
-    assert 'requested_provider' not in record.data
-    assert record.data['provider_options'] == calls[0]['provider']['options']
+    assert 'requested_provider' not in record
+    assert record['provider_options'] == calls[0]['provider']['options']
     assert timing.reported_provider == response(name)['provider']
     assert timing.requested_model == timing.reported_model == candidate.model
     assert timing.qualification['fixture_sha256'] == candidate.structured_timing.fixture_sha256
-    assert (directory / record.data['response']['path']).read_bytes() == body
+    assert (directory / record['response']['path']).read_bytes() == body
     data = summary(directory)
     origins = [origin.value]
     if origin is TimingOrigin.CLOUD_WORD:
@@ -190,7 +194,7 @@ def test_aggregator_timestamp_flag_and_unqualified_fields_are_never_timing(conte
     request, policy, store = context
     original = catalog.cloud_candidates
     monkeypatch.setattr(catalog, 'cloud_candidates', lambda: tuple(replace(row,
-        capabilities=replace(row.capabilities, timestamps=True)) if row.backend == 'openrouter' else row
+        structured_timing=None, capabilities=replace(row.capabilities, timestamps=True)) if row.backend == 'openrouter' else row
         for row in original()))
     explicit = PlanRequest(ProviderQuery(1, timing='word'), route=f'openrouter:{OPENROUTER_MAI_2.model}')
     assert not RoutePlan.from_dict(resolve_plan(explicit, policy).data).routes
@@ -258,7 +262,7 @@ def test_qualification_requires_complete_catalog_coordinates(changes):
         replace(qualified(), model='example/other-model')
 
 
-def test_live_qualification_refusal_replays_offline_without_qualifying(context):
+def test_live_qualification_refusal_replays_offline(context):
     request, policy, store = context
     retained = response('mai-qualification-429')
     candidate = catalog.presets.OPENROUTER_MAI_2
@@ -274,7 +278,8 @@ def test_live_qualification_refusal_replays_offline_without_qualifying(context):
     record=next(row for row in records(Path(request.bundle_dir)) if row.kind == 'cloud-request')
     timing=TimingObservation.from_dict(record.data['timing'])
     assert timing.status == 'unavailable' and timing.reason == 'http-429'
-    assert timing.qualification is None and candidate.structured_timing is None
+    assert timing.qualification['observed_on'] == '2026-10-06'
+    assert candidate.timing_qualification_attempt['observed_on'] == '2026-10-05'
 
 
 

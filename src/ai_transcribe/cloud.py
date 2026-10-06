@@ -617,7 +617,7 @@ class OpenAIEngine(CloudEngine):
 class OpenRouterEngine(CloudEngine):
     def native(self, candidate, raw, chunk, request_data, context=None):
         identity = ({"model": request_data.get("reported_model"), "provider": request_data.get("reported_provider")}
-                    if request_data.get("identity_source") == "generation-lookup" else None)
+                    if request_data.get("identity_source") == "generation-lookup" else {})
         native, timing = normalize(candidate, raw, chunk, identity=identity)
         options = text_policy(context.cloud_text if context else None)
         native, assembly = assemble(raw, chunk, native, timing, options,

@@ -120,11 +120,13 @@ hint and has no verified prompt/keyword contract. The local worker accepts one
 language hint and has no prompt, keyword or diarization capability.
 
 `--timestamps chunk` accepts the route's available timing, including native
-local word times. `segment` and `word` require declared native timing and select
-capable local routes, OpenAI Whisper or individually qualified OpenRouter routes.
-They do not align text from another route. OpenRouter routes require a dated
-model/provider timing qualification; MAI-Transcribe-2 is chunk-only until a
-successful live qualification. Qualified responses retain text boundaries and
+local word times. `segment` selects declared native timing. `word` accepts native
+words or a separate local alignment pass over cloud text. OpenRouter native timing
+requires a dated model/provider timing qualification; MAI-Transcribe-2 qualifies
+for word and segment timing with generation-lookup identity
+`microsoft/mai-transcribe-2-20260903` from Azure. Missing lookup or substituted
+identity degrades timing and uses local alignment for a word request.
+Qualified responses retain text boundaries and
 independently valid segment timing when word timing fails, with the reason in
 the evidence.
 MAI requests chunk-local speaker IDs for [text regrouping](cloud-text.md);

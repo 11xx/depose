@@ -423,7 +423,12 @@ not transcription accuracy; the route's general accuracy status stays `unqualifi
 Requests carry the recorded format and granularities, with the intended provider
 slug under `provider.options`. OpenRouter transcription does not enforce provider
 `order` or `only`, so the reported provider must match the qualification.
-Absent reported provider/model identity also degrades timing.
+Runtime identity comes from the generation lookup, rather than the transcription
+body. Both the dated model and provider must match; a missing lookup or identity
+also degrades timing. MAI-Transcribe-2 qualifies for segment and word timing with
+`microsoft/mai-transcribe-2-20260903` from Azure, observed on 2026-10-06.
+[Timing qualification observations](stt-presets-2026-10-05.md#timing-qualification-observations)
+records the fixture and retained-response validation counts.
 
 Provider segments supply text in returned order. Without segments, each nonempty
 line of top-level text is a separate utterance. Flat words never supply chunk-only
@@ -455,7 +460,9 @@ OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
 for native timestamps; an explicit segment request asks for segment timing.
 Diarization-capable routes ask for diarized JSON. Plain routes ask for JSON.
 A word timing request can plan an explicit local alignment pass over cloud
-text. Every pass retains its producer, exact inputs and outcome. The transport plan
+text. Qualified cloud output without accepted words uses that alignment fallback
+after generation lookup, including model substitution and missing lookup identity.
+Every pass retains its producer, exact inputs and outcome. The transport plan
 re-encodes exact sample intervals from the shared reference PCM into the
 route's safe encoding. Each upload is retained with its digest, codec options,
 ffmpeg identity and interval. Oversized encodings are retained with the cap
