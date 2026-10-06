@@ -1,12 +1,13 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from ai_transcribe import cli
 from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
-from ai_transcribe.cloud import HTTPResponse, OpenRouterEngine
+from ai_transcribe.cloud import HTTPResponse, OpenAIEngine, OpenRouterEngine
 from ai_transcribe.cloud_timing import normalize, structured_request
 from ai_transcribe.cloud_turns import DEFAULTS, assemble, policy, regroup
 from ai_transcribe.domain import ErrorCode, Processing
@@ -123,6 +124,22 @@ def test_identical_provider_ids_in_two_chunks_have_distinct_labels():
                                       for n in native], end(interval)])
     result = projection(plan, speech_map, rows)
     assert [u.speaker for u in result.utterances] == ["chunk c0 speaker 0", "chunk c1 speaker 0"]
+
+
+@pytest.mark.parametrize("diarize", [False, True])
+def test_direct_openai_speaker_ids_obey_explicit_chunk_scope(diarize):
+    plan, speech_map = fixture()
+    rows = []
+    context = SimpleNamespace(diarization=diarize)
+    for interval in plan.chunks:
+        raw = {"segments": [{"text": "Example.", "speaker": "A", "start": .1, "end": .5}]}
+        native = OpenAIEngine(None).native(None, raw, interval, {}, context)
+        rows.extend([start(interval), *[{"record": "segment", "chunk": {"id": interval.id}, "native": n}
+                                       for n in native], end(interval)])
+    result = projection(plan, speech_map, rows)
+    assert [u.speaker for u in result.utterances] == (["chunk c0 speaker A", "chunk c1 speaker A"]
+                                                    if diarize else [None, None])
+    assert (result.header.options.get("speaker_scope") == "chunk-local") is diarize
 
 
 def test_settings_and_request_override_are_frozen_and_affect_reuse(context):

@@ -134,7 +134,7 @@ def test_cloud_projection_preserves_available_timing(context, native, origin, wo
     if origin:
         utterance = next(r for r in rows if r["kind"] == "utterance")
         assert utterance["start"] == (4.25 if origin == "engine" else 4)
-        assert utterance["speaker"] == ("A" if native.get("segments") else None)
+        assert utterance["speaker"] is None
     assert verify_bundle(directory) == ()
 
 

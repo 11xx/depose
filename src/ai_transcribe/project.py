@@ -112,11 +112,16 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
             remap[aligned.id] = [u.id for u in groups]
             for old, new in zip(originals, groups):
                 remap[old.id] = [new.id]
-                source_units[str(new.id)] = {**candidate_units[str(aligned.id)], "source_utterance_id": str(old.id)}
+                source_units[str(new.id)] = {**candidate_units[str(aligned.id)],
+                    **{key: original_units[str(old.id)][key] for key in ("speaker_scope", "speaker_id")
+                       if key in original_units[str(old.id)]}, "source_utterance_id": str(old.id)}
         else:
             speaker = next(iter(speakers), aligned.speaker)
             contributed.append(replace(aligned, speaker=speaker))
+            scope = next((original_units[str(u.id)] for u in originals
+                          if original_units[str(u.id)].get("speaker_scope") == "chunk-local"), {})
             source_units[str(aligned.id)] = {**candidate_units[str(aligned.id)],
+                **{key: scope[key] for key in ("speaker_scope", "speaker_id") if key in scope},
                 "source_utterance_ids": [str(u.id) for u in originals]}
     if not windows:
         return replace(source, flags=_dedupe_flags((*source.flags, *flags)),
@@ -169,7 +174,9 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                          for identifier in remap.get(flag.utterance_id, ()) if identifier in ids)
     flags.extend(_text_reviews(utterances, units, ReviewPolicy.from_dict(candidate.header.options["review"]),
                                raw_source.repeated_windows if raw_source else ()))
-    options = {**candidate.header.options, "source_units": units}
+    options = {**candidate.header.options, "source_units": units,
+               **({"speaker_scope": "chunk-local"} if any(
+                   u.get("speaker_scope") == "chunk-local" for u in units.values()) else {})}
     if boundaries is not None:
         options["chunk_text_overlap"] = boundaries
     return replace(candidate, utterances=utterances, coverage=source.coverage, flags=_dedupe_flags(flags),

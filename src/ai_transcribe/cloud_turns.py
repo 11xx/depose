@@ -48,6 +48,13 @@ def _join(fragments):
     return text
 
 
+def speaker_label(item, speaker, chunk, *, enabled):
+    item.pop("speaker", None)
+    if enabled and type(speaker) in (int, str) and str(speaker).strip():
+        item.update(speaker=f"chunk {chunk.id} speaker {speaker}",
+                    speaker_scope="chunk-local", speaker_id=speaker)
+
+
 def regroup(raw, chunk, options):
     """Merge only short alternating fragments whose two speakers both recur."""
     segments = text_segments(raw)
@@ -118,15 +125,11 @@ def assemble(raw, chunk, native, timing, options, *, diarization=False):
                 item.update(start=turn["start"], end=turn["end"], segment_timing_origin="chunk-only",
                             provider_span_input_seconds={"start": turn["start"], "end": turn["end"]},
                             text_timing_basis="unqualified-provider-regrouping-span")
-            if diarization and type(turn.get("speaker")) in (int, str):
-                item.update(speaker=f"chunk {chunk.id} speaker {turn['speaker']}",
-                            speaker_scope="chunk-local", speaker_id=turn["speaker"])
+            speaker_label(item, turn.get("speaker"), chunk, enabled=diarization)
             native.append(item)
     else:
         evidence = {"rule": RULE, "speaker_scope": "chunk-local", "options": options,
                     "groups": [], "reason": "qualified-timing-keeps-provider-segments"}
         for item, segment in zip(native, text_segments(raw)):
-            if diarization and type(segment.get("speaker")) in (int, str):
-                item.update(speaker=f"chunk {chunk.id} speaker {segment['speaker']}",
-                            speaker_scope="chunk-local", speaker_id=segment["speaker"])
+            speaker_label(item, segment.get("speaker"), chunk, enabled=diarization)
     return native, evidence

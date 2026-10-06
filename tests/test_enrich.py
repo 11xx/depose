@@ -343,10 +343,11 @@ def test_alignment_preserves_exact_speaker_text_units(context, tmp_path, monkeyp
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     destination = Path(result.data["bundle_dir"])
     descriptor = convert(destination, format="vtt", output=tmp_path / "speakers.vtt")
-    assert "<v A>Example</v>" in (tmp_path / "speakers.vtt").read_text()
-    assert "<v B>text</v>" in (tmp_path / "speakers.vtt").read_text()
+    assert "<v chunk chunk-1 speaker A>Example</v>" in (tmp_path / "speakers.vtt").read_text()
+    assert "<v chunk chunk-1 speaker B>text</v>" in (tmp_path / "speakers.vtt").read_text()
     units = descriptor.converter.options["unit_provenance"]
     assert len(units) == 2 and all(u["source"]["source_utterance_id"] for u in units.values())
+    assert all(u["source"]["speaker_scope"] == "chunk-local" for u in units.values())
     assert verify_bundle(destination) == ()
 
 

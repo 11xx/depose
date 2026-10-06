@@ -13,7 +13,7 @@ import httpx
 from . import catalog
 from .cloud_retry import TRANSIENT, attempt_limit, billing, wait as retry_wait
 from .cloud_pacing import PACER
-from .cloud_turns import assemble, policy as text_policy
+from .cloud_turns import assemble, policy as text_policy, speaker_label
 from .cloud_text import WordAssignmentError, assign_words, text_key, text_segments
 from .cloud_timing import normalize, observation, structured_request
 from .auth import AuthError, resolve_api_key
@@ -296,7 +296,10 @@ class CloudEngine:
         raise NotImplementedError
 
     def native(self, candidate, raw, chunk, request_data, context=None):
-        return _native(raw, chunk, request_data)
+        native = _native(raw, chunk, request_data)
+        for item in native:
+            speaker_label(item, item.get("speaker"), chunk, enabled=context.diarization if context else False)
+        return native
 
     def infer(self, route, context, fallback_reason):
         from .stage_tools import json_object
