@@ -64,7 +64,8 @@ def region_attempt(clip, variant, assets, reference, plan, segmentation, regions
             segmentation = selected(reference, writer, regions, policy)
             plan = plan_chunks(reference, segmentation, writer,
                 limits=EngineLimits(Producer("ai-transcribe.local-benchmark", "1"),
-                                    max_input_seconds=35 if variant["engine"] == "cohere-transcribe" else None),
+                                    max_input_seconds=35 if variant["engine"] == "cohere-transcribe" else
+                                        60 if policy.mode == "gate" else None),
                 padding_seconds=policy.padding_seconds)
         if not plan.plan.chunks:
             directory.mkdir()

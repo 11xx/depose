@@ -776,7 +776,8 @@ audio; a fully non-vocal recording has no cores. Gated long runs split at the
 lowest retained vocal score within the padded input cap, preferring the latest
 eligible sample on a tie and reserving a valid minimum tail. Missing scores use
 the fixed capped subdivision rule. Plans retain that score track and policy
-through further cap reductions. Cohere's padded input cap is 35 seconds.
+through further cap reductions. Cohere's padded input cap is 35 seconds;
+faster-whisper gate planning caps padded inputs at 60 seconds.
 
 `PlannedAudio.worker_request(prepared, language="auto")` returns the existing
 `WorkerRequest`, with only executable chunks in the worker's ID/core/input

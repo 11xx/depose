@@ -500,7 +500,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                         region_plans[plan_key] = plan_chunks(prepared, segmentation, writer,
                             limits=EngineLimits(Producer("ai-transcribe.cohere-transcribe-worker" if plan_key[1] else
                                                          "ai-transcribe.faster-whisper-worker", "1"),
-                                                max_input_seconds=35 if plan_key[1] else None),
+                                                max_input_seconds=35 if plan_key[1] else
+                                                    60 if region_policy.mode == "gate" else None),
                             padding_seconds=region_policy.padding_seconds)
                     execution_plan = region_plans[plan_key]
                 language_pass, window_languages = None, None

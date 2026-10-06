@@ -188,6 +188,31 @@ def test_detector_failure_keeps_audio_selected_and_records_unknown(context, tmp_
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
+@pytest.mark.parametrize("mode", ["off", "observe", "gate"])
+def test_whisper_gate_caps_long_selected_runs_and_preserves_all_cores(context, tmp_path, mode):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    register(policy, tmp_path)
+    chunks = []
+
+    def worker(path, *args, **kwargs):
+        chunks.extend(json.loads(path.read_text())["chunks"])
+        return fake_worker(path, *args, **kwargs)
+
+    result = provide(replace(request, region_mode=mode), store=store, policy=policy,
+                     runner=FakeTools(duration=130), worker=worker, region_adapter=FakeAdapter([vocal(130)]))
+    assert result.status.processing is Processing.SUCCEEDED
+    expected = [(0, 58), (58, 116), (116, 130)] if mode == "gate" else [(0, 60), (60, 120), (120, 130)]
+    assert [(c["core_start"], c["core_end"]) for c in chunks] == expected
+    if mode == "gate":
+        assert all(c["input_end"] - c["input_start"] <= 60 for c in chunks)
+        plan = next(r.data["plan"] for r in records(Path(request.bundle_dir)) if r.kind == "chunk-plan"
+                    and "region_policy" in r.options)
+        assert plan["engine_limits"]["max_input_seconds"] == 60
+        assert [(p["core_start"], p["core_end"]) for p in plan["parents"]] == [(0, 130)]
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
 def test_changed_binary_is_refused_and_requires_reregistration(context, tmp_path):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")

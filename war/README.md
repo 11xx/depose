@@ -378,7 +378,8 @@ The provider's region policy selects confidently non-vocal long runs using
 speech and singing maxima. Music alone cannot exclude a run.
 
 Off uses the fixed plan. Observe records labels and selects all samples. Gate
-uses the selected regions and capped engine windows. Empty selection records
+uses the selected regions and padded inputs capped at 60 seconds for
+faster-whisper or 35 seconds for Cohere. Empty selection records
 `abstained`, attributed exclusions and zero dispatch; it loads no recognizer or
 aligner. An unavailable or failed region pass, including an invalid provider
 bundle, skips observe/gate arms and automatic auditors with its exact reason
