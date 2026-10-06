@@ -148,10 +148,11 @@ def test_unavailable_regions_skip_arms_and_automatic_auditor_without_model_prefl
     assert verify_bundle(tmp_path / "results/synthetic/media") == ()
 
 
-def test_live_phonotope_bundle_runs_observe_gate_and_automatic_auditor(tmp_path, owned):
+@pytest.mark.parametrize("mode,skipped", [("three-class", [(6, 60.25)]), ("sparse-spikes", [(1, 39)])])
+def test_live_phonotope_bundle_runs_observe_gate_and_automatic_auditor(tmp_path, owned, mode, skipped):
     paths, install = owned
     install()
-    phonotope_executable(tmp_path, paths, "three-class")
+    phonotope_executable(tmp_path, paths, mode)
     path, _ = manifest(tmp_path)
     settings = {"repeats": 1, "region_policies": ["observe", "gate"],
                 "arms": [{"id": "whisper", "route": "local:faster-whisper", "models": ["large-v3"],
@@ -165,7 +166,8 @@ def test_live_phonotope_bundle_runs_observe_gate_and_automatic_auditor(tmp_path,
     assert observe["regions"]["pass"]["route"] == "local:phonotope"
     assert observe["asr_seconds_dispatched"] == auditor["asr_seconds_dispatched"] == 61.25
     assert 0 < gate["asr_seconds_dispatched"] < 61.25
-    assert gate["regions"]["skipped"] == [{"start": 6, "end": 60.25, "reason": "not-transcribed-non-vocal"}]
+    expected = [{"start": a, "end": b, "reason": "not-transcribed-non-vocal"} for a, b in skipped]
+    assert gate["regions"]["skipped"] == gate["regions"]["would_skip"] == observe["regions"]["would_skip"] == expected
     assert auditor["variant"]["auditor_only"]
     assert all(r["region_metrics"]["whisper_audit"] is not None for r in (observe, gate, auditor))
     speech_map = detection(output / "synthetic/media")

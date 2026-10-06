@@ -35,6 +35,55 @@ def detection(directory):
     return SpeechMap.from_dict(record.data["speech_map"])
 
 
+def test_sparse_native_spikes_do_not_select_whole_partition_cells(audio, tmp_path):
+    from ai_transcribe.local.assets import LocalPaths
+    from ai_transcribe.regions import RegionSegmenter
+    from ai_transcribe.region_policy import RegionPolicy
+    from ai_transcribe.segment import segment_audio
+    from test_regions import MapSegmenter
+
+    reference, writer = audio
+    paths = LocalPaths(data=tmp_path / "local", cache=tmp_path / "cache", config=tmp_path / "config")
+    pinned = executable(tmp_path, paths, "sparse-spikes")
+    source = PhonotopeRegionsAdapter().classify(reference, pinned, work_directory=tmp_path,
+                                               options={"device": "cpu", "threads": 1}, writer=writer)
+    assert len(source.regions) == 1
+    assert next(label.score for label in source.regions[0].labels if label.label == "speech") > .4
+    frames = source.options["vocal_evidence"]
+    assert frames["track"] == source.options["passes"][1]["track"]
+    assert all(run["trusted"] for run in frames["runs"])
+    assert len(frames["runs"]) == 5
+    detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
+    gate = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
+    observe = RegionSegmenter(detected, RegionPolicy(mode="observe"), {}).segment(reference)
+    assert [(r.start, r.end) for r in gate.regions if r.selection is Selection.NOT_SELECTED] == [(1, 39), (41.01, 79)]
+    assert gate.options["vocal_track"] == observe.options["vocal_track"]
+    assert gate.options["would_skip"] == observe.options["would_skip"]
+    assert all(r.selection is Selection.SELECTED for r in observe.regions)
+    decision = next(d for d in gate.options["selection_decisions"].values() if d["vocal_score"] is not None)
+    assert decision["frame_range"] == [100, 3900]
+    assert decision["candidate_frame_range"] == [0, 4000]
+    assert decision["vocal_score_statistics"]["mean"] == pytest.approx(.02)
+    assert decision["vocal_score_statistics"]["samples"] == 38 * 16000
+
+
+def test_native_frame_view_rejects_changed_track_bytes(audio, tmp_path):
+    from ai_transcribe.phonotope import _map
+
+    reference, _ = audio
+    directory = tmp_path / "synthetic"
+    bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
+                       "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, "music")
+    evidence = json.loads((directory / "evidence.json").read_bytes())
+    path = directory / "aed.track"
+    body = bytearray(path.read_bytes())
+    import struct
+    struct.pack_into("<f", body, 24, .1)
+    path.write_bytes(body)
+    with pytest.raises(ValueError, match="native track digest differs"):
+        _map({p.name: p for p in directory.iterdir()}, evidence, reference, ())
+
+
 @pytest.mark.parametrize("mode", ["energy", "three-class", "singing", "tail", "partial", "smoothing"])
 def test_live_contract_and_shared_detection(context, tmp_path, mode):
     request, policy, store = context
@@ -453,7 +502,7 @@ def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
     checked = subprocess.run([str(binary), "verify", str(replay), "--json"], capture_output=True)
     assert checked.returncode == 0, checked.stdout.decode()
     for mode in ("energy", "aed-only", "three-class", "singing", "music", "tail", "partial", "smoothing",
-                 "conflict", "conflict-singing", "conflict-music", "presence"):
+                 "conflict", "conflict-singing", "conflict-music", "presence", "sparse-spikes"):
         destination = tmp_path / ("synthetic-" + mode)
         bundle(destination, {"pcm_sha256": str(prepared.content.sha256), "samples": prepared.samples,
                             "sample_rate": 16000, "format": "s16le-mono", "clock": prepared.clock.to_dict()}, mode)

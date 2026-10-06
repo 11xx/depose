@@ -86,7 +86,7 @@ requires the requested device and thread count to agree with that profile;
 a successful learned pass must resolve to CPU. Unavailable outcomes retain
 their requested provider/device without claiming execution. The reader
 retains each class's positive `smoothing_frames` with its
-hysteresis. Native scores supply selection maxima; verified smoothed states
+hysteresis. Native frames supply selection scores; verified smoothed states
 and hysteresis determine active labels.
 
 Every manifest, evidence document, partition and native track is retained by
@@ -94,8 +94,13 @@ digest in the consumer bundle. The detector map records the original member
 names and their retained references so the flat phonotope bundle can be
 reconstructed for verification. It also records per-pass outcomes, label states,
 detector-native namespaced scores, fusion and disagreement evidence. Native
-tracks supply interval maxima for gating, including evaluated absent labels;
-partition segment maxima preserve hysteresis activity. Scores remain
+tracks supply an exact run-length view of AED speech/singing scores and frame
+trust in `options.vocal_evidence`, bound to the sidecar descriptor and digest.
+Frame starts are `origin_samples + i * hop_samples`; ends are clipped to the
+input sample count. A frame is trusted only when both vocal classes fully
+contain it in a present or absent state and no uncovered span intersects it.
+Uncertain and unevaluated states do not establish trust. Partition and region
+maxima describe labels; partition segment maxima preserve hysteresis activity. Scores remain
 uncalibrated. Energy-only output cannot establish vocal absence. Unsupported
 or unevaluated vocal states produce selected unknown regions. Uncovered vocal
 spans stay selected with unknown classification.

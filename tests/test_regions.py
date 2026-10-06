@@ -1,4 +1,5 @@
 from dataclasses import replace
+import struct
 
 import pytest
 
@@ -29,14 +30,24 @@ def audio(tmp_path):
 
 
 def region_map(reference, cells, *, aggregation="maximum"):
-    regions, start = [], 0
+    regions, runs, start = [], [], 0
     for end, scores, classification in cells:
         labels = tuple(RegionLabel(label, DETECTOR, score) for label, score in scores.items())
         regions.append(SpeechRegion(OpaqueId.mint(IdKind.RECORD), start, end, classification,
                                     Selection.SELECTED, "detector observation", labels))
+        runs.append({"first_frame": round(start * reference.sample_rate),
+                     "end_frame": round(end * reference.sample_rate),
+                     "speech": struct.unpack("<f", struct.pack("<f", scores.get("speech", 0)))[0],
+                     "singing": struct.unpack("<f", struct.pack("<f", scores.get("singing", 0)))[0],
+                     "trusted": {"speech", "singing"} <= scores.keys() and classification is not Classification.UNKNOWN})
         start = end
+    evidence = {"schema": "phonotope-vocal-frames/1", "pass_id": "aed", "samples": reference.samples,
+                "sample_rate": reference.sample_rate,
+                "frame_grid": {"origin_samples": 0, "hop_samples": 1, "window_samples": 1, "tail": "partial"},
+                "track": {"path": "example.track", "frames": reference.samples}, "runs": runs}
     return SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration, DETECTOR,
-                     (reference.record,), tuple(regions), {"score_aggregation": aggregation})
+                     (reference.record,), tuple(regions), {"score_aggregation": aggregation,
+                         "vocal_evidence": evidence if aggregation == "maximum" else None})
 
 
 class MapSegmenter:
@@ -77,7 +88,7 @@ def test_gate_bridges_short_gaps_keeps_islands_and_pads_long_nonvocal_runs(audio
     projection = project((), planned.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
                          references=(segmentation.record, planned.record))
     skipped = [c for c in projection.coverage if c.state is CoverageState.NOT_SELECTED]
-    assert all(c.reason == "not-transcribed-non-vocal" and c.decision["vocal_score"] == .02 for c in skipped)
+    assert all(c.reason == "not-transcribed-non-vocal" and c.decision["vocal_score"] == pytest.approx(.02) for c in skipped)
     assert skipped[0].decision["decider"]["package"] == "ai-transcribe.region-policy"
     assert skipped[0].decision["detectors"] == [DETECTOR.to_dict()]
     assert skipped[0].decision["context_only"] == [
@@ -138,6 +149,15 @@ def test_uncertain_selection_stays_selected_with_low_scores(audio):
     reference, writer = audio
     source = region_map(reference, [low(100)])
     source = replace(source, regions=(replace(source.regions[0], selection=Selection.UNKNOWN),))
+    detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
+    result = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
+    assert all(r.selection is Selection.SELECTED for r in result.regions)
+
+
+def test_partition_maxima_without_native_frames_cannot_establish_absence(audio):
+    reference, writer = audio
+    source = region_map(reference, [low(100)])
+    source = replace(source, options={"score_aggregation": "maximum"})
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
     result = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
     assert all(r.selection is Selection.SELECTED for r in result.regions)

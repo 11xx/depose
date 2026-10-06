@@ -117,6 +117,10 @@ def bundle(directory, descriptor, mode):
         runs = [(left, right, label) for left, right, label in runs if left < right]
         rows = [tuple(float(label == vocal_label if i * 160 < split
                             else label == "music") for label in LABELS[:3]) for i in range(count)]
+        if mode == "sparse-spikes":
+            rows = [(.01, .02, 1.0)] * count
+            for i in range(4000, count, 4000):
+                rows[i] = (.43, .02, 1.0)
         learned["track"] = track(directory, "aed.track", [
             {"native_name": "example:" + label, "label": label, "kind": "sigmoid-uncalibrated"}
             for label in LABELS[:3]], rows)

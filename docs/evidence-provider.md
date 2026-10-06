@@ -765,17 +765,25 @@ selection map while retaining the attributed detector map by reference.
 cores and attaches labels. `gate` merges adjacent selected cells into core
 runs, retaining every short vocal island. Interior non-vocal gaps at most
 `bridge_seconds` stay selected. Longer runs qualify for exclusion only if they
-meet `min_skip_seconds` and both speech and singing have evaluated interval
-maximum scores below `vocal_threshold` throughout. The input map declares
-`options.score_aggregation = "maximum"`; a mean, missing vocal score or unknown
-classification cannot establish continuous absence and stays selected.
+meet `min_skip_seconds` and every native AED frame has trusted speech and
+singing scores with `max(speech, singing) < vocal_threshold`.
+`options.vocal_evidence` records the frame grid, native track descriptor and
+exact score/trust runs. Each frame starts at `origin_samples + i * hop_samples`
+and ends at the next hop or the input end. Both vocal states must fully contain
+the frame as present or absent; uncertainty, unevaluated states and overlap
+with uncovered spans prevent trust. Missing frame evidence stays selected.
+Partition interval maxima cannot establish continuous absence.
+The comparison rounds the threshold to binary32, matching the native score
+array's comparison precision in the qualification policy.
 Music scores do not participate in this decision.
 
 The minimum run duration is measured before padding. Selection retains
 `padding_seconds` at both ends of each candidate, including recording edges;
 a fully non-vocal recording dispatches the retained edges. Gated long runs
 split at the lowest retained vocal score within the padded input cap, preferring the latest
-eligible sample on a tie and reserving a valid minimum tail. Missing scores use
+eligible sample on a tie and reserving a valid minimum tail. Gate and observe
+retain the same native frame track and hypothetical skip spans; observe keeps
+all samples selected. Missing scores use
 the fixed capped subdivision rule. Plans retain that score track and policy
 through further cap reductions. Cohere's padded input cap is 35 seconds;
 faster-whisper gate planning caps padded inputs at 60 seconds.
@@ -817,8 +825,10 @@ cores record intervals without emitted text as `transcribed-empty`. Coverage
 describes observations, not a guarantee of silence or transcript accuracy.
 
 Policy exclusions have reason `not-transcribed-non-vocal` with an optional
-`decision` object naming the consumer decider, options, detectors, maximum
-vocal score and source cells. `decision.context_only` lists excluded core
+`decision` object naming the consumer decider, options, detectors, source cells,
+half-open native frame range and the candidate range before padding. Vocal score
+statistics record the minimum, maximum and mean weighted by clipped hop samples
+inside the excluded span. `decision.context_only` lists excluded core
 samples that entered a neighboring padded input, with window IDs and source
 times. Exclusion does not claim those context samples were never submitted.
 Region-policy maps also retain `classification-unknown` coverage for the exact
@@ -1019,10 +1029,11 @@ Gate uses `max(speech, singing)` and excludes only continuously low vocal
 scores in sufficiently long runs after short-gap bridging; music cannot
 cause exclusion. Uncertain, failed and unavailable classifications stay
 selected. These thresholds are recorded options, not calibrated guarantees.
-Observed vocal presence remains selected even when its native maximum is below
+Observed vocal presence remains selected even when its native frame score is below
 the consumer threshold; recorded detector hysteresis determines presence.
-This veto and native-track interval maxima make selection stricter than the
-qualified score-only rule: they can reduce skipping. The qualified policy's
+Frames overlapping detector-classified vocal presence remain selected. This
+veto makes selection stricter than the qualified frame rule and can reduce
+skipping. Unknown or uncertain classifications also remain selected. The qualified policy's
 full Jamendo and MUSDB18 audits report vocal loss of 0.014% / 0.023% and longest
 lost runs of 0.59 s / 1.33 s, within the 0.5% / 2 s targets. These detector-label
 measurements do not qualify ASR word retention or insertion reduction.

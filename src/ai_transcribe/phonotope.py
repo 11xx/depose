@@ -224,11 +224,11 @@ def _bundle(directory, summary, reference):
     return evidence, manifest_bytes, members
 
 
-def _track_maxima(paths, p, bounds, samples):
+def _track_evidence(paths, p, bounds, samples):
     track, grid = p["track"], p["frame_grid"]
     maxima = [{} for _ in bounds[:-1]]
     if track is None:
-        return maxima
+        return maxima, None
     columns = track["columns"]
     if (grid["hop_samples"] <= 0 or grid["window_samples"] <= 0
             or len({c["native_name"] for c in columns}) != len(columns)
@@ -239,8 +239,15 @@ def _track_maxima(paths, p, bounds, samples):
                        1 + (available - grid["window_samples"]) // grid["hop_samples"] if available >= grid["window_samples"] else 0)
     if track["frames"] > expected_frames or p["outcome"]["status"] == "succeeded" and track["frames"] != expected_frames:
         raise ValueError("phonotope track differs from frame grid")
+    vocal_columns = {c["label"]: i for i, c in enumerate(columns) if c["label"] in {"speech", "singing"}}
+    vocal = p["id"] == "aed" and set(vocal_columns) == {"speech", "singing"}
+    states = {label: [s for s in p["states"] if s["label"] == label] for label in vocal_columns}
+    state_starts = {label: [s["span"]["start"] for s in rows] for label, rows in states.items()}
+    runs = []
     with _regular(paths[track["path"]]) as handle:
-        if handle.read(12) != b"PHTRK001" + struct.pack("<I", len(columns)) or not 1 <= len(columns) <= 256:
+        header = handle.read(12)
+        digest, size = hashlib.sha256(header), len(header)
+        if header != b"PHTRK001" + struct.pack("<I", len(columns)) or not 1 <= len(columns) <= 256:
             raise ValueError("invalid phonotope track header")
         frame = 0
         while header := handle.read(12):
@@ -252,6 +259,9 @@ def _track_maxima(paths, p, bounds, samples):
             body = handle.read(count * len(columns) * 4)
             if len(body) != count * len(columns) * 4:
                 raise ValueError("truncated phonotope scores")
+            digest.update(header)
+            digest.update(body)
+            size += len(header) + len(body)
             for scores in struct.iter_unpack("<" + "f" * len(columns), body):
                 if any(not math.isfinite(score) or not 0 <= score <= 1 for score in scores):
                     raise ValueError("invalid phonotope score")
@@ -259,6 +269,20 @@ def _track_maxima(paths, p, bounds, samples):
                     raise ValueError("invalid phonotope binary indicator")
                 left = grid["origin_samples"] + frame * grid["hop_samples"]
                 right = min(samples, left + grid["hop_samples"])
+                if vocal:
+                    evaluated = []
+                    for label, rows in states.items():
+                        index = bisect_right(state_starts[label], left) - 1
+                        state = rows[index] if index >= 0 else None
+                        evaluated.append(state is not None and state["state"] in {"present", "absent"}
+                                         and right <= state["span"]["end"])
+                    trusted = (p["outcome"]["status"] == "succeeded" and all(evaluated)
+                               and not any(s["start"] < right and left < s["end"] for s in p["uncovered"]))
+                    values = {label: scores[index] for label, index in vocal_columns.items()} | {"trusted": trusted}
+                    if runs and all(runs[-1][key] == value for key, value in values.items()):
+                        runs[-1]["end_frame"] = frame + 1
+                    else:
+                        runs.append({"first_frame": frame, "end_frame": frame + 1, **values})
                 index = max(0, bisect_right(bounds, left) - 1)
                 while index < len(maxima) and bounds[index] < right:
                     for column, score in zip(columns, scores):
@@ -268,7 +292,11 @@ def _track_maxima(paths, p, bounds, samples):
                 frame += 1
         if frame != track["frames"]:
             raise ValueError("phonotope frame count differs")
-    return maxima
+        if size != track["bytes"] or digest.hexdigest() != track["sha256"]:
+            raise ValueError("phonotope native track digest differs")
+    view = {"schema": "phonotope-vocal-frames/1", "pass_id": p["id"], "track": track,
+            "frame_grid": grid, "samples": samples, "sample_rate": 16000, "runs": runs} if vocal else None
+    return maxima, view
 
 
 def _conflict_span(conflict, passes, samples):
@@ -332,7 +360,8 @@ def _map(paths, evidence, reference, references):
         conflict_starts.setdefault(span["start"], []).append(index)
         conflict_ends.setdefault(span["end"], []).append(index)
     bounds = sorted(bounds)
-    maxima = {key: _track_maxima(paths, p, bounds, reference.samples) for key, p in passes.items()}
+    tracks = {key: _track_evidence(paths, p, bounds, reference.samples) for key, p in passes.items()}
+    maxima = {key: track[0] for key, track in tracks.items()}
     detectors = {key: Producer(p["detector"]["name"], p["detector"]["version"], p["detector"]["revision"])
                  for key, p in passes.items()}
     producer = Producer(evidence["producer"]["name"], evidence["producer"]["version"],
@@ -391,7 +420,8 @@ def _map(paths, evidence, reference, references):
         (reference.record, *references), tuple(regions),
         {"schema": "phonotope-regions/1", "score_aggregation": "maximum", "passes": evidence["passes"],
          "fusion": evidence["fusion"], "disagreements": evidence["disagreements"],
-         "active_labels": active_labels, "region_observations": observations})
+         "active_labels": active_labels, "region_observations": observations,
+         "vocal_evidence": tracks.get("aed", (None, None))[1]})
 
 
 class PhonotopeRegionsAdapter:
