@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from ai_transcribe.domain import (ChunkPlan, Classification, CoverageState, EngineLimits,
@@ -40,6 +42,93 @@ def end(chunk, status="complete"):
 def projection(plan, speech_map, rows, **kwargs):
     return project(({"record": "audio", "sample_rate": 100}, *rows), plan, speech_map,
                    job_id=OpaqueId.mint(IdKind.JOB), references=(), **kwargs)
+
+
+def conflict(kind, label, first, last):
+    return {"kind": kind, "label": label, "span": {"start": first, "end": last},
+            "observations": [{"pass_id": "example-energy", "label": "silence", "state": "present", "score": None},
+                             {"pass_id": "example-aed", "label": label, "state": "present", "score": None}]
+            if kind == "silence-vs-learned" else [
+                {"pass_id": "example-aed", "label": label, "state": "present", "score": None},
+                {"pass_id": "example-check", "label": label, "state": "absent", "score": None}]}
+
+
+@pytest.mark.parametrize("label,duration", [("speech", 22), ("singing", 22), ("music", 43)])
+def test_short_energy_conflicts_retain_evidence_without_text_or_coverage_reviews(label, duration):
+    plan, speech_map = fixture([Classification.SPEECH])
+    evidence = [conflict("silence-vs-learned", label, 25, 25 + duration)]
+    speech_map = replace(speech_map, options={"disagreements": evidence})
+    chunk = plan.chunks[0]
+    result = projection(plan, speech_map, [start(chunk), segment(chunk), end(chunk)])
+    assert len(result.utterances) == 1 and result.utterances[0].text == " Example"
+    assert result.coverage
+    assert not any(f.reason.startswith("region-conflict:") for f in result.flags)
+    assert speech_map.options["disagreements"] == evidence
+    assert any(f.reason.startswith("empty-output-in-vocal-region:") for f in result.flags)
+
+
+@pytest.mark.parametrize("duration,threshold,expected", [(99, 1., False), (100, 1., True),
+                                                       (100, 1.01, False), (50, .5, True)])
+def test_energy_conflict_duration_uses_reference_seconds_and_inclusive_cutoff(duration, threshold, expected):
+    plan, speech_map = fixture([Classification.SPEECH], clock=SampleClock(-3, .02))
+    speech_map = replace(speech_map, options={"disagreements": [
+        conflict("silence-vs-learned", "speech", 0, duration)]})
+    chunk = plan.chunks[0]
+    result = projection(plan, speech_map, [start(chunk), segment(chunk, start=.125, end=.375), end(chunk)],
+                        review=ReviewPolicy(region_conflict_min_seconds=threshold))
+    flags = [f for f in result.flags if f.reason.startswith("region-conflict:")]
+    assert bool(flags) is expected
+    if expected:
+        assert {f.utterance_id for f in flags if f.utterance_id} == {result.utterances[0].id}
+        assert result.coverage[0].id in {f.coverage_id for f in flags if f.coverage_id}
+        assert result.coverage[0].end - result.coverage[0].start < threshold
+    assert result.header.options["review"]["region_conflict_min_seconds"] == threshold
+
+
+@pytest.mark.parametrize("label", ["speech", "singing", "music"])
+def test_presence_conflict_reviews_even_a_short_span(label):
+    plan, speech_map = fixture([Classification.UNCLASSIFIED])
+    speech_map = replace(speech_map, options={"disagreements": [conflict("presence", label, 25, 26)]})
+    chunk = plan.chunks[0]
+    result = projection(plan, speech_map, [start(chunk), segment(chunk), end(chunk)])
+    flags = [f for f in result.flags if f.reason.startswith("region-conflict:")]
+    assert len(flags) == 1 and flags[0].utterance_id == result.utterances[0].id
+    assert f"presence for {label}" in flags[0].reason
+
+
+def test_short_music_conflict_keeps_non_vocal_text_review():
+    plan, speech_map = fixture([Classification.NON_SPEECH])
+    speech_map = replace(speech_map, options={"disagreements": [
+        conflict("silence-vs-learned", "music", 25, 68)]})
+    chunk = plan.chunks[0]
+    result = projection(plan, speech_map, [start(chunk), segment(chunk), end(chunk)])
+    assert [f.reason.partition(":")[0] for f in result.flags] == ["text-in-non-vocal-region"]
+    assert result.flags[0].utterance_id == result.utterances[0].id
+
+
+def test_conflict_index_retains_later_long_spans_and_half_open_boundaries():
+    plan, speech_map = fixture([Classification.UNCLASSIFIED])
+    speech_map = replace(speech_map, options={"disagreements": [
+        conflict("silence-vs-learned", "speech", 0, 10),
+        conflict("silence-vs-learned", "speech", 100, 200)]})
+    chunk = plan.chunks[0]
+    result = projection(plan, speech_map, [start(chunk), segment(chunk, "before", start=.5, end=1.),
+        segment(chunk, "inside", start=1., end=1.5), segment(chunk, "point", start=1., end=1.),
+        segment(chunk, "after", start=2., end=2.), end(chunk)])
+    reviewed = {f.utterance_id for f in result.flags if f.reason.startswith("region-conflict:")}
+    assert [u.text for u in result.utterances if u.id in reviewed] == ["inside", "point"]
+
+
+@pytest.mark.parametrize("threshold", [0, -1, float("inf"), float("nan")])
+def test_region_conflict_duration_threshold_must_be_positive_and_finite(threshold):
+    with pytest.raises(ValueError, match="invalid review thresholds"):
+        ReviewPolicy(region_conflict_min_seconds=threshold)
+
+
+def test_legacy_review_policy_defaults_the_region_conflict_threshold():
+    value = ReviewPolicy().to_dict()
+    del value["region_conflict_min_seconds"]
+    assert ReviewPolicy.from_dict(value).region_conflict_min_seconds == 1.
 
 
 def test_lift_once_and_boundary_midpoint_ownership():

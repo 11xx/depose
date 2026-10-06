@@ -159,9 +159,14 @@ Disagreements retain their `kind`, subject label and each observation's own
 label. Observation identity is `(pass_id, label)`, so a silence/learned conflict
 can retain both capability states from each pass. Detector maps associate
 conflict indices with their sample cells. Consumer maps retain the full
-disagreements and projections attach `region-conflict` reviews to intersecting
-utterances or coverage through the recorded source clock. Conflicts preserve
-all supplier labels and states; a positive vocal observation stays selected.
+disagreements. Projections attach `region-conflict` reviews to intersecting
+utterances or coverage through the recorded source clock for presence conflicts
+and silence/learned conflicts lasting at least one reference-audio second by
+default. Short energy pauses within smoothed learned presence retain evidence
+without a region review. Evaluated non-vocal text and empty vocal output have
+separate reviews. [Projection review policy](evidence-provider.md#projection-review-policy)
+defines the thresholds and measurement basis. Conflicts preserve all supplier
+labels and states; a positive vocal observation stays selected.
 
 Register a regular executable by absolute path:
 

@@ -14,7 +14,7 @@ from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
                      TimingOrigin, TranscriptHeader, TranscriptWord, Utterance, Wire)
 from .stage_tools import invalid, json_object
 
-PRODUCER = Producer("ai-transcribe.projector", "1")
+PRODUCER = Producer("ai-transcribe.projector", "2")
 
 
 @dataclass(frozen=True)
@@ -24,12 +24,14 @@ class ReviewPolicy(Wire):
     low_logprob_threshold: float = -1.0
     repetition_min_repeats: int = 3
     repetition_max_words: int = 8
+    region_conflict_min_seconds: float = 1.0
 
     def __post_init__(self):
         if (not math.isfinite(self.no_speech_threshold) or not 0 <= self.no_speech_threshold <= 1
                 or not math.isfinite(self.low_logprob_threshold)
                 or type(self.repetition_min_repeats) is not int or self.repetition_min_repeats < 2
                 or type(self.repetition_max_words) is not int or self.repetition_max_words < 1
+                or not math.isfinite(self.region_conflict_min_seconds) or self.region_conflict_min_seconds <= 0
                 or any(not _tokens(phrase) for phrase in self.marker_phrases)):
             raise ValueError("invalid review thresholds")
 
@@ -283,6 +285,9 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     repeated_windows = {r["chunk"]["id"] for r in rows if r["record"] == "repetition-loop"}
     conflicts = {}
     for conflict in speech_map.options.get("disagreements", []):
+        duration = (conflict["span"]["end"] - conflict["span"]["start"]) / plan.sample_rate
+        if conflict["kind"] == "silence-vs-learned" and duration < review.region_conflict_min_seconds:
+            continue
         conflict_starts, conflict_ends = conflicts.setdefault((conflict["kind"], conflict["label"]), ([], []))
         conflict_starts.append(plan.clock.source_time(conflict["span"]["start"]))
         conflict_ends.append(plan.clock.source_time(conflict["span"]["end"]))

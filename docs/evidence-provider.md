@@ -954,6 +954,8 @@ times. Exclusion does not claim those context samples were never submitted.
 Region-policy maps also retain `classification-unknown` coverage for the exact
 detector-failed spans while attempting their audio, including empty ASR output.
 
+### Projection review policy
+
 `ReviewPolicy` records every threshold in the projection header. Marker phrases
 match whole utterances after case folding and punctuation/whitespace
 normalization. Defaults are “thank you for watching”, “thanks for watching” and
@@ -966,10 +968,52 @@ empty coverage overlapping observed speech or singing receives
 `empty-output-in-vocal-region` with a coverage subject. Failed recognition and
 unknown vocal capability do not establish empty vocal output.
 `region-conflict` reviews name a presence disagreement or a silence/learned
-conflict and its subject label. Their segmentation references retain the exact
-sample span and separately attributed `(pass_id, label)` observations.
-They can target text, empty coverage or policy exclusions; the concern is about
-detector evidence independently of the recognition outcome.
+conflict and its subject label. Presence disagreements receive reviews at any
+duration: opposing evaluated detector states can change vocal selection or
+speech/singing attribution. A silence/learned disagreement receives a review
+only when its full retained sample span lasts at least
+`region_conflict_min_seconds` (default 1.0, positive and finite). Duration is
+measured in reference-audio seconds, before applying the source clock's rate or
+offset. The full conflict duration determines eligibility; an intersecting text
+or coverage interval can be shorter. Intersection uses half-open intervals,
+including point timestamps inside a conflict.
+
+Energy silence inside smoothed learned presence is expected at short pauses.
+The one-second cutoff identifies sustained disagreement: retained conversational
+speech has 392 silence/learned disagreements lasting 0.01–0.22 seconds. A
+17-recording local off/gate comparison has 425 distinct disagreements across
+seven distinct conflict sets, lasting at most 0.22 seconds for speech and 0.43
+seconds for music. One second exceeds both observed ranges; these samples do
+not establish a calibrated detector-error threshold. None contains a presence
+disagreement. Synthetic tests cover short presence conflicts and the inclusive
+duration boundary.
+
+The review comparison below counts flags, rather than unique disagreement
+spans. One span can intersect several utterances and coverage records. The local
+comparison projects 34 retained worker outputs; cloud counts inspect 153 retained
+projections whose region passes are off and whose maps contain no disagreements.
+
+| Retained sample | Region flags, all disagreements | Region flags, one-second cutoff | All flags, all disagreements | All flags, one-second cutoff |
+| --- | ---: | ---: | ---: | ---: |
+| 50-minute conversational speech | 1,532 | 0 | 1,534 | 2 |
+| 17-recording local off/gate comparison | 401 | 0 | 2,244 | 1,843 |
+| 17-recording cloud comparison | 0 | 0 | 108 | 108 |
+
+Region-reviewed chunk counts are 50 versus 0 for conversational speech and 72
+versus 0 across the local comparison's 466 planned chunks. Native outputs,
+text, timing, coverage and other review reasons are identical under both
+policies. Segmentation references retain every exact sample span and separately
+attributed `(pass_id, label)` observation, including conflicts below the cutoff.
+Reviews can target text, empty coverage or policy exclusions. Short conflicts
+do not suppress `text-in-non-vocal-region` when text lies wholly inside evaluated
+non-vocal cells, or `empty-output-in-vocal-region` for observed vocals without
+text. These diagnostics remain independent of conflict duration.
+
+The projector producer version is `2`. A retained projection's flags are
+evidence; converters render them without reclassifying detector disagreements.
+Converter versions describe output for a given projection, independently of
+the projector's review policy.
+
 `read_worker_output` accepts flushed JSONL records and ignores only a malformed,
 unterminated final record. The raw worker artifact retains those bytes, and
 absence of completion leaves the corresponding core incomplete.
