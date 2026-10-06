@@ -365,6 +365,14 @@ No corpus or model weights belong in this workspace.
 
 ### Region policy arms and audits
 
+Production family defaults are `observe`, including Cohere; provider
+registration alone does not enable exclusion. The benchmark's gate arms supply
+the consumer qualification evidence. Once the control-insertion, subtitle and
+ungated Whisper audits pass on the corpus, the operator enables Cohere gating
+with `mode = "gate"` and `requires_regions = true` in
+`[regions.cohere-transcribe]` in the provider settings. Benchmark arms request
+their modes explicitly and do not change those settings.
+
 `settings.region_policies = ["off", "observe", "gate"]` expands each local arm
 across the three policies. An arm can override this list. Each recording has
 one `classify-regions` pass shared across engines, compute types and repetitions;

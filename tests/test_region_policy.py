@@ -22,7 +22,7 @@ def configure(text):
 
 def test_route_defaults_and_operator_requirement():
     policies = effective_region_policies()
-    assert policy_values(policies["cohere-transcribe"]) == RegionPolicy(mode="gate")
+    assert policy_values(policies["cohere-transcribe"]) == RegionPolicy()
     assert policy_values(policies["faster-whisper"]) == RegionPolicy()
     assert policy_values(policies["cloud"]) == RegionPolicy()
     for policy in policies.values():
@@ -30,8 +30,9 @@ def test_route_defaults_and_operator_requirement():
                            "padding_seconds": 1}.items():
             assert policy[key] == {"value": value, "source": "default", "qualification": {
                 "project": "phonotope", "document": "docs/qualification.md", "revision": "23345f3"}}
-    configure('[regions.cohere-transcribe]\nrequires_regions = true\n')
+    configure('[regions.cohere-transcribe]\nmode = "gate"\nrequires_regions = true\n')
     policies = effective_region_policies()
+    assert policies["cohere-transcribe"]["mode"] == {"value": "gate", "source": "settings"}
     assert policies["cohere-transcribe"]["requires_regions"] == {"value": True, "source": "settings"}
     assert not policy_values(policies["cloud"]).requires_regions
 
@@ -42,12 +43,13 @@ def test_default_modes_require_a_registration_and_keep_requested_provenance(tmp_
     for engine in ("faster-whisper", "cohere-transcribe", "cloud"):
         effective = route_region_policy(policies, engine, paths=paths)
         assert effective["mode"] == {"value": "off", "source": "default: no region provider registered"}
-        assert policies[engine]["mode"]["source"] == "default"
+        assert policies[engine]["mode"] == {"value": "observe", "source": "default"}
     paths.executables.mkdir(parents=True)
     registration = paths.executables / "phonotope.json"
     registration.write_text("{}")
     for engine in ("faster-whisper", "cohere-transcribe", "cloud"):
         assert route_region_policy(policies, engine, paths=paths) == policies[engine]
+        assert route_region_policy(policies, engine, paths=paths)["mode"] == {"value": "observe", "source": "default"}
     registration.unlink()
     registration.symlink_to(paths.executables / "missing.json")
     assert route_region_policy(policies, "cloud", paths=paths) == policies["cloud"]
@@ -90,6 +92,7 @@ def test_older_frozen_defaults_do_not_acquire_qualification_provenance():
             item.pop("qualification", None)
         policy["vocal_threshold"]["value"] = .15
         policy["min_skip_seconds"]["value"] = 10
+    frozen["cohere-transcribe"]["mode"]["value"] = "gate"
     assert effective_region_policies(sources=frozen) == frozen
 
 

@@ -980,8 +980,13 @@ override the `[regions]` table, then its family tables (`cohere-transcribe`,
 `default`, `settings` or `request` provenance. Route plans include the selected
 family's policy, so a fallback or an additional route has its own decision.
 
-Modes are `off`, `observe` and `gate`. Cohere defaults to `gate`; faster-whisper
-and cloud default to `observe`. `requires_regions` is an operator opt-in:
+Modes are `off`, `observe` and `gate`. Every family defaults to `observe`.
+Registration enables observation; exclusion requires an explicit gate policy.
+The recommended Cohere configuration is an operator opt-in after consumer
+qualification passes the corpus control-insertion, subtitle-retention and
+ungated Whisper audits. The [benchmark gate arms](../war/README.md#region-policy-arms-and-audits)
+produce this evidence; detector-label qualification alone does not establish
+consumer qualification:
 
 ```toml
 [regions.cohere-transcribe]

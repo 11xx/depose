@@ -77,13 +77,15 @@ policy overrides as transcription. `provider list` also reports the policy.
 Submissions retain the effective values and sources, so pending jobs keep their
 policy even if the settings file changes. Request reuse includes that policy.
 
-Region selection has separate defaults per engine family: Cohere uses `gate`,
-faster-whisper and cloud use `observe`. Without a registered provider, inherited
-modes resolve to `off`; ordinary transcription stays complete and regions are
+Region selection defaults to `observe` for every engine family. Without a
+registered provider, inherited modes resolve to `off`; ordinary transcription stays complete and regions are
 `not-requested`. `--regions off|observe|gate` overrides the mode. An explicit
 mode in settings or a request keeps missing regions visible as unavailable
-and partial evidence. To require a registered region provider for Cohere, configure
-`requires_regions = true` under `[regions.cohere-transcribe]`.
+and partial evidence. After the consumer qualification passes its control-insertion,
+subtitle and ungated Whisper audits on the corpus, the operator enables Cohere
+with `mode = "gate"` and `requires_regions = true` under
+`[regions.cohere-transcribe]`. The [benchmark gate arms](war/README.md#region-policy-arms-and-audits)
+produce that qualification evidence.
 The [region policy reference](docs/evidence-provider.md#operator-settings-and-submissions)
 describes thresholds, provider registration and retained provenance.
 Register a region executable with `ai-transcribe local register phonotope

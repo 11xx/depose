@@ -75,7 +75,7 @@ def effective_region_policies(*, sources=None, **request):
     common = {key: value for key, value in configured.items() if key in REGION_FIELDS}
     policies = {}
     for family in FAMILIES:
-        defaults = RegionPolicy(mode="gate" if family == "cohere-transcribe" else "observe").to_dict()
+        defaults = RegionPolicy().to_dict()
         settings = {**common, **configured.get(family, {})}
         policy = {}
         if sources is not None and (not isinstance(sources[family], dict) or set(sources[family]) != REGION_FIELDS):

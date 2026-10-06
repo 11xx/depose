@@ -278,13 +278,34 @@ def test_off_never_dispatches_or_requests_region_pass(context, tmp_path):
                    for r in records(Path(request.bundle_dir)))
 
 
+def test_registered_provider_observes_all_cohere_audio_by_default(context, tmp_path, monkeypatch):
+    request, policy, store = context
+    install(policy, tmp_path)
+    register(policy, tmp_path)
+    adapter, calls = FakeAdapter([low(100)]), []
+    request = replace(request, region_mode=None, engine="cohere-transcribe", model="cohere-transcribe",
+                      languages=("pt",))
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=100),
+                     worker=engine_worker(policy, tmp_path, monkeypatch, calls), region_adapter=adapter)
+    assert result.status.processing is Processing.SUCCEEDED, result.problems
+    assert calls == ["cohere-transcribe"] and len(adapter.calls) == 1
+    directory = Path(request.bundle_dir)
+    evidence = records(directory)
+    route = next(r for r in evidence if r.kind == "route-plan").data["routes"][0]
+    assert route["region_policy"]["mode"] == {"value": "observe", "source": "default"}
+    plans = [r.data["plan"] for r in evidence if r.kind == "chunk-plan" and "region_policy" in r.options]
+    assert plans and all(sum(c["core_end"] - c["core_start"] for c in p["chunks"]) == 100 for p in plans)
+    assert not any(r.get("state") == "not-selected" for _, rows in projections(directory) for r in rows)
+    assert verify_bundle(directory) == ()
+
+
 def test_mixed_family_policies_share_detection_and_restore_primary_selection(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path)
     register(policy, tmp_path)
     settings = settings_path()
     settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text('[regions.cohere-transcribe]\nrequires_regions = true')
+    settings.write_text('[regions.cohere-transcribe]\nmode = "gate"\nrequires_regions = true')
     adapter, calls, cloud = FakeAdapter([vocal(5), low(100)]), [], []
     worker = engine_worker(policy, tmp_path, monkeypatch, calls)
     request = replace(request, region_mode=None, engine="cohere-transcribe", model="cohere-transcribe",
