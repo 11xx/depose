@@ -311,6 +311,8 @@ Disposable media and stage scratch files are removed after publication or failur
 `retain_pcm=True` keeps the reference PCM as an inventoried evidence artifact.
 `retain_source=True` retains acquired media and prepared Opus. The effective
 boolean is frozen in the job request and acquisition/preparation records.
+A historical submitted snapshot with an omitted `retain_source` field keeps
+its false default; operator settings apply to unsubmitted requests.
 The bundle keeps supplied or downloaded info JSON when available, native worker
 JSONL and logs, worker requests, model/runtime identity snapshots, catalog and
 price evidence, map, plans and projections. Acquisition records source SHA-256,

@@ -16,6 +16,7 @@ from ai_transcribe.surface import ProvideRequest, submit
 from ai_transcribe.jobs import JobStore
 from test_evidence import writer
 from test_media_stages import FakeTools
+from test_provider_surface import context
 
 CONFIG = {"custodian": "mediahold", "root": "/srv/media/archive",
           "archive_id": "00000000-0000-0000-0000-000000000001"}
@@ -161,3 +162,38 @@ def test_retention_setting_and_explicit_override_freeze_in_job(tmp_path):
         settings.write_text('[custody]\nretain_source = false\n')
         assert submit(saved, store=store, operation_key="frozen").job_id == first.job_id
         assert store.job_status(submit(replace(request, retain_source=False), store=store).job_id).submission.request["retain_source"] is False
+
+
+def test_historical_snapshot_omitted_retention_stays_frozen_when_settings_change(tmp_path):
+    snapshot = ProvideRequest("/srv/media/source.webm", str(tmp_path / "bundle")).to_dict()
+    del snapshot["retain_source"]
+    with JobStore(tmp_path / "jobs") as store:
+        receipt = store.submit(snapshot, operation_key="historical")
+        settings = settings_path()
+        settings.parent.mkdir(parents=True)
+        settings.write_text('[custody]\nretain_source = true\n')
+        replay = submit(snapshot, store=store, operation_key="historical")
+        assert replay.job_id == receipt.job_id
+        assert store.job_status(replay.job_id).submission.request == snapshot
+        assert ProvideRequest.from_dict(snapshot).to_dict() == snapshot
+
+
+def test_running_historical_snapshot_records_false_retention_after_settings_change(context):
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.provider import run
+    from ai_transcribe.domain import Processing
+    from test_provider_surface import records as bundle_records
+
+    request, policy, store = context
+    snapshot = replace(request, engine="openai", model="gpt-transcribe").to_dict()
+    del snapshot["retain_source"]
+    receipt = store.submit(snapshot, operation_key="historical-run")
+    settings = settings_path()
+    settings.parent.mkdir(parents=True)
+    settings.write_text('[custody]\nretain_source = true\n')
+    result = run(receipt.job_id, store=store, policy=policy, runner=FakeTools(duration=1),
+                 http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
+    assert result.status.processing is Processing.SUCCEEDED
+    evidence = bundle_records(Path(request.bundle_dir))
+    assert next(r for r in evidence if r.kind == "acquisition").options["retain_source"] is False
+    assert next(r for r in evidence if r.kind == "preparation").options["retain_source"] is False

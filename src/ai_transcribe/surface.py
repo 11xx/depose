@@ -88,7 +88,11 @@ class ProvideRequest(Wire):
         from .cloud_turns import policy as text_policy
         value = super().to_dict()
         from .settings import read_settings
-        value["retain_source"] = self.retain_source if self.retain_source is not None else read_settings().get("custody", {}).get("retain_source", False)
+        if self.retain_source is None and self.policy_sources is not None:
+            del value["retain_source"]
+        else:
+            value["retain_source"] = (self.retain_source if self.retain_source is not None
+                                      else read_settings().get("custody", {}).get("retain_source", False))
         value["cloud_text"] = text_policy(self.cloud_text, frozen=self.cloud_text_frozen)
         value["cloud_text_frozen"] = True
         value["cloud_text_legacy"] = self.cloud_text_legacy or self.cloud_text_frozen and self.cloud_text is None
@@ -431,7 +435,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     try:
         if urlparse(request.source).scheme in ("http", "https"):
             acquired = acquire_url(request.source, writer, work_directory=work, runner=runner,
-                                   cookies_from_browser=request.cookies_from_browser, retain_source=request.retain_source)
+                                   cookies_from_browser=request.cookies_from_browser, retain_source=bool(request.retain_source))
         else:
             provenance = None
             if request.info_json:
@@ -439,7 +443,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 info = json_object(info_bytes, "info_json")
                 format_id = info.get("format_id")
                 provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
-            acquired = acquire_local(Path(request.source), writer, provenance=provenance, retain_source=request.retain_source, runner=runner)
+            acquired = acquire_local(Path(request.source), writer, provenance=provenance, retain_source=bool(request.retain_source), runner=runner)
         acquisition_record = EvidenceRecord.from_bytes(read_bytes(writer.directory / acquired.record.path))
         tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()
         acquisition_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
@@ -448,7 +452,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
              "format_id": acquired.format_id, "url": acquisition_record.options.get("url"),
              "supplier_asserted": bool(acquisition_record.data.get("provenance"))}))
         references.append(acquisition_ref)
-        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner, retain_pcm=request.retain_pcm, retain_audio=request.retain_source)
+        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner, retain_pcm=request.retain_pcm, retain_audio=bool(request.retain_source))
         segmentation = segment_audio(prepared, writer, segmenter=FixedSegmenter(request.region_seconds))
         planned = plan_chunks(prepared, segmentation, writer,
                               limits=EngineLimits(Producer("ai-transcribe.faster-whisper-worker", "1")))
