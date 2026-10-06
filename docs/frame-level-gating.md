@@ -32,9 +32,10 @@ Consecutive frames merge by decision class: trusted low, trusted high, or
 untrusted/vetoed. Cells carry sample bounds, half-open frame ranges and vocal
 minimum/maximum scores, so changing scores within a decision class does not
 grow the JSON. A `vocal_evidence_reference` names the detection record. Observe
-selects the full input with the same executable plan as off mode. Gate preserves
-fixed core boundaries and splits them at actual exclusions. Without exclusions,
-gate also reproduces the off-mode inputs and subdivisions; vocal scores affect
+selects the full input with the same executable plan as off mode. Gate uses
+contiguous selected spans at actual exclusions; capped subdivisions reserve
+at least 2 seconds per created core. Natural shorter selected spans remain
+intact. Without exclusions, gate reproduces the off-mode inputs and subdivisions; vocal scores affect
 selection evidence rather than chunk boundaries.
 Excluded regions retain their supplier labels and record
 the policy, candidate span before padding, half-open frame ranges, and native

@@ -763,8 +763,10 @@ sample count are retained in the plan options.
 selection map while retaining the attributed detector map by reference.
 `off` and absent regions use fixed segmentation. `observe` keeps the same fixed
 cores, inputs and capped subdivisions and attaches labels. Gate selection
-preserves fixed boundaries and splits cores only at actual excluded spans,
-retaining every short vocal island. Interior non-vocal gaps at most
+uses contiguous selected spans when audio is excluded, retaining every short
+vocal island. Capped subdivisions reserve at least 2 seconds per created core;
+shorter natural selected spans remain intact. Without exclusions, gate
+preserves the fixed plan exactly. Interior non-vocal gaps at most
 `bridge_seconds` stay selected. Longer runs qualify for exclusion only if they
 meet `min_skip_seconds` and every native AED frame has trusted speech and
 singing scores with `max(speech, singing) < vocal_threshold`.
