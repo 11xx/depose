@@ -216,7 +216,11 @@ A mixed pass retains each original inference and dispatch alongside continuation
 plans and the combined inference. Its pass and projection carry `chunk_routes`,
 including successful empty chunks. Markdown and segment JSONL exports attribute
 each utterance through its source window. CLI and usage reports enumerate the
-chunk routes and all suppliers used. Transport subdivision applies independently
+chunk routes and all suppliers used. `usage.json`, the summary and route
+reports retain `route_suppliers`, with each route's backend, requested model,
+reported models and reported providers. Missing reported identities stay empty.
+A multi-route pass marks its engine and model `mixed`; its backend is retained
+when shared by every route, otherwise it is `mixed`. Transport subdivision applies independently
 to remaining cores and its original parent relationships stay in referenced
 transport evidence. Text and overlap ownership follow the shared projection
 rules. Separate additional passes retain their own full audio and route policy.

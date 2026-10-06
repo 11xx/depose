@@ -242,3 +242,42 @@ def test_pacing_refusal_after_success_retains_safe_rate_limit_eligibility(contex
     assert calls == ([models[0]] * 3 + [models[1]] if after_429 else [models[0]])
     assert len(result.data["fallbacks"]) == (1 if after_429 else 0)
     assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("same_backend", [True, False])
+def test_mixed_pass_summary_and_usage_preserve_all_supplier_identities(context, monkeypatch, tmp_path, same_backend):
+    from ai_transcribe import catalog
+    from ai_transcribe.everyday import render
+    from test_provider_surface import summary
+    request, policy, store = context
+    first = "microsoft/mai-transcribe-2"
+    second = "mistralai/voxtral-mini-transcribe" if same_backend else "gpt-transcribe"
+    rows = tuple(next(c for c in catalog.cloud_candidates() if c.model == model) for model in (first, second))
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS, "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
+    calls = []
+    def transport(payload):
+        model = second if payload.backend == "openai" else json.loads(payload.body)["model"]
+        calls.append(model)
+        if model == first and len(calls) > 1:
+            return HTTPResponse(429, b'{"error":{}}')
+        label = "first" if model == first else "second"
+        return HTTPResponse(200, json.dumps({"text": "Example", "model": "example-model-" + label,
+            "provider": "example-provider-" + label, "usage": {"cost": .001}}).encode())
+    request = replace(request, prefer="cloud", fallback=False, cloud_retry={"retry_max_attempts": 1})
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    output = tmp_path / "exports"
+    output.mkdir()
+    render(Path(request.bundle_dir), output)
+    usage = json.loads((output / "usage.json").read_text())
+    inference = summary(Path(request.bundle_dir))["inference"]
+    backend = "openrouter" if same_backend else "mixed"
+    assert usage["backend"] == inference["backend"] == backend
+    assert usage["model"] == inference["model"] == inference["engine"] == "mixed"
+    suppliers = usage["route_suppliers"]
+    assert suppliers == inference["route_suppliers"] == usage["route_report"]["route_suppliers"]
+    assert [s["model"] for s in suppliers] == [first, second]
+    assert [s["route"] for s in suppliers] == usage["route_report"]["final_routes"]
+    assert [s["reported_models"] for s in suppliers] == [["example-model-first"], ["example-model-second"]]
+    assert [s["reported_providers"] for s in suppliers] == [["example-provider-first"], ["example-provider-second"]]
+    assert verify_bundle(Path(request.bundle_dir)) == ()

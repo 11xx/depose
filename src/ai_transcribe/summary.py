@@ -126,7 +126,7 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
                         derived_from_sha256=str(acquired.facts.content.sha256) if derived else None,
                         references=_references(prepared.retained_record, prepared.retained_audio,
                                                acquired.record, media_ref, acquired.facts.probe_output, retained_probe))
-    inference = {key: None for key in ("engine", "engine_version", "model", "model_repo", "model_revision",
+    inference = {key: None for key in ("engine", "engine_version", "backend", "model", "route_suppliers", "model_repo", "model_revision",
                  "model_manifest_digest", "model_acquisition", "device", "compute_type", "decoding", "language", "route_kind",
                  "fallback_reason", "estimated_cost_usd", "actual_cost_usd", "started_at", "finished_at")}
     if inference_ref:

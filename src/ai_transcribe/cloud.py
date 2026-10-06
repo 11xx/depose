@@ -35,6 +35,16 @@ def _response_headers(headers):
                 "retry-after", "x-generation-id", "x-request-id"}}
 
 
+def route_suppliers(requests, routes):
+    def observed(route, key):
+        return list(dict.fromkeys(r[key] for r in requests
+                                 if r.get("route") == route and isinstance(r.get(key), str) and r[key]))
+    return [{"route": route, "backend": route.split(":", 1)[0], "model": route.split(":", 1)[1],
+             "reported_models": observed(route, "reported_model"),
+             "reported_providers": observed(route, "reported_provider")}
+            for route in dict.fromkeys(routes) if route.startswith(("openai:", "openrouter:"))]
+
+
 @dataclass(frozen=True)
 class HTTPRequest:
     backend: str
@@ -532,7 +542,8 @@ class CloudEngine:
         native_ref = published(context.writer.add_bytes(b"".join(json_bytes(row) for row in rows),
             extension="jsonl", role="engine-output"), "engine-output")
         refs.append(native_ref)
-        data = {"engine": route.engine, "model": route.model, "route_kind": "cloud",
+        data = {"engine": route.engine, "backend": route.backend, "model": route.model, "route_kind": "cloud",
+                "route_suppliers": route_suppliers(requests, (route.id,)),
                 "fallback_reason": fallback_reason.code.value if fallback_reason else None,
                 "estimated_cost_usd": route.cost.estimated_usd,
                 "actual_cost_usd": context.budget.actual_cost_usd,
@@ -650,12 +661,22 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
     problems = result.problems or ((result.unavailable,) if result.unavailable else ())
     data = [inference_data(item) for _, item in history]
     first_data, last_data = data[0], data[-1]
+    requests = [req for item in data for req in item.get("requests", ())]
+    suppliers = route_suppliers(requests, chunk_routes.values())
+    backends = list(dict.fromkeys(s["backend"] for s in suppliers))
+    model = suppliers[0]["model"] if len(suppliers) == 1 else "mixed"
     evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-continuation", PRODUCER,
         {"routing_policy": context.policy.policy_sources}, Status(state), (*references, plan_ref),
         {**first_data, "chunk_routes": chunk_routes,
+         "engine": first_data["engine"] if len(suppliers) == 1 else "mixed",
+         "backend": backends[0] if len(backends) == 1 else "mixed",
+         "model": model, "requested_model": model, "route_suppliers": suppliers,
+         "reported_models": [r.get("reported_model") for r in requests],
+         "reported_providers": [r.get("reported_provider") for r in requests],
+         "provider_options": [r.get("provider_options") for r in requests],
          "route_inferences": [{"route": r.id, "inference": item.evidence.to_dict(), "status": item.status.value}
                               for r, item in history],
-         "requests": [req for item in data for req in item.get("requests", ())],
+         "requests": requests,
          "usage": [usage for item in data for usage in item.get("usage", ())],
          "finished_at": last_data.get("finished_at"), "actual_cost_usd": context.budget.actual_cost_usd,
          "committed_cost_usd": float(context.budget.committed_usd),

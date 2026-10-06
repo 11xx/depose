@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from . import _durability as disk
 from .auth import try_resolve_api_key
 from .convert import convert, descriptor_path
+from .cloud import route_suppliers
 from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Problem, Processing,
                      ProviderFailure, Recovery, Sha256, json_bytes)
 from .evidence import _artifact_path, _verify
@@ -211,6 +212,7 @@ def _route_report(records):
               for p in passes for chunk, route in p.get("chunk_routes", {}).items()]
     final = list(dict.fromkeys(route for p in passes for route in
                               (p["chunk_routes"].values() if p.get("chunk_routes") else (p["route"],))))
+    final = [route for route in tried if route in final] + [route for route in final if route not in tried]
     waits = [{"route": r["route"], "chunk": r["interval"]["id"], "attempt": r["attempt_number"],
               "seconds": r["wait_seconds"], "reason": r["wait_reason"],
               "state": r.get("wait_state", "completed"),
@@ -223,7 +225,7 @@ def _route_report(records):
               "elapsed_seconds": w.get("elapsed_seconds", w.get("wait_elapsed_seconds"))} for w in waits]
     reported = [r["provider_reported_cost_usd"] for r in requests if r.get("provider_reported_cost_usd") is not None]
     cost_basis = "provider-reported" if any(r.data.get("route_kind") == "cloud" for r in inferences) else "local"
-    return {"routes_tried": tried, "final_routes": final, "chunk_routes": chunks, "cost_basis": cost_basis,
+    return {"routes_tried": tried, "final_routes": final, "chunk_routes": chunks, "route_suppliers": route_suppliers(requests, final), "cost_basis": cost_basis,
             "retry_count": sum(r.get("retried", False) for r in requests),
             "wait_seconds": sum(w["seconds"] for w in waits), "waits": waits,
             "retry_wait_seconds": sum(w["seconds"] for w in waits if w["reason"] != "route-pacing"),
@@ -286,8 +288,14 @@ def render(bundle, directory):
     primary_pass = next(p for p in passes if p["projection_id"] == primary)
     inference = next((r for r in records if primary_pass["inference"]
                       and f"records/{r.id}.json" == primary_pass["inference"]["path"]), None)
-    usage = {"backend": primary_pass["route"].split(":", 1)[0] if primary_pass["route"] else None,
-             "model": inference.data.get("model") if inference else None,
+    suppliers = (inference.data.get("route_suppliers") or route_suppliers(inference.data.get("requests", ()),
+                 primary_pass.get("chunk_routes", {}).values() or (primary_pass["route"],))) if inference else []
+    backends = list(dict.fromkeys(s["backend"] for s in suppliers))
+    backend = "mixed" if len(backends) > 1 else backends[0] if backends else None
+    model = "mixed" if len(suppliers) > 1 else inference.data.get("model") if inference else None
+    usage = {"backend": backend or (primary_pass["route"].split(":", 1)[0] if primary_pass["route"] else None),
+             "route_suppliers": suppliers,
+             "model": model,
              "chunks": inference.data.get("usage", []) if inference else [],
              "total_cost": outcome.data.get("actual_cost_usd"), "job_id": str(manifest.job_id), "bundle_id": str(manifest.id),
              "estimated_cost_usd": outcome.data.get("estimated_cost_usd"),
