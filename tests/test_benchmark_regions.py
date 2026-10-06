@@ -245,9 +245,13 @@ def test_pure_control_reports_selected_core_tail_allowance_and_input_dispatch(tm
     assert verify_bundle(output / "synthetic/media") == ()
 
 
-def test_retained_control_audit_uses_evidence_and_never_overwrites_reports(tmp_path, owned):
+@pytest.mark.parametrize("compact_maps", [False, True])
+def test_retained_control_audit_uses_evidence_and_never_overwrites_reports(tmp_path, owned, monkeypatch, compact_maps):
     import hashlib
     import control_audit
+    if compact_maps:
+        from test_region_attribution import force_compact_maps
+        force_compact_maps(monkeypatch)
 
     paths, install = owned
     install()

@@ -537,15 +537,17 @@ Legacy converter versions retain their formats and verification behavior.
 Derived metadata uses the `ai-transcribe-json/1` envelope when large: canonical
 UTF-8 JSON compressed with DEFLATE and encoded as base64, with the decoded byte
 length and SHA-256. Readers bound expansion, reject trailing data, duplicate keys
-and non-finite values, and verify the digest. Speech maps, source-unit tables,
-layer selections and conversion byte mappings recover their full logical values.
+and non-finite values, and verify the digest. `read_map(path, read)` recovers
+full logical speech maps, including shared label regions; domain readers restore
+source-unit tables, layer selections and conversion byte mappings.
 Native provider and Phonotope artifacts remain verbatim.
 
 Segmentation records keep effective settings with `options_from: data.speech_map`;
 large map options have one authoritative copy. Selected maps reference their
 source map's label regions, active labels and disagreements through a digest-bound
 `label_regions_reference`. `read_map(path, read)` follows declared closure edges,
-checks identities and digests, and restores the full map for enrichment. Per-region
+checks identities and digests, and restores the full map for enrichment and
+benchmark readers. Detector options are inspected after map decoding. Per-region
 observations and detector states remain exact within the lossless map encoding.
 
 ## Transcription summary

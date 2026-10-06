@@ -515,8 +515,9 @@ def test_cohere_pass_is_optional_and_retains_text_on_alignment_failure(tmp_path,
     assert report["qualification_eligible"] is (not passes)
 
 
+@pytest.mark.parametrize("compact_maps", [False, True])
 @pytest.mark.parametrize("passes", [[], ["qwen3-align"]])
-def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(context, tmp_path, monkeypatch, passes):
+def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(context, tmp_path, monkeypatch, passes, compact_maps):
     from dataclasses import replace
     from ai_transcribe.cloud import HTTPResponse
     from ai_transcribe.provider import provide
@@ -525,13 +526,33 @@ def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(cont
     from test_media_stages import FakeTools
 
     request, policy, store = context
+    adapter = None
+    if compact_maps:
+        from test_region_attribution import force_compact_maps
+        from test_region_pass import register, FakeAdapter
+        from test_regions import vocal
+        force_compact_maps(monkeypatch)
+        register(policy, tmp_path)
+        adapter = FakeAdapter([vocal(61.25, singing=True)])
     install(policy, tmp_path)
     request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", retain_pcm=True,
-                      languages=("pt",), region_mode="off")
+                      languages=("pt",), region_mode="observe" if compact_maps else "off")
     provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
-            http_transport=lambda payload: HTTPResponse(200, b'{"text":" Example text "}'))
+            http_transport=lambda payload: HTTPResponse(200, b'{"text":" Example text "}'), region_adapter=adapter)
     source = Path(request.bundle_dir)
     before = tree(source)
+    if compact_maps:
+        import local_route
+        from ai_transcribe.attribution import read_map
+        from ai_transcribe.convert import read_projection
+        header, _ = read_projection(source)
+        expected = read_map(f"records/{header.segmentation_id}.json", lambda path: (source / path).read_bytes())
+        assert expected.options["label_regions"]
+        original_finish = local_route.finish_attempt
+        def finish(*args, **kwargs):
+            assert args[9].speech_map == expected
+            return original_finish(*args, **kwargs)
+        monkeypatch.setattr(local_route, "finish_attempt", finish)
     path, clip = manifest(tmp_path)
     clip["language"] = "pt-BR"
     manifest(tmp_path, [clip])

@@ -5,11 +5,12 @@ import hashlib
 import time
 from pathlib import Path
 
+from ai_transcribe.attribution import read_map
 from ai_transcribe.domain import (ChunkPlan, CostEstimate, EvidenceRecord, Processing, Reference,
-                                 ResultKind, SpeechMap, Status)
+                                 ResultKind, Status)
 from ai_transcribe.engines import EngineContext
 from ai_transcribe.enrich import _copy_source, _native, _prepared, _selected
-from ai_transcribe.everyday import _records
+from ai_transcribe.everyday import _artifact_bytes, _records
 from ai_transcribe.evidence import EvidenceWriter, _projection
 from ai_transcribe.local.composition import TransformerEngine, stage_route
 from ai_transcribe.passes import align, partial_windows, pass_record
@@ -185,7 +186,8 @@ def run_retained(clip, variant, source, stages, reference, source_plan, director
     header, _ = _projection((source / artifact.path).read_bytes())
     plan = PlannedAudio(ChunkPlan.from_dict(next(r.data["plan"] for r in records if r.id == header.plan_id)),
                         Reference(f"records/{header.plan_id}.json"))
-    segmentation = SegmentedAudio(SpeechMap.from_dict(next(r.data["speech_map"] for r in records if r.id == header.segmentation_id)),
+    segmentation = SegmentedAudio(read_map(f"records/{header.segmentation_id}.json",
+                                          lambda path: _artifact_bytes(source, manifest, path)),
                                   Reference(f"records/{header.segmentation_id}.json"), plan.plan.reference_sha256)
     inference = next(r for r in records if r.kind == "inference" and Reference(f"records/{r.id}.json") in header.references)
     if inference.data.get("engine") not in ("openai", "openrouter"):

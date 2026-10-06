@@ -133,3 +133,9 @@ def test_retained_version_five_conversion_verifies(tmp_path, format, name):
     assert verify_conversion(directory, output) == ()
     if format == "md":
         assert output.read_text().count("*(lyrics)*") == 2
+
+
+
+def force_compact_maps(monkeypatch):
+    original = SpeechMap.to_dict
+    monkeypatch.setattr(SpeechMap, "to_dict", lambda value: pack(unpack(original(value)), threshold=1))

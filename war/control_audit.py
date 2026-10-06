@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from ai_transcribe.domain import ChunkPlan, EvidenceManifest, EvidenceRecord, Selection, SpeechMap, ProviderFailure
+from ai_transcribe.attribution import read_map
+from ai_transcribe.domain import ChunkPlan, EvidenceManifest, EvidenceRecord, Selection, ProviderFailure
 from ai_transcribe.evidence import verify_bundle, _projection
 from ai_transcribe.everyday import _artifact_bytes
 from ai_transcribe.region_policy import RegionPolicy
@@ -34,13 +35,13 @@ def selection_metrics(report, directory):
     pass_record = record(region_pass["record"]["path"])
     candidates = [record(output["path"]) for output in pass_record.data["outputs"]
                   if output["path"] in inventory and inventory[output["path"]].role == "segmentation"]
-    detected_record, = [r for r in candidates if r.data["speech_map"]["options"].get("vocal_evidence")]
-    detected_map = SpeechMap.from_dict(detected_record.data["speech_map"])
+    maps = [(r, read_map(f"records/{r.id}.json", lambda path: _artifact_bytes(directory, manifest, path)))
+            for r in candidates]
+    (detected_record, detected_map), = [(r, m) for r, m in maps if m.options.get("vocal_evidence")]
     plan_path = report.get("plan_record", {"path": f"records/{report['plan_id']}.json"})["path"]
     plan = ChunkPlan.from_dict(record(plan_path).data["plan"])
     selection_path = f"records/{plan.segmentation_id}.json"
-    selection_record = record(selection_path)
-    selection = SpeechMap.from_dict(selection_record.data["speech_map"])
+    selection = read_map(selection_path, lambda path: _artifact_bytes(directory, manifest, path))
     if (selection.id != plan.segmentation_id or selection.duration != plan.samples / plan.sample_rate
             or detected_map.duration != selection.duration
             or detected_record.data["reference_pcm"]["sha256"] != str(plan.reference_sha256)):
