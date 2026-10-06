@@ -358,7 +358,8 @@ fallback. Observed transitions and their referenced cost estimates are retained
 in both the job and bundle. Costs and price age are configurable per request;
 unverifiable or excessive cloud estimates produce the corresponding typed
 refusal. Cloud requests follow the resolver's candidate order. Credential refusals,
-connection setup failures and HTTP 401, 403, 404, 429, 500, 502, 503 or 504 before
+connection setup failures and HTTP 401, 403, 404, 429, 500, 502, 503, 504 or
+OpenRouter edge status 520–524 before
 any successful chunk can activate another eligible route. Those failures carry
 `credential-unavailable` or `cloud-unavailable`. A media rejection,
 successful-empty response, partial inference or indeterminate dispatch stops
@@ -368,7 +369,10 @@ confirmed connection setup failure permits network fallback. Explicit
 cloud selection executes only that route, subject to the same cost policy.
 Actual cost stays null when a potentially billed dispatched request reports
 none. Every dispatched transient failure retains its estimate; retry eligibility
-records a billing assumption rather than establishing a zero charge.
+records a billing assumption rather than establishing a zero charge. Complete
+OpenRouter edge errors without output or reported charges remain unverified but
+permit bounded retries and continuation of remaining chunks; their estimates
+stay counted without evidence of a refund.
 Reserved-but-unconfirmed spend is reported separately from provider charges.
 [Cloud resilience](cloud-resilience.md) defines retry eligibility and waits.
 

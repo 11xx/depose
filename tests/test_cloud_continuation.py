@@ -19,7 +19,8 @@ def request_options(request, **retry):
         cloud_retry={"retry_rate_limit_max_attempts": 3, "pacing_max_interval_seconds": 0, **retry})
 
 
-def test_remaining_chunks_change_route_with_exported_attribution(context, monkeypatch, mocked_wait, tmp_path, capsys):
+@pytest.mark.parametrize("status", [429, 520, 521, 522, 523, 524])
+def test_remaining_chunks_change_route_with_exported_attribution(context, monkeypatch, mocked_wait, tmp_path, capsys, status):
     from ai_transcribe.everyday import _cost, _route_report
     from ai_transcribe.convert import convert
     request, policy, store = context
@@ -29,7 +30,7 @@ def test_remaining_chunks_change_route_with_exported_attribution(context, monkey
         model = json.loads(payload.body)["model"]
         calls.append(model)
         if model == models[0] and len(calls) > 1:
-            return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
+            return HTTPResponse(status, b'<html>Edge failure</html>' if status >= 520 else b'{"error":{}}', headers={"retry-after": "1"})
         return HTTPResponse(200, json.dumps({"text": "First" if model == models[0] else "Remaining", "cost": .001}).encode())
     request = request_options(request)
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
@@ -55,7 +56,7 @@ def test_remaining_chunks_change_route_with_exported_attribution(context, monkey
     report = _route_report(retained)
     assert report["final_routes"] == [f"openrouter:{m}" for m in models]
     assert report["retry_count"] == 2 and len(report["chunk_routes"]) == 3
-    assert report["unbilled_error_count"] == 3
+    assert report["unbilled_error_count"] == (0 if status >= 520 else 3)
     _cost(retained, reused=False)
     assert f"chunk-2: openrouter:{models[1]}" in capsys.readouterr().err
     assert verify_bundle(directory) == ()

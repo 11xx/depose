@@ -50,12 +50,17 @@ attempt disables retries, including the larger rate-limit budget.
 `--cloud-pacing-wait-seconds-per-chunk` sets the pacing allowance per planned
 transport chunk (zero to sixty seconds).
 
-HTTP 429, 500, 502, 503 and 504 are transient. A complete OpenRouter error
-response without transcript output or reported charges is eligible under a
-recorded failed-request billing assumption. A 429 or 5xx response must parse to an
-object containing an `error` object; empty bodies and proxy HTML are `unverified`
-and are not retried. A confirmed connection setup
-failure (`ConnectError` or `ConnectTimeout`) is eligible for either backend.
+HTTP 429, 500, 502, 503, 504 and Cloudflare edge statuses 520–524 are transient.
+A complete OpenRouter error response without transcript output or reported charges is eligible under a
+recorded failed-request billing assumption. A 429 or ordinary 5xx response must
+parse to an object containing an `error` object; empty bodies and proxy HTML are `unverified`
+and are not retried. OpenRouter edge statuses 520–524 remain `unverified`,
+including JSON errors and proxy HTML, but permit bounded retries when the response
+is complete and contains neither transcript output nor reported charges. Each
+dispatched edge attempt is counted at its estimate; no refund or zero charge is
+established without billing evidence. The cost ceiling caps the accumulated
+reservations. Edge failures use the ordinary attempt and wait bounds. A confirmed
+connection setup failure (`ConnectError` or `ConnectTimeout`) is eligible for either backend.
 HTTP 400, 401, 403 and 404 are never retried. Direct OpenAI error responses
 have no failed-transcription billing guarantee established by this adapter,
 so they are not retried.
@@ -186,7 +191,7 @@ explicit model stays on its selected route; disabling local fallback still
 allows other cloud candidates in a preset. Eligibility and runtime price
 checks both govern dispatch.
 
-An eligible exhausted 429 after completed chunks can continue the remaining
+An eligible exhausted 429 or OpenRouter edge status 520–524 after completed chunks can continue the remaining
 cores on the next eligible cloud route in the resolved order. The default
 `rate_limit_chunk_fallback = true` favours completion for automatic cloud
 routing: completed chunks are retained, never resent, and the continuation's
@@ -197,7 +202,8 @@ and frozen with the job's retry policy. An explicit model has no alternate
 route. The continuation uses only cloud candidates with the same resolved
 region policy, preserving the pass's selected audio; it never crosses to local.
 
-Only a complete 429 classified `documented-unbilled` permits continuation.
+A complete 429 classified `documented-unbilled` or OpenRouter edge status
+520–524 classified `unverified` permits continuation.
 Exhaustion includes attempt and wait bounds and an over-cap `Retry-After`.
 A paced retry refused before dispatch preserves eligibility from the immediately
 preceding safe 429. A pacing refusal after a successful response can continue when the route's
@@ -208,9 +214,9 @@ a complete, documented-unbilled 429 can establish eligibility for the replacemen
 Pacing refusals
 learned only from successful-response capacity headers do not permit rate-limit
 continuation.
-Reported charges, output-bearing errors, unverified bodies, ambiguous delivery,
-cancellation and other HTTP failures stop with a partial transcript. A
-continuation that fails on another eligible 429 may advance again; other failures
+Reported charges, output-bearing errors, unverified bodies outside edge statuses,
+ambiguous delivery, cancellation and other HTTP failures stop with a partial transcript. A
+continuation that fails on another eligible 429 or edge status may advance again; other failures
 on that route stop. The billing label records an assumption, and every failed
 attempt's reservation remains counted. Completed chunks can differ in supplier
 and output style; users requiring a single route can disable continuation.

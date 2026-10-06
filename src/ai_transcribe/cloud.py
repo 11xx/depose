@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 import httpx
 
 from . import catalog
-from .cloud_retry import TRANSIENT, attempt_limit, billing, wait as retry_wait
+from .cloud_retry import TRANSIENT, attempt_limit, billing, edge_retryable, wait as retry_wait
 from .cloud_pacing import PACER
 from .cloud_turns import assemble, policy as text_policy, speaker_label
 from .cloud_text import WordAssignmentError, assign_words, text_key, text_segments
@@ -412,13 +412,14 @@ class CloudEngine:
                         with pace.lock:
                             if pace.interval > 0 and pace.headers == request_data["response_headers"]:
                                 pace.rate_limit_eligible = True
-                    retryable = response.status in TRANSIENT and treatment == "documented-unbilled"
+                    retryable = (response.status in TRANSIENT and treatment == "documented-unbilled"
+                                 or edge_retryable(response.status, treatment, route.backend))
                     if route.backend == "openrouter":
                         request_data["timing"] = {**observation(candidate, raw or {}, reason=f"http-{response.status}").to_dict(),
                                                   "provider_options": request_data["provider_options"]}
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
-                    if response.status in (401, 403, 404, 429, 500, 502, 503, 504) and treatment not in (
+                    if (response.status in (401, 403, 404) or response.status in TRANSIENT) and treatment not in (
                             "reported-charge", "output-present", "indeterminate") and not any(
                             row.get("status") == "complete" for row in rows):
                         code = ErrorCode.CREDENTIAL_UNAVAILABLE if response.status in (401, 403) else ErrorCode.CLOUD_UNAVAILABLE
@@ -618,11 +619,13 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
         return EvidenceRecord.from_bytes((context.writer.directory / current.evidence.path).read_bytes()).data
 
     def exhausted(current):
-        requests = inference_data(current).get("requests", ())
+        data = inference_data(current)
+        requests = data.get("requests", ())
         last = requests[-1] if requests else {}
         dispatched = requests[-2] if last.get("pacing_refusal") and len(requests) > 1 else last
         eligible_pacing = last.get("pacing_refusal") and last.get("pacing", {}).get("rate_limit_eligible", False)
-        eligible_dispatch = dispatched.get("http_status") == 429 and dispatched.get("billing") == "documented-unbilled"
+        eligible_dispatch = (dispatched.get("http_status") == 429 and dispatched.get("billing") == "documented-unbilled"
+                             or edge_retryable(dispatched.get("http_status"), dispatched.get("billing"), data.get("backend")))
         return (current.status in (Processing.FAILED, Processing.UNAVAILABLE)
                 and (eligible_dispatch or eligible_pacing) and not last.get("retry_scheduled"))
 

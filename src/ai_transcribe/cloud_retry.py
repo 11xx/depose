@@ -13,7 +13,8 @@ DEFAULTS = {"retry_max_attempts": 3, "retry_max_wait_seconds": 30.0,
             "retry_job_max_wait_seconds": 60.0, "retry_rate_limit_max_attempts": 8,
             "pacing_max_interval_seconds": 10.0, "pacing_wait_seconds_per_chunk": 10.0,
             "rate_limit_chunk_fallback": True}
-TRANSIENT = {429, 500, 502, 503, 504}
+EDGE_TRANSIENT = {520, 521, 522, 523, 524}
+TRANSIENT = {429, 500, 502, 503, 504} | EDGE_TRANSIENT
 
 
 def policy(value=None, *, frozen=False):
@@ -58,6 +59,10 @@ def attempt_limit(status, headers, options):
     return options["retry_max_attempts"]
 
 
+def edge_retryable(status, treatment, backend):
+    return backend == "openrouter" and status in EDGE_TRANSIENT and treatment == "unverified"
+
+
 def billing(response, raw, backend):
     """Record the failed-request assumption without establishing a zero charge."""
     if response.truncated or response.interrupted:
@@ -72,6 +77,8 @@ def billing(response, raw, backend):
         return "reported-charge"
     if any(raw.get(key) for key in ("text", "segments", "words", "choices")):
         return "output-present"
+    if response.status in EDGE_TRANSIENT:
+        return "unverified"
     if response.status in TRANSIENT and not isinstance(raw.get("error"), dict):
         return "unverified"
     return "documented-unbilled" if backend == "openrouter" and response.status in TRANSIENT else "unverified"

@@ -262,7 +262,7 @@ def test_retry_after_above_cap_advances_to_next_cloud_without_sleep(context, mon
     assert data["wait_reason"] == "retry-after-exceeds-cap" and not data["retry_scheduled"]
 
 
-@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504, 520, 521, 522, 523, 524])
 def test_transient_attempt_reservations_stop_retries_at_ceiling(context, mocked_wait, status):
     request, policy, store = context
     calls = []
@@ -280,7 +280,7 @@ def test_transient_attempt_reservations_stop_retries_at_ceiling(context, mocked_
     assert outcome["estimated_cost_usd"] <= .004
     latest = max((r.data for r in records(directory) if r.kind == "cloud-request"), key=lambda r: r["attempt_number"])
     assert latest["wait_reason"] == "cost-ceiling-exceeded" and not latest["retry_scheduled"]
-    assert latest["billing"] == "documented-unbilled"
+    assert latest["billing"] == ("unverified" if status >= 520 else "documented-unbilled")
     assert verify_bundle(directory) == ()
 
 
@@ -393,3 +393,64 @@ def test_older_stored_submission_uses_frozen_builtin_defaults(context, monkeypat
     assert data["retry_policy"]["retry_rate_limit_max_attempts"] == 8
     assert data["retry_policy"]["pacing_wait_seconds_per_chunk"] == 10
     assert store.job_status(receipt.job_id).submission.request == retained
+
+
+@pytest.mark.parametrize("status", [520, 521, 522, 523, 524])
+@pytest.mark.parametrize("body", [b"<html>Edge failure</html>", b'{"error":{}}', b"", b"{}"])
+def test_edge_errors_retry_with_unverified_reserved_billing(context, mocked_wait, status, body):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(status, body, headers={"retry-after": "1"}) if len(calls) == 1 else HTTPResponse(
+            200, b'{"text":"Example","cost":0.001}')
+    result = provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED and len(calls) == 2
+    assert mocked_wait == [1]
+    directory = Path(request.bundle_dir)
+    failure = next(r.data for r in records(directory) if r.kind == "cloud-request" and r.data["http_status"] == status)
+    assert failure["billing"] == "unverified" and failure["retry_scheduled"]
+    outcome = next(r.data for r in records(directory) if r.kind == "provider-outcome")
+    assert outcome["actual_cost_usd"] is None
+    assert outcome["reserved_unconfirmed_cost_usd"] == pytest.approx(failure["estimated_cost_usd"])
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("options,expected,reason", [({}, 3, "attempt-limit"),
+    ({"retry_max_attempts": 1}, 1, "attempt-limit"), ({"retry_max_wait_seconds": 0}, 1, "total-wait-limit"),
+    ({"retry_job_max_wait_seconds": 0}, 1, "job-wait-limit")])
+def test_edge_retries_obey_attempt_and_wait_bounds(context, mocked_wait, options, expected, reason):
+    request, policy, store = context
+    result = provide(cloud(request, cloud_retry=options), store=store, policy=policy, runner=FakeTools(duration=1),
+        http_transport=lambda _: HTTPResponse(520, b"<html>Edge failure</html>", headers={"retry-after": "1"}))
+    assert result.status.processing is Processing.UNAVAILABLE
+    attempts = sorted((r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request"),
+                      key=lambda r: r["attempt_number"])
+    assert len(attempts) == expected and attempts[-1]["wait_reason"] == reason
+    assert sum(mocked_wait) == expected - 1
+
+
+@pytest.mark.parametrize("response", [HTTPResponse(520, b'{"cost":0.003,"error":{}}'),
+    HTTPResponse(521, b'{"text":"Partial","error":{}}'), HTTPResponse(522, b"edge", truncated=True),
+    HTTPResponse(523, b"edge", interrupted=True)])
+def test_potentially_billed_or_incomplete_edge_error_never_retries(context, mocked_wait, response):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return response
+    result = provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.FAILED and len(calls) == 1
+    assert not mocked_wait
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_direct_openai_edge_status_remains_unverified_without_retry(context, mocked_wait):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(520, b"<html>Edge failure</html>")
+    provide(replace(request, engine="openai", model="gpt-transcribe"), store=store, policy=policy,
+            runner=FakeTools(duration=1), http_transport=transport)
+    assert len(calls) == 1 and not mocked_wait
