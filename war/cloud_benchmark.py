@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import time
+from datetime import datetime, timezone
 import uuid
 from contextlib import contextmanager
 from decimal import Decimal
@@ -12,11 +13,11 @@ from decimal import Decimal
 import httpx
 
 from ai_transcribe import catalog
-from ai_transcribe.cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, TransportUnavailable, _reported_cost
+from ai_transcribe.cloud import _response_headers, HTTPTransport, OpenAIEngine, OpenRouterEngine, TransportUnavailable, _reported_cost
 from ai_transcribe.cloud_timing import normalize, observation
 from ai_transcribe.domain import (EngineLimits, ErrorCode, EvidenceRecord, IdKind, OpaqueId, PlanInterval,
                                  Problem, Processing, Producer, ProviderFailure, ResultKind, Selection, Status)
-from ai_transcribe.engines import EngineContext, EngineResult
+from ai_transcribe.engines import CloudBudget, EngineContext, EngineResult
 from ai_transcribe.jobs import AttemptOutcome, JobStore
 from ai_transcribe.passes import align, partial_windows, pass_record
 from ai_transcribe.provider import ProviderPolicy, ProviderQuery, RouteObservation
@@ -117,7 +118,8 @@ class SpendRun:
         finally:
             os.close(descriptor)
 
-    def arm_transport(self, clip, variant, plan, store, parent):
+    def arm_transport(self, clip, variant, plan, store, parent, *, job_started_monotonic=None):
+        job_started_monotonic = time.monotonic() if job_started_monotonic is None else job_started_monotonic
         rate = catalog_rate(variant["route"])
         reserved = sum((Decimal(str(c.input_end - c.input_start)) * rate for c in plan.plan.chunks), Decimal(0))
         other = self.remaining - self.reservations[reservation_key(clip, variant)]
@@ -138,6 +140,8 @@ class SpendRun:
                     self.stopped = True
                     raise TransportUnavailable("benchmark budget exhausted")
                 started = time.perf_counter()
+                dispatch_offset = max(0.0, time.monotonic() - job_started_monotonic)
+                dispatched_at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
                 response, raw, error = None, {}, None
                 try:
                     response = self.transport(request)
@@ -158,6 +162,8 @@ class SpendRun:
                             "attempt_id": str(attempt.id), "audio_seconds": seconds,
                             "provider_reported_cost_usd": _reported_cost(raw), "estimate_usd": float(estimate),
                             "wall_seconds": time.perf_counter() - started,
+                            "dispatch_job_offset_seconds": dispatch_offset, "dispatched_at_utc": dispatched_at,
+                            "response_headers": _response_headers(response.headers) if response else {},
                             "http_status": response.status if response else None,
                             "retry_after": retry_after(response), "error": error,
                             "reported_model": raw.get("model") if isinstance(raw.get("model"), str) else None,
@@ -264,9 +270,11 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
 
         def execute(parent):
             nonlocal result, requests
-            transport, requests, finish = spend.arm_transport(clip, variant, plan, store, parent)
+            budget = CloudBudget()
+            transport, requests, finish = spend.arm_transport(clip, variant, plan, store, parent,
+                job_started_monotonic=budget.started_monotonic)
             context = EngineContext(policy, store, parent, None, writer, directory, plan, reference,
-                route_ref, route_ref, runner, languages=(LANGUAGES[clip["language"]],))
+                route_ref, route_ref, runner, budget=budget, languages=(LANGUAGES[clip["language"]],))
             try:
                 engine = (OpenAIEngine if route.backend == "openai" else OpenRouterEngine)(transport)
                 try:

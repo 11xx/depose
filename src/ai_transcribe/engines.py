@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+import time
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -20,6 +21,7 @@ class CloudBudget:
     committed_usd: Decimal = Decimal(0)
     unconfirmed_usd: Decimal = Decimal(0)
     retry_wait_seconds: float = 0.0
+    started_monotonic: float = field(default_factory=lambda: time.monotonic())
     reported_costs: list[float | None] = field(default_factory=list)
     references: list[Reference] = field(default_factory=list)
 

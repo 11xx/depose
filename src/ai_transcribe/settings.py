@@ -9,7 +9,8 @@ from pathlib import Path
 
 DEFAULTS = {"prefer": "local", "fallback": True, "max_cost_usd": 0.20, "gpu_memory_margin_mb": 512}
 SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd", "retry_max_attempts", "retry_max_wait_seconds",
-                      "retry_wait_cap_seconds", "retry_base_seconds", "retry_job_max_wait_seconds"),
+                      "retry_wait_cap_seconds", "retry_base_seconds", "retry_job_max_wait_seconds",
+                      "retry_rate_limit_max_attempts", "pacing_max_interval_seconds"),
             "local": ("gpu_memory_margin_mb",)}
 
 
@@ -23,9 +24,11 @@ def validate(key, value):
         "fallback": lambda: type(value) is bool,
         "max_cost_usd": lambda: type(value) in (int, float) and math.isfinite(value) and value >= 0,
         "retry_job_max_wait_seconds": lambda: type(value) in (int, float) and 0 <= value <= 3600 and math.isfinite(value),
+        **{name: lambda: type(value) is int and 1 <= value <= 20
+           for name in ("retry_rate_limit_max_attempts",)},
         "retry_max_attempts": lambda: type(value) is int and 1 <= value <= 10,
         **{name: lambda: type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 60
-           for name in ("retry_max_wait_seconds", "retry_wait_cap_seconds", "retry_base_seconds")},
+           for name in ("retry_max_wait_seconds", "retry_wait_cap_seconds", "retry_base_seconds", "pacing_max_interval_seconds")},
         "gpu_memory_margin_mb": lambda: type(value) is int and value >= 0,
     }[key]()
     if not valid:
@@ -114,6 +117,8 @@ def add_policy_arguments(parser):
 
 
 def add_retry_arguments(parser):
+    parser.add_argument("--cloud-retry-rate-limit-max-attempts", type=int, help="Maximum attempts for 429 with a short positive Retry-After (1–20)")
+    parser.add_argument("--cloud-pacing-max-interval-seconds", type=float, help="Maximum learned route spacing and individual pacing wait; zero disables pacing")
     parser.add_argument("--cloud-retry-job-max-wait-seconds", type=float, help="Maximum total retry wait across all cloud routes and chunks")
     parser.add_argument("--cloud-retry-max-attempts", type=int, help="Maximum attempts per chunk (1–10)")
     parser.add_argument("--cloud-retry-max-wait-seconds", type=float, help="Maximum total retry wait per chunk")

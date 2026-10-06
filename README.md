@@ -70,6 +70,8 @@ retry_max_wait_seconds = 30.0
 retry_wait_cap_seconds = 10.0
 retry_base_seconds = 1.0
 retry_job_max_wait_seconds = 60.0
+retry_rate_limit_max_attempts = 8
+pacing_max_interval_seconds = 10.0
 [local]
 gpu_memory_margin_mb = 512
 ```

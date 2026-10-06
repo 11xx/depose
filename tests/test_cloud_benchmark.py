@@ -66,6 +66,9 @@ def test_cloud_uses_production_payload_adapter_and_retained_projection(tmp_path,
     assert report["cloud"]["reported_usd_per_audio_minute"] == pytest.approx(.001 / 61.25 * 60)
     assert report["asr_seconds_dispatched"] == 61.25
     ledger, = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    from datetime import datetime
+    assert ledger["dispatch_job_offset_seconds"] >= 0
+    assert datetime.fromisoformat(ledger["dispatched_at_utc"]).utcoffset().total_seconds() == 0
     assert ledger["recording_id"] == "synthetic" and ledger["run_id"]
     assert ledger["estimate_usd"] > 0 and ledger["audio_seconds"] == 61.25
     assert verify_bundle(tmp_path / "results/synthetic/media") == ()

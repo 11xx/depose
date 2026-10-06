@@ -485,7 +485,8 @@ def test_everyday_reports_retries_fallback_exact_cost_and_reuse(context, tmp_pat
     def execute(args):
         return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     monkeypatch.setattr(cli, "run_everyday", execute)
-    argv = [request.source, "--output-dir", str(tmp_path / "output"), "--prefer", "cloud", "--no-fallback"]
+    argv = [request.source, "--output-dir", str(tmp_path / "output"), "--prefer", "cloud", "--no-fallback",
+            "--cloud-retry-rate-limit-max-attempts", "3", "--cloud-pacing-max-interval-seconds", "0"]
     assert cli.main(argv) == 0
     path, stderr = transcript(capsys)
     assert calls == [models[0]] * 3 + [models[1]]

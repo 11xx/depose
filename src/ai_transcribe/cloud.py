@@ -6,11 +6,13 @@ import math
 import time
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from datetime import datetime, timezone
 
 import httpx
 
 from . import catalog
-from .cloud_retry import TRANSIENT, billing, wait as retry_wait
+from .cloud_retry import TRANSIENT, attempt_limit, billing, wait as retry_wait
+from .cloud_pacing import PACER
 from .cloud_timing import normalize, observation, provider_options, structured_request
 from .auth import AuthError, resolve_api_key
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
@@ -217,6 +219,53 @@ class CloudEngine:
         self.transport = transport
         self.sleep = sleep or time.sleep
 
+    def paced_transport(self, route, request, context, request_data, refs):
+        options = context.policy.cloud_retry
+        pace = PACER.route(route.id)
+        with pace.lock:
+            delay = pace.delay(time.monotonic(), options["pacing_max_interval_seconds"])
+            request_data["pacing"] = {"interval_seconds": min(pace.interval, options["pacing_max_interval_seconds"]),
+                                      "learned_headers": pace.headers, "wait_seconds": delay}
+            if delay > options["pacing_max_interval_seconds"]:
+                raise TransportUnavailable("pacing-wait-exceeds-cap")
+            if context.budget.retry_wait_seconds + delay > options.get("retry_job_max_wait_seconds", 60.0):
+                raise TransportUnavailable("job-wait-limit")
+            if delay > 0:
+                data = {"route": route.id, "interval": request_data["interval"],
+                        "attempt_number": request_data["attempt_number"], "wait_seconds": delay,
+                        "wait_reason": "route-pacing", "wait_state": "scheduled"}
+                scheduled = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-pacing-wait",
+                    PRODUCER, options, Status(Processing.NOT_RUN), (), data))
+                refs.append(scheduled)
+                context.budget.retry_wait_seconds += delay
+                started = time.monotonic()
+                state = Processing.SUCCEEDED
+                try:
+                    self.sleep(delay)
+                    data = {**data, "wait_state": "completed"}
+                except KeyboardInterrupt:
+                    state = Processing.CANCELLED
+                    data = {**data, "wait_state": "cancelled"}
+                    raise
+                finally:
+                    data = {**data, "wait_elapsed_seconds": max(0.0, time.monotonic() - started)}
+                    request_data["pacing_wait"] = data
+                    refs.append(record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-pacing-wait",
+                        PRODUCER, options, Status(state), (scheduled,), data)))
+            dispatched = time.monotonic()
+            pace.last_dispatch = dispatched
+            request_data.update(dispatch_job_offset_seconds=max(0.0, dispatched - context.budget.started_monotonic),
+                                dispatched_at_utc=datetime.fromtimestamp(time.time(), timezone.utc).isoformat())
+            context.budget.commit(request_data["estimated_cost_usd"])
+            try:
+                response = self.transport(request)
+            except (TransportUnavailable, httpx.ConnectError, httpx.ConnectTimeout):
+                context.budget.refund(request_data["estimated_cost_usd"])
+                raise
+            pace.observe(response.status, _response_headers(response.headers), options,
+                         monotonic=time.monotonic(), wall=time.time())
+            return response
+
     def request(self, route, audio, extension, context):
         raise NotImplementedError
 
@@ -277,24 +326,30 @@ class CloudEngine:
 
             def execute(attempt):
                 nonlocal raw, response_ref, unavailable, sent, retryable
-                sent = True
-                context.budget.commit(request_estimate)
+                sent = False
                 try:
-                    response = self.transport(request)
+                    response = self.paced_transport(route, request, context, request_data, refs)
+                    sent = True
                     request_data["response_headers"] = _response_headers(response.headers)
-                except TransportUnavailable:
+                except TransportUnavailable as exc:
                     sent = False
-                    context.budget.refund(request_estimate)
+                    if str(exc) in ("pacing-wait-exceeds-cap", "job-wait-limit"):
+                        request_data.update(billing="not-dispatched", pacing_refusal=str(exc))
+                        return refuse(Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud pacing wait cannot fit",
+                            arguments={"route": route.id, "reason": str(exc)}))
                     return refuse(Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, "Cloud credentials are unavailable",
                         arguments={"route": route.id}, remaining_capabilities=(route.id,)))
                 except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                     sent = False
                     retryable = True
                     request_data.update(failure_type=type(exc).__name__, billing="not-dispatched")
-                    context.budget.refund(request_estimate)
                     return refuse(Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud connection is unavailable",
                         arguments={"route": route.id, "failure_type": type(exc).__name__}))
+                except KeyboardInterrupt:
+                    sent = request_data["dispatched_at_utc"] is not None
+                    raise
                 except httpx.TransportError as exc:
+                    sent = True
                     request_data.update(failure_type=type(exc).__name__, billing="indeterminate")
                     raise
                 truncated = response.truncated or len(response.body) > RESPONSE_MAX_BYTES
@@ -355,11 +410,11 @@ class CloudEngine:
                 "sample_end": round(chunk.input_end * planned.plan.sample_rate)})
             base_request_data = dict(request_data)
             waited = 0.0
-            for number in range(1, options["retry_max_attempts"] + 1):
+            for number in range(1, max(options["retry_max_attempts"], options["retry_rate_limit_max_attempts"]) + 1):
                 raw, response_ref, child, sent, retryable = None, None, None, False, False
                 attempt_problems = ()
                 request_data = {**base_request_data, "route": route.id, "attempt_number": number,
-                                "retry_policy": options}
+                                "retry_policy": options, "dispatch_job_offset_seconds": None, "dispatched_at_utc": None}
                 try:
                     child = context.store.dispatch(context.attempt.job_id, route=route.id,
                         request={**request.snapshot(), "attempt_number": number, "plan_id": str(planned.plan.id), "chunk": chunk.to_dict()},
@@ -394,8 +449,10 @@ class CloudEngine:
                 chosen_wait, wait_reason = 0.0, ("success" if status is Processing.SUCCEEDED else
                     "billing-" + request_data["billing"] if "billing" in request_data and not retryable else
                     "nontransient")
+                limit = attempt_limit(request_data.get("http_status"), request_data.get("response_headers", {}), options)
+                request_data["attempt_limit"] = limit
                 if retryable and status not in (Processing.SUCCEEDED, Processing.CANCELLED):
-                    if number >= options["retry_max_attempts"]:
+                    if number >= limit:
                         wait_reason = "attempt-limit"
                     elif context.budget.exceeds(request_estimate, context.policy.max_cost_usd):
                         wait_reason = "cost-ceiling-exceeded"
@@ -409,11 +466,11 @@ class CloudEngine:
                     else:
                         chosen_wait, wait_reason = retry_wait(request_data.get("response_headers", {}), number, options)
                         if wait_reason != "retry-after-exceeds-cap" and (
-                                context.budget.retry_wait_seconds + chosen_wait > options["retry_job_max_wait_seconds"]):
+                                context.budget.retry_wait_seconds + chosen_wait > options.get("retry_job_max_wait_seconds", 60.0)):
                             chosen_wait, wait_reason = 0.0, "job-wait-limit"
                         if waited + chosen_wait > options["retry_max_wait_seconds"]:
                             chosen_wait, wait_reason = 0.0, "total-wait-limit"
-                again = retryable and number < options["retry_max_attempts"] and wait_reason not in (
+                again = retryable and number < limit and wait_reason not in (
                     "attempt-limit", "total-wait-limit", "cost-ceiling-exceeded", "retry-after-exceeds-cap", "job-wait-limit") and status is not Processing.CANCELLED
                 request_data["problems"] = [p.to_dict() for p in attempt_problems]
                 request_data.update(wait_seconds=chosen_wait, wait_reason=wait_reason, retry_scheduled=again,

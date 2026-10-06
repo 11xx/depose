@@ -255,6 +255,12 @@ provider/model and timing observations. Missing charges and indeterminate
 transport failures consume their catalog estimate. Known setup and connection
 refusals do not consume spend. Ledger reads and appends use a lock and malformed
 ledgers refuse execution; the ledger is the cumulative accounting source.
+Each spend row carries `dispatched_at_utc` (UTC ISO 8601) and
+`dispatch_job_offset_seconds` (monotonic offset within its cloud job), plus the
+allowed response headers, including `X-Generation-ID`. Transport durations
+exclude scheduled pacing and retry waits. Production request evidence records
+the same clock origin and its waits separately; comparisons should join by
+attempt identity.
 
 Per-attempt cloud observations and the cloud summary expose reported and catalog
 USD per dispatched audio minute, request latency, failures and eligible quality.

@@ -212,6 +212,11 @@ def _route_report(records):
               "state": r.get("wait_state", "completed"),
               "elapsed_seconds": r.get("wait_elapsed_seconds")}
              for r in requests if r.get("retry_scheduled") or r.get("wait_state") == "cancelled"]
+    waits.extend(r["pacing_wait"] for r in requests if r.get("pacing_wait"))
+    waits = [{"route": w["route"], "chunk": w.get("chunk", (w.get("interval") or {}).get("id")),
+              "attempt": w.get("attempt", w.get("attempt_number")), "seconds": w.get("seconds", w.get("wait_seconds")),
+              "reason": w.get("reason", w.get("wait_reason")), "state": w.get("state", w.get("wait_state")),
+              "elapsed_seconds": w.get("elapsed_seconds", w.get("wait_elapsed_seconds"))} for w in waits]
     reported = [r["provider_reported_cost_usd"] for r in requests if r.get("provider_reported_cost_usd") is not None]
     cost_basis = "provider-reported" if any(r.data.get("route_kind") == "cloud" for r in inferences) else "local"
     return {"routes_tried": tried, "final_routes": final, "cost_basis": cost_basis,

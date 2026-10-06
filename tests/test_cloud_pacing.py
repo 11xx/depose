@@ -1,0 +1,116 @@
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from ai_transcribe.cloud import HTTPResponse
+from ai_transcribe.cloud_pacing import RoutePace
+from ai_transcribe.cloud_retry import DEFAULTS, attempt_limit
+from ai_transcribe.domain import Processing
+from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.provider import provide
+from test_cloud_retry import cloud, mocked_wait
+from test_media_stages import FakeTools
+from test_provider_surface import context, records
+
+
+def test_route_pacing_learns_spacing_and_preserves_long_cooldown():
+    pace = RoutePace(last_dispatch=0)
+    pace.observe(429, {"retry-after": "4"}, DEFAULTS, monotonic=1, wall=0)
+    assert pace.interval == 4 and pace.delay(2, 10) == 3
+    pace.last_dispatch = 5
+    assert pace.delay(6, 10) == 3
+    pace.observe(429, {"retry-after": "600"}, DEFAULTS, monotonic=6, wall=0)
+    assert pace.interval == 10 and pace.delay(7, 10) == 599
+    assert pace.delay(7, 0) == 0
+
+
+@pytest.mark.parametrize("suffix", ["", "-requests"])
+def test_request_limit_headers_and_exhausted_capacity(suffix):
+    pace = RoutePace(last_dispatch=0)
+    headers = {"x-ratelimit-reset" + suffix: "8s", "x-ratelimit-limit" + suffix: "4"}
+    pace.observe(200, headers, DEFAULTS, monotonic=1, wall=0)
+    assert pace.interval == 2 and pace.headers == headers
+    headers["x-ratelimit-remaining" + suffix] = "0"
+    headers["x-ratelimit-reset" + suffix] = "1000000008"
+    pace.observe(200, headers, DEFAULTS, monotonic=1, wall=1000000000)
+    assert pace.interval == 8 and pace.delay(2, 10) == 7
+
+
+@pytest.mark.parametrize("headers", [{}, {"retry-after": "bad"}, {"x-ratelimit-reset": "bad", "x-ratelimit-limit": "1"},
+    {"x-ratelimit-reset-tokens": "8s", "x-ratelimit-limit-tokens": "1"},
+    {"x-ratelimit-reset": "8s", "x-ratelimit-limit": "nan"}])
+def test_unknown_or_invalid_headers_do_not_learn(headers):
+    pace = RoutePace()
+    pace.observe(200, headers, DEFAULTS, monotonic=0, wall=0)
+    assert pace.interval == 0
+
+
+def test_rate_limit_attempts_require_short_positive_header():
+    assert attempt_limit(429, {"retry-after": "2"}, DEFAULTS) == 8
+    for status, header in [(500, "2"), (429, "0"), (429, "bad"), (429, "11")]:
+        assert attempt_limit(status, {"retry-after": header}, DEFAULTS) == 3
+    assert attempt_limit(429, {"retry-after": "2"}, {**DEFAULTS, "retry_max_attempts": 1}) == 1
+
+
+def test_pacing_between_chunks_has_timestamps_and_retained_headers(context, mocked_wait):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, b'{"error":{}}', headers={"Retry-After": "2"}) if len(calls) == 1 else HTTPResponse(
+            200, b'{"text":"Example","usage":{"cost":0.001}}', headers={"X-Generation-ID": "example-generation"})
+    request = cloud(request)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert mocked_wait == [2, 2, 2]
+    directory = Path(request.bundle_dir)
+    requests = sorted((r.data for r in records(directory) if r.kind == "cloud-request"),
+                      key=lambda r: r["dispatch_job_offset_seconds"])
+    assert [r["dispatch_job_offset_seconds"] for r in requests] == [0, 2, 4, 6]
+    assert all(datetime.fromisoformat(r["dispatched_at_utc"]).utcoffset().total_seconds() == 0 for r in requests)
+    assert requests[-1]["response_headers"] == {"x-generation-id": "example-generation"}
+    assert requests[-1]["pacing"]["learned_headers"] == {"retry-after": "2"}
+    from ai_transcribe.everyday import _route_report
+    report = _route_report(records(directory))
+    assert report["wait_seconds"] == 6
+    assert [w["reason"] for w in report["waits"]] == ["retry-after", "route-pacing", "route-pacing"]
+    assert verify_bundle(directory) == ()
+
+
+def test_pacing_survives_between_jobs_in_one_process(context, mocked_wait):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "2"}) if len(calls) == 1 else HTTPResponse(200, b'{"text":"Example"}')
+    first = provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    second = provide(cloud(replace(request, bundle_dir=str(Path(request.bundle_dir).with_name("other")), region_seconds=30)),
+        store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert first.job_id != second.job_id and second.status.processing is Processing.SUCCEEDED
+    assert mocked_wait == [2, 2]
+
+
+def test_pacing_refuses_dispatch_when_job_wait_is_exhausted(context, mocked_wait):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"}) if len(calls) == 1 else HTTPResponse(200, b'{"text":"Example"}')
+    request = cloud(request, cloud_retry={"retry_job_max_wait_seconds": 1})
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
+    assert result.status.processing is Processing.FAILED and len(calls) == 2
+    blocked = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request" and r.data.get("pacing_refusal"))
+    assert blocked["pacing_refusal"] == "job-wait-limit" and blocked["dispatched_at_utc"] is None
+
+
+def test_larger_rate_limit_budget_recovers_fourth_attempt(context, mocked_wait):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"}) if len(calls) < 4 else HTTPResponse(200, b'{"text":"Example"}')
+    result = provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED and len(calls) == 4
+    assert mocked_wait == [1, 1, 1]

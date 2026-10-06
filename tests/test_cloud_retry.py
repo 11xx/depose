@@ -19,7 +19,12 @@ from test_provider_surface import context, records
 @pytest.fixture(autouse=True)
 def mocked_wait(monkeypatch):
     waits = []
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", waits.append)
+    clock = [0.0]
+    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
+    def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", sleep)
     return waits
 
 
@@ -100,7 +105,7 @@ def test_permanent_or_potentially_billed_response_never_retries(context, status,
     (10, 5, 1, "total-wait-limit"), (10, 10, 2, "total-wait-limit"), (1, 30, 1, "attempt-limit")])
 def test_attempt_and_total_wait_limits(context, mocked_wait, limit, total, expected, reason):
     request, policy, store = context
-    request = cloud(request, cloud_retry={"retry_max_attempts": limit, "retry_max_wait_seconds": total})
+    request = cloud(request, cloud_retry={"retry_max_attempts": limit, "retry_rate_limit_max_attempts": limit, "retry_max_wait_seconds": total})
     calls = []
     def transport(payload):
         calls.append(payload)
@@ -292,7 +297,7 @@ def test_job_wait_limit_is_shared_across_chunks(context, mocked_wait, override_j
     path.write_text(f'[cloud]\nretry_job_max_wait_seconds = {60 if override_job_limit else 1}')
     overrides = {"retry_job_max_wait_seconds": 1} if override_job_limit else {
         key: value for key, value in DEFAULTS.items() if key != "retry_job_max_wait_seconds"}
-    request = cloud(request, cloud_retry=overrides)
+    request = cloud(request, cloud_retry={**overrides, "pacing_max_interval_seconds": 0})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
     assert result.status.processing is Processing.FAILED and result.counts["utterances"] == 1
     assert len(calls) == 3 and mocked_wait == [1]
