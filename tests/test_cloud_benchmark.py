@@ -72,8 +72,45 @@ def test_cloud_uses_production_payload_adapter_and_retained_projection(tmp_path,
     summary = json.loads((tmp_path / "results/summary.json").read_text())["cloud"][0]
     assert summary["model"] == route
     assert summary["wer"]["rate"] == 0
+    assert summary["whole_recording"]["wer"]["rate"] == 0
+    assert summary["whole_recording_clips"] == 1
     assert summary["provider_reported_cost_usd"] == .001 and summary["http_failures"] == 0
     assert "Cloud observations" in (tmp_path / "results/summary.md").read_text()
+
+
+def test_retained_rescoring_is_read_only_and_keeps_failed_attempts_ineligible(tmp_path, monkeypatch):
+    import rescore
+
+    report, = run(tmp_path)
+    source = tmp_path / "results"
+    failed = source / "synthetic/run-failed/report.json"
+    failed.parent.mkdir()
+    report.update(status="failed", qualification_eligible=False)
+    failed.write_text(json.dumps(report))
+    original = {path: path.read_bytes() for path in source.rglob("report.json")}
+    monkeypatch.setattr(cloud, "HTTPTransport", lambda: pytest.fail("rescore constructed transport"))
+    monkeypatch.setattr(bench, "run_matrix", lambda *a, **kw: pytest.fail("rescore ran inference"))
+    output = tmp_path / "rescored"
+    assert rescore.main(["--input", str(source), "--output", str(output)]) == 0
+    assert all(path.read_bytes() == body for path, body in original.items())
+    reports = [json.loads(path.read_text()) for path in output.rglob("report.json")]
+    assert len(reports) == 2
+    for result in reports:
+        assert result["scores"]["whole_recording"]["wer"]["rate"] == 0
+        assert result["rescoring"]["previous_scores"]["wer"]["rate"] == 0
+        assert result["rescoring"]["source_sha256"]
+    assert sum(r["qualification_eligible"] for r in reports) == 1
+    summary = json.loads((output / "summary.json").read_text())["cloud"][0]
+    assert summary["eligible_clips"] == 1 and summary["attempted_clips"] == 2
+    assert summary["whole_recording_clips"] == 1
+    assert "Whole text WER" in (output / "summary.md").read_text()
+    with pytest.raises(FileExistsError):
+        rescore.rescore(source, output)
+    with pytest.raises(ValueError, match="outside the input"):
+        rescore.rescore(source, source / "nested")
+    with pytest.raises(ValueError, match="no retained reports"):
+        rescore.rescore(tmp_path / "missing", tmp_path / "empty-output")
+    assert not (tmp_path / "empty-output").exists()
 
 
 def test_budget_required_and_preflight_refusal_dispatches_nothing(tmp_path):

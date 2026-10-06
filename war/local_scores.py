@@ -99,6 +99,73 @@ def in_span(items, span):
     return [item for item in items if span["start"] <= midpoint(item) < span["end"]]
 
 
+def reference_tokens(clip, span):
+    language = clip["language"]
+    tokens = units(span["text"], language)
+    timed = [word for window in clip.get("word_boundaries", [])
+             for word in in_span(window["words"], span)]
+    if timed and units(" ".join(word["text"] for word in timed), language) == tokens:
+        return [(token, (word["start"] + word["end"]) / 2)
+                for word in timed for token in units(word["text"], language)]
+    return [(token, span["start"] + (i + .5) / len(tokens) * (span["end"] - span["start"]))
+            for i, token in enumerate(tokens)]
+
+
+def text_windows(clip, words):
+    chunks = {}
+    for word in words:
+        if word["timing"] in ("chunk-only", "untimed"):
+            bounds = word if word["start"] is not None else word["scoring_span"]
+            chunks.setdefault((bounds["start"], bounds["end"]), [])
+    if not chunks:
+        return [(span["text"], " ".join(word["text"] for word in in_span(words, span)))
+                for span in clip.get("reference_segments", [])]
+    cores = sorted(chunks)
+    def owner(midpoint):
+        return next((core for core in cores if core[0] <= midpoint < core[1]), None)
+    remainder_words = []
+    for word in words:
+        if word["timing"] in ("chunk-only", "untimed"):
+            bounds = word if word["start"] is not None else word["scoring_span"]
+            core = (bounds["start"], bounds["end"])
+        else:
+            core = owner((word["start"] + word["end"]) / 2)
+        if core is None:
+            remainder_words.append(word)
+        else:
+            chunks[core].append(word["text"])
+    references = {core: [] for core in cores}
+    windows = []
+    for span in clip.get("reference_segments", []):
+        remainder = []
+        for token, midpoint in reference_tokens(clip, span):
+            core = owner(midpoint)
+            (references[core] if core else remainder).append(token)
+        hypothesis = [word["text"] for word in in_span(remainder_words, span)]
+        windows.append((" ".join(remainder), " ".join(hypothesis)))
+    for core in cores:
+        if any(core[0] < span["end"] and core[1] > span["start"]
+               for span in clip.get("reference_segments", [])):
+            windows.append((" ".join(references[core]), " ".join(chunks[core])))
+    return windows
+
+
+def text_metrics(windows, language):
+    metrics = {}
+    for metric, characters in (("wer", False), ("cer", True)):
+        if not windows or metric == "wer" and language == "zh":
+            metrics[metric] = None
+            continue
+        counts = {key: 0 for key in ("reference_units", "substitution", "deletion", "insertion")}
+        for reference, hypothesis in windows:
+            window = error_counts(units(reference, language, characters=characters),
+                                  units(hypothesis, language, characters=characters))
+            for key, value in window.items():
+                counts[key] += value
+        metrics[metric] = {**counts, "rate": rate(counts)}
+    return metrics
+
+
 def repetition_loops(tokens):
     count, index = 0, 0
     while index < len(tokens):
@@ -137,19 +204,9 @@ def interval_audit(items, skipped, language, *, word_timing=False):
 
 def score(clip, words):
     language = clip["language"]
-    metrics = {}
-    for metric, characters in (("wer", False), ("cer", True)):
-        if metric == "wer" and language == "zh":
-            metrics[metric] = None
-            continue
-        counts = {key: 0 for key in ("reference_units", "substitution", "deletion", "insertion")}
-        for span in clip.get("reference_segments", []):
-            text = " ".join(item["text"] for item in in_span(words, span))
-            window = error_counts(units(span["text"], language, characters=characters),
-                                  units(text, language, characters=characters))
-            for key, value in window.items():
-                counts[key] += value
-        metrics[metric] = {**counts, "rate": rate(counts)} if clip.get("reference_segments") else None
+    metrics = text_metrics(text_windows(clip, words), language)
+    whole = [(" ".join(span["text"] for span in clip["reference_segments"]),
+              " ".join(word["text"] for word in words))] if clip.get("reference_segments") else []
     errors, matched, expected = [], 0, 0
     for span in clip.get("word_boundaries", []):
         reference, hypothesis = [], []
@@ -168,6 +225,7 @@ def score(clip, words):
     empty_control = controls and bool(clip.get("reference_segments")) and all(
         not units(span["text"], language) for span in clip["reference_segments"])
     return {"normalization": NORMALIZATION, **metrics,
+            "whole_recording": text_metrics(whole, language),
             "primary_metric": "cer" if language == "zh" else "wer",
             "omissions": (metrics["cer" if language == "zh" else "wer"] or {}).get("deletion"),
             "insertions": (metrics["cer" if language == "zh" else "wer"] or {}).get("insertion"),

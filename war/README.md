@@ -268,6 +268,49 @@ its scores while making the full arm ineligible for qualification. An explicit
 alignment arm scores local alignment timing even if the cloud response carries
 native word timing.
 
+Text accuracy has two views in each report and in the summaries:
+
+- `scores.wer` and `scores.cer` compare chunk-only text within each disjoint
+  core interval, excluding padded input context. Complete matching reference
+  word annotations assign words by midpoint to half-open cores. With only
+  segment annotations, normalized words are spaced uniformly within their
+  segment and assigned by midpoint; Chinese uses folded characters instead.
+  A segment crossing cores contributes each unit once. CER uses the characters
+  of those same owned units. Missing chunk output still contributes deletions.
+  Mixed projections use core text scoring for untimed spans and segment scoring
+  for the remaining timed words.
+- `scores.whole_recording.wer` and `.cer` align all retained hypothesis text
+  against all reference segment text in source order, without timestamp
+  matching. "Whole recording" means the selected slice, including all of a
+  named window's output. This view counts output outside annotated windows as
+  insertions; a quality comparison requires complete reference coverage of the
+  selected slice. Chinese WER is unavailable in both views; CER is primary.
+
+Word-timed projections use reference-segment midpoint matching for the main
+WER/CER and word-boundary alignment for timing errors. Chunk-only and untimed
+text never contributes timestamp matches. Both views use the same text
+normalization and Levenshtein tie rules for local and cloud arms. Compare their
+whole-recording text scores on identical slices and annotations for a common
+accuracy measure independent of timing granularity. Core text scores expose
+chunk-boundary effects; segment-only reference apportionment is an estimate,
+so it can differ from whole text scores even for identical concatenated text.
+Historical reports without whole text scores contribute to existing metrics
+only; summary totals report `whole_recording_clips` separately.
+
+Retained reports can be rescored without inference or a transport. Keep the
+inputs read-only and write recomputed observations to a separate private
+directory:
+
+```bash
+uv run --offline python war/rescore.py \
+  --input /srv/media/private-results/qualification-001 \
+  --output /srv/media/private-results/qualification-001-rescored
+```
+
+Rescored reports retain prior scores, source report hashes and attempt status.
+Their evidence bundles stay in the recorded source directory. Failed attempts
+remain excluded from eligible summary totals.
+
 ### Corpus format
 
 The UTF-8 JSON manifest has schema `ai-transcribe-benchmark-corpus/1` and a
@@ -351,9 +394,9 @@ and the retained cloud supplier/model are part of group identity.
 Word times are lifted from the actual `sample_start` offset through the
 preparation sample-to-source clock. Words belong to the chunk whose core
 contains their midpoint, excluding duplicate padding observations. Annotation
-windows use source-time midpoints too. If native word timestamps are absent,
-segment text can contribute to text scores by its midpoint; its timing is
-marked `segment` and excluded from word-boundary error.
+windows use source-time midpoints for timed words and `segment` observations.
+Chunk-only text and null word intervals use core text scoring as described in
+"Cloud arms and spend control". Only word timing supplies word-boundary errors.
 
 Within each hand-marked window, lexical edit alignment matches normalized
 reference and predicted units in sequence. Only exact lexical matches
@@ -465,8 +508,8 @@ The adapter retains the capped child plan, raw stage requests, hypotheses,
 alignment units, identities and projections in the recording's evidence bundle.
 Reports attribute transcription and alignment separately. Truncated transcription
 does not dispatch alignment. Failed passes preserve supplied text; null word
-intervals remain null and use their containing utterance midpoint only for text
-window scoring, never for word-boundary error. Partial attempts stay diagnostic
+intervals remain null and share their containing utterance's core text scoring
+window, never supplying word-boundary error. Partial attempts stay diagnostic
 and do not qualify.
 
 Each local stage reports its own sampled baseline and memory peak as well as

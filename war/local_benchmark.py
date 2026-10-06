@@ -365,8 +365,8 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
 
 def write_summary(path, reports):
     lines = ["# Local benchmark observations", "", "These measurements do not change catalog defaults.", "",
-             "| Recording | Language | Arm | Policy | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM above baseline MiB | Peak RSS MiB |",
-             "|---|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
+             "| Recording | Language | Arm | Policy | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Whole text WER | Whole text CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM above baseline MiB | Peak RSS MiB |",
+             "|---|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
     def cell(value):
         if value is None:
             return "unavailable"
@@ -375,6 +375,7 @@ def write_summary(path, reports):
         return str(value).replace("|", "\\|").replace("\n", " ")
     for report in reports:
         scores, variant, wall = report["scores"], report["variant"], report["wall_seconds"]
+        whole = scores.get("whole_recording", {})
         timing, controls = scores["timestamps"], scores["controls"]
         devices = report["resources"]["vram"]["devices"]
         vram = ", ".join(f"GPU {index}: {(device['peak_bytes'] - device['baseline_bytes']) / 1024**2:.1f}"
@@ -387,7 +388,8 @@ def write_summary(path, reports):
                   variant.get("region_policy", {}).get("mode", "off"), reported_model(report),
                   variant["compute_type"], variant["repeat"], status, wall["load"], wall["decode"],
                   wall["inference"], report["rtf"]["worker"], (scores["wer"] or {}).get("rate"),
-                  (scores["cer"] or {}).get("rate"), scores["omissions"], scores["insertions"],
+                  (scores["cer"] or {}).get("rate"), (whole.get("wer") or {}).get("rate"),
+                  (whole.get("cer") or {}).get("rate"), scores["omissions"], scores["insertions"],
                   controls["repetition_loops"], controls["silence_hallucinations"],
                   f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}", vram,
                   rss / 1024**2 if rss is not None else None]
@@ -398,13 +400,15 @@ def write_summary(path, reports):
             lines.append(f"\nSkipped {cell(report['recording']['id'])}/{cell(v['arm'])}/{cell(v['region_policy']['mode'])}: {cell(report['error'])}")
     lines.extend(["", "## Per-language totals", "",
                   "Complete worker attempts with matching identities and attributed gate abstentions contribute.", "",
-                  "| Language | Arm | Policy | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Timing matched/reference | Timing p50/p95 s |",
-                  "|---|---|---|---|---|---:|---|---:|---:|---|---|"])
+                  "| Language | Arm | Policy | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Whole text clips | Whole text WER | Whole text CER | Timing matched/reference | Timing p50/p95 s |",
+                  "|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---|---|"])
     for group in language_totals(reports):
         timing = group["timestamps"]
         values = [group["language"], group["arm"], group["region_policy"].get("mode", "off"), group["model"], group["compute_type"], group["repeat"],
                   f"{group['eligible_clips']}/{group['attempted_clips']}",
                   (group["wer"] or {}).get("rate"), (group["cer"] or {}).get("rate"),
+                  group["whole_recording_clips"], (group["whole_recording"]["wer"] or {}).get("rate"),
+                  (group["whole_recording"]["cer"] or {}).get("rate"),
                   f"{timing['matched_units']}/{timing['reference_units']}",
                   f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}"]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
@@ -446,12 +450,14 @@ def write_summary(path, reports):
     if clouds:
         lines.extend(["", "## Cloud observations", "",
             "Reported costs are unavailable if any dispatched request lacks a provider charge. Catalog costs include chunk context; latency measures each transport call. Quality includes eligible attempts only.", "",
-            "| Language | Arm | Route | Compute | Repeat | Policy | Eligible/attempted | WER | CER | Reported USD | Catalog USD dispatched | Reported/catalog USD per audio min | Request latency p50/p95 s | HTTP failures | Failed/skipped arms |",
-            "|---|---|---|---|---:|---|---|---:|---:|---:|---:|---|---|---:|---|"])
+            "| Language | Arm | Route | Compute | Repeat | Policy | Eligible/attempted | WER | CER | Whole text clips | Whole text WER | Whole text CER | Reported USD | Catalog USD dispatched | Reported/catalog USD per audio min | Request latency p50/p95 s | HTTP failures | Failed/skipped arms |",
+            "|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---|"])
         for group in clouds:
             values = [group["language"], group["arm"], group["model"], group["compute_type"], group["repeat"],
                 group["region_policy"].get("mode", "off"), f"{group['eligible_clips']}/{group['attempted_clips']}",
                 (group["wer"] or {}).get("rate"), (group["cer"] or {}).get("rate"),
+                group["whole_recording_clips"], (group["whole_recording"]["wer"] or {}).get("rate"),
+                (group["whole_recording"]["cer"] or {}).get("rate"),
                 group["provider_reported_cost_usd"], group["catalog_cost_usd"],
                 f"{cell(group['reported_usd_per_audio_minute'])}/{cell(group['catalog_usd_per_audio_minute'])}",
                 f"{cell(group['latency_p50_seconds'])}/{cell(group['latency_p95_seconds'])}",
@@ -549,28 +555,33 @@ def language_totals(reports):
                                         "repeat": key[3], "arm": key[4], "region_policy": policy, "normalization": key[-1],
                                         "attempted_clips": 0, "eligible_clips": 0,
                                         "wer": None, "cer": None,
+                                        "whole_recording": {"wer": None, "cer": None}, "whole_recording_clips": 0,
                                         "timestamps": {"matched_units": 0, "reference_units": 0,
                                                        "boundary_errors_seconds": []}})
         group["attempted_clips"] += 1
         if not report["qualification_eligible"]:
             continue
         group["eligible_clips"] += 1
-        for metric in ("wer", "cer"):
-            counts = report["scores"][metric]
-            if counts is None:
-                continue
-            if group[metric] is None:
-                group[metric] = {name: 0 for name in ("reference_units", "substitution", "deletion", "insertion")}
-            for name in group[metric]:
-                group[metric][name] += counts[name]
+        whole = report["scores"].get("whole_recording", {})
+        group["whole_recording_clips"] += int(any(whole.get(metric) is not None for metric in ("wer", "cer")))
+        for source, target in ((report["scores"], group), (whole, group["whole_recording"])):
+            for metric in ("wer", "cer"):
+                counts = source.get(metric)
+                if counts is None:
+                    continue
+                if target[metric] is None:
+                    target[metric] = {name: 0 for name in ("reference_units", "substitution", "deletion", "insertion")}
+                for name in target[metric]:
+                    target[metric][name] += counts[name]
         timing = report["scores"]["timestamps"]
         for name in ("matched_units", "reference_units"):
             group["timestamps"][name] += timing[name]
         group["timestamps"]["boundary_errors_seconds"].extend(timing["boundary_errors_seconds"])
     for group in groups.values():
-        for metric in ("wer", "cer"):
-            if group[metric] is not None:
-                group[metric]["rate"] = rate(group[metric])
+        for target in (group, group["whole_recording"]):
+            for metric in ("wer", "cer"):
+                if target[metric] is not None:
+                    target[metric]["rate"] = rate(target[metric])
         timing = group["timestamps"]
         timing["p50_seconds"] = percentile(timing["boundary_errors_seconds"], .5)
         timing["p95_seconds"] = percentile(timing["boundary_errors_seconds"], .95)

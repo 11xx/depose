@@ -95,6 +95,13 @@ def test_language_totals_pool_counts_and_exclude_failed_attempts():
     assert totals["eligible_clips"] == 2 and totals["attempted_clips"] == 3
     assert totals["wer"]["reference_units"] == 3
     assert totals["wer"]["rate"] == pytest.approx(1 / 3)
+    assert totals["whole_recording"]["wer"]["rate"] == pytest.approx(1 / 3)
+    assert totals["whole_recording_clips"] == 2
+    del second["scores"]["whole_recording"]
+    historical = bench.language_totals([first, second])[0]
+    assert historical["wer"]["reference_units"] == 3
+    assert historical["whole_recording"]["wer"]["reference_units"] == 2
+    assert historical["whole_recording_clips"] == 1
 
 
 def test_source_clock_overlap_ownership_and_segment_fallback():
