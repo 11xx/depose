@@ -327,7 +327,9 @@ callers pass `source_path` to `enrich`. The enrichment request freezes that path
 and its custody configuration. The request digest binds those locations and
 settings because they authorize the exact source-discovery execution of a queued
 job. Registered custody attachments are frozen by location and manifest digest,
-verified and imported before audio preparation. Changing these bindings requires
+verified and imported before audio preparation. Missing or failed optional
+attachments at submission are reported as custody warnings; frozen attachments
+must still match when execution begins. Changing these bindings requires
 a distinct request, even when the source bytes match.
 PCM digest, sample count, sample rate and source clock
 must equal the original preparation before a pass runs. Clock equality alone

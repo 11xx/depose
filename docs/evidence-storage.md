@@ -207,13 +207,34 @@ the original job and source manifest. Submissions, attempts and original evidenc
 remain immutable. `job result` reports the latest custody record and registered
 `custody_evidence` locations. `enrich JOB_ID` freezes those bindings in its request,
 verifies them before execution and imports the custody evidence for source
-discovery. A changed or missing registered attachment is refused. Explicit bundle
-paths can also discover registrations through the default job store.
+discovery. Discovery skips missing, invalid or failed optional attachments and
+reports them as `custody_warnings`. Transcript status and integrity continue to
+come from the original bundle. A queued enrichment request refuses changes to
+an attachment it already froze. Explicit bundle paths can also discover
+registrations through the default job store.
+
+Remove an attachment from discovery with:
+
+```sh
+ai-transcribe custody unregister JOB_ID /srv/media/held-evidence --json
+```
+
+Unregistering removes only the job-store registration. Evidence bundles, held
+media and the original job remain intact. Repeating the command reports zero
+removed registrations. The original transcript remains reusable without
+`--force` when optional custody evidence is unavailable.
 
 Everyday reuse excludes custody settings, source retention and PCM retention
 from the transcription signature. Changing these choices reuses the original
 job without another transcription request. Explicit keep choices perform only
-custody work and register its evidence. Source retention falls back locally in
+custody work and register its evidence. A registered attachment that satisfies
+the requested keep choices is reused after verification; the CLI reports
+`Source custody already satisfied`. A general keep request can reuse a verified
+local fallback. Hold-only requires the configured archive and fresh verification
+of the receipt's holding and bytes. PCM choices require an artifact matching
+the recorded reference identity. Reuse publishes no additional thin bundle and
+copies no source. An explicit different `--bundle-dir` requests a separate
+publication. Source retention falls back locally in
 an attachment; PCM retention preserves the reference PCM independently.
 `pcm_retention` records `retained`, `failed` with a reason, or `not-attempted`
 when source custody failed. A PCM refusal leaves the source disposition,

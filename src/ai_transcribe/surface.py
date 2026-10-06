@@ -319,13 +319,8 @@ def job_result(job_id, *, store: JobStore | None = None):
         return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=ReferenceIntegrity.CORRUPT),
                        problems=(*envelope.problems, problem))
     from .custody import load_custody_evidence
-    try:
-        attachments = load_custody_evidence(directory, manifest, store.custody_locations(manifest.job_id))
-    except (ProviderFailure, OSError, ValueError, KeyError, TypeError) as exc:
-        problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(
-            ErrorCode.BUNDLE_INVALID, "Registered custody evidence is missing or invalid", field="custody")
-        return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=ReferenceIntegrity.CORRUPT),
-                       problems=(*envelope.problems, problem))
+    custody_warnings = []
+    attachments = load_custody_evidence(directory, manifest, store.custody_locations(manifest.job_id), warnings=custody_warnings)
     contribution = None
     if submission.get("operation") == "enrich":
         candidates = [EvidenceRecord.from_bytes(read_bytes(directory / a.path)) for a in manifest.records if a.role == "contribution"]
@@ -359,6 +354,7 @@ def job_result(job_id, *, store: JobStore | None = None):
                          "phonotope_contracts": phonotope_contracts,
                          "source_recovery_directory": next((EvidenceRecord.from_bytes(read_bytes(directory / a.path)).data.get("source_recovery_directory")
                              for a in reversed(manifest.records) if a.role == "provider-outcome"), None),
+                         "custody_warnings": custody_warnings,
                          "custody_evidence": [location.to_dict() for location, _, _ in attachments],
                          "source_custody": attachments[-1][2].data if attachments else next((EvidenceRecord.from_bytes(read_bytes(directory / a.path)).data
                              for a in reversed(manifest.records) if a.role == "source-custody"), None),

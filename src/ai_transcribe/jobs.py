@@ -329,6 +329,18 @@ class JobStore:
             connection.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
                                (f"custody:{job_id}", document.to_bytes()))
 
+    def unregister_custody(self, job_id: OpaqueId, bundle_dir: str) -> int:
+        require_kind(job_id, IdKind.JOB)
+        with self._transaction() as connection:
+            document = self._custody_locations(connection, job_id)
+            remaining = tuple(location for location in document.locations if location.bundle_dir != bundle_dir)
+            removed = len(document.locations) - len(remaining)
+            if removed:
+                document = replace(document, locations=remaining)
+                connection.execute("UPDATE metadata SET value=? WHERE name=?",
+                                   (document.to_bytes(), f"custody:{job_id}"))
+            return removed
+
     def job_status(self, job_id: OpaqueId) -> JobSnapshot:
         require_kind(job_id, IdKind.JOB)
         with self._connection() as connection:

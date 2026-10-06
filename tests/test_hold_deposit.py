@@ -193,7 +193,7 @@ def test_hold_only_refuses_before_any_acquisition(context, tmp_path, availabilit
     assert not any(r.kind == "acquisition" for r in _records(Path(context[0].bundle_dir))[1])
 
 
-def test_existing_bundle_deposit_preserves_records_and_replays_stable_request(context, tmp_path):
+def test_existing_bundle_deposit_reuses_verified_attachment_and_preserves_original(context, tmp_path):
     result = transcribe(context)
     assert result.status.processing is Processing.SUCCEEDED
     directory = Path(context[0].bundle_dir)
@@ -202,7 +202,9 @@ def test_existing_bundle_deposit_preserves_records_and_replays_stable_request(co
     first = deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
     second = deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
     requests = [r for verb, r in cli.calls if verb == "deposit"]
-    assert len(requests) == 2 and requests[0] == requests[1]
+    assert len(requests) == 1
+    assert second.data["reused"] is True
+    assert second.data["bundle_dir"] == first.data["bundle_dir"]
     assert len(cli.receipts) == 1
     assert before == {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
     for result in (first, second):
@@ -470,7 +472,9 @@ def test_deposit_replay_survives_bundle_relocation(context, tmp_path):
     assert transcribe(context, retain_source=True).status.processing is Processing.SUCCEEDED
     directory = Path(context[0].bundle_dir)
     cli = HoldCLI(tmp_path / "hold")
-    deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
+    first = deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
+    from ai_transcribe.custody import unregister_attachment
+    unregister_attachment(first.job_id, first.data["bundle_dir"])
     moved = tmp_path / "relocated-evidence"
     shutil.copytree(directory, moved)
     shutil.rmtree(directory)
@@ -542,7 +546,7 @@ def test_job_enrichment_uses_registered_thin_custody_after_local_source_is_remov
     assert verify_bundle(Path(result.data["bundle_dir"])) == ()
 
 
-def test_changed_thin_evidence_is_refused_by_job_result_and_enrichment(context, tmp_path):
+def test_changed_thin_evidence_is_a_warning_and_not_transcript_corruption(context, tmp_path):
     from ai_transcribe.provider import job_result, enrich
     from ai_transcribe.domain import ReferenceIntegrity
     original = transcribe(context)
@@ -551,9 +555,11 @@ def test_changed_thin_evidence_is_refused_by_job_result_and_enrichment(context, 
     directory = Path(deposited.data["bundle_dir"])
     (directory / "manifest.json").write_bytes(b"changed manifest")
     found = job_result(original.job_id, store=context[2])
-    assert found.status.reference_integrity is ReferenceIntegrity.CORRUPT
-    with pytest.raises(ProviderFailure, match="differs"):
-        enrich(original.job_id, identify_language=True, wait=False, store=context[2], policy=context[1])
+    assert found.status.reference_integrity is ReferenceIntegrity.INTACT and not found.problems
+    assert found.data["custody_warnings"] and not found.data["custody_evidence"]
+    submitted = enrich(original.job_id, identify_language=True, wait=False, store=context[2], policy=context[1])
+    assert submitted.data["custody_warnings"]
+    assert "custody_evidence" not in context[2].job_status(submitted.job_id).submission.request
 
 
 def test_staging_cleanup_failure_releases_the_replay_lock(context, tmp_path, monkeypatch):
@@ -611,3 +617,79 @@ def test_pcm_encoder_refusal_preserves_completed_source_custody(context, tmp_pat
     assert verify_bundle(directory) == ()
     report_custody(records)
     assert "Reference PCM: failed:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_repeated_keep_skips_deposit_and_local_copy_after_fresh_verification(context, tmp_path, held):
+    original = transcribe(context)
+    cli = HoldCLI(tmp_path / "hold")
+    config = cli.config if held else {}
+    first = deposit_bundle(context[0].bundle_dir, custody=config, custodian_runner=cli, store=context[2], only_hold=held)
+    before = {p.relative_to(tmp_path): p.read_bytes() for p in (Path(context[0].bundle_dir).parent / "custody").rglob("*") if p.is_file()}
+    registered = context[2].custody_locations(original.job_id)
+    Path(context[0].source).unlink()
+    second = deposit_bundle(context[0].bundle_dir, custody=config, custodian_runner=cli, store=context[2], only_hold=held,
+                            runner=lambda *a: pytest.fail("reused keeper acquired or encoded media"))
+    assert second.data["reused"] is True and second.data["bundle_dir"] == first.data["bundle_dir"]
+    assert context[2].custody_locations(original.job_id) == registered
+    assert before == {p.relative_to(tmp_path): p.read_bytes() for p in (Path(context[0].bundle_dir).parent / "custody").rglob("*") if p.is_file()}
+    if held:
+        verbs = [verb for verb, _ in cli.calls]
+        assert verbs.count("deposit") == 1 and verbs.count("verify") == 2
+        assert verbs[-2:] == ["resolve", "verify"]
+    else:
+        assert cli.calls == []
+
+
+def test_cached_local_retention_satisfies_keep_after_storage_refusal(context, tmp_path):
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    cli.exit = ("deposit", 6)
+    first = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
+    assert first.data["source_custody"]["disposition"] == "retained-locally"
+    second = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
+    assert second.data["reused"] is True
+    assert second.data["bundle_dir"] == first.data["bundle_dir"]
+    assert len([v for v, _ in cli.calls if v == "deposit"]) == 1
+
+
+def test_bad_current_hold_does_not_satisfy_cached_keep(context, tmp_path):
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    first = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2])
+    (cli.root / first.data["source_custody"]["holding"]["locator"]).write_bytes(b"corrupt holding")
+    result = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
+    assert not result.data.get("reused")
+    assert result.data["source_custody"]["disposition"] == "retained-locally"
+
+
+def test_unregister_cli_removes_only_registration_and_is_idempotent(context, tmp_path, capsys):
+    from ai_transcribe.cli import main
+    from ai_transcribe.jobs import JobStore
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli)
+    directory = Path(deposited.data["bundle_dir"])
+    before = {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    held = cli.root / deposited.data["source_custody"]["holding"]["locator"]
+    assert main(["custody", "unregister", str(deposited.job_id), str(directory), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["unregistered"] == 1
+    assert main(["custody", "unregister", str(deposited.job_id), str(directory)]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["unregistered"] == 0
+    with JobStore(create=False) as store:
+        assert store.custody_locations(deposited.job_id) == ()
+    assert before == {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    assert held.read_bytes() == Path(context[0].source).read_bytes()
+
+
+def test_enrichment_frozen_attachment_still_refuses_changes(context, tmp_path):
+    from ai_transcribe.provider import enrich, run
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2])
+    submitted = enrich(deposited.job_id, identify_language=True, wait=False, store=context[2], policy=context[1])
+    assert context[2].job_status(submitted.job_id).submission.request["custody_evidence"]
+    (Path(deposited.data["bundle_dir"]) / "manifest.json").unlink()
+    result = run(submitted.job_id, store=context[2], policy=context[1], runner=FakeTools(duration=1),
+                 worker=lambda *a, **k: pytest.fail("changed frozen attachment reached inference"))
+    assert result.status.processing is Processing.FAILED

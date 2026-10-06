@@ -107,7 +107,7 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
     config = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
     from .domain import EvidenceRecord
     locations = custody_locations(manifest.job_id) if custody_evidence is None else custody_evidence
-    attachments = load_custody_evidence(directory, manifest, locations)
+    attachments = load_custody_evidence(directory, manifest, locations, warnings=[])
     for location, thin, evidence in reversed(attachments):
         if evidence.data.get("identity") != expected.to_dict() or evidence.data.get("acquisition_id") != str(acquisition.id):
             continue
@@ -401,10 +401,30 @@ def custody_locations(job_id, store=None):
         return ()
 
 
-def load_custody_evidence(directory, manifest, locations):
+def _custody_attachment(manifest, location, digest):
     from .domain import Sha256
-    from .jobs import CustodyLocation
     from .everyday import _records, _artifact_bytes
+    from .evidence import read_bytes
+
+    path = Path(location.bundle_dir)
+    if Sha256.of(read_bytes(path / "manifest.json")) != location.manifest_sha256:
+        raise invalid("custody", "Custody evidence manifest differs from its job registration")
+    thin, records = _records(path)
+    if thin.job_id != manifest.job_id or thin.projections or len(records) != 1 or records[0].kind != "source-custody":
+        raise invalid("custody", "Custody attachment must be a thin evidence bundle for this job")
+    evidence = records[0]
+    source = evidence.data["source_bundle"]
+    if (source["id"] != str(manifest.id) or source["manifest_sha256"] != str(digest)
+            or evidence.data["acquisition_id"] != str(location.acquisition_id)
+            or Sha256.of(_artifact_bytes(path, thin, source["manifest"]["path"])) != digest
+            or any(a.role not in ("source-manifest", "acquired-media", "retained-audio", "reference-pcm") for a in thin.files)):
+        raise invalid("custody", "Custody attachment differs from its source binding")
+    return thin, evidence
+
+
+def load_custody_evidence(directory, manifest, locations, *, warnings=None):
+    from .domain import Sha256, Processing
+    from .jobs import CustodyLocation
     from .evidence import read_bytes
 
     locations = [CustodyLocation.from_dict(location) if isinstance(location, dict) else location for location in locations]
@@ -416,21 +436,39 @@ def load_custody_evidence(directory, manifest, locations):
     for location in locations:
         if location.source_manifest_sha256 != digest:
             continue
-        path = Path(location.bundle_dir)
-        if Sha256.of(read_bytes(path / "manifest.json")) != location.manifest_sha256:
-            raise invalid("custody", "Custody evidence manifest differs from its job registration")
-        thin, records = _records(path)
-        if thin.job_id != manifest.job_id or thin.projections or len(records) != 1 or records[0].kind != "source-custody":
-            raise invalid("custody", "Custody attachment must be a thin evidence bundle for this job")
-        evidence = records[0]
-        source = evidence.data["source_bundle"]
-        if (source["id"] != str(manifest.id) or source["manifest_sha256"] != str(digest)
-                or evidence.data["acquisition_id"] != str(location.acquisition_id)
-                or Sha256.of(_artifact_bytes(path, thin, source["manifest"]["path"])) != digest
-                or any(a.role not in ("source-manifest", "acquired-media", "retained-audio", "reference-pcm") for a in thin.files)):
-            raise invalid("custody", "Custody attachment differs from its source binding")
-        attachments.append((location, thin, evidence))
+        try:
+            thin, evidence = _custody_attachment(manifest, location, digest)
+            if evidence.status.processing is Processing.FAILED or evidence.data.get("disposition") == "not-kept":
+                if warnings is not None:
+                    warnings.append({"bundle_dir": location.bundle_dir, "message": "Source custody failed: " + evidence.data.get("reason", "not kept"),
+                                     "source_custody": evidence.data})
+                continue
+            attachments.append((location, thin, evidence))
+        except (ProviderFailure, OSError, ValueError, KeyError, TypeError) as exc:
+            if warnings is None:
+                raise
+            message = exc.problem.message if isinstance(exc, ProviderFailure) else str(exc)
+            warnings.append({"bundle_dir": location.bundle_dir, "message": "Custody attachment unavailable or invalid: " + message})
     return attachments
+
+
+def unregister_attachment(job_id, bundle_dir, *, store=None):
+    from .domain import OpaqueId, ProviderEnvelope, Processing, Status
+    from .jobs import JobStore
+
+    identifier = job_id if isinstance(job_id, OpaqueId) else OpaqueId.parse(job_id)
+    if store is None:
+        with JobStore() as owned:
+            return unregister_attachment(identifier, bundle_dir, store=owned)
+    removed = store.unregister_custody(identifier, str(Path(bundle_dir).expanduser().absolute()))
+    return ProviderEnvelope("custody unregister", identifier, status=Status(Processing.SUCCEEDED),
+                            data={"unregistered": removed, "bundle_dir": str(Path(bundle_dir).expanduser().absolute())})
+
+
+def report_custody_warnings(warnings):
+    import sys
+    for warning in warnings:
+        print(f"Custody warning: {warning['message']} ({warning['bundle_dir']})", file=sys.stderr)
 
 
 def import_custody_evidence(writer, attachments):
@@ -443,6 +481,40 @@ def import_custody_evidence(writer, attachments):
             published(writer.add_bytes(_artifact_bytes(directory, manifest, artifact.path),
                       extension=artifact.path.rsplit(".", 1)[1], role=artifact.role), artifact.path)
         published(writer.add_record(evidence), f"records/{evidence.id}.json")
+
+
+def _retained_identity(manifest, reference, expected, role):
+    return bool(isinstance(reference, dict) and any(a.path == reference.get("path") and a.role == role
+                and str(a.sha256) == expected["sha256"] and a.bytes == expected["bytes"] for a in manifest.files))
+
+
+def satisfied_attachment(directory, manifest, acquisition, locations, *, client, only_hold, keep_source, keep_pcm, preparation):
+    attachments = load_custody_evidence(directory, manifest, locations, warnings=[])
+    for location, thin, evidence in reversed(attachments):
+        data = evidence.data
+        if data.get("acquisition_id") != str(acquisition.id) or data.get("identity") != acquisition.data["observation"]["content"]:
+            continue
+        if keep_pcm and (preparation is None or not _retained_identity(thin, data.get("pcm"), preparation.data["output"], "reference-pcm")):
+            continue
+        verification = None
+        if keep_source:
+            local = data.get("disposition") == "retained-locally" and _retained_identity(
+                thin, data.get("source"), data["identity"], "acquired-media")
+            if local and not only_hold:
+                return location, evidence, None
+            if client:
+                if data.get("disposition") != "held" or data.get("archive_id") != client.archive_id:
+                    continue
+                try:
+                    artifact = client.validate_receipt(data["receipt"], data["request"])
+                    verification = client.verify(data["request"], artifact)
+                except (ProviderFailure, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    continue
+            elif data.get("disposition") != "retained-locally" or not _retained_identity(
+                    thin, data.get("source"), data["identity"], "acquired-media"):
+                continue
+        return location, evidence, verification
+    return None
 
 
 def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, runner=subprocess_runner,
@@ -471,6 +543,19 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
     acquisition = acquisitions[0]
     config = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
     client, reason = keeping_client(keep_source and not only_hold, keep_source and only_hold, config, invoke=custodian_runner)
+    locations = custody_locations(manifest.job_id, store)
+    if bundle_dir is not None:
+        requested = str(Path(bundle_dir).expanduser().absolute())
+        locations = [location for location in locations if location.bundle_dir == requested]
+    preparation = next((r for r in records if r.kind == "preparation"), None)
+    satisfied = satisfied_attachment(directory, manifest, acquisition, locations, client=client,
+                                     only_hold=only_hold, keep_source=keep_source, keep_pcm=keep_pcm, preparation=preparation)
+    if satisfied:
+        location, evidence, verification = satisfied
+        return ProviderEnvelope("custody deposit", manifest.job_id, status=Status(Processing.SUCCEEDED),
+            handles=(Reference("manifest.json"),), data={"bundle_dir": location.bundle_dir,
+                "source_custody": evidence.data, "custody_evidence": location.to_dict(),
+                "reused": True, "custody_verification": verification})
     destination = (Path(bundle_dir).expanduser().absolute() if bundle_dir else
                    directory.parent / "custody" / str(OpaqueId.mint(IdKind.BUNDLE)))
     if destination == directory or destination.is_relative_to(directory):
@@ -603,9 +688,17 @@ def main(argv):
     deposit.add_argument("--bundle-dir", help="Destination for the bundle containing custody evidence")
     deposit.add_argument("--source-path", help="Digest-matching acquired source candidate")
     deposit.add_argument("--json", action="store_true")
+    unregister = commands.add_parser("unregister", help="Remove an attachment registration without deleting evidence or holdings")
+    unregister.add_argument("job")
+    unregister.add_argument("attachment")
+    unregister.add_argument("--json", action="store_true")
     try:
         args = parser.parse_args(argv)
-        result = deposit_bundle(args.bundle, bundle_dir=args.bundle_dir, source_path=args.source_path)
+        result = (unregister_attachment(args.job, args.attachment) if args.command == "unregister" else
+                  deposit_bundle(args.bundle, bundle_dir=args.bundle_dir, source_path=args.source_path))
+        if result.data and result.data.get("reused"):
+            import sys
+            print("Source custody already satisfied; reused verified attachment", file=sys.stderr)
     except ProviderFailure as exc:
         result = ProviderEnvelope("custody deposit", status=Status(Processing.FAILED), problems=(exc.problem,))
     except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:

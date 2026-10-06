@@ -117,7 +117,8 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
     from .custody import validate_settings, load_custody_evidence
     request["source_path"] = str(Path(source_path).expanduser().absolute()) if source_path else None
     request["custody"] = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
-    attachments = load_custody_evidence(directory, manifest, store.custody_locations(manifest.job_id))
+    custody_warnings = []
+    attachments = load_custody_evidence(directory, manifest, store.custody_locations(manifest.job_id), warnings=custody_warnings)
     if attachments:
         request["custody_evidence"] = [location.to_dict() for location, _, _ in attachments]
     digest = str(Sha256.of(json_bytes(request)))
@@ -129,7 +130,8 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
     from .surface import run as run_job
     result = run_job(receipt.job_id, store=store, policy=policy, runner=runner, worker=worker, authority=authority) if wait else (
         ProviderEnvelope("submit", receipt.job_id, receipt, store.job_status(receipt.job_id).status))
-    return replace(result, operation="enrich", receipt=receipt)
+    return replace(result, operation="enrich", receipt=receipt,
+                   data={**(result.data or {}), "custody_warnings": custody_warnings})
 
 
 def run_enrichment(identifier, snapshot, *, store, policy, runner, worker, authority):

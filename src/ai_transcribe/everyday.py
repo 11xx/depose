@@ -590,6 +590,8 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
                 kept = deposit_bundle(bundle, source_path=request.source if not request.source.startswith(("https://", "http://")) else None,
                     custody=request.custody or {}, runner=runner, store=store, only_hold=request.keep_source_in_hold,
                     keep_source=bool(request.retain_source) or request.keep_source_in_hold, keep_pcm=request.retain_pcm)
+                if kept.data.get("reused"):
+                    print("Source custody already satisfied; reused verified attachment", file=sys.stderr)
                 result = job_result(entry["job_id"], store=store)
                 if kept.problems:
                     result = replace(result, status=kept.status, problems=(*result.problems, *kept.problems))
@@ -620,8 +622,10 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
         if (bundle / "manifest.json").exists():
             path = render(bundle, directory)
             manifest, evidence = _records(bundle)
-            from .custody import load_custody_evidence
-            attachments = load_custody_evidence(bundle, manifest, store.custody_locations(manifest.job_id))
+            from .custody import load_custody_evidence, report_custody_warnings
+            custody_warnings = []
+            attachments = load_custody_evidence(bundle, manifest, store.custody_locations(manifest.job_id), warnings=custody_warnings)
+            report_custody_warnings(custody_warnings)
             evidence.extend(e for _, _, e in attachments)
             if path:
                 print(path, flush=True)

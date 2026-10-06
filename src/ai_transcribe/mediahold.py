@@ -144,11 +144,8 @@ class Client:
             raise ValueError("source lies outside its subject namespace")
         return artifact
 
-    def deposit(self, request):
-        self.deposit_started = True
+    def verify(self, request, artifact):
         try:
-            receipt = self.execute("deposit", request)
-            artifact = self.validate_receipt(receipt, request)
             verified = self.execute("verify", self.request("verify:" + request_digest(request), request["subjects"], requirements=[]), statuses=(0, 5))
             _closed(verified, {"schema", "ok", "holdings", "issues"})
             if (verified["schema"] != "mediahold.verify/1" or type(verified["ok"]) is not bool
@@ -156,7 +153,7 @@ class Client:
                     or not verified["holdings"]):
                 raise ValueError("custody verification failed")
             selected = [h for h in verified["holdings"] if h["locator"] == artifact["holding"]["locator"]]
-            if not selected or not all(h["availability"] == "present" and h["artifact_id"] == artifact["artifact_id"] and h["locator"] == artifact["holding"]["locator"]
+            if not selected or not all(h["availability"] == "present" and h["artifact_id"] == artifact["artifact_id"]
                        and h["kind"] == "managed" and h["name"] is None and h["sha256"] == artifact["sha256"]
                        and type(h["size"]) is int and h["size"] == artifact["size"] for h in selected):
                 raise ValueError("verification omitted or rejected deposited bytes")
@@ -164,7 +161,16 @@ class Client:
             actual = observe(self.locate(artifact["holding"]))
             if str(actual.sha256) != artifact["sha256"] or actual.bytes != artifact["size"]:
                 raise ValueError("custody bytes differ from receipt")
-            return receipt, verified
+            return verified
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise CustodyError("mediahold returned invalid or unverified custody: " + str(exc)) from exc
+
+    def deposit(self, request):
+        self.deposit_started = True
+        try:
+            receipt = self.execute("deposit", request)
+            artifact = self.validate_receipt(receipt, request)
+            return receipt, self.verify(request, artifact)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             if isinstance(exc, HoldUnavailable):
                 raise

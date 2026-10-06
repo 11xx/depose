@@ -765,3 +765,50 @@ def test_hold_only_flag_change_reuses_job_and_registers_custody(command, tmp_pat
     assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
     assert "Source: held" in report and "Task cost: $0 (reused job)" in report
     assert everyday.job_result(first["job_id"], store=store).data["source_custody"]["disposition"] == "held"
+
+
+@pytest.mark.parametrize("kind", ["deleted", "failed"])
+def test_optional_custody_failure_warns_without_breaking_paid_job_reuse(command, tmp_path, monkeypatch, capsys, kind):
+    from test_hold_deposit import HoldCLI
+    from ai_transcribe.custody import deposit_bundle, unregister_attachment
+    from ai_transcribe.domain import ReferenceIntegrity
+    argv, _, _, store, _, calls = command
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, bundle = current(output.parent)
+    before = store.job_status(OpaqueId.parse(first["job_id"]))
+    hold = HoldCLI(tmp_path / "hold")
+    if kind == "failed":
+        hold.exit = ("deposit", 5)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    deposited = deposit_bundle(bundle, custody=hold.config, custodian_runner=hold, store=store)
+    directory = Path(deposited.data["bundle_dir"])
+    if kind == "deleted":
+        import shutil
+        shutil.rmtree(directory)
+    found = everyday.job_result(first["job_id"], store=store)
+    assert found.status.reference_integrity is ReferenceIntegrity.INTACT and not found.problems
+    assert found.data["custody_warnings"] and found.data["custody_evidence"] == []
+    assert cli.main(args) == 0
+    output, report = transcript(capsys)
+    assert "Custody warning:" in report and "Task cost: $0 (reused job)" in report
+    assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
+    assert store.job_status(OpaqueId.parse(first["job_id"])) == before
+    assert unregister_attachment(first["job_id"], directory, store=store).data["unregistered"] == 1
+    assert not everyday.job_result(first["job_id"], store=store).data["custody_warnings"]
+
+
+def test_repeated_keep_reports_satisfied_attachment_without_copy_or_inference(command, capsys):
+    argv, _, _, store, _, calls = command
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, _ = current(output.parent)
+    assert cli.main([*args, "--keep-source"]) == 0
+    transcript(capsys)
+    registered = store.custody_locations(OpaqueId.parse(first["job_id"]))
+    assert cli.main([*args, "--keep-source"]) == 0
+    _, report = transcript(capsys)
+    assert "Source custody already satisfied" in report
+    assert len(calls["http"]) == 1 and store.custody_locations(OpaqueId.parse(first["job_id"])) == registered
