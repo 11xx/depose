@@ -5,7 +5,8 @@ alignment and language passes, and immutable contribution bundles.
 
 `ai_transcribe.domain` defines stdlib dataclasses and string enums. Wire objects
 support `to_dict`, `to_bytes`, `from_dict`, and `from_bytes`. JSON uses UTF-8,
-finite numbers, unique object keys, and deterministic key order. Readers reject
+finite numbers, unique object keys, and deterministic key order. Wire class field
+declarations and resolved type hints are cached per process. Readers reject
 unknown contract fields and enum values; evidence record `kind` and `data` are
 extensible strings and JSON objects, so unfamiliar producer records remain
 readable without interpreting their payload.
@@ -502,6 +503,12 @@ half-open cores; segment-only overlap is retained with an `unresolved-overlap`
 review flag. Responses without accepted native timing use `chunk-only`; regrouped turns
 retain provider spans as metadata on core-timed units. Empty output is a
 successful-empty result and cannot activate fallback.
+
+Closure verification decodes each projection once per operation and shares that
+result with layer-selection checks. Conversion reuses that decoding after checking
+the selected artifact's current length and digest and confirming the manifest is
+unchanged. Verification reads and checks every declared artifact on each operation;
+all words, region labels, references and review flags retain their wire values.
 
 ## Transcription summary
 

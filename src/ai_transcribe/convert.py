@@ -94,7 +94,8 @@ def _load(directory, projection):
         try:
             manifest_bytes = disk.read_regular(root, "manifest.json")
             manifest = EvidenceManifest.from_bytes(manifest_bytes)
-            problems = _verify(root, manifest, require_manifest=True)
+            projections = {}
+            problems = _verify(root, manifest, require_manifest=True, projections=projections)
             if problems:
                 raise ProviderFailure(problems[0])
             if projection is None:
@@ -127,7 +128,7 @@ def _load(directory, projection):
                 raise _invalid(artifact.path, "Projection changed after closure verification")
             if disk.read_regular(root, "manifest.json") != manifest_bytes:
                 raise _invalid("manifest.json", "Manifest changed during conversion")
-            header, rows = _projection(body)
+            header, rows = projections[artifact.path]
             selection = header.options.get("layer_selection")
             if selection:
                 from dataclasses import replace

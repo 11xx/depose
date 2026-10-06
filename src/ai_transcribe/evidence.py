@@ -213,13 +213,22 @@ def _gap_path(path: str) -> bool:
     ) and parts[1] not in (".", "..")
 
 
-def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, phonotope_contracts: dict | None = None) -> tuple[Problem, ...]:
+def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, phonotope_contracts: dict | None = None,
+            projections: dict | None = None) -> tuple[Problem, ...]:
     from .local.assets import LocalError
     from .phonotope import EVIDENCE, MANIFEST, PARTITION, retained_document
 
     phonotope_shapes = {"phonotope-evidence": EVIDENCE, "phonotope-manifest": MANIFEST,
                         "phonotope-partition": PARTITION}
     problems, entries, gaps, contents = [], {}, set(), {}
+    decoded = {} if projections is None else projections
+    decoded.clear()
+
+    def projection(path):
+        if path not in decoded:
+            decoded[path] = _projection(contents[path])
+        return decoded[path]
+
     folders = {}
     for folder in ("files", "records", "projections"):
         for index, artifact in enumerate(getattr(manifest, folder)):
@@ -304,10 +313,10 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
                     if record.kind == "evidence-pass":
                         _check_pass(record, entries, problems)
                     if record.kind == "layer-selection":
-                        _check_selection(record, contents, problems)
+                        _check_selection(record, contents, problems, projection=projection)
                     rows = (record,)
                 else:
-                    header, records = _projection(body)
+                    header, records = projection(path)
                     if path != f"projections/{header.id}.jsonl" or header.job_id != manifest.job_id:
                         problems.append(_invalid(path + ".id", "Projection ID or job differs"))
                     for identifier in (header.segmentation_id, header.plan_id):
@@ -443,7 +452,7 @@ def _check_pass(record, entries, problems):
         problems.append(_invalid(f"records/{record.id}.json.pass", str(exc)))
 
 
-def _check_selection(record, contents, problems):
+def _check_selection(record, contents, problems, *, projection=None):
     try:
         if record.data["schema"] != "ai-transcribe-layer-selection/1":
             raise ValueError("Unsupported layer selection schema")
@@ -454,7 +463,8 @@ def _check_selection(record, contents, problems):
         else:
             names = [name for name, body in contents.items() if name.startswith("projections/")
                      and TranscriptHeader.from_bytes(body.split(b"\n", 1)[0]).options.get("layer_selection") == {"path": path}]
-        selected = [_projection(contents[name]) for name in names if name in contents]
+        selected = [(projection(name) if projection else _projection(contents[name]))
+                    for name in names if name in contents]
         selected = [(h, rows) for h, rows in selected if h.options.get("layer_selection") == {"path": path}]
         if len(selected) != 1:
             raise ValueError("Layer selection must belong to exactly one projection")

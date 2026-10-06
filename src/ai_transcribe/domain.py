@@ -9,6 +9,7 @@ import secrets
 import types
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from enum import Enum
+from functools import cache
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 EVIDENCE_SCHEMA = "ai-transcribe-evidence/1"
@@ -140,12 +141,23 @@ def _encode(value):
     if isinstance(value, Enum):
         return value.value
     if is_dataclass(value):
-        return {f.name: _encode(getattr(value, f.name)) for f in fields(value)}
+        return {f.name: _encode(getattr(value, f.name)) for f in _wire_fields(type(value))}
     if isinstance(value, dict):
         return {key: _encode(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
         return [_encode(item) for item in value]
     return value
+
+
+@cache
+def _wire_fields(annotation):
+    return fields(annotation)
+
+
+@cache
+def _wire_schema(annotation):
+    members = _wire_fields(annotation)
+    return members, frozenset(f.name for f in members), get_type_hints(annotation)
 
 
 def _decode(annotation, value, path):
@@ -180,12 +192,11 @@ def _decode(annotation, value, path):
         if is_dataclass(annotation):
             if not isinstance(value, dict):
                 raise ValueError("expected object")
-            names = {f.name for f in fields(annotation)}
+            members, names, hints = _wire_schema(annotation)
             for name in sorted(value.keys() - names):
                 raise SchemaError(f"{path}.{name}", "unknown field")
-            hints = get_type_hints(annotation)
             kwargs = {}
-            for f in fields(annotation):
+            for f in members:
                 if f.name not in value:
                     if f.default is MISSING and f.default_factory is MISSING:
                         raise SchemaError(f"{path}.{f.name}", "required field")
