@@ -59,14 +59,30 @@ def ledger_total(path):
     if not path.exists():
         return Decimal(0)
     total = Decimal(0)
+    attempts = {}
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             row = json.loads(line)
             if row.get("schema") != LEDGER_SCHEMA:
                 raise ValueError("unrecognized spend ledger schema")
             reported = row["provider_reported_cost_usd"]
-            total += dollars(reported if reported is not None else row["estimate_usd"])
-    return total
+            cost = dollars(reported if reported is not None else row["estimate_usd"])
+            if reported == 0 and row.get("http_status") is not None and 200 <= row["http_status"] < 300:
+                cost = dollars(row["estimate_usd"])
+            state = row.get("state")
+            if state is None:
+                total += cost
+            elif state in ("dispatching", "completed"):
+                identifier = row["attempt_id"]
+                if not isinstance(identifier, str) or not identifier:
+                    raise ValueError("invalid spend attempt identifier")
+                previous = attempts.get(identifier)
+                if previous is not None and (previous[0] == state or state == "dispatching"):
+                    raise ValueError("duplicate or out-of-order spend attempt")
+                attempts[identifier] = (state, dollars(row["estimate_usd"]) if state == "dispatching" else cost)
+            else:
+                raise ValueError("unrecognized spend attempt state")
+    return total + sum((cost for _, cost in attempts.values()), Decimal(0))
 
 
 def estimates(matrix, windows):
@@ -142,7 +158,14 @@ class SpendRun:
                 started = time.perf_counter()
                 dispatch_offset = max(0.0, time.monotonic() - job_started_monotonic)
                 dispatched_at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
+                dispatch = {"schema": LEDGER_SCHEMA, "state": "dispatching", "run_id": self.run_id,
+                    "route": variant["route"], "recording_id": clip.get("recording_id", clip["id"]),
+                    "slice_id": clip["id"], "attempt_id": str(uuid.uuid4()), "job_attempt_id": str(attempt.id),
+                    "audio_seconds": seconds, "provider_reported_cost_usd": None, "estimate_usd": float(estimate),
+                    "dispatch_job_offset_seconds": dispatch_offset, "dispatched_at_utc": dispatched_at}
+                self.append(dispatch)
                 response, raw, error = None, {}, None
+                undispatched = False
                 try:
                     response = self.transport(request)
                     try:
@@ -150,19 +173,17 @@ class SpendRun:
                         raw = value if isinstance(value, dict) else {}
                     except (ValueError, UnicodeError):
                         pass
-                except (TransportUnavailable, httpx.ConnectError, httpx.ConnectTimeout):
+                except (TransportUnavailable, httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    undispatched, error = True, type(exc).__name__
                     raise
                 except BaseException as exc:
                     error = type(exc).__name__
                     raise
                 finally:
                     if response is not None or error:
-                        entry = {"schema": LEDGER_SCHEMA, "run_id": self.run_id, "route": variant["route"],
-                            "recording_id": clip.get("recording_id", clip["id"]), "slice_id": clip["id"],
-                            "attempt_id": str(attempt.id), "audio_seconds": seconds,
-                            "provider_reported_cost_usd": _reported_cost(raw), "estimate_usd": float(estimate),
+                        entry = {**dispatch, "state": "completed",
+                            "provider_reported_cost_usd": 0 if undispatched else _reported_cost(raw),
                             "wall_seconds": time.perf_counter() - started,
-                            "dispatch_job_offset_seconds": dispatch_offset, "dispatched_at_utc": dispatched_at,
                             "response_headers": _response_headers(response.headers) if response else {},
                             "http_status": response.status if response else None,
                             "retry_after": retry_after(response), "error": error,
@@ -170,7 +191,8 @@ class SpendRun:
                             "reported_provider": raw.get("provider") if isinstance(raw.get("provider"), str) else None}
                         entry.update(timing_report(candidate(variant["route"]), raw, chunk))
                         self.append(entry)
-                        requests.append(entry)
+                        if not undispatched:
+                            requests.append(entry)
                         if response is not None and 200 <= response.status < 300:
                             pending[source.id] = max(Decimal(0), pending.get(source.id, Decimal(0)) - estimate)
                             if chunk.core_end == source.core_end:

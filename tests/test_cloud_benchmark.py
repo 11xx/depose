@@ -65,7 +65,10 @@ def test_cloud_uses_production_payload_adapter_and_retained_projection(tmp_path,
     assert report["cloud"]["provider_reported_cost_usd"] == .001
     assert report["cloud"]["reported_usd_per_audio_minute"] == pytest.approx(.001 / 61.25 * 60)
     assert report["asr_seconds_dispatched"] == 61.25
-    ledger, = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    dispatch, ledger = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    assert dispatch["state"] == "dispatching" and ledger["state"] == "completed"
+    assert dispatch["attempt_id"] == ledger["attempt_id"]
+    assert dispatch["job_attempt_id"] == ledger["job_attempt_id"]
     from datetime import datetime
     assert ledger["dispatch_job_offset_seconds"] >= 0
     assert datetime.fromisoformat(ledger["dispatched_at_utc"]).utcoffset().total_seconds() == 0
@@ -175,7 +178,7 @@ def test_offline_overlap_rescoring_matches_production_and_preserves_source(tmp_p
 def test_existing_spend_is_charged_and_unknown_cost_is_reserved(tmp_path):
     run(tmp_path, transport=lambda r: HTTPResponse(200, b'{"text":"Example"}'))
     total = cloud.ledger_total(tmp_path / "spend.jsonl")
-    assert total == Decimal(str(json.loads((tmp_path / "spend.jsonl").read_text())["estimate_usd"]))
+    assert total == Decimal(str(json.loads((tmp_path / "spend.jsonl").read_text().splitlines()[0])["estimate_usd"]))
     with pytest.raises(ValueError, match="ledger exceeds"):
         bench.run_matrix(corpus(tmp_path), config(), tmp_path / "results-next", budget_usd=float(total) * 1.5,
             runner=FakeTools(duration=61.25), sampler_factory=no_gpu_sampler,
@@ -449,3 +452,96 @@ def test_cloud_plus_local_alignment_uses_existing_evidence_pass(tmp_path, monkey
     if failure is None:
         assert report["words"][0]["start"] == .25
     assert verify_bundle(tmp_path / "results/synthetic/media") == ()
+
+
+@pytest.mark.parametrize("reported", [None, 0, .001])
+def test_dispatch_reservation_is_durable_and_completion_supersedes_it(tmp_path, reported):
+    def transport(request):
+        row, = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+        assert row["state"] == "dispatching"
+        assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(str(row["estimate_usd"]))
+        return HTTPResponse(200, json.dumps({"text": "Example", "cost": reported}).encode())
+
+    report, = run(tmp_path, transport=transport)
+    estimate = report["cloud"]["requests"][0]["estimate_usd"]
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(str(estimate if reported in (None, 0) else reported))
+    assert report["cloud"]["provider_reported_cost_usd"] == reported
+
+
+def test_process_death_between_dispatch_and_completion_keeps_budget_charged(tmp_path):
+    import multiprocessing
+    import os
+
+    def child():
+        run(tmp_path, transport=lambda request: os._exit(23))
+
+    process = multiprocessing.get_context("fork").Process(target=child)
+    process.start()
+    process.join(timeout=20)
+    if process.is_alive():
+        process.kill()
+        process.join()
+        pytest.fail("crash fixture did not exit")
+    assert process.exitcode == 23
+    row, = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    assert row["state"] == "dispatching"
+    total = cloud.ledger_total(tmp_path / "spend.jsonl")
+    assert total == Decimal(str(row["estimate_usd"])) > 0
+    with pytest.raises(ValueError, match="ledger exceeds"):
+        bench.run_matrix(corpus(tmp_path), config(), tmp_path / "results-next", budget_usd=float(total) * 1.5,
+            runner=FakeTools(duration=61.25), sampler_factory=no_gpu_sampler,
+            http_transport=lambda request: pytest.fail("dispatch after crash exceeded budget"))
+
+
+@pytest.mark.parametrize("failed_state", ["dispatching", "completed"])
+def test_failed_ledger_append_blocks_dispatch_or_keeps_reservation(tmp_path, monkeypatch, failed_state):
+    append = cloud.SpendRun.append
+    calls = []
+
+    def fail(self, row):
+        if row["state"] == failed_state:
+            raise OSError("example append failure")
+        append(self, row)
+
+    def transport(request):
+        calls.append(request)
+        return HTTPResponse(200, b'{"text":"Example","cost":0}')
+
+    monkeypatch.setattr(cloud.SpendRun, "append", fail)
+    report, = run(tmp_path, transport=transport)
+    assert report["status"] == "failed"
+    assert len(calls) == (failed_state == "completed")
+    total = cloud.ledger_total(tmp_path / "spend.jsonl")
+    assert (total > 0) == (failed_state == "completed")
+
+
+@pytest.mark.parametrize("failure", [cloud.TransportUnavailable, httpx.ConnectError, httpx.ConnectTimeout])
+def test_known_connection_refusal_completes_reservation_without_spend(tmp_path, failure):
+    def transport(request):
+        raise failure("example refusal")
+
+    report, = run(tmp_path, transport=transport)
+    assert report["status"] == "failed" and not report["cloud"]["requests"]
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == 0
+    rows = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    assert rows and len(rows) % 2 == 0
+    assert [r["state"] for r in rows] == ["dispatching", "completed"] * (len(rows) // 2)
+    assert len({r["attempt_id"] for r in rows}) == len(rows) // 2
+
+
+def test_legacy_ledger_rows_keep_independent_charges(tmp_path):
+    path = tmp_path / "spend.jsonl"
+    row = {"schema": cloud.LEDGER_SCHEMA, "attempt_id": "example", "estimate_usd": .01,
+           "provider_reported_cost_usd": None}
+    path.write_text(json.dumps(row) + "\n" + json.dumps({**row, "provider_reported_cost_usd": .02}) + "\n")
+    assert cloud.ledger_total(path) == Decimal(".03")
+
+
+@pytest.mark.parametrize("state", ["unknown", "dispatching", "completed"])
+def test_invalid_or_duplicate_attempt_rows_fail_closed(tmp_path, state):
+    path = tmp_path / "spend.jsonl"
+    row = {"schema": cloud.LEDGER_SCHEMA, "state": state, "attempt_id": "example",
+           "estimate_usd": .01, "provider_reported_cost_usd": 0}
+    path.write_text((json.dumps(row) + "\n") * 2)
+    with pytest.raises(ValueError):
+        cloud.ledger_total(path)

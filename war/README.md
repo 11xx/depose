@@ -241,6 +241,8 @@ uv run python war/local_benchmark.py \
 The ceiling includes previous ledger spend and every arm, slice and repetition.
 The default ledger is `spend.jsonl` beside the results directory; reuse one
 ledger across probes. The ledger must be outside the fresh results directory.
+Separate ledger paths have separate budgets; the $4.00 cap applies to one ledger,
+not to cumulative spending across different ledgers.
 Keep it private with the corpus and results.
 Before the first request, catalog estimates from prepared plans plus previous
 spend must fit. Each transport call checks the charge already recorded plus the
@@ -248,19 +250,26 @@ remaining reservation before dispatch. An unexpectedly large provider charge
 can exceed its estimate; it is retained and stops further cloud dispatch when
 the remaining run cannot fit. Local arms can still complete.
 
-Completed HTTP calls, including error responses, append durable JSON lines with
+Each HTTP dispatch first appends a durable `dispatching` JSON line under the
+ledger lock. Its estimate counts as spend until a `completed` row with the same
+`attempt_id` supersedes it. Process death or a failed completion append leaves
+the estimate charged. Legacy rows without a state each count independently.
+Completed calls, including error responses, append rows with
 run and request attempt IDs, route, recording and slice IDs, audio seconds,
 catalog estimate, reported cost, latency, HTTP status, `Retry-After`, reported
 provider/model and timing observations. Missing charges and indeterminate
-transport failures consume their catalog estimate. Known setup and connection
-refusals do not consume spend. Ledger reads and appends use a lock and malformed
-ledgers refuse execution; the ledger is the cumulative accounting source.
+transport failures consume their catalog estimate. Successful responses reporting
+zero cost also consume the estimate: a zero provider charge does not establish
+that upstream billing was free. Observations retain the reported zero cost.
+Known setup and connection refusals do not consume spend. Budget checks and
+appends share a ledger lock. Malformed ledgers refuse execution; the ledger is
+the cumulative accounting source.
 Each spend row carries `dispatched_at_utc` (UTC ISO 8601) and
-`dispatch_job_offset_seconds` (monotonic offset within its cloud job), plus the
-allowed response headers, including `X-Generation-ID`. Transport durations
+`dispatch_job_offset_seconds` (monotonic offset within its cloud job). Completion
+rows carry allowed response headers, including `X-Generation-ID`. Transport durations
 exclude scheduled pacing and retry waits. Production request evidence records
-the same clock origin and its waits separately; comparisons should join by
-attempt identity.
+the same clock origin and its waits separately; `job_attempt_id` joins to that
+evidence, while `attempt_id` identifies each transport dispatch in the ledger.
 
 Per-attempt cloud observations and the cloud summary expose reported and catalog
 USD per dispatched audio minute, request latency, failures and eligible quality.
