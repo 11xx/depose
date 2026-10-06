@@ -42,6 +42,21 @@ def skipped_intervals(segmentation, reference):
             for r in segmentation.speech_map.regions if r.selection is Selection.NOT_SELECTED]
 
 
+def detector_tail_seconds(detected, reference):
+    if detected is None:
+        return None
+    spans = [span for p in detected.speech_map.options.get("passes", [])
+             if p["options"]["kind"] == "detector" and p["outcome"]["status"] == "succeeded"
+             and any(c["label"] in {"speech", "singing"} for c in p["options"]["values"]["classes"])
+             for span in p["uncovered"]]
+    cursor = reference.samples
+    for span in sorted(spans, key=lambda s: s["end"], reverse=True):
+        if span["end"] < cursor:
+            break
+        cursor = min(cursor, span["start"])
+    return (reference.samples - cursor) / reference.sample_rate
+
+
 def region_attempt(clip, variant, assets, reference, plan, segmentation, regions, directory, settings, preparation, *,
                    paths, launcher, sampler_factory, writer, runner):
     from local_benchmark import asset_key, resolve_assets, run_attempt, skipped_report, SCHEMA
@@ -56,7 +71,9 @@ def region_attempt(clip, variant, assets, reference, plan, segmentation, regions
     if reason:
         report = skipped_report(clip, variant, directory, preparation, reason)
         report["regions"] = {"policy": policy.to_dict(), "pass": regions.entry if regions else None,
-                             "status": "unavailable", "reason": reason, "would_skip": None, "skipped": None}
+                             "status": "unavailable", "reason": reason, "would_skip": None, "skipped": None,
+                             "selected_core_seconds": None, "uncovered_detector_tail_seconds": None,
+                             "control_core_limit_seconds": None}
     else:
         would_skip = skipped_intervals(selected(reference, writer, regions, replace(policy, mode="gate")), reference) if available else None
         source_plan = plan
@@ -93,6 +110,12 @@ def region_attempt(clip, variant, assets, reference, plan, segmentation, regions
             "status": "available" if available else "not-requested", "reason": None,
             "would_skip": would_skip, "skipped": skipped_intervals(segmentation, reference) if policy.mode == "gate" else [],
             "source_plan_id": str(source_plan.plan.id)}
+        core_samples = sum(round(r.end * reference.sample_rate) - round(r.start * reference.sample_rate)
+                           for r in segmentation.speech_map.regions if r.selection is Selection.SELECTED)
+        tail = detector_tail_seconds(regions.detected if regions else None, reference)
+        report["regions"].update(selected_core_seconds=core_samples / reference.sample_rate,
+                                 uncovered_detector_tail_seconds=tail,
+                                 control_core_limit_seconds=2 * policy.padding_seconds + tail if tail is not None else None)
     report["region_metrics"] = region_metrics(report)
     (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     return report
@@ -108,6 +131,8 @@ def region_metrics(report, auditor=None):
     would_subtitle = interval_audit(subtitles, hypothetical, language) if subtitles and hypothetical is not None else None
     whisper = interval_audit(auditor["words"], hypothetical, language, word_timing=True) if auditor and hypothetical is not None else None
     return {"asr_seconds_dispatched": report["asr_seconds_dispatched"],
+            **{key: regions.get(key) for key in ("selected_core_seconds", "uncovered_detector_tail_seconds",
+                                               "control_core_limit_seconds")},
             "control_inserted_characters": report["scores"]["controls"]["inserted_characters"] if report["status"] != "skipped" else None,
             "control_loops": report["scores"]["controls"]["repetition_loops"] if report["status"] != "skipped" else None,
             "subtitle_audit": subtitle, "would_skip_subtitle_audit": would_subtitle,

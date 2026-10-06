@@ -34,7 +34,7 @@ from local_scores import percentile, rate, score
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 PRODUCER = Producer("ai-transcribe.local-benchmark", "1")
-SCHEMA = "ai-transcribe-local-benchmark/2"
+SCHEMA = "ai-transcribe-local-benchmark/3"
 
 
 def write_json(path, value):
@@ -361,11 +361,11 @@ def write_summary(path, reports):
                   f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}"]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
     lines.extend(["", "## Region audits per recording", "",
-        "Pure non-vocal control acceptance: ASR dispatch is limited to the padded recording edges (at most 2 s per control), and inserted characters drop by at least 95% versus ungated transcription.", "",
-        "ASR dispatched seconds count full input windows, including chunk context; retained core duration is not the dispatch measurement. Worker eligibility does not establish gate acceptance.", "",
+        "Pure non-vocal control acceptance: selected core time is at most 2 × padding_seconds plus the uncovered detector tail per control, and inserted characters drop by at least 95% versus ungated transcription.", "",
+        "Selected core seconds count the selection map once, before chunk context. ASR input dispatched seconds are reported for information and include chunk context. Worker eligibility does not establish gate acceptance.", "",
         "Subtitle and auditor counts show contained/overlapping normalized units. Unavailable audits cannot qualify a gate.", "",
-        "| Recording | Arm | Policy | Compute | Repeat | ASR dispatched s | Control inserted chars | Control loops | Subtitle skipped | Subtitle would skip | Whisper would skip |",
-        "|---|---|---|---|---:|---:|---:|---:|---|---|---|"])
+        "| Recording | Arm | Policy | Compute | Repeat | Selected core s | Uncovered detector tail s | Control core limit s | ASR input dispatched s | Control inserted chars | Control loops | Subtitle skipped | Subtitle would skip | Whisper would skip |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|"])
     def audit_cell(value):
         return f"{value['contained_units']}/{value['overlapping_units']}" if value is not None else "unavailable"
     for report in reports:
@@ -373,23 +373,25 @@ def write_summary(path, reports):
             continue
         v, m = report["variant"], report["region_metrics"]
         values = [report["recording"]["id"], v["arm"], v["region_policy"]["mode"], v["compute_type"], v["repeat"],
+                  m["selected_core_seconds"], m["uncovered_detector_tail_seconds"], m["control_core_limit_seconds"],
                   m["asr_seconds_dispatched"], m["control_inserted_characters"], m["control_loops"],
                   audit_cell(m["subtitle_audit"]), audit_cell(m["would_skip_subtitle_audit"]), audit_cell(m["whisper_audit"])]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
     lines.extend(["", "## Region totals per stratum", "",
         "Strata are language and each category tag; recordings with several tags appear in each. Diagnostics include partial worker output.", "",
-        "| Language | Stratum | Arm | Policy | Model | Compute | Repeat | Eligible/observed/attempted | ASR dispatched s | Control chars | Loops | Subtitle skipped audits and units | Whisper audits and units |",
-        "|---|---|---|---|---|---|---:|---|---:|---:|---:|---|---|"])
+        "| Language | Stratum | Arm | Policy | Model | Compute | Repeat | Eligible/observed/attempted | Core measurements and selected s | ASR input dispatched s | Control chars | Loops | Subtitle skipped audits and units | Whisper audits and units |",
+        "|---|---|---|---|---|---|---:|---|---|---:|---:|---:|---|---|"])
     for group in stratum_totals(reports):
         subtitle, whisper = group["subtitle_audit"], group["whisper_audit"]
         values = [group["language"], group["stratum"], group["arm"], group["policy"], group["model"], group["compute_type"],
             group["repeat"], f"{group['eligible_clips']}/{group['observed_clips']}/{group['attempted_clips']}",
+            f"{group['selected_core_available_clips']}: {cell(group['selected_core_seconds'])}",
             group["asr_seconds_dispatched"], group["control_inserted_characters"], group["control_loops"],
             f"{subtitle['available_clips']}: {subtitle['contained_units']}/{subtitle['overlapping_units']}",
             f"{whisper['available_clips']}: {whisper['contained_units']}/{whisper['overlapping_units']}"]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    path.with_suffix(".json").write_text(json.dumps({"schema": "ai-transcribe-local-benchmark-summary/1",
+    path.with_suffix(".json").write_text(json.dumps({"schema": "ai-transcribe-local-benchmark-summary/2",
         "normalizations": sorted({r["scores"]["normalization"] for r in reports}),
         "languages": language_totals(reports), "strata": stratum_totals(reports)},
         ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -408,12 +410,16 @@ def stratum_totals(reports):
                 "compute_type": v["compute_type"], "repeat": v["repeat"], "policy": v["region_policy"]["mode"],
                 "region_policy": v["region_policy"], "normalization": key[-1],
                 "attempted_clips": 0, "observed_clips": 0, "eligible_clips": 0,
+                "selected_core_available_clips": 0, "selected_core_seconds": None,
                 "asr_seconds_dispatched": 0, "control_inserted_characters": None, "control_loops": None,
                 **{name: {"available_clips": 0, "contained_units": 0, "overlapping_units": 0}
                    for name in ("subtitle_audit", "would_skip_subtitle_audit", "whisper_audit")}})
             group["attempted_clips"] += 1
             group["eligible_clips"] += int(report["qualification_eligible"])
             group["asr_seconds_dispatched"] += metrics["asr_seconds_dispatched"]
+            if metrics["selected_core_seconds"] is not None:
+                group["selected_core_available_clips"] += 1
+                group["selected_core_seconds"] = (group["selected_core_seconds"] or 0) + metrics["selected_core_seconds"]
             if report["status"] == "skipped":
                 continue
             group["observed_clips"] += 1

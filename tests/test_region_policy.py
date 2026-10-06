@@ -106,6 +106,24 @@ def test_invalid_qualification_provenance_refuses(key, qualification):
         effective_region_policies(sources=frozen)
 
 
+@pytest.mark.parametrize("key,value", [("vocal_threshold", .15), ("min_skip_seconds", 10),
+                                     ("bridge_seconds", 3), ("padding_seconds", 0)])
+def test_qualification_provenance_requires_the_revision_qualified_value(key, value):
+    frozen = effective_region_policies()
+    frozen["cloud"][key]["value"] = value
+    with pytest.raises(ValueError, match="qualification provenance"):
+        effective_region_policies(sources=frozen)
+
+
+@pytest.mark.parametrize("key,value", [("project", "example"), ("document", "docs/example.md"),
+                                     ("revision", "abcdef0")])
+def test_unknown_qualification_source_refuses(key, value):
+    frozen = effective_region_policies()
+    frozen["cloud"]["vocal_threshold"]["qualification"][key] = value
+    with pytest.raises(ValueError, match="qualification provenance"):
+        effective_region_policies(sources=frozen)
+
+
 def test_submission_freezes_all_route_policies_and_fingerprint(tmp_path):
     configure('[regions.cohere-transcribe]\nrequires_regions = true')
     request = ProvideRequest("/srv/media/example.wav", str(tmp_path / "bundle"))

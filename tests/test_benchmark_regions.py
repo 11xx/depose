@@ -43,6 +43,22 @@ def test_benchmark_region_defaults_and_arm_overrides():
                for v in matrix)
 
 
+def test_detector_tail_counts_only_contiguous_uncovered_vocal_evidence():
+    from types import SimpleNamespace
+    from local_regions import detector_tail_seconds
+
+    def detector(label, spans, status="succeeded"):
+        return {"options": {"kind": "detector", "values": {"classes": [{"label": label}]}},
+                "outcome": {"status": status}, "uncovered": [{"start": a, "end": b} for a, b in spans]}
+
+    source = SimpleNamespace(speech_map=SimpleNamespace(options={"passes": [
+        detector("speech", [(10, 20), (85, 95), (95, 100)]), detector("singing", [(90, 100)]),
+        detector("music", [(0, 100)]), detector("speech", [(0, 100)], "failed")]}))
+    reference = SimpleNamespace(samples=100, sample_rate=10)
+    assert detector_tail_seconds(source, reference) == 1.5
+    assert detector_tail_seconds(None, reference) is None
+
+
 def test_regions_shared_across_engines_and_audited_against_ungated_words(tmp_path, owned):
     paths, install = owned
     install()
@@ -76,7 +92,10 @@ def test_regions_shared_across_engines_and_audited_against_ungated_words(tmp_pat
     assert len(bench.language_totals(reports)) == 6
     text = (output / "summary.md").read_text()
     assert "Region totals per stratum" in text and "Whisper would skip" in text
+    assert "selected core time is at most 2 × padding_seconds plus the uncovered detector tail" in text
+    assert "Selected core s" in text and "ASR input dispatched s" in text
     summary = json.loads((output / "summary.json").read_text())
+    assert summary["schema"] == "ai-transcribe-local-benchmark-summary/2"
     assert len(summary["strata"]) == 6
     assert all(g["whisper_audit"]["available_clips"] == 1 for g in summary["strata"])
     persisted = json.loads((output / "synthetic/run-003/report.json").read_text())
@@ -106,6 +125,8 @@ def test_unavailable_regions_skip_arms_and_automatic_auditor_without_model_prefl
     assert all(r["status"] == "skipped" and r["error"] for r in reports)
     assert all(r["region_metrics"]["whisper_audit"] is None for r in reports)
     assert all(r["region_metrics"]["asr_seconds_dispatched"] == 0 for r in reports)
+    assert all(r["region_metrics"][key] is None for r in reports for key in
+               ("selected_core_seconds", "uncovered_detector_tail_seconds", "control_core_limit_seconds"))
     if not registered_binary:
         code, message, state = "regions-unavailable", "Region executable is not registered", "unavailable"
     elif failure is None:
@@ -150,6 +171,42 @@ def test_live_phonotope_bundle_runs_observe_gate_and_automatic_auditor(tmp_path,
     speech_map = detection(output / "synthetic/media")
     assert speech_map.options["schema"] == "phonotope-regions/1"
     assert {"energy.track", "aed.track", "evidence.json", "partition.json"} <= speech_map.options["bundle"]["files"].keys()
+    assert verify_bundle(output / "synthetic/media") == ()
+
+
+@pytest.mark.parametrize("mode,padding,tail", [("music", 1, 0), ("tail", 1, .02), ("music", .5, 0)])
+def test_pure_control_reports_selected_core_tail_allowance_and_input_dispatch(tmp_path, owned, mode, padding, tail):
+    paths, install = owned
+    install()
+    phonotope_executable(tmp_path, paths, mode)
+    path, clip = manifest(tmp_path)
+    clip["tags"] = ["music", "silence-control"]
+    clip["reference_segments"] = [{"start": 0, "end": 61.25, "text": ""}]
+    clip["word_boundaries"] = []
+    manifest(tmp_path, [clip])
+    settings = {"repeats": 1, "region_policies": ["off", "gate"], "region_options": {"padding_seconds": padding},
+                "arms": [{"id": "whisper", "route": "local:faster-whisper", "models": ["large-v3"],
+                          "compute_types": ["float16"]}]}
+    output = tmp_path / "results"
+    off, gate = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, output,
+        paths=paths, runner=FakeMedia(), sampler_factory=no_gpu_sampler)
+    assert all(r["qualification_eligible"] for r in (off, gate))
+    assert off["region_metrics"]["selected_core_seconds"] == 61.25
+    metrics = gate["region_metrics"]
+    assert metrics["selected_core_seconds"] == pytest.approx(2 * padding + tail)
+    assert metrics["uncovered_detector_tail_seconds"] == pytest.approx(tail)
+    assert metrics["control_core_limit_seconds"] == pytest.approx(2 * padding + tail)
+    assert metrics["asr_seconds_dispatched"] == pytest.approx(4 * padding + tail)
+    assert metrics["control_inserted_characters"] is not None
+    persisted = json.loads((output / "synthetic/run-002/report.json").read_text())
+    assert persisted["schema"] == "ai-transcribe-local-benchmark/3"
+    assert persisted["region_metrics"] == metrics
+    groups = [g for g in bench.stratum_totals([gate])]
+    assert all(g["selected_core_available_clips"] == 1 and
+               g["selected_core_seconds"] == pytest.approx(2 * padding + tail) for g in groups)
+    text = (output / "summary.md").read_text()
+    assert "Uncovered detector tail s | Control core limit s | ASR input dispatched s" in text
+    assert "at least 95% versus ungated" in text
     assert verify_bundle(output / "synthetic/media") == ()
 
 
@@ -259,6 +316,8 @@ def test_gate_on_instrumental_requires_asr_assets_for_padded_edges(tmp_path):
     assert gate["status"] == "skipped" and not gate["qualification_eligible"]
     assert gate["regions"]["skipped"] == [{"start": 1, "end": 60.25, "reason": "not-transcribed-non-vocal"}]
     assert gate["region_metrics"]["asr_seconds_dispatched"] == 0
+    assert gate["region_metrics"]["selected_core_seconds"] == 2
+    assert gate["region_metrics"]["control_core_limit_seconds"] == 2
     assert gate["region_metrics"]["control_inserted_characters"] is None
     assert gate["region_metrics"]["control_loops"] is None
     assert gate["passes"] == []
@@ -296,6 +355,7 @@ def test_stratum_totals_keep_failed_diagnostics_and_missing_audits_separate():
     assert (group["attempted_clips"], group["observed_clips"], group["eligible_clips"]) == (2, 1, 0)
     assert group["control_inserted_characters"] == 20 and group["control_loops"] == 2
     assert group["asr_seconds_dispatched"] == 2
+    assert group["selected_core_seconds"] is None and group["selected_core_available_clips"] == 0
     assert group["whisper_audit"]["available_clips"] == 0
 
 
@@ -324,6 +384,10 @@ def test_cohere_observe_and_gate_dispatch_passes_on_same_map(tmp_path, monkeypat
     assert observe["region_metrics"]["control_inserted_characters"] > 0
     assert gate["status"] == "complete" and gate["region_metrics"]["control_inserted_characters"] > 0
     assert 0 < gate["region_metrics"]["asr_seconds_dispatched"] < 61.25 and auditor["status"] == "skipped"
+    assert gate["region_metrics"]["selected_core_seconds"] == 2
+    assert gate["region_metrics"]["uncovered_detector_tail_seconds"] == 0
+    assert gate["region_metrics"]["control_core_limit_seconds"] == 2
+    assert gate["region_metrics"]["asr_seconds_dispatched"] == 4
     assert gate["regions"]["skipped"] == [{"start": 1, "end": 60.25, "reason": "not-transcribed-non-vocal"}]
 
 
@@ -353,6 +417,7 @@ def test_selected_region_audits_follow_shifted_source_clock(tmp_path, owned):
     assert gate["regions"]["skipped"][0]["end"] == 27
     assert gate["region_metrics"]["subtitle_audit"]["contained_units"] == 0
     assert gate["region_metrics"]["whisper_audit"]["contained_units"] == 0
+    assert gate["region_metrics"]["selected_core_seconds"] == 33.25
 
 
 @pytest.mark.parametrize("mutate", [False, True])

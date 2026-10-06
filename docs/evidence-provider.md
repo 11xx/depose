@@ -1011,7 +1011,9 @@ The built-in options are `vocal_threshold = 0.20`, `min_skip_seconds = 30`,
 Their qualification source is phonotope's `docs/qualification.md` at revision
 `23345f3`. Built-in threshold entries in `region_policy_sources` retain this
 source as `qualification` metadata; settings and request overrides retain
-their own provenance. Frozen policies preserve the source they were submitted
+their own provenance. Frozen qualification metadata must name a supported
+source revision and match that revision's qualified value for the option.
+Frozen policies preserve the source they were submitted
 with, including policies without qualification metadata.
 Gate uses `max(speech, singing)` and excludes only continuously low vocal
 scores in sufficiently long runs after short-gap bridging; music cannot

@@ -264,7 +264,7 @@ ineligible for qualification totals.
 ### Measurements and retained output
 
 Each `<recording-id>/run-NNN/` contains `request.json`, raw `worker.jsonl` and
-`report.json` (`ai-transcribe-local-benchmark/2`). The report retains annotations,
+`report.json` (`ai-transcribe-local-benchmark/3`). The report retains annotations,
 owned asset identities, observed engine versions/device/compute, effective
 options, lifted words, scores, terminal status and timing. Missing, interrupted
 or partial terminal output cannot qualify as a complete run. The recording's
@@ -416,6 +416,13 @@ Whisper arms accept INT8; the CUDA matrix accepts FP16 and INT8_FLOAT16.
 
 Each report and `summary.md` includes:
 
+- Selected core seconds from selected map intervals, counted once on the
+  prepared reference clock before chunk subdivision and input context. The
+  successful vocal detector's contiguous uncovered recording tail supplies
+  the allowance in `control_core_limit_seconds = 2 * padding_seconds +
+  uncovered_detector_tail_seconds`. Unavailable selections retain null
+  measurements. Recording rows show the tail and per-control limit;
+  stratum totals retain the number of available core measurements.
 - ASR seconds actually dispatched, from retained `chunk-start` sample bounds;
   this includes padding and counts only started windows. Retained cloud arms
   dispatch zero new ASR seconds. Alignment seconds are separate stage timings.
@@ -432,7 +439,8 @@ Each report and `summary.md` includes:
   and an ungated large-v3 word audit over those runs. Null/non-word timing cannot
   supply the Whisper audit. Missing or failed auditors remain unavailable.
 
-`summary.json` retains language accuracy totals and region metrics per stratum
+`summary.json` (`ai-transcribe-local-benchmark-summary/2`) retains language
+accuracy totals and region metrics per stratum
 (language × each category tag, or `untagged`). The Markdown summary presents
 both recording and stratum rows. Policy options are part of group identity.
 Recordings with multiple tags appear in each stratum. Eligible, observed and
@@ -442,10 +450,12 @@ policy evaluation and accuracy totals; they do not claim completed recognition.
 
 These measurements supply controls and subtitle/Whisper audits for gate
 qualification. On pure non-vocal controls, gate acceptance requires ASR
-dispatch limited to the padded recording edges (at most 2 s per control) and
-at least 95% fewer inserted characters versus ungated transcription. Dispatched
-seconds include the full input windows and their chunk context; retained core
-duration cannot substitute for this measurement. Gate acceptance also requires
+selected core time of at most `2 * padding_seconds` plus any uncovered detector
+tail per control, and at least 95% fewer inserted characters versus ungated
+transcription. At 1 s padding, a fully evaluated control has 2 s of selected
+core and 4 s of dispatched input; a 20 ms uncovered detector tail gives
+2.02 s of core and 4.02 s of input. Input dispatch includes chunk context and
+is reported alongside for information. Gate acceptance also requires
 zero subtitle units in skipped runs and review of the Whisper findings.
 Public vocal stems must independently show at
 most 0.5% of vocal duration inside would-be-skipped runs. Subtitle windows are

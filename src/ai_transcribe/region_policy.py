@@ -10,6 +10,8 @@ from .domain import Wire
 FAMILIES = ("faster-whisper", "cohere-transcribe", "cloud")
 THRESHOLDS = ("vocal_threshold", "min_skip_seconds", "bridge_seconds", "padding_seconds")
 DEFAULT_QUALIFICATION = {"project": "phonotope", "document": "docs/qualification.md", "revision": "23345f3"}
+QUALIFIED_DEFAULTS = {"23345f3": {"vocal_threshold": .20, "min_skip_seconds": 30.0,
+                                  "bridge_seconds": 2.0, "padding_seconds": 1.0}}
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,11 @@ def effective_region_policies(*, sources=None, **request):
                         or not isinstance(qualification, dict) or set(qualification) != set(DEFAULT_QUALIFICATION)
                         or any(not isinstance(item, str) or not item for item in qualification.values())):
                     raise ValueError(f"region_policy_sources.{family}.{key}: invalid qualification provenance")
+                if qualification is not None:
+                    qualified = QUALIFIED_DEFAULTS.get(qualification["revision"])
+                    if (qualification["project"] != "phonotope" or qualification["document"] != "docs/qualification.md"
+                            or qualified is None or value != qualified[key]):
+                        raise ValueError(f"region_policy_sources.{family}.{key}: invalid qualification provenance")
             else:
                 value, origin = settings.get(key, default), "settings" if key in settings else "default"
                 qualification = DEFAULT_QUALIFICATION if key in THRESHOLDS and origin == "default" else None
