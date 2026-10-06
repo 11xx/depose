@@ -240,6 +240,11 @@ class JobStore:
                                (str(job_id), str(receipt_id), key_hash, str(digest), body, Status().to_bytes()))
             return Receipt(receipt_id, job_id, key, digest)
 
+    def has_job(self, job_id: OpaqueId) -> bool:
+        require_kind(job_id, IdKind.JOB)
+        with self._connection() as connection:
+            return connection.execute("SELECT 1 FROM jobs WHERE id=?", (str(job_id),)).fetchone() is not None
+
     def job_status(self, job_id: OpaqueId) -> JobSnapshot:
         require_kind(job_id, IdKind.JOB)
         with self._connection() as connection:

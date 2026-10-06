@@ -516,16 +516,12 @@ def run(args, *, store=None, policy=None, runner=None, worker=None, http_transpo
 def _run(request, signature, directory, args, store, policy, runner, worker, http_transport):
     with _lock(directory):
         entry = _current(directory)
-        reused = entry is not None and entry["request_sha256"] == signature and not args.force
-        if entry is not None and not reused and not args.force:
-            try:
-                saved = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request
-            except ProviderFailure as exc:
-                if exc.problem.code is not ErrorCode.INVALID_REQUEST or exc.problem.message != "Unknown job identifier":
-                    raise
-            else:
-                reused = (entry["request_sha256"] == _signature_value(saved)
-                          and _signature(ProvideRequest.from_dict({**saved, "cloud_retry_frozen": True})) == signature)
+        available = entry is not None and not args.force and store.has_job(OpaqueId.parse(entry["job_id"]))
+        reused = available and entry["request_sha256"] == signature
+        if available and not reused:
+            saved = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request
+            reused = (entry["request_sha256"] == _signature_value(saved)
+                      and _signature(ProvideRequest.from_dict({**saved, "cloud_retry_frozen": True})) == signature)
         if reused:
             bundle = _bundle_path(directory, entry)
             result = job_result(entry["job_id"], store=store)

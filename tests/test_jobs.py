@@ -33,6 +33,17 @@ def test_submission_is_durable_and_does_not_execute(tmp_path):
         assert JobSnapshot.from_bytes(snapshot.to_bytes()) == snapshot
 
 
+def test_job_existence_checks_persisted_identity(tmp_path):
+    with JobStore(tmp_path / "state") as store:
+        assert not store.has_job(OpaqueId.mint(IdKind.JOB))
+        receipt = store.submit(REQUEST)
+        assert store.has_job(receipt.job_id)
+        with pytest.raises(ValueError):
+            store.has_job(OpaqueId.mint(IdKind.ATTEMPT))
+    with JobStore(tmp_path / "state") as store:
+        assert store.has_job(receipt.job_id)
+
+
 def test_operation_key_conflict_and_canonical_key_order(tmp_path):
     with JobStore(tmp_path) as store:
         receipt = store.submit(REQUEST, operation_key="example-key")

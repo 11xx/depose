@@ -592,7 +592,8 @@ def test_retry_aware_signature_from_existing_job_is_reused(command, monkeypatch,
         assert "Task cost: $0 (reused job)" in stderr
 
 
-def test_changed_request_submits_when_recorded_job_is_missing(command, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("changed", [False, True])
+def test_request_submits_when_recorded_job_is_missing(command, tmp_path, monkeypatch, capsys, changed):
     from ai_transcribe.jobs import JobStore
     argv, request, policy, store, tools, calls = command
     args = [*argv, "--model", "openai:gpt-transcribe"]
@@ -603,7 +604,7 @@ def test_changed_request_submits_when_recorded_job_is_missing(command, tmp_path,
     with JobStore(tmp_path / "fresh-jobs") as fresh_store:
         monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=fresh_store,
             policy=policy, runner=tools, http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}')))
-        assert cli.main([*args, "--chunk-seconds", "2"]) == 0
+        assert cli.main([*args, *(["--chunk-seconds", "2"] if changed else [])]) == 0
         output, stderr = transcript(capsys)
         second, second_bundle = current(output.parent)
         assert second["job_id"] != first["job_id"] and second_bundle != first_bundle
