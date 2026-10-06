@@ -8,6 +8,8 @@ from pathlib import Path
 
 LABELS = ("speech", "singing", "music", "silence", "other")
 HYSTERESIS = {"on": 0.5, "off": 0.5, "min_on_samples": 0, "min_off_samples": 0}
+CPU_IDENTITY = {"architecture": "example-arch", "models": ["Example CPU"],
+                "feature_sets": [["feature-a", "feature-b"]]}
 
 
 def canonical(value):
@@ -89,11 +91,25 @@ def bundle(directory, descriptor, mode):
             "classes": [{"label": label, "smoothing_frames": 5 if mode == "smoothing" else 1,
                          "hysteresis": HYSTERESIS} for label in LABELS[:3]]}}, "states": []}
     passes, segments, cells = [energy], [], []
-    if mode != "energy":
+    failures = {"aed-failed": ("failed", "detector-failed"),
+                "aed-invalid-scores": ("failed", "invalid-scores"),
+                "aed-unavailable": ("unavailable", "provider-unavailable"),
+                "cuda-unavailable": ("unavailable", "provider-unavailable"),
+                "success-no-track": ("succeeded", None)}
+    if mode in failures:
+        status, code = failures[mode]
+        learned.update(outcome={"status": status, "error_code": code}, track=None, uncovered=[span(0, samples)],
+            states=[{"label": label, "span": span(0, samples), "state": "not-evaluated"} for label in LABELS])
+        if mode == "cuda-unavailable":
+            learned["options"]["values"].update(provider="CUDAExecutionProvider", device="cuda", requested_device="cuda")
+        passes.append(learned)
+        cells = [{"span": span(0, samples), "labels": [
+            {"pass_id": "energy", "label": "other", "mean": 1.0, "maximum": 1.0}]}]
+    elif mode != "energy":
         count = (1 + (samples - 400) // 160 if samples >= 400 else 0) if mode == "tail" else (samples + 159) // 160
-        if mode == "partial":
+        if mode in ("partial", "partial-invalid-scores"):
             count //= 2
-            learned["outcome"] = {"status": "failed", "error_code": "detector-failed"}
+            learned["outcome"] = {"status": "failed", "error_code": "invalid-scores" if mode == "partial-invalid-scores" else "detector-failed"}
         covered = min(samples, count * 160)
         vocal_label = "singing" if mode in ("singing", "conflict-singing") else "speech"
         split = min(5 * 16000, covered) if mode in ("three-class", "singing", "conflict", "conflict-singing", "presence") else 0
@@ -161,6 +177,23 @@ def bundle(directory, descriptor, mode):
         for cell in cells:
             cell["labels"].append({"pass_id": "aed-check", "label": "music", "mean": 1.0, "maximum": 1.0})
             cell["labels"].sort(key=lambda s: (LABELS.index(s["label"]), s["pass_id"]))
+    if mode.startswith("cpu-identity"):
+        cpu = deepcopy(CPU_IDENTITY)
+        if mode == "cpu-identity-extra":
+            cpu["extra"] = "example"
+        elif mode == "cpu-identity-empty":
+            cpu["architecture"] = ""
+        elif mode == "cpu-identity-duplicate":
+            cpu["models"] *= 2
+        elif mode == "cpu-identity-unsorted":
+            cpu["feature_sets"] = [["feature-b"], ["feature-a"]]
+        elif mode == "cpu-identity-empty-features":
+            cpu["feature_sets"] = [[]]
+        elif mode == "cpu-identity-type":
+            cpu["models"] = "Example CPU"
+        elif mode == "cpu-identity-missing":
+            del cpu["feature_sets"]
+        learned["options"]["values"]["cpu_identity"] = None if mode == "cpu-identity-null" else cpu
     evidence = {"schema": "phonotope-regions/1", "input": descriptor,
         "producer": {"name": "phonotope", "version": "2026.10.5", "commit": "unknown", "dirty": False,
                      "asset_manifest_digests": []}, "passes": passes, "segments": segments,
@@ -190,6 +223,8 @@ def bundle(directory, descriptor, mode):
         del learned["options"]["values"]["classes"][0]["smoothing_frames"]
     elif mode == "zero-smoothing":
         learned["options"]["values"]["classes"][0]["smoothing_frames"] = 0
+    elif mode == "unknown-failure-code":
+        learned["outcome"] = {"status": "failed", "error_code": "example-error"}
     if mode in ("conflict-duplicate", "conflict-missing-label", "conflict-kind", "conflict-extra"):
         conflict = evidence["disagreements"][0]
         if mode == "conflict-duplicate":
@@ -241,9 +276,10 @@ def main(mode):
         import time
         Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
         time.sleep(60)
-    if mode in ("failure", "provider-unavailable", "exit-mismatch", "schema-cli-error") or mode in ("verify-failure", "verify-execution-failure") and operation == "verify":
+    if mode in ("failure", "provider-unavailable", "invalid-scores-error", "exit-mismatch", "schema-cli-error") or mode in ("verify-failure", "verify-execution-failure") and operation == "verify":
         print(canonical({"schema": "phonotope-cli/2" if mode == "schema-cli-error" else "phonotope-cli/1", "status": "error", "operation": operation,
-                         "error": {"code": "provider-unavailable" if mode == "provider-unavailable" else
+                         "error": {"code": "invalid-scores" if mode == "invalid-scores-error" else
+                                   "provider-unavailable" if mode == "provider-unavailable" else
                                    "detector" if operation == "detect" or mode == "verify-execution-failure" else "integrity",
                                    "message": "Example failure", "exit_code": 7 if mode == "exit-mismatch" else
                                    6 if operation == "detect" else 4}}).decode(), end="")
@@ -256,7 +292,7 @@ def main(mode):
         parser.add_argument("--device", required=True)
         parser.add_argument("--threads", type=int, required=True)
         args = parser.parse_args(sys.argv[2:])
-        assert args.device == "cpu" and args.threads == 1
+        assert args.device == ("cuda" if mode == "cuda-unavailable" else "cpu") and args.threads == 1
         assert digest(Path(args.pcm).read_bytes()) == args.sha256
         directory = Path(args.out)
         bundle(directory, {"pcm_sha256": args.sha256, "samples": int(args.samples), "sample_rate": 16000,

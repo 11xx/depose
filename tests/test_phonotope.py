@@ -19,7 +19,7 @@ from test_provider_list import install_assets
 from test_provider_surface import context, fake_worker, records
 from test_region_pass import projections
 from test_regions import audio
-from phonotope_fixture import bundle
+from phonotope_fixture import bundle, CPU_IDENTITY
 
 
 def executable(tmp_path, paths, mode):
@@ -114,9 +114,95 @@ def test_gate_retains_unknown_and_records_nonvocal_coverage(context, tmp_path, m
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
+@pytest.mark.parametrize("mode", ["cpu-identity", "cpu-identity-null"])
+def test_optional_cpu_identity_is_retained_with_classification_evidence(context, tmp_path, mode):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, mode)
+    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+                     runner=FakeTools(duration=30), worker=fake_worker)
+    assert result.status.processing is Processing.SUCCEEDED
+    directory = Path(request.bundle_dir)
+    speech_map = detection(directory)
+    expected = CPU_IDENTITY if mode == "cpu-identity" else None
+    assert speech_map.options["passes"][1]["options"]["values"]["cpu_identity"] == expected
+    retained = speech_map.options["bundle"]["files"]["evidence.json"]
+    raw = json.loads((directory / retained["path"]).read_text())
+    assert raw["passes"][1]["options"]["values"]["cpu_identity"] == expected
+    entry = next(r for r in records(directory) if r.kind == "evidence-pass" and r.data["kind"] == "classify-regions")
+    assert {"path": f"records/{speech_map.id}.json"} in entry.data["references"]
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("mode,status,code,prefix", [
+    ("aed-failed", "failed", "detector-failed", False),
+    ("aed-invalid-scores", "failed", "invalid-scores", False),
+    ("aed-unavailable", "unavailable", "provider-unavailable", False),
+    ("partial", "failed", "detector-failed", True),
+    ("partial-invalid-scores", "failed", "invalid-scores", True),
+])
+@pytest.mark.parametrize("required", [False, True])
+def test_published_aed_failures_retain_outcomes_and_never_gate(context, tmp_path, mode, status, code, prefix, required):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, mode)
+    chunks = []
+
+    def worker(path, *args, **kwargs):
+        chunks.extend(json.loads(path.read_text())["chunks"])
+        return fake_worker(path, *args, **kwargs)
+
+    result = provide(replace(request, region_mode="gate", requires_regions=required), store=store, policy=policy,
+                     runner=FakeTools(duration=100), worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED, result.problems
+    assert result.status.result_kind is ResultKind.PARTIAL
+    assert sum(c["core_end"] - c["core_start"] for c in chunks) == 100
+    directory = Path(request.bundle_dir)
+    speech_map = detection(directory)
+    aed = speech_map.options["passes"][1]
+    assert aed["outcome"] == {"status": status, "error_code": code}
+    assert (aed["track"] is not None) is prefix
+    assert all(r.classification is Classification.UNKNOWN for r in speech_map.regions)
+    assert ("aed.track" in speech_map.options["bundle"]["files"]) is prefix
+    entry = next(r for r in records(directory) if r.kind == "evidence-pass" and r.data["kind"] == "classify-regions")
+    assert entry.data["status"]["processing"] == "succeeded" and entry.data["status"]["result_kind"] == "partial"
+    assert not any(r.get("state") == "not-selected" for _, rows in projections(directory) for r in rows)
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("real", [False, pytest.param(True, marks=pytest.mark.skipif(
+    not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into native CUDA-unavailable evidence"))])
+def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, real):
+    from ai_transcribe.local.assets import LocalPaths
+    from ai_transcribe.region_pass import ReturnedRegionMap
+    from ai_transcribe.region_policy import RegionPolicy
+    from ai_transcribe.regions import RegionSegmenter
+    from ai_transcribe.segment import segment_audio
+
+    reference, writer = audio
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    pinned = (register_executable("phonotope", Path(os.environ["PHONOTOPE_BIN"]).absolute(), paths=paths) if real else
+              executable(tmp_path, paths, "cuda-unavailable"))
+    speech_map = PhonotopeRegionsAdapter().classify(reference, pinned, work_directory=tmp_path,
+        options={"device": "cuda", "threads": 1}, writer=writer)
+    aed = speech_map.options["passes"][1]
+    assert aed["outcome"] == {"status": "unavailable", "error_code": "provider-unavailable"}
+    assert aed["track"] is None
+    assert aed["options"]["values"]["requested_device"] == "cuda"
+    assert aed["options"]["values"]["provider"] == "CUDAExecutionProvider"
+    assert all(r.classification is Classification.UNKNOWN for r in speech_map.regions)
+    detected = segment_audio(reference, writer, segmenter=ReturnedRegionMap(speech_map))
+    selected = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
+    assert all(r.selection is Selection.SELECTED for r in selected.regions)
+    writer.finish()
+    assert verify_bundle(writer.directory) == ()
+
+
 @pytest.mark.parametrize("mode", ["digest", "clock", "signed-zero", "count", "producer-name", "producer-version", "unknown-field", "duplicate-field", "verify-failure",
                                   "missing-device", "device-mismatch", "missing-smoothing", "zero-smoothing", "conflict-duplicate",
-                                  "conflict-missing-label", "conflict-kind", "conflict-extra"])
+                                  "conflict-missing-label", "conflict-kind", "conflict-extra", "success-no-track", "unknown-failure-code",
+                                  "cpu-identity-extra", "cpu-identity-empty", "cpu-identity-duplicate", "cpu-identity-unsorted",
+                                  "cpu-identity-empty-features", "cpu-identity-type", "cpu-identity-missing"])
 def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -162,7 +248,7 @@ def test_unsupported_contract_is_unavailable_with_recovery(context, tmp_path, mo
 
 
 @pytest.mark.parametrize("mode", ["crash", "malformed-error", "signal", "verify-crash", "failure",
-                                  "verify-execution-failure", "exit-mismatch"])
+                                  "verify-execution-failure", "exit-mismatch", "invalid-scores-error"])
 @pytest.mark.parametrize("region_mode", ["observe", "gate"])
 @pytest.mark.parametrize("required", [False, True])
 def test_execution_failure_falls_back_or_refuses_required_regions(context, tmp_path, mode, region_mode, required):
@@ -353,6 +439,8 @@ def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
     assert energy["id"] == "energy" and aed["id"] == "aed"
     assert energy["outcome"]["status"] == aed["outcome"]["status"] == "succeeded"
     assert aed["options"]["values"]["requested_device"] == aed["options"]["values"]["device"] == "cpu"
+    cpu = aed["options"]["values"]["cpu_identity"]
+    assert set(cpu) == {"architecture", "models", "feature_sets"} and cpu["architecture"]
     assert all(c["smoothing_frames"] > 0 for c in aed["options"]["values"]["classes"])
     assert {c["label"] for c in aed["track"]["columns"]} == {"speech", "singing", "music"}
     assert {"energy.track", "aed.track"} <= result.options["bundle"]["files"].keys()

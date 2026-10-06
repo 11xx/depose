@@ -67,8 +67,12 @@ with the prepared WAV, complete-file SHA-256, sample count and literal clock,
 then calls `verify`. Unsupported versions of phonotope's CLI or bundle contracts
 make regions unavailable with executable-registration or policy-change recovery.
 The strict v1 reader rejects unknown or duplicate fields, invalid scores and
-identity mismatches. The bundle's producer name and release version must match
-the pinned executable's `--version`; a mismatch is an integrity failure.
+identity mismatches. Detector options accept optional `cpu_identity` with its
+architecture, sorted unique CPU models and sorted unique feature sets. The
+original identity is retained in the detector map and provider evidence; its
+absence does not establish CPU equivalence. The bundle's producer name and
+release version must match the pinned executable's `--version`; a mismatch is
+an integrity failure.
 Clock comparison preserves binary64 values, including signed zero. Invalid
 input or bundle integrity refuses recognition. Detector crashes, timeouts and
 non-integrity execution errors leave region evidence unavailable and fail open
@@ -78,8 +82,10 @@ allowance is about 17 times the measured single-thread cost of 7 seconds per
 audio hour, with a two-minute startup allowance. A timed-out process is killed
 and reaped before fallback.
 Detection explicitly requests CPU execution with one AED thread. The reader
-requires the requested/resolved device and thread count to agree with that
-profile and retains each class's positive `smoothing_frames` with its
+requires the requested device and thread count to agree with that profile;
+a successful learned pass must resolve to CPU. Unavailable outcomes retain
+their requested provider/device without claiming execution. The reader
+retains each class's positive `smoothing_frames` with its
 hysteresis. Native scores supply selection maxima; verified smoothed states
 and hysteresis determine active labels.
 
@@ -91,11 +97,15 @@ detector-native namespaced scores, fusion and disagreement evidence. Native
 tracks supply interval maxima for gating, including evaluated absent labels;
 partition segment maxima preserve hysteresis activity. Scores remain
 uncalibrated. Energy-only output cannot establish vocal absence. Unsupported
-or unevaluated vocal states produce selected unknown regions. Uncovered spans
-stay selected when speech or singing scores are missing; their classification
-follows the label states and need not be unknown.
+or unevaluated vocal states produce selected unknown regions. Uncovered vocal
+spans stay selected with unknown classification.
 Failed or unavailable subpasses keep their outcomes and any verified score
-prefix; available region evidence carries a partial pass result.
+prefix; available region evidence carries a partial pass result. Exit 0
+establishes publication, not successful AED execution. Only a successful
+vocal pass with native scores covering a span can establish absence there;
+failed, unavailable and unrequested vocal passes keep audio selected,
+including any retained prefix. `invalid-scores` is a typed failed-pass code.
+An unavailable CUDA AED request can publish energy-only evidence with exit 0.
 Default detection requests energy and FireRed AED. Both pass records remain
 present when a pass is omitted; unrequested passes have no sidecar and do not
 establish absence. AED supplies speech, singing and music; energy silence or

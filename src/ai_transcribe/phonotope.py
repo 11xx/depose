@@ -26,6 +26,8 @@ SPAN = {"start": int, "end": int}
 CLOCK = {"offset": float, "rate": float}
 INPUT = {"pcm_sha256": "digest", "samples": int, "sample_rate": int, "format": str, "clock": CLOCK}
 HYSTERESIS = {"on": "score", "off": "score", "min_on_samples": int, "min_off_samples": int}
+CPU_IDENTITY = {"architecture": str, "models": [str], "feature_sets": [[str]]}
+FAILURE_CODES = {"detector-failed", "provider-unavailable", "invalid-scores", "input-changed", "cancelled"}
 COLUMN = {"native_name": str, "label": (LABELS, None),
           "kind": {"sigmoid-uncalibrated", "rms-amplitude", "binary"}}
 TRACK = {"path": str, "sha256": "digest", "bytes": int, "frames": int, "columns": [COLUMN]}
@@ -36,8 +38,7 @@ PASS = {"id": str, "kind": {"energy", "learned"}, "detector": DETECTOR,
                        "tail": {"partial", "snip"}},
         "halo": {"left_frames": int, "right_frames": int}, "options": "options",
         "outcome": {"status": {"succeeded", "failed", "unavailable", "not-requested"},
-                    "error_code": ({"detector-failed", "provider-unavailable", "invalid-scores",
-                                    "input-changed", "cancelled"}, None)},
+                    "error_code": (FAILURE_CODES, None)},
         "uncovered": [SPAN], "states": [{"span": SPAN, "label": LABELS, "state": STATES}],
         "track": (TRACK, None)}
 CELL = {"span": SPAN, "labels": [{"label": LABELS, "pass_id": str, "mean": "score", "maximum": "score"}]}
@@ -81,7 +82,17 @@ def _shape(value, shape):
                    {"provider": str, "device": str, "requested_device": str, "runtime_version": str,
                     "threads": "positive-integer", "block_frames": "positive-integer",
                     "classes": [{"label": LABELS, "smoothing_frames": "positive-integer", "hysteresis": HYSTERESIS}]})
+        if value["kind"] == "detector" and "cpu_identity" in value["values"]:
+            options["cpu_identity"] = (CPU_IDENTITY, None)
         _shape(value["values"], options)
+        cpu = value["values"].get("cpu_identity")
+        if cpu is not None and (not cpu["architecture"] or any(not model for model in cpu["models"])
+                or cpu["models"] != sorted(set(cpu["models"]))
+                or any(not features or any(not feature for feature in features)
+                       or features != sorted(set(features)) for features in cpu["feature_sets"])
+                or cpu["feature_sets"] != [list(features) for features in
+                                          sorted({tuple(features) for features in cpu["feature_sets"]})]):
+            raise ValueError("invalid phonotope CPU identity")
     elif shape == "positive-integer":
         if type(value) is not int or value <= 0:
             raise ValueError("expected positive phonotope integer")
@@ -203,6 +214,11 @@ def _bundle(directory, summary, reference):
         raise ValueError("phonotope evidence inventory differs")
     for p in evidence["passes"]:
         track = p["track"]
+        status, code = p["outcome"]["status"], p["outcome"]["error_code"]
+        if (status == "succeeded" and (track is None or code is not None)
+                or status in {"failed", "unavailable"} and code is None
+                or status == "not-requested" and (track is not None or code is not None)):
+            raise ValueError("phonotope pass outcome and track disagree")
         if track and inventory.get(track["path"]) != {key: track[key] for key in ("path", "bytes", "sha256")} | {"role": "track"}:
             raise ValueError("phonotope track binding differs")
     return evidence, manifest_bytes, members
@@ -333,11 +349,13 @@ def _map(paths, evidence, reference, references):
         active_conflicts.difference_update(conflict_ends.get(left, ()))
         active_conflicts.update(conflict_starts.get(left, ()))
         active = evidence["partition"][bisect_right(partition_starts, left) - 1]["labels"]
-        states, scores, labels = {}, {}, {}
+        states, scores, labels, evaluated = {}, {}, {}, {}
         for key, p in passes.items():
             states[key] = {label: rows[bisect_right(state_starts[key][label], left) - 1]["state"]
                            for label, rows in state_rows[key].items()}
             scores[key] = dict(maxima[key][index])
+            evaluated[key] = (p["outcome"]["status"] == "succeeded" and p["track"] is not None
+                              and not any(span["start"] < right and left < span["end"] for span in p["uncovered"]))
             for name, score in scores[key].items():
                 if name not in labels or labels[name].score < score:
                     labels[name] = RegionLabel(name, detectors[key], score)
@@ -352,7 +370,9 @@ def _map(paths, evidence, reference, references):
             label, key, score = item["label"], item["pass_id"], item["maximum"]
             if label not in labels or labels[label].score < score:
                 labels[label] = RegionLabel(label, detectors[key], score)
-        vocal = {label: [states[key][label] for key, p in passes.items() if p["options"]["kind"] == "detector" and
+        vocal = {label: [states[key][label] if evaluated[key] and
+                        any(c["label"] == label and c["native_name"] in scores[key] for c in p["track"]["columns"])
+                        else "not-evaluated" for key, p in passes.items() if p["options"]["kind"] == "detector" and
                         any(c["label"] == label for c in p["options"]["values"]["classes"])]
                  for label in ("speech", "singing")}
         unknown = any(not values or any(s in {"not-evaluated", "not-requested"} for s in values) for values in vocal.values())
@@ -393,7 +413,8 @@ class PhonotopeRegionsAdapter:
             for p in evidence["passes"]:
                 if p["options"]["kind"] == "detector":
                     execution = p["options"]["values"]
-                    if (execution["requested_device"] != options["device"] or execution["device"] != "cpu"
+                    if (execution["requested_device"] != options["device"]
+                            or p["outcome"]["status"] == "succeeded" and execution["device"] != "cpu"
                             or execution["threads"] != options["threads"]):
                         raise ValueError("phonotope execution profile differs from request")
             references, retained = [], {}
