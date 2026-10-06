@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from dataclasses import replace
 
 import pytest
@@ -24,6 +25,11 @@ def test_route_defaults_and_operator_requirement():
     assert policy_values(policies["cohere-transcribe"]) == RegionPolicy(mode="gate")
     assert policy_values(policies["faster-whisper"]) == RegionPolicy()
     assert policy_values(policies["cloud"]) == RegionPolicy()
+    for policy in policies.values():
+        for key, value in {"vocal_threshold": .20, "min_skip_seconds": 30, "bridge_seconds": 2,
+                           "padding_seconds": 1}.items():
+            assert policy[key] == {"value": value, "source": "default", "qualification": {
+                "project": "phonotope", "document": "docs/qualification.md", "revision": "23345f3"}}
     configure('[regions.cohere-transcribe]\nrequires_regions = true\n')
     policies = effective_region_policies()
     assert policies["cohere-transcribe"]["requires_regions"] == {"value": True, "source": "settings"}
@@ -62,6 +68,39 @@ def test_common_family_and_request_precedence():
     assert all(p["mode"] == {"value": "observe", "source": "request"} for p in policies.values())
     assert all(p["vocal_threshold"] == {"value": .12, "source": "settings"} for p in policies.values())
     assert all(p["bridge_seconds"] == {"value": 3, "source": "request"} for p in policies.values())
+
+
+def test_qualification_provenance_is_frozen_and_overrides_keep_their_own_source():
+    frozen = effective_region_policies()
+    configure('[regions]\nvocal_threshold = 0.1\n')
+    assert effective_region_policies(sources=frozen) == frozen
+    overridden = effective_region_policies(sources=frozen, region_options={"vocal_threshold": .1})
+    assert all(p["vocal_threshold"] == {"value": .1, "source": "request"} for p in overridden.values())
+    configure('[regions]\nvocal_threshold = 0.20\n')
+    assert all(p["vocal_threshold"] == {"value": .20, "source": "settings"}
+               for p in effective_region_policies().values())
+    assert all(p["min_skip_seconds"] == {"value": 30, "source": "request"}
+               for p in effective_region_policies(region_options={"min_skip_seconds": 30}).values())
+
+
+def test_older_frozen_defaults_do_not_acquire_qualification_provenance():
+    frozen = deepcopy(effective_region_policies())
+    for policy in frozen.values():
+        for item in policy.values():
+            item.pop("qualification", None)
+        policy["vocal_threshold"]["value"] = .15
+        policy["min_skip_seconds"]["value"] = 10
+    assert effective_region_policies(sources=frozen) == frozen
+
+
+@pytest.mark.parametrize("key,qualification", [("mode", {"project": "phonotope", "document": "docs/qualification.md", "revision": "23345f3"}),
+    ("vocal_threshold", None), ("vocal_threshold", {}),
+    ("vocal_threshold", {"project": "phonotope", "document": "docs/qualification.md", "revision": 23345})])
+def test_invalid_qualification_provenance_refuses(key, qualification):
+    frozen = effective_region_policies()
+    frozen["cloud"][key]["qualification"] = qualification
+    with pytest.raises(ValueError, match="qualification provenance"):
+        effective_region_policies(sources=frozen)
 
 
 def test_submission_freezes_all_route_policies_and_fingerprint(tmp_path):

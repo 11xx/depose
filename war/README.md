@@ -373,9 +373,14 @@ sampled memory live in `preparation.regions`. `settings.region_provider` names t
 registered provider (default `phonotope`). Optional `[settings.region_options]`
 and `[settings.arms.region_options]` tables freeze `vocal_threshold`,
 `min_skip_seconds`, `bridge_seconds` and `padding_seconds`. Their defaults are
-vocal score 0.15, minimum skip 10 s, bridge 2 s and padding 1 s.
-The provider's region policy selects confidently non-vocal long runs using
-speech and singing maxima. Music alone cannot exclude a run.
+vocal score 0.20, minimum skip 30 s, bridge 2 s and padding 1 s, inherited from
+`RegionPolicy`. The qualification source is phonotope's `docs/qualification.md`
+at revision `23345f3`. The consumer policy uses speech and singing interval
+maxima strictly below the threshold, retains interior gaps of at most 2 s,
+and measures the minimum before padding both candidate ends, including
+recording edges. Detector-classified vocal presence remains selected as an
+additional conservative veto; music does not participate in exclusion.
+Fully non-vocal recordings dispatch the retained edges under these defaults.
 
 Off uses the fixed plan. Observe records labels and selects all samples. Gate
 uses the selected regions and padded inputs capped at 60 seconds for

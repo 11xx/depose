@@ -29,6 +29,20 @@ def registered(paths, tmp_path):
     register(SimpleNamespace(paths=paths), tmp_path)
 
 
+def test_benchmark_region_defaults_and_arm_overrides():
+    settings = {"profile": "cpu", "repeats": 1, "region_policies": ["gate"],
+                "arms": [{"id": "whisper", "route": "local:faster-whisper", "models": ["large-v3"]},
+                         {"id": "cohere", "route": "local:cohere-transcribe",
+                          "region_options": {"vocal_threshold": .1, "min_skip_seconds": 45}}]}
+    matrix = bench.variants(settings)
+    assert all(v["region_policy"]["vocal_threshold"] == .20 and v["region_policy"]["min_skip_seconds"] == 30
+               for v in matrix if v["arm"] != "cohere")
+    assert all(v["region_policy"]["vocal_threshold"] == .1 and v["region_policy"]["min_skip_seconds"] == 45
+               for v in matrix if v["arm"] == "cohere")
+    assert all(v["region_policy"]["bridge_seconds"] == 2 and v["region_policy"]["padding_seconds"] == 1
+               for v in matrix)
+
+
 def test_regions_shared_across_engines_and_audited_against_ungated_words(tmp_path, owned):
     paths, install = owned
     install()
@@ -46,12 +60,12 @@ def test_regions_shared_across_engines_and_audited_against_ungated_words(tmp_pat
     for report in reports:
         mode, m = report["variant"]["region_policy"]["mode"], report["region_metrics"]
         assert report["qualification_eligible"]
-        assert m["whisper_audit"]["contained_units"] == 1
-        assert m["whisper_audit"]["overlapping_units"] == 1
+        assert m["whisper_audit"]["contained_units"] == 0
+        assert m["whisper_audit"]["overlapping_units"] == 0
         if mode == "gate":
             assert 0 < m["asr_seconds_dispatched"] < 61.25
-            assert m["subtitle_audit"]["contained_units"] == 1
-            assert report["regions"]["skipped"] == [{"start": 0, "end": 29, "reason": "not-transcribed-non-vocal"}]
+            assert m["subtitle_audit"]["contained_units"] == 0
+            assert report["regions"]["skipped"] == [{"start": 1, "end": 29, "reason": "not-transcribed-non-vocal"}]
         else:
             assert m["asr_seconds_dispatched"] == 61.25
             assert m["subtitle_audit"]["contained_units"] == 0
@@ -66,7 +80,7 @@ def test_regions_shared_across_engines_and_audited_against_ungated_words(tmp_pat
     assert len(summary["strata"]) == 6
     assert all(g["whisper_audit"]["available_clips"] == 1 for g in summary["strata"])
     persisted = json.loads((output / "synthetic/run-003/report.json").read_text())
-    assert persisted["region_metrics"]["whisper_audit"]["contained_units"] == 1
+    assert persisted["region_metrics"]["whisper_audit"]["contained_units"] == 0
 
 
 @pytest.mark.parametrize("registered_binary,failure", [
@@ -130,7 +144,7 @@ def test_live_phonotope_bundle_runs_observe_gate_and_automatic_auditor(tmp_path,
     assert observe["regions"]["pass"]["route"] == "local:phonotope"
     assert observe["asr_seconds_dispatched"] == auditor["asr_seconds_dispatched"] == 61.25
     assert 0 < gate["asr_seconds_dispatched"] < 61.25
-    assert gate["regions"]["skipped"] == [{"start": 6, "end": 61.25, "reason": "not-transcribed-non-vocal"}]
+    assert gate["regions"]["skipped"] == [{"start": 6, "end": 60.25, "reason": "not-transcribed-non-vocal"}]
     assert auditor["variant"]["auditor_only"]
     assert all(r["region_metrics"]["whisper_audit"] is not None for r in (observe, gate, auditor))
     speech_map = detection(output / "synthetic/media")
@@ -228,7 +242,7 @@ def test_region_provider_failure_skips_recording_and_matrix_continues(tmp_path, 
     assert verify_bundle(output / "synthetic/media") == verify_bundle(output / "next/media") == ()
 
 
-def test_gate_on_instrumental_abstains_without_asr_or_aligner_assets(tmp_path):
+def test_gate_on_instrumental_requires_asr_assets_for_padded_edges(tmp_path):
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     registered(paths, tmp_path)
     path, clip = manifest(tmp_path)
@@ -242,11 +256,12 @@ def test_gate_on_instrumental_abstains_without_asr_or_aligner_assets(tmp_path):
         paths=paths, runner=FakeMedia(), region_adapter=Adapter([low(61.25)]),
         launcher=lambda *args, **kwargs: pytest.fail("worker started"), sampler_factory=no_gpu_sampler)
     gate, auditor = reports
-    assert gate["status"] == "abstained" and gate["qualification_eligible"]
+    assert gate["status"] == "skipped" and not gate["qualification_eligible"]
+    assert gate["regions"]["skipped"] == [{"start": 1, "end": 60.25, "reason": "not-transcribed-non-vocal"}]
     assert gate["region_metrics"]["asr_seconds_dispatched"] == 0
-    assert gate["region_metrics"]["control_inserted_characters"] == 0
-    assert gate["region_metrics"]["control_loops"] == 0
-    assert [p["kind"] for p in gate["passes"]] == ["transcribe"]
+    assert gate["region_metrics"]["control_inserted_characters"] is None
+    assert gate["region_metrics"]["control_loops"] is None
+    assert gate["passes"] == []
     assert auditor["status"] == "skipped" and gate["region_metrics"]["whisper_audit"] is None
     assert {g["stratum"] for g in bench.stratum_totals(reports)} == {"music", "silence-control"}
     assert verify_bundle(output / "synthetic/media") == ()
@@ -284,7 +299,7 @@ def test_stratum_totals_keep_failed_diagnostics_and_missing_audits_separate():
     assert group["whisper_audit"]["available_clips"] == 0
 
 
-def test_cohere_observe_dispatches_passes_and_gate_abstains_on_same_map(tmp_path, monkeypatch):
+def test_cohere_observe_and_gate_dispatch_passes_on_same_map(tmp_path, monkeypatch):
     from ai_transcribe.provider import ProviderPolicy
     from test_cohere_route import install, engine_worker
 
@@ -304,11 +319,12 @@ def test_cohere_observe_dispatches_passes_and_gate_abstains_on_same_map(tmp_path
         paths=paths, runner=FakeMedia(), region_adapter=adapter, sampler_factory=no_gpu_sampler,
         launcher=engine_worker(policy, tmp_path, monkeypatch, calls))
     observe, gate, auditor = reports
-    assert len(adapter.calls) == 1 and calls == ["cohere-transcribe", "qwen3-align"]
+    assert len(adapter.calls) == 1 and calls == ["cohere-transcribe", "qwen3-align"] * 2
     assert observe["qualification_eligible"] and observe["region_metrics"]["asr_seconds_dispatched"] > 61.25
     assert observe["region_metrics"]["control_inserted_characters"] > 0
-    assert gate["status"] == "abstained" and gate["region_metrics"]["control_inserted_characters"] == 0
-    assert gate["region_metrics"]["asr_seconds_dispatched"] == 0 and auditor["status"] == "skipped"
+    assert gate["status"] == "complete" and gate["region_metrics"]["control_inserted_characters"] > 0
+    assert 0 < gate["region_metrics"]["asr_seconds_dispatched"] < 61.25 and auditor["status"] == "skipped"
+    assert gate["regions"]["skipped"] == [{"start": 1, "end": 60.25, "reason": "not-transcribed-non-vocal"}]
 
 
 def test_selected_region_audits_follow_shifted_source_clock(tmp_path, owned):
@@ -333,10 +349,10 @@ def test_selected_region_audits_follow_shifted_source_clock(tmp_path, owned):
                           "compute_types": ["float16"]}]}
     off, gate = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, tmp_path / "results",
         paths=paths, runner=tools, region_adapter=Adapter([low(30), vocal(61.25)]), sampler_factory=no_gpu_sampler)
-    assert gate["regions"]["skipped"][0]["start"] == -2
+    assert gate["regions"]["skipped"][0]["start"] == -1
     assert gate["regions"]["skipped"][0]["end"] == 27
-    assert gate["region_metrics"]["subtitle_audit"]["contained_units"] == 1
-    assert gate["region_metrics"]["whisper_audit"]["contained_units"] == 1
+    assert gate["region_metrics"]["subtitle_audit"]["contained_units"] == 0
+    assert gate["region_metrics"]["whisper_audit"]["contained_units"] == 0
 
 
 @pytest.mark.parametrize("mutate", [False, True])

@@ -64,14 +64,16 @@ def vocal(end, *, singing=False):
 
 
 def test_gate_bridges_short_gaps_keeps_islands_and_pads_long_nonvocal_runs(audio):
-    segmentation = selected(audio, [vocal(5), low(7), vocal(8, singing=True), low(30), vocal(31), low(100)])
+    segmentation = selected(audio, [vocal(5), low(7), vocal(8, singing=True), low(40), vocal(41), low(100)])
     regions = segmentation.speech_map.regions
     assert [(r.start, r.end, r.selection) for r in regions] == [
-        (0, 9, Selection.SELECTED), (9, 29, Selection.NOT_SELECTED),
-        (29, 32, Selection.SELECTED), (32, 100, Selection.NOT_SELECTED)]
+        (0, 9, Selection.SELECTED), (9, 39, Selection.NOT_SELECTED),
+        (39, 42, Selection.SELECTED), (42, 99, Selection.NOT_SELECTED), (99, 100, Selection.SELECTED)]
     reference, writer = audio
     planned = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR, max_input_seconds=35))
-    assert [(c.core_start, c.core_end) for c in planned.plan.chunks] == [(0, 9), (29, 32)]
+    assert [(c.core_start, c.core_end) for c in planned.plan.chunks] == [(0, 9), (39, 42), (99, 100)]
+    assert planned.plan.options["region_policy_sources"]["min_skip_seconds"]["qualification"] == {
+        "project": "phonotope", "document": "docs/qualification.md", "revision": "23345f3"}
     projection = project((), planned.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
                          references=(segmentation.record, planned.record))
     skipped = [c for c in projection.coverage if c.state is CoverageState.NOT_SELECTED]
@@ -79,7 +81,7 @@ def test_gate_bridges_short_gaps_keeps_islands_and_pads_long_nonvocal_runs(audio
     assert skipped[0].decision["decider"]["package"] == "ai-transcribe.region-policy"
     assert skipped[0].decision["detectors"] == [DETECTOR.to_dict()]
     assert skipped[0].decision["context_only"] == [
-        {"window": "chunk-1", "start": 9, "end": 10}, {"window": "chunk-3", "start": 28, "end": 29}]
+        {"window": "chunk-1", "start": 9, "end": 10}, {"window": "chunk-3", "start": 38, "end": 39}]
     writer.add_projection(projection.header, projection.records)
     writer.finish()
     assert verify_bundle(writer.directory) == ()
@@ -90,18 +92,37 @@ def test_present_vocals_are_selected_even_with_low_native_scores(audio):
     assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)
 
 
-@pytest.mark.parametrize("score,expected", [(.149, Selection.NOT_SELECTED), (.15, Selection.SELECTED), (.9, Selection.SELECTED)])
-def test_strict_threshold_and_music_never_vetoes_voice(audio, score, expected):
-    segmentation = selected(audio, [low(100, singing=score)])
-    assert segmentation.speech_map.regions[0].selection is expected
+@pytest.mark.parametrize("score,skips", [(.199, True), (.20, False), (.9, False)])
+@pytest.mark.parametrize("label", ["speech", "singing"])
+def test_strict_threshold_and_music_never_vetoes_voice(audio, score, skips, label):
+    segmentation = selected(audio, [low(100, **{label: score})])
+    assert any(r.selection is Selection.NOT_SELECTED for r in segmentation.speech_map.regions) is skips
 
 
 def test_skip_duration_boundary_and_large_bridge(audio):
-    cells = [low(9.99), vocal(10), low(20), vocal(100)]
+    cells = [low(29.99), vocal(30), low(60), vocal(100)]
     segmentation = selected(audio, cells)
-    assert [(r.start, r.end) for r in segmentation.speech_map.regions if r.selection is Selection.NOT_SELECTED] == [(11, 19)]
-    segmentation = selected(audio, cells, policy=RegionPolicy(mode="gate", bridge_seconds=10))
+    assert [(r.start, r.end) for r in segmentation.speech_map.regions if r.selection is Selection.NOT_SELECTED] == [(31, 59)]
+    segmentation = selected(audio, cells, policy=RegionPolicy(mode="gate", bridge_seconds=30))
     assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)
+
+
+def test_fully_nonvocal_recording_retains_padded_edges(audio):
+    segmentation = selected(audio, [low(100)])
+    assert [(r.start, r.end, r.selection) for r in segmentation.speech_map.regions] == [
+        (0, 1, Selection.SELECTED), (1, 99, Selection.NOT_SELECTED), (99, 100, Selection.SELECTED)]
+    reference, writer = audio
+    planned = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR))
+    assert [(c.core_start, c.core_end, c.input_start, c.input_end) for c in planned.plan.chunks] == [
+        (0, 1, 0, 2), (99, 100, 98, 100)]
+
+
+@pytest.mark.parametrize("gap,skipped", [(2, [(0, 2), (98, 100)]),
+    (2 + 1 / 16000, [(0, 2), (3, 5 + 1 / 16000), (98, 100)])])
+def test_bridge_retains_only_interior_gaps_at_most_the_limit(audio, gap, skipped):
+    segmentation = selected(audio, [low(2), vocal(3), low(3 + gap), vocal(98), low(100)],
+                            policy=RegionPolicy(mode="gate", min_skip_seconds=1, padding_seconds=0))
+    assert [(r.start, r.end) for r in segmentation.speech_map.regions if r.selection is Selection.NOT_SELECTED] == skipped
 
 
 @pytest.mark.parametrize("aggregation,cell", [
@@ -111,6 +132,15 @@ def test_skip_duration_boundary_and_large_bridge(audio):
 def test_incomplete_uncertain_or_mean_evidence_fails_open(audio, aggregation, cell):
     segmentation = selected(audio, [cell], aggregation=aggregation)
     assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)
+
+
+def test_uncertain_selection_stays_selected_with_low_scores(audio):
+    reference, writer = audio
+    source = region_map(reference, [low(100)])
+    source = replace(source, regions=(replace(source.regions[0], selection=Selection.UNKNOWN),))
+    detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
+    result = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
+    assert all(r.selection is Selection.SELECTED for r in result.regions)
 
 
 def test_observe_preserves_fixed_cores_and_retains_fine_labels(audio):

@@ -9,6 +9,7 @@ from .domain import Wire
 
 FAMILIES = ("faster-whisper", "cohere-transcribe", "cloud")
 THRESHOLDS = ("vocal_threshold", "min_skip_seconds", "bridge_seconds", "padding_seconds")
+DEFAULT_QUALIFICATION = {"project": "phonotope", "document": "docs/qualification.md", "revision": "23345f3"}
 
 
 @dataclass(frozen=True)
@@ -16,8 +17,8 @@ class RegionPolicy(Wire):
     mode: str = "observe"
     requires_regions: bool = False
     provider: str = "phonotope"
-    vocal_threshold: float = 0.15
-    min_skip_seconds: float = 10.0
+    vocal_threshold: float = 0.20
+    min_skip_seconds: float = 30.0
     bridge_seconds: float = 2.0
     padding_seconds: float = 1.0
 
@@ -82,17 +83,25 @@ def effective_region_policies(*, sources=None, **request):
         for key, default in defaults.items():
             if sources is not None:
                 prior = sources[family][key]
-                if (not isinstance(prior, dict) or set(prior) != {"value", "source"}
+                if (not isinstance(prior, dict) or set(prior) not in ({"value", "source"}, {"value", "source", "qualification"})
                         or prior["source"] not in ("default", "settings", "request")):
                     raise ValueError(f"region_policy_sources.{family}.{key}: invalid provenance")
                 value, origin = prior["value"], prior["source"]
+                qualification = prior.get("qualification")
+                if "qualification" in prior and (key not in THRESHOLDS or origin != "default"
+                        or not isinstance(qualification, dict) or set(qualification) != set(DEFAULT_QUALIFICATION)
+                        or any(not isinstance(item, str) or not item for item in qualification.values())):
+                    raise ValueError(f"region_policy_sources.{family}.{key}: invalid qualification provenance")
             else:
                 value, origin = settings.get(key, default), "settings" if key in settings else "default"
+                qualification = DEFAULT_QUALIFICATION if key in THRESHOLDS and origin == "default" else None
             if key in overrides and overrides[key] != value:
                 value, origin = overrides[key], "request"
             elif key in overrides and (sources is None or key == "mode"):
                 origin = "request"
             policy[key] = {"value": value, "source": origin}
+            if qualification is not None and origin == "default":
+                policy[key]["qualification"] = dict(qualification)
         RegionPolicy.from_dict({key: item["value"] for key, item in policy.items()})
         policies[family] = policy
     return policies

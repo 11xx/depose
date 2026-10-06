@@ -83,9 +83,10 @@ def test_live_contract_and_shared_detection(context, tmp_path, mode):
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.parametrize("mode, expected", [("energy", [(0, 30)]), ("music", []), ("aed-only", []),
-                                           ("smoothing", []), ("conflict-music", []), ("conflict", [(0, 6)]),
-                                           ("presence", [(0, 6)]), ("three-class", [(0, 6)]), ("tail", [(28.98, 30)])])
+@pytest.mark.parametrize("mode, expected", [("energy", [(0, 40)]), ("music", [(0, 1), (39, 40)]),
+    ("aed-only", [(0, 1), (39, 40)]), ("smoothing", [(0, 1), (39, 40)]),
+    ("conflict-music", [(0, 1), (39, 40)]), ("conflict", [(0, 6), (39, 40)]),
+    ("presence", [(0, 6), (39, 40)]), ("three-class", [(0, 6), (39, 40)]), ("tail", [(0, 1), (38.98, 40)])])
 def test_gate_retains_unknown_and_records_nonvocal_coverage(context, tmp_path, mode, expected):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -97,7 +98,7 @@ def test_gate_retains_unknown_and_records_nonvocal_coverage(context, tmp_path, m
         return fake_worker(path, *args, **kwargs)
 
     result = provide(replace(request, region_mode="gate", requires_regions=True), store=store, policy=policy,
-                     runner=FakeTools(duration=30), worker=worker)
+                     runner=FakeTools(duration=40), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED, result.problems
     assert [(c["core_start"], c["core_end"]) for c in chunks] == expected
     coverage = [r for _, rows in projections(Path(request.bundle_dir)) for r in rows if r["kind"] == "coverage"]

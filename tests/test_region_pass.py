@@ -64,9 +64,9 @@ def test_pass_precedes_dispatch_binds_inputs_and_is_reused_across_routes(context
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     register(policy, tmp_path)
-    adapter = FakeAdapter([vocal(5), low(30)])
+    adapter = FakeAdapter([vocal(5), low(100)])
     request = replace(request, region_mode="gate", also=("local:faster-whisper:cpu:large-v3",))
-    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=30),
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=100),
                      worker=fake_worker, region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED
     assert len(adapter.calls) == 1
@@ -75,34 +75,43 @@ def test_pass_precedes_dispatch_binds_inputs_and_is_reused_across_routes(context
     assert detection.data["status"]["processing"] == "succeeded"
     assert detection.data["outputs"] and detection.producer.package == "ai-transcribe.passes"
     plans = [r.data["plan"] for r in records(directory) if r.kind == "chunk-plan" and "region_policy" in r.options]
-    assert plans and all(c["core_end"] <= 6 for p in plans for c in p["chunks"])
+    assert plans and all([(c["core_start"], c["core_end"]) for c in p["chunks"]] == [(0, 6), (99, 100)]
+                         for p in plans)
     layers = next(r.data["layers"] for r in records(directory) if r.kind == "evidence-layers")
     assert layers["regions"]["state"] == "available"
     assert verify_bundle(directory) == ()
 
 
-def test_instrumental_control_abstains_without_asr_or_language_dispatch(context, tmp_path):
+def test_instrumental_control_dispatches_only_padded_edges(context, tmp_path):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     register(policy, tmp_path)
     adapter = FakeAdapter([low(100)])
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("ASR, alignment or language dispatch on excluded audio")
+    chunks = []
+
+    def worker(path, *args, **kwargs):
+        chunks.extend(json.loads(path.read_text())["chunks"])
+        return fake_worker(path, *args, text=None, **kwargs)
 
     result = provide(replace(request, region_mode="gate", requires_regions=True, timing="word"),
-                     store=store, policy=policy, runner=FakeTools(duration=100), worker=forbidden,
-                     http_transport=forbidden, region_adapter=adapter)
+                     store=store, policy=policy, runner=FakeTools(duration=100), worker=worker,
+                     region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED
     assert result.status.result_kind is ResultKind.SUCCESSFUL_EMPTY
+    assert [(c["core_start"], c["core_end"], c["input_start"], c["input_end"]) for c in chunks] == [
+        (0, 1, 0, 2), (99, 100, 98, 100)]
     directory = Path(request.bundle_dir)
     coverage = [Coverage.from_dict(r) for _, rows in projections(directory) for r in rows if r["kind"] == "coverage"]
-    assert len(coverage) == 1 and coverage[0].reason == "not-transcribed-non-vocal"
+    assert [(c.start, c.end, c.state) for c in coverage] == [
+        (0, 1, CoverageState.TRANSCRIBED_EMPTY), (1, 99, CoverageState.NOT_SELECTED),
+        (99, 100, CoverageState.TRANSCRIBED_EMPTY)]
+    assert coverage[1].reason == "not-transcribed-non-vocal"
     passes = [r.data for r in records(directory) if r.kind == "evidence-pass"]
     assert {p["kind"] for p in passes} == {"classify-regions", "transcribe"}
     transcription = next(p for p in passes if p["kind"] == "transcribe")
-    assert transcription["status"]["processing"] == "abstained"
-    assert transcription["status"]["result_kind"] == "none"
+    assert transcription["status"]["processing"] == "succeeded"
+    assert transcription["status"]["result_kind"] == "successful-empty"
     assert verify_bundle(directory) == ()
 
 
@@ -298,7 +307,7 @@ def test_mixed_family_policies_share_detection_and_restore_primary_selection(con
     assert verify_bundle(directory) == ()
 
 
-def test_language_identification_only_consumes_selected_vocal_windows(context, tmp_path, monkeypatch):
+def test_language_identification_only_consumes_selected_windows(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path)
     install_assets(policy, tmp_path, profile="cpu")
@@ -330,7 +339,7 @@ def test_language_identification_only_consumes_selected_vocal_windows(context, t
                      store=store, policy=policy, runner=FakeTools(duration=100), worker=worker, region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED, [p.to_dict() for p in result.problems]
     assert calls == ["cohere-transcribe"]
-    assert lid_windows and all(c["core_end"] <= 6 for c in lid_windows)
+    assert [(c["core_start"], c["core_end"]) for c in lid_windows] == [(0, 6), (99, 100)]
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 

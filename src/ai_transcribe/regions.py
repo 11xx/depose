@@ -87,10 +87,9 @@ class RegionSegmenter:
             runs.append((start, end, score))
         skipped = []
         for start, end, score in runs:
-            if end - start < minimum or end - start <= bridge:
+            if end - start < minimum or (start > 0 and end < reference.samples and end - start <= bridge):
                 continue
-            left = start + padding if start else 0
-            right = end - padding if end < reference.samples else end
+            left, right = start + padding, end - padding
             if left < right:
                 skipped.append((left, right, score))
         ranges, cursor = [], 0
@@ -119,7 +118,7 @@ class RegionSegmenter:
                 "source_region_ids": [str(r.id) for r in overlaps]}
         options.update(vocal_track=track, selection_decisions=decisions,
                        min_region_seconds=fixed.options["min_region_seconds"],
-                       gap_bridging="retain-non-vocal-gaps-at-most-bridge-seconds",
-                       padding_basis="retain-context-adjacent-to-selected-audio")
+                       gap_bridging="retain-interior-non-vocal-gaps-at-most-bridge-seconds",
+                       padding_basis="retain-both-candidate-ends-including-recording-edges")
         return SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration, PRODUCER, refs,
                          tuple(regions), options)

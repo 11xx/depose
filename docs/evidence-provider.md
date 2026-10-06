@@ -763,7 +763,7 @@ sample count are retained in the plan options.
 selection map while retaining the attributed detector map by reference.
 `off` and absent regions use fixed segmentation. `observe` keeps the same fixed
 cores and attaches labels. `gate` merges adjacent selected cells into core
-runs, retaining every short vocal island. Non-vocal gaps at most
+runs, retaining every short vocal island. Interior non-vocal gaps at most
 `bridge_seconds` stay selected. Longer runs qualify for exclusion only if they
 meet `min_skip_seconds` and both speech and singing have evaluated interval
 maximum scores below `vocal_threshold` throughout. The input map declares
@@ -771,9 +771,10 @@ maximum scores below `vocal_threshold` throughout. The input map declares
 classification cannot establish continuous absence and stays selected.
 Music scores do not participate in this decision.
 
-Selection retains `padding_seconds` at each boundary adjacent to selected
-audio; a fully non-vocal recording has no cores. Gated long runs split at the
-lowest retained vocal score within the padded input cap, preferring the latest
+The minimum run duration is measured before padding. Selection retains
+`padding_seconds` at both ends of each candidate, including recording edges;
+a fully non-vocal recording dispatches the retained edges. Gated long runs
+split at the lowest retained vocal score within the padded input cap, preferring the latest
 eligible sample on a tie and reserving a valid minimum tail. Missing scores use
 the fixed capped subdivision rule. Plans retain that score track and policy
 through further cap reductions. Cohere's padded input cap is 35 seconds;
@@ -1000,14 +1001,24 @@ an absent provider yields `unavailable` and partial evidence. A true
 a provider. Registration presence is observed without hashing or invoking the
 executable; registered providers retain their independent verification contract.
 
-The starting options are `vocal_threshold = 0.15`, `min_skip_seconds = 10`,
+The built-in options are `vocal_threshold = 0.20`, `min_skip_seconds = 30`,
 `bridge_seconds = 2`, `padding_seconds = 1` and `provider = "phonotope"`.
+Their qualification source is phonotope's `docs/qualification.md` at revision
+`23345f3`. Built-in threshold entries in `region_policy_sources` retain this
+source as `qualification` metadata; settings and request overrides retain
+their own provenance. Frozen policies preserve the source they were submitted
+with, including policies without qualification metadata.
 Gate uses `max(speech, singing)` and excludes only continuously low vocal
 scores in sufficiently long runs after short-gap bridging; music cannot
 cause exclusion. Uncertain, failed and unavailable classifications stay
 selected. These thresholds are recorded options, not calibrated guarantees.
 Observed vocal presence remains selected even when its native maximum is below
 the consumer threshold; recorded detector hysteresis determines presence.
+This veto and native-track interval maxima make selection stricter than the
+qualified score-only rule: they can reduce skipping. The qualified policy's
+full Jamendo and MUSDB18 audits report vocal loss of 0.014% / 0.023% and longest
+lost runs of 0.59 s / 1.33 s, within the 0.5% / 2 s targets. These detector-label
+measurements do not qualify ASR word retention or insertion reduction.
 `--regions`, `--requires-regions` / `--no-requires-regions`, `--region-provider`
 and `--region-vocal-threshold`, `--region-min-skip-seconds`,
 `--region-bridge-seconds`, `--region-padding-seconds` supply request overrides.
