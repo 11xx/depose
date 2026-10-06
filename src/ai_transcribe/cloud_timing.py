@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import math
-import re
-import unicodedata
 from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
+from .cloud_text import WordAssignmentError, assign_words, chunk_text, text_key
 from .domain import TimingOrigin, Wire
 from .stage_tools import invalid
 
@@ -57,15 +56,11 @@ def observation(candidate, raw, *, status="unavailable", reason=None):
         asdict(qualification) if qualification else None)
 
 
-def _text_key(text):
-    return re.sub(r"\W+", "", unicodedata.normalize("NFKC", text).casefold())
-
-
 class _TimingInvalid(ValueError):
     pass
 
 
-def _units(raw, field, text_field, duration, required):
+def _units(raw, field, text_field, duration, required, *, consistent=True):
     values = raw.get(field)
     if values is None and not required:
         return []
@@ -81,23 +76,22 @@ def _units(raw, field, text_field, duration, required):
                 or type(end) is float and not math.isfinite(end)
                 or not 0 <= start <= end <= duration):
             raise _TimingInvalid(f"out-of-range-{field}")
-        if start < previous[0] or end < previous[1]:
+        if start < previous[0] or field == "words" and end < previous[1]:
             raise _TimingInvalid(f"nonmonotonic-{field}")
         previous = (start, end)
-    if values and _text_key(" ".join(item[text_field] for item in values)) != _text_key(raw["text"]):
+    if consistent and values and text_key(" ".join(item[text_field] for item in values)) != text_key(raw["text"]):
         raise _TimingInvalid(f"inconsistent-{field}-text")
     return values
 
 
 def normalize(candidate, raw, chunk):
-    """Accept complete qualified timing, or retain the transcript on its core."""
-    if not isinstance(raw.get("text"), str):
-        raise invalid("response", "Provider response requires transcript text")
-    fallback = [{"text": raw["text"], "words": [], "word_joiner": " "}] if raw["text"] else []
+    """Retain provider turns and accept only independently consistent timing."""
+    fallback = chunk_text(raw)
     qualification = candidate.structured_timing
     observed = observation(candidate, raw)
     if qualification is None:
         return fallback, replace(observed, status="unqualified", reason="route-not-qualified")
+    output = []
     try:
         for field, expected in (("provider", qualification.reported_provider), ("model", qualification.reported_model)):
             value = raw.get(field)
@@ -105,30 +99,34 @@ def normalize(candidate, raw, chunk):
                 raise _TimingInvalid(f"missing-reported-{field}")
             if value.casefold() != expected.casefold():
                 raise _TimingInvalid(f"reported-{field}-substitution")
+        if not isinstance(raw.get("text"), str):
+            raise _TimingInvalid("missing-transcript-text")
         duration = chunk.input_end - chunk.input_start
-        words = _units(raw, "words", "word", duration, "word" in qualification.granularities)
         segments = _units(raw, "segments", "text", duration, "segment" in qualification.granularities)
-        output = []
-        if segments:
-            assigned = []
-            for segment in segments:
-                owned = [word for word in words
-                         if segment["start"] <= (word["start"] + word["end"]) / 2 < segment["end"]]
-                if words and (not owned or _text_key(" ".join(w["word"] for w in owned)) != _text_key(segment["text"])
-                              or any(w["start"] < segment["start"] or w["end"] > segment["end"] for w in owned)):
-                    raise _TimingInvalid("inconsistent-word-segment-timing")
-                assigned.extend(owned)
-                output.append({"text": segment["text"], "start": segment["start"], "end": segment["end"],
-                               "words": owned if "word" in qualification.granularities else [], "word_joiner": " "})
-            if words and assigned != words:
-                raise _TimingInvalid("inconsistent-word-segment-timing")
+        output = [{"text": s["text"], "start": s["start"], "end": s["end"], "words": [],
+                   "word_joiner": " ", "segment_timing_origin": TimingOrigin.CLOUD_SEGMENT.value} for s in segments]
+        words = _units(raw, "words", "word", duration, "word" in qualification.granularities,
+                       consistent=not segments)
+        if segments and words:
+            if any(s.get("words") for s in segments):
+                segments = [{**s, "words": _units({"text": s["text"], "words": s.get("words")},
+                             "words", "word", duration, True)} for s in segments]
+            try:
+                groups = assign_words(segments, words)
+            except WordAssignmentError as exc:
+                raise _TimingInvalid(str(exc)) from exc
+            for native, owned in zip(output, groups):
+                native["words"] = owned if "word" in qualification.granularities else []
         elif words:
-            output = [{"text": raw["text"], "words": words, "word_joiner": " "}]
+            output = [{"text": raw["text"], "words": words, "word_joiner": " ",
+                       "segment_timing_origin": TimingOrigin.CLOUD_WORD_DERIVED.value}]
         for native in output:
             native["word_timing_origin"] = TimingOrigin.CLOUD_WORD.value
-            native["segment_timing_origin"] = (TimingOrigin.CLOUD_SEGMENT if segments
-                                               else TimingOrigin.CLOUD_WORD_DERIVED).value
         basis = TimingOrigin.CLOUD_WORD if "word" in qualification.granularities else TimingOrigin.CLOUD_SEGMENT
         return output, replace(observed, status="accepted", basis=basis)
     except _TimingInvalid as exc:
+        if output:
+            for native in output:
+                native["words"] = []
+            return output, replace(observed, status="degraded", basis=TimingOrigin.CLOUD_SEGMENT, reason=str(exc))
         return fallback, replace(observed, status="degraded", reason=str(exc))

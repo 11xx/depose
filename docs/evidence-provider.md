@@ -420,17 +420,25 @@ slug under `provider.options`. OpenRouter transcription does not enforce provide
 `order` or `only`, so the reported provider must match the qualification.
 Absent reported provider/model identity also degrades timing.
 
-The adapter validates every returned timing array as a whole: finite numeric
-times, non-negative ordered intervals inside the chunk input, monotonic starts
-and ends, transcript consistency after Unicode, case, whitespace and punctuation
-normalization, and agreement between words and their containing segments.
-Missing declared arrays or contradictions discard the chunk's native timing and
-retain its full text on the core interval. No words receive estimated times.
-Unqualified routes ignore unsolicited timing fields. A typed `TimingObservation`
-in each `cloud-request` records `accepted`, `degraded`, `unqualified` or
-`unavailable`, its basis, reason, requested model, forwarded `provider_options` and reported
-model/provider identities. Timing
-degradation completes the transcription without activating route fallback.
+Provider segments supply text in returned order. Without segments, each nonempty
+line of top-level text is a separate utterance. Flat words never supply chunk-only
+text. Unqualified routes retain these boundaries while ignoring unsolicited timing.
+
+Qualified timing requires finite numeric intervals within the chunk input,
+ordered starts, and transcript consistency after Unicode, case, whitespace and
+punctuation normalization. Word endpoints must be monotonic within each turn.
+Flat words attach only to disjoint segments by consuming matching text in returned
+order and checking full interval containment. Overlapping segments require explicit
+segment-owned words; ambiguous flat ownership retains segment timing with a reason.
+Missing or invalid word timing also retains valid segment intervals. Invalid segment
+timing or identity retains the provider text boundaries on the core interval.
+No words receive estimated times. OpenAI direct uses the same word ownership rule.
+
+A typed `TimingObservation` in each OpenRouter `cloud-request` records `accepted`,
+`degraded`, `unqualified` or `unavailable`, its basis, reason, requested model,
+forwarded `provider_options` and reported model/provider identities. OpenAI requests
+record `word_assignment` with its rule and any omission reason. Timing degradation
+completes the transcription without activating route fallback.
 
 OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
 for native timestamps; an explicit segment request asks for segment timing.

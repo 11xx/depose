@@ -45,9 +45,9 @@ def install_qualification(monkeypatch, granularities=('segment', 'word')):
 @pytest.mark.parametrize('name,grains,origin,reason', [
     ('word-timing', ('segment', 'word'), TimingOrigin.CLOUD_WORD, None),
     ('segments-only', ('segment',), TimingOrigin.CLOUD_SEGMENT, None),
-    ('segments-only', ('segment', 'word'), TimingOrigin.CHUNK_ONLY, 'missing-or-invalid-words'),
-    ('missing-fields', ('segment', 'word'), TimingOrigin.CHUNK_ONLY, 'missing-or-invalid-words'),
-    ('out-of-range', ('segment', 'word'), TimingOrigin.CHUNK_ONLY, 'out-of-range-words'),
+    ('segments-only', ('segment', 'word'), TimingOrigin.CLOUD_SEGMENT, 'missing-or-invalid-words'),
+    ('missing-fields', ('segment', 'word'), TimingOrigin.CHUNK_ONLY, 'missing-or-invalid-segments'),
+    ('out-of-range', ('segment', 'word'), TimingOrigin.CLOUD_SEGMENT, 'out-of-range-words'),
     ('provider-substitution', ('segment', 'word'), TimingOrigin.CHUNK_ONLY, 'reported-provider-substitution'),
 ])
 def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatch, name, grains, origin, reason):
@@ -87,8 +87,8 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     rows = [json.loads(line) for line in (directory / data['projection']['file']).read_bytes().splitlines()]
     utterance = next(row for row in rows if row['kind'] == 'utterance')
     assert utterance['text'] == 'Hello lake.'
-    assert utterance['start'] == (4 if reason else 4.1)
-    assert utterance['end'] == (5 if reason else 4.9)
+    assert utterance['start'] == (4 if origin is TimingOrigin.CHUNK_ONLY else 4.1)
+    assert utterance['end'] == (5 if origin is TimingOrigin.CHUNK_ONLY else 4.9)
     assert len(utterance['words']) == (2 if origin is TimingOrigin.CLOUD_WORD else 0)
     assert utterance['timing_origin'] == (TimingOrigin.CLOUD_WORD_DERIVED.value
                                          if origin is TimingOrigin.CLOUD_WORD else origin.value)
@@ -101,7 +101,7 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     (lambda r: r['words'][0].update(end=float('nan')), 'out-of-range-words'),
     (lambda r: r['words'][0].update(end=10**1000), 'out-of-range-words'),
     (lambda r: r['words'].reverse(), 'nonmonotonic-words'),
-    (lambda r: r['words'][1].update(word='wrong'), 'inconsistent-words-text'),
+    (lambda r: r['words'][1].update(word='wrong'), 'inconsistent-word-segment-text'),
     (lambda r: r['segments'][0].update(text='wrong'), 'inconsistent-segments-text'),
     (lambda r: r['segments'][0].update(start=.2), 'inconsistent-word-segment-timing'),
     (lambda r: r.update(model='example/substitute'), 'reported-model-substitution'),
@@ -110,13 +110,21 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     (lambda r: r.update(words={}), 'missing-or-invalid-words'),
     (lambda r: r.update(segments={}), 'missing-or-invalid-segments'),
 ])
-def test_contradictions_discard_all_timing_without_losing_text(change, reason):
+def test_contradictions_retain_valid_segments_or_chunk_text(change, reason):
     plan, _ = fixture()
     raw = copy.deepcopy(response('word-timing'))
     change(raw)
     native, timing = normalize(qualified(), raw, plan.chunks[0])
     assert timing.status == 'degraded' and timing.reason == reason
-    assert native == [{'text':'Hello lake.', 'words':[], 'word_joiner':' '}]
+    if reason in ('inconsistent-segments-text', 'reported-model-substitution', 'missing-reported-provider',
+                  'missing-reported-model', 'missing-or-invalid-segments'):
+        assert timing.basis is TimingOrigin.CHUNK_ONLY
+        assert native == [{'text':'wrong' if reason == 'inconsistent-segments-text' else 'Hello lake.',
+                           'words':[], 'word_joiner':' '}]
+    else:
+        assert timing.basis is TimingOrigin.CLOUD_SEGMENT
+        assert native[0]['text'] == 'Hello lake.' and native[0]['words'] == []
+        assert native[0]['segment_timing_origin'] == 'cloud-segment'
 
 
 def test_qualified_word_midpoints_use_source_clock_and_overlap_ownership():

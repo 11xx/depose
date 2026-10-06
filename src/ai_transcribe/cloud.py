@@ -13,6 +13,7 @@ import httpx
 from . import catalog
 from .cloud_retry import TRANSIENT, attempt_limit, billing, wait as retry_wait
 from .cloud_pacing import PACER
+from .cloud_text import WordAssignmentError, assign_words, text_key, text_segments
 from .cloud_timing import normalize, observation, provider_options, structured_request
 from .auth import AuthError, resolve_api_key
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
@@ -189,32 +190,37 @@ def transport_plan(route, context):
     return PlannedAudio(plan, evidence), adaptations
 
 
-def _native(raw, chunk):
+def _native(raw, chunk, request_data=None):
     def timed(item):
-        return (isinstance(item, dict) and isinstance(item.get("start"), (int, float))
-                and isinstance(item.get("end"), (int, float)) and math.isfinite(item["start"])
+        return (isinstance(item, dict) and type(item.get("start")) in (int, float)
+                and type(item.get("end")) in (int, float) and math.isfinite(item["start"])
                 and math.isfinite(item["end"]) and 0 <= item["start"] <= item["end"]
                 <= chunk.input_end - chunk.input_start + .1)
-    words = [{"word": w.get("word", w.get("text", "")), "start": w["start"], "end": w["end"]}
-             for w in raw.get("words", []) or [] if timed(w)]
-    segments = raw.get("segments") or []
-    if segments:
-        output = []
-        for segment in segments:
-            if not isinstance(segment, dict) or not isinstance(segment.get("text"), str):
-                raise invalid("response", "Provider segments require text")
-            native = {"text": segment["text"], "speaker": segment.get("speaker"), "word_joiner": " "}
-            if timed(segment):
-                native.update(start=segment["start"], end=segment["end"])
-            native["words"] = [{"word": w.get("word", w.get("text", "")), "start": w["start"], "end": w["end"]}
-                for w in segment.get("words", []) or [] if timed(w)] or [w for w in words
-                if timed(segment) and segment["start"] <= (w["start"] + w["end"]) / 2 < segment["end"]]
-            if native["text"]:
-                output.append(native)
-        return output
-    if not isinstance(raw.get("text"), str):
-        raise invalid("response", "Provider response requires transcript text")
-    return [{"text": raw["text"], "words": words, "word_joiner": " "}] if raw["text"] else []
+    def words(values):
+        return [{"word": w.get("word", w.get("text", "")), "start": w["start"], "end": w["end"]}
+                for w in values or [] if timed(w) and isinstance(w.get("word", w.get("text")), str)]
+    segments = text_segments(raw)
+    flat = words(raw.get("words"))
+    output = [{"text": s["text"], "speaker": s.get("speaker"), "words": [], "word_joiner": " ",
+               **({"start": s["start"], "end": s["end"]} if timed(s) else {})} for s in segments]
+    reason = None
+    try:
+        if raw.get("segments") and (flat or any(s.get("words") for s in segments)):
+            if not all(timed(s) for s in segments):
+                raise WordAssignmentError("missing-segment-timing")
+            segments = [{**s, **({"words": words(s["words"])} if s.get("words") else {})} for s in segments]
+            groups = assign_words(segments, flat)
+            for native, owned in zip(output, groups):
+                native["words"] = owned
+        elif flat:
+            if len(output) != 1 or text_key(" ".join(w["word"] for w in flat)) != text_key(output[0]["text"]):
+                raise WordAssignmentError("inconsistent-words-text")
+            output[0]["words"] = flat
+    except WordAssignmentError as exc:
+        reason = str(exc)
+    if request_data is not None:
+        request_data["word_assignment"] = {"rule": "segment-text-order-and-containment/1", "reason": reason}
+    return output
 
 
 def _reported_cost(raw):
@@ -290,7 +296,7 @@ class CloudEngine:
         raise NotImplementedError
 
     def native(self, candidate, raw, chunk, request_data):
-        return _native(raw, chunk)
+        return _native(raw, chunk, request_data)
 
     def infer(self, route, context, fallback_reason):
         from .stage_tools import json_object
