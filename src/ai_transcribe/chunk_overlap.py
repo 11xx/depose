@@ -4,16 +4,28 @@ from __future__ import annotations
 import math
 import unicodedata
 
-RULE = "normalized-exact-suffix-prefix/1"
+RULE = "normalized-local-boundary-alignment/2"
+NUMBERS = {
+    "en": dict(zip(("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+                    "fourteen fifteen sixteen seventeen eighteen nineteen twenty").split(), map(str, range(21)))),
+    "pt": dict(zip(("zero um dois três quatro cinco seis sete oito nove dez onze doze treze catorze "
+                    "quinze dezesseis dezessete dezoito dezenove vinte").split(), map(str, range(21)))),
+}
+NUMBERS["en"].update(zip("thirty forty fifty sixty seventy eighty ninety".split(), map(str, range(30, 100, 10))))
+NUMBERS["pt"].update(zip("trinta quarenta cinquenta sessenta setenta oitenta noventa".split(), map(str, range(30, 100, 10))))
+NUMBERS["pt"].update(uma="1", duas="2", quatorze="14", dezasseis="16", dezassete="17", dezanove="19")
+COMMON = set(("a an the and or but is are was be it its this that what you your to of in on for with as at "
+              "we they he she i do not where can how o os a as um uma e ou mas é são de da do das dos em no na nos nas "
+              "que se eu tu você ele ela eles elas nós para por com isso isto como").split())
 
 
 def _cjk(char):
     code = ord(char)
-    return (0x3400 <= code <= 0x9fff or 0x20000 <= code <= 0x323af
-            or 0x3040 <= code <= 0x30ff or 0xac00 <= code <= 0xd7af)
+    return (0x3400 <= code <= 0x9fff or 0x20000 <= code <= 0x323af or 0xf900 <= code <= 0xfaff
+            or 0x3040 <= code <= 0x30ff or 0xff66 <= code <= 0xff9d or 0xac00 <= code <= 0xd7af)
 
 
-def tokens(text):
+def tokens(text, language=None):
     units, start = [], None
 
     def word(end):
@@ -32,17 +44,49 @@ def tokens(text):
             word(index)
             start = None
     word(len(text))
-    return units
+    numbers = NUMBERS.get((language or "").split("-")[0], {})
+    return [(numbers.get(unit, (unit.lstrip("0") or "0") if unit.isascii() and unit.isdigit() else unit), start, end)
+            for unit, start, end in units]
 
 
-def _plausible(units, seconds):
-    word_count = sum(not any(_cjk(char) for char in unit) for unit in units)
-    characters = len(units) - word_count
-    return (word_count <= 24 and characters <= 48
-            and word_count / 6 + characters / 12 <= seconds)
+def _duration(units):
+    return sum(1 / (16 if any(_cjk(char) for char in unit) else 8) for unit, _, _ in units)
 
 
-def own_chunk_text(chunks, texts):
+def _runs(tail, head, limit):
+    candidates = []
+    for trailing in range(min(2, len(tail))):
+        end = len(tail) - trailing
+        for leading in range(min(4, len(head))):
+            size = 0
+            for width in range(1, min(limit - leading, end, len(head) - leading) + 1):
+                if tail[end - width:end] == head[leading:leading + width]:
+                    size = width
+            if size:
+                candidates.append((size, -trailing, -leading))
+    return sorted(candidates, reverse=True)
+
+
+def _repetitive(phrase, tail, head, cjk):
+    def occurrences(units, motif):
+        starts = [i for i in range(len(units) - len(motif) + 1) if units[i:i + len(motif)] == motif]
+        return bool(starts) and starts[-1] - starts[0] >= len(motif)
+
+    for width in (range(4, 5) if cjk else range(3, min(6, len(phrase)) + 1)):
+        for index in range(len(phrase) - width + 1):
+            motif = phrase[index:index + width]
+            if not cjk and sum(unit not in COMMON and not unit.isdigit() for unit in motif) < 2:
+                continue
+            if occurrences(tail, motif) or occurrences(head, motif):
+                return True
+    if not cjk:
+        return any(all(unit not in COMMON and not unit.isdigit() for unit in phrase[i:i + 2])
+                   and occurrences(tail, phrase[i:i + 2]) and occurrences(head, phrase[i:i + 2])
+                   for i in range(len(phrase) - 1))
+    return False
+
+
+def own_chunk_text(chunks, texts, *, language=None):
     """Return prefix character cuts and a decision for every adjacent core.
 
     A null text excludes a chunk whose output is missing, incomplete or timed.
@@ -65,29 +109,55 @@ def own_chunk_text(chunks, texts):
             decision["reason"] = "missing-incomplete-or-timed-output"
             continue
         a = a[cuts.get(left.id, 0):]
-        tail, head = tokens(a), tokens(b)
+        tail, head = tokens(a, language), tokens(b, language)
         cjk = any(_cjk(char) for unit, _, _ in (*tail[-48:], *head[:48]) for char in unit)
-        limit = min(48 if cjk else 24, math.floor(shared * (12 if cjk else 6)))
-        decision.update(unit_kind="cjk-character" if cjk else "word", max_units=limit)
-        matched = next((size for size in range(min(limit, len(tail), len(head)), 0, -1)
-                        if _plausible([t[0] for t in head[:size]], shared)
-                        and [t[0] for t in tail[-size:]] == [t[0] for t in head[:size]]), 0)
-        phrase = [t[0] for t in head[:matched]]
-        decision["matched_units"] = matched
-        if (matched < (6 if cjk else 4) or len(set(phrase)) < (4 if cjk else 3)
-                or sum(map(len, phrase)) < (6 if cjk else 12)):
-            decision["reason"] = "weak-exact-alignment"
+        limit = min(64 if cjk else 32, math.floor(shared * (16 if cjk else 8)))
+        density = (len(tail) / (left.input_end - left.input_start)
+                   + len(head) / (right.input_end - right.input_start)) / 2
+        expected = shared * min(16 if cjk else 8, density)
+        required = max(4 if cjk else 3, math.ceil(.55 * expected))
+        tail_window, head_window = tail[-limit:] if limit else [], head[:limit]
+        decision.update(unit_kind="cjk-character" if cjk else "word", max_units=limit,
+                        language=language, expected_shared_units=expected, required_units=required,
+                        threshold_fraction=.55, left_window=a[tail_window[0][1]:] if tail_window else "",
+                        right_window=b[:head_window[-1][2]] if head_window else "")
+        runs = _runs([t[0] for t in tail_window], [t[0] for t in head_window], limit)
+        matched, trailing, leading = runs[0] if runs else (0, 0, 0)
+        trailing, leading = -trailing, -leading
+        left_end, right_end = len(tail) - trailing, leading + matched
+        phrase = [t[0] for t in head[leading:right_end]]
+        decision.update(matched_units=matched, left_trailing_units=trailing, right_leading_units=leading)
+        left_start = left_end - matched
+        if _duration(head[:right_end]) > shared or _duration(tail[left_start:]) > shared:
+            decision["reason"] = "alignment-exceeds-window"
             continue
-        if matched == len(tail) or matched == len(head):
+        if (matched and (leading and left_start and tail[left_start - 1][0] == head[leading - 1][0]
+                         or trailing and right_end < len(head) and tail[left_end][0] == head[right_end][0])):
+            decision["reason"] = "alignment-exceeds-window"
+            continue
+        if matched < required + bool(trailing or leading) or len(set(phrase)) < 3:
+            decision["reason"] = "weak-local-alignment"
+            continue
+        if not any(_cjk(char) for unit in phrase for char in unit) and sum(
+                unit not in COMMON and not unit.isdigit() for unit in phrase) < 2:
+            decision["reason"] = "common-short-phrase"
+            continue
+        if left_end - matched == 0 or right_end == len(head):
             decision["reason"] = "no-distinct-surrounding-text"
             continue
-        if (phrase == [t[0] for t in tail[-2 * matched:-matched]]
-                or phrase == [t[0] for t in head[matched:2 * matched]]):
+        if any(size == matched and (t != -trailing or h != -leading) for size, t, h in runs[1:]):
+            decision["reason"] = "ambiguous-local-alignment"
+            continue
+        if (phrase == [t[0] for t in tail[max(0, left_end - 2 * matched):left_end - matched]]
+                or phrase == [t[0] for t in head[right_end:right_end + matched]]):
             decision["reason"] = "repeated-phrase"
             continue
-        cut = head[matched][1]
+        if _repetitive(phrase, [t[0] for t in tail_window], [t[0] for t in head_window], cjk):
+            decision["reason"] = "repetitive-context"
+            continue
+        cut = head[right_end][1]
         cuts[right.id] = cut
-        decision.update(merged=True, reason="bounded-exact-alignment", owner=left.id,
-                        normalized_units=phrase, left_tail=a[tail[-matched][1]:],
+        decision.update(merged=True, reason="bounded-local-alignment", owner=left.id,
+                        normalized_units=phrase, left_tail=a[tail[left_end - matched][1]:],
                         removed_right_prefix=b[:cut], right_prefix_characters=cut)
     return cuts, decisions

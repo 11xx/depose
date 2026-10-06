@@ -185,6 +185,18 @@ def test_incomplete_chunk_text_is_retained_at_boundary():
     assert not boundary["merged"] and boundary["reason"] == "missing-incomplete-or-timed-output"
 
 
+def test_projection_language_hint_governs_number_equivalence():
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    rows = [start(a), segment(a, "An example one red square", start=None, end=None), end(a),
+            start(b), segment(b, "1 red square next example", start=None, end=None), end(b)]
+    assert projection(plan, speech_map, rows).utterances[1].text == "1 red square next example"
+    result = projection(plan, speech_map, rows, language="en")
+    assert result.utterances[1].text == "next example"
+    boundary, = result.header.options["chunk_text_overlap"]["boundaries"]
+    assert boundary["normalized_units"] == ["1", "red", "square"]
+
+
 def test_worker_offset_must_match_plan():
     plan, speech_map = fixture()
     row = start(plan.chunks[0])

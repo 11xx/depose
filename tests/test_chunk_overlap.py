@@ -23,19 +23,19 @@ def test_exact_normalized_boundary_keeps_original_owner(left, right, expected):
     assert right[cuts["b"]:] == expected
     assert decision["merged"] and decision["owner"] == "a"
     assert decision["removed_right_prefix"] == right[:cuts["b"]]
-    assert decision["reason"] == "bounded-exact-alignment"
+    assert decision["reason"] == "bounded-local-alignment"
 
 
 @pytest.mark.parametrize("left,right,reason", [
-    ("Example thank you", "thank you for the example", "weak-exact-alignment"),
-    ("Example go go go go", "go go go go then continue", "weak-exact-alignment"),
-    ("Example telling you what it thinks", "telling us what it thinks then continue", "weak-exact-alignment"),
+    ("Example thank you", "thank you for the example", "weak-local-alignment"),
+    ("Example go go go go", "go go go go then continue", "weak-local-alignment"),
+    ("Example telling you what it thinks", "telling us what it thinks then continue", "weak-local-alignment"),
     ("Example telling you what it thinks", "telling you what it thinks", "no-distinct-surrounding-text"),
     ("Example telling you what it thinks telling you what it thinks",
      "telling you what it thinks then continue", "repeated-phrase"),
     ("Example telling you what it thinks", "telling you what it thinks telling you what it thinks then continue", "repeated-phrase"),
-    ("Example " + " ".join(f"word{i}" for i in range(13)),
-     " ".join(f"word{i}" for i in range(13)) + " Next example", "weak-exact-alignment"),
+    ("Example " + " ".join(f"word{i}" for i in range(17)),
+     " ".join(f"word{i}" for i in range(17)) + " Next example", "alignment-exceeds-window"),
 ])
 def test_weak_ambiguous_or_implausible_matches_keep_both_copies(left, right, reason):
     cuts, (decision,) = own_chunk_text(chunks(), {"a": left, "b": right})
@@ -61,3 +61,60 @@ def test_normalized_token_spans_retain_unicode_source_offsets():
     result = tokens(text)
     assert [r[0] for r in result] == ["example", "中", "文", "café"]
     assert [text[start:end] for _, start, end in result] == ["Ｅxample", "中", "文", "cafe\u0301"]
+
+
+@pytest.mark.parametrize("language,left,right,expected", [
+    ("en", "An example produces a single number between zero and ten, telling you what it thinks",
+     "0 and 10, telling you what it thinks the digit is?", "the digit is?"),
+    ("pt-BR", "Uma interação que aquelas duas pessoas vão ler, mas é...",
+     "vão ler, mas é uma interação permanente", "uma interação permanente"),
+    ("en", "Example telling you what it thinks", "A restatement: telling you what it thinks next example", "next example"),
+    ("en", "Example telling you what it thinks sometimes", "telling you what it thinks next example", "next example"),
+    ("pt", "Um exemplo cinquenta pessoas numa sala", "50 pessoas numa sala de aula", "de aula"),
+    ("en", "An example where you can learn more and where you can download the code that",
+     "and where you can download the code that does this", "does this"),
+])
+def test_local_alignment_recovers_restatements_and_short_portuguese(language, left, right, expected):
+    cuts, (decision,) = own_chunk_text(chunks(), {"a": left, "b": right}, language=language)
+    assert right[cuts["b"]:] == expected
+    assert decision["merged"]
+    assert decision["matched_units"] >= decision["required_units"]
+
+
+@pytest.mark.parametrize("left,right", [
+    ("Example telling you what it thinks far from this edge", "telling you what it thinks next example"),
+    ("Example telling you what it thinks", "Four unrelated words precede telling you what it thinks next example"),
+    ("Example what it thinks", "what it thinks next example"),
+    ("Example alpha beta gamma delta", "alpha beta gamma delta alpha beta gamma delta next example"),
+])
+def test_interior_runs_common_phrases_and_genuine_repetition_are_preserved(left, right):
+    assert own_chunk_text(chunks(), {"a": left, "b": right})[0] == {}
+
+
+def test_expected_overlap_threshold_scales_with_observed_density():
+    pair = chunks()
+    left = " ".join(["example"] * 500) + " alpha beta gamma delta"
+    right = "alpha beta gamma delta " + " ".join(["example"] * 500)
+    cuts, (decision,) = own_chunk_text(pair, {"a": left, "b": right})
+    assert decision["required_units"] > 4
+    assert not cuts
+
+
+def test_number_equivalence_is_language_specific_and_preserves_offsets():
+    assert [t[0] for t in tokens("zero ten ０ １０", "en")] == ["0", "10", "0", "10"]
+    assert [t[0] for t in tokens("um uma dois duas dez cinquenta", "pt-BR")] == ["1", "1", "2", "2", "10", "50"]
+    assert tokens("one", "pt")[0][0] == "one"
+
+
+@pytest.mark.parametrize("left,right", [
+    ("Example tell the same story tell the same story tell the same story",
+     "same story tell the same story next example"),
+    ("Example alpha beta gamma delta alpha beta epsilon",
+     "gamma delta alpha beta zeta alpha beta omega next example"),
+    ("一个例子一起讲同样的故事一起讲同样的故事一起讲同样的故事",
+     "故事一起讲同样的故事然后继续下去"),
+])
+def test_shifted_repetition_and_recurring_motifs_keep_both_copies(left, right):
+    cuts, (decision,) = own_chunk_text(chunks(), {"a": left, "b": right})
+    assert not cuts
+    assert decision["reason"] == "repetitive-context"

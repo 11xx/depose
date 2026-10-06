@@ -98,6 +98,7 @@ def finish_attempt(clip, variant, reference, plan, source_plan, directory, prepa
     from local_benchmark import SCHEMA, write_json
 
     projection = project(rows, plan.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
+                         language=LANGUAGES[clip["language"]],
                          references=tuple(dict.fromkeys((text_ref, plan.record, segmentation.record,
                              *(Reference.from_dict(e["record"]) for e in entries)))))
     writer.add_projection(projection.header, projection.records)

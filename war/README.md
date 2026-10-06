@@ -328,6 +328,14 @@ text. Timed words keep their existing core ownership. See
 [chunk text ownership](../docs/cloud-resilience.md#chunk-text-ownership) for
 the matching thresholds and limits.
 
+Use `--compare /srv/media/private-results/qualification-001-rescored` to retain
+an intermediate scoring view beside the original and current whole-text rates.
+The comparison must reference the same source-report hashes and eligibility.
+`overlap-summary.json` includes pooled comparison counts; `boundary-samples.md`
+and `.json` contain ten merged and ten declined boundary examples when enough
+eligible text boundaries exist. The deterministic selection first varies the
+recording and decision reason, then fills from remaining boundaries.
+
 ### Corpus format
 
 The UTF-8 JSON manifest has schema `ai-transcribe-benchmark-corpus/1` and a

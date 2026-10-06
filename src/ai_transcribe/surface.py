@@ -611,7 +611,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     route_passes.append(align_entry)
                     problems.extend(align_problems)
                 projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
-                                     references=(inference_ref, planned.record, segmentation.record))
+                                     references=(inference_ref, planned.record, segmentation.record),
+                                     language=request.languages[0] if request.languages else None)
                 projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass, language_ref=language_pass or (text_pass if request.languages or route.engine == "faster-whisper" else None),
                     language_basis="identified" if language_pass else "supplier-hint" if request.languages
                                    else "native" if route.engine == "faster-whisper" else None)
@@ -641,7 +642,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No executable route remains"))
             if projection is None:
                 projection = project(pending_rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
-                                     references=tuple(dict.fromkeys((*references, planned.record, segmentation.record))))
+                                     references=tuple(dict.fromkeys((*references, planned.record, segmentation.record))),
+                                     language=request.languages[0] if request.languages else None)
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
                     "source_plan_id": str(shared_planned.plan.id), "route": selection.route}))
                 projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")

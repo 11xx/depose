@@ -157,6 +157,19 @@ def test_offline_overlap_rescoring_matches_production_and_preserves_source(tmp_p
     assert summary["after"]["wer"]["insertion"] < summary["before"]["wer"]["insertion"]
     repeated, = rescore.rescore(output, tmp_path / "rescored-again", chunk_text_overlap=True)
     assert repeated["words"] == rescored["words"]
+    compared, = rescore.rescore(source, tmp_path / "compared", chunk_text_overlap=True, comparison=output)
+    assert compared["rescoring"]["comparison_scores"] == rescored["scores"]
+    comparison = json.loads((tmp_path / "compared/overlap-summary.json").read_text())["arms"][0]
+    assert comparison["comparison"] == comparison["after"]
+    samples = json.loads((tmp_path / "compared/boundary-samples.json").read_text())
+    assert len(samples["merged"]) == len(samples["declined"]) == 1
+    assert samples["merged"][0]["removed_right_prefix"] == "telling you what it thinks "
+    invalid = json.loads((output / path.relative_to(source)).read_text())
+    invalid["rescoring"]["source_sha256"] = "0" * 64
+    (output / path.relative_to(source)).write_text(json.dumps(invalid))
+    with pytest.raises(ValueError, match="same retained reports"):
+        rescore.rescore(source, tmp_path / "invalid-comparison", chunk_text_overlap=True, comparison=output)
+    assert not (tmp_path / "invalid-comparison").exists()
 
 
 def test_existing_spend_is_charged_and_unknown_cost_is_reserved(tmp_path):

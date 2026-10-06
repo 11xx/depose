@@ -300,24 +300,46 @@ measure live behaviour.
 ## Chunk text ownership
 
 Word-timed output owns words whose midpoint lies in the half-open chunk core.
-Chunk-only output uses a text rule across adjacent, completed cores with shared
-input context. The left suffix and right prefix must match exactly after Unicode
-NFKC normalization, case folding and punctuation separation. CJK units are
-individual characters. The left chunk keeps its spelling and punctuation; the
-matched right prefix is omitted from the projection. Raw responses remain intact.
+Chunk-only output uses local text alignment across adjacent, completed cores
+with shared input context. Units use Unicode NFKC normalization, case folding
+and punctuation separation; CJK units are individual characters. With an EN/PT
+language hint, single-token number words from zero through twenty and the tens
+through ninety match digits. Portuguese feminine forms and common spelling
+variants are included. Compound number phrases are not interpreted.
 
-The search is bounded by the shared input duration: six word units or twelve
-CJK character units per second, capped at 24 or 48 units respectively. A match
-containing both kinds consumes their combined duration allowance. Alignment
-requires at least four word units with three distinct units, or six CJK units
-with four distinct units. Word matches also require twelve normalized characters.
-Both chunks must contain surrounding text beyond the match. An immediately
-repeated matching phrase on either side prevents merging. Gaps, absent context, incomplete output,
-timed output and weak matches retain both copies.
+Each boundary window contains at most `floor(shared_seconds * rate)` units,
+capped at 32 words or 64 CJK characters. The generous search rate is eight words
+or sixteen CJK characters per second. Mixed units consume the sum of their
+respective duration allowances. Expected shared units are
+`shared_seconds * min(rate, (left_units / left_input_seconds +
+right_units / right_input_seconds) / 2)`. The required run length is
+`max(floor_units, ceil(0.55 * expected_shared_units))`, where `floor_units` is
+three words or four CJK characters. Density is estimated from supplied chunk
+text, not inferred word timing.
 
-The projection header's `chunk_text_overlap` records every boundary's rule,
-shared duration, decision and reason. Merged boundaries also retain the normalized
-match, original left tail, omitted right prefix and owner. Text matching does
-not establish word timestamps or exact acoustic ownership. Different wording,
-short overlaps and repetitive speech can retain duplicates; a sufficiently
-distinct real repetition at a boundary can still resemble shared context.
+The longest contiguous normalized run must reach the left tail's end or leave at
+most one trailing unit, and start within the first four right units. An offset
+on either side requires one extra matched unit. The run needs three distinct
+units; word runs also need two units outside a fixed EN/PT function-word list
+and numeric tokens. Both chunks must contain surrounding text beyond the run.
+An immediately repeated phrase, equally strong competing positions, or a run
+continuing beyond the bounded window prevents merging. A matching motif of three
+to six words with two content units, or four CJK characters, repeated within
+either boundary window also prevents merging. A matching two-word content motif
+repeated in both windows does the same. Function-word motifs do not trigger these
+guards include shifted matches across repeated phrases. Weak matches, gaps,
+absent context, incomplete output and timed output retain both copies.
+
+The left chunk keeps its spelling and punctuation. The right projection omits
+everything through the shared run, including up to three preceding unmatched
+units. Raw responses remain intact. The projection header's `chunk_text_overlap`
+records each boundary's rule, language, search windows, expected size, threshold,
+matched length, offsets and decision reason. Merges also retain the normalized
+run, original left tail, omitted right prefix and owner.
+
+Text alignment does not establish timestamps or exact acoustic ownership.
+Different wording, compound numbers and short or repetitive overlaps can retain
+duplicates. Trailing unmatched left units stay owned by the left chunk; unmatched
+right-leading units are treated as alternate renderings of shared context.
+A sufficiently distinct real repetition at a boundary can still resemble
+shared context, so every decision remains auditable.

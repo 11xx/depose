@@ -156,7 +156,7 @@ def _loop(tokens, policy):
 
 def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             job_id: OpaqueId, references: tuple[Reference, ...],
-            review: ReviewPolicy | None = None) -> Projection:
+            review: ReviewPolicy | None = None, language: str | None = None) -> Projection:
     review = review or ReviewPolicy()
     if plan.segmentation_id != speech_map.id or speech_map.duration != plan.samples / plan.sample_rate:
         raise invalid("projection", "Plan and map lineage or duration disagree")
@@ -292,7 +292,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
              if ends.get(identifier, {}).get("status") == "complete"
              and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in units)
              else None for identifier, units in by_chunk.items()}
-    cuts, boundaries = own_chunk_text(plan.chunks, texts)
+    language = language or next((r.get("language") for r in rows if r.get("language")), None)
+    cuts, boundaries = own_chunk_text(plan.chunks, texts, language=language)
     for identifier, cut in cuts.items():
         for index, utterance in enumerate(by_chunk[identifier]):
             owned = replace(utterance, text=utterance.text[min(cut, len(utterance.text)):])
