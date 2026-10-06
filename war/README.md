@@ -441,9 +441,13 @@ Unavailable audits are never zero-word passes. Attributed abstentions can enter
 policy evaluation and accuracy totals; they do not claim completed recognition.
 
 These measurements supply controls and subtitle/Whisper audits for gate
-qualification. Gate acceptance also needs at least 95% fewer control insertions,
-no instrumental-control ASR dispatch, zero subtitle units in skipped runs and
-review of the Whisper findings. Public vocal stems must independently show at
+qualification. On pure non-vocal controls, gate acceptance requires ASR
+dispatch limited to the padded recording edges (at most 2 s per control) and
+at least 95% fewer inserted characters versus ungated transcription. Dispatched
+seconds include the full input windows and their chunk context; retained core
+duration cannot substitute for this measurement. Gate acceptance also requires
+zero subtitle units in skipped runs and review of the Whisper findings.
+Public vocal stems must independently show at
 most 0.5% of vocal duration inside would-be-skipped runs. Subtitle windows are
 creator display evidence, not verbatim transcripts; their coverage must be
 checked before interpreting zero findings. Thresholds are starting values,

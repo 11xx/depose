@@ -361,6 +361,8 @@ def write_summary(path, reports):
                   f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}"]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
     lines.extend(["", "## Region audits per recording", "",
+        "Pure non-vocal control acceptance: ASR dispatch is limited to the padded recording edges (at most 2 s per control), and inserted characters drop by at least 95% versus ungated transcription.", "",
+        "ASR dispatched seconds count full input windows, including chunk context; retained core duration is not the dispatch measurement. Worker eligibility does not establish gate acceptance.", "",
         "Subtitle and auditor counts show contained/overlapping normalized units. Unavailable audits cannot qualify a gate.", "",
         "| Recording | Arm | Policy | Compute | Repeat | ASR dispatched s | Control inserted chars | Control loops | Subtitle skipped | Subtitle would skip | Whisper would skip |",
         "|---|---|---|---|---:|---:|---:|---:|---|---|---|"])
