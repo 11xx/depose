@@ -58,6 +58,7 @@ class RegionSegmenter:
 
         options.update(label_regions=[region.to_dict() for region in source.regions],
                        active_labels=source.options.get("active_labels", {}),
+                       disagreements=source.options.get("disagreements", []),
                        source_segmentation_id=str(source.id))
         if self.policy.mode == "observe":
             regions = tuple(replace(region, labels=_labels(overlapping(region.start, region.end)),

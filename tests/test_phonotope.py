@@ -35,7 +35,7 @@ def detection(directory):
     return SpeechMap.from_dict(record.data["speech_map"])
 
 
-@pytest.mark.parametrize("mode", ["energy", "three-class", "singing", "tail", "partial"])
+@pytest.mark.parametrize("mode", ["energy", "three-class", "singing", "tail", "partial", "smoothing"])
 def test_live_contract_and_shared_detection(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -48,6 +48,13 @@ def test_live_contract_and_shared_detection(context, tmp_path, mode):
     assert speech_map.options["passes"][0]["states"][0]["state"] == "not-evaluated"
     assert any(label.label == "energy:rms" for r in speech_map.regions for label in r.labels)
     assert all(label.detector.revision == "example" for r in speech_map.regions for label in r.labels)
+    assert [p["id"] for p in speech_map.options["passes"]] == ["energy", "aed"]
+    aed = speech_map.options["passes"][1]
+    assert aed["options"]["values"]["requested_device"] == "cpu"
+    assert {c["smoothing_frames"] for c in aed["options"]["values"]["classes"]} == ({5} if mode == "smoothing" else {1})
+    if mode == "energy":
+        assert aed["track"] is None and aed["outcome"]["status"] == "not-requested"
+        assert {s["state"] for s in aed["states"]} == {"not-requested"}
     retained = speech_map.options["bundle"]
     assert set(retained["files"]) == {"energy.track", "evidence.json", "partition.json"} | ({"aed.track"} if mode != "energy" else set())
     for source, ref in retained["files"].items():
@@ -76,7 +83,9 @@ def test_live_contract_and_shared_detection(context, tmp_path, mode):
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.parametrize("mode, expected", [("energy", [(0, 30)]), ("music", []), ("three-class", [(0, 6)]), ("tail", [(28.98, 30)])])
+@pytest.mark.parametrize("mode, expected", [("energy", [(0, 30)]), ("music", []), ("aed-only", []),
+                                           ("smoothing", []), ("conflict-music", []), ("conflict", [(0, 6)]),
+                                           ("presence", [(0, 6)]), ("three-class", [(0, 6)]), ("tail", [(28.98, 30)])])
 def test_gate_retains_unknown_and_records_nonvocal_coverage(context, tmp_path, mode, expected):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -95,10 +104,18 @@ def test_gate_retains_unknown_and_records_nonvocal_coverage(context, tmp_path, m
     skipped = [r for r in coverage if r["state"] == CoverageState.NOT_SELECTED.value]
     assert bool(skipped) == (mode != "energy")
     assert all(r["reason"] == "not-transcribed-non-vocal" and r["decision"]["vocal_score"] == 0 for r in skipped)
+    if skipped:
+        assert all(d["package"].startswith("example:aed") for r in skipped for d in r["decision"]["detectors"])
+    if mode == "aed-only":
+        speech_map = detection(Path(request.bundle_dir))
+        assert speech_map.options["passes"][0]["outcome"]["status"] == "not-requested"
+        assert "energy.track" not in speech_map.options["bundle"]["files"]
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-@pytest.mark.parametrize("mode", ["digest", "clock", "signed-zero", "count", "schema", "unknown-field", "duplicate-field", "verify-failure"])
+@pytest.mark.parametrize("mode", ["digest", "clock", "signed-zero", "count", "schema", "unknown-field", "duplicate-field", "verify-failure",
+                                  "missing-device", "device-mismatch", "missing-smoothing", "zero-smoothing", "conflict-duplicate",
+                                  "conflict-missing-label", "conflict-kind", "conflict-extra"])
 def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -123,6 +140,55 @@ def test_typed_detector_failure_fails_open_even_when_required(context, tmp_path)
     assert result.status.processing is Processing.SUCCEEDED
     assert any(p.code is ErrorCode.REGIONS_FAILED for p in result.problems)
     assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_unavailable_execution_provider_refuses_required_regions(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, "provider-unavailable")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ASR without required region execution provider")
+
+    result = provide(replace(request, region_mode="gate", requires_regions=True, fallback=False),
+                     store=store, policy=policy, runner=FakeTools(duration=30), worker=forbidden)
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert any(p.code is ErrorCode.REGIONS_UNAVAILABLE for p in result.problems)
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("mode, kind, vocal", [("conflict", "silence-vs-learned", "speech"),
+                                            ("conflict-singing", "silence-vs-learned", "singing"),
+                                            ("presence", "presence", "speech")])
+def test_conflicts_retain_typed_observations_and_review_text_and_empty_coverage(context, tmp_path, mode, kind, vocal):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, mode)
+    tools = FakeTools(duration=30)
+    tools.decode_offset = -3.25
+    result = provide(replace(request, region_mode="observe"), store=store, policy=policy, runner=tools, worker=fake_worker)
+    assert result.status.processing is Processing.SUCCEEDED, result.problems
+    directory = Path(request.bundle_dir)
+    speech_map = detection(directory)
+    conflict = next(c for c in speech_map.options["disagreements"] if c["label"] == vocal)
+    assert conflict["kind"] == kind and conflict["span"] == {"start": 0, "end": 80000}
+    assert len({(o["pass_id"], o["label"]) for o in conflict["observations"]}) == len(conflict["observations"])
+    if kind == "silence-vs-learned":
+        assert {(o["pass_id"], o["label"]) for o in conflict["observations"]} == {
+            ("energy", vocal), ("energy", "silence"), ("aed", vocal), ("aed", "silence")}
+        assert {label.label for label in speech_map.regions[0].labels} >= {"silence", vocal}
+    assert speech_map.options["region_observations"][str(speech_map.regions[0].id)]["disagreements"]
+    rows = projections(directory)[0][1]
+    text_reviews = [r for r in rows if r["kind"] == "review-flag" and r["utterance_id"] and r["reason"].startswith("region-conflict:")]
+    assert any(f"{kind} for {vocal}" in r["reason"] for r in text_reviews)
+    empty_reviews = [r for r in rows if r["kind"] == "review-flag" and r.get("coverage_id") and r["reason"].startswith("region-conflict:")]
+    assert empty_reviews and all(r["utterance_id"] is None for r in empty_reviews)
+    coverage = {r["id"]: r for r in rows if r["kind"] == "coverage"}
+    assert all(coverage[r["coverage_id"]]["state"] == "transcribed-empty" for r in empty_reviews)
+    output = tmp_path / "conflicts.md"
+    convert(directory, format="md", output=output)
+    assert "review: region conflict" in output.read_text()
+    assert verify_conversion(directory, output) == () and verify_bundle(directory) == ()
 
 
 def test_reference_clock_with_negative_origin_survives_detection(context, tmp_path):
@@ -198,13 +264,23 @@ def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
                                                options={"device": "cpu", "threads": 1}, writer=writer)
     assert result.duration == prepared.duration and prepared.record in result.references
     assert result.options["bundle"]["samples"] == prepared.samples
+    energy, aed = result.options["passes"]
+    assert energy["id"] == "energy" and aed["id"] == "aed"
+    assert energy["outcome"]["status"] == aed["outcome"]["status"] == "succeeded"
+    assert aed["options"]["values"]["requested_device"] == aed["options"]["values"]["device"] == "cpu"
+    assert all(c["smoothing_frames"] > 0 for c in aed["options"]["values"]["classes"])
+    assert {c["label"] for c in aed["track"]["columns"]} == {"speech", "singing", "music"}
+    assert {"energy.track", "aed.track"} <= result.options["bundle"]["files"].keys()
+    assert {"firered:speech", "firered:singing", "firered:music", "speech", "singing", "music"} <= {
+        label.label for r in result.regions for label in r.labels}
     replay = tmp_path / "retained-replay"
     replay.mkdir()
     for name, ref in {**result.options["bundle"]["files"], "manifest.json": result.options["bundle"]["manifest"]}.items():
         shutil.copyfile(writer.directory / ref["path"], replay / name)
     checked = subprocess.run([str(binary), "verify", str(replay), "--json"], capture_output=True)
     assert checked.returncode == 0, checked.stdout.decode()
-    for mode in ("energy", "three-class", "singing", "music", "tail", "partial"):
+    for mode in ("energy", "aed-only", "three-class", "singing", "music", "tail", "partial", "smoothing",
+                 "conflict", "conflict-singing", "conflict-music", "presence"):
         destination = tmp_path / ("synthetic-" + mode)
         bundle(destination, {"pcm_sha256": str(prepared.content.sha256), "samples": prepared.samples,
                             "sample_rate": 16000, "format": "s16le-mono", "clock": prepared.clock.to_dict()}, mode)

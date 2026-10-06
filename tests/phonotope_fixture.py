@@ -1,5 +1,6 @@
 """Synthetic, sample-addressed phonotope CLI bundles for consumer tests."""
 import argparse
+from copy import deepcopy
 import hashlib
 import json
 import struct
@@ -32,6 +33,37 @@ def track(directory, name, columns, rows):
     return {"path": name, "sha256": digest(body), "bytes": len(body), "frames": len(rows), "columns": columns}
 
 
+def unrequested(p, samples):
+    return {**p, "outcome": {"status": "not-requested", "error_code": None}, "track": None,
+            "uncovered": [span(0, samples)],
+            "states": [{"label": label, "span": span(0, samples), "state": "not-requested"} for label in LABELS]}
+
+
+def disagreements(passes, samples):
+    result = []
+    for label in LABELS:
+        for kind in ("presence", "silence-vs-learned") if label in LABELS[:3] else ("presence",):
+            labels = (label, "silence") if kind == "silence-vs-learned" else (label,)
+            bounds = sorted({0, samples, *(s["span"][key] for p in passes for s in p["states"]
+                                           if s["label"] in labels for key in ("start", "end"))})
+            projected = []
+            for left, right in zip(bounds, bounds[1:]):
+                observations = [{"pass_id": p["id"], "label": observed, "score": None,
+                    "state": next(s["state"] for s in p["states"] if s["label"] == observed and
+                                  s["span"]["start"] <= left < s["span"]["end"])}
+                                for p in passes for observed in labels]
+                positive = [o for o in observations if o["label"] == label and o["state"] == "present"]
+                other = [o for o in observations if o["label"] == ("silence" if kind == "silence-vs-learned" else label)
+                         and o["state"] == ("present" if kind == "silence-vs-learned" else "absent")]
+                if any(a["pass_id"] != b["pass_id"] for a in positive for b in other):
+                    if projected and projected[-1]["span"]["end"] == left and projected[-1]["observations"] == observations:
+                        projected[-1]["span"]["end"] = right
+                    else:
+                        projected.append({"kind": kind, "label": label, "span": span(left, right), "observations": observations})
+            result.extend(projected)
+    return result
+
+
 def bundle(directory, descriptor, mode):
     directory.mkdir()
     samples = descriptor["samples"]
@@ -49,24 +81,25 @@ def bundle(directory, descriptor, mode):
             {"native_name": "energy:below-floor", "label": "silence", "kind": "binary"},
             {"native_name": "energy:digital-zero", "label": None, "kind": "binary"}],
             [(1.0, 0.0, 0.0)] * ((samples + 159) // 160))}
+    learned = {**energy, "id": "aed", "kind": "learned",
+        "detector": {**energy["detector"], "name": "example:aed"},
+        "frame_grid": {**energy["frame_grid"], "window_samples": 400, "tail": "snip" if mode == "tail" else "partial"},
+        "options": {"kind": "detector", "values": {"provider": "example", "device": "cpu", "requested_device": "cpu",
+            "runtime_version": "1", "threads": 1, "block_frames": 4096,
+            "classes": [{"label": label, "smoothing_frames": 5 if mode == "smoothing" else 1,
+                         "hysteresis": HYSTERESIS} for label in LABELS[:3]]}}, "states": []}
     passes, segments, cells = [energy], [], []
     if mode != "energy":
-        learned = {**energy, "id": "aed", "kind": "learned",
-            "detector": {**energy["detector"], "name": "example:aed"},
-            "frame_grid": {**energy["frame_grid"], "window_samples": 400, "tail": "snip" if mode == "tail" else "partial"},
-            "options": {"kind": "detector", "values": {"provider": "example", "device": "cpu",
-                "runtime_version": "1", "threads": 1, "block_frames": 4096,
-                "classes": [{"label": label, "hysteresis": HYSTERESIS} for label in LABELS[:3]]}},
-            "states": []}
         count = (1 + (samples - 400) // 160 if samples >= 400 else 0) if mode == "tail" else (samples + 159) // 160
         if mode == "partial":
             count //= 2
             learned["outcome"] = {"status": "failed", "error_code": "detector-failed"}
         covered = min(samples, count * 160)
-        split = min(5 * 16000, covered) if mode in ("three-class", "singing") else 0
-        runs = [(0, split, "singing" if mode == "singing" else "speech"), (split, covered, "music")]
+        vocal_label = "singing" if mode in ("singing", "conflict-singing") else "speech"
+        split = min(5 * 16000, covered) if mode in ("three-class", "singing", "conflict", "conflict-singing", "presence") else 0
+        runs = [(0, split, vocal_label), (split, covered, "music")]
         runs = [(left, right, label) for left, right, label in runs if left < right]
-        rows = [tuple(float(label == ("singing" if mode == "singing" else "speech") if i * 160 < split
+        rows = [tuple(float(label == vocal_label if i * 160 < split
                             else label == "music") for label in LABELS[:3]) for i in range(count)]
         learned["track"] = track(directory, "aed.track", [
             {"native_name": "example:" + label, "label": label, "kind": "sigmoid-uncalibrated"}
@@ -98,13 +131,41 @@ def bundle(directory, descriptor, mode):
                 {"pass_id": "energy", "label": "other", "mean": 1.0, "maximum": 1.0}]})
         passes.append(learned)
     else:
+        passes.append(unrequested(learned, samples))
         cells = [{"span": span(0, samples), "labels": [
             {"pass_id": "energy", "label": "other", "mean": 1.0, "maximum": 1.0}]}]
+    if mode == "aed-only":
+        passes[0] = unrequested(energy, samples)
+        (directory / "energy.track").unlink()
+    elif mode.startswith("conflict"):
+        energy["track"] = track(directory, "energy.track", energy["track"]["columns"],
+                                [(0.0, 1.0, 1.0)] * ((samples + 159) // 160))
+        energy["states"][3]["state"] = "present"
+        segments.insert(0, {"pass_id": "energy", "label": "silence", "span": span(0, samples),
+                            "score_mean": 1.0, "score_max": 1.0,
+                            "hysteresis": {"on": 1.0, "off": 1.0, "min_on_samples": 3200, "min_off_samples": 0}})
+        for cell in cells:
+            cell["labels"].append({"pass_id": "energy", "label": "silence", "mean": 1.0, "maximum": 1.0})
+    elif mode == "presence":
+        checker = deepcopy(learned)
+        checker["id"], checker["detector"]["name"] = "aed-check", "example:aed-check"
+        checker["track"] = track(directory, "aed-check.track", [
+            {**c, "native_name": "example-check:" + c["label"]} for c in learned["track"]["columns"]],
+            [(0.0, 0.0, 1.0)] * ((samples + 159) // 160))
+        checker["states"] = [{"label": label, "span": span(0, samples),
+                              "state": "present" if label == "music" else "absent" if label in LABELS[:3] else "not-evaluated"}
+                             for label in LABELS]
+        passes.append(checker)
+        segments.append({"pass_id": "aed-check", "label": "music", "span": span(0, samples),
+                         "score_mean": 1.0, "score_max": 1.0, "hysteresis": HYSTERESIS})
+        for cell in cells:
+            cell["labels"].append({"pass_id": "aed-check", "label": "music", "mean": 1.0, "maximum": 1.0})
+            cell["labels"].sort(key=lambda s: (LABELS.index(s["label"]), s["pass_id"]))
     evidence = {"schema": "phonotope-regions/1", "input": descriptor,
         "producer": {"name": "phonotope", "version": "2026.10.5", "commit": "unknown", "dirty": False,
                      "asset_manifest_digests": []}, "passes": passes, "segments": segments,
         "partition": cells, "fusion": {"rule": "attributed-union-energy-remainder-v1",
-                                      "input_passes": [p["id"] for p in passes]}, "disagreements": []}
+                                      "input_passes": [p["id"] for p in passes]}, "disagreements": disagreements(passes, samples)}
     if mode == "schema":
         evidence["schema"] = "phonotope-regions/2"
     elif mode == "digest":
@@ -117,6 +178,24 @@ def bundle(directory, descriptor, mode):
         descriptor["samples"] += 1
     elif mode == "unknown-field":
         passes[0]["detector"]["extra"] = True
+    elif mode == "missing-device":
+        del learned["options"]["values"]["requested_device"]
+    elif mode == "device-mismatch":
+        learned["options"]["values"]["requested_device"] = "auto"
+    elif mode == "missing-smoothing":
+        del learned["options"]["values"]["classes"][0]["smoothing_frames"]
+    elif mode == "zero-smoothing":
+        learned["options"]["values"]["classes"][0]["smoothing_frames"] = 0
+    if mode in ("conflict-duplicate", "conflict-missing-label", "conflict-kind", "conflict-extra"):
+        conflict = evidence["disagreements"][0]
+        if mode == "conflict-duplicate":
+            conflict["observations"].append(dict(conflict["observations"][0]))
+        elif mode == "conflict-missing-label":
+            del conflict["observations"][0]["label"]
+        elif mode == "conflict-kind":
+            conflict["kind"] = "unknown"
+        else:
+            conflict["observations"][0]["extra"] = True
     body = canonical(evidence)
     if mode == "duplicate-field":
         body = body.replace(b'"dirty":false', b'"dirty":false,"dirty":false')
@@ -142,9 +221,10 @@ def main(mode):
         print("phonotope 2026.10.5 example")
         return
     operation = sys.argv[1]
-    if mode == "failure" or mode == "verify-failure" and operation == "verify":
+    if mode in ("failure", "provider-unavailable") or mode == "verify-failure" and operation == "verify":
         print(canonical({"schema": "phonotope-cli/1", "status": "error", "operation": operation,
-                         "error": {"code": "detector" if operation == "detect" else "integrity",
+                         "error": {"code": "provider-unavailable" if mode == "provider-unavailable" else
+                                   "detector" if operation == "detect" else "integrity",
                                    "message": "Example failure", "exit_code": 6 if operation == "detect" else 4}}).decode(), end="")
         sys.exit(6 if operation == "detect" else 4)
     if operation == "detect":
@@ -152,7 +232,10 @@ def main(mode):
         for key in ("pcm", "clock", "sha256", "samples", "out"):
             parser.add_argument("--" + key, required=True)
         parser.add_argument("--json", action="store_true")
+        parser.add_argument("--device", required=True)
+        parser.add_argument("--threads", type=int, required=True)
         args = parser.parse_args(sys.argv[2:])
+        assert args.device == "cpu" and args.threads == 1
         assert digest(Path(args.pcm).read_bytes()) == args.sha256
         directory = Path(args.out)
         bundle(directory, {"pcm_sha256": args.sha256, "samples": int(args.samples), "sample_rate": 16000,

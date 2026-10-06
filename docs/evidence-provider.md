@@ -831,6 +831,11 @@ inside evaluated non-vocal cells receives `text-in-non-vocal-region`. Completed
 empty coverage overlapping observed speech or singing receives
 `empty-output-in-vocal-region` with a coverage subject. Failed recognition and
 unknown vocal capability do not establish empty vocal output.
+`region-conflict` reviews name a presence disagreement or a silence/learned
+conflict and its subject label. Their segmentation references retain the exact
+sample span and separately attributed `(pass_id, label)` observations.
+They can target text, empty coverage or policy exclusions; the concern is about
+detector evidence independently of the recognition outcome.
 `read_worker_output` accepts flushed JSONL records and ignores only a malformed,
 unterminated final record. The raw worker artifact retains those bytes, and
 absence of completion leaves the corresponding core incomplete.

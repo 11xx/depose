@@ -173,12 +173,28 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     sample_rate = None
     utterances, flags, source_units = [], [], {}
     by_chunk = {key: [] for key in chunks}
+    conflicts = {}
+    for conflict in speech_map.options.get("disagreements", []):
+        conflict_starts, conflict_ends = conflicts.setdefault((conflict["kind"], conflict["label"]), ([], []))
+        conflict_starts.append(plan.clock.source_time(conflict["span"]["start"]))
+        conflict_ends.append(plan.clock.source_time(conflict["span"]["end"]))
 
     def source(seconds):
         return plan.clock.offset + seconds * plan.sample_rate * plan.clock.rate
 
     def flag(utterance, reason):
         flags.append(ReviewFlag(OpaqueId.mint(IdKind.RECORD), utterance.id, PRODUCER, reason, references))
+
+    def conflict_reviews(subject, start, end):
+        for (kind, label), (starts, ends) in sorted(conflicts.items()):
+            index = max(0, bisect_right(starts, start) - 1)
+            if ends[index] <= start:
+                index += 1
+            if index < len(starts) and (starts[index] <= start if start == end else starts[index] < end):
+                reason = f"region-conflict: {kind} for {label}; attributed detector observations disagree"
+                flags.append(ReviewFlag(OpaqueId.mint(IdKind.RECORD), subject.id if isinstance(subject, Utterance) else None,
+                                       PRODUCER, reason, references,
+                                       coverage_id=subject.id if isinstance(subject, Coverage) else None))
 
     for row in rows:
         kind = row["record"]
@@ -251,6 +267,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         source_units[str(utterance.id)] = {"window": identifier, "segment_index": row.get("segment_index")}
 
         by_chunk[identifier].append(utterance)
+        conflict_reviews(utterance, start, end)
         if text.strip() and labelled and all(r.classification is Classification.NON_SPEECH for r in labelled):
             flag(utterance, "text-in-non-vocal-region: evaluated speech and singing are absent")
         if not text.strip() and any(r.classification is Classification.SPEECH for r in labelled):
@@ -275,6 +292,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         if end > start:
             item = Coverage(OpaqueId.mint(IdKind.RECORD), start, end, state, references, reason, decision=decision)
             coverage.append(item)
+            conflict_reviews(item, start, end)
             if state is CoverageState.TRANSCRIBED_EMPTY and any(
                     (r.classification is Classification.SPEECH or
                      set(active_labels.get(str(r.id), ())) & {"speech", "singing"})

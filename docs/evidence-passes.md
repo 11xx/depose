@@ -68,8 +68,11 @@ then calls `verify`. Its strict `phonotope-regions/1` reader rejects unsupported
 schemas, unknown or duplicate fields, invalid scores and identity mismatches.
 Clock comparison preserves binary64 values, including signed zero. Invalid
 input or bundle integrity refuses recognition; typed detector failures fail open.
-Detection uses the executable's default CPU execution and retains its recorded
-per-pass execution options.
+Detection explicitly requests CPU execution with one AED thread. The reader
+requires the requested/resolved device and thread count to agree with that
+profile and retains each class's positive `smoothing_frames` with its
+hysteresis. Native scores supply selection maxima; verified smoothed states
+and hysteresis determine active labels.
 
 Every manifest, evidence document, partition and native track is retained by
 digest in the consumer bundle. The detector map records the original member
@@ -82,6 +85,18 @@ uncalibrated. Energy-only output cannot establish vocal absence. Unsupported
 vocal classes and uncovered sample spans produce selected unknown regions.
 Failed or unavailable subpasses keep their outcomes and any verified score
 prefix; available region evidence carries a partial pass result.
+Default detection requests energy and FireRed AED. Both pass records remain
+present when a pass is omitted; unrequested passes have no sidecar and do not
+establish absence. AED supplies speech, singing and music; energy silence or
+other sound cannot independently exclude audio.
+
+Disagreements retain their `kind`, subject label and each observation's own
+label. Observation identity is `(pass_id, label)`, so a silence/learned conflict
+can retain both capability states from each pass. Detector maps associate
+conflict indices with their sample cells. Consumer maps retain the full
+disagreements and projections attach `region-conflict` reviews to intersecting
+utterances or coverage through the recorded source clock. Conflicts preserve
+all supplier labels and states; a positive vocal observation stays selected.
 
 Register a regular executable by absolute path:
 

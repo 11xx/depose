@@ -48,8 +48,9 @@ EVIDENCE = {"schema": {"phonotope-regions/1"}, "input": INPUT,
             "passes": [PASS], "segments": [{"pass_id": str, "label": LABELS, "span": SPAN,
                                            "score_mean": "score", "score_max": "score", "hysteresis": HYSTERESIS}],
             "fusion": FUSION, "partition": [CELL],
-            "disagreements": [{"span": SPAN, "label": LABELS,
-                               "observations": [{"pass_id": str, "state": STATES, "score": ("score", None)}]}]}
+            "disagreements": [{"kind": {"presence", "silence-vs-learned"}, "span": SPAN, "label": LABELS,
+                               "observations": [{"pass_id": str, "label": LABELS,
+                                                 "state": STATES, "score": ("score", None)}]}]}
 MANIFEST = {"schema": {"phonotope-bundle/1"},
             "files": [{"path": str, "role": {"evidence", "partition", "track"}, "bytes": int, "sha256": "digest"}]}
 PARTITION = {"schema": {"phonotope-partition/1"}, "evidence_sha256": "digest",
@@ -77,9 +78,13 @@ def _shape(value, shape):
     elif shape == "options":
         _shape(value, {"kind": {"energy", "detector"}, "values": dict})
         options = ({"threshold_dbfs": float, "min_silence_samples": int} if value["kind"] == "energy" else
-                   {"provider": str, "device": str, "runtime_version": str, "threads": int,
-                    "block_frames": int, "classes": [{"label": LABELS, "hysteresis": HYSTERESIS}]})
+                   {"provider": str, "device": str, "requested_device": str, "runtime_version": str,
+                    "threads": "positive-integer", "block_frames": "positive-integer",
+                    "classes": [{"label": LABELS, "smoothing_frames": "positive-integer", "hysteresis": HYSTERESIS}]})
         _shape(value["values"], options)
+    elif shape == "positive-integer":
+        if type(value) is not int or value <= 0:
+            raise ValueError("expected positive phonotope integer")
     elif shape == "digest":
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
             raise ValueError("invalid phonotope digest")
@@ -121,6 +126,9 @@ def _invoke(executable, arguments, operation):
         if error["code"] == "arguments":
             raise LocalError("regions-unavailable", "phonotope does not support the detection interface",
                              "Register an executable supporting phonotope-regions/1.") from exc
+        if error["code"] == "provider-unavailable":
+            raise LocalError("regions-unavailable", "phonotope CPU execution provider is unavailable",
+                             "Register an executable with its CPU execution provider.") from exc
         raise LocalError("regions-failed", f"phonotope {operation} failed ({error['code']})",
                          "Retry classification or submit with regions off.") from exc
     envelope = _json(result.stdout, {"schema": {"phonotope-cli/1"}, "status": {"ok"},
@@ -230,6 +238,26 @@ def _track_maxima(paths, p, bounds, samples):
     return maxima
 
 
+def _conflict_span(conflict, passes, samples):
+    span, observations = conflict["span"], conflict["observations"]
+    if not 0 <= span["start"] < span["end"] <= samples:
+        raise ValueError("phonotope disagreement outside reference")
+    keys = {(o["pass_id"], o["label"]) for o in observations}
+    if len(keys) != len(observations) or any(o["pass_id"] not in passes for o in observations):
+        raise ValueError("invalid or duplicate phonotope disagreement observation")
+    subject = conflict["label"]
+    cross = conflict["kind"] == "silence-vs-learned"
+    allowed = {subject, "silence"} if cross else {subject}
+    if cross and subject not in {"speech", "singing", "music"} or any(o["label"] not in allowed for o in observations):
+        raise ValueError("phonotope disagreement labels differ from kind")
+    positive = [o for o in observations if o["label"] == subject and o["state"] == "present"]
+    other = [o for o in observations if o["label"] == ("silence" if cross else subject)
+             and o["state"] == ("present" if cross else "absent")]
+    if not any(a["pass_id"] != b["pass_id"] for a in positive for b in other):
+        raise ValueError("phonotope disagreement has no evaluated conflict")
+    return span
+
+
 def _map(paths, evidence, reference, references):
     passes = {p["id"]: p for p in evidence["passes"]}
     if len(passes) != len(evidence["passes"]):
@@ -260,6 +288,16 @@ def _map(paths, evidence, reference, references):
                 cursor = state["span"]["end"]
             if cursor != reference.samples:
                 raise ValueError("missing phonotope label states")
+    conflict_starts, conflict_ends, group_ends = {}, {}, {}
+    for index, conflict in enumerate(evidence["disagreements"]):
+        span = _conflict_span(conflict, passes, reference.samples)
+        group = conflict["kind"], conflict["label"]
+        if span["start"] < group_ends.get(group, 0):
+            raise ValueError("phonotope disagreements must be ordered and disjoint per kind and label")
+        group_ends[group] = span["end"]
+        bounds.update(span.values())
+        conflict_starts.setdefault(span["start"], []).append(index)
+        conflict_ends.setdefault(span["end"], []).append(index)
     bounds = sorted(bounds)
     maxima = {key: _track_maxima(paths, p, bounds, reference.samples) for key, p in passes.items()}
     detectors = {key: Producer(p["detector"]["name"], p["detector"]["version"], p["detector"]["revision"])
@@ -273,7 +311,10 @@ def _map(paths, evidence, reference, references):
     state_starts = {key: {label: [s["span"]["start"] for s in rows] for label, rows in groups.items()}
                     for key, groups in state_rows.items()}
 
+    active_conflicts = set()
     for index, (left, right) in enumerate(zip(bounds, bounds[1:])):
+        active_conflicts.difference_update(conflict_ends.get(left, ()))
+        active_conflicts.update(conflict_starts.get(left, ()))
         active = evidence["partition"][bisect_right(partition_starts, left) - 1]["labels"]
         states, scores, labels = {}, {}, {}
         for key, p in passes.items():
@@ -307,7 +348,8 @@ def _map(paths, evidence, reference, references):
         regions.append(SpeechRegion(identifier, left / reference.sample_rate, right / reference.sample_rate,
             classification, Selection.UNKNOWN if uncertain and not unknown else Selection.SELECTED, reason, tuple(labels.values())))
         active_labels[str(identifier)] = sorted({item["label"] for item in active})
-        observations[str(identifier)] = {"span": {"start": left, "end": right}, "states": states, "scores": scores}
+        observations[str(identifier)] = {"span": {"start": left, "end": right}, "states": states, "scores": scores,
+                                        "disagreements": sorted(active_conflicts)}
     return SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration, producer,
         (reference.record, *references), tuple(regions),
         {"schema": "phonotope-regions/1", "score_aggregation": "maximum", "passes": evidence["passes"],
@@ -322,11 +364,18 @@ class PhonotopeRegionsAdapter:
         try:
             detected = _invoke(executable, ["detect", "--pcm", str(reference.path), "--clock",
                 json.dumps(reference.clock.to_dict(), separators=(",", ":")), "--sha256", str(reference.content.sha256),
-                "--samples", str(reference.samples), "--out", str(directory), "--json"], "detect")
+                "--samples", str(reference.samples), "--out", str(directory), "--device", options["device"],
+                "--threads", str(options["threads"]), "--json"], "detect")
             verified = _invoke(executable, ["verify", str(directory), "--json"], "verify")
             if detected != verified:
                 raise ValueError("phonotope verification differs from detection")
             evidence, manifest_bytes, members = _bundle(directory, verified, reference)
+            for p in evidence["passes"]:
+                if p["options"]["kind"] == "detector":
+                    execution = p["options"]["values"]
+                    if (execution["requested_device"] != options["device"] or execution["device"] != "cpu"
+                            or execution["threads"] != options["threads"]):
+                        raise ValueError("phonotope execution profile differs from request")
             references, retained = [], {}
             for member in members:
                 ref = published(writer.add_file(directory / member["path"], extension="track" if member["role"] == "track" else "json",
