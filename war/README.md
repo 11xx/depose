@@ -160,6 +160,31 @@ text conditioning, engine VAD off and word timestamps on. The language hint is
 recording starts a fresh worker; its model stays loaded across that recording's
 chunks. No local failure causes cloud fallback.
 
+### Common recording slices
+
+Slices select identical prepared samples and scoring annotations for every arm.
+Configure them by recording ID; window bounds are seconds from the recording's
+first sample. Named windows must be ordered and disjoint and produce separate
+result recordings with the source clock preserved.
+
+```toml
+[settings.slices.example-speech]
+first_seconds = 300
+
+[settings.slices.example-song]
+whole = true
+
+[settings.slices.example-conversation]
+windows = [{id = "opening", start = 0, end = 60}, {id = "middle", start = 120, end = 180}]
+```
+
+Whole transcript annotation windows are retained. At a cut, matching complete
+word annotations determine the clipped transcript by word midpoint ownership;
+empty control references are clipped directly. Partial transcript windows
+without matching word annotations are excluded and listed in
+`excluded_partial_references`. Word windows and owned word bounds are clipped to
+the selected source interval. Accuracy and timing scores cover only the slice.
+
 ### Corpus format
 
 The UTF-8 JSON manifest has schema `ai-transcribe-benchmark-corpus/1` and a

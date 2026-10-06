@@ -31,6 +31,7 @@ from ai_transcribe.stage_tools import subprocess_runner
 from local_corpus import LANGUAGES, load_corpus, number
 from local_resources import ResourceSampler
 from local_scores import percentile, rate, score
+from local_slices import recording_windows, slice_reference
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 PRODUCER = Producer("ai-transcribe.local-benchmark", "1")
@@ -276,17 +277,18 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
     write_json(output / "settings.json", settings)
     (output / "corpus.json").write_bytes(corpus["manifest_bytes"])
     reports = []
-    for clip in corpus["recordings"]:
+    for clip in recording_windows(corpus, settings):
         clip_directory = output / clip["id"]
         clip_directory.mkdir()
         started = time.perf_counter()
         with EvidenceWriter(clip_directory / "media", job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER) as writer:
             acquired = acquire_local(Path(clip["path"]), writer, runner=runner)
             with prepare_audio(acquired, writer, work_directory=clip_directory, retain_pcm=True, runner=runner) as reference:
-                if abs(reference.duration - clip["duration"]) > max(.1, 1 / reference.sample_rate):
+                if abs(reference.duration - clip["source_duration"]) > max(.1, 1 / reference.sample_rate):
                     raise ValueError("manifest duration disagrees with prepared audio by more than 0.1 seconds")
                 if abs(reference.clock.offset - clip.get("source_start", 0.0)) > .1:
                     raise ValueError("manifest source_start disagrees with the prepared source clock by more than 0.1 seconds")
+                clip, reference = slice_reference(clip, reference, writer, clip_directory)
                 segmentation = segment_audio(reference, writer)
                 plan = plan_chunks(reference, segmentation, writer, limits=EngineLimits(Producer("faster-whisper", "1")))
                 preparation = {"wall_seconds": time.perf_counter() - started, "evidence": "../media/manifest.json",
@@ -502,8 +504,10 @@ def main(argv=None):
         if output.exists():
             raise FileExistsError("results directory must not exist")
         if not args.run:
-            print(json.dumps({"recordings": len(corpus["recordings"]), "matrix": matrix,
-                              "attempts": len(corpus["recordings"]) * len(matrix)}, indent=2))
+            windows = recording_windows(corpus, settings)
+            print(json.dumps({"recordings": len(windows), "matrix": matrix,
+                              "attempts": len(windows) * len(matrix),
+                              "slices": [{"recording": c["id"], **c["slice"]} for c in windows]}, indent=2))
             return 0
         reports = run_matrix(corpus, settings, output)
         return 130 if any(report["status"] == "interrupted" for report in reports) else int(any(not report["qualification_eligible"] for report in reports))
