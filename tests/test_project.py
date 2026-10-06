@@ -167,11 +167,81 @@ def test_chunk_text_ownership_spans_segments_and_preserves_native_evidence():
     raw = deepcopy(rows)
     result = projection(plan, speech_map, rows)
     assert rows == raw
-    assert [u.text for u in result.utterances] == ["An example telling you what it thinks", "", "Next example."]
+    assert [u.text for u in result.utterances] == ["An example telling you what it thinks", "Next example."]
     boundary, = result.header.options["chunk_text_overlap"]["boundaries"]
     assert boundary["merged"] and boundary["left"] == a.id and boundary["right"] == b.id
     assert result.utterances[-1].start == 7 and result.utterances[-1].end == 9
     assert set(result.header.options["source_units"]) == {str(u.id) for u in result.utterances}
+
+
+def test_text_reviews_describe_owned_text_and_drop_removed_segments():
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    rows = [start(a), segment(a, "An example telling you what it thinks", start=None, end=None), end(a),
+            start(b), segment(b, "telling you what it thinks", start=None, end=None),
+            segment(b, "thank you for watching", start=None, end=None), end(b)]
+    result = projection(plan, speech_map, rows)
+    assert [u.text for u in result.utterances] == ["An example telling you what it thinks", "thank you for watching"]
+    assert len(result.flags) == 1
+    assert result.flags[0].reason.startswith("marker-phrase:")
+    assert result.flags[0].utterance_id == result.utterances[1].id
+
+
+def test_marker_review_uses_text_after_prefix_cut():
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    rows = [start(a), segment(a, "An example telling you what it thinks", start=None, end=None), end(a),
+            start(b), segment(b, "telling you what it thinks thank you for watching", start=None, end=None), end(b)]
+    result = projection(plan, speech_map, rows)
+    assert result.utterances[1].text == "thank you for watching"
+    assert result.flags[0].reason.startswith("marker-phrase:")
+
+
+def test_repetition_review_uses_text_after_prefix_cut():
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    rows = [start(a), segment(a, "An example alpha beta gamma delta", start=None, end=None), end(a),
+            start(b), segment(b, "alpha beta alpha beta gamma delta next example", start=None, end=None), end(b)]
+    policy = ReviewPolicy(repetition_min_repeats=2)
+    assert any(f.reason.startswith("repetition-loop:") for f in
+               projection(plan, speech_map, rows, review=policy, text_ownership=False).flags)
+    result = projection(plan, speech_map, rows, review=policy)
+    assert result.utterances[1].text == "next example"
+    assert not any(f.reason.startswith("repetition-loop:") for f in result.flags)
+
+
+def test_rejected_speaker_alignment_keeps_flags_on_restored_units():
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    left, right = "An example telling you what it thinks", "telling you what it thinks next example"
+    rows = [start(a), segment(a, "An example", start=None, end=None, speaker="A"),
+            segment(a, "telling you what it thinks", start=None, end=None, speaker="B"), end(a),
+            start(b), segment(b, right, start=None, end=None), end(b)]
+    source = projection(plan, speech_map, rows)
+    raw = projection(plan, speech_map, rows, text_ownership=False)
+    left_words = [{"word": word, "start": time, "end": time + .1}
+                  for word, time in zip(left.split(), [0, .2, .4, .6, .8, 2.1, 2.4])]
+    right_words = [{"word": word, "start": time, "end": time + .1}
+                   for word, time in zip(right.split(), [0, .2, .4, 1.1, 1.4, 1.6, 1.8])]
+    candidate = projection(plan, speech_map, [start(a), segment(a, left, words=left_words, timing_origin="aligned", word_joiner=" "), end(a),
+        start(b), segment(b, right, words=right_words, timing_origin="aligned", word_joiner=" "), end(b)], text_ownership=False)
+    merged = merge_timing(source, candidate, raw_source=raw, plan=plan)
+    assert [u.text for u in merged.utterances] == ["An example", "telling you what it thinks", "it thinks next example"]
+    assert any(f.reason.startswith("alignment-text-mapping-unavailable:") for f in merged.flags)
+    assert {f.utterance_id for f in merged.flags} <= {u.id for u in merged.utterances}
+    assert not merged.header.options["chunk_text_overlap"]["boundaries"][0]["merged"]
+
+
+def test_legacy_projection_can_replay_without_text_ownership():
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    rows = [start(a), segment(a, "An example telling you what it thinks", start=None, end=None), end(a),
+            start(b), segment(b, "telling you what it thinks next example", start=None, end=None), end(b)]
+    result = projection(plan, speech_map, rows, text_ownership=False)
+    assert result.utterances[1].text == "telling you what it thinks next example"
+    assert "chunk_text_overlap" not in result.header.options
 
 
 def test_incomplete_chunk_text_is_retained_at_boundary():

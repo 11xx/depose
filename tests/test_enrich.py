@@ -16,6 +16,70 @@ def tree(directory):
     return {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
 
 
+@pytest.mark.parametrize("aligned,legacy", [("left", False), ("right", False), ("both", False), ("both", True)])
+def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_path, monkeypatch, aligned, legacy):
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.local import transformer_worker
+    from ai_transcribe.local.models import verify_model
+    import ai_transcribe.surface as surface
+
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="openai", model="gpt-transcribe", languages=("en",),
+                      region_seconds=60)
+    left, right = "An example telling you what it thinks", "telling you what it thinks next example"
+    if legacy:
+        original_project = surface.project
+        def legacy_project(*args, **kwargs):
+            projection = original_project(*args, **kwargs, text_ownership=False)
+            options = json.loads((Path(__file__).parent / "fixtures/enrich/legacy-header-options.json").read_text())
+            return replace(projection, header=replace(projection.header, options=options))
+        monkeypatch.setattr(surface, "project", legacy_project)
+    responses = iter([left, right])
+    original = provide(request, store=store, policy=policy, runner=FakeTools(duration=120),
+        http_transport=lambda payload: HTTPResponse(200, json.dumps({"text": next(responses)}).encode()))
+    assert original.status.processing is Processing.SUCCEEDED, original.to_dict()
+    if legacy:
+        monkeypatch.setattr(surface, "project", original_project)
+    before = tree(Path(request.bundle_dir))
+
+    class Backend:
+        def infer(self, audio, language, text):
+            assert language == "en"
+            is_left = text == left
+            assert text in (left, right)
+            starts = [58.5, 58.7, 59, 59.3, 59.6, 60.1, 60.4] if is_left else [.0, .3, .6, 1.1, 1.4, 2, 2.3]
+            selected = aligned == "both" or aligned == ("left" if is_left else "right")
+            words = [{"word": word, "start": start if selected else None,
+                      "end": start + .1 if selected else None, "matched": selected}
+                     for word, start in zip(text.split(), starts)]
+            return {"text": text, "raw": words, "units": words}
+
+    monkeypatch.setattr(transformer_worker, "load_backend", lambda *args: Backend())
+    def worker(request_path, output_path, **options):
+        assets = verify_model(options["model_digest"], paths=policy.paths)
+        cache = tmp_path / "align-cache"
+        cache.mkdir()
+        return transformer_worker.run_worker(request_path, output_path, engine="qwen3-align", device="cpu",
+            compute_type="float32", model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"], hub_cache=cache)
+
+    result = enrich(original.job_id, align=True, language="en", profile="cpu", store=store, policy=policy,
+                    runner=FakeTools(duration=120), worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    destination = Path(result.data["bundle_dir"])
+    contribution = next(r for r in records(destination) if r.kind == "contribution")
+    header, *rows = map(json.loads, (destination / contribution.data["projection"]["path"]).read_text().splitlines())
+    units = [r for r in rows if r["kind"] == "utterance"]
+    text = " ".join(u["text"] for u in units)
+    assert "it thinks" in text
+    assert units[0]["text"] == (left if aligned == "right" else "An example telling you what")
+    assert units[1]["text"] == (right if aligned == "left" else "it thinks next example")
+    boundary, = header["options"]["chunk_text_overlap"]["boundaries"]
+    assert not boundary["merged"] and boundary["reason"] == "missing-incomplete-or-timed-output"
+    assert tree(Path(request.bundle_dir)) == before
+    assert verify_bundle(destination) == ()
+
+
 @pytest.mark.parametrize("retain_pcm", [False, True])
 def test_later_alignment_binds_source_reuses_pcm_and_replays_job(context, tmp_path, monkeypatch, retain_pcm):
     request, policy, store = context

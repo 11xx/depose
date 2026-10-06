@@ -268,7 +268,8 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
     rows = _native(writer, inference)
     if not header.options.get("source_units"):
         replay = project(_native(writer, inference, prefer_alignment=True), planned.plan, segmentation.speech_map,
-                         job_id=writer.manifest.job_id, references=header.references)
+                         job_id=writer.manifest.job_id, references=header.references,
+                         text_ownership="chunk_text_overlap" in header.options)
         if len(replay.utterances) != len(original_projection.utterances) or any(
             (a.text, a.start, a.end, a.words, a.speaker) != (b.text, b.start, b.end, b.words, b.speaker)
             for a, b in zip(replay.utterances, original_projection.utterances)):
@@ -319,10 +320,16 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
         passes.append(entry)
         problems.extend(failures)
         projection = project(rows, planned.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
-                             references=(inference_ref, planned.record, segmentation.record, projection_ref))
+                             references=(inference_ref, planned.record, segmentation.record, projection_ref),
+                             language=language[0] if language else None, text_ownership=False)
         owned = {r["chunk"]["id"] for r in rows if r["record"] == "segment"
-                 and r["native"].get("timing_origin") == "aligned"} if entry["status"]["processing"] == "succeeded" else set()
-        projection = merge_timing(original_projection, projection, aligned_windows=owned)
+                 and r["native"].get("timing_origin") == "aligned"
+                 and any(w.get("start") is not None and w.get("end") is not None
+                         for w in r["native"].get("words", []))} if entry["status"]["processing"] == "succeeded" else set()
+        raw_source = project(_native(writer, inference, prefer_alignment=True), planned.plan, segmentation.speech_map,
+            job_id=writer.manifest.job_id, references=header.references, text_ownership=False)
+        projection = merge_timing(original_projection, projection, aligned_windows=owned,
+            raw_source=raw_source, plan=planned.plan, language=language[0] if language else None)
         if any(f.reason.startswith("alignment-text-mapping-unavailable:") for f in projection.flags):
             problems.append(Problem.make(ErrorCode.ALIGNMENT_FAILED,
                 "Aligned units cannot reproduce attributed source text", arguments={"operation": "enrich"}))

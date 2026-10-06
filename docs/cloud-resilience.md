@@ -326,9 +326,10 @@ An immediately repeated phrase, equally strong competing positions, or a run
 continuing beyond the bounded window prevents merging. A matching motif of three
 to six words with two content units, or four CJK characters, repeated within
 either boundary window also prevents merging. A matching two-word content motif
-repeated in both windows does the same. Function-word motifs do not trigger these
-guards include shifted matches across repeated phrases. Weak matches, gaps,
-absent context, incomplete output and timed output retain both copies.
+repeated in both windows does the same. These guards include shifted matches
+across repeated content phrases; function-word motifs do not trigger them.
+Weak matches, gaps, absent context, incomplete output and timed output retain
+both copies.
 
 The left chunk keeps its spelling and punctuation. The right projection omits
 everything through the shared run, including up to three preceding unmatched
@@ -343,3 +344,10 @@ duplicates. Trailing unmatched left units stay owned by the left chunk; unmatche
 right-leading units are treated as alternate renderings of shared context.
 A sufficiently distinct real repetition at a boundary can still resemble
 shared context, so every decision remains auditable.
+
+Enrichment rebuilds chunk-only text from retained native rows before combining
+it with accepted word timing and recalculating boundary ownership. A mixed
+timed/untimed boundary retains uncertain context and records a declined text
+merge. Historical projections without ownership metadata replay without text
+cuts. Fully removed text segments produce no utterance or subtitle cue, and
+text review flags describe the owned text.

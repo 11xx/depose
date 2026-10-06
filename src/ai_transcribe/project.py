@@ -39,6 +39,8 @@ class Projection:
     utterances: tuple[Utterance, ...]
     coverage: tuple[Coverage, ...]
     flags: tuple[ReviewFlag, ...]
+    completed_windows: tuple[str, ...] = ()
+    repeated_windows: tuple[str, ...] = ()
 
     @property
     def records(self):
@@ -71,7 +73,9 @@ def _speaker_units(originals, aligned):
     return results if not remaining else None
 
 
-def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=()) -> Projection:
+def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(),
+                 raw_source: Projection | None = None, plan: ChunkPlan | None = None,
+                 language: str | None = None) -> Projection:
     original_units = source.header.options.get("source_units", {})
     candidate_units = candidate.header.options.get("source_units", {})
     windows = set(aligned_windows) | {candidate_units[str(u.id)]["window"] for u in candidate.utterances
@@ -101,21 +105,55 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
             contributed.append(replace(aligned, speaker=speaker))
             source_units[str(aligned.id)] = {**candidate_units[str(aligned.id)],
                 "source_utterance_ids": [str(u.id) for u in originals]}
+    if not windows:
+        return replace(source, flags=(*source.flags, *flags),
+                       header=replace(candidate.header, options=source.header.options))
+    restored_windows = {original_units[str(u.id)]["window"] for u in source.utterances
+                        if u.timing_origin is TimingOrigin.CHUNK_ONLY}
+    restored_windows -= {original_units[str(u.id)]["window"] for u in source.utterances
+                         if u.timing_origin is not TimingOrigin.CHUNK_ONLY}
+    restored_windows -= windows
+    if raw_source is None:
+        restored_windows.clear()
+    raw_units = dict(raw_source.header.options.get("source_units", {})) if raw_source else {}
+    restored = tuple(u for u in raw_source.utterances
+                     if raw_units[str(u.id)]["window"] in restored_windows) if raw_source else ()
+    for window in restored_windows:
+        originals = [u for u in source.utterances if original_units[str(u.id)]["window"] == window]
+        replacements = [u for u in restored if raw_units[str(u.id)]["window"] == window]
+        for original in originals:
+            remap[original.id] = [u.id for u in replacements]
+        for replacement in replacements:
+            raw_units[str(replacement.id)] = {**raw_units[str(replacement.id)],
+                "source_utterance_ids": [str(u.id) for u in originals]}
     original = tuple(u for u in source.utterances
+                     if original_units.get(str(u.id), {}).get("window") not in restored_windows
                      if original_units.get(str(u.id), {}).get("window") not in windows)
     contributed = tuple(u for u in contributed if source_units.get(str(u.id), {}).get("window") in windows)
-    utterances = tuple(sorted((*original, *contributed), key=lambda u: (u.start is None, u.start or 0)))
+    utterances = tuple(sorted((*original, *restored, *contributed), key=lambda u: (u.start is None, u.start or 0)))
+    units = {str(u.id): original_units.get(str(u.id), raw_units.get(str(u.id), source_units.get(str(u.id))))
+             for u in utterances}
+    boundaries = source.header.options.get("chunk_text_overlap")
+    if raw_source is not None and plan is not None:
+        utterances, units, boundaries = _owned_text(utterances, units, plan, raw_source.completed_windows, language)
     ids = {u.id for u in utterances}
     coverage_ids = {c.id for c in source.coverage}
-    for flag in (*source.flags, *candidate.flags):
+    prior_flags, flags = flags, []
+    for flag in (*prior_flags, *source.flags, *candidate.flags, *(raw_source.flags if raw_source else ())):
+        if flag.reason.startswith(("marker-phrase:", "repetition-loop:")):
+            continue
         if flag.utterance_id in ids or flag.coverage_id in coverage_ids:
             flags.append(flag)
         else:
             flags.extend(replace(flag, id=OpaqueId.mint(IdKind.RECORD), utterance_id=identifier)
                          for identifier in remap.get(flag.utterance_id, ()) if identifier in ids)
-    units = {str(u.id): original_units.get(str(u.id), source_units.get(str(u.id))) for u in utterances}
+    flags.extend(_text_reviews(utterances, units, ReviewPolicy.from_dict(candidate.header.options["review"]),
+                               raw_source.repeated_windows if raw_source else ()))
+    options = {**candidate.header.options, "source_units": units}
+    if boundaries is not None:
+        options["chunk_text_overlap"] = boundaries
     return replace(candidate, utterances=utterances, coverage=source.coverage, flags=tuple(flags),
-                   header=replace(candidate.header, options={**candidate.header.options, "source_units": units}))
+                   header=replace(candidate.header, options=options))
 
 
 def read_worker_output(path: Path) -> tuple[dict, ...]:
@@ -154,9 +192,47 @@ def _loop(tokens, policy):
     return False
 
 
+def _text_reviews(utterances, units, policy, repeated_windows=()):
+    flags = []
+    for utterance in utterances:
+        tokens = _tokens(utterance.text)
+        reasons = []
+        if tokens in [_tokens(phrase) for phrase in policy.marker_phrases]:
+            reasons.append("marker-phrase: whole utterance matches a configured marker")
+        if units[str(utterance.id)]["window"] in repeated_windows or _loop(tokens, policy):
+            reasons.append("repetition-loop: contiguous token sequence meets configured thresholds")
+        flags.extend(ReviewFlag(OpaqueId.mint(IdKind.RECORD), utterance.id, PRODUCER, reason, utterance.references)
+                     for reason in reasons)
+    return flags
+
+
+def _owned_text(utterances, units, plan, completed, language):
+    by_chunk = {chunk.id: [] for chunk in plan.chunks}
+    for utterance in utterances:
+        by_chunk[units[str(utterance.id)]["window"]].append(utterance)
+    texts = {identifier: " ".join(u.text for u in items)
+             if identifier in completed
+             and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in items)
+             else None for identifier, items in by_chunk.items()}
+    cuts, boundaries = own_chunk_text(plan.chunks, texts, language=language)
+    owned = []
+    for utterance in utterances:
+        identifier = units[str(utterance.id)]["window"]
+        cut = cuts.get(identifier, 0)
+        if cut:
+            cuts[identifier] = max(0, cut - len(utterance.text) - 1)
+            utterance = replace(utterance, text=utterance.text[min(cut, len(utterance.text)):])
+            if not utterance.text.strip():
+                continue
+        owned.append(utterance)
+    units = {str(u.id): units[str(u.id)] for u in owned}
+    return tuple(owned), units, {"rule": RULE, "boundaries": boundaries}
+
+
 def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             job_id: OpaqueId, references: tuple[Reference, ...],
-            review: ReviewPolicy | None = None, language: str | None = None) -> Projection:
+            review: ReviewPolicy | None = None, language: str | None = None,
+            text_ownership: bool = True) -> Projection:
     review = review or ReviewPolicy()
     if plan.segmentation_id != speech_map.id or speech_map.duration != plan.samples / plan.sample_rate:
         raise invalid("projection", "Plan and map lineage or duration disagree")
@@ -278,28 +354,21 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             flag(utterance, "alignment-unmatched-unit: null intervals retain supplied text without inferred timing")
         if not native_words and (start < source(chunk.core_start) or end > source(chunk.core_end)):
             flag(utterance, "unresolved-overlap: segment-only timing cannot establish word ownership")
-        tokens = _tokens(text)
-        if tokens in [_tokens(phrase) for phrase in review.marker_phrases]:
-            flag(utterance, "marker-phrase: whole utterance matches a configured marker")
         if (native.get("no_speech_prob") is not None and native.get("avg_logprob") is not None
                 and _number(native["no_speech_prob"]) > review.no_speech_threshold
                 and _number(native["avg_logprob"]) < review.low_logprob_threshold):
             flag(utterance, "no-speech-low-logprob: both configured thresholds exceeded")
-        if identifier in repeated_windows or _loop(tokens, review):
-            flag(utterance, "repetition-loop: contiguous token sequence meets configured thresholds")
-
-    texts = {identifier: " ".join(u.text for u in units)
-             if ends.get(identifier, {}).get("status") == "complete"
-             and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in units)
-             else None for identifier, units in by_chunk.items()}
     language = language or next((r.get("language") for r in rows if r.get("language")), None)
-    cuts, boundaries = own_chunk_text(plan.chunks, texts, language=language)
-    for identifier, cut in cuts.items():
-        for index, utterance in enumerate(by_chunk[identifier]):
-            owned = replace(utterance, text=utterance.text[min(cut, len(utterance.text)):])
-            utterances[utterances.index(utterance)] = owned
-            by_chunk[identifier][index] = owned
-            cut = max(0, cut - len(utterance.text) - 1)
+    completed = tuple(identifier for identifier, outcome in ends.items() if outcome["status"] == "complete")
+    ownership = None
+    if text_ownership:
+        utterances, source_units, ownership = _owned_text(utterances, source_units, plan, completed, language)
+        by_chunk = {key: [] for key in chunks}
+        for utterance in utterances:
+            by_chunk[source_units[str(utterance.id)]["window"]].append(utterance)
+        ids = {u.id for u in utterances}
+        flags = [f for f in flags if f.utterance_id in ids]
+    flags.extend(_text_reviews(utterances, source_units, review, repeated_windows))
 
     coverage = []
 
@@ -373,7 +442,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), job_id, PRODUCER, references,
                               speech_map.id, plan.id,
                               {"review": review.to_dict(), "overlap_ownership": "word-midpoint-in-half-open-core",
-                               "chunk_text_overlap": {"rule": RULE, "boundaries": boundaries},
+                               **({"chunk_text_overlap": ownership} if ownership is not None else {}),
                                "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock",
                                "source_units": source_units})
-    return Projection(header, tuple(utterances), tuple(coverage), tuple(flags))
+    return Projection(header, tuple(utterances), tuple(coverage), tuple(flags), completed, tuple(sorted(repeated_windows)))

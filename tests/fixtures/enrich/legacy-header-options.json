@@ -1,0 +1,11 @@
+{
+  "review": {
+    "marker_phrases": ["thank you for watching", "thanks for watching", "please subscribe"],
+    "no_speech_threshold": 0.6,
+    "low_logprob_threshold": -1.0,
+    "repetition_min_repeats": 3,
+    "repetition_max_words": 8
+  },
+  "overlap_ownership": "word-midpoint-in-half-open-core",
+  "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock"
+}
