@@ -57,7 +57,9 @@ carry `retried=true`. Authorization and cookies are excluded from headers.
 A retry wait has a scheduling record before sleeping and a terminal request
 record with completed or cancelled wait state and elapsed time. Ctrl-C during
 a wait cancels the request evidence, inference and job without another dispatch;
-the completed HTTP dispatch retains its original outcome. CLI and usage exports
+the completed HTTP dispatch retains its original outcome. The request's
+`dispatch_failure` field retains that dispatch's status and problems beside
+the cancellation status. CLI and usage exports
 retain the cancelled wait and any reserved spend.
 
 Read/write timeouts, connection resets after dispatch, interrupted or oversized

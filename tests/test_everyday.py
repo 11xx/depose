@@ -627,12 +627,13 @@ def test_signature_lookup_preserves_other_store_failures(command, monkeypatch, c
     assert current(output.parent)[0] == first and len(calls["http"]) == 1
 
 
-def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("http_status", [429, 503])
+def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_path, monkeypatch, capsys, http_status):
     request, policy, store = context
     calls = []
     def transport(payload):
         calls.append(payload)
-        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "2"})
+        return HTTPResponse(http_status, b'{"error":{}}', headers={"retry-after": "2"})
     def interrupt(_):
         raise KeyboardInterrupt
     monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
@@ -649,6 +650,16 @@ def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_p
     attempt = next(r for r in evidence if r.kind == "cloud-request")
     assert attempt.status.processing is Processing.CANCELLED
     assert attempt.data["wait_state"] == "cancelled" and not attempt.data["retry_scheduled"]
+    assert attempt.data["status"] == "cancelled" and attempt.data["problems"] == []
+    dispatch = next(a for a in store.job_status(OpaqueId.parse(entry["job_id"])).attempts
+                    if str(a.id) == attempt.data["attempt_id"])
+    assert dispatch.outcome.status.processing is Processing.UNAVAILABLE
+    assert attempt.data["dispatch_failure"] == {
+        "status": dispatch.outcome.status.processing.value,
+        "problems": [p.to_dict() for p in dispatch.outcome.problems]}
+    assert attempt.data["http_status"] == http_status
+    assert dispatch.outcome.problems[0].recovery[0].arguments["http_status"] == http_status
+    assert inference.data["requests"][0]["dispatch_failure"] == attempt.data["dispatch_failure"]
     report = json.loads((output.parent / "usage.json").read_bytes())["route_report"]
     assert report["cancelled"] and report["waits"][0]["state"] == "cancelled"
     assert report["routes_tried"] == ["openrouter:microsoft/mai-transcribe-2"]

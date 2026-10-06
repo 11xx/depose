@@ -433,6 +433,8 @@ class CloudEngine:
                         self.sleep(chosen_wait)
                         request_data["wait_state"] = "completed"
                     except KeyboardInterrupt:
+                        request_data["dispatch_failure"] = {"status": status.value,
+                                                            "problems": request_data["problems"]}
                         status, unavailable, again = Processing.CANCELLED, None, False
                         attempt_problems = ()
                         request_data.update(status=status.value, retry_scheduled=False,
