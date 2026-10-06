@@ -391,6 +391,17 @@ observed device, compute type and model identity, and attributed gate
 abstentions, enter those totals. Region policy options, normalization version
 and the retained cloud supplier/model are part of group identity.
 
+Edit scoring uses bit-parallel distance rows: Python's integer operations
+evaluate many cells together. Traceback recomputes rows from recursive
+checkpoints, targeting 1 MiB of computed rows per leaf block with at most 128
+row transitions. Each block also retains its initial row.
+Its auxiliary storage is linear in hypothesis length times logarithmic
+reference depth, plus the leaf budget; it does not retain a full edit matrix.
+Sparse token positions and a bounded pattern cache cover word tokens and CJK
+characters alike. Counts and lexical timing alignment use the same canonical
+path, including diagonal/deletion/insertion tie priority. There is no external
+edit-distance dependency.
+
 Word times are lifted from the actual `sample_start` offset through the
 preparation sample-to-source clock. Words belong to the chunk whose core
 contains their midpoint, excluding duplicate padding observations. Annotation

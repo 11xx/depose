@@ -5,6 +5,8 @@ import math
 import unicodedata
 from functools import cache
 
+from local_edit import align, error_counts
+
 NORMALIZATION = "nfkc-casefold-letter-number-mark-spaces-opencc-1.4.2-t2s/2"
 
 
@@ -29,53 +31,6 @@ def units(text, language, *, characters=False):
     if language == "zh":
         normalized = chinese_converter().convert(normalized)
     return list(normalized.replace(" ", "")) if characters or language == "zh" else normalized.split()
-
-
-def align(reference, hypothesis):
-    """Levenshtein alignment, ties preferring diagonal, deletion, insertion."""
-    previous = list(range(len(hypothesis) + 1))
-    trace = [bytearray([2] * (len(hypothesis) + 1))]
-    for i, token in enumerate(reference, 1):
-        current, row = [i], bytearray(len(hypothesis) + 1)
-        row[0] = 1
-        for j, other in enumerate(hypothesis, 1):
-            candidates = (previous[j - 1] + (token != other), previous[j] + 1, current[j - 1] + 1)
-            operation = min(range(3), key=candidates.__getitem__)
-            current.append(candidates[operation])
-            row[j] = operation
-        previous = current
-        trace.append(row)
-    i, j, result = len(reference), len(hypothesis), []
-    while i or j:
-        operation = trace[i][j]
-        if i and j and operation == 0:
-            i, j = i - 1, j - 1
-            result.append(("match" if reference[i] == hypothesis[j] else "substitution", i, j))
-        elif i and (not j or operation == 1):
-            i -= 1
-            result.append(("deletion", i, None))
-        else:
-            j -= 1
-            result.append(("insertion", None, j))
-    return list(reversed(result))
-
-
-def error_counts(reference, hypothesis):
-    previous = [(0, 0, j) for j in range(len(hypothesis) + 1)]
-    for i, token in enumerate(reference, 1):
-        current = [(0, i, 0)]
-        for j, other in enumerate(hypothesis, 1):
-            s, d, extra = previous[j - 1]
-            diagonal = (s + (token != other), d, extra)
-            s, d, extra = previous[j]
-            deletion = (s, d + 1, extra)
-            s, d, extra = current[j - 1]
-            insertion = (s, d, extra + 1)
-            current.append(min((diagonal, deletion, insertion), key=sum))
-        previous = current
-    substitutions, deletions, insertions = previous[-1]
-    return {"reference_units": len(reference), "substitution": substitutions,
-            "deletion": deletions, "insertion": insertions}
 
 
 def rate(counts):
