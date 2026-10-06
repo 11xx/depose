@@ -10,7 +10,7 @@ from pathlib import Path
 DEFAULTS = {"prefer": "local", "fallback": True, "max_cost_usd": 0.20, "gpu_memory_margin_mb": 512}
 SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd", "retry_max_attempts", "retry_max_wait_seconds",
                       "retry_wait_cap_seconds", "retry_base_seconds", "retry_job_max_wait_seconds",
-                      "retry_rate_limit_max_attempts", "pacing_max_interval_seconds", "pacing_wait_seconds_per_chunk", "rate_limit_chunk_fallback", "mai_diarization", "regroup_max_gap_seconds", "regroup_max_fragment_seconds"),
+                      "retry_rate_limit_max_attempts", "pacing_max_interval_seconds", "pacing_wait_seconds_per_chunk", "rate_limit_chunk_fallback", "generation_lookup_max_seconds", "mai_diarization", "regroup_max_gap_seconds", "regroup_max_fragment_seconds"),
             "local": ("gpu_memory_margin_mb",)}
 
 
@@ -28,6 +28,7 @@ def validate(key, value):
            for name in ("regroup_max_gap_seconds", "regroup_max_fragment_seconds")},
         "max_cost_usd": lambda: type(value) in (int, float) and math.isfinite(value) and value >= 0,
         "retry_job_max_wait_seconds": lambda: type(value) in (int, float) and 0 <= value <= 3600 and math.isfinite(value),
+        "generation_lookup_max_seconds": lambda: type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 20,
         **{name: lambda: type(value) is int and 1 <= value <= 20
            for name in ("retry_rate_limit_max_attempts",)},
         "retry_max_attempts": lambda: type(value) is int and 1 <= value <= 10,

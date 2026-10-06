@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 from contextlib import contextmanager
@@ -350,7 +351,7 @@ def render(bundle, directory):
     return directory / "transcript.md"
 
 
-def _cost(records, *, reused):
+def _cost(records, *, reused, bundle=None):
     report = _route_report(records)
     print("Routes tried: " + (" -> ".join(report["routes_tried"]) or "none"), file=sys.stderr)
     print("Final routes: " + (", ".join(report["final_routes"]) or "none"), file=sys.stderr)
@@ -390,6 +391,10 @@ def _cost(records, *, reused):
         if report["unbilled_error_count"]:
             detail += f"; {report['unbilled_error_count']} failed requests assumed unbilled; reservations retained"
     print(f"Task cost: {amount} ({detail})", file=sys.stderr)
+    if (report["reserved_unconfirmed_cost_usd"] > 0 or report["actual_cost_usd"] is None
+            and any(r.get("dispatched_at_utc") for r in report["requests"])):
+        target = shlex.quote(str(bundle)) if bundle is not None else "<bundle>"
+        print(f"Unconfirmed cost remains; run: ai-transcribe reconcile {target}", file=sys.stderr)
 
 
 def _cost_outcome(records):
@@ -518,7 +523,7 @@ def render_only(source, *, output_dir, info_json=None):
     if path is None:
         raise invalid("bundle", "Bundle has no transcript projection to render")
     print(path, flush=True)
-    _cost((), reused=True)
+    _cost(_records(bundle)[1], reused=True, bundle=bundle)
     return 0
 
 
@@ -578,14 +583,14 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
                 policy = ProviderPolicy(credentials=credentials, authinfo_path=args.authinfo)
             result = run_job(entry["job_id"], store=store, policy=policy, runner=runner,
                              worker=worker, http_transport=http_transport)
+        for problem in result.problems:
+            print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
         if (bundle / "manifest.json").exists():
             path = render(bundle, directory)
             _, evidence = _records(bundle)
             if path:
                 print(path, flush=True)
-            _cost(evidence, reused=reused)
+            _cost(evidence, reused=reused, bundle=bundle)
         else:
             _cost((), reused=reused)
-        for problem in result.problems:
-            print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
         return exit_code(result)

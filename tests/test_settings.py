@@ -34,6 +34,8 @@ def test_absent_and_partial_settings_preserve_defaults():
     ('[routing]\nfallback = 1', 'routing.fallback'), ('[cloud]\nmax_cost_usd = -1', 'cloud.max_cost_usd'),
     ('[cloud]\nmax_cost_usd = nan', 'cloud.max_cost_usd'), ('[cloud]\nmax_cost_usd = inf', 'cloud.max_cost_usd'),
     ('[cloud]\nmax_cost_usd = true', 'cloud.max_cost_usd'),
+    *[(f'[cloud]\ngeneration_lookup_max_seconds = {value}', 'cloud.generation_lookup_max_seconds')
+      for value in ('-1', '21', 'nan', 'inf', 'true', '"20"')],
     ('[local]\ngpu_memory_margin_mb = 1.5', 'local.gpu_memory_margin_mb'),
     ('[local]\ngpu_memory_margin_mb = -1', 'local.gpu_memory_margin_mb'),
     ('[local]\ngpu_memory_margin_mb = false', 'local.gpu_memory_margin_mb'),
@@ -96,3 +98,17 @@ def test_affirmative_fallback_overrides_disabled_settings(capsys):
     assert cli._parse_args(["/srv/media/example.webm"]).fallback is None
     assert cli._parse_args(["/srv/media/example.webm", "--fallback"]).fallback is True
     assert cli.main(["settings", "--fallback", "--no-fallback"]) == 2
+
+
+def test_generation_lookup_setting_is_visible_and_frozen(tmp_path, capsys):
+    from ai_transcribe.cloud_retry import policy
+    assert policy()["generation_lookup_max_seconds"] == 20
+    configure('[cloud]\ngeneration_lookup_max_seconds = 1.5\n')
+    assert cli.main(["settings", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["cloud_retry"]["generation_lookup_max_seconds"] == 1.5
+    request = ProvideRequest("/srv/media/example.webm", str(tmp_path / "bundle"))
+    frozen = request.to_dict()
+    configure('[cloud]\ngeneration_lookup_max_seconds = 0\n')
+    assert ProvideRequest.from_dict(frozen).to_dict()["cloud_retry"]["generation_lookup_max_seconds"] == 1.5
+    assert request.to_dict()["cloud_retry"]["generation_lookup_max_seconds"] == 0
+    assert request.reuse_dict() == ProvideRequest.from_dict(frozen).reuse_dict()

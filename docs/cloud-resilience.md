@@ -20,6 +20,7 @@ retry_rate_limit_max_attempts = 8
 pacing_max_interval_seconds = 10.0
 pacing_wait_seconds_per_chunk = 10.0
 rate_limit_chunk_fallback = true
+generation_lookup_max_seconds = 20.0
 ```
 
 Ordinary attempts must be an integer from 1 to 10; rate-limit attempts accept
@@ -241,10 +242,14 @@ attempt timestamps, elapsed time, retry waits and failure types. The original
 `cloud-request` evidence is immutable. `cloud-generation-request` and
 `cloud-generation-inference` records connect reconciled observations to it.
 
-A phase with `U` retained unique generation IDs permits three attempts per ID,
-`min(512, max(64, 3 * U))` lookup dispatches, and
-`min(300, max(15, 4 * U))` seconds of scheduling time. These allowances scale
-with the request count and have process-independent upper bounds. Network operations have a timeout of at
+The in-job phase looks up the oldest dispatches first, with three attempts per
+ID, at most 64 lookup dispatches, and a short scheduling allowance independent
+of job size. `[cloud].generation_lookup_max_seconds` defaults to twenty
+seconds and accepts finite values from zero to twenty. Zero disables in-job
+metadata requests; billing evidence and unconfirmed reservations are still
+recorded. This setting is frozen with the job's cloud policy and is excluded
+from transcript reuse identity. Remaining confirmations can be retrieved with
+`ai-transcribe reconcile` after the transcript is available. Network operations have a timeout of at
 most two seconds, clipped to the remaining scheduling allowance; an operation
 already in progress can finish beyond that allowance. Responses are capped at
 256 KiB. Lookups are serialized across jobs in the process, with at least
@@ -293,6 +298,10 @@ cost is unconfirmed. Confirmed lookup charges replace their reservations only
 after dispatches have stopped, including a confirmed zero for a failed request.
 Estimates govern admission during transcription; reconciliation cannot
 retroactively make a refused retry executable.
+The CLI cost report ends with a one-line `ai-transcribe reconcile` hint when
+any dispatched cost remains unconfirmed, including reused jobs and render-only
+exports. The hint names the retained bundle; requests without a generation ID
+still require billing evidence from another source.
 
 ### Later reconciliation
 
@@ -309,6 +318,10 @@ media acquisition, model loading or alignment. Each invocation has a fresh
 bounded lookup phase, so records unavailable during the original job can be
 retrieved later. Confirmed STT metadata with served identity is reused from
 the source evidence; requests without an ID remain unconfirmed.
+This command scales its allowance with `U` retained unique generation IDs:
+three attempts per ID, `min(512, max(64, 3 * U))` dispatches, and
+`min(300, max(15, 4 * U))` scheduling seconds. The in-job lookup setting does
+not restrict later reconciliation, including when it is zero.
 
 The output is a separate, self-contained bundle containing the source's
 artifacts verbatim and new reconciliation evidence. `--bundle-dir` must be

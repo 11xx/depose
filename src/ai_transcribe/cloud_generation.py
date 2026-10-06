@@ -11,6 +11,7 @@ from decimal import Decimal
 
 from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderFailure, Status, json_bytes
 from .stage_tools import json_object, published, record
+from .settings import validate
 
 PRODUCER = Producer("ai-transcribe.cloud-generation", "1")
 MAX_BYTES = 256 * 1024
@@ -74,11 +75,14 @@ def _cost(value):
 
 
 class GenerationLookup:
-    def __init__(self, writer, transport, *, request_count=1, sleep=None, clock=None):
+    def __init__(self, writer, transport, *, request_count=1, max_seconds=20.0, sleep=None, clock=None):
         self.writer, self.transport = writer, transport
         self.sleep, self.clock = sleep or time.sleep, clock or time.monotonic
-        self.job_seconds = min(MAX_JOB_SECONDS, max(JOB_SECONDS, request_count * SECONDS_PER_ID))
-        self.max_queries = min(MAX_QUERIES, max(64, request_count * ATTEMPTS))
+        if max_seconds is not None:
+            validate("generation_lookup_max_seconds", max_seconds)
+        self.job_seconds = (min(MAX_JOB_SECONDS, max(JOB_SECONDS, request_count * SECONDS_PER_ID))
+                            if max_seconds is None else max_seconds)
+        self.max_queries = min(MAX_QUERIES, max(64, request_count * ATTEMPTS)) if max_seconds is None else 64
         self.deadline = self.clock() + self.job_seconds
         self.queries, self.cache, self.cancelled = 0, {}, False
 
@@ -91,7 +95,9 @@ class GenerationLookup:
         valid = isinstance(generation_id, str) and len(generation_id) <= 128 and re.fullmatch(
             r"gen-[0-9A-Za-z-]+", generation_id)
         fetch = getattr(self.transport, "generation", None)
-        if not valid:
+        if self.job_seconds == 0:
+            state = "lookup-disabled"
+        elif not valid:
             state = "invalid-generation-id"
         elif fetch is None:
             state = "lookup-transport-unavailable"
@@ -184,25 +190,25 @@ class GenerationLookup:
         return data, ref
 
 
-def reconcile(writer, budget, transport, *, cached=None):
+def reconcile(writer, budget, transport, *, cached=None, max_seconds=20.0):
     """Finalize spend only after transcription dispatches have stopped."""
     try:
         for index, data, _ in budget.requests:
             if (data["route"].startswith("openrouter:") and budget.reported_costs[index] == 0
                     and data.get("cost_source") != "generation-total-cost"):
                 budget.reported_costs[index] = None
-        _reconcile_requests(writer, budget, transport, cached=cached)
+        _reconcile_requests(writer, budget, transport, cached=cached, max_seconds=max_seconds)
     finally:
         _update_budget(budget)
 
 
-def _reconcile_requests(writer, budget, transport, *, cached=None):
+def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds):
     ids = {d.get("response_headers", {}).get("x-generation-id") for _, d, _ in budget.requests
            if d["route"].startswith("openrouter:")}
-    lookup = GenerationLookup(writer, transport, request_count=len(ids - {None, ""}))
+    lookup = GenerationLookup(writer, transport, request_count=len(ids - {None, ""}), max_seconds=max_seconds)
     lookup.cache.update(cached or {})
     seen = set()
-    for index, original, request_ref in budget.requests:
+    for index, original, request_ref in sorted(budget.requests, key=_dispatch_order):
         data = dict(original)
         actual = budget.reported_costs[index]
         if (data["route"].startswith("openrouter:") and actual == 0
@@ -250,6 +256,15 @@ def _reconcile_requests(writer, budget, transport, *, cached=None):
             PRODUCER, {}, Status(Processing.SUCCEEDED), tuple(refs), data))
         budget.reconciled[data["attempt_id"]] = data, enriched
         budget.references.append(enriched)
+
+
+def _dispatch_order(request):
+    index, data, _ = request
+    try:
+        dispatched = datetime.fromisoformat(data["dispatched_at_utc"]).timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        dispatched = math.inf
+    return dispatched, index
 
 
 def _update_budget(budget):

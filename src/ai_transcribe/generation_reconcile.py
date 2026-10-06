@@ -83,7 +83,7 @@ def reconcile_bundle(source, *, bundle_dir=None, transport=None, authinfo_path=N
         source_ref = published(writer.add_bytes(body, extension="json", role="source-manifest"), "source-manifest")
         cancelled = False
         try:
-            reconcile(writer, budget, transport, cached=_confirmed_cache(records))
+            reconcile(writer, budget, transport, cached=_confirmed_cache(records), max_seconds=None)
         except KeyboardInterrupt:
             cancelled = True
             record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-error", PRODUCER,

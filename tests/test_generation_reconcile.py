@@ -11,6 +11,7 @@ from ai_transcribe.evidence import EvidenceWriter, verify_bundle
 from ai_transcribe.generation_reconcile import reconcile_bundle
 from ai_transcribe.everyday import _records, _route_report, render
 from ai_transcribe.provider_cli import exit_code
+from test_cloud import TransportTools
 from test_cloud_generation import Transport, execute, isolated_lookup_clock, metadata
 from test_provider_surface import context
 
@@ -123,11 +124,13 @@ def test_scaled_allowance_finishes_many_delayed_records_and_retains_absolute_bou
     def sleep(seconds):
         clock[0] += seconds
     with EvidenceWriter(tmp_path / "evidence", job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
-        lookup = GenerationLookup(writer, DelayedTransport(), request_count=8, sleep=sleep, clock=lambda: clock[0])
+        lookup = GenerationLookup(writer, DelayedTransport(), request_count=8, max_seconds=None,
+                                  sleep=sleep, clock=lambda: clock[0])
         for index in range(8):
             assert lookup.get(f"gen-delayed-{index}")[0]["state"] == "available"
         assert clock[0] > 15 and len(calls) == 8
-        large = GenerationLookup(writer, DelayedTransport(), request_count=10000, sleep=sleep, clock=lambda: clock[0])
+        large = GenerationLookup(writer, DelayedTransport(), request_count=10000, max_seconds=None,
+                                 sleep=sleep, clock=lambda: clock[0])
         assert large.job_seconds == 300 and large.max_queries == 512
         large.queries = large.max_queries
         assert large.get("gen-capped")[0]["state"] == "lookup-budget-exhausted"
@@ -146,3 +149,84 @@ def test_cancellation_does_not_confirm_zeros_in_unvisited_requests(context):
     outcome = next(r.data for r in records(source) if r.kind == "provider-outcome")
     estimates = [r.data["estimated_cost_usd"] for r in records(source) if r.kind == "cloud-request"]
     assert outcome["reserved_unconfirmed_cost_usd"] == pytest.approx(sum(estimates))
+
+
+def test_settings_disable_only_in_job_lookups_and_hint_names_the_bundle(context, tmp_path, capsys):
+    from test_settings import configure
+    from ai_transcribe.everyday import _cost
+    configure('[cloud]\ngeneration_lookup_max_seconds = 0\n')
+    in_job = Transport(lookup=lambda _: pytest.fail("disabled in-job lookup dispatched"))
+    result, source = execute(context, in_job)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert in_job.events == [("transcription", "openrouter")]
+    lookup = next(r for r in records(source) if r.kind == "cloud-generation-lookup")
+    assert lookup.data["state"] == "lookup-disabled" and lookup.options["job_seconds"] == 0
+    _cost(records(source), reused=False, bundle=Path("/srv/media/Example bundle"))
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "Unconfirmed cost remains; run: ai-transcribe reconcile '/srv/media/Example bundle'")
+    assert cli.main([str(source), "--render-only", "--output-dir", str(tmp_path / "exports")]) == 0
+    assert capsys.readouterr().err.splitlines()[-1].endswith(f"ai-transcribe reconcile {source}")
+    later = Transport()
+    reconciled = reconcile_bundle(source, bundle_dir=tmp_path / "later", transport=later)
+    assert later.events == [("lookup", "gen-example")]
+    assert reconciled.data["actual_cost_usd"] == .001694444
+    _cost(records(tmp_path / "later"), reused=False)
+    assert "ai-transcribe reconcile" not in capsys.readouterr().err
+
+
+def test_oldest_dispatch_is_queried_first_without_reassigning_reservations(tmp_path, monkeypatch):
+    from ai_transcribe.cloud_generation import reconcile
+    from ai_transcribe.domain import EvidenceRecord, Status
+    from ai_transcribe.engines import CloudBudget
+    from ai_transcribe.stage_tools import record
+    clock, calls = [0.0], []
+    monkeypatch.setattr("ai_transcribe.cloud_generation.time.monotonic", lambda: clock[0])
+    def lookup(identifier):
+        calls.append(identifier)
+        clock[0] += 1
+        return metadata(identifier, .02)
+    with EvidenceWriter(tmp_path / "evidence", job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
+        budget = CloudBudget()
+        for index, (identifier, timestamp, estimate) in enumerate([
+                ("gen-new", "2026-10-06T10:02:00+00:00", .1),
+                ("gen-old", "2026-10-06T10:01:00+00:00", .2)]):
+            data = {"attempt_id": identifier, "route": "openrouter:example/model", "estimated_cost_usd": estimate,
+                    "dispatched_at_utc": timestamp, "response_headers": {"x-generation-id": identifier}}
+            ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "example-request", Producer("example", "1"),
+                                               {}, Status(Processing.SUCCEEDED), (), data))
+            budget.requests.append((index, data, ref))
+            budget.reported_costs.append(None)
+        reconcile(writer, budget, Transport(lookup=lookup), max_seconds=1)
+        assert calls == ["gen-old"]
+        assert budget.reported_costs == [None, .02]
+        assert float(budget.unconfirmed_usd) == .1 and float(budget.committed_usd) == .12
+        assert budget.reconciled["gen-new"][0]["generation"]["state"] == "lookup-budget-exhausted"
+
+
+def test_large_in_job_phase_stops_at_twenty_seconds(tmp_path):
+    clock, calls = [0.0], []
+    class SlowTransport:
+        def generation(self, identifier, *, timeout):
+            calls.append(identifier)
+            clock[0] += timeout
+            return metadata(identifier)
+    with EvidenceWriter(tmp_path / "evidence", job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
+        lookup = GenerationLookup(writer, SlowTransport(), request_count=10000, clock=lambda: clock[0])
+        for index in range(50):
+            lookup.get(f"gen-example-{index}")
+        assert clock[0] == 20 and len(calls) == 10
+        assert lookup.job_seconds == 20 and lookup.max_queries == 64
+
+
+def test_cli_reconcile_hint_is_last_even_when_the_job_reports_errors(context, tmp_path, monkeypatch, capsys):
+    from ai_transcribe import everyday
+    request, policy, store = context
+    def run(args):
+        return everyday.run(args, store=store, policy=policy, runner=TransportTools(duration=1),
+            http_transport=Transport([HTTPResponse(404, b'{"error":{}}')]))
+    monkeypatch.setattr(cli, "run_everyday", run)
+    assert cli.main([request.source, "--model", "openrouter:microsoft/mai-transcribe-2",
+                     "--output-dir", str(tmp_path / "exports")]) == 4
+    stderr = capsys.readouterr().err
+    assert "ai-transcribe:" in stderr
+    assert stderr.splitlines()[-1].startswith("Unconfirmed cost remains; run: ai-transcribe reconcile ")

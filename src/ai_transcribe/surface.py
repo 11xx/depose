@@ -695,7 +695,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                       language_pass, window_languages))
         if any(result.status is Processing.CANCELLED for _, result, *_ in cloud_outputs):
             raise KeyboardInterrupt
-        _reconcile_safely(writer, cloud_budget, lookup_transport)
+        _reconcile_safely(writer, cloud_budget, lookup_transport,
+                          max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
         reconciled = True
         for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in cloud_outputs:
             try:
@@ -785,7 +786,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             prepared.close()
     if not reconciled:
         try:
-            _reconcile_safely(writer, cloud_budget, lookup_transport)
+            _reconcile_safely(writer, cloud_budget, lookup_transport,
+                              max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
         except KeyboardInterrupt as exc:
             _generation_error(writer, exc)
             status = replace(status, processing=Processing.CANCELLED)
@@ -810,9 +812,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     return AttemptOutcome(manifest.status, (Reference("manifest.json"),), tuple(problems))
 
 
-def _reconcile_safely(writer, budget, transport):
+def _reconcile_safely(writer, budget, transport, *, max_seconds):
     try:
-        reconcile(writer, budget, transport)
+        reconcile(writer, budget, transport, max_seconds=max_seconds)
     except Exception as exc:
         _generation_error(writer, exc)
 

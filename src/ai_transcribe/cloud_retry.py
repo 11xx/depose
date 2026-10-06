@@ -12,7 +12,7 @@ DEFAULTS = {"retry_max_attempts": 3, "retry_max_wait_seconds": 30.0,
             "retry_wait_cap_seconds": 10.0, "retry_base_seconds": 1.0,
             "retry_job_max_wait_seconds": 60.0, "retry_rate_limit_max_attempts": 8,
             "pacing_max_interval_seconds": 10.0, "pacing_wait_seconds_per_chunk": 10.0,
-            "rate_limit_chunk_fallback": True}
+            "rate_limit_chunk_fallback": True, "generation_lookup_max_seconds": 20.0}
 EDGE_TRANSIENT = {520, 521, 522, 523, 524}
 TRANSIENT = {429, 500, 502, 503, 504} | EDGE_TRANSIENT
 
