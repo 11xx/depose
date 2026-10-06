@@ -139,7 +139,7 @@ def _bundle_path(directory, entry):
     disk_root = disk.open_directory(bundle.parent)
     os.close(disk_root)
     if os.path.lexists(bundle):
-        disk_root = disk.open_directory(bundle)
+        disk_root = archive.open_bundle(bundle)
         os.close(disk_root)
     return bundle
 
@@ -152,7 +152,11 @@ def _artifact_bytes(bundle, manifest, path):
     folder = path.split("/", 1)[0]
     if folder not in ("files", "records", "projections") or not _artifact_path(path, folder):
         raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Consumer artifact path is not contained", field=path))
-    parent = disk.open_directory(bundle / Path(path).parent)
+    root = archive.open_bundle(bundle)
+    try:
+        parent = os.open(folder, disk._DIRECTORY_FLAGS, dir_fd=root)
+    finally:
+        os.close(root)
     try:
         body = archive.read_regular(parent, Path(path).name, limit=artifact.bytes)
     finally:
@@ -163,15 +167,15 @@ def _artifact_bytes(bundle, manifest, path):
 
 
 def _records(bundle):
-    root = disk.open_directory(bundle)
+    root = archive.open_bundle(bundle)
     try:
-        body = archive.read_regular(root, "manifest.json")
+        body = archive.read_manifest(root)
         manifest = EvidenceManifest.from_bytes(body)
         problems = _verify(root, manifest, require_manifest=True)
         if problems:
             raise ProviderFailure(problems[0])
         records = [EvidenceRecord.from_bytes(_artifact_bytes(bundle, manifest, item.path)) for item in manifest.records]
-        if archive.read_regular(root, "manifest.json") != body:
+        if archive.read_manifest(root) != body:
             raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Bundle changed during export", field="manifest.json"))
         return manifest, records
     finally:
@@ -448,12 +452,12 @@ def _recorded_source_id(directory, source):
     if entry is None:
         return None
     bundle = _bundle_path(directory, entry)
-    root = disk.open_directory(bundle)
+    root = archive.open_bundle(bundle)
     try:
-        body = archive.read_regular(root, "manifest.json")
+        body = archive.read_manifest(root)
         manifest = EvidenceManifest.from_bytes(body)
         records = [EvidenceRecord.from_bytes(_artifact_bytes(bundle, manifest, item.path)) for item in manifest.records]
-        if archive.read_regular(root, "manifest.json") != body:
+        if archive.read_manifest(root) != body:
             raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Bundle changed during source lookup", field="manifest.json"))
     finally:
         os.close(root)

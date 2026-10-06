@@ -1067,7 +1067,8 @@ must retain or remove it deliberately. `finish()` checks closure and publishes
 the manifest last. A manifest publication failure leaves the bundle unpublished.
 After published closure verification, `finish()` compresses eligible members
 using atomic replacement. Logical bytes and hashes are preserved; literal and
-compressed members can coexist. See [retained evidence storage](evidence-storage.md)
+compressed members can coexist. Compression failures leave verified publication
+usable and record a warning plus a sibling diagnostic when the parent is writable. See [retained evidence storage](evidence-storage.md)
 for the output-directory layout, codec measurements and inspection commands.
 
 `verify_bundle(directory)` reads logical bytes through the zstd-aware storage layer and returns a tuple of

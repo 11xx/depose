@@ -16,11 +16,19 @@ manifest publication and closure verification, text and detector artifacts use
 independent, checksummed zstd level-3 frames when storage saves at least 5%.
 Compressed members retain their logical filenames. Their storage prefix is a
 zstd skippable frame containing `ai-transcribe-zstd/1`, followed by one zstd
-frame; ordinary unmarked bytes remain literal. Media containers and codecs,
-including retained WAV used by media tools, keep their original representation.
+frame; ordinary unmarked bytes remain literal. Files with these exact extensions
+stay literal: `.aac`, `.aiff`, `.alac`, `.caf`, `.flac`, `.m4a`, `.mka`, `.mkv`,
+`.mov`, `.mp3`, `.mp4`, `.oga`, `.ogg`, `.opus`, `.wav`, `.webm`. Other extensions,
+including detector `.track` files, are eligible for compression.
 Each replacement is staged outside the closure, synchronized, atomically
 renamed and followed by directory synchronization. An interruption leaves a
 valid mixture of literal and compressed members; compression can be retried.
+Compression errors after publication leave verified jobs successful. A warning
+records the failure, and a writable parent receives `<bundle-name>.compression.json`
+beside the bundle. The diagnostic identifies the logical manifest and describes
+that compression attempt; it is outside bundle closure. Invalid logical bytes
+still fail verification. Manifest reads accept at most 64 MiB of logical bytes,
+including frames whose decompressed length is omitted from their header.
 
 Browse either representation without inference or credentials:
 
@@ -35,7 +43,9 @@ an inventoried member or `manifest.json`. For a compressed member, the standard
 `zstd -dc /srv/media/job/evidence/manifest.json` also emits logical bytes.
 Python callers use `ai_transcribe.evidence.read_bytes(path)`.
 Conversion, enrichment, reconciliation and benchmark consumers use this read
-path; literal historical bundles require no migration.
+path; literal historical bundles require no migration. Versions without the zstd
+storage reader treat compressed bundles as corrupt. Versions without store-version
+2 support refuse a compacted store. Use a compatible version for either format.
 
 Upload audio is temporary job data. Transport adaptations retain its digest,
 length, sample interval, codec parameters and encoder identity. The preparation

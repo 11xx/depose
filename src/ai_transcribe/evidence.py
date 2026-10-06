@@ -148,7 +148,13 @@ class EvidenceWriter:
             os.fsync(descriptor)
         os.fsync(self._root)
         disk.publish_chunks(self._parent, self._root, lambda digest: "manifest.json", (self.manifest.to_bytes(),))
-        archive.compress_closure(self._parent, self._root, self.manifest)
+        try:
+            archive.compress_closure(self._parent, self._root, self.manifest)
+        except Exception as exc:
+            problems = _verify(self._root, self.manifest, require_manifest=True)
+            if problems:
+                raise ProviderFailure(problems[0]) from exc
+            archive.record_compression_failure(self._parent, self.directory.name, self.manifest, exc)
         self.close()
         return self.manifest
 
@@ -189,11 +195,11 @@ def verify_bundle(directory: Path, *, phonotope_contracts: dict | None = None) -
         return (_invalid("$", "Bundle root is missing or is not a contained directory"),)
     try:
         try:
-            manifest = EvidenceManifest.from_bytes(archive.read_regular(root, "manifest.json"))
+            manifest = EvidenceManifest.from_bytes(archive.read_manifest(root))
         except SchemaError as exc:
             return (_invalid(f"manifest{exc.field}", exc.reason),)
         except OSError:
-            return (_invalid("manifest.json", "Manifest is missing or is not a regular file"),)
+            return (_invalid("manifest.json", "Manifest is missing, unreadable or exceeds the logical size limit"),)
         return _verify(root, manifest, require_manifest=True, phonotope_contracts=phonotope_contracts)
     finally:
         os.close(root)

@@ -803,3 +803,62 @@ def test_native_load_error_takes_precedence_over_generic_terminal_message(contex
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker)
     assert result.problems[0].code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
     assert result.problems[0].message == "CUDA failed with error out of memory"
+
+
+def test_provide_and_job_result_under_symlinked_ancestor(context, tmp_path):
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.cli import main
+
+    request, policy, store = context
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    request = replace(request, source=str(alias / "example.webm"), info_json=str(alias / "example.info.json"),
+                      bundle_dir=str(alias / "bundle"), engine="openai", model="gpt-transcribe")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=2),
+                     http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert job_result(result.job_id, store=store).status.processing is Processing.SUCCEEDED
+    directory = Path(request.bundle_dir)
+    assert verify_bundle(directory) == ()
+    assert summary(directory)["source"]["title"] == "Example"
+    assert main(["evidence", "verify", str(directory)]) == 0
+
+
+@pytest.mark.parametrize("failure", ["before", "after-member", "diagnostic"])
+def test_compression_failure_keeps_valid_job_successful(context, monkeypatch, caplog, failure):
+    from ai_transcribe import _archive as archive
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.domain import Sha256
+
+    request, policy, store = context
+    request = replace(request, engine="openai", model="gpt-transcribe")
+    def interrupted(parent, root, manifest):
+        if failure == "after-member":
+            folder = os.open("records", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root)
+            try:
+                archive.compress_member(parent, folder, Path(manifest.records[0].path).name)
+            finally:
+                os.close(folder)
+        raise OSError("Example compression interruption")
+    monkeypatch.setattr(archive, "compress_closure", interrupted)
+    if failure == "diagnostic":
+        real = archive.disk.publish_chunks
+        def fail_report(staging, destination, name, chunks):
+            if name(Sha256.of(b"" )).endswith(".compression.json"):
+                raise OSError("Example diagnostic storage failure")
+            return real(staging, destination, name, chunks)
+        monkeypatch.setattr(archive.disk, "publish_chunks", fail_report)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=2),
+                     http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert not result.problems and verify_bundle(Path(request.bundle_dir)) == ()
+    assert not store.job_status(result.job_id).problems
+    assert job_result(result.job_id, store=store).status.processing is Processing.SUCCEEDED
+    assert "Bundle compression deferred" in caplog.text
+    report = Path(request.bundle_dir).with_name("bundle.compression.json")
+    if failure == "diagnostic":
+        assert not report.exists() and "diagnostic could not be stored" in caplog.text
+    else:
+        record = json.loads(report.read_bytes())
+        assert record["event"] == "compression-deferred"
+        assert record["manifest_sha256"] == str(Sha256.of(read_bytes(Path(request.bundle_dir) / "manifest.json")))

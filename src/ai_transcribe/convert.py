@@ -103,9 +103,9 @@ def _invalid(field, message):
 
 def _load(directory, projection):
     try:
-        root = disk.open_directory(Path(directory))
+        root = archive.open_bundle(Path(directory))
         try:
-            manifest_bytes = archive.read_regular(root, "manifest.json")
+            manifest_bytes = archive.read_manifest(root)
             manifest = EvidenceManifest.from_bytes(manifest_bytes)
             projections = {}
             problems = _verify(root, manifest, require_manifest=True, projections=projections)
@@ -139,7 +139,7 @@ def _load(directory, projection):
                 os.close(folder)
             if Sha256.of(body) != artifact.sha256 or len(body) != artifact.bytes:
                 raise _invalid(artifact.path, "Projection changed after closure verification")
-            if archive.read_regular(root, "manifest.json") != manifest_bytes:
+            if archive.read_manifest(root) != manifest_bytes:
                 raise _invalid("manifest.json", "Manifest changed during conversion")
             header, rows = projections[artifact.path]
             selection = header.options.get("layer_selection")

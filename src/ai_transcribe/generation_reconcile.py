@@ -18,9 +18,9 @@ from .stage_tools import invalid, published, record
 
 
 def _manifest_bytes(directory):
-    root = disk.open_directory(directory)
+    root = archive.open_bundle(directory)
     try:
-        return archive.read_regular(root, "manifest.json")
+        return archive.read_manifest(root)
     finally:
         os.close(root)
 

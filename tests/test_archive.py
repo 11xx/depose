@@ -148,3 +148,62 @@ def test_historical_cloud_input_artifacts_remain_valid(tmp_path, monkeypatch):
     assert verify_bundle(directory) == ()
     assert archive.read_bytes(directory / upload.path) == b'Example historical upload'
     assert EvidenceManifest.from_bytes(archive.read_bytes(directory / 'manifest.json')) == manifest
+
+
+def test_readers_accept_symlinked_ancestors_and_refuse_final_symlink(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    path = real / "evidence.json"
+    path.write_bytes(archive.PREFIX + zstd.ZstdCompressor().compress(b"Example bytes"))
+    assert archive.read_bytes(alias / path.name) == b"Example bytes"
+    with archive.open_reader(alias / path.name) as reader:
+        assert reader.read() == b"Example bytes"
+    final = real / "member.json"
+    final.symlink_to(path)
+    with pytest.raises(OSError):
+        archive.read_bytes(alias / final.name)
+
+
+@pytest.mark.parametrize("storage", ["literal", "known", "unknown"])
+def test_manifest_cap_applies_to_all_consumers(tmp_path, monkeypatch, storage):
+    from ai_transcribe.cli import main
+    from ai_transcribe.convert import read_projection
+    from ai_transcribe.everyday import _records
+    from ai_transcribe.domain import ProviderFailure
+
+    directory = tmp_path / "bundle"
+    bundle(directory)
+    body = archive.read_bytes(directory / "manifest.json") + b" " * 4096
+    monkeypatch.setattr(archive, "MANIFEST_MAX_BYTES", 2048)
+    if storage != "literal":
+        body = archive.PREFIX + zstd.ZstdCompressor(write_content_size=storage == "known").compress(body)
+    (directory / "manifest.json").write_bytes(body)
+    with pytest.raises(OSError):
+        archive.read_bytes(directory / "manifest.json")
+    assert verify_bundle(directory)
+    with pytest.raises(OSError):
+        _records(directory)
+    with pytest.raises(ProviderFailure):
+        read_projection(directory)
+    assert main(["evidence", "verify", str(directory)]) == 1
+
+
+@pytest.mark.parametrize("content_size", [True, False])
+def test_manifest_cap_boundary_preserves_valid_bytes(tmp_path, monkeypatch, content_size):
+    data = b"Example" * 100
+    monkeypatch.setattr(archive, "MANIFEST_MAX_BYTES", 1024)
+    path = tmp_path / "manifest.json"
+    path.write_bytes(archive.PREFIX + zstd.ZstdCompressor(write_content_size=content_size).compress(data))
+    assert archive.read_bytes(path) == data
+
+
+@pytest.mark.parametrize("extension", sorted(archive.MEDIA))
+def test_media_allowlist_keeps_each_extension_literal(tmp_path, extension):
+    directory = tmp_path / "bundle"
+    data = b"Example media" * 1000
+    with writer(directory) as output:
+        reference = output.add_bytes(data, extension=extension[1:], role="retained-audio")
+        output.finish()
+    assert (directory / reference.path).read_bytes() == data

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import secrets
 import struct
@@ -14,9 +15,11 @@ import zstandard as zstd
 from . import _durability as disk
 
 LEVEL = 3
+MANIFEST_MAX_BYTES = 64 * 1024 * 1024
 _TAG = b"ai-transcribe-zstd/1"
 PREFIX = b"\x50\x2a\x4d\x18" + struct.pack("<I", len(_TAG)) + _TAG
-MEDIA = {".aac", ".alac", ".flac", ".m4a", ".mkv", ".mov", ".mp3", ".mp4", ".ogg", ".opus", ".webm", ".wav"}
+MEDIA = {".aac", ".aiff", ".alac", ".caf", ".flac", ".m4a", ".mka", ".mkv",
+         ".mov", ".mp3", ".mp4", ".oga", ".ogg", ".opus", ".wav", ".webm"}
 
 
 def logical_chunks(source, *, limit: int | None = None) -> Iterable[bytes]:
@@ -70,7 +73,7 @@ class _LogicalStream(io.RawIOBase):
 @contextmanager
 def open_reader(path: Path, *, limit: int | None = None):
     path = Path(path).absolute()
-    parent = disk.open_directory(path.parent)
+    parent = disk.open_directory(path.parent.resolve())
     try:
         with os.fdopen(disk.open_regular(parent, path.name), "rb") as source:
             with io.BufferedReader(_LogicalStream(logical_chunks(source, limit=limit))) as reader:
@@ -84,11 +87,44 @@ def read_regular(parent: int, name: str, *, limit: int | None = None) -> bytes:
         return b"".join(logical_chunks(source, limit=limit))
 
 
+def read_manifest(parent: int) -> bytes:
+    with os.fdopen(disk.open_regular(parent, "manifest.json"), "rb") as source:
+        prefix = source.read(len(PREFIX))
+        if prefix == PREFIX:
+            frame = source.read(MANIFEST_MAX_BYTES + 1024 * 1024 + 1)
+            if len(frame) > MANIFEST_MAX_BYTES + 1024 * 1024:
+                raise OSError("Manifest exceeds stored size limit")
+            try:
+                parameters = zstd.get_frame_parameters(frame)
+                if parameters.window_size > MANIFEST_MAX_BYTES:
+                    raise OSError("Manifest exceeds decompression window limit")
+                if parameters.content_size != zstd.CONTENTSIZE_UNKNOWN and parameters.content_size > MANIFEST_MAX_BYTES:
+                    raise OSError("Manifest exceeds logical size limit")
+                data = zstd.ZstdDecompressor().decompress(
+                    frame, max_output_size=MANIFEST_MAX_BYTES, allow_extra_data=False)
+            except zstd.ZstdError as exc:
+                raise OSError("Invalid or oversized compressed manifest") from exc
+        else:
+            data = prefix + source.read(max(0, MANIFEST_MAX_BYTES + 1 - len(prefix)))
+        if len(data) > MANIFEST_MAX_BYTES:
+            raise OSError("Manifest exceeds logical size limit")
+        return data
+
+
+def open_bundle(directory: Path) -> int:
+    directory = Path(directory).absolute()
+    parent = disk.open_directory(directory.parent.resolve())
+    try:
+        return os.open(directory.name, disk._DIRECTORY_FLAGS, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
 def read_bytes(path: Path) -> bytes:
     path = Path(path).absolute()
-    parent = disk.open_directory(path.parent)
+    parent = disk.open_directory(path.parent.resolve())
     try:
-        return read_regular(parent, path.name)
+        return read_manifest(parent) if path.name == "manifest.json" else read_regular(parent, path.name)
     finally:
         os.close(parent)
 
@@ -136,12 +172,12 @@ def compress_bundle(directory: Path) -> None:
     from .domain import EvidenceManifest
 
     directory = Path(directory).absolute()
-    parent = disk.open_directory(directory.parent)
+    parent = disk.open_directory(directory.parent.resolve())
     try:
         root = os.open(directory.name, disk._DIRECTORY_FLAGS, dir_fd=parent)
         try:
             fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            manifest = EvidenceManifest.from_bytes(read_regular(root, "manifest.json"))
+            manifest = EvidenceManifest.from_bytes(read_manifest(root))
             compress_closure(parent, root, manifest)
         finally:
             os.close(root)
@@ -168,3 +204,17 @@ def compress_closure(parent: int, root: int, manifest) -> None:
     problems = _verify(root, manifest, require_manifest=True)
     if problems:
         raise ProviderFailure(problems[0])
+
+
+def record_compression_failure(parent: int, name: str, manifest, error: Exception) -> None:
+    from .domain import Sha256, json_bytes
+
+    logger = logging.getLogger(__name__)
+    logger.warning("Bundle compression deferred: %s", error)
+    data = {"schema": "ai-transcribe-compression/1", "event": "compression-deferred",
+            "bundle_id": str(manifest.id), "manifest_sha256": str(Sha256.of(manifest.to_bytes())),
+            "detail": str(error)}
+    try:
+        disk.publish_chunks(parent, parent, lambda digest: name + ".compression.json", (json_bytes(data),))
+    except Exception as exc:
+        logger.warning("Compression diagnostic could not be stored: %s", exc)
