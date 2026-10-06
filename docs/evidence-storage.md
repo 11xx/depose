@@ -143,10 +143,21 @@ Deposits use caller `ai-transcribe` and the acquisition's `custody_subject` in
 `ai-transcribe/sources`. Mediahold owns content deduplication; the consumer
 copies sources into a temporary staging file and does not link hold files.
 Availability admission validates the configured archive UUID and schema and
-calls the read-only resolve interface before acquisition. Connectivity and
-storage failures permit local fallback for `--keep-source`. Invalid receipts,
-identity conflicts and failed integrity verification refuse the job. A hold-only
-request never falls back locally, including when storage fails after admission.
+calls the read-only resolve interface before acquisition. Every deposit failure permits local fallback for `--keep-source`, including
+refusals, invalid receipts, failed verification, staging failures and transport
+errors. The fallback reason is recorded. A failed operation after invoking
+deposit records `hold_state: "indeterminate"`: it may have committed, but its
+custody is not relied on. Failure before invoking deposit records
+`hold_state: "not-deposited"`. A hold-only
+request never falls back to bundle retention, including when storage fails after
+admission. Its custody failure is recorded as `not-kept`. URL downloads for keep
+requests live outside disposable stage scratch. On a hold-only failure the
+download remains in `source-recovery/JOB_ID/` beside the bundle, and its path
+is reported as `recovery_source`; the outcome also reports
+`source_recovery_directory`. Failed downloads remain available for an explicit
+retry or operator cleanup. A successful keep job removes recovery scratch only
+after its evidence bundle has been published. If bundle storage itself fails,
+the recovery directory remains intact.
 
 The `mediahold.request/1` deposit has a null profile and one `media` artifact
 with declared size, SHA-256, format, container and normalized probed streams.
@@ -169,7 +180,9 @@ consumer. Source files remain untouched.
 
 The `deposit:2` request policy and acquisition ID bind a replay-safe operation key. Capture time, producer,
 metadata and staging path remain identical across repetitions for the same
-source bundle and archive. Staging bytes are removed after each attempt; empty
+acquisition and archive, including after relocating the bundle. Consumer staging
+lives under `$XDG_CACHE_HOME/ai-transcribe/custody/ACQUISITION_ID/` (default
+`~/.cache`); its location does not depend on the bundle directory. Staging bytes are removed after each attempt; empty
 staging directories preserve the per-acquisition concurrency lock location.
 Repeating a deposit returns its historical receipt and requires fresh custody
 verification before success is reported.

@@ -145,6 +145,7 @@ class Client:
         return artifact
 
     def deposit(self, request):
+        self.deposit_started = True
         try:
             receipt = self.execute("deposit", request)
             artifact = self.validate_receipt(receipt, request)

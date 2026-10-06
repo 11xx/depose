@@ -21,6 +21,11 @@ from test_provider_surface import context
 ARCHIVE_ID = "00000000-0000-0000-0000-000000000001"
 
 
+@pytest.fixture(autouse=True)
+def custody_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+
 class HoldCLI:
     def __init__(self, root):
         self.root = root
@@ -222,7 +227,7 @@ def test_hold_failure_after_admission_refuses_without_local_source(context, tmp_
     cli.exit = ("deposit", 6)
     result = transcribe(context, cli=cli, custody=cli.config, keep_source_in_hold=True)
     assert result.status.processing is Processing.FAILED
-    assert "became unavailable" in result.problems[0].message
+    assert "Source hold failed" in result.problems[0].message
     manifest, records = _records(Path(context[0].bundle_dir))
     assert not {"acquired-media", "retained-audio"} & {a.role for a in manifest.files}
     assert not any(r.kind == "preparation" for r in records)
@@ -263,12 +268,13 @@ def corrupt_receipt(receipt, kind):
 @pytest.mark.parametrize("kind", ["archive_id", "caller_id", "operation_key", "request_digest", "schema", "committed_at",
     "profile_digest", "acquisitions", "subject", "coverage", "unknown", "size", "sha256", "streams", "extra-artifact",
     "absolute", "namespace", "traversal", "rendition", "shared"])
-def test_invalid_receipts_refuse_job_without_inference_or_local_fallback(context, tmp_path, kind):
+def test_invalid_receipts_fall_back_without_trusting_custody(context, tmp_path, kind):
     cli = HoldCLI(tmp_path / "hold")
     cli.change_receipt = lambda r: corrupt_receipt(r, kind)
     result = transcribe(context, cli=cli, custody=cli.config, retain_source=True)
-    assert result.status.processing is Processing.FAILED
-    assert not any(r.kind == "preparation" for r in _records(Path(context[0].bundle_dir))[1])
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.data["source_custody"]["disposition"] == "retained-locally"
+    assert result.data["source_custody"]["hold_state"] == "indeterminate"
     assert [verb for verb, _ in cli.calls] == ["resolve", "deposit"]
 
 
@@ -288,8 +294,9 @@ def test_fresh_verification_and_receipt_json_are_required(context, tmp_path, kin
     cli.duplicate_json = kind == "duplicate-json"
     cli.exit = ("deposit", 5) if kind == "conflict" else None
     result = transcribe(context, cli=cli, custody=cli.config, retain_source=True)
-    assert result.status.processing is Processing.FAILED
-    assert not any(r.kind == "preparation" for r in _records(Path(context[0].bundle_dir))[1])
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.data["source_custody"]["disposition"] == "retained-locally"
+    assert result.data["source_custody"]["hold_state"] == "indeterminate"
 
 
 def test_cli_hold_only_refuses_before_url_metadata_or_acquisition(tmp_path, monkeypatch, capsys):
@@ -401,3 +408,86 @@ def test_verification_ignores_unrelated_unavailable_holding(context, tmp_path):
 def test_source_extensions_follow_mediahold_portable_limit(suffix, expected):
     from ai_transcribe.acquire import _extension
     assert _extension(Path("/srv/media/source." + suffix)) == expected
+
+
+@pytest.mark.parametrize("failure", [1, 2, 5, "receipt", "verification", "staging", "oserror"])
+@pytest.mark.parametrize("only_hold", [False, True])
+def test_url_deposit_failures_keep_bytes_and_record_uncertain_custody(context, tmp_path, monkeypatch, failure, only_hold):
+    cli = HoldCLI(tmp_path / "hold")
+    tools = FakeTools(duration=1)
+    if type(failure) is int:
+        cli.exit = ("deposit", failure)
+    elif failure == "receipt":
+        cli.change_receipt = lambda r: {**r, "request_digest": "0" * 64}
+    elif failure == "verification":
+        cli.change_verification = lambda v: {**v, "holdings": []}
+    elif failure == "staging":
+        def unavailable(*a, **k):
+            raise OSError("consumer staging is unavailable")
+        monkeypatch.setattr("ai_transcribe.custody._deposit_source", unavailable)
+    else:
+        invoke = cli
+        def unavailable(argv, **options):
+            if argv[1] == "deposit":
+                raise OSError("deposit transport failed")
+            return invoke(argv, **options)
+        cli = unavailable
+    if only_hold:
+        original = context[2].record_outcome
+        def record_failure(identifier, outcome, **options):
+            if outcome.status.processing is Processing.FAILED:
+                path = Path(custody_record(Path(context[0].bundle_dir)).data["recovery_source"])
+                assert path.read_bytes() == tools.download_bytes
+            return original(identifier, outcome, **options)
+        monkeypatch.setattr(context[2], "record_outcome", record_failure)
+    config = cli.config if isinstance(cli, HoldCLI) else invoke.config
+    result = transcribe(context, cli=cli, custody=config, tools=tools,
+        source="https://www.example.com/watch/example", info_json=None,
+        retain_source=not only_hold, keep_source_in_hold=only_hold)
+    data = result.data["source_custody"]
+    assert data["hold_state"] == ("not-deposited" if failure == "staging" else "indeterminate")
+    assert data["reason"]
+    directory = Path(context[0].bundle_dir)
+    manifest, _ = _records(directory)
+    if only_hold:
+        assert result.status.processing is Processing.FAILED
+        assert data["disposition"] == "not-kept"
+        assert Path(data["recovery_source"]).read_bytes() == tools.download_bytes
+        assert result.data["source_recovery_directory"]
+        assert not {"acquired-media", "retained-audio"} & {a.role for a in manifest.files}
+    else:
+        assert result.status.processing is Processing.SUCCEEDED
+        assert data["disposition"] == "retained-locally"
+        assert read_bytes(directory / data["source"]["path"]) == tools.download_bytes
+        assert not list(directory.parent.glob("source-recovery/*/acquire-*/source.*"))
+    assert verify_bundle(directory) == ()
+
+
+def test_deposit_replay_survives_bundle_relocation(context, tmp_path):
+    assert transcribe(context, retain_source=True).status.processing is Processing.SUCCEEDED
+    directory = Path(context[0].bundle_dir)
+    cli = HoldCLI(tmp_path / "hold")
+    deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
+    moved = tmp_path / "relocated-evidence"
+    shutil.copytree(directory, moved)
+    shutil.rmtree(directory)
+    Path(context[0].source).unlink()
+    result = deposit_bundle(moved, custody=cli.config, custodian_runner=cli)
+    assert result.status.processing is Processing.SUCCEEDED
+    requests = [request for verb, request in cli.calls if verb == "deposit"]
+    assert requests[0] == requests[1]
+    assert len(cli.receipts) == 1
+
+
+def test_bundle_deposit_failure_preserves_reacquired_download(context, tmp_path):
+    tools = FakeTools(duration=1)
+    assert transcribe(context, source="https://www.example.com/watch/example", info_json=None, tools=tools).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    cli.exit = ("deposit", 5)
+    result = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, runner=tools)
+    assert result.status.processing is Processing.FAILED
+    data = result.data["source_custody"]
+    assert data["hold_state"] == "indeterminate"
+    assert Path(data["recovery_source"]).read_bytes() == tools.download_bytes
+    assert custody_record(Path(result.data["bundle_dir"])).data == data
+    assert verify_bundle(Path(result.data["bundle_dir"])) == ()

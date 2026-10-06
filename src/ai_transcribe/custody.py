@@ -231,7 +231,7 @@ def keeping_client(keep, only_hold, config, *, invoke=None):
         return None, None
     try:
         return Client(config, invoke=invoke), None
-    except HoldUnavailable as exc:
+    except Exception as exc:
         if only_hold:
             raise invalid("custody", "Source requires an available hold before acquisition: " + str(exc)) from exc
         return None, str(exc)
@@ -268,7 +268,28 @@ def _deposit_request(client, acquisition, source, captured_at):
     return request
 
 
-def deposit_source(client, acquisition, path, staging_parent, *, captured_at=None):
+class DepositFailure(ValueError):
+    def __init__(self, cause, *, indeterminate):
+        self.indeterminate = indeterminate
+        super().__init__(str(cause))
+
+
+def staging_directory(acquisition):
+    import os
+    cache = os.environ.get("XDG_CACHE_HOME")
+    root = Path(cache) if cache and Path(cache).is_absolute() else Path.home() / ".cache"
+    return root / "ai-transcribe" / "custody" / str(acquisition.id)
+
+
+def deposit_source(client, acquisition, path, *, captured_at=None):
+    client.deposit_started = False
+    try:
+        return _deposit_source(client, acquisition, path, captured_at=captured_at)
+    except Exception as exc:
+        raise DepositFailure(exc, indeterminate=client.deposit_started) from exc
+
+
+def _deposit_source(client, acquisition, path, *, captured_at=None):
     import fcntl
     import os
     from . import _durability as disk
@@ -280,7 +301,7 @@ def deposit_source(client, acquisition, path, staging_parent, *, captured_at=Non
     expected = ByteObservation.from_dict(acquisition.data["observation"]["content"])
     if observe(path) != expected:
         raise invalid("source", "Deposit source differs from acquisition identity")
-    staging = Path(staging_parent).absolute() / ".custody-source" / str(acquisition.id)
+    staging = staging_directory(acquisition)
     descriptor = disk.open_directory(staging, create=True)
     source_parent = None
     locked = False
@@ -302,7 +323,7 @@ def deposit_source(client, acquisition, path, staging_parent, *, captured_at=Non
             raise invalid("source", "Source changed during deposit staging")
         request = _deposit_request(client, acquisition, staged, captured_at)
         receipt, verification = client.deposit(request)
-        return {"disposition": "held", "custodian": "mediahold", "archive_id": client.archive_id,
+        return {"disposition": "held", "hold_state": "verified", "custodian": "mediahold", "archive_id": client.archive_id,
                 "root": str(client.root), "subject": request["subjects"][0], "identity": expected.to_dict(),
                 "request": request, "receipt": receipt, "verification": verification,
                 "holding": receipt["artifacts"][0]["holding"],
@@ -324,29 +345,31 @@ def keep_acquired(acquired, writer, *, client, keep, only_hold=False, reason=Non
     from .acquire import _extension
     from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, Status
     from .evidence import read_bytes
-    from .mediahold import CustodyError, HoldUnavailable
     from .stage_tools import import_file, record
 
     acquisition = EvidenceRecord.from_bytes(read_bytes(writer.directory / acquired.record.path))
     data = {"disposition": "cited", "identity": acquired.facts.content.to_dict()}
+    failed = False
+    hold_state = "not-deposited"
     if client:
         try:
-            data = deposit_source(client, acquisition, acquired.path, writer.directory.parent)
-        except HoldUnavailable as exc:
-            if only_hold:
-                raise invalid("custody", "Source hold became unavailable: " + str(exc)) from exc
+            data = deposit_source(client, acquisition, acquired.path)
+        except Exception as exc:
             reason = str(exc)
+            hold_state = "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited"
             client = None
-        except CustodyError as exc:
-            raise invalid("custody", str(exc)) from exc
-    if keep and client is None:
+            failed = only_hold
+    if failed:
+        data = {"disposition": "not-kept", "identity": acquired.facts.content.to_dict(),
+                "reason": reason, "hold_state": hold_state, "recovery_source": str(acquired.path)}
+    if keep and client is None and not only_hold:
         source = acquired.source or import_file(writer, acquired.path, acquired.facts.content,
                                                extension=_extension(acquired.path), role="acquired-media")
         acquired = replace(acquired, source=source, path=writer.directory.absolute() / source.path)
         data = {"disposition": "retained-locally", "identity": acquired.facts.content.to_dict(),
-                "source": source.to_dict(), "reason": reason}
+                "source": source.to_dict(), "reason": reason, "hold_state": hold_state}
     ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", Producer("ai-transcribe.custody", "1"),
-        {"keep_source": keep, "keep_source_in_hold": only_hold}, Status(Processing.SUCCEEDED),
+        {"keep_source": keep, "keep_source_in_hold": only_hold}, Status(Processing.FAILED if failed else Processing.SUCCEEDED),
         tuple(r for r in (acquired.record, acquired.source) if r), data))
     return acquired, data, ref
 
@@ -383,17 +406,31 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
         if read_bytes(directory / "manifest.json") != body:
             raise invalid("source", "Source manifest changed during custody evidence import")
         source_ref = published(writer.add_bytes(body, extension="json", role="source-manifest"), "source-manifest")
-        with tempfile.TemporaryDirectory(prefix=".custody-", dir=destination.parent) as work:
+        recovery = directory.parent / "source-recovery" / str(manifest.job_id)
+        recovery.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="deposit-", dir=recovery))
+        path = None
+        failure = None
+        try:
             path = resolve_source(directory, manifest, acquisition, work, source_path=source_path, custody=config,
                                   runner=runner, custodian_runner=custodian_runner or subprocess.run)
-            data = deposit_source(client, acquisition, path, directory.parent, captured_at=captured_at)
+            data = deposit_source(client, acquisition, path, captured_at=captured_at)
+        except Exception as exc:
+            failure = invalid("custody", "Deposit failed: " + str(exc) + "; recovery directory remains at " + str(work)).problem
+            data = {"disposition": "not-kept", "identity": acquisition.data["observation"]["content"],
+                    "reason": str(exc), "hold_state": "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited",
+                    "recovery_source": str(path) if path else None, "recovery_directory": str(work)}
+        else:
+            import shutil
+            shutil.rmtree(work)
         data["source_bundle"] = {"id": str(manifest.id), "manifest": source_ref.to_dict()}
         record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", producer,
-            {"keep_source_in_hold": True}, Status(Processing.SUCCEEDED),
+            {"keep_source_in_hold": True}, Status(Processing.FAILED if failure else Processing.SUCCEEDED),
             (source_ref, Reference(f"records/{acquisition.id}.json")), data))
         writer.finish()
-    return ProviderEnvelope("custody deposit", manifest.job_id, status=Status(Processing.SUCCEEDED),
-        handles=(Reference("manifest.json"),), data={"bundle_dir": str(destination), "source_custody": data})
+    return ProviderEnvelope("custody deposit", manifest.job_id, status=Status(Processing.FAILED if failure else Processing.SUCCEEDED),
+        handles=(Reference("manifest.json"),), problems=(failure,) if failure else (),
+        data={"bundle_dir": str(destination), "source_custody": data})
 
 
 def add_keep_arguments(parser):
@@ -410,6 +447,12 @@ def report_custody(records):
     custody = next((r.data for r in reversed(records) if r.kind == "source-custody"), None)
     if custody:
         print("Source: " + custody["disposition"], file=sys.stderr)
+        if custody.get("reason"):
+            print("Source keep reason: " + custody["reason"], file=sys.stderr)
+        if custody.get("hold_state") == "indeterminate":
+            print("Hold state: indeterminate; the deposit may have committed", file=sys.stderr)
+        if custody.get("recovery_source"):
+            print("Recovery source: " + custody["recovery_source"], file=sys.stderr)
         if custody.get("shared_bytes"):
             print(f"Shared source bytes: {custody['shared_bytes']} ({custody['holding']['shared_with']})", file=sys.stderr)
 

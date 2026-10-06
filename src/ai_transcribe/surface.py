@@ -346,6 +346,8 @@ def job_result(job_id, *, store: JobStore | None = None):
                          "artifacts": [item.to_dict() for item in artifacts],
                          "content_job_id": str(manifest.job_id),
                          "phonotope_contracts": phonotope_contracts,
+                         "source_recovery_directory": next((EvidenceRecord.from_bytes(read_bytes(directory / a.path)).data.get("source_recovery_directory")
+                             for a in reversed(manifest.records) if a.role == "provider-outcome"), None),
                          "source_custody": next((EvidenceRecord.from_bytes(read_bytes(directory / a.path)).data
                              for a in reversed(manifest.records) if a.role == "source-custody"), None),
                          **({"projection_id": contribution.data["projection"]["id"]} if contribution else {})})
@@ -425,12 +427,20 @@ def _unavailable(code, detail, route=None):
     return Problem.make(ErrorCode(code), detail, arguments={"route": route, "operation": "local status"})
 
 
+def _recovery_directory(request, attempt):
+    return Path(request.bundle_dir).absolute().parent / "source-recovery" / str(attempt.job_id)
+
+
 def _execute(request, policy, store, attempt, runner, worker, authority, http_transport, region_adapter, custodian_runner):
     try:
         with EvidenceWriter(Path(request.bundle_dir), job_id=attempt.job_id, producer=PRODUCER) as writer:
             with tempfile.TemporaryDirectory(prefix=".provider-", dir=writer.directory.parent) as work:
-                return _pipeline(request, policy, store, attempt, runner, worker, writer, Path(work), authority,
-                                 http_transport, region_adapter, custodian_runner)
+                outcome = _pipeline(request, policy, store, attempt, runner, worker, writer, Path(work), authority,
+                                    http_transport, region_adapter, custodian_runner)
+                if outcome.status.processing is Processing.SUCCEEDED:
+                    import shutil
+                    shutil.rmtree(_recovery_directory(request, attempt), ignore_errors=True)
+                return outcome
     except ProviderFailure as exc:
         return AttemptOutcome(Status(Processing.FAILED), problems=(exc.problem,))
     except OSError:
@@ -447,6 +457,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     lookup_transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
     cloud_outputs = []
     source_custody = custody_ref = None
+    download_work = None
     reconciliation_started = False
     pending_rows = ()
     try:
@@ -455,8 +466,12 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                                 request.custody or {}, invoke=custodian_runner)
         retain_local = bool(request.retain_source) and client is None and not request.keep_source_in_hold
         if urlparse(request.source).scheme in ("http", "https"):
-            acquired = acquire_url(request.source, writer, work_directory=work, runner=runner,
-                                   cookies_from_browser=request.cookies_from_browser, retain_source=retain_local)
+            preserve_download = bool(request.retain_source) or request.keep_source_in_hold
+            download_work = _recovery_directory(request, attempt) if preserve_download else work
+            download_work.mkdir(parents=True, exist_ok=True)
+            acquired = acquire_url(request.source, writer, work_directory=download_work, runner=runner,
+                                   cookies_from_browser=request.cookies_from_browser, retain_source=retain_local,
+                                   preserve_on_failure=preserve_download)
         else:
             provenance = None
             if request.info_json:
@@ -476,6 +491,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         acquired, source_custody, custody_ref = keep_acquired(acquired, writer, client=client,
             keep=bool(request.retain_source), only_hold=request.keep_source_in_hold, reason=retention_reason)
         references.append(custody_ref)
+        if source_custody["disposition"] == "not-kept":
+            raise invalid("custody", "Source hold failed: " + source_custody["reason"]
+                          + "; source remains at " + source_custody["recovery_source"])
         derived_audio = acquired.facts.codec != "opus" or any(s.get("codec_type") != "audio" for s in acquired.facts.streams)
         retain_audio = (not request.keep_source_in_hold and (request.retain_source is None
                         or bool(request.retain_source) and (source_custody["disposition"] != "held" or derived_audio)))
@@ -838,6 +856,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                         *((inference_ref,) if inference_ref else ())))),
         {"status": status.to_dict(), "problems": [p.to_dict() for p in problems],
          "source_custody": source_custody,
+         "source_recovery_directory": str(download_work) if download_work is not None
+             and download_work != work and status.processing is not Processing.SUCCEEDED else None,
          "estimated_cost_usd": float(cloud_budget.committed_usd),
          **cost_report(cloud_budget),
          "reserved_unconfirmed_cost_usd": float(cloud_budget.unconfirmed_usd),

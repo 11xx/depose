@@ -143,7 +143,8 @@ def select_audio(metadata: dict) -> dict:
 
 
 def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
-                runner: Runner = subprocess_runner, cookies_from_browser: str | None = None, retain_source: bool = False) -> AcquiredMedia:
+                runner: Runner = subprocess_runner, cookies_from_browser: str | None = None, retain_source: bool = False,
+                preserve_on_failure: bool = False) -> AcquiredMedia:
     parsed = urlparse(url)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
         raise invalid("source", "URL acquisition requires an HTTP or HTTPS URL")
@@ -197,5 +198,5 @@ def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
     except (OSError, UnicodeError) as exc:
         raise invalid("download", "Downloader did not produce readable audio and info JSON") from exc
     finally:
-        if not keep_download:
+        if not keep_download and not preserve_on_failure:
             shutil.rmtree(directory)
