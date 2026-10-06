@@ -7,7 +7,6 @@ from typing import Literal
 
 from .cloud_text import WordAssignmentError, assign_words, chunk_text, text_key
 from .domain import TimingOrigin, Wire
-from .stage_tools import invalid
 
 
 @dataclass(frozen=True)
@@ -31,16 +30,20 @@ class TimingObservation(Wire):
         return super().from_dict(value)
 
 
-def structured_request(candidate):
+def structured_request(candidate, *, mai_diarization=True):
     qualification = candidate.structured_timing
     if qualification:
-        return {"response_format": qualification.response_format,
-                "timestamp_granularities": list(qualification.granularities),
-                "provider": {"options": {qualification.requested_provider: {}}}}
-    if candidate.backend == "openrouter" and candidate.model == "microsoft/mai-transcribe-2":
-        return {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"],
-                "provider": {"options": {"azure": {}}}}
-    return {}
+        payload = {"response_format": qualification.response_format,
+                   "timestamp_granularities": list(qualification.granularities),
+                   "provider": {"options": {qualification.requested_provider: {}}}}
+    elif candidate.backend == "openrouter" and candidate.model == "microsoft/mai-transcribe-2":
+        payload = {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"],
+                   "provider": {"options": {"azure": {}}}}
+    else:
+        return {}
+    if candidate.model == "microsoft/mai-transcribe-2":
+        payload["provider"]["options"].setdefault("azure", {})["diarization"] = {"enabled": mai_diarization}
+    return payload
 
 
 def provider_options(candidate):

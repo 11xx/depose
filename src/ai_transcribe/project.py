@@ -362,7 +362,9 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
                               references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"))
         utterances.append(utterance)
-        source_units[str(utterance.id)] = {"window": identifier, "segment_index": row.get("segment_index")}
+        source_units[str(utterance.id)] = {"window": identifier, "segment_index": row.get("segment_index"),
+            **{key: native[key] for key in ("fragment_indices", "provider_span_input_seconds", "text_timing_basis",
+                                           "speaker_scope", "speaker_id") if key in native}}
 
         by_chunk[identifier].append(utterance)
         conflict_reviews(utterance, start, end)
@@ -467,6 +469,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                               {"review": review.to_dict(), "overlap_ownership": "word-midpoint-in-half-open-core",
                                **({"chunk_text_overlap": ownership} if ownership is not None else {}),
                                "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock",
-                               "source_units": source_units})
+                               "source_units": source_units,
+                               **({"speaker_scope": "chunk-local"} if any(
+                                   u.get("speaker_scope") == "chunk-local" for u in source_units.values()) else {})})
     return Projection(header, tuple(utterances), tuple(coverage), tuple(flags), completed,
                       tuple(sorted(repeated_windows)), empty_windows)

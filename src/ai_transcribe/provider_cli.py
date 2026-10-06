@@ -8,6 +8,7 @@ from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFa
 from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status, provide, provider_list, enrich
 from .settings import add_policy_arguments, effective_policy, settings_path
 from .cloud_retry import policy as retry_policy
+from .cloud_turns import arguments as text_arguments, policy as text_policy
 from .settings import retry_arguments
 from .region_policy import add_region_arguments, region_arguments, effective_region_policies
 from .stage_tools import invalid
@@ -113,7 +114,7 @@ def main(argv):
                 args.model, args.preset, args.max_cost, args.price_max_age_days, args.offline,
                 profile=args.profile, compute_type=args.compute_type, backend=args.backend,
                 prefer=args.prefer, fallback=args.fallback, gpu_memory_margin_mb=args.gpu_memory_margin_mb,
-                **retry_arguments(args),
+                **retry_arguments(args), **text_arguments(args),
                 also=tuple(args.also), sort=args.sort, use_case=args.use_case,
                 timing="any" if args.timestamps == "chunk" else args.timestamps, languages=tuple(args.language),
                 prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize,
@@ -145,6 +146,8 @@ def settings_view(argv):
         result = ProviderEnvelope("settings", status=Status(Processing.SUCCEEDED),
                                   data={"file": str(settings_path()), "policy": policy.evidence(),
                                         "regions": effective_region_policies(**region_arguments(args)),
+                                        "cloud_text": text_policy(
+                                            text_arguments(args).get("cloud_text")),
                                         "cloud_retry": retry_policy(
                                             retry_arguments(args).get("cloud_retry"))})
     except ProviderFailure as exc:

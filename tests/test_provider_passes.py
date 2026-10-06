@@ -52,8 +52,7 @@ def test_cloud_context_values_reach_exact_request(context):
 
 
 @pytest.mark.parametrize("options,flag", [({"prompt":"Example"}, "--prompt"),
-    ({"keywords":["TERM"]}, "--keyword"), ({"languages":["en", "pt"]}, "--language"),
- ({"diarization":True}, "--diarize")])
+    ({"keywords":["TERM"]}, "--keyword"), ({"languages":["en", "pt"]}, "--language")])
 def test_explicit_extra_unsupported_flags_refuse_before_job_or_dispatch(context, options, flag):
     request, _, store = context
     with pytest.raises(ProviderFailure) as error:

@@ -81,9 +81,10 @@ and `keywords[]`; other direct routes accept only their declared fields.
 OpenRouter `verbose_json` requests require an individual model/provider timing
 qualification in the catalog, including observed identities, granularities,
 date and sanitized fixture digest. No OpenRouter route in this snapshot has
-such a qualification. Missing or invalid timing in a qualified response retains
-text with a chunk-only reason; unsolicited timing on an unqualified route also
-stays chunk-only. [Cloud execution](evidence-provider.md#cloud-execution) defines
+such a qualification. Missing or invalid word timing retains independently
+valid segment timing with a reason; invalid segment timing retains chunk-only
+text. Unsolicited timing on an unqualified route stays chunk-only, with an
+explicit approximate span basis for [regrouped speaker turns](cloud-text.md). [Cloud execution](evidence-provider.md#cloud-execution) defines
 validation and projection rules.
 
 ## Timing qualification observations

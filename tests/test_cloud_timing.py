@@ -66,13 +66,13 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     assert result.status.result_kind.value == ("partial" if reason else "nonempty")
     assert calls[0]['response_format'] == 'verbose_json'
     assert calls[0]['timestamp_granularities'] == list(grains)
-    assert calls[0]['provider'] == {'options': {'azure': {}}}
+    assert calls[0]['provider'] == {'options': {'azure': {'diarization': {'enabled': True}}}}
     directory = Path(request.bundle_dir)
     record = next(row for row in records(directory) if row.kind == 'cloud-request')
     timing = TimingObservation.from_dict(record.data['timing'])
     assert timing.basis is origin and timing.reason == reason
     assert timing.status == ('degraded' if reason else 'accepted')
-    assert timing.provider_options == {'azure': {}}
+    assert timing.provider_options == {'azure': {'diarization': {'enabled': True}}}
     assert 'requested_provider' not in record.data
     assert record.data['provider_options'] == calls[0]['provider']['options']
     assert timing.reported_provider == response(name)['provider']
@@ -205,7 +205,7 @@ def test_aggregator_timestamp_flag_and_unqualified_fields_are_never_timing(conte
     assert result.status.processing is Processing.SUCCEEDED
     assert calls[0]['response_format'] == 'verbose_json'
     assert calls[0]['timestamp_granularities'] == ['segment', 'word']
-    assert calls[0]['provider'] == {'options': {'azure': {}}}
+    assert calls[0]['provider'] == {'options': {'azure': {'diarization': {'enabled': True}}}}
     assert summary(Path(request.bundle_dir))['projection']['timing_origins'] == ['chunk-only']
 
 

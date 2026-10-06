@@ -77,10 +77,15 @@ class ProvideRequest(Wire):
     region_policy_sources: dict | None = None
     cloud_retry: dict | None = None
     cloud_retry_frozen: bool = False
+    cloud_text: dict | None = None
+    cloud_text_frozen: bool = False
 
     def to_dict(self):
         from .cloud_retry import policy as retry_policy
+        from .cloud_turns import policy as text_policy
         value = super().to_dict()
+        value["cloud_text"] = text_policy(self.cloud_text, frozen=self.cloud_text_frozen)
+        value["cloud_text_frozen"] = True
         value["cloud_retry"] = retry_policy(self.cloud_retry, frozen=self.cloud_retry_frozen)
         value["cloud_retry_frozen"] = True
         resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
@@ -110,6 +115,11 @@ class ProvideRequest(Wire):
         if not self.source or not self.bundle_dir:
             raise ValueError("source and bundle directory are required")
         from .cloud_retry import policy as retry_policy
+        from .cloud_turns import policy as text_policy
+        if type(self.cloud_text_frozen) is not bool:
+            raise ValueError("cloud_text_frozen: expected boolean")
+        if self.cloud_text is not None:
+            text_policy(self.cloud_text, frozen=self.cloud_text_frozen)
         if type(self.cloud_retry_frozen) is not bool:
             raise ValueError("cloud_retry_frozen: expected boolean")
         if self.cloud_retry is not None:
@@ -317,7 +327,7 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
         from .enrich import run_enrichment
         return run_enrichment(identifier, snapshot, store=store, policy=policy, runner=runner,
                               worker=worker, authority=authority)
-    request = _request({**snapshot.submission.request, "cloud_retry_frozen": True})
+    request = _request({**snapshot.submission.request, "cloud_retry_frozen": True, "cloud_text_frozen": True})
     policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline,
                                       prefer=request.prefer, fallback=request.fallback,
                                       gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources,
@@ -549,6 +559,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                             if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
                                         recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
                                         keywords=request.keywords, timing=request.timing, diarization=request.diarization,
+                                        cloud_text=request.cloud_text,
                                         window_languages=window_languages, language_ref=language_pass)
                 if not execution_plan.plan.chunks:
                     from .engines import EngineResult

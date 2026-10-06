@@ -28,6 +28,7 @@ from .provider import ProviderPolicy, job_result, run as run_job, submit
 from .provider_cli import exit_code
 from .stage_tools import invalid, observe, subprocess_runner
 from .surface import ProvideRequest, route_selector, _request as normalize_request
+from .cloud_turns import arguments as text_arguments
 from .settings import retry_arguments
 from .region_policy import region_arguments
 
@@ -42,7 +43,7 @@ def _request(args, source, info, bundle):
         args.max_cost, args.price_max_age_days, args.offline, profile=profile or args.profile,
         compute_type=args.compute_type, backend=args.backend, also=tuple(args.also), sort=args.sort,
         prefer=args.prefer, fallback=args.fallback, gpu_memory_margin_mb=args.gpu_memory_margin_mb,
-        **retry_arguments(args),
+        **retry_arguments(args), **text_arguments(args),
         use_case=args.for_use_case, timing="any" if args.timestamps == "chunk" else args.timestamps,
         languages=tuple(args.language), prompt=args.prompt, keywords=tuple(args.keyword),
         diarization=args.diarize, region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,

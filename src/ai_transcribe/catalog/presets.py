@@ -289,7 +289,7 @@ OPENROUTER_MAI_2 = ModelCandidate(
     speed="~374x",
     speed_factor=373.9,
     note="Lowest AA-WER, fastest, and cheapest MAI route; ZDR-eligible (Azure).",
-    capabilities=ModelCapabilities(language_hints=1),
+    capabilities=ModelCapabilities(language_hints=1, diarization=True),
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
     usd_per_1000min=5 / 3,

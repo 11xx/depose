@@ -10,7 +10,7 @@ from pathlib import Path
 DEFAULTS = {"prefer": "local", "fallback": True, "max_cost_usd": 0.20, "gpu_memory_margin_mb": 512}
 SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd", "retry_max_attempts", "retry_max_wait_seconds",
                       "retry_wait_cap_seconds", "retry_base_seconds", "retry_job_max_wait_seconds",
-                      "retry_rate_limit_max_attempts", "pacing_max_interval_seconds", "pacing_wait_seconds_per_chunk", "rate_limit_chunk_fallback"),
+                      "retry_rate_limit_max_attempts", "pacing_max_interval_seconds", "pacing_wait_seconds_per_chunk", "rate_limit_chunk_fallback", "mai_diarization", "regroup_max_gap_seconds", "regroup_max_fragment_seconds"),
             "local": ("gpu_memory_margin_mb",)}
 
 
@@ -23,6 +23,9 @@ def validate(key, value):
         "prefer": lambda: value in ("local", "cloud") and isinstance(value, str),
         "fallback": lambda: type(value) is bool,
         "rate_limit_chunk_fallback": lambda: type(value) is bool,
+        "mai_diarization": lambda: type(value) is bool,
+        **{name: lambda: type(value) in (int, float) and 0 <= value <= 10
+           for name in ("regroup_max_gap_seconds", "regroup_max_fragment_seconds")},
         "max_cost_usd": lambda: type(value) in (int, float) and math.isfinite(value) and value >= 0,
         "retry_job_max_wait_seconds": lambda: type(value) in (int, float) and 0 <= value <= 3600 and math.isfinite(value),
         **{name: lambda: type(value) is int and 1 <= value <= 20
@@ -106,6 +109,8 @@ def effective_policy(*, sources=None, **overrides) -> EffectivePolicy:
 
 
 def add_policy_arguments(parser):
+    from .cloud_turns import add_arguments
+    add_arguments(parser)
     add_retry_arguments(parser)
     parser.add_argument("--prefer", choices=("local", "cloud"), help="Preferred kind for automatic routing")
     fallback = parser.add_mutually_exclusive_group()

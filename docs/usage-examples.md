@@ -124,10 +124,14 @@ local word times. `segment` and `word` require declared native timing and select
 capable local routes, OpenAI Whisper or individually qualified OpenRouter routes.
 They do not align text from another route. OpenRouter routes require a dated
 model/provider timing qualification; MAI-Transcribe-2 is chunk-only until a
-successful live qualification. Qualified responses that omit or contradict
-timing retain their text with a chunk-only reason in the evidence.
-Rich projections retain the timing actually accepted. `--diarize` selects a declared
-speaker-capable route, subject to price verification; an unverifiable price is
+successful live qualification. Qualified responses retain text boundaries and
+independently valid segment timing when word timing fails, with the reason in
+the evidence.
+MAI requests chunk-local speaker IDs for [text regrouping](cloud-text.md);
+`--no-mai-diarization` preserves provider fragments without requesting IDs.
+`--diarize` exposes MAI labels with their chunk identity, without qualifying
+native timing. Rich projections retain the timing actually accepted. `--diarize`
+selects a declared speaker-capable route, subject to price verification; an unverifiable price is
 a refusal. It cannot be combined with word timing.
 
 The fixed segmenter selects the full recording in 60-second regions, marking

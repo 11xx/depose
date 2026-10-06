@@ -147,7 +147,7 @@ def test_cloud_fallback_uses_mock_http_and_reports_job_cost(command, capsys, mon
 
 
 @pytest.mark.parametrize("flags", [["--prompt", "Example"], ["--keyword", "TERM"],
-    ["--language", "en", "--language", "pt"], ["--diarize"]])
+    ["--language", "en", "--language", "pt"]])
 def test_unsupported_explicit_flags_are_typed_before_acquisition(command, flags, capsys):
     argv, _, _, _, tools, calls = command
     assert cli.main([*argv, "--model", "openrouter:microsoft/mai-transcribe-2", *flags]) == 2

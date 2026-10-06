@@ -1,0 +1,74 @@
+# Structured cloud text
+
+Segment text supplies utterances in returned order. Without segments, each
+nonempty line of top-level text supplies one utterance. Flat word arrays supply
+timing only; they cannot supply chunk-only transcript text. Provider boundaries
+remain separate when speaker ownership is absent.
+
+MAI-Transcribe-2 requests `verbose_json`, segment and word granularities, and
+`provider.options.azure.diarization.enabled = true`. Diarization supplies
+chunk-local IDs for text assembly; it does not qualify native timing or establish
+speaker identities across uploads. `--no-mai-diarization` disables the default
+request, and `--mai-diarization` enables it. An explicit `--diarize` requires the
+speaker request and exposes labels containing both chunk and speaker IDs.
+Without `--diarize`, labels are absent from projected utterances.
+
+Defaults can be configured in `settings.toml`:
+
+```toml
+[cloud]
+mai_diarization = true
+regroup_max_gap_seconds = 2.0
+regroup_max_fragment_seconds = 0.8
+```
+
+`ProvideRequest.cloud_text` accepts these same keys. Effective values are frozen
+with each submission and participate in everyday request reuse. Changing the
+assembly settings requires a separate job. `ai-transcribe settings --json`
+reports `cloud_text` independently of retry policy.
+
+## Alternating fragments
+
+`chunk-local-alternating-fragments/1` considers consecutive segments within one
+chunk. A candidate run alternates between exactly two speakers, and both must
+occur at least twice. Every fragment after the initial lead-in must fit the
+fragment duration limit. Both the adjacent-fragment gap and each speaker's
+return gap must fit the gap limit. Times must be valid within the input and
+starts must follow returned order. A speaker's sentence-ending `.`, `!`, `?`,
+`。`, `！` or `？` closes that speaker's run. Missing ownership, a third speaker,
+long fragments or gaps, and ordinary single interruptions preserve boundaries.
+
+Each speaker's fragments join in their own returned order. Adjacent CJK
+characters and punctuation join directly; other words receive a separating
+space unless whitespace is already present. Resulting turns follow their first
+start. Their approximate spans extend from the first fragment's start through
+the latest fragment end. Recognized text is retained; spelling and speaker IDs
+are not corrected. This rule is a conservative text heuristic, not verified
+speaker diarization or word alignment.
+
+Every OpenRouter `cloud-request` records `text_assembly`: rule, effective options,
+source segment indices, chunk-local speaker IDs, merged text and provider spans.
+Qualified timing retains provider segments instead of applying the heuristic.
+Regrouped unqualified spans retain `chunk-only` timing and the approximate export
+marker. Projection `source_units` records `text_timing_basis` as
+`unqualified-provider-regrouping-span`, the input-relative
+`provider_span_input_seconds`, and contributing `fragment_indices`. These bounds
+do not satisfy a segment or word timing request. Separate unqualified fragments
+retain the core interval. Exposed speaker IDs carry `speaker_scope: chunk-local`
+in the projection header and in each supplying unit.
+
+## Word ownership and chunk boundaries
+
+Both structured cloud adapters require text agreement and full interval
+containment before attaching words. Flat words are consumed in segment text
+order only across disjoint segment intervals. Overlapping segments require
+explicit segment-owned words. Ambiguous ownership keeps segment timing and
+records the reason; it never guesses which speaker supplied a flat word.
+
+Chunk overlap ownership operates on the ordered projected utterance texts,
+including regrouped turns and separate provider lines. It compares adjacent
+chunk boundaries and distributes any accepted prefix cut across those
+utterances. It does not regroup speakers, merge whole chunks, or inspect raw
+word timing. Synthetic fixtures `alternating-speakers.json` and
+`alternating-lines.json` exercise the same interleaved shapes with generic text.
+They provide offline regression coverage and do not qualify a production route.

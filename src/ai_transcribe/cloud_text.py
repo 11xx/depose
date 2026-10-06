@@ -15,10 +15,10 @@ def text_segments(raw):
     segments = raw.get("segments")
     if isinstance(segments, list) and segments:
         if all(isinstance(s, dict) and isinstance(s.get("text"), str) for s in segments):
-            return [dict(s) for s in segments if s["text"].strip()]
+            return [{**s, "_source_index": i} for i, s in enumerate(segments) if s["text"].strip()]
     if not isinstance(raw.get("text"), str):
         raise invalid("response", "Provider response requires transcript text")
-    return [{"text": line} for line in raw["text"].splitlines() if line.strip()]
+    return [{"text": line, "_source_index": i} for i, line in enumerate(raw["text"].splitlines()) if line.strip()]
 
 
 def chunk_text(raw):

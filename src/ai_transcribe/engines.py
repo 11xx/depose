@@ -71,6 +71,7 @@ class EngineContext:
     keywords: tuple[str, ...] = ()
     timing: str = "any"
     diarization: bool = False
+    cloud_text: dict | None = None
     window_languages: dict | None = None
     language_ref: Reference | None = None
 
