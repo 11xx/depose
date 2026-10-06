@@ -244,7 +244,9 @@ an attachment; PCM retention preserves the reference PCM independently.
 when source custody failed. A PCM refusal leaves the source disposition,
 hold state, receipt, verification and retained-source references intact. The
 custody operation succeeds when its source was held or retained; the CLI reports
-PCM refusal separately. Derived
+PCM refusal separately. When PCM retention is the only requested keep, a refusal
+fails the custody operation and the CLI exits nonzero. The original transcript
+and job outcome remain intact and reusable. Derived
 prepared audio is retained when its recorded bytes can be reproduced; a refused
 reproduction records its reason. Historical signatures with retention fields
 remain recognizable. A changed source digest or inference choice still requires

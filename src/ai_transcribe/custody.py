@@ -630,6 +630,8 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
                     data["pcm_retention"] = {"status": "retained"}
                 except Exception as exc:
                     data["pcm_retention"] = {"status": "failed", "reason": str(exc)}
+                    if not keep_source:
+                        failure = invalid("reference_pcm", "PCM retention failed: " + str(exc)).problem
         if read_bytes(directory / "manifest.json") != body:
             raise invalid("source", "Source manifest changed during custody evidence publication")
         data["acquisition_id"] = str(acquisition.id)

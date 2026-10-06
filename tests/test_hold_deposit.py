@@ -619,6 +619,32 @@ def test_pcm_encoder_refusal_preserves_completed_source_custody(context, tmp_pat
     assert "Reference PCM: failed:" in capsys.readouterr().err
 
 
+def test_pcm_only_encoder_refusal_fails_custody_without_changing_original_job(context):
+    from ai_transcribe.provider_cli import exit_code
+    original = transcribe(context, tools=FakeTools(codec="aac", duration=1))
+    assert original.status.processing is Processing.SUCCEEDED
+    snapshot = context[2].job_status(original.job_id)
+    directory = Path(context[0].bundle_dir)
+    before = {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    tools = FakeTools(codec="aac", duration=1)
+    def drift(argv):
+        result = tools(argv)
+        if argv[0] == "ffmpeg" and "libopus" in argv:
+            Path(argv[-1]).write_bytes(b"different encoder bytes")
+        return result
+    result = deposit_bundle(directory, custody={}, store=context[2], only_hold=False,
+                            keep_source=False, keep_pcm=True, runner=drift)
+    assert result.status.processing is Processing.FAILED and exit_code(result) != 0
+    assert result.problems and "PCM retention failed" in result.problems[0].message
+    data = result.data["source_custody"]
+    assert data["disposition"] == "cited" and data["pcm_retention"]["status"] == "failed"
+    thin, evidence = _records(Path(result.data["bundle_dir"]))
+    assert thin.status.processing is evidence[0].status.processing is Processing.FAILED
+    assert verify_bundle(Path(result.data["bundle_dir"])) == ()
+    assert context[2].job_status(original.job_id) == snapshot
+    assert before == {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
+
 @pytest.mark.parametrize("held", [False, True])
 def test_repeated_keep_skips_deposit_and_local_copy_after_fresh_verification(context, tmp_path, held):
     original = transcribe(context)

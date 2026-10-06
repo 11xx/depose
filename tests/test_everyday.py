@@ -799,6 +799,29 @@ def test_optional_custody_failure_warns_without_breaking_paid_job_reuse(command,
     assert not everyday.job_result(first["job_id"], store=store).data["custody_warnings"]
 
 
+def test_pcm_only_refusal_exits_nonzero_without_repeating_inference(command, monkeypatch, capsys):
+    argv, _, _, store, tools, calls = command
+    tools.codec = "aac"
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, bundle = current(output.parent)
+    before = tree(bundle)
+    saved = store.job_status(OpaqueId.parse(first["job_id"]))
+    def drift(argv):
+        result = tools(argv)
+        if argv[0] == "ffmpeg" and "libopus" in argv:
+            Path(argv[-1]).write_bytes(b"different encoder bytes")
+        return result
+    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=store,
+        policy=command[2], runner=drift, http_transport=lambda payload: pytest.fail("keep must reuse inference")))
+    assert cli.main([*args, "--keep-temp-media"]) != 0
+    _, report = transcript(capsys)
+    assert "PCM retention failed" in report and "Task cost: $0 (reused job)" in report
+    assert len(calls["http"]) == 1 and store.job_status(OpaqueId.parse(first["job_id"])) == saved
+    assert tree(bundle) == before
+
+
 def test_repeated_keep_reports_satisfied_attachment_without_copy_or_inference(command, capsys):
     argv, _, _, store, _, calls = command
     args = [*argv, "--model", "openai:gpt-transcribe"]
