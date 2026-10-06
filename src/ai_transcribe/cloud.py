@@ -4,13 +4,14 @@ from __future__ import annotations
 import base64
 import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
 import httpx
 
 from . import catalog
-from .cloud_timing import normalize, observation
+from .cloud_retry import TRANSIENT, billing, wait as retry_wait
+from .cloud_timing import normalize, observation, requested_provider, structured_request
 from .auth import AuthError, resolve_api_key
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
                      PlanInterval, Problem, Processing, Producer, ProviderFailure,
@@ -24,6 +25,12 @@ from .stage_tools import identity, invalid, published, record, run
 
 PRODUCER = Producer("ai-transcribe.cloud-engine", "1")
 RESPONSE_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _response_headers(headers):
+    return {key.lower(): value for key, value in headers.items()
+            if key.lower().startswith("x-ratelimit-") or key.lower() in {
+                "retry-after", "x-generation-id", "x-request-id"}}
 
 
 @dataclass(frozen=True)
@@ -46,6 +53,7 @@ class HTTPResponse:
     body: bytes
     truncated: bool = False
     interrupted: bool = False
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 class TransportUnavailable(Exception):
@@ -65,16 +73,17 @@ class HTTPTransport:
                    "Authorization": f"Bearer {secret.value}"}
         with httpx.Client(timeout=httpx.Timeout(120, connect=30), follow_redirects=False) as client:
             with client.stream("POST", request.url, headers=headers, content=request.body) as response:
+                headers = _response_headers(response.headers)
                 body = bytearray()
                 try:
                     for block in response.iter_raw():
                         remaining = RESPONSE_MAX_BYTES - len(body)
                         body.extend(block[:remaining])
                         if len(block) > remaining:
-                            return HTTPResponse(response.status_code, bytes(body), truncated=True)
+                            return HTTPResponse(response.status_code, bytes(body), truncated=True, headers=headers)
                 except httpx.TransportError:
-                    return HTTPResponse(response.status_code, bytes(body), interrupted=True)
-                return HTTPResponse(response.status_code, bytes(body))
+                    return HTTPResponse(response.status_code, bytes(body), interrupted=True, headers=headers)
+                return HTTPResponse(response.status_code, bytes(body), headers=headers)
 
 
 def _candidate(route):
@@ -204,8 +213,9 @@ def _reported_cost(raw):
 
 
 class CloudEngine:
-    def __init__(self, transport):
+    def __init__(self, transport, *, sleep=None):
         self.transport = transport
+        self.sleep = sleep or time.sleep
 
     def request(self, route, audio, extension, context):
         raise NotImplementedError
@@ -256,6 +266,8 @@ class CloudEngine:
             request_ref = published(context.writer.add_bytes(request.body, extension="bin", role="http-request-body"), "http-request")
             refs.append(request_ref)
             raw, response_ref, child, sent = None, None, None, False
+            retryable = False
+            options = context.policy.cloud_retry
             def refuse(problem):
                 nonlocal unavailable
                 if not any(row.get("status") == "complete" for row in rows):
@@ -264,11 +276,12 @@ class CloudEngine:
                                       problems=(problem,))
 
             def execute(attempt):
-                nonlocal raw, response_ref, unavailable, sent
+                nonlocal raw, response_ref, unavailable, sent, retryable
                 sent = True
                 context.budget.commit(request_estimate)
                 try:
                     response = self.transport(request)
+                    request_data["response_headers"] = _response_headers(response.headers)
                 except TransportUnavailable:
                     sent = False
                     context.budget.refund(request_estimate)
@@ -276,9 +289,14 @@ class CloudEngine:
                         arguments={"route": route.id}, remaining_capabilities=(route.id,)))
                 except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                     sent = False
+                    retryable = True
+                    request_data.update(failure_type=type(exc).__name__, billing="not-dispatched")
                     context.budget.refund(request_estimate)
                     return refuse(Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud connection is unavailable",
                         arguments={"route": route.id, "failure_type": type(exc).__name__}))
+                except httpx.TransportError as exc:
+                    request_data.update(failure_type=type(exc).__name__, billing="indeterminate")
+                    raise
                 truncated = response.truncated or len(response.body) > RESPONSE_MAX_BYTES
                 body = response.body[:RESPONSE_MAX_BYTES]
                 response_ref = published(context.writer.add_bytes(body, extension="bin", role="http-response-body"), "http-response")
@@ -292,6 +310,7 @@ class CloudEngine:
                         Gap(gap, Problem.make(ErrorCode.INVALID_REQUEST, "HTTP response body is incomplete",
                             arguments={"attempt_id": str(attempt.id), "operation": "job status"}))))
                 if response.interrupted:
+                    request_data["billing"] = "indeterminate"
                     raise httpx.ReadError("HTTP response interrupted")
                 if not truncated:
                     try:
@@ -299,11 +318,18 @@ class CloudEngine:
                     except ProviderFailure:
                         pass
                 if not 200 <= response.status < 300:
+                    treatment = billing(replace(response, truncated=truncated), raw, route.backend)
+                    request_data["billing"] = treatment
+                    retryable = response.status in TRANSIENT and treatment == "documented-unbilled"
+                    if treatment == "documented-unbilled":
+                        context.budget.refund(request_estimate)
+                        sent = False
                     if route.backend == "openrouter":
                         request_data["timing"] = observation(candidate, raw or {}, reason=f"http-{response.status}").to_dict()
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
-                    if response.status in (401, 403, 404, 429, 500, 502, 503, 504) and not any(
+                    if response.status in (401, 403, 404, 429, 500, 502, 503, 504) and treatment not in (
+                            "reported-charge", "output-present", "indeterminate") and not any(
                             row.get("status") == "complete" for row in rows):
                         code = ErrorCode.CREDENTIAL_UNAVAILABLE if response.status in (401, 403) else ErrorCode.CLOUD_UNAVAILABLE
                         unavailable = replace(problem, code=code)
@@ -324,50 +350,77 @@ class CloudEngine:
                 return AttemptOutcome(Status(Processing.SUCCEEDED), (response_ref,))
 
             request_data = {"requested_model": route.model,
-                            "requested_provider": candidate.structured_timing.requested_provider if candidate.structured_timing else None,
+                            "requested_provider": requested_provider(candidate),
                             "estimated_cost_usd": request_estimate, "interval": chunk.to_dict(),
                             "payload_sha256": str(Sha256.of(request.body)), "request": request_ref.to_dict()}
             rows.append({"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
                 "sample_start": round(chunk.input_start * planned.plan.sample_rate),
                 "sample_end": round(chunk.input_end * planned.plan.sample_rate)})
-            try:
-                child = context.store.dispatch(context.attempt.job_id, route=route.id,
-                    request={**request.snapshot(), "plan_id": str(planned.plan.id), "chunk": chunk.to_dict()},
-                    parent_id=context.attempt.id, authority=context.authority, executor=execute)
-                status = child.outcome.status.processing
-                problems.extend(child.outcome.problems)
-            except KeyboardInterrupt:
-                status = Processing.CANCELLED
-            except ProviderFailure as exc:
-                status = Processing.UNAVAILABLE if exc.problem.code is ErrorCode.AUTHORITY_MISSING else Processing.FAILED
-                problems.append(exc.problem)
-            if raw is not None:
-                request_data.update(reported_model=raw.get("model"), reported_provider=raw.get("provider"), usage=raw.get("usage"),
-                                    provider_reported_cost_usd=_reported_cost(raw), language=raw.get("language"))
-            if sent:
-                actual = _reported_cost(raw) if raw is not None else None
-                context.budget.reported_costs.append(actual)
-                context.budget.observe(request_estimate, actual)
-            if child:
-                request_data.update(attempt_id=str(child.id), attempt_state=child.state.value,
-                                    request_sha256=str(child.request_sha256),
-                                    authority=child.grant.authority if child.grant else None)
-            else:
-                matches = [a for a in context.store.job_status(context.attempt.job_id).attempts
-                           if a.parent_id == context.attempt.id and a.request.get("payload_sha256") == request_data["payload_sha256"]]
-                request_data.update(attempt_id=str(matches[-1].id) if matches else None,
-                    attempt_state=matches[-1].state.value if matches else None,
-                    request_sha256=str(matches[-1].request_sha256) if matches else None,
-                    authority=matches[-1].grant.authority if matches and matches[-1].grant else None)
-            request_data["status"] = status.value
-            request_data["problems"] = [p.to_dict() for p in problems]
-            request_evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-request", PRODUCER,
-                {}, Status(status), tuple(r for r in (planned.record, price_ref, request_ref, response_ref) if r), request_data))
-            refs.append(request_evidence)
-            requests.append(request_data)
-            if sent:
-                context.budget.references.extend(r for r in
-                    (request_evidence, planned.record, price_ref, request_ref, response_ref) if r)
+            base_request_data = dict(request_data)
+            waited = 0.0
+            for number in range(1, options["retry_max_attempts"] + 1):
+                raw, response_ref, child, sent, retryable = None, None, None, False, False
+                attempt_problems = ()
+                request_data = {**base_request_data, "route": route.id, "attempt_number": number,
+                                "retry_policy": options}
+                try:
+                    child = context.store.dispatch(context.attempt.job_id, route=route.id,
+                        request={**request.snapshot(), "attempt_number": number, "plan_id": str(planned.plan.id), "chunk": chunk.to_dict()},
+                        parent_id=context.attempt.id, authority=context.authority, executor=execute)
+                    status = child.outcome.status.processing
+                    attempt_problems = child.outcome.problems
+                except KeyboardInterrupt:
+                    status = Processing.CANCELLED
+                except ProviderFailure as exc:
+                    status = Processing.UNAVAILABLE if exc.problem.code is ErrorCode.AUTHORITY_MISSING else Processing.FAILED
+                    attempt_problems = (exc.problem,)
+                if raw is not None:
+                    request_data.update(reported_model=raw.get("model"), reported_provider=raw.get("provider"), usage=raw.get("usage"),
+                                        provider_reported_cost_usd=_reported_cost(raw), language=raw.get("language"))
+                if sent:
+                    actual = _reported_cost(raw) if raw is not None else None
+                    context.budget.reported_costs.append(actual)
+                    context.budget.observe(request_estimate, actual)
+                if child:
+                    request_data.update(attempt_id=str(child.id), attempt_state=child.state.value,
+                                        request_sha256=str(child.request_sha256),
+                                        authority=child.grant.authority if child.grant else None)
+                else:
+                    matches = [a for a in context.store.job_status(context.attempt.job_id).attempts
+                               if a.parent_id == context.attempt.id and a.request.get("payload_sha256") == request_data["payload_sha256"]]
+                    request_data.update(attempt_id=str(matches[-1].id) if matches else None,
+                        attempt_state=matches[-1].state.value if matches else None,
+                        request_sha256=str(matches[-1].request_sha256) if matches else None,
+                        authority=matches[-1].grant.authority if matches and matches[-1].grant else None)
+                request_data["status"] = status.value
+                request_data["problems"] = [p.to_dict() for p in attempt_problems]
+                chosen_wait, wait_reason = 0.0, ("success" if status is Processing.SUCCEEDED else
+                    "billing-" + request_data["billing"] if "billing" in request_data and not retryable else
+                    "nontransient")
+                if retryable and status not in (Processing.SUCCEEDED, Processing.CANCELLED):
+                    if number >= options["retry_max_attempts"]:
+                        wait_reason = "attempt-limit"
+                    else:
+                        chosen_wait, wait_reason = retry_wait(request_data.get("response_headers", {}), number, options)
+                        if waited + chosen_wait > options["retry_max_wait_seconds"]:
+                            chosen_wait, wait_reason = 0.0, "total-wait-limit"
+                again = retryable and number < options["retry_max_attempts"] and wait_reason not in (
+                    "attempt-limit", "total-wait-limit") and status is not Processing.CANCELLED
+                request_data.update(wait_seconds=chosen_wait, wait_reason=wait_reason, retry_scheduled=again,
+                                    retried=number > 1, cumulative_wait_seconds=waited + chosen_wait)
+                request_evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-request", PRODUCER,
+                    {}, Status(status), tuple(r for r in (planned.record, price_ref, request_ref, response_ref) if r), request_data))
+                refs.append(request_evidence)
+                requests.append(request_data)
+                if sent or request_data.get("billing") == "documented-unbilled":
+                    context.budget.references.extend(r for r in
+                        (request_evidence, planned.record, price_ref, request_ref, response_ref) if r)
+                if not again:
+                    problems.extend(attempt_problems)
+                    break
+                self.sleep(chosen_wait)
+                waited += chosen_wait
+                unavailable = None
             rows.append({"record": "chunk-end", "chunk": {"id": chunk.id},
                          "status": "complete" if status is Processing.SUCCEEDED else "partial"})
             if status is not Processing.SUCCEEDED:
@@ -386,6 +439,7 @@ class CloudEngine:
                 "requested_providers": [r.get("requested_provider") for r in requests],
                 "reported_providers": [r.get("reported_provider") for r in requests],
                 "timing_observations": [r["timing"] for r in requests if "timing" in r],
+                "requests": requests, "retry_policy": context.policy.cloud_retry,
                 "usage": [r.get("usage") for r in requests], "language": next((r.get("language") for r in requests if r.get("language")), None)}
         evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
             {"routing_policy": context.policy.policy_sources}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data))
@@ -412,9 +466,5 @@ class OpenRouterEngine(CloudEngine):
             "data": base64.b64encode(audio).decode("ascii"), "format": extension}, "temperature": 0}
         if context.languages:
             payload["language"] = context.languages[0]
-        qualification = _candidate(route).structured_timing
-        if qualification:
-            payload.update(response_format=qualification.response_format,
-                           timestamp_granularities=list(qualification.granularities),
-                           provider={"options": {qualification.requested_provider: {}}})
+        payload.update(structured_request(_candidate(route)))
         return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))

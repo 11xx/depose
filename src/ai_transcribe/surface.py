@@ -75,9 +75,12 @@ class ProvideRequest(Wire):
     region_provider: str | None = None
     region_options: dict | None = None
     region_policy_sources: dict | None = None
+    cloud_retry: dict | None = None
 
     def to_dict(self):
+        from .cloud_retry import policy as retry_policy
         value = super().to_dict()
+        value["cloud_retry"] = retry_policy(self.cloud_retry)
         resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
                                     max_cost_usd=self.max_cost_usd, gpu_memory_margin_mb=self.gpu_memory_margin_mb)
         value.update(resolved.values, policy_sources=resolved.evidence())
@@ -98,6 +101,9 @@ class ProvideRequest(Wire):
     def __post_init__(self):
         if not self.source or not self.bundle_dir:
             raise ValueError("source and bundle directory are required")
+        from .cloud_retry import policy as retry_policy
+        if self.cloud_retry is not None:
+            retry_policy(self.cloud_retry)
         region_overrides(region_mode=self.region_mode, requires_regions=self.requires_regions,
                          region_provider=self.region_provider, region_options=self.region_options)
         if self.region_policy_sources is not None:
@@ -304,10 +310,12 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
     request = _request(snapshot.submission.request)
     policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline,
                                       prefer=request.prefer, fallback=request.fallback,
-                                      gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources)
+                                      gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources,
+                     cloud_retry=request.cloud_retry)
     policy = replace(policy, max_cost_usd=request.max_cost_usd, price_max_age_days=request.price_max_age_days,
                      offline=request.offline, as_of=policy.scope()["as_of"], prefer=request.prefer, fallback=request.fallback,
-                     gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources)
+                     gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources,
+                     cloud_retry=request.cloud_retry)
     try:
         store.dispatch(identifier, route="provider-pipeline", request=request.to_dict(), authority=authority,
                        require_unattempted=True,

@@ -57,8 +57,11 @@ class ProviderPolicy:
     fallback: bool | None = None
     gpu_memory_margin_mb: int | None = None
     policy_sources: dict | None = None
+    cloud_retry: dict | None = None
 
     def __post_init__(self):
+        from .cloud_retry import policy as retry_policy
+        object.__setattr__(self, "cloud_retry", retry_policy(self.cloud_retry))
         resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
                                     max_cost_usd=self.max_cost_usd, gpu_memory_margin_mb=self.gpu_memory_margin_mb)
         for key, value in resolved.values.items():
@@ -84,7 +87,7 @@ class ProviderPolicy:
                 "offline": self.offline, "allow_cloud": self.allow_cloud, "require_zdr": self.require_zdr,
                 "as_of": self.as_of or date.today().isoformat(),
                 "prefer": self.prefer, "fallback": self.fallback, "gpu_memory_margin_mb": self.gpu_memory_margin_mb,
-                "routing_policy": self.policy_sources}
+                "routing_policy": self.policy_sources, "cloud_retry": self.cloud_retry}
 
 
 @dataclass(frozen=True)

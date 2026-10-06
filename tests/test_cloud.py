@@ -218,7 +218,8 @@ def test_openrouter_uses_measured_catalog_contract(context, model, extension, ca
     def transport(payload):
         data = json.loads(payload.body)
         assert payload.backend == "openrouter" and payload.content_type == "application/json"
-        assert set(data) == {"model", "input_audio", "temperature"}
+        assert set(data) == {"model", "input_audio", "temperature"} | (
+            {"response_format", "timestamp_granularities", "provider"} if model == "microsoft/mai-transcribe-2" else set())
         assert data["model"] == model and data["temperature"] == 0
         assert data["input_audio"]["format"] == extension
         assert len(base64.b64decode(data["input_audio"]["data"])) <= cap
@@ -308,11 +309,13 @@ def test_cloud_fallback_order_and_terminal_results(context, status, expected_cal
                             b'{"text":"", "usage":{"cost":0}}')
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60), http_transport=transport)
     assert result.status.processing is processing, result.to_dict()
-    assert calls == ["microsoft/mai-transcribe-2", "mistralai/voxtral-mini-transcribe"][:expected_calls]
+    expected = ["microsoft/mai-transcribe-2", "microsoft/mai-transcribe-2" if status == 500
+                else "mistralai/voxtral-mini-transcribe"]
+    assert calls == expected[:expected_calls]
     assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == "engine-not-installed"
     if status in (404, 500):
         assert not result.problems
-        assert len(result.data["fallbacks"]) == 2
+        assert len(result.data["fallbacks"]) == (1 if status == 500 else 2)
     if status is None:
         run(result.job_id, store=store, http_transport=transport)
         assert len(calls) == 1
@@ -410,7 +413,8 @@ def test_fallback_crosses_backends_using_the_same_shared_plan(context):
     def transport(payload):
         model = json.loads(payload.body)["model"] if payload.backend == "openrouter" else "gpt-transcribe"
         calls.append((payload.backend, model))
-        return HTTPResponse(404 if len(calls) < 3 else 200, b'{"text":"Example", "usage":{"cost":0.001}}')
+        return HTTPResponse(404, b'{"error":"unavailable", "usage":{"cost":0}}') if len(calls) < 3 else HTTPResponse(
+            200, b'{"text":"Example", "usage":{"cost":0.001}}')
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == [("openrouter", "microsoft/mai-transcribe-2"),
@@ -418,7 +422,7 @@ def test_fallback_crosses_backends_using_the_same_shared_plan(context):
     directory = Path(request.bundle_dir)
     plans = [r for r in records(directory) if r.kind == "transport-plan"]
     assert len({r.options["source_plan_id"] for r in plans}) == 1
-    assert summary(directory)["inference"]["actual_cost_usd"] == .003
+    assert summary(directory)["inference"]["actual_cost_usd"] == .001
     assert not result.problems and verify_bundle(directory) == ()
 
 

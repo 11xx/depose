@@ -23,10 +23,27 @@ class TimingObservation(Wire):
     qualification: dict | None
 
 
+def structured_request(candidate):
+    qualification = candidate.structured_timing
+    if qualification:
+        return {"response_format": qualification.response_format,
+                "timestamp_granularities": list(qualification.granularities),
+                "provider": {"options": {qualification.requested_provider: {}}}}
+    if candidate.backend == "openrouter" and candidate.model == "microsoft/mai-transcribe-2":
+        return {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"],
+                "provider": {"options": {"azure": {}}}}
+    return {}
+
+
+def requested_provider(candidate):
+    options = structured_request(candidate).get("provider", {}).get("options", {})
+    return next(iter(options), None)
+
+
 def observation(candidate, raw, *, status="unavailable", reason=None):
     qualification = candidate.structured_timing
     return TimingObservation(status, TimingOrigin.CHUNK_ONLY, reason, candidate.model,
-        qualification.requested_provider if qualification else None,
+        requested_provider(candidate),
         raw.get("model") if isinstance(raw.get("model"), str) else None,
         raw.get("provider") if isinstance(raw.get("provider"), str) else None,
         asdict(qualification) if qualification else None)

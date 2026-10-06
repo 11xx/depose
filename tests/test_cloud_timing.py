@@ -193,7 +193,9 @@ def test_aggregator_timestamp_flag_and_unqualified_fields_are_never_timing(conte
         return HTTPResponse(200, (FIXTURES/'word-timing.json').read_bytes())
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED
-    assert 'response_format' not in calls[0] and 'timestamp_granularities' not in calls[0]
+    assert calls[0]['response_format'] == 'verbose_json'
+    assert calls[0]['timestamp_granularities'] == ['segment', 'word']
+    assert calls[0]['provider'] == {'options': {'azure': {}}}
     assert summary(Path(request.bundle_dir))['projection']['timing_origins'] == ['chunk-only']
 
 
@@ -216,7 +218,7 @@ def test_direct_diarized_segment_request_requires_diarization(context):
     assert replace(request, engine='openai', model='gpt-4o-transcribe-diarize', timing='segment', diarization=True)
 
 
-def test_429_is_retained_typed_unavailability_with_one_dispatch(context, monkeypatch):
+def test_429_is_retained_typed_unavailability_after_bounded_retries(context, monkeypatch):
     request, policy, store = context
     candidate = install_qualification(monkeypatch)
     request=replace(request, engine='openrouter', model=candidate.model, timing='word')
@@ -226,7 +228,7 @@ def test_429_is_retained_typed_unavailability_with_one_dispatch(context, monkeyp
         calls.append(payload)
         return HTTPResponse(429, body)
     result=provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
-    assert result.status.processing is Processing.UNAVAILABLE and len(calls) == 1
+    assert result.status.processing is Processing.UNAVAILABLE and len(calls) == 3
     directory=Path(request.bundle_dir)
     record=next(row for row in records(directory) if row.kind == 'cloud-request')
     timing=TimingObservation.from_dict(record.data['timing'])
@@ -258,7 +260,7 @@ def test_live_qualification_refusal_replays_offline_without_qualifying(context):
         return HTTPResponse(retained['http_status'], body)
     result=provide(request, store=store, policy=policy,
                    runner=FakeTools(duration=retained['audio_seconds']), http_transport=transport)
-    assert result.status.processing is Processing.UNAVAILABLE and len(calls) == 1
+    assert result.status.processing is Processing.UNAVAILABLE and len(calls) == 3
     record=next(row for row in records(Path(request.bundle_dir)) if row.kind == 'cloud-request')
     timing=TimingObservation.from_dict(record.data['timing'])
     assert timing.status == 'unavailable' and timing.reason == 'http-429'

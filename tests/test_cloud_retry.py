@@ -1,0 +1,214 @@
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ai_transcribe.cloud import HTTPResponse
+from ai_transcribe.cloud_retry import DEFAULTS, policy as retry_policy, wait
+from ai_transcribe.domain import Processing
+from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.provider import provide, run
+from ai_transcribe.settings import settings_path
+from ai_transcribe.surface import ProvideRequest, submit
+from test_media_stages import FakeTools
+from test_provider_surface import context, records
+
+
+@pytest.fixture(autouse=True)
+def mocked_wait(monkeypatch):
+    waits = []
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", waits.append)
+    return waits
+
+
+def cloud(request, **options):
+    return replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", **options)
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_retry_records_each_authorized_attempt_and_reported_cost(context, mocked_wait, status):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(status, b'{"error":"unavailable"}', headers={"Retry-After": "2", "Set-Cookie": "omit"}) if len(calls) == 1 else HTTPResponse(
+            200, b'{"text":"Example", "usage":{"cost":0.001}}')
+    request = cloud(request)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert mocked_wait == [2] and len(calls) == 2
+    assert next(r.data for r in records(Path(request.bundle_dir))
+                if r.kind == "provider-outcome")["actual_cost_usd"] == .001
+    directory = Path(request.bundle_dir)
+    attempts = sorted((r.data for r in records(directory) if r.kind == "cloud-request"),
+                      key=lambda r: r["attempt_number"])
+    assert attempts[0]["http_status"] == status
+    assert attempts[0]["response_headers"] == {"retry-after": "2"}
+    assert attempts[0]["wait_reason"] == "retry-after"
+    assert attempts[0]["billing"] == "documented-unbilled"
+    assert attempts[1]["retried"] and attempts[1]["attempt_number"] == 2
+    assert attempts[0]["attempt_id"] != attempts[1]["attempt_id"]
+    assert len(store.job_status(result.job_id).attempts) == 3
+    assert verify_bundle(directory) == ()
+    run(result.job_id, store=store, http_transport=lambda _: pytest.fail("replay dispatched"))
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_setup_errors_retry_but_lost_responses_remain_indeterminate(context, error):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        if len(calls) == 1:
+            raise error("Example setup failure")
+        return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.001}}')
+    result = provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED and len(calls) == 2
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError])
+def test_ambiguous_transport_does_not_retry_or_fall_back(context, error):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        raise error("Example ambiguous delivery")
+    result = provide(replace(request, prefer="cloud"), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.FAILED and len(calls) == 1
+    assert not result.data["fallbacks"]
+    data = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request")
+    assert data["billing"] == "indeterminate" and not data["retry_scheduled"]
+
+
+@pytest.mark.parametrize("status,body", [(400, b'{}'), (401, b'{}'), (403, b'{}'), (404, b'{}'),
+    (429, b'{"usage":{"cost":0.001}}'), (503, b'{"text":"Partial"}'),
+    (503, b'{"usage":{"total_cost":0.001}}')])
+def test_permanent_or_potentially_billed_response_never_retries(context, status, body):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(status, body)
+    provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("limit,total,expected,reason", [(3, 30, 3, "attempt-limit"),
+    (10, 5, 1, "total-wait-limit"), (10, 10, 2, "total-wait-limit"), (1, 30, 1, "attempt-limit")])
+def test_attempt_and_total_wait_limits(context, mocked_wait, limit, total, expected, reason):
+    request, policy, store = context
+    request = cloud(request, cloud_retry={"retry_max_attempts": limit, "retry_max_wait_seconds": total})
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, b'{"error":"unavailable"}', headers={"retry-after": "600"})
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.UNAVAILABLE and len(calls) == expected
+    assert sum(mocked_wait) <= total
+    attempts = sorted((r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request"),
+                      key=lambda r: r["attempt_number"])
+    assert attempts[-1]["wait_reason"] == reason and not attempts[-1]["retry_scheduled"]
+    if mocked_wait:
+        assert attempts[0]["wait_reason"] == "retry-after-capped"
+
+
+def test_date_and_jitter_waits():
+    assert wait({"retry-after": "Thu, 01 Jan 1970 00:00:08 GMT"}, 1, DEFAULTS, now=0) == (8, "retry-after")
+    assert wait({"retry-after": "Thu, 01 Jan 1970 00:00:08 GMT"}, 1, DEFAULTS, now=9) == (0, "retry-after")
+    assert wait({"retry-after": "invalid"}, 3, DEFAULTS, jitter=.75) == (3, "exponential-jitter")
+    assert wait({}, 10, DEFAULTS, jitter=1) == (10, "exponential-jitter")
+
+
+def test_settings_request_override_and_frozen_submission(context):
+    request, policy, store = context
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[cloud]\nretry_max_attempts = 2\nretry_max_wait_seconds = 4')
+    submitted = submit(cloud(request), store=store)
+    frozen = store.job_status(submitted.job_id).submission.request
+    assert frozen["cloud_retry"]["retry_max_attempts"] == 2
+    path.write_text('[cloud]\nretry_max_attempts = 1')
+    assert ProvideRequest.from_dict(frozen).to_dict()["cloud_retry"]["retry_max_attempts"] == 2
+    assert cloud(request, cloud_retry={"retry_max_attempts": 4}).to_dict()["cloud_retry"]["retry_max_attempts"] == 4
+
+
+@pytest.mark.parametrize("key,value", [("retry_max_attempts", 0), ("retry_max_attempts", 11),
+    ("retry_max_attempts", True), ("retry_max_wait_seconds", -1), ("retry_base_seconds", float("nan")),
+    ("retry_wait_cap_seconds", 61), ("unknown", 1)])
+def test_invalid_retry_policy(key, value):
+    with pytest.raises(ValueError):
+        retry_policy({key: value})
+
+
+def two_clouds(monkeypatch):
+    from ai_transcribe import catalog
+    models = ("microsoft/mai-transcribe-2", "mistralai/voxtral-mini-transcribe")
+    rows = tuple(next(row for row in catalog.cloud_candidates() if row.model == model) for model in models)
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
+        "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
+    return models
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_retries_then_next_cloud_then_allowed_local(context, tmp_path, monkeypatch, local):
+    from test_provider_list import install_assets
+    from test_provider_surface import fake_worker
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    install_assets(policy, tmp_path, profile="cpu")
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body)["model"])
+        return HTTPResponse(429, b'{"error":"unavailable"}', headers={"retry-after": "0"})
+    def worker(*args, **kwargs):
+        calls.append("local")
+        return fake_worker(*args, **kwargs)
+    result = provide(replace(request, prefer="cloud", fallback=local), store=store, policy=policy,
+                     runner=FakeTools(duration=1), worker=worker, http_transport=transport)
+    assert calls == [models[0]] * 3 + [models[1]] * 3 + (["local"] if local else [])
+    assert result.status.processing is (Processing.SUCCEEDED if local else Processing.UNAVAILABLE)
+    assert result.data["fallbacks"][0]["from_route"] == f"openrouter:{models[0]}"
+    assert result.data["fallbacks"][0]["to_route"] == f"openrouter:{models[1]}"
+    assert len(result.data["fallbacks"]) == (2 if local else 1)
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_in_cloud_fallback_never_dispatches_route_outside_ceiling(context, monkeypatch):
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body)["model"])
+        return HTTPResponse(503, b'{"error":"unavailable"}')
+    result = provide(replace(request, prefer="cloud", fallback=False, max_cost_usd=.002),
+                     store=store, policy=policy, runner=FakeTools(duration=60), http_transport=transport)
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert calls == [models[0]] * 3
+    plan = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "route-plan")
+    skipped = next(row for row in plan["skipped"] if row["route"]["model"] == models[1])
+    assert "cost-ceiling-exceeded" in skipped["eligibility_reasons"]
+
+
+def test_reported_charge_blocks_automatic_fallback_and_remains_counted(context):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, b'{"usage":{"cost":0.003}}')
+    result = provide(replace(request, prefer="cloud"), store=store, policy=policy,
+                     runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.FAILED and len(calls) == 1
+    assert not result.data["fallbacks"]
+    outcome = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "provider-outcome")
+    assert outcome["actual_cost_usd"] == .003
+
+
+def test_cli_retry_overrides(capsys):
+    from ai_transcribe import cli
+    assert cli.main(["settings", "--cloud-retry-max-attempts", "1", "--cloud-retry-max-wait-seconds", "4", "--json"]) == 0
+    value = json.loads(capsys.readouterr().out)["data"]["cloud_retry"]
+    assert value == {**DEFAULTS, "retry_max_attempts": 1, "retry_max_wait_seconds": 4}
+    assert cli.main(["settings", "--cloud-retry-max-attempts", "0", "--json"]) != 0

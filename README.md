@@ -65,6 +65,10 @@ prefer = "local"
 fallback = true
 [cloud]
 max_cost_usd = 0.20
+retry_max_attempts = 3
+retry_max_wait_seconds = 30.0
+retry_wait_cap_seconds = 10.0
+retry_base_seconds = 1.0
 [local]
 gpu_memory_margin_mb = 512
 ```
@@ -111,6 +115,9 @@ automatic selection to the preferred kind. `--fallback` enables fallback for a
 single job even when settings disable it. `--backend local|openai|openrouter`
 restricts selection to that backend; an explicit model selects one route.
 Empty, poor, partial and indeterminate results do not activate fallback.
+Transient unbilled cloud failures receive bounded retries before another route
+is tried. [Cloud retry policy](docs/cloud-resilience.md) documents billing
+treatment, wait limits, evidence and per-job overrides.
 
 CUDA execution checks the selected GPU's free memory before worker startup.
 The catalog's model/compute requirement plus `local.gpu_memory_margin_mb` must

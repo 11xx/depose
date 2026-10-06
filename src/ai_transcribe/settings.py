@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULTS = {"prefer": "local", "fallback": True, "max_cost_usd": 0.20, "gpu_memory_margin_mb": 512}
-SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd",),
+SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd", "retry_max_attempts", "retry_max_wait_seconds",
+                      "retry_wait_cap_seconds", "retry_base_seconds"),
             "local": ("gpu_memory_margin_mb",)}
 
 
@@ -21,6 +22,9 @@ def validate(key, value):
         "prefer": lambda: value in ("local", "cloud") and isinstance(value, str),
         "fallback": lambda: type(value) is bool,
         "max_cost_usd": lambda: type(value) in (int, float) and math.isfinite(value) and value >= 0,
+        "retry_max_attempts": lambda: type(value) is int and 1 <= value <= 10,
+        **{name: lambda: type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 60
+           for name in ("retry_max_wait_seconds", "retry_wait_cap_seconds", "retry_base_seconds")},
         "gpu_memory_margin_mb": lambda: type(value) is int and value >= 0,
     }[key]()
     if not valid:
@@ -97,6 +101,7 @@ def effective_policy(*, sources=None, **overrides) -> EffectivePolicy:
 
 
 def add_policy_arguments(parser):
+    add_retry_arguments(parser)
     parser.add_argument("--prefer", choices=("local", "cloud"), help="Preferred kind for automatic routing")
     fallback = parser.add_mutually_exclusive_group()
     fallback.add_argument("--fallback", action="store_true", default=None,
@@ -105,3 +110,17 @@ def add_policy_arguments(parser):
                           help="Restrict automatic routing to the preferred kind")
     parser.add_argument("--max-cost", type=float, help="USD ceiling shared by all cloud passes; defaults from settings")
     parser.add_argument("--gpu-memory-margin-mb", type=int, help="Free GPU memory reserved beyond the model requirement")
+
+
+def add_retry_arguments(parser):
+    parser.add_argument("--cloud-retry-max-attempts", type=int, help="Maximum attempts per chunk (1–10)")
+    parser.add_argument("--cloud-retry-max-wait-seconds", type=float, help="Maximum total retry wait per chunk")
+    parser.add_argument("--cloud-retry-wait-cap-seconds", type=float, help="Maximum individual retry wait")
+    parser.add_argument("--cloud-retry-base-seconds", type=float, help="Initial exponential retry wait")
+
+
+def retry_arguments(args):
+    from .cloud_retry import DEFAULTS, policy
+    values = {key: getattr(args, "cloud_" + key, None) for key in DEFAULTS}
+    overrides = {key: value for key, value in values.items() if value is not None}
+    return {"cloud_retry": {**policy(), **overrides}} if overrides else {}

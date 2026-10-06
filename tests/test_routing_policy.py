@@ -178,7 +178,7 @@ def test_later_cloud_unavailability_preserves_partial_output(context, tmp_path, 
     result = provide(replace(request, prefer="cloud"), store=store, policy=policy, runner=FakeTools(duration=121),
                      worker=lambda *a, **k: pytest.fail("partial cloud result fell back"), http_transport=transport)
     assert result.status.processing is Processing.FAILED
-    assert result.counts["utterances"] == 1 and len(calls) == 2
+    assert result.counts["utterances"] == 1 and len(calls) == (4 if failure is httpx.ConnectError else 2)
     assert code in {p.code for p in result.problems}
     assert not result.data["fallbacks"]
     assert verify_bundle(Path(request.bundle_dir)) == ()
