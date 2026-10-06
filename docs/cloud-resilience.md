@@ -213,10 +213,8 @@ describes metadata access for completed generations and upstream attempts;
 its upstream-request view excludes failures before upstream dispatch. Neither
 guide describes lookup results for a failed transcription carrying
 `X-Generation-ID`, including HTTP 429, or defines missing-record
-semantics for such failures. Failed transcription record availability
-therefore requires confirmation before automatic reconciliation can rely on
-that coverage. Schema support for STT and upstream attempt statuses alone
-does not establish failed transcription lookup behavior.
+semantics for such failures. Schema support for STT and upstream attempt
+statuses alone does not establish failed transcription lookup behavior.
 
 The [transcription tutorial](https://openrouter.ai/blog/tutorials/transcription-on-openrouter/)
 states that failed transcription is unbilled under Zero Completion Insurance.
@@ -229,6 +227,60 @@ record, null provider, error status, or policy statement supplies neither
 per-request zero-cost evidence nor served identity. Retained failed-request
 reservations remain unconfirmed until billing evidence establishes their cost;
 structured timing requires observed served identity and valid timing.
+
+### Lookup reconciliation
+
+After all cloud transcription dispatches in a job, metadata lookups reconcile
+each retained generation ID. Transcription is not retried during this phase.
+Lookup failure, cancellation or unavailable metadata leaves the transcript
+usable and its cost unconfirmed. Each lookup has its own
+`cloud-generation-lookup` evidence, with retained response bytes, HTTP statuses,
+attempt timestamps, elapsed time, retry waits and failure types. The original
+`cloud-request` evidence is immutable. `cloud-generation-request` and
+`cloud-generation-inference` records connect reconciled observations to it.
+
+A job permits at most 64 lookup dispatches, three attempts per unique ID and
+fifteen seconds of scheduling time. Network operations have a timeout of at
+most two seconds, clipped to the remaining scheduling allowance; an operation
+already in progress can finish beyond that allowance. Responses are capped at
+256 KiB. Lookups are serialized across jobs in the process, with at least
+250 milliseconds between dispatches. A lookup 429's `Retry-After` establishes
+a shared cooldown; an over-budget cooldown prevents another lookup rather
+than sending early. Missing records (404), transient server errors and
+transport failures permit bounded retries. Authentication failures and invalid
+generation responses stop that ID's lookup. IDs are cached within the job;
+reusing a completed job reuses its retained reconciliation without network
+requests. IDs left unresolved by these bounds remain unconfirmed.
+
+A usable metadata response must echo the generation ID and declare
+`api_type: "stt"`. Only a finite, nonnegative `total_cost` confirms a lookup
+charge. `first_observed_available_at_utc` and elapsed seconds since transcription
+dispatch record when the client first found the record; they do not claim its
+server publication time. Nullable finish reasons and upstream status fields
+remain observations and do not imply zero cost. Exact served model strings,
+including dated versions, and provider names remain distinct from requested
+model aliases. A structured-timing qualification names the exact served
+model/provider; a different version, conflicting response-body identity, or
+invalid timing degrades timing. Lookup identity alone never qualifies a route.
+
+A received OpenRouter response without `X-Generation-ID` is labelled
+`no-generation-created`, with `unconfirmed: true`. This is the strongest
+available observation: there is no ID to query, but header absence cannot
+prove that the server created no billing record or charged nothing. An absent
+ID or a zero-cost response without an ID cannot confirm a zero charge. Its
+unconfirmed reservation stays in the conservative total. Explicit positive
+response usage remains billing evidence. A transport failure with no response
+is labelled `response-unavailable`, since generation creation is unknown.
+
+`usage.json` and the CLI separate confirmed charges, the conservative estimated
+total, and reserved unconfirmed spend. They also report the count and reserved
+cost of `no generation created (unconfirmed)` requests. Per-request usage
+includes the cost source, confirmation state, served identity and lookup
+evidence. The total actual cost remains unknown while any dispatched request's
+cost is unconfirmed. Confirmed lookup charges replace their reservations only
+after dispatches have stopped, including a confirmed zero for a failed request.
+Estimates govern admission during transcription; reconciliation cannot
+retroactively make a refused retry executable.
 
 ## Job fallback and everyday reporting
 

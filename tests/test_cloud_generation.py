@@ -1,0 +1,263 @@
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ai_transcribe import catalog
+from ai_transcribe.cloud import HTTPResponse, HTTPTransport
+from ai_transcribe.cloud_generation import GenerationLookup, MAX_BYTES
+from ai_transcribe.domain import Processing, IdKind, OpaqueId
+from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.everyday import _cost, _route_report, render
+from ai_transcribe.provider import provide, run
+from test_cloud import TransportTools
+from test_cloud_timing import qualified, response
+from test_provider_surface import context, records, summary
+
+DATED_MODEL = "microsoft/mai-transcribe-2-20260903"
+
+
+def metadata(generation_id, cost=.001694444, **fields):
+    return HTTPResponse(200, json.dumps({"data": {"id": generation_id, "api_type": "stt",
+        "model": DATED_MODEL, "provider_name": "Azure", "total_cost": cost,
+        "finish_reason": None, "cancelled": False,
+        "provider_responses": [{"provider_name": "Azure", "status": 200}], **fields}}).encode())
+
+
+@pytest.fixture(autouse=True)
+def isolated_lookup_clock(monkeypatch):
+    monkeypatch.setattr("ai_transcribe.cloud_generation._next_query", 0.0)
+    monkeypatch.setattr("ai_transcribe.cloud_generation.time.sleep", lambda _: None)
+
+
+class Transport:
+    def __init__(self, bodies=None, lookup=None):
+        self.events = []
+        self.bodies = iter(bodies or [HTTPResponse(200, b'{"text":"Example"}',
+                                                 headers={"X-Generation-ID": "gen-example"})])
+        self.lookup = lookup or metadata
+
+    def __call__(self, request):
+        self.events.append(("transcription", request.backend))
+        return next(self.bodies)
+
+    def generation(self, generation_id, *, timeout):
+        assert 0 < timeout <= 2
+        self.events.append(("lookup", generation_id))
+        return self.lookup(generation_id)
+
+
+def execute(context, transport, **options):
+    request, policy, store = context
+    result = provide(replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", **options),
+        store=store, policy=policy, runner=TransportTools(duration=1), http_transport=transport)
+    return result, Path(request.bundle_dir)
+
+
+def test_exact_cost_identity_usage_and_reuse(context, tmp_path, capsys):
+    transport = Transport()
+    result, directory = execute(context, transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert transport.events == [("transcription", "openrouter"), ("lookup", "gen-example")]
+    retained = records(directory)
+    original = next(r.data for r in retained if r.kind == "cloud-request")
+    enriched = next(r.data for r in retained if r.kind == "cloud-generation-request")
+    assert original["reported_model"] is None and original["provider_reported_cost_usd"] is None
+    assert enriched["reported_model"] == DATED_MODEL and enriched["reported_provider"] == "Azure"
+    assert enriched["provider_reported_cost_usd"] == .001694444
+    assert enriched["generation"]["first_observed_available_at_utc"]
+    assert enriched["generation"]["first_observed_available_after_dispatch_seconds"] >= 0
+    assert summary(directory)["inference"]["route_suppliers"][0]["reported_models"] == [DATED_MODEL]
+    report = _route_report(retained)
+    assert report["confirmed_cost_usd"] == report["actual_cost_usd"] == .001694444
+    assert report["conservative_cost_usd"] == .001694444 and report["reserved_unconfirmed_cost_usd"] == 0
+    _cost(retained, reused=False)
+    assert "Confirmed cost: $0.001694444" in capsys.readouterr().err
+    render(directory, tmp_path / "exports")
+    usage = json.loads((tmp_path / "exports/usage.json").read_bytes())
+    assert usage["confirmed_cost_usd"] == usage["total_cost"] == .001694444
+    assert usage["requests"][0]["reported_model"] == DATED_MODEL
+    assert run(result.job_id, store=context[2], http_transport=transport).status == result.status
+    assert len(transport.events) == 2
+    assert verify_bundle(directory) == ()
+
+
+def test_retry_missing_id_keeps_unconfirmed_reservation(context, monkeypatch, capsys):
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", lambda _: None)
+    transport = Transport([
+        HTTPResponse(429, b'{"error":{},"usage":{"cost":0}}', headers={"retry-after": "0"}),
+        HTTPResponse(200, b'{"text":"Example"}', headers={"x-generation-id": "gen-success"})])
+    result, directory = execute(context, transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert [event[0] for event in transport.events] == ["transcription", "transcription", "lookup"]
+    report = _route_report(records(directory))
+    assert report["actual_cost_usd"] is None
+    assert report["confirmed_cost_usd"] == .001694444
+    assert report["no_generation_created_unconfirmed_count"] == 1
+    reservation = report["no_generation_created_unconfirmed_cost_usd"]
+    assert reservation > 0 and report["reserved_unconfirmed_cost_usd"] == reservation
+    assert report["conservative_cost_usd"] == pytest.approx(.001694444 + reservation)
+    missing = next(r for r in report["requests"] if r["http_status"] == 429)
+    assert missing["generation"]["state"] == "no-generation-created"
+    assert missing["cost_confirmation"] == "unconfirmed" and missing["provider_reported_cost_usd"] is None
+    _cost(records(directory), reused=False)
+    assert "No generation created (unconfirmed): 1 requests" in capsys.readouterr().err
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("charge", [0, .002])
+def test_failed_generation_can_refute_or_confirm_charge(context, monkeypatch, charge):
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", lambda _: None)
+    transport = Transport([
+        HTTPResponse(429, b'{"error":{}}', headers={"x-generation-id": "gen-failure", "retry-after": "0"}),
+        HTTPResponse(200, b'{"text":"Example"}', headers={"x-generation-id": "gen-success"})],
+        lambda identifier: metadata(identifier, charge if identifier == "gen-failure" else .001,
+                                    provider_responses=[{"status": 429 if identifier == "gen-failure" else 200}]))
+    result, directory = execute(context, transport)
+    assert result.status.processing is Processing.SUCCEEDED
+    report = _route_report(records(directory))
+    assert report["actual_cost_usd"] == pytest.approx(charge + .001)
+    assert report["conservative_cost_usd"] == report["actual_cost_usd"]
+    assert report["reserved_unconfirmed_cost_usd"] == 0
+    assert report["requests"][0]["cost_source"] == "generation-total-cost"
+
+
+@pytest.mark.parametrize("failure", [404, 401, 429, "network", "wrong-id", "wrong-type", "oversized", "interrupt"])
+def test_lookup_failures_never_fail_transcription(context, failure):
+    def lookup(identifier):
+        if failure == "network":
+            raise httpx.ReadTimeout("example")
+        if failure == "interrupt":
+            raise KeyboardInterrupt
+        if failure == "wrong-id":
+            return metadata("gen-other")
+        if failure == "wrong-type":
+            return metadata(identifier, api_type="completions")
+        if failure == "oversized":
+            return HTTPResponse(200, b"x" * (MAX_BYTES + 1))
+        return HTTPResponse(failure, b'{"error":{}}', headers={"retry-after": "60"} if failure == 429 else {})
+    transport = Transport(lookup=lookup)
+    result, directory = execute(context, transport)
+    assert result.status.processing is Processing.SUCCEEDED and result.counts["utterances"] == 1
+    report = _route_report(records(directory))
+    assert report["actual_cost_usd"] is None and report["reserved_unconfirmed_cost_usd"] > 0
+    attempts = next(r.data["attempts"] for r in records(directory) if r.kind == "cloud-generation-lookup")
+    assert 1 <= len(attempts) <= 3
+    if failure in (401, 429, "wrong-id", "wrong-type", "oversized", "interrupt"):
+        assert len([event for event in transport.events if event[0] == "lookup"]) == 1
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("served_model,words", [(DATED_MODEL, 2), ("microsoft/mai-transcribe-2-other", 0)])
+def test_dated_qualification_uses_lookup_identity(context, monkeypatch, served_model, words):
+    candidate = qualified()
+    candidate = replace(candidate, structured_timing=replace(candidate.structured_timing, reported_model=DATED_MODEL))
+    original = catalog.cloud_candidates
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(candidate if c.model == candidate.model
+                                                                  else c for c in original()))
+    raw = response("word-timing")
+    raw.pop("model")
+    raw.pop("provider")
+    transport = Transport([HTTPResponse(200, json.dumps(raw).encode(), headers={"x-generation-id": "gen-timing"})],
+                          lambda identifier: metadata(identifier, model=served_model))
+    result, directory = execute(context, transport, timing="word")
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert result.counts["words"] == words
+    data = summary(directory)
+    assert data["inference"]["route_suppliers"][0]["reported_models"] == [served_model]
+    enriched = next(r.data for r in records(directory) if r.kind == "cloud-generation-inference")
+    observation = enriched["timing_observations"][0]
+    assert observation["reported_model"] == served_model
+    assert observation["qualification"]["reported_model"] == DATED_MODEL
+    assert observation["status"] == ("accepted" if words else "degraded")
+    assert verify_bundle(directory) == ()
+
+
+def test_unqualified_route_stays_chunk_timed(context):
+    raw = response("word-timing")
+    raw.pop("model")
+    raw.pop("provider")
+    result, directory = execute(context, Transport([
+        HTTPResponse(200, json.dumps(raw).encode(), headers={"x-generation-id": "gen-timing"})]))
+    assert result.status.processing is Processing.SUCCEEDED and result.counts["words"] == 0
+    enriched = next(r.data for r in records(directory) if r.kind == "cloud-generation-inference")
+    assert enriched["timing_observations"][0]["status"] == "unqualified"
+    assert enriched["timing_observations"][0]["reported_model"] == DATED_MODEL
+
+
+def test_all_pass_dispatches_precede_lookup_and_duplicate_ids_keep_reservations(context):
+    transport = Transport([
+        HTTPResponse(200, b'{"text":"Example"}', headers={"x-generation-id": "gen-shared"}),
+        HTTPResponse(200, b'{"text":"Other"}', headers={"x-generation-id": "gen-shared"})])
+    result, directory = execute(context, transport, also=("openai/whisper-large-v3-turbo",))
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert [event[0] for event in transport.events] == ["transcription", "transcription", "lookup"]
+    report = _route_report(records(directory))
+    assert report["confirmed_cost_usd"] == .001694444
+    assert report["actual_cost_usd"] is None and report["reserved_unconfirmed_cost_usd"] > 0
+    assert report["requests"][1]["generation"]["cached"]
+    assert report["requests"][1]["generation"]["cost_unconfirmed_reason"] == "generation-id-reused"
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("charge", [None, -1, True, "0"])
+def test_invalid_lookup_charge_preserves_reservation(context, charge):
+    result, directory = execute(context, Transport(lookup=lambda identifier: metadata(identifier, charge)))
+    assert result.status.processing is Processing.SUCCEEDED
+    report = _route_report(records(directory))
+    assert report["actual_cost_usd"] is None and report["reserved_unconfirmed_cost_usd"] > 0
+
+
+def test_openai_without_cost_stays_estimated(context):
+    request, policy, store = context
+    transport = Transport([HTTPResponse(200, b'{"text":"Example"}')])
+    result = provide(replace(request, engine="openai", model="gpt-transcribe"), store=store, policy=policy,
+                     runner=TransportTools(duration=1), http_transport=transport)
+    report = _route_report(records(Path(request.bundle_dir)))
+    assert result.status.processing is Processing.SUCCEEDED
+    assert report["confirmed_cost_usd"] == 0 and report["actual_cost_usd"] is None
+    assert report["reserved_unconfirmed_cost_usd"] > 0
+    assert report["no_generation_created_unconfirmed_count"] == 0
+    assert len(transport.events) == 1
+
+
+def test_lookup_rate_limits_retries_caches_and_records_availability(context, monkeypatch):
+    from ai_transcribe.evidence import EvidenceWriter
+    from ai_transcribe.domain import Producer
+    clock = [0.0]
+    calls = []
+    class LookupTransport:
+        def generation(self, identifier, *, timeout):
+            calls.append((identifier, clock[0]))
+            return HTTPResponse(404, b'{"error":{}}') if len(calls) < 3 else metadata(identifier)
+    def sleep(seconds):
+        clock[0] += seconds
+    with EvidenceWriter(Path(context[0].bundle_dir), job_id=OpaqueId.mint(IdKind.JOB),
+                        producer=Producer("example", "1")) as writer:
+        lookup = GenerationLookup(writer, LookupTransport(), sleep=sleep, clock=lambda: clock[0])
+        first = lookup.get("gen-example")
+        assert lookup.get("gen-example") == first
+        second = lookup.get("gen-second")
+        assert [when for _, when in calls] == [0, 1, 3, 3.25]
+        assert first[0]["state"] == second[0]["state"] == "available"
+        assert first[0]["first_observed_available_at_utc"]
+        lookup.deadline = clock[0]
+        assert lookup.get("gen-exhausted")[0]["state"] == "lookup-budget-exhausted"
+
+
+def test_real_get_transport_uses_auth_query_and_bounds(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr("ai_transcribe.cloud.resolve_api_key", lambda *args: SimpleNamespace(value="example-secret"))
+    seen = []
+    def handler(request):
+        seen.append(request)
+        assert request.method == "GET" and request.url.params["id"] == "gen-example"
+        assert request.headers["authorization"] == "Bearer example-secret"
+        return httpx.Response(200, stream=httpx.ByteStream(metadata("gen-example").body))
+    client = httpx.Client
+    monkeypatch.setattr("ai_transcribe.cloud.httpx.Client", lambda **kwargs:
+                        client(transport=httpx.MockTransport(handler), **kwargs))
+    returned = HTTPTransport().generation("gen-example", timeout=2)
+    assert returned.status == 200 and len(seen) == 1

@@ -50,12 +50,13 @@ def provider_options(candidate):
     return structured_request(candidate).get("provider", {}).get("options", {})
 
 
-def observation(candidate, raw, *, status="unavailable", reason=None):
+def observation(candidate, raw, *, status="unavailable", reason=None, identity=None):
     qualification = candidate.structured_timing
+    identity = raw if identity is None else identity
     return TimingObservation(status, TimingOrigin.CHUNK_ONLY, reason, candidate.model,
         provider_options(candidate),
-        raw.get("model") if isinstance(raw.get("model"), str) else None,
-        raw.get("provider") if isinstance(raw.get("provider"), str) else None,
+        identity.get("model") if isinstance(identity.get("model"), str) else None,
+        identity.get("provider") if isinstance(identity.get("provider"), str) else None,
         asdict(qualification) if qualification else None)
 
 
@@ -94,21 +95,23 @@ def _units(raw, field, text_field, duration, required, *, consistent=True):
     return values
 
 
-def normalize(candidate, raw, chunk):
+def normalize(candidate, raw, chunk, *, identity=None):
     """Retain provider turns and accept only independently consistent timing."""
     fallback = chunk_text(raw)
     qualification = candidate.structured_timing
-    observed = observation(candidate, raw)
+    observed = observation(candidate, raw, identity=identity)
     if qualification is None:
         return fallback, replace(observed, status="unqualified", reason="route-not-qualified")
     output = []
     try:
         for field, expected in (("provider", qualification.reported_provider), ("model", qualification.reported_model)):
-            value = raw.get(field)
+            value = (raw if identity is None else identity).get(field)
             if not isinstance(value, str) or not value.strip():
                 raise _TimingInvalid(f"missing-reported-{field}")
             if value.casefold() != expected.casefold():
                 raise _TimingInvalid(f"reported-{field}-substitution")
+            if identity is not None and raw.get(field) is not None and raw[field] != value:
+                raise _TimingInvalid(f"reported-{field}-conflict")
         if not isinstance(raw.get("text"), str):
             raise _TimingInvalid("missing-transcript-text")
         duration = chunk.input_end - chunk.input_start

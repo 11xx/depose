@@ -1,0 +1,264 @@
+"""Bounded metadata lookups and evidence-backed cloud cost reconciliation."""
+from __future__ import annotations
+
+import math
+import re
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderFailure, Status, json_bytes
+from .stage_tools import json_object, published, record
+
+PRODUCER = Producer("ai-transcribe.cloud-generation", "1")
+MAX_BYTES = 256 * 1024
+MAX_QUERIES = 64
+JOB_SECONDS = 15.0
+ATTEMPTS = 3
+INTERVAL = .25
+_lock = threading.Lock()
+_next_query = 0.0
+
+
+class _BudgetExhausted(Exception):
+    pass
+
+
+@contextmanager
+def _query_slot(remaining):
+    if not _lock.acquire(timeout=max(0.0, remaining)):
+        raise _BudgetExhausted
+    try:
+        yield
+    finally:
+        _lock.release()
+
+
+def _utc():
+    return datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
+
+
+def _cost(value):
+    return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+
+
+class GenerationLookup:
+    def __init__(self, writer, transport, *, sleep=None, clock=None):
+        self.writer, self.transport = writer, transport
+        self.sleep, self.clock = sleep or time.sleep, clock or time.monotonic
+        self.deadline = self.clock() + JOB_SECONDS
+        self.queries, self.cache, self.cancelled = 0, {}, False
+
+    def get(self, generation_id):
+        global _next_query
+        if generation_id in self.cache:
+            return self.cache[generation_id]
+        attempts, refs, metadata = [], [], None
+        state = "unavailable"
+        valid = isinstance(generation_id, str) and len(generation_id) <= 128 and re.fullmatch(
+            r"gen-[0-9A-Za-z-]+", generation_id)
+        fetch = getattr(self.transport, "generation", None)
+        if not valid:
+            state = "invalid-generation-id"
+        elif fetch is None:
+            state = "lookup-transport-unavailable"
+        else:
+            delay = 0.0
+            for number in range(1, ATTEMPTS + 1):
+                if self.cancelled:
+                    state = "lookup-cancelled"
+                    break
+                entry = {"attempt": number}
+                try:
+                    with _query_slot(self.deadline - self.clock()):
+                        wait = max(delay, _next_query - self.clock(), 0.0)
+                        if self.queries >= MAX_QUERIES or self.clock() + wait >= self.deadline:
+                            state = "lookup-budget-exhausted"
+                            break
+                        if wait:
+                            self.sleep(wait)
+                        remaining = self.deadline - self.clock()
+                        if remaining <= 0:
+                            state = "lookup-budget-exhausted"
+                            break
+                        _next_query = self.clock() + INTERVAL
+                        self.queries += 1
+                        started = self.clock()
+                        entry.update(started_at_utc=_utc(), wait_seconds=wait)
+                        response = fetch(generation_id, timeout=min(2.0, remaining))
+                        entry.update(http_status=response.status, observed_at_utc=_utc(),
+                                     elapsed_seconds=max(0.0, self.clock() - started))
+                        body = response.body[:MAX_BYTES]
+                        ref = published(self.writer.add_bytes(body, extension="bin",
+                                        role="generation-response-body"), "generation-response")
+                        refs.append(ref)
+                        entry.update(response=ref.to_dict(), response_headers={
+                            k.lower(): v for k, v in response.headers.items()
+                            if k.lower() in {"retry-after", "x-request-id"}},
+                            response_truncated=response.truncated or len(response.body) > MAX_BYTES,
+                            response_interrupted=response.interrupted)
+                        attempts.append(entry)
+                        if 200 <= response.status < 300 and not entry["response_truncated"] and not response.interrupted:
+                            try:
+                                data = json_object(body, "generation").get("data")
+                            except ProviderFailure:
+                                state = "invalid-generation-response"
+                                break
+                            if (isinstance(data, dict) and data.get("id") == generation_id
+                                    and data.get("api_type") == "stt"):
+                                metadata, state = data, "available"
+                                break
+                            state = "invalid-generation-response"
+                            break
+                        state = "unavailable"
+                        if response.status not in {404, 429, 500, 502, 503, 504}:
+                            break
+                        delay = float(number)
+                        retry_after = entry["response_headers"].get("retry-after")
+                        if response.status == 429 and retry_after:
+                            try:
+                                from email.utils import parsedate_to_datetime
+                                delay = (float(retry_after) if retry_after.strip().isdigit() else
+                                         parsedate_to_datetime(retry_after).timestamp() - time.time())
+                                delay = max(0.0, delay) if math.isfinite(delay) else JOB_SECONDS
+                            except (ValueError, TypeError, OverflowError):
+                                delay = float(number)
+                            _next_query = max(_next_query, self.clock() + delay)
+                except _BudgetExhausted:
+                    state = "lookup-budget-exhausted"
+                    break
+                except KeyboardInterrupt:
+                    self.cancelled, state = True, "lookup-cancelled"
+                    entry.update(observed_at_utc=_utc(), failure_type="KeyboardInterrupt")
+                    if not attempts or attempts[-1] is not entry:
+                        attempts.append(entry)
+                    break
+                except Exception as exc:
+                    entry.update(observed_at_utc=_utc(), failure_type=type(exc).__name__)
+                    if not attempts or attempts[-1] is not entry:
+                        attempts.append(entry)
+                    state, delay = "lookup-failed", float(number)
+        data = {"generation_id": generation_id, "state": state, "attempts": attempts,
+                "first_observed_available_at_utc": attempts[-1].get("observed_at_utc") if metadata else None,
+                "metadata": metadata}
+        ref = record(self.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-lookup",
+            PRODUCER, {"max_attempts": ATTEMPTS, "job_seconds": JOB_SECONDS,
+                       "max_queries": MAX_QUERIES, "min_interval_seconds": INTERVAL},
+            Status(Processing.SUCCEEDED if metadata else Processing.UNAVAILABLE), tuple(refs), data))
+        self.cache[generation_id] = data, ref
+        return data, ref
+
+
+def reconcile(writer, budget, transport):
+    """Finalize spend only after transcription dispatches have stopped."""
+    lookup = GenerationLookup(writer, transport)
+    seen = set()
+    for index, original, request_ref in budget.requests:
+        data = dict(original)
+        actual = budget.reported_costs[index]
+        source = "response-usage" if actual is not None else "estimate"
+        refs = [request_ref]
+        if data["route"].startswith("openrouter:"):
+            generation_id = data.get("response_headers", {}).get("x-generation-id")
+            if generation_id:
+                evidence, ref = lookup.get(generation_id)
+                refs.append(ref)
+                data["generation"] = {**{k: v for k, v in evidence.items() if k != "metadata"},
+                                      "lookup": ref.to_dict(), "cached": generation_id in seen}
+                metadata = evidence["metadata"]
+                if metadata:
+                    for field, key in (("reported_model", "model"), ("reported_provider", "provider_name")):
+                        value = metadata.get(key)
+                        if isinstance(value, str) and value.strip():
+                            data[field] = value
+                    data["identity_source"] = "generation-lookup"
+                    data["generation"]["metadata"] = metadata
+                    charge = _cost(metadata.get("total_cost"))
+                    if charge is not None and generation_id not in seen:
+                        actual, source = charge, "generation-total-cost"
+                    elif generation_id in seen and actual is None:
+                        data["generation"]["cost_unconfirmed_reason"] = "generation-id-reused"
+                    if data.get("dispatched_at_utc"):
+                        available = datetime.fromisoformat(evidence["first_observed_available_at_utc"])
+                        dispatched = datetime.fromisoformat(data["dispatched_at_utc"])
+                        data["generation"]["first_observed_available_after_dispatch_seconds"] = max(
+                            0.0, (available - dispatched).total_seconds())
+                seen.add(generation_id)
+            else:
+                state = "no-generation-created" if data.get("http_status") is not None else "response-unavailable"
+                data["generation"] = {"state": state, "generation_id": None, "unconfirmed": True}
+                if state == "no-generation-created" and actual == 0:
+                    actual, source = None, "estimate"
+        data.update(provider_reported_cost_usd=actual, cost_source=source,
+                    cost_confirmation="confirmed" if actual is not None else "unconfirmed")
+        budget.reported_costs[index] = actual
+        enriched = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-request",
+            PRODUCER, {}, Status(Processing.SUCCEEDED), tuple(refs), data))
+        budget.reconciled[data["attempt_id"]] = data, enriched
+        budget.references.append(enriched)
+    estimates = [Decimal(str(data["estimated_cost_usd"])) for _, data, _ in budget.requests]
+    budget.unconfirmed_usd = sum((estimate for estimate, actual in zip(estimates, budget.reported_costs)
+                                 if actual is None), Decimal(0))
+    budget.committed_usd = sum((estimate if actual is None else Decimal(str(actual))
+                               for estimate, actual in zip(estimates, budget.reported_costs)), Decimal(0))
+
+
+def cost_report(budget):
+    confirmed = [c for c in budget.reported_costs if c is not None]
+    missing = [data for data, _ in budget.reconciled.values()
+               if data.get("generation", {}).get("state") == "no-generation-created"
+               and data.get("provider_reported_cost_usd") is None]
+    return {"confirmed_cost_usd": float(sum((Decimal(str(c)) for c in confirmed), Decimal(0))),
+            "conservative_cost_usd": float(budget.committed_usd),
+            "reserved_unconfirmed_cost_usd": float(budget.unconfirmed_usd),
+            "no_generation_created_unconfirmed_cost_usd": float(sum(
+                (Decimal(str(d["estimated_cost_usd"])) for d in missing), Decimal(0))),
+            "no_generation_created_unconfirmed_count": len(missing)}
+
+
+def enrich_result(result, context, transport):
+    from dataclasses import replace
+    from . import catalog
+    from .cloud import OpenRouterEngine, route_suppliers
+    data = EvidenceRecord.from_bytes((context.writer.directory / result.evidence.path).read_bytes()).data
+    requests, refs, native = [], [result.evidence], {}
+    chunks = {c.id: c for c in result.planned.plan.chunks}
+    complete = {r["chunk"]["id"] for r in result.rows if r["record"] == "chunk-end" and r["status"] == "complete"}
+    for original in data.get("requests", ()):
+        request, ref = context.budget.reconciled.get(original.get("attempt_id"), (original, None))
+        request = dict(request)
+        if ref:
+            refs.append(ref)
+        identifier = request["interval"]["id"]
+        if (identifier in complete and request.get("status") == "succeeded"
+                and request.get("identity_source") == "generation-lookup"
+                and result.chunk_routes.get(identifier, request["route"]) == request["route"]):
+            raw = json_object((context.writer.directory / request["response"]["path"]).read_bytes(), "response")
+            candidate = next(c for c in catalog.cloud_candidates() if request["route"] == f"{c.backend}:{c.model}")
+            native[identifier] = OpenRouterEngine(transport).native(candidate, raw, chunks[identifier], request, context)
+        requests.append(request)
+    rows = []
+    for row in result.rows:
+        identifier = row.get("chunk", {}).get("id")
+        if row["record"] == "segment" and identifier in native:
+            continue
+        if row["record"] == "chunk-end" and identifier in native:
+            rows.extend({"record": "segment", "chunk": {"id": identifier}, "native": n} for n in native[identifier])
+        rows.append(row)
+    if not any(ref != result.evidence for ref in refs):
+        return result
+    if tuple(rows) != result.rows:
+        refs.append(published(context.writer.add_bytes(b"".join(json_bytes(row) for row in rows),
+            extension="jsonl", role="engine-output"), "generation-engine-output"))
+    routes = result.chunk_routes.values() or [r["route"] for r in requests]
+    enriched = {**data, **cost_report(context.budget), "requests": requests,
+                "actual_cost_usd": context.budget.actual_cost_usd,
+                "route_suppliers": route_suppliers(requests, routes),
+                "reported_models": [r.get("reported_model") for r in requests],
+                "reported_providers": [r.get("reported_provider") for r in requests],
+                "timing_observations": [r["timing"] for r in requests if "timing" in r]}
+    ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-inference",
+        PRODUCER, {}, Status(result.status), tuple(dict.fromkeys(refs)), enriched))
+    return replace(result, evidence=ref, rows=tuple(rows))

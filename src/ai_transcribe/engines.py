@@ -26,6 +26,8 @@ class CloudBudget:
     started_monotonic: float = field(default_factory=lambda: time.monotonic())
     reported_costs: list[float | None] = field(default_factory=list)
     references: list[Reference] = field(default_factory=list)
+    requests: list[tuple[int, dict, Reference]] = field(default_factory=list)
+    reconciled: dict[str, tuple[dict, Reference]] = field(default_factory=dict)
 
     @property
     def actual_cost_usd(self):

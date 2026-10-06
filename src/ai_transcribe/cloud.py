@@ -99,6 +99,26 @@ class HTTPTransport:
                     return HTTPResponse(response.status_code, bytes(body), interrupted=True, headers=headers)
                 return HTTPResponse(response.status_code, bytes(body), headers=headers)
 
+    def generation(self, generation_id, *, timeout):
+        from .cloud_generation import MAX_BYTES
+        try:
+            secret = resolve_api_key("openrouter", self.authinfo_path)
+        except (AuthError, OSError, UnicodeError):
+            raise TransportUnavailable from None
+        headers = {"Accept-Encoding": "identity", "Authorization": f"Bearer {secret.value}"}
+        deadline = time.monotonic() + timeout
+        with httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False) as client:
+            with client.stream("GET", "https://openrouter.ai/api/v1/generation",
+                               params={"id": generation_id}, headers=headers) as response:
+                body = bytearray()
+                for block in response.iter_raw():
+                    remaining = MAX_BYTES - len(body)
+                    body.extend(block[:remaining])
+                    if len(block) > remaining or time.monotonic() >= deadline:
+                        return HTTPResponse(response.status_code, bytes(body), truncated=True,
+                                            headers=_response_headers(response.headers))
+                return HTTPResponse(response.status_code, bytes(body), headers=_response_headers(response.headers))
+
 
 def _candidate(route):
     return next(c for c in catalog.cloud_candidates() if c.backend == route.backend and c.model == route.model)
@@ -454,6 +474,7 @@ class CloudEngine:
             for number in range(1, max(options["retry_max_attempts"], options["retry_rate_limit_max_attempts"]) + 1):
                 raw, response_ref, child, sent, retryable = None, None, None, False, False
                 attempt_problems = ()
+                cost_index = None
                 request_data = {**base_request_data, "route": route.id, "attempt_number": number,
                                 "retry_policy": options, "dispatch_job_offset_seconds": None, "dispatched_at_utc": None}
                 try:
@@ -472,6 +493,7 @@ class CloudEngine:
                                         provider_reported_cost_usd=_reported_cost(raw), language=raw.get("language"))
                 if sent:
                     actual = _reported_cost(raw) if raw is not None else None
+                    cost_index = len(context.budget.reported_costs)
                     context.budget.reported_costs.append(actual)
                     context.budget.observe(request_estimate, actual)
                 if child:
@@ -542,6 +564,8 @@ class CloudEngine:
                     {}, Status(status), tuple(r for r in (planned.record, price_ref, request_ref, response_ref, wait_ref) if r), request_data))
                 refs.append(request_evidence)
                 requests.append(request_data)
+                if cost_index is not None:
+                    context.budget.requests.append((cost_index, request_data, request_evidence))
                 if sent or request_data.get("billing") == "documented-unbilled":
                     context.budget.references.extend(r for r in
                         (request_evidence, planned.record, price_ref, request_ref, response_ref) if r)
@@ -592,7 +616,9 @@ class OpenAIEngine(CloudEngine):
 
 class OpenRouterEngine(CloudEngine):
     def native(self, candidate, raw, chunk, request_data, context=None):
-        native, timing = normalize(candidate, raw, chunk)
+        identity = ({"model": request_data.get("reported_model"), "provider": request_data.get("reported_provider")}
+                    if request_data.get("identity_source") == "generation-lookup" else None)
+        native, timing = normalize(candidate, raw, chunk, identity=identity)
         options = text_policy(context.cloud_text if context else None)
         native, assembly = assemble(raw, chunk, native, timing, options,
                                     diarization=context.diarization if context else False)

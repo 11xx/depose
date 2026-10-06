@@ -422,7 +422,10 @@ def test_fallback_crosses_backends_using_the_same_shared_plan(context):
     directory = Path(request.bundle_dir)
     plans = [r for r in records(directory) if r.kind == "transport-plan"]
     assert len({r.options["source_plan_id"] for r in plans}) == 1
-    assert summary(directory)["inference"]["actual_cost_usd"] == .001
+    assert summary(directory)["inference"]["actual_cost_usd"] is None
+    outcome = next(r.data for r in records(directory) if r.kind == "provider-outcome")
+    assert outcome["confirmed_cost_usd"] == .001
+    assert outcome["no_generation_created_unconfirmed_count"] == 2
     assert not result.problems and verify_bundle(directory) == ()
 
 

@@ -200,6 +200,8 @@ def _route_report(records):
         if route not in tried:
             tried.append(route)
         requests.extend({**r, "route": route} for r in data.get("requests", ()))
+    reconciled = {r.data.get("attempt_id"): r.data for r in records if r.kind == "cloud-generation-request"}
+    requests = [reconciled.get(r.get("attempt_id"), r) for r in requests]
     outcome = next((r for r in records if r.kind == "provider-outcome"), None)
     for fallback in outcome.fallbacks if outcome else ():
         if fallback.from_route not in tried:
@@ -235,6 +237,12 @@ def _route_report(records):
             "cancelled": bool(outcome and outcome.status.processing is Processing.CANCELLED),
             "unbilled_error_count": sum(r.get("billing") == "documented-unbilled" for r in requests),
             "actual_cost_usd": outcome.data.get("actual_cost_usd") if outcome else None,
+            "confirmed_cost_usd": outcome.data.get("confirmed_cost_usd") if outcome else None,
+            "estimated_cost_usd": outcome.data.get("estimated_cost_usd") if outcome else None,
+            "conservative_cost_usd": outcome.data.get("conservative_cost_usd") if outcome else None,
+            "no_generation_created_unconfirmed_cost_usd": outcome.data.get("no_generation_created_unconfirmed_cost_usd", 0) if outcome else 0,
+            "no_generation_created_unconfirmed_count": outcome.data.get("no_generation_created_unconfirmed_count", 0) if outcome else 0,
+            "requests": requests,
             "reserved_unconfirmed_cost_usd": outcome.data.get("reserved_unconfirmed_cost_usd", 0) if outcome else 0,
             "reported_cost_subtotal_usd": float(sum(Decimal(str(c)) for c in reported)) if reported else None}
 
@@ -302,6 +310,9 @@ def render(bundle, directory):
              "estimated_cost_usd": outcome.data.get("estimated_cost_usd"),
              "actual_cost_usd": outcome.data.get("actual_cost_usd"),
              "reserved_unconfirmed_cost_usd": outcome.data.get("reserved_unconfirmed_cost_usd", 0),
+             **{key: outcome.data.get(key) for key in ("confirmed_cost_usd", "conservative_cost_usd",
+                "no_generation_created_unconfirmed_cost_usd", "no_generation_created_unconfirmed_count")},
+             "requests": _route_report(records)["requests"],
              "route_report": _route_report(records),
              "references": [{"path": f"records/{outcome.id}.json"}],
              "passes": [{"route": p["route"], "projection_id": p["projection_id"], "inference": p["inference"],
@@ -349,6 +360,11 @@ def _cost(records, *, reused):
               f"{wait['seconds']:g}s ({wait['reason']})"
               + (f"; cancelled after {wait['elapsed_seconds']:g}s" if wait["state"] == "cancelled" else ""), file=sys.stderr)
     print(f"Reserved but unconfirmed spend: ${report['reserved_unconfirmed_cost_usd']}", file=sys.stderr)
+    if report["confirmed_cost_usd"] is not None:
+        print(f"Confirmed cost: ${report['confirmed_cost_usd']}; conservative total: ${report['conservative_cost_usd']}", file=sys.stderr)
+    if report["no_generation_created_unconfirmed_count"]:
+        print(f"No generation created (unconfirmed): {report['no_generation_created_unconfirmed_count']} requests; "
+              f"${report['no_generation_created_unconfirmed_cost_usd']} reserved", file=sys.stderr)
     if report["actual_cost_usd"] is None and report["reported_cost_subtotal_usd"] is not None:
         print(f"Reported cost subtotal: ${report['reported_cost_subtotal_usd']} (incomplete)", file=sys.stderr)
     if reused:

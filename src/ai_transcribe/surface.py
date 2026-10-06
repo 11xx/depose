@@ -14,6 +14,7 @@ from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecor
     ReferenceIntegrity, ResultKind, Selection, Status, Wire, json_bytes, EngineLimits)
 from .evidence import EvidenceWriter, verify_bundle
 from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, continue_rate_limited
+from .cloud_generation import reconcile, enrich_result, cost_report
 from .engines import CloudBudget, EngineContext, LocalEngine
 from .jobs import AttemptOutcome, JobStore
 from .local.admission import admit_gpu
@@ -414,6 +415,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
     references = []
     cloud_budget = CloudBudget()
+    lookup_transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
+    cloud_outputs = []
+    reconciled = False
     pending_rows = ()
     try:
         if urlparse(request.source).scheme in ("http", "https"):
@@ -545,7 +549,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                             shared_planned.plan.options["padding_seconds"])
                     execution_plan = region_plans[plan_key]
                 language_pass, window_languages = None, None
-                transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
+                transport = lookup_transport
                 from .local.composition import TransformerEngine
                 local_engine = LocalEngine(_infer, worker) if route.engine == "faster-whisper" else TransformerEngine(_infer, worker)
                 engine = {"local": local_engine, "openai": OpenAIEngine(transport),
@@ -610,7 +614,13 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 text_entry["source_plan_id"] = str(shared_planned.plan.id)
                 passes.append(text_entry)
                 timing_pass, route_passes = None, [text_entry]
+                pending_identity = route.backend == "openrouter" and any(
+                    c.structured_timing for c in catalog.cloud_candidates() if c.model == route.model
+                    and c.backend == route.backend) and any(
+                    d.get("response_headers", {}).get("x-generation-id") and d["route"] == route.id
+                    and 200 <= d.get("http_status", 0) < 300 for _, d, _ in cloud_budget.requests)
                 if (request.timing == "word" and worker_status is Processing.SUCCEEDED
+                        and not pending_identity
                         and not any(r["record"] == "truncation" for r in rows)
                         and any(r["record"] == "segment" and r["native"]["text"] and not r["native"].get("words")
                                 for r in rows)):
@@ -681,6 +691,43 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 passes.append(entry)
             if primary is None:
                 primary = (planned, segmentation, projection, projection_ref, inference_ref, status)
+            if inference_ref and route.backend != "local" and inference_ref == result.evidence:
+                cloud_outputs.append((entry, result, context, segmentation, projection, text_pass if text_entry else None,
+                                      language_pass, timing_pass if text_entry else None))
+        _reconcile_safely(writer, cloud_budget, lookup_transport)
+        reconciled = True
+        for entry, result, context, segments, prior_projection, text_ref, language_ref, timing_ref in cloud_outputs:
+            try:
+                enriched = enrich_result(result, context, lookup_transport)
+                if enriched.evidence == result.evidence:
+                    continue
+                inference = enriched.evidence
+                if enriched.rows != result.rows and text_ref:
+                    text_entry, text_ref = pass_record(writer, "transcribe", entry["route"], enriched.planned, segments,
+                        status=Status.from_dict(entry["status"]), inference=inference,
+                        consumed=(context.prepared.record,), chunk_routes=enriched.chunk_routes)
+                    updated = project(enriched.rows, enriched.planned.plan, segments.speech_map, job_id=attempt.job_id,
+                        references=(inference, enriched.planned.record, segments.record),
+                        language=request.languages[0] if request.languages else None)
+                    updated = select_layers(writer, updated, text_ref=text_ref, language_ref=language_ref,
+                        language_basis="identified" if language_ref else "supplier-hint" if request.languages else None)
+                    updated = replace(updated, header=replace(updated.header, options={**updated.header.options,
+                        **{key: prior_projection.header.options[key] for key in
+                           ("route", "source_plan_id", "chunk_routes") if key in prior_projection.header.options}}))
+                    updated_ref = published(writer.add_projection(updated.header, updated.records), "projection")
+                    entry.update(text_entry)
+                    entry.update(projection=updated_ref.to_dict(),
+                                 projection_id=str(updated.header.id))
+                    entry["references"].extend((text_ref.to_dict(), updated_ref.to_dict()))
+                else:
+                    updated, updated_ref = prior_projection, Reference.from_dict(entry["projection"])
+                entry["inference"] = inference.to_dict()
+                entry["references"].append(inference.to_dict())
+                if primary and primary[2].header.id == prior_projection.header.id:
+                    primary = (enriched.planned, segments, updated, updated_ref, inference, primary[5])
+            except (Exception, KeyboardInterrupt) as exc:
+                _generation_error(writer, exc)
+                continue
         if primary:
             planned, segmentation, projection, projection_ref, inference_ref, status = primary
             processing, result_kind = job_outcome(passes, nonempty=any(p["status"]["result_kind"] == "nonempty"
@@ -704,13 +751,16 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     finally:
         if prepared:
             prepared.close()
+    if not reconciled:
+        _reconcile_safely(writer, cloud_budget, lookup_transport)
     status = replace(status, reference_integrity=ReferenceIntegrity.MISSING if writer.manifest.gaps else ReferenceIntegrity.INTACT)
     writer.manifest = replace(writer.manifest, status=status, fallbacks=tuple(fallbacks))
     outcome_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-outcome", PRODUCER,
-        policy.scope(), status, tuple(dict.fromkeys((*references, *((projection_ref,) if projection_ref else ()),
+        policy.scope(), status, tuple(dict.fromkeys((*references, *cloud_budget.references, *((projection_ref,) if projection_ref else ()),
                                         *((inference_ref,) if inference_ref else ())))),
         {"status": status.to_dict(), "problems": [p.to_dict() for p in problems],
          "estimated_cost_usd": float(cloud_budget.committed_usd),
+         **cost_report(cloud_budget),
          "reserved_unconfirmed_cost_usd": float(cloud_budget.unconfirmed_usd),
          "retry_wait_seconds": cloud_budget.retry_wait_seconds,
          "pacing_wait_seconds": cloud_budget.pacing_wait_seconds,
@@ -722,6 +772,21 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                   inference_ref=inference_ref, outcome_ref=outcome_ref)
     manifest = writer.finish()
     return AttemptOutcome(manifest.status, (Reference("manifest.json"),), tuple(problems))
+
+
+def _reconcile_safely(writer, budget, transport):
+    try:
+        reconcile(writer, budget, transport)
+    except (Exception, KeyboardInterrupt) as exc:
+        _generation_error(writer, exc)
+
+
+def _generation_error(writer, exc):
+    try:
+        record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-error", PRODUCER,
+            {}, Status(Processing.UNAVAILABLE), (), {"failure_type": type(exc).__name__}))
+    except (Exception, KeyboardInterrupt):
+        return
 
 
 def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason, *,
