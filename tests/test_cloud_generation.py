@@ -318,6 +318,7 @@ def test_zero_response_usage_requires_lookup_confirmation(context, charge):
 def test_usage_allowlists_metadata_and_retains_full_evidence(context, tmp_path):
     transport = Transport(lookup=lambda identifier: metadata(identifier, workspace_id="example-account",
         origin="https://www.example.com/private", external_user="example-user", http_referer="private-referrer",
+        latency={"workspace_id": "example-nested-account"},
         provider_responses=[{"status": 200, "provider_name": "Azure", "account_secret": "example-hidden"}]))
     result, directory = execute(context, transport)
     assert result.status.processing is Processing.SUCCEEDED
@@ -325,6 +326,7 @@ def test_usage_allowlists_metadata_and_retains_full_evidence(context, tmp_path):
     usage = (tmp_path / "exports/usage.json").read_text()
     assert "example-account" not in usage and "example-hidden" not in usage and "private-referrer" not in usage
     assert "workspace_id" not in usage and "origin" not in usage and "external_user" not in usage
+    assert "example-nested-account" not in usage
     lookup = next(r.data for r in records(directory) if r.kind == "cloud-generation-lookup")
     assert lookup["metadata"]["workspace_id"] == "example-account"
 

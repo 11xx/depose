@@ -241,8 +241,10 @@ attempt timestamps, elapsed time, retry waits and failure types. The original
 `cloud-request` evidence is immutable. `cloud-generation-request` and
 `cloud-generation-inference` records connect reconciled observations to it.
 
-A job permits at most 64 lookup dispatches, three attempts per unique ID and
-fifteen seconds of scheduling time. Network operations have a timeout of at
+A phase with `U` retained unique generation IDs permits three attempts per ID,
+`min(512, max(64, 3 * U))` lookup dispatches, and
+`min(300, max(15, 4 * U))` seconds of scheduling time. These allowances scale
+with the request count and have process-independent upper bounds. Network operations have a timeout of at
 most two seconds, clipped to the remaining scheduling allowance; an operation
 already in progress can finish beyond that allowance. Responses are capped at
 256 KiB. Lookups are serialized across jobs in the process, with at least
@@ -291,6 +293,36 @@ cost is unconfirmed. Confirmed lookup charges replace their reservations only
 after dispatches have stopped, including a confirmed zero for a failed request.
 Estimates govern admission during transcription; reconciliation cannot
 retroactively make a refused retry executable.
+
+### Later reconciliation
+
+```sh
+ai-transcribe reconcile /srv/media/evidence \
+  --bundle-dir /srv/media/reconciled-evidence --json
+ai-transcribe /srv/media/reconciled-evidence --render-only \
+  --output-dir /srv/media/exports
+```
+
+`reconcile` reads a verified local bundle and looks up retained unresolved
+generation IDs. It makes metadata GET requests, without transcription,
+media acquisition, model loading or alignment. Each invocation has a fresh
+bounded lookup phase, so records unavailable during the original job can be
+retrieved later. Confirmed STT metadata with served identity is reused from
+the source evidence; requests without an ID remain unconfirmed.
+
+The output is a separate, self-contained bundle containing the source's
+artifacts verbatim and new reconciliation evidence. `--bundle-dir` must be
+outside the source bundle and empty; without it, a unique output is created
+under a sibling `reconciliations` directory. The original bundle, manifest,
+request records and projections are unchanged. The contribution records the
+source manifest digest and the previous cost outcome. Rendering the contribution
+uses its latest reconciled costs and identities, with the same metadata
+export allowlist. Use the returned bundle as the source of another reconciliation
+to retain confirmed metadata and query only the remaining unresolved IDs.
+
+The command leaves transcript timing unchanged. Ctrl-C stops the phase,
+records cancellation in the contribution and returns exit status 130; completed
+lookup evidence and the original transcript remain available.
 
 ## Job fallback and everyday reporting
 

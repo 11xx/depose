@@ -14,8 +14,10 @@ from .stage_tools import json_object, published, record
 
 PRODUCER = Producer("ai-transcribe.cloud-generation", "1")
 MAX_BYTES = 256 * 1024
-MAX_QUERIES = 64
+MAX_QUERIES = 512
 JOB_SECONDS = 15.0
+MAX_JOB_SECONDS = 300.0
+SECONDS_PER_ID = 4.0
 ATTEMPTS = 3
 INTERVAL = .25
 GENERATION_FIELDS = {"id", "api_type", "model", "provider_name", "total_cost", "latency",
@@ -35,13 +37,18 @@ def export_request(request):
             if key in generation}
         if isinstance(generation.get("metadata"), dict):
             metadata = generation["metadata"]
-            exported["metadata"] = {key: metadata[key] for key in GENERATION_FIELDS if key in metadata}
+            exported["metadata"] = _export_fields(metadata, GENERATION_FIELDS)
             if isinstance(metadata.get("provider_responses"), list):
                 exported["metadata"]["provider_responses"] = [
-                    {key: attempt[key] for key in ("id", "model_permaslug", "provider_name", "status", "latency")
-                     if key in attempt} for attempt in metadata["provider_responses"] if isinstance(attempt, dict)]
+                    _export_fields(attempt, ("id", "model_permaslug", "provider_name", "status", "latency"))
+                    for attempt in metadata["provider_responses"] if isinstance(attempt, dict)]
         result["generation"] = exported
     return result
+
+
+def _export_fields(value, fields):
+    return {key: value[key] for key in fields if key in value and
+            (value[key] is None or type(value[key]) in (str, int, float, bool))}
 
 
 class _BudgetExhausted(Exception):
@@ -67,10 +74,12 @@ def _cost(value):
 
 
 class GenerationLookup:
-    def __init__(self, writer, transport, *, sleep=None, clock=None):
+    def __init__(self, writer, transport, *, request_count=1, sleep=None, clock=None):
         self.writer, self.transport = writer, transport
         self.sleep, self.clock = sleep or time.sleep, clock or time.monotonic
-        self.deadline = self.clock() + JOB_SECONDS
+        self.job_seconds = min(MAX_JOB_SECONDS, max(JOB_SECONDS, request_count * SECONDS_PER_ID))
+        self.max_queries = min(MAX_QUERIES, max(64, request_count * ATTEMPTS))
+        self.deadline = self.clock() + self.job_seconds
         self.queries, self.cache, self.cancelled = 0, {}, False
 
     def get(self, generation_id):
@@ -96,7 +105,7 @@ class GenerationLookup:
                 try:
                     with _query_slot(self.deadline - self.clock()):
                         wait = max(delay, _next_query - self.clock(), 0.0)
-                        if self.queries >= MAX_QUERIES or self.clock() + wait >= self.deadline:
+                        if self.queries >= self.max_queries or self.clock() + wait >= self.deadline:
                             state = "lookup-budget-exhausted"
                             break
                         if wait:
@@ -166,8 +175,8 @@ class GenerationLookup:
                 "first_observed_available_at_utc": attempts[-1].get("observed_at_utc") if metadata else None,
                 "metadata": metadata}
         ref = record(self.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-lookup",
-            PRODUCER, {"max_attempts": ATTEMPTS, "job_seconds": JOB_SECONDS,
-                       "max_queries": MAX_QUERIES, "min_interval_seconds": INTERVAL},
+            PRODUCER, {"max_attempts": ATTEMPTS, "job_seconds": self.job_seconds,
+                       "max_queries": self.max_queries, "min_interval_seconds": INTERVAL},
             Status(Processing.CANCELLED if self.cancelled else Processing.SUCCEEDED if metadata else Processing.UNAVAILABLE), tuple(refs), data))
         self.cache[generation_id] = data, ref
         if self.cancelled:
@@ -175,16 +184,23 @@ class GenerationLookup:
         return data, ref
 
 
-def reconcile(writer, budget, transport):
+def reconcile(writer, budget, transport, *, cached=None):
     """Finalize spend only after transcription dispatches have stopped."""
     try:
-        _reconcile_requests(writer, budget, transport)
+        for index, data, _ in budget.requests:
+            if (data["route"].startswith("openrouter:") and budget.reported_costs[index] == 0
+                    and data.get("cost_source") != "generation-total-cost"):
+                budget.reported_costs[index] = None
+        _reconcile_requests(writer, budget, transport, cached=cached)
     finally:
         _update_budget(budget)
 
 
-def _reconcile_requests(writer, budget, transport):
-    lookup = GenerationLookup(writer, transport)
+def _reconcile_requests(writer, budget, transport, *, cached=None):
+    ids = {d.get("response_headers", {}).get("x-generation-id") for _, d, _ in budget.requests
+           if d["route"].startswith("openrouter:")}
+    lookup = GenerationLookup(writer, transport, request_count=len(ids - {None, ""}))
+    lookup.cache.update(cached or {})
     seen = set()
     for index, original, request_ref in budget.requests:
         data = dict(original)
@@ -193,15 +209,16 @@ def _reconcile_requests(writer, budget, transport):
                 and data.get("cost_source") != "generation-total-cost"):
             actual = None
             budget.reported_costs[index] = None
-        source = "response-usage" if actual is not None else "estimate"
+        source = data.get("cost_source", "response-usage") if actual is not None else "estimate"
         refs = [request_ref]
         if data["route"].startswith("openrouter:"):
             generation_id = data.get("response_headers", {}).get("x-generation-id")
             if generation_id:
+                was_cached = generation_id in lookup.cache
                 evidence, ref = lookup.get(generation_id)
                 refs.append(ref)
                 data["generation"] = {**{k: v for k, v in evidence.items() if k != "metadata"},
-                                      "lookup": ref.to_dict(), "cached": generation_id in seen}
+                                      "lookup": ref.to_dict(), "cached": was_cached}
                 metadata = evidence["metadata"]
                 if metadata:
                     for field, key in (("reported_model", "model"), ("reported_provider", "provider_name")):

@@ -203,7 +203,7 @@ def _route_report(records):
         requests.extend({**r, "route": route} for r in data.get("requests", ()))
     reconciled = {r.data.get("attempt_id"): r.data for r in records if r.kind == "cloud-generation-request"}
     requests = [reconciled.get(r.get("attempt_id"), r) for r in requests]
-    outcome = next((r for r in records if r.kind == "provider-outcome"), None)
+    outcome = _cost_outcome(records)
     for fallback in outcome.fallbacks if outcome else ():
         if fallback.from_route not in tried:
             position = tried.index(fallback.to_route) if fallback.to_route in tried else len(tried)
@@ -294,12 +294,15 @@ def render(bundle, directory):
         outputs.extend((output, descriptor_path(output)))
     info = summary.data["acquisition"]["info_json"]
     metadata = json.loads(_artifact_bytes(bundle, manifest, info["file"])) if info else summary.data["source"]
-    outcome = next(r for r in records if r.kind == "provider-outcome")
+    outcome = _cost_outcome(records)
     primary_pass = next(p for p in passes if p["projection_id"] == primary)
     inference = next((r for r in records if primary_pass["inference"]
                       and f"records/{r.id}.json" == primary_pass["inference"]["path"]), None)
-    suppliers = (inference.data.get("route_suppliers") or route_suppliers(inference.data.get("requests", ()),
-                 primary_pass.get("chunk_routes", {}).values() or (primary_pass["route"],))) if inference else []
+    report = _route_report(records)
+    suppliers = report["route_suppliers"]
+    if not suppliers and inference:
+        suppliers = inference.data.get("route_suppliers") or route_suppliers(inference.data.get("requests", ()),
+            primary_pass.get("chunk_routes", {}).values() or (primary_pass["route"],))
     backends = list(dict.fromkeys(s["backend"] for s in suppliers))
     backend = "mixed" if len(backends) > 1 else backends[0] if backends else None
     model = "mixed" if len(suppliers) > 1 else inference.data.get("model") if inference else None
@@ -313,8 +316,8 @@ def render(bundle, directory):
              "reserved_unconfirmed_cost_usd": outcome.data.get("reserved_unconfirmed_cost_usd", 0),
              **{key: outcome.data.get(key) for key in ("confirmed_cost_usd", "conservative_cost_usd",
                 "no_generation_created_unconfirmed_cost_usd", "no_generation_created_unconfirmed_count")},
-             "requests": _route_report(records)["requests"],
-             "route_report": _route_report(records),
+             "requests": report["requests"],
+             "route_report": report,
              "references": [{"path": f"records/{outcome.id}.json"}],
              "passes": [{"route": p["route"], "projection_id": p["projection_id"], "inference": p["inference"],
                          "status": p["status"]} for p in passes]}
@@ -375,7 +378,7 @@ def _cost(records, *, reused):
         actual = report["actual_cost_usd"]
         print(f"Recorded job cost: ${actual}" if actual is not None else "Recorded job cost: unavailable", file=sys.stderr)
     else:
-        outcome = next((r for r in records if r.kind == "provider-outcome"), None)
+        outcome = _cost_outcome(records)
         actual = report["actual_cost_usd"]
         estimate = outcome.data.get("estimated_cost_usd") if outcome else None
         if actual is not None:
@@ -387,6 +390,11 @@ def _cost(records, *, reused):
         if report["unbilled_error_count"]:
             detail += f"; {report['unbilled_error_count']} failed requests assumed unbilled; reservations retained"
     print(f"Task cost: {amount} ({detail})", file=sys.stderr)
+
+
+def _cost_outcome(records):
+    return next((r for r in reversed(records) if r.kind == "cloud-cost-reconciliation"), None) or next(
+        (r for r in records if r.kind == "provider-outcome"), None)
 
 
 def _transcript_directories(output_dir):

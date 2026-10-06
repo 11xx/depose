@@ -17,7 +17,7 @@ from .provider_cli import Parser, _interrupt
 
 def _parse_args(argv):
     parser = Parser(prog="ai-transcribe", description="Transcribe a URL or local media into retained evidence and readable exports.",
-        epilog="Commands: provide, enrich, jobs status, provider list, convert, local, models.")
+        epilog="Commands: provide, enrich, reconcile, jobs status, provider list, convert, local, models.")
     parser.add_argument("source", nargs="?", help="yt-dlp URL, local media, or local .info.json")
     parser.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto",
                         help="auto follows routing settings; an explicit backend restricts selection")
@@ -57,6 +57,9 @@ def _parse_args(argv):
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "reconcile":
+        from .generation_reconcile import main as reconcile_main
+        return reconcile_main(argv[1:])
     if argv and argv[0] == "settings":
         from .provider_cli import settings_view
         return settings_view(argv[1:])
