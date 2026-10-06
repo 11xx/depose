@@ -11,7 +11,7 @@ from ai_transcribe.passes import pass_record
 from ai_transcribe.local.assets import LocalError
 from ai_transcribe.region_pass import classify_regions
 from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter
+from ai_transcribe.regions import RegionSegmenter, _frame_track, _skip_runs
 from ai_transcribe.segment import plan_chunks, segment_audio
 
 from local_scores import interval_audit, score
@@ -57,6 +57,29 @@ def detector_tail_seconds(detected, reference):
     return (reference.samples - cursor) / reference.sample_rate
 
 
+def untrusted_frame_floor_samples(detected, reference, policy):
+    evidence = detected.speech_map.options.get("vocal_evidence") if detected is not None else None
+    if not evidence or evidence.get("schema") != "phonotope-vocal-track/1":
+        return None
+    track = _frame_track(detected, reference, policy, veto=False)
+    zero = [{**cell, "score": 0 if cell["score"] is not None else None} for cell in track]
+    skipped = _skip_runs(zero, policy, reference.sample_rate)
+    return reference.samples - sum(span["end"] - span["start"] for span in skipped)
+
+
+def control_core_metrics(detected, reference, policy, selected_samples):
+    floor = untrusted_frame_floor_samples(detected, reference, policy)
+    tail = detector_tail_seconds(detected, reference)
+    allowance = (2 * round(policy.padding_seconds * reference.sample_rate)
+                 + round(tail * reference.sample_rate)) if tail is not None else None
+    limit = floor + allowance if floor is not None and allowance is not None else None
+    return {"untrusted_frame_floor_seconds": floor / reference.sample_rate if floor is not None else None,
+            "false_positive_excess_seconds": max(0, selected_samples - floor) / reference.sample_rate
+                if floor is not None else None,
+            "control_core_limit_seconds": limit / reference.sample_rate if limit is not None else None,
+            "control_core_passes": selected_samples <= limit if limit is not None else None}
+
+
 def region_attempt(clip, variant, assets, reference, plan, segmentation, regions, directory, settings, preparation, *,
                    paths, launcher, sampler_factory, writer, runner):
     from local_benchmark import asset_key, resolve_assets, run_attempt, skipped_report, SCHEMA
@@ -73,7 +96,8 @@ def region_attempt(clip, variant, assets, reference, plan, segmentation, regions
         report["regions"] = {"policy": policy.to_dict(), "pass": regions.entry if regions else None,
                              "status": "unavailable", "reason": reason, "would_skip": None, "skipped": None,
                              "selected_core_seconds": None, "uncovered_detector_tail_seconds": None,
-                             "control_core_limit_seconds": None}
+                             **{key: None for key in ("untrusted_frame_floor_seconds", "false_positive_excess_seconds",
+                                                     "control_core_limit_seconds", "control_core_passes")}}
     else:
         would_skip = skipped_intervals(selected(reference, writer, regions, replace(policy, mode="gate")), reference) if available else None
         source_plan = plan
@@ -114,9 +138,13 @@ def region_attempt(clip, variant, assets, reference, plan, segmentation, regions
         core_samples = sum(round(r.end * reference.sample_rate) - round(r.start * reference.sample_rate)
                            for r in segmentation.speech_map.regions if r.selection is Selection.SELECTED)
         tail = detector_tail_seconds(regions.detected if regions else None, reference)
+        control = score(clip, [])["controls"]["inserted_characters"] is not None
+        metrics = (control_core_metrics(regions.detected if available else None, reference, policy, core_samples)
+                   if control else {key: None for key in ("untrusted_frame_floor_seconds", "false_positive_excess_seconds",
+                                                         "control_core_limit_seconds", "control_core_passes")})
         report["regions"].update(selected_core_seconds=core_samples / reference.sample_rate,
                                  uncovered_detector_tail_seconds=tail,
-                                 control_core_limit_seconds=2 * policy.padding_seconds + tail if tail is not None else None)
+                                 **metrics)
     report["region_metrics"] = region_metrics(report)
     (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     return report
@@ -133,7 +161,8 @@ def region_metrics(report, auditor=None):
     whisper = interval_audit(auditor["words"], hypothetical, language, word_timing=True) if auditor and hypothetical is not None else None
     return {"asr_seconds_dispatched": report["asr_seconds_dispatched"],
             **{key: regions.get(key) for key in ("selected_core_seconds", "uncovered_detector_tail_seconds",
-                                               "control_core_limit_seconds")},
+                "untrusted_frame_floor_seconds", "false_positive_excess_seconds",
+                "control_core_limit_seconds", "control_core_passes")},
             "control_inserted_characters": report["scores"]["controls"]["inserted_characters"] if report["status"] != "skipped" else None,
             "control_loops": report["scores"]["controls"]["repetition_loops"] if report["status"] != "skipped" else None,
             "subtitle_audit": subtitle, "would_skip_subtitle_audit": would_subtitle,

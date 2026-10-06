@@ -486,9 +486,9 @@ length. Encoder frames do not constrain
 autoregressive output length; unusual byte-fallback text or repeated output
 can still exhaust a finite bound.
 
-Token and character counts are different: a short residual window's repeated
-phrase is usually limited to a few hundred characters, but a 35-second window
-can contain more. The duration bound is not a hard character limit.
+The duration bound limits the generation cost of a loop; the repetition flag
+makes it visible. Token and character counts are different, so the bound is not
+a hard character limit.
 
 Every Cohere hypothesis is checked for contiguous repetition after generation.
 A typed `repetition-loop` observation records the normalized phrase, unit,
@@ -498,6 +498,7 @@ CJK characters. Word starts index normalized words; character starts index the
 case-folded hypothesis. Repetition adds an attributed review flag, including
 after alignment, while retaining the full hypothesis and its text. It does not
 trim text, stop generation or change an EOS-complete window's outcome.
+Repetitive lyrics and chants remain supplied content.
 
 Every hypothesis retains the full generated sequence, generated-token count
 excluding the prompt but including EOS, the bound, `limit_reached`,

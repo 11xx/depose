@@ -268,7 +268,7 @@ ineligible for qualification totals.
 ### Measurements and retained output
 
 Each `<recording-id>/run-NNN/` contains `request.json`, raw `worker.jsonl` and
-`report.json` (`ai-transcribe-local-benchmark/3`). The report retains annotations,
+`report.json` (`ai-transcribe-local-benchmark/4`). The report retains annotations,
 owned asset identities, observed engine versions/device/compute, effective
 options, lifted words, scores, terminal status and timing. Missing, interrupted
 or partial terminal output cannot qualify as a complete run. The recording's
@@ -431,12 +431,20 @@ Whisper arms accept INT8; the CUDA matrix accepts FP16 and INT8_FLOAT16.
 Each report and `summary.md` includes:
 
 - Selected core seconds from selected map intervals, counted once on the
-  prepared reference clock before chunk subdivision and input context. The
-  successful vocal detector's contiguous uncovered recording tail supplies
-  the allowance in `control_core_limit_seconds = 2 * padding_seconds +
-  uncovered_detector_tail_seconds`. Unavailable selections retain null
-  measurements. Recording rows show the tail and per-control limit;
-  stratum totals retain the number of available core measurements.
+  prepared reference clock before chunk subdivision and input context.
+  Pure non-vocal controls report `untrusted_frame_floor_seconds`: selection
+  with every trusted native vocal score zeroed while retaining untrusted cells,
+  minimum run duration, bridging, candidate-boundary padding and uncovered
+  samples. Trusted detector-classified vocal-presence vetoes are disabled for
+  this counterfactual so false alarms remain visible. The floor includes edge
+  padding and the uncovered tail; it is not the raw duration of uncertain cells.
+  `control_core_limit_seconds = untrusted_frame_floor_seconds +
+  2 * padding_seconds + uncovered_detector_tail_seconds` adds a separate
+  tolerance to that floor. `false_positive_excess_seconds` is selected time
+  minus the floor, clamped at zero. `control_core_passes` compares integer sample
+  counts against the limit. Missing native evidence retains null measurements,
+  rather than a zero floor or a pass. Recording rows show floor, excess, tail,
+  limit and result; stratum totals retain floor/excess sums and availability.
 - ASR seconds actually dispatched, from retained `chunk-start` sample bounds;
   this includes padding and counts only started windows. Retained cloud arms
   dispatch zero new ASR seconds. Alignment seconds are separate stage timings.
@@ -453,7 +461,7 @@ Each report and `summary.md` includes:
   and an ungated large-v3 word audit over those runs. Null/non-word timing cannot
   supply the Whisper audit. Missing or failed auditors remain unavailable.
 
-`summary.json` (`ai-transcribe-local-benchmark-summary/2`) retains language
+`summary.json` (`ai-transcribe-local-benchmark-summary/3`) retains language
 accuracy totals and region metrics per stratum
 (language × each category tag, or `untagged`). The Markdown summary presents
 both recording and stratum rows. Policy options are part of group identity.
@@ -464,11 +472,14 @@ policy evaluation and accuracy totals; they do not claim completed recognition.
 
 These measurements supply controls and subtitle/Whisper audits for gate
 qualification. On pure non-vocal controls, gate acceptance requires ASR
-selected core time of at most `2 * padding_seconds` plus any uncovered detector
-tail per control, and at least 95% fewer inserted characters versus ungated
-transcription. At 1 s padding, a fully evaluated control has 2 s of selected
-core and 4 s of dispatched input; a 20 ms uncovered detector tail gives
-2.02 s of core and 4.02 s of input. Input dispatch includes chunk context and
+selected core time of at most the untrusted-frame floor plus `2 * padding_seconds`
+and any uncovered detector tail per control, and at least 95% fewer inserted
+characters versus ungated transcription. At 1 s padding, a fully trusted,
+continuously non-vocal control has 2 s of floor and selected core, a 4 s control
+limit, and 4 s of dispatched input. A 20 ms uncovered detector tail gives a
+2.02 s floor, a 4.04 s limit and 4.02 s of input. Interior uncertainty can raise
+the floor further through minimum-run, bridging and padding rules.
+Input dispatch includes chunk context and
 is reported alongside for information. Gate acceptance also requires
 zero subtitle units in skipped runs and review of the Whisper findings.
 Public vocal stems must independently show at
@@ -477,3 +488,20 @@ creator display evidence, not verbatim transcripts; their coverage must be
 checked before interpreting zero findings. Thresholds are starting values,
 not calibration guarantees. The operator annotation remains separate evidence;
 Whisper recall must be qualified before changing its default observe policy.
+
+Retained control rows can be recomputed without acquisition, detection or ASR:
+
+```bash
+uv run python war/control_audit.py /srv/bench/runs/example \
+  --output /srv/bench/runs/example-control-audit.json
+```
+
+The reader accepts benchmark reports `/3` and `/4`, verifies each retained media
+bundle, follows the region pass and executable plan to their selection maps,
+and uses the digest-bound native vocal evidence for the floor. The separate
+`ai-transcribe-control-audit/1` report records input hashes, selection metrics,
+insertion reduction against the matching off arm and criterion outcomes.
+It preserves the original worker status and qualification eligibility;
+diagnostic control passes do not certify failed workers or other gate audits.
+Unavailable evidence stays explicit. The output path must not exist and source
+reports are never overwritten.
