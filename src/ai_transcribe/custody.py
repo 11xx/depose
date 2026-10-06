@@ -522,22 +522,29 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
                         data["prepared_audio"] = reference.to_dict()
                     except Exception as exc:
                         data["prepared_audio_reason"] = str(exc)
-            if keep_pcm:
-                preparation = next((r for r in records if r.kind == "preparation"), None)
-                if preparation is None:
-                    raise invalid("reference_pcm", "PCM retention requires recorded preparation")
-                pcm = reference_audio(directory, manifest, records, preparation, work,
-                    source_path=path or source_path, custody=config, runner=runner,
-                    custody_evidence=custody_locations(manifest.job_id, store))
-                reference = import_file(writer, pcm, ByteObservation.from_dict(preparation.data["output"]),
-                                        extension="wav", role="reference-pcm")
-                keep_refs.append(reference)
-                data["pcm"] = reference.to_dict()
         except Exception as exc:
             failure = invalid("custody", "Deposit failed: " + str(exc) + "; recovery directory remains at " + str(work)).problem
             data = {"disposition": "not-kept", "identity": acquisition.data["observation"]["content"],
                     "reason": str(exc), "hold_state": "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited",
                     "recovery_source": str(path) if path else None, "recovery_directory": str(work)}
+        if keep_pcm:
+            if failure:
+                data["pcm_retention"] = {"status": "not-attempted", "reason": "Source custody failed"}
+            else:
+                try:
+                    preparation = next((r for r in records if r.kind == "preparation"), None)
+                    if preparation is None:
+                        raise invalid("reference_pcm", "PCM retention requires recorded preparation")
+                    pcm = reference_audio(directory, manifest, records, preparation, work,
+                        source_path=path or source_path, custody=config, runner=runner,
+                        custody_evidence=custody_locations(manifest.job_id, store))
+                    reference = import_file(writer, pcm, ByteObservation.from_dict(preparation.data["output"]),
+                                            extension="wav", role="reference-pcm")
+                    keep_refs.append(reference)
+                    data["pcm"] = reference.to_dict()
+                    data["pcm_retention"] = {"status": "retained"}
+                except Exception as exc:
+                    data["pcm_retention"] = {"status": "failed", "reason": str(exc)}
         if read_bytes(directory / "manifest.json") != body:
             raise invalid("source", "Source manifest changed during custody evidence publication")
         data["acquisition_id"] = str(acquisition.id)
@@ -578,6 +585,9 @@ def report_custody(records):
             print("Hold state: indeterminate; the deposit may have committed", file=sys.stderr)
         if custody.get("recovery_source"):
             print("Recovery source: " + custody["recovery_source"], file=sys.stderr)
+        pcm = custody.get("pcm_retention", {})
+        if pcm.get("status") == "failed":
+            print("Reference PCM: failed: " + pcm["reason"], file=sys.stderr)
         if custody.get("shared_bytes"):
             print(f"Shared source bytes: {custody['shared_bytes']} ({custody['holding']['shared_with']})", file=sys.stderr)
 

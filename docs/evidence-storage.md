@@ -214,7 +214,12 @@ Everyday reuse excludes custody settings, source retention and PCM retention
 from the transcription signature. Changing these choices reuses the original
 job without another transcription request. Explicit keep choices perform only
 custody work and register its evidence. Source retention falls back locally in
-an attachment; PCM retention preserves the reference PCM independently. Derived
+an attachment; PCM retention preserves the reference PCM independently.
+`pcm_retention` records `retained`, `failed` with a reason, or `not-attempted`
+when source custody failed. A PCM refusal leaves the source disposition,
+hold state, receipt, verification and retained-source references intact. The
+custody operation succeeds when its source was held or retained; the CLI reports
+PCM refusal separately. Derived
 prepared audio is retained when its recorded bytes can be reproduced; a refused
 reproduction records its reason. Historical signatures with retention fields
 remain recognizable. A changed source digest or inference choice still requires

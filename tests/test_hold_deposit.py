@@ -576,3 +576,38 @@ def test_staging_cleanup_failure_releases_the_replay_lock(context, tmp_path, mon
     assert second.status.processing is Processing.SUCCEEDED
     assert second.data["source_custody"]["disposition"] == "held"
     assert len(cli.receipts) == 1
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_pcm_encoder_refusal_preserves_completed_source_custody(context, tmp_path, held, capsys):
+    from ai_transcribe.custody import report_custody
+    assert transcribe(context, tools=FakeTools(codec="aac", duration=1)).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    tools = FakeTools(codec="aac", duration=1)
+    def drift(argv):
+        result = tools(argv)
+        if argv[0] == "ffmpeg" and "libopus" in argv:
+            Path(argv[-1]).write_bytes(b"different encoder bytes")
+        return result
+    result = deposit_bundle(context[0].bundle_dir, custody=cli.config if held else {},
+        custodian_runner=cli, store=context[2], only_hold=False, keep_pcm=True, runner=drift)
+    assert result.status.processing is Processing.SUCCEEDED and not result.problems
+    data = result.data["source_custody"]
+    assert data["disposition"] == ("held" if held else "retained-locally")
+    assert data["hold_state"] == ("verified" if held else "not-deposited")
+    assert data["pcm_retention"]["status"] == "failed"
+    assert "Prepared media differs" in data["pcm_retention"]["reason"]
+    directory = Path(result.data["bundle_dir"])
+    _, records = _records(directory)
+    record = records[0]
+    assert record.status.processing is Processing.SUCCEEDED
+    if held:
+        assert data["receipt"]["schema"] == "mediahold.receipt/1"
+        assert data["verification"]["schema"] == "mediahold.verify/1"
+        assert (cli.root / data["holding"]["locator"]).read_bytes() == Path(context[0].source).read_bytes()
+    else:
+        assert data["source"]["path"] in {r.path for r in record.references}
+        assert read_bytes(directory / data["source"]["path"]) == Path(context[0].source).read_bytes()
+    assert verify_bundle(directory) == ()
+    report_custody(records)
+    assert "Reference PCM: failed:" in capsys.readouterr().err
