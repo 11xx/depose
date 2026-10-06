@@ -1,0 +1,364 @@
+import json
+import sys
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from ai_transcribe.cloud import HTTPResponse
+from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.provider import ProviderPolicy
+from test_local_benchmark import manifest, no_gpu_sampler
+from test_media_stages import FakeTools
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "war"))
+import cloud_benchmark as cloud
+import local_benchmark as bench
+from local_corpus import load_corpus
+
+
+def config(route="openai:gpt-transcribe", *, repeats=1, passes=()):
+    return {"profile": "cpu", "repeats": repeats,
+            "arms": [{"id": "cloud", "route": route, "passes": list(passes)}]}
+
+
+def corpus(tmp_path, *, duration=61.25):
+    path, clip = manifest(tmp_path)
+    clip["duration"] = duration
+    clip["reference_segments"] = [{"start": 0, "end": duration, "text": "Example"}]
+    manifest(tmp_path, [clip])
+    return load_corpus(path, repository=tmp_path / "repository")
+
+
+def run(tmp_path, settings=None, transport=None, **options):
+    recordings = options.pop("corpus", None) or corpus(tmp_path)
+    return bench.run_matrix(recordings, settings or config(), tmp_path / "results", budget_usd=.1,
+        runner=FakeTools(duration=61.25), sampler_factory=no_gpu_sampler,
+        http_transport=transport or (lambda r: HTTPResponse(200, b'{"text":"Example","usage":{"cost":0.001}}')),
+        **options)
+
+
+@pytest.mark.parametrize("route", ["openai:gpt-transcribe", "openrouter:microsoft/mai-transcribe-2"])
+def test_cloud_uses_production_payload_adapter_and_retained_projection(tmp_path, route):
+    calls = []
+
+    def transport(request):
+        calls.append(request)
+        if route.startswith("openrouter:"):
+            assert json.loads(request.body)["model"] == route.split(":", 1)[1]
+        else:
+            assert b'name="model"\r\n\r\ngpt-transcribe' in request.body
+        return HTTPResponse(200, b'{"text":"Example","model":"example-model","provider":"example-provider","usage":{"cost":0.001}}')
+
+    report, = run(tmp_path, config(route), transport)
+    assert len(calls) == 1
+    assert report["status"] == "complete" and report["qualification_eligible"]
+    assert report["scores"]["wer"]["rate"] == 0
+    observation, = report["cloud"]["requests"]
+    assert observation["reported_model"] == "example-model"
+    assert observation["reported_provider"] == "example-provider"
+    assert observation["timing_structure"] == "none"
+    assert observation["wall_seconds"] >= 0
+    assert report["cloud"]["provider_reported_cost_usd"] == .001
+    assert report["cloud"]["reported_usd_per_audio_minute"] == pytest.approx(.001 / 61.25 * 60)
+    assert report["asr_seconds_dispatched"] == 61.25
+    ledger, = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    assert ledger["recording_id"] == "synthetic" and ledger["run_id"]
+    assert ledger["estimate_usd"] > 0 and ledger["audio_seconds"] == 61.25
+    assert verify_bundle(tmp_path / "results/synthetic/media") == ()
+    summary = json.loads((tmp_path / "results/summary.json").read_text())["cloud"][0]
+    assert summary["model"] == route
+    assert summary["wer"]["rate"] == 0
+    assert summary["provider_reported_cost_usd"] == .001 and summary["http_failures"] == 0
+    assert "Cloud observations" in (tmp_path / "results/summary.md").read_text()
+
+
+def test_budget_required_and_preflight_refusal_dispatches_nothing(tmp_path):
+    recordings = corpus(tmp_path)
+    for ceiling in (None, .00001, float("nan"), -1, 4.01):
+        with pytest.raises(ValueError):
+            bench.run_matrix(recordings, config(), tmp_path / f"results-{ceiling}", budget_usd=ceiling,
+                runner=FakeTools(duration=61.25), sampler_factory=no_gpu_sampler,
+                http_transport=lambda r: pytest.fail("paid dispatch"))
+
+
+def test_existing_spend_is_charged_and_unknown_cost_is_reserved(tmp_path):
+    run(tmp_path, transport=lambda r: HTTPResponse(200, b'{"text":"Example"}'))
+    total = cloud.ledger_total(tmp_path / "spend.jsonl")
+    assert total == Decimal(str(json.loads((tmp_path / "spend.jsonl").read_text())["estimate_usd"]))
+    with pytest.raises(ValueError, match="ledger exceeds"):
+        bench.run_matrix(corpus(tmp_path), config(), tmp_path / "results-next", budget_usd=float(total) * 1.5,
+            runner=FakeTools(duration=61.25), sampler_factory=no_gpu_sampler,
+            http_transport=lambda r: pytest.fail("paid dispatch"))
+
+
+def test_reported_overrun_stops_remaining_arms_and_is_persisted(tmp_path):
+    calls = []
+
+    def transport(request):
+        calls.append(request)
+        return HTTPResponse(200, b'{"text":"Example","cost":0.1}')
+
+    reports = run(tmp_path, config(repeats=2), transport)
+    assert len(calls) == 1
+    assert reports[0]["status"] == "complete"
+    assert reports[1]["status"] == "skipped" and "budget exhausted" in reports[1]["error"]
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".1")
+
+
+def test_chunk_overrun_stops_before_next_request(tmp_path):
+    recordings = corpus(tmp_path, duration=121.25)
+    calls = []
+
+    def transport(request):
+        calls.append(request)
+        return HTTPResponse(200, b'{"text":"Example","cost":0.1}')
+
+    report, = bench.run_matrix(recordings, config(), tmp_path / "results", budget_usd=.1,
+        runner=FakeTools(duration=121.25), sampler_factory=no_gpu_sampler, http_transport=transport)
+    assert len(calls) == 1 and report["status"] == "failed"
+    assert len(report["cloud"]["requests"]) == 1
+    assert any(p["code"] == "cost-ceiling-exceeded" for p in report["error"])
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_failures_keep_http_history_retry_after_and_cost(tmp_path, status):
+    response = SimpleNamespace(status=status, body=b'{"cost":0.0001}', truncated=False, interrupted=False,
+                               headers={"Retry-After": "7"})
+    report, = run(tmp_path, transport=lambda r: response)
+    assert report["status"] == "failed"
+    assert report["cloud"]["http_status_history"] == [{"status": status, "retry_after": "7"}]
+    assert report["cloud"]["failures"] == 1
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".0001")
+
+
+def test_indeterminate_transport_is_charged_conservatively(tmp_path):
+    def timeout(request):
+        raise httpx.ReadTimeout("example timeout")
+
+    report, = run(tmp_path, transport=timeout)
+    assert report["status"] == "failed"
+    assert report["cloud"]["requests"][0]["error"] == "ReadTimeout"
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") > 0
+
+
+def test_preview_shows_cost_and_ledger_without_transport_or_assets(tmp_path, monkeypatch, capsys):
+    corpus(tmp_path)
+    path = tmp_path / "config.toml"
+    path.write_text('[settings]\nrepeats=1\n[[settings.arms]]\nid="cloud"\nroute="openai:gpt-transcribe"\n')
+    monkeypatch.setattr(cloud, "HTTPTransport", lambda: pytest.fail("transport constructed in preview"))
+    monkeypatch.setattr(bench, "verify_model", lambda *a, **kw: pytest.fail("asset verified in preview"))
+    assert bench.main(["--manifest", str(tmp_path / "corpus.json"), "--output", str(tmp_path / "results"),
+                       "--config", str(path)]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["cloud"]["estimates"][0]["estimate_usd"] > 0
+    assert preview["cloud"]["ledger_total_usd"] == 0
+    assert not (tmp_path / "results").exists() and not (tmp_path / "spend.jsonl").exists()
+
+
+def test_unverifiable_duration_price_refuses_even_in_preview():
+    with pytest.raises(ValueError, match="price unavailable"):
+        cloud.estimates(bench.variants(config("openai:gpt-4o-transcribe-diarize")),
+                        [{"slice": {"start": 0, "end": 60}}])
+
+
+@pytest.mark.parametrize("body", [b'[]', b'{"segments":"invalid"}', b'{"words":42}', b'not json'])
+def test_malformed_response_is_retained_in_spend_ledger(tmp_path, body):
+    report, = run(tmp_path, transport=lambda r: HTTPResponse(200, body))
+    assert report["status"] == "failed"
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") > 0
+
+
+def test_corrupt_ledger_refuses_before_dispatch(tmp_path):
+    (tmp_path / "spend.jsonl").write_text('{"schema":"unknown"}\n')
+    with pytest.raises(ValueError, match="ledger schema"):
+        run(tmp_path, transport=lambda r: pytest.fail("paid dispatch"))
+
+
+def test_entire_corpus_is_prepared_before_any_dispatch(tmp_path):
+    recordings = corpus(tmp_path)
+    recordings["recordings"].append({**recordings["recordings"][0], "id": "second", "duration": 62.25})
+    with pytest.raises(ValueError, match="duration disagrees"):
+        run(tmp_path, corpus=recordings, transport=lambda r: pytest.fail("paid dispatch"))
+
+
+def test_cloud_defaults_bound_all_shared_preparation_and_scoring(tmp_path):
+    recordings = corpus(tmp_path, duration=700)
+    recordings["recordings"][0]["reference_segments"] = [{"start": 0, "end": 300, "text": "Example"},
+                                                          {"start": 300, "end": 700, "text": "outside"}]
+    reports = bench.run_matrix(recordings, config(), tmp_path / "results", budget_usd=.1,
+        runner=FakeTools(duration=700), sampler_factory=no_gpu_sampler,
+        http_transport=lambda r: HTTPResponse(200, b'{"text":"Example"}'))
+    report, = reports
+    assert report["recording"]["duration"] == 300
+    assert report["recording"]["reference_segments"] == [{"start": 0, "end": 300, "text": "Example"}]
+    assert report["cloud"]["planned_audio_seconds"] == 308
+    assert len(report["cloud"]["requests"]) == 5
+
+
+def test_cloud_named_slice_keeps_shifted_source_clock_and_word_scores(tmp_path):
+    recordings = corpus(tmp_path)
+    clip = recordings["recordings"][0]
+    clip.update(source_start=2, reference_segments=[{"start": 12, "end": 13, "text": "Example"}],
+                word_boundaries=[{"start": 12, "end": 13, "words": [{"start": 12.25, "end": 12.75, "text": "Example"}]}])
+    settings = config("openai:whisper-1")
+    settings["slices"] = {"synthetic": {"windows": [{"id": "middle", "start": 10, "end": 20}]}}
+    tools = FakeTools(duration=61.25)
+    tools.decode_offset = 2
+    report, = bench.run_matrix(recordings, settings, tmp_path / "results", budget_usd=.1,
+        runner=tools, sampler_factory=no_gpu_sampler, http_transport=lambda r: HTTPResponse(200,
+            b'{"text":"Example","words":[{"word":"Example","start":0.25,"end":0.75}]}'))
+    assert report["clock"]["offset"] == 12
+    assert report["words"][0]["start"] == 12.25
+    assert report["scores"]["wer"]["rate"] == 0
+    assert report["scores"]["timestamps"]["p95_seconds"] == 0
+    assert report["cloud"]["requests"][0]["timing_structure"] == "word"
+
+
+@pytest.mark.parametrize("provider,status", [("example", "accepted"), ("substitute", "degraded")])
+def test_openrouter_carried_timing_uses_production_qualification(tmp_path, monkeypatch, provider, status):
+    from ai_transcribe import catalog
+    from ai_transcribe.catalog.presets import StructuredTimingQualification
+
+    original = cloud.candidate("openrouter:microsoft/mai-transcribe-2")
+    row = replace(original, structured_timing=StructuredTimingQualification(
+        requested_model=original.model,
+        requested_provider="example", reported_provider="example", reported_model="example-model",
+        response_format="verbose_json", granularities=("segment", "word"),
+        observed_on="2026-10-05", fixture="tests/fixtures/example.json", fixture_sha256="a" * 64))
+    candidates = catalog.cloud_candidates()
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: [row if c == original else c for c in candidates])
+    raw = {"text": "Example", "provider": provider, "model": "example-model",
+        "words": [{"word": "Example", "start": .25, "end": .75}],
+        "segments": [{"text": "Example", "start": 0, "end": 61.25}]}
+    report, = run(tmp_path, config(f"openrouter:{row.model}"),
+                  transport=lambda r: HTTPResponse(200, json.dumps(raw).encode()))
+    result, = report["cloud"]["requests"]
+    assert result["timing_structure"] == "word" and result["timing_observation"]["status"] == status
+    assert result["timing_observation"]["basis"] == ("native-cloud-word" if status == "accepted" else "chunk-only")
+    assert report["scores"]["timestamps"]["matched_units"] == (1 if status == "accepted" else 0)
+
+
+@pytest.mark.parametrize("overrun", [False, True])
+def test_each_retry_obeys_shared_spend_guard(tmp_path, monkeypatch, overrun):
+    original = cloud.OpenAIEngine
+
+    class RetryingEngine(original):
+        def __init__(self, transport):
+            def retry(request):
+                response = transport(request)
+                return transport(request) if response.status == 503 else response
+            super().__init__(retry)
+
+    monkeypatch.setattr(cloud, "OpenAIEngine", RetryingEngine)
+    calls = []
+
+    def transport(request):
+        calls.append(request)
+        if len(calls) == 1:
+            body = b'{"cost":0.1}' if overrun else b'{"cost":0.001}'
+            return SimpleNamespace(status=503, body=body, truncated=False, interrupted=False,
+                                   headers={"Retry-After": "0"})
+        return HTTPResponse(200, b'{"text":"Example","cost":0.002}')
+
+    report, = run(tmp_path, transport=transport)
+    assert len(calls) == (1 if overrun else 2)
+    assert report["status"] == ("failed" if overrun else "complete")
+    assert [r["status"] for r in report["cloud"]["http_status_history"]] == ([503] if overrun else [503, 200])
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".1" if overrun else ".003")
+
+
+def test_transport_upload_subdivision_stays_inside_reserved_cost(tmp_path, monkeypatch):
+    from ai_transcribe import catalog
+    from test_cloud import TransportTools
+
+    candidates = catalog.cloud_candidates()
+    model = "assemblyai/universal-3-5-pro"
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: [replace(c,
+        media_policy=replace(c.media_policy, max_chunk_bytes=70000)) if c.model == model else c for c in candidates])
+    recordings = corpus(tmp_path, duration=4)
+    calls = []
+
+    def transport(request):
+        calls.append(request)
+        return HTTPResponse(200, b'{"text":"Example","cost":0.00025}')
+
+    report, = bench.run_matrix(recordings, config(f"openrouter:{model}"), tmp_path / "results", budget_usd=.0005,
+        runner=TransportTools(duration=4), sampler_factory=no_gpu_sampler, http_transport=transport)
+    assert len(calls) == 2 and report["qualification_eligible"]
+    assert report["cloud"]["dispatched_audio_seconds"] == 4
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".0005")
+    assert verify_bundle(tmp_path / "results/synthetic/media") == ()
+
+
+def test_unencodable_cloud_arm_retains_failure_without_dispatch(tmp_path, monkeypatch):
+    from ai_transcribe import catalog
+    from test_cloud import TransportTools
+
+    candidates = catalog.cloud_candidates()
+    model = "assemblyai/universal-3-5-pro"
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: [replace(c,
+        media_policy=replace(c.media_policy, max_chunk_bytes=1)) if c.model == model else c for c in candidates])
+    recordings = corpus(tmp_path, duration=4)
+    report, = bench.run_matrix(recordings, config(f"openrouter:{model}"), tmp_path / "results", budget_usd=.1,
+        runner=TransportTools(duration=4), sampler_factory=no_gpu_sampler,
+        http_transport=lambda r: pytest.fail("unencodable audio dispatched"))
+    assert report["status"] == "failed" and not report["qualification_eligible"]
+    assert report["cloud"]["requests"] == []
+    assert not (tmp_path / "spend.jsonl").exists()
+    assert verify_bundle(tmp_path / "results/synthetic/media") == ()
+
+
+def test_persistent_ledger_cannot_overlap_result_artifacts(tmp_path):
+    with pytest.raises(ValueError, match="outside the fresh results"):
+        run(tmp_path, spend_ledger=tmp_path / "results/summary.json")
+    assert not (tmp_path / "results").exists()
+
+
+def test_cloud_region_reservation_matches_each_consumer_plan(tmp_path):
+    from ai_transcribe.local.assets import LocalPaths
+    from test_benchmark_regions import Adapter, low, vocal, registered
+
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    registered(paths, tmp_path)
+    settings = config()
+    settings["region_policies"] = ["off", "observe", "gate"]
+    reports = run(tmp_path, settings, paths=paths, region_adapter=Adapter([low(30), vocal(61.25)]))
+    clouds = [r for r in reports if r["variant"]["engine"] == "openai"]
+    assert len(clouds) == 3 and all(r["qualification_eligible"] for r in clouds)
+    assert clouds[0]["cloud"]["planned_audio_seconds"] == clouds[1]["cloud"]["planned_audio_seconds"] == 61.25
+    assert 0 < clouds[2]["cloud"]["planned_audio_seconds"] < 61.25
+    assert len({r["reference_sha256"] for r in clouds}) == 1
+    assert verify_bundle(tmp_path / "results/synthetic/media") == ()
+
+
+@pytest.mark.parametrize("failure", [None, "inference"])
+@pytest.mark.parametrize("native", [False, True])
+def test_cloud_plus_local_alignment_uses_existing_evidence_pass(tmp_path, monkeypatch, failure, native):
+    from test_cohere_route import install, engine_worker
+    from ai_transcribe.local.assets import LocalPaths
+
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    policy = ProviderPolicy(paths=paths, credentials={})
+    install(policy, tmp_path)
+    calls = []
+    recordings = corpus(tmp_path)
+    recordings["recordings"][0]["language"] = "pt-BR"
+    raw = {"text": " Example text "}
+    if native:
+        raw["words"] = [{"word": "Example", "start": .1, "end": .2}, {"word": "text", "start": .2, "end": .3}]
+    report, = run(tmp_path, config("openai:whisper-1", passes=["qwen3-align"]), corpus=recordings, paths=paths,
+                    transport=lambda r: HTTPResponse(200, json.dumps(raw).encode()),
+                    launcher=engine_worker(policy, tmp_path, monkeypatch, calls, failure=failure))
+    assert calls == ["qwen3-align"]
+    assert [p["kind"] for p in report["passes"]] == ["transcribe", "align"]
+    assert report["qualification_eligible"] is (failure is None)
+    assert report["words"]
+    origin = "aligned" if failure is None else "engine" if native else "chunk-only"
+    assert all(w["timing_origin"] == origin for w in report["words"])
+    if failure is None:
+        assert report["words"][0]["start"] == .25
+    assert verify_bundle(tmp_path / "results/synthetic/media") == ()

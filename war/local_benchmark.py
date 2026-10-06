@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline local qualification matrix over private, independently annotated audio."""
+"""Qualification matrix over private, independently annotated audio."""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +12,7 @@ import re
 import sys
 import time
 import tomllib
+from contextlib import ExitStack
 from pathlib import Path
 
 from ai_transcribe.acquire import acquire_local
@@ -81,15 +82,23 @@ def variants(settings):
         route = arm["route"]
         engine = {"local:faster-whisper": "faster-whisper", "local:cohere-transcribe": "cohere-transcribe",
                   "retained:cloud": "retained-cloud"}.get(route)
+        cloud = route.startswith(("openrouter:", "openai:"))
+        if cloud:
+            from ai_transcribe.surface import route_selector
+
+            engine, cloud_model, _ = route_selector(route)
         if engine is None:
-            raise ValueError("arm route must be local:faster-whisper, local:cohere-transcribe or retained:cloud")
+            raise ValueError("arm route must name an owned local engine, retained:cloud or a catalog cloud route")
         passes = arm.get("passes", [])
         if passes not in ([], ["qwen3-align"]) or engine == "faster-whisper" and passes:
             raise ValueError("passes accepts qwen3-align; faster-whisper uses native timing")
-        arm_models = arm.get("models", ["large-v3", "turbo"]) if engine == "faster-whisper" else [engine]
+        if cloud and ("models" in arm or "bundles" in arm):
+            raise ValueError("cloud arms select their model in route and do not consume retained bundles")
+        arm_models = [cloud_model] if cloud else arm.get("models", ["large-v3", "turbo"]) if engine == "faster-whisper" else [engine]
+        alignment_engine = "qwen3-align" if engine == "retained-cloud" or cloud else engine
         arm_computes = arm.get("compute_types", computes if engine == "faster-whisper" else
-                               list(compute_types("qwen3-align" if engine == "retained-cloud" else engine, profile)))
-        allowed = compute_types("qwen3-align" if engine == "retained-cloud" else engine, profile)
+                               ["none"] if cloud and not passes else list(compute_types(alignment_engine, profile)))
+        allowed = ("none",) if cloud and not passes else compute_types(alignment_engine, profile)
         if (not isinstance(arm_models, list) or not arm_models or any(not isinstance(m, str) or not m for m in arm_models)
                 or not isinstance(arm_computes, list) or not arm_computes or any(c not in allowed for c in arm_computes)):
             raise ValueError("invalid arm models or compute_types")
@@ -129,7 +138,9 @@ def asset_key(variant):
 
 
 def reported_model(report):
-    return (report.get("retained_source") or {}).get("route", report["variant"]["model"])
+    variant = report["variant"]
+    return (report.get("retained_source") or {}).get("route", variant["route"]
+        if variant.get("engine") in ("openai", "openrouter") else variant["model"])
 
 
 def lifted_words(records, reference):
@@ -172,6 +183,12 @@ def read_records(path):
 def run_attempt(clip, variant, assets, reference, plan, directory, settings, preparation,
                 *, paths=None, launcher=launch_worker, sampler_factory=ResourceSampler, writer=None, segmentation=None,
                 runner=subprocess_runner):
+    if variant["engine"] in ("openai", "openrouter"):
+        from cloud_benchmark import run_cloud
+
+        return run_cloud(clip, variant, assets, reference, plan, directory, settings, preparation,
+                         paths=paths, launcher=launcher, sampler_factory=sampler_factory,
+                         writer=writer, segmentation=segmentation, runner=runner)
     if variant["engine"] in ("cohere-transcribe", "retained-cloud"):
         from local_route import run_passes
 
@@ -255,6 +272,9 @@ def skipped_report(clip, variant, directory, preparation, reason, *, created=Fal
 
 
 def resolve_assets(variant, paths):
+    if variant["engine"] in ("openai", "openrouter"):
+        return tuple(preflight(variant["profile"], verify_model(engine, paths=paths)["manifest_digest"],
+                               paths=paths, engine=engine) for engine in variant["passes"])
     if variant["engine"] in ("cohere-transcribe", "retained-cloud"):
         engines = (["cohere-transcribe"] if variant["engine"] == "cohere-transcribe" else []) + variant["passes"]
         return tuple(preflight(variant["profile"], verify_model(engine, paths=paths)["manifest_digest"],
@@ -264,10 +284,24 @@ def resolve_assets(variant, paths):
 
 
 def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner,
-               launcher=launch_worker, sampler_factory=ResourceSampler, region_adapter=None):
+               launcher=launch_worker, sampler_factory=ResourceSampler, region_adapter=None,
+               budget_usd=None, spend_ledger=None, http_transport=None):
     from local_regions import detect_regions, region_attempt, finish_region_audits
 
     matrix = variants(settings)
+    cloud = any(v["engine"] in ("openai", "openrouter") for v in matrix)
+    windows = recording_windows(corpus, settings, cloud=cloud)
+    spend = None
+    if cloud:
+        from cloud_benchmark import SpendRun, estimates, ledger_total
+
+        if budget_usd is None:
+            raise ValueError("--run with cloud arms requires --budget-usd")
+        spend = SpendRun(spend_ledger or output.parent / "spend.jsonl", budget_usd, http_transport)
+        if spend.path.resolve().is_relative_to(output.resolve()):
+            raise ValueError("persistent spend ledger must be outside the fresh results directory")
+        estimates(matrix, windows)
+        ledger_total(spend.path)
     assets = {}
     for variant in matrix:
         key = asset_key(variant)
@@ -277,44 +311,55 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
     write_json(output / "settings.json", settings)
     (output / "corpus.json").write_bytes(corpus["manifest_bytes"])
     reports = []
-    for clip in recording_windows(corpus, settings):
-        clip_directory = output / clip["id"]
-        clip_directory.mkdir()
-        started = time.perf_counter()
-        with EvidenceWriter(clip_directory / "media", job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER) as writer:
+    with ExitStack() as stack:
+        prepared = []
+        for clip in windows:
+            clip_directory = output / clip["id"]
+            clip_directory.mkdir()
+            started = time.perf_counter()
+            writer = stack.enter_context(EvidenceWriter(clip_directory / "media",
+                job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER))
             acquired = acquire_local(Path(clip["path"]), writer, runner=runner)
-            with prepare_audio(acquired, writer, work_directory=clip_directory, retain_pcm=True, runner=runner) as reference:
-                if abs(reference.duration - clip["source_duration"]) > max(.1, 1 / reference.sample_rate):
-                    raise ValueError("manifest duration disagrees with prepared audio by more than 0.1 seconds")
-                if abs(reference.clock.offset - clip.get("source_start", 0.0)) > .1:
-                    raise ValueError("manifest source_start disagrees with the prepared source clock by more than 0.1 seconds")
-                clip, reference = slice_reference(clip, reference, writer, clip_directory)
-                segmentation = segment_audio(reference, writer)
-                plan = plan_chunks(reference, segmentation, writer, limits=EngineLimits(Producer("faster-whisper", "1")))
-                preparation = {"wall_seconds": time.perf_counter() - started, "evidence": "../media/manifest.json",
-                               "manifest_sha256": hashlib.sha256(corpus["manifest_bytes"]).hexdigest(),
-                               "speech_map_id": str(segmentation.speech_map.id)}
-                regions, measurement = detect_regions(matrix, writer, reference, plan, segmentation, clip_directory,
-                    paths=paths, adapter=region_adapter, sampler_factory=sampler_factory,
-                    interval=settings.get("sample_interval_seconds", .5))
-                preparation["regions"] = measurement
-                preparation["wall_seconds"] += measurement["wall_seconds"]
-                clip_reports = []
-                for index, variant in enumerate(matrix, 1):
-                    report = region_attempt(clip, variant, assets, reference, plan, segmentation, regions,
-                        clip_directory / f"run-{index:03}", settings, preparation, paths=paths, launcher=launcher,
-                        sampler_factory=sampler_factory, writer=writer, runner=runner)
-                    clip_reports.append(report)
-                    reports.append(report)
-                    write_summary(output / "summary.md", reports)
-                    if report["status"] == "interrupted":
-                        finish_region_audits(clip_reports, clip_directory)
-                        write_summary(output / "summary.md", reports)
-                        writer.finish()
-                        return reports
-                finish_region_audits(clip_reports, clip_directory)
+            reference = stack.enter_context(prepare_audio(acquired, writer, work_directory=clip_directory,
+                                                         retain_pcm=True, runner=runner))
+            if abs(reference.duration - clip["source_duration"]) > max(.1, 1 / reference.sample_rate):
+                raise ValueError("manifest duration disagrees with prepared audio by more than 0.1 seconds")
+            if abs(reference.clock.offset - clip.get("source_start", 0.0)) > .1:
+                raise ValueError("manifest source_start disagrees with the prepared source clock by more than 0.1 seconds")
+            clip, reference = slice_reference(clip, reference, writer, clip_directory)
+            segmentation = segment_audio(reference, writer)
+            plan = plan_chunks(reference, segmentation, writer, limits=EngineLimits(Producer("faster-whisper", "1")))
+            preparation = {"wall_seconds": time.perf_counter() - started, "evidence": "../media/manifest.json",
+                           "manifest_sha256": hashlib.sha256(corpus["manifest_bytes"]).hexdigest(),
+                           "speech_map_id": str(segmentation.speech_map.id)}
+            regions, measurement = detect_regions(matrix, writer, reference, plan, segmentation, clip_directory,
+                paths=paths, adapter=region_adapter, sampler_factory=sampler_factory,
+                interval=settings.get("sample_interval_seconds", .5))
+            preparation["regions"] = measurement
+            preparation["wall_seconds"] += measurement["wall_seconds"]
+            prepared.append((clip, writer, reference, plan, segmentation, regions, clip_directory, preparation))
+        if spend:
+            from cloud_benchmark import reserve_matrix
+
+            reserve_matrix(spend, matrix, prepared, paths)
+            settings = {**settings, "_cloud_run": spend}
+        for clip, writer, reference, plan, segmentation, regions, clip_directory, preparation in prepared:
+            clip_reports = []
+            for index, variant in enumerate(matrix, 1):
+                report = region_attempt(clip, variant, assets, reference, plan, segmentation, regions,
+                    clip_directory / f"run-{index:03}", settings, preparation, paths=paths, launcher=launcher,
+                    sampler_factory=sampler_factory, writer=writer, runner=runner)
+                clip_reports.append(report)
+                reports.append(report)
                 write_summary(output / "summary.md", reports)
-                writer.finish()
+                if report["status"] == "interrupted":
+                    finish_region_audits(clip_reports, clip_directory)
+                    write_summary(output / "summary.md", reports)
+                    writer.finish()
+                    return reports
+            finish_region_audits(clip_reports, clip_directory)
+            write_summary(output / "summary.md", reports)
+            writer.finish()
     return reports
 
 
@@ -397,11 +442,56 @@ def write_summary(path, reports):
             f"{subtitle['available_clips']}: {subtitle['contained_units']}/{subtitle['overlapping_units']}",
             f"{whisper['available_clips']}: {whisper['contained_units']}/{whisper['overlapping_units']}"]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
+    clouds = cloud_totals(reports)
+    if clouds:
+        lines.extend(["", "## Cloud observations", "",
+            "Reported costs are unavailable if any dispatched request lacks a provider charge. Catalog costs include chunk context; latency measures each transport call. Quality includes eligible attempts only.", "",
+            "| Language | Arm | Route | Compute | Repeat | Policy | Eligible/attempted | WER | CER | Reported USD | Catalog USD dispatched | Reported/catalog USD per audio min | Request latency p50/p95 s | HTTP failures | Failed/skipped arms |",
+            "|---|---|---|---|---:|---|---|---:|---:|---:|---:|---|---|---:|---|"])
+        for group in clouds:
+            values = [group["language"], group["arm"], group["model"], group["compute_type"], group["repeat"],
+                group["region_policy"].get("mode", "off"), f"{group['eligible_clips']}/{group['attempted_clips']}",
+                (group["wer"] or {}).get("rate"), (group["cer"] or {}).get("rate"),
+                group["provider_reported_cost_usd"], group["catalog_cost_usd"],
+                f"{cell(group['reported_usd_per_audio_minute'])}/{cell(group['catalog_usd_per_audio_minute'])}",
+                f"{cell(group['latency_p50_seconds'])}/{cell(group['latency_p95_seconds'])}",
+                group["http_failures"], f"{group['failed_arms']}/{group['skipped_arms']}"]
+            lines.append("| " + " | ".join(map(cell, values)) + " |")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     path.with_suffix(".json").write_text(json.dumps({"schema": "ai-transcribe-local-benchmark-summary/3",
         "normalizations": sorted({r["scores"]["normalization"] for r in reports}),
-        "languages": language_totals(reports), "strata": stratum_totals(reports)},
+        "languages": language_totals(reports), "strata": stratum_totals(reports), "cloud": clouds},
         ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def cloud_totals(reports):
+    groups = {}
+    for report in reports:
+        v = report["variant"]
+        if v.get("engine") not in ("openai", "openrouter"):
+            continue
+        key = (report["recording"]["language"], v["route"], v["arm"], v["compute_type"], v["repeat"],
+               json.dumps(v["region_policy"], sort_keys=True), report["scores"]["normalization"])
+        groups.setdefault(key, []).append(report)
+    result = []
+    for selected in groups.values():
+        group, = language_totals(selected)
+        requests = [r for report in selected for r in report.get("cloud", {}).get("requests", [])]
+        costs = [r["provider_reported_cost_usd"] for r in requests]
+        reported = sum(costs) if costs and all(c is not None for c in costs) else None
+        seconds = sum(r["audio_seconds"] for r in requests)
+        catalog = sum(r["estimate_usd"] for r in requests)
+        latencies = [r["wall_seconds"] for r in requests]
+        group.update(provider_reported_cost_usd=reported, catalog_cost_usd=catalog,
+            dispatched_audio_seconds=seconds, requests=len(requests),
+            reported_usd_per_audio_minute=reported / seconds * 60 if reported is not None and seconds else None,
+            catalog_usd_per_audio_minute=catalog / seconds * 60 if seconds else None,
+            latency_p50_seconds=percentile(latencies, .5), latency_p95_seconds=percentile(latencies, .95),
+            http_failures=sum(report.get("cloud", {}).get("failures", 0) for report in selected),
+            failed_arms=sum(report["status"] in ("failed", "interrupted") for report in selected),
+            skipped_arms=sum(report["status"] == "skipped" for report in selected))
+        result.append(group)
+    return result
 
 
 def stratum_totals(reports):
@@ -492,7 +582,9 @@ def main(argv=None):
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="Fresh private results directory")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("local_bench.toml"))
-    parser.add_argument("--run", action="store_true", help="Load already verified models and execute")
+    parser.add_argument("--run", action="store_true", help="Execute selected arms using installed assets")
+    parser.add_argument("--budget-usd", type=float, help="Total cloud spend ceiling, including the persistent ledger (at most 4)")
+    parser.add_argument("--spend-ledger", type=Path, help="Persistent JSONL ledger; default: spend.jsonl beside results")
     args = parser.parse_args(argv)
     try:
         corpus = load_corpus(args.manifest, repository=REPOSITORY)
@@ -503,13 +595,23 @@ def main(argv=None):
             raise ValueError("results must be outside the repository or under ignored war/runs")
         if output.exists():
             raise FileExistsError("results directory must not exist")
+        cloud = any(v["engine"] in ("openai", "openrouter") for v in matrix)
+        windows = recording_windows(corpus, settings, cloud=cloud)
+        ledger = (args.spend_ledger or output.parent / "spend.jsonl").resolve()
+        if cloud and ledger.is_relative_to(REPOSITORY) and not ledger.is_relative_to(REPOSITORY / "war/runs"):
+            raise ValueError("spend ledger must be outside the repository or under ignored war/runs")
         if not args.run:
-            windows = recording_windows(corpus, settings)
+            from cloud_benchmark import estimates, ledger_total
+
+            costs = estimates(matrix, windows)
             print(json.dumps({"recordings": len(windows), "matrix": matrix,
                               "attempts": len(windows) * len(matrix),
-                              "slices": [{"recording": c["id"], **c["slice"]} for c in windows]}, indent=2))
+                              "slices": [{"recording": c["id"], **c["slice"]} for c in windows],
+                              "cloud": {"estimates": costs, "estimate_usd": sum(c["estimate_usd"] for c in costs),
+                                        "ledger_total_usd": float(ledger_total(ledger)) if cloud else 0,
+                                        "spend_ledger": str(ledger)}}, indent=2))
             return 0
-        reports = run_matrix(corpus, settings, output)
+        reports = run_matrix(corpus, settings, output, budget_usd=args.budget_usd, spend_ledger=ledger)
         return 130 if any(report["status"] == "interrupted" for report in reports) else int(any(not report["qualification_eligible"] for report in reports))
     except (OSError, ValueError, KeyError, TypeError, LocalError, ProviderFailure) as exc:
         print(str(exc), file=sys.stderr)

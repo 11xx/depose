@@ -94,7 +94,7 @@ def stage_report(writer, entry, stages, variant, resources):
 
 def finish_attempt(clip, variant, reference, plan, source_plan, directory, preparation, settings, writer,
                    segmentation, rows, text_ref, entries, stages, measured, sampler, elapsed, error=None,
-                   source=None):
+                   source=None, cloud=None):
     from local_benchmark import SCHEMA, write_json
 
     projection = project(rows, plan.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
@@ -103,7 +103,7 @@ def finish_attempt(clip, variant, reference, plan, source_plan, directory, prepa
     writer.add_projection(projection.header, projection.records)
     words = projection_words(projection)
     stage_reports = [stage_report(writer, e, stages, variant, measured.resources) for e in entries
-                     if e["kind"] == "align" or variant["engine"] != "retained-cloud"]
+                     if e["kind"] == "align" or variant["engine"] not in ("retained-cloud", "openai", "openrouter")]
     identities = all(stage["identity_matches_request"] for stage in stage_reports)
     statuses = [e["status"] for e in entries]
     complete = (all(s["processing"] == "succeeded" and s["result_kind"] != "partial" for s in statuses)
@@ -124,6 +124,9 @@ def finish_attempt(clip, variant, reference, plan, source_plan, directory, prepa
               "identity_matches_request": identities, "qualification_eligible": complete and identities}
     report["asr_seconds_dispatched"] = 0 if source else sum(r["sample_end"] - r["sample_start"] for r in rows
         if r["record"] == "chunk-start") / reference.sample_rate
+    if cloud is not None:
+        report["cloud"] = cloud
+        report["asr_seconds_dispatched"] = cloud["dispatched_audio_seconds"]
     write_json(directory / "report.json", report)
     return report
 

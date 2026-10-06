@@ -113,8 +113,9 @@ def slice_reference(clip, reference, writer, directory):
     clock = SampleClock(start, reference.clock.rate)
     evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "preparation",
         Producer("ai-transcribe.benchmark-slice", "1"), {"first_sample": first, "last_sample": last},
-        Status(Processing.SUCCEEDED), (reference.record, pcm),
-        {"input": reference.content.to_dict(), "output": content.to_dict(), "sample_rate": reference.sample_rate,
+        Status(Processing.SUCCEEDED), (reference.record, reference.retained_record, reference.retained_audio, pcm),
+        {"input": reference.retained_content.to_dict(), "source_pcm": reference.content.to_dict(),
+         "output": content.to_dict(), "sample_rate": reference.sample_rate,
          "samples": last - first, "clock": clock.to_dict(), "pcm": pcm.to_dict()}))
     return selected, replace(reference, path=writer.directory.absolute() / pcm.path, content=content,
                              samples=last - first, clock=clock, record=evidence, pcm=pcm, _temporary=None)

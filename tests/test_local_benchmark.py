@@ -548,9 +548,8 @@ def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(cont
 @pytest.mark.parametrize("arm", [
     {"id": "fused", "route": "local:cohere+qwen3-align"},
     {"id": "native", "route": "local:faster-whisper", "passes": ["qwen3-align"]},
-    {"id": "cloud", "route": "openai:gpt-transcribe"},
 ])
-def test_arm_config_rejects_fused_routes_and_paid_transcription(arm):
+def test_arm_config_rejects_fused_routes(arm):
     with pytest.raises(ValueError):
         bench.variants({"arms": [arm]})
 

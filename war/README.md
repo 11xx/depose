@@ -119,8 +119,10 @@ Avoid `--force` during benchmarking unless you intentionally want to pay again.
 `local_benchmark.py` compares transcription routes and optional evidence passes
 over private local recordings. It uses acquisition, preparation, fixed 60-second segmentation and
 one-second padded planning from the media library. Every matrix entry for a
-recording consumes the same prepared samples and initial speech map and plan. It
-never calls a cloud backend, installs assets or downloads models.
+recording consumes the same prepared samples and initial speech map and plan.
+Cloud arms dispatch through the production route resolver and cloud adapter;
+local arms use installed assets. The harness never installs assets or downloads
+models.
 
 Faster-whisper admission receives the catalog model name and compute type,
 so its memory requirement matches the production route's measured or estimated
@@ -184,6 +186,87 @@ empty control references are clipped directly. Partial transcript windows
 without matching word annotations are excluded and listed in
 `excluded_partial_references`. Word windows and owned word bounds are clipped to
 the selected source interval. Accuracy and timing scores cover only the slice.
+
+### Cloud arms and spend control
+
+Cloud arms select catalog routes using the CLI route syntax. A cloud-only arm
+has compute type `none`; adding `qwen3-align` selects the installed alignment
+runtime's compute types and retains an independent evidence pass.
+
+```toml
+[settings]
+profile = "cpu"
+repeats = 1
+region_policies = ["off"]
+
+[[settings.arms]]
+id = "cloud-text"
+route = "openrouter:microsoft/mai-transcribe-2"
+passes = []
+
+[[settings.arms]]
+id = "cloud-aligned"
+route = "openai:gpt-transcribe"
+passes = ["qwen3-align"]
+```
+
+With any cloud arm, speech defaults to the first 300 seconds and `music` and
+`silence-control` recordings remain whole. This selection applies to local and
+retained arms in the same matrix too. Explicit slices override these defaults.
+Each repetition and compute variant performs its own cloud transcription;
+include all variants when budgeting.
+
+Preview prints padded audio seconds, per-arm catalog estimates and the ledger
+total without constructing a transport, checking credentials, verifying assets
+or writing results. Region preview estimates describe the initial full slice;
+execution prepares every recording and region plan before checking the run's
+reservation. Transport upload subdivisions consume disjoint cores within that
+reservation. Stale or unavailable duration prices refuse execution.
+
+```bash
+uv run python war/local_benchmark.py \
+  --manifest /srv/media/private-corpus/corpus.json \
+  --config /srv/media/private-corpus/cloud.toml \
+  --output /srv/media/private-results/cloud-001
+
+uv run python war/local_benchmark.py \
+  --manifest /srv/media/private-corpus/corpus.json \
+  --config /srv/media/private-corpus/cloud.toml \
+  --output /srv/media/private-results/cloud-001 \
+  --run --budget-usd 3.50 \
+  --spend-ledger /srv/media/private-results/spend.jsonl
+```
+
+`--run` with cloud arms requires a positive `--budget-usd` of at most $4.00.
+The ceiling includes previous ledger spend and every arm, slice and repetition.
+The default ledger is `spend.jsonl` beside the results directory; reuse one
+ledger across probes. The ledger must be outside the fresh results directory.
+Keep it private with the corpus and results.
+Before the first request, catalog estimates from prepared plans plus previous
+spend must fit. Each transport call checks the charge already recorded plus the
+remaining reservation before dispatch. An unexpectedly large provider charge
+can exceed its estimate; it is retained and stops further cloud dispatch when
+the remaining run cannot fit. Local arms can still complete.
+
+Completed HTTP calls, including error responses, append durable JSON lines with
+run and request attempt IDs, route, recording and slice IDs, audio seconds,
+catalog estimate, reported cost, latency, HTTP status, `Retry-After`, reported
+provider/model and timing observations. Missing charges and indeterminate
+transport failures consume their catalog estimate. Known setup and connection
+refusals do not consume spend. Ledger reads and appends use a lock and malformed
+ledgers refuse execution; the ledger is the cumulative accounting source.
+
+Per-attempt cloud observations and the cloud summary expose reported and catalog
+USD per dispatched audio minute, request latency, failures and eligible quality.
+The raw response's carried timing structure is `none`, `segment` or `word`;
+OpenRouter's accepted basis and degradation reason come from the production
+structured-timing contract. Unqualified timing fields remain observations, while
+scoring uses the production projection. HTTP histories include each retry when
+the production adapter retries. `Retry-After` is retained when the transport
+exposes response headers. Cloud alignment failures retain the transcript and
+its scores while making the full arm ineligible for qualification. An explicit
+alignment arm scores local alignment timing even if the cloud response carries
+native word timing.
 
 ### Corpus format
 
@@ -292,8 +375,11 @@ ineligible for qualification totals.
 
 ### Measurements and retained output
 
-Each `<recording-id>/run-NNN/` contains `request.json`, raw `worker.jsonl` and
-`report.json` (`ai-transcribe-local-benchmark/4`). The report retains annotations,
+Each `<recording-id>/run-NNN/` contains
+`report.json` (`ai-transcribe-local-benchmark/4`). Local worker attempts retain
+`request.json` and raw `worker.jsonl`; cloud attempts retain their registered
+jobs under `jobs/` and wire requests/responses in the recording's `media/`
+bundle. The report retains annotations,
 owned asset identities, observed engine versions/device/compute, effective
 options, lifted words, scores, terminal status and timing. Missing, interrupted
 or partial terminal output cannot qualify as a complete run. The recording's
@@ -301,7 +387,7 @@ or partial terminal output cannot qualify as a complete run. The recording's
 clock mapping, map and plan. `corpus.json` retains the exact manifest bytes and
 `settings.json` the selected settings. `summary.md` is refreshed after each
 attempt and includes per-clip rows and per-language totals. `summary.json`
-retains structured accuracy and stratum metrics.
+retains structured accuracy, stratum metrics and optional cloud observations.
 
 Wall times distinguish worker load, PCM decode and exhausted-generator
 inference. Worker elapsed includes launcher preflight and process startup.
