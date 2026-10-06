@@ -305,7 +305,12 @@ def job_result(job_id, *, store: JobStore | None = None):
     counts = {"files": len(manifest.files), "records": len(manifest.records), "projections": len(manifest.projections),
               "gaps": len(manifest.gaps), "utterances": 0, "words": 0, "coverage": 0, "review_flags": 0}
     from .evidence import _projection
+    inventories = [EvidenceRecord.from_bytes((directory / a.path).read_bytes()) for a in manifest.records
+                   if a.role == "transcription-passes"]
+    selected = {p["projection"]["path"] for p in inventories[-1].data["passes"] if p.get("projection")} if inventories else None
     for artifact in manifest.projections:
+        if selected is not None and submission.get("operation") != "enrich" and artifact.path not in selected:
+            continue
         _, rows = _projection((directory / artifact.path).read_bytes())
         for row in rows:
             key = {"utterance": "utterances", "coverage": "coverage", "review-flag": "review_flags"}[row.kind]
@@ -614,13 +619,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 text_entry["source_plan_id"] = str(shared_planned.plan.id)
                 passes.append(text_entry)
                 timing_pass, route_passes = None, [text_entry]
-                pending_identity = route.backend == "openrouter" and any(
-                    c.structured_timing for c in catalog.cloud_candidates() if c.model == route.model
-                    and c.backend == route.backend) and any(
-                    d.get("response_headers", {}).get("x-generation-id") and d["route"] == route.id
-                    and 200 <= d.get("http_status", 0) < 300 for _, d, _ in cloud_budget.requests)
-                if (request.timing == "word" and worker_status is Processing.SUCCEEDED
-                        and not pending_identity
+                if (route.backend == "local" and request.timing == "word" and worker_status is Processing.SUCCEEDED
                         and not any(r["record"] == "truncation" for r in rows)
                         and any(r["record"] == "segment" and r["native"]["text"] and not r["native"].get("words")
                                 for r in rows)):
@@ -693,41 +692,66 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 primary = (planned, segmentation, projection, projection_ref, inference_ref, status)
             if inference_ref and route.backend != "local" and inference_ref == result.evidence:
                 cloud_outputs.append((entry, result, context, segmentation, projection, text_pass if text_entry else None,
-                                      language_pass, timing_pass if text_entry else None))
+                                      language_pass, window_languages))
+        if any(result.status is Processing.CANCELLED for _, result, *_ in cloud_outputs):
+            raise KeyboardInterrupt
         _reconcile_safely(writer, cloud_budget, lookup_transport)
         reconciled = True
-        for entry, result, context, segments, prior_projection, text_ref, language_ref, timing_ref in cloud_outputs:
+        for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in cloud_outputs:
             try:
                 enriched = enrich_result(result, context, lookup_transport)
-                if enriched.evidence == result.evidence:
-                    continue
-                inference = enriched.evidence
-                if enriched.rows != result.rows and text_ref:
-                    text_entry, text_ref = pass_record(writer, "transcribe", entry["route"], enriched.planned, segments,
-                        status=Status.from_dict(entry["status"]), inference=inference,
-                        consumed=(context.prepared.record,), chunk_routes=enriched.chunk_routes)
-                    updated = project(enriched.rows, enriched.planned.plan, segments.speech_map, job_id=attempt.job_id,
-                        references=(inference, enriched.planned.record, segments.record),
-                        language=request.languages[0] if request.languages else None)
-                    updated = select_layers(writer, updated, text_ref=text_ref, language_ref=language_ref,
-                        language_basis="identified" if language_ref else "supplier-hint" if request.languages else None)
-                    updated = replace(updated, header=replace(updated.header, options={**updated.header.options,
-                        **{key: prior_projection.header.options[key] for key in
-                           ("route", "source_plan_id", "chunk_routes") if key in prior_projection.header.options}}))
-                    updated_ref = published(writer.add_projection(updated.header, updated.records), "projection")
-                    entry.update(text_entry)
-                    entry.update(projection=updated_ref.to_dict(),
-                                 projection_id=str(updated.header.id))
-                    entry["references"].extend((text_ref.to_dict(), updated_ref.to_dict()))
-                else:
-                    updated, updated_ref = prior_projection, Reference.from_dict(entry["projection"])
+            except Exception as exc:
+                _generation_error(writer, exc)
+                enriched = result
+            inference, rows = enriched.evidence, enriched.rows
+            needs_alignment = (request.timing == "word" and enriched.status is Processing.SUCCEEDED
+                and not any(r["record"] == "truncation" for r in rows)
+                and any(r["record"] == "segment" and r["native"]["text"] and not r["native"].get("words")
+                        for r in rows))
+            if enriched.rows == result.rows and not needs_alignment:
                 entry["inference"] = inference.to_dict()
                 entry["references"].append(inference.to_dict())
                 if primary and primary[2].header.id == prior_projection.header.id:
-                    primary = (enriched.planned, segments, updated, updated_ref, inference, primary[5])
-            except (Exception, KeyboardInterrupt) as exc:
-                _generation_error(writer, exc)
+                    primary = (*primary[:4], inference, primary[5])
                 continue
+            if text_ref:
+                text_entry, text_ref = pass_record(writer, "transcribe", entry["route"], enriched.planned, segments,
+                    status=Status.from_dict(entry["status"]), inference=inference,
+                    consumed=(context.prepared.record,), chunk_routes=enriched.chunk_routes)
+                timing_ref = None
+                if needs_alignment:
+                    if not request.languages and window_languages is None:
+                        window_languages, lid_entry, language_ref, lid_problems = identify_language(
+                            writer, enriched.planned, segments, context.prepared, policy=context.policy,
+                            work=work, worker=worker, infer_worker=_infer)
+                        lid_entry["source_plan_id"] = str(shared_planned.plan.id)
+                        passes.append(lid_entry)
+                        problems.extend(lid_problems)
+                    rows, align_entry, timing_ref, align_problems = align(writer, enriched.planned, segments,
+                        context.prepared, rows, policy=context.policy, work=work, worker=worker, infer_worker=_infer,
+                        text_ref=text_ref, language=request.languages, window_languages=window_languages)
+                    align_entry["source_plan_id"] = str(shared_planned.plan.id)
+                    passes.append(align_entry)
+                    problems.extend(align_problems)
+                updated = project(rows, enriched.planned.plan, segments.speech_map, job_id=attempt.job_id,
+                    references=(inference, enriched.planned.record, segments.record),
+                    language=request.languages[0] if request.languages else None)
+                updated = select_layers(writer, updated, text_ref=text_ref, timing_ref=timing_ref,
+                    language_ref=language_ref or (text_ref if request.languages else None),
+                    language_basis="identified" if language_ref else "supplier-hint" if request.languages else None)
+                updated = replace(updated, header=replace(updated.header, options={**updated.header.options,
+                    **{key: prior_projection.header.options[key] for key in
+                       ("route", "source_plan_id", "chunk_routes") if key in prior_projection.header.options}}))
+                updated_ref = published(writer.add_projection(updated.header, updated.records), "projection")
+                entry.update(text_entry)
+                entry.update(projection=updated_ref.to_dict(), projection_id=str(updated.header.id))
+                entry["references"].append(updated_ref.to_dict())
+            else:
+                updated, updated_ref = prior_projection, Reference.from_dict(entry["projection"])
+            entry["inference"] = inference.to_dict()
+            entry["references"].append(inference.to_dict())
+            if primary and primary[2].header.id == prior_projection.header.id:
+                primary = (enriched.planned, segments, updated, updated_ref, inference, primary[5])
         if primary:
             planned, segmentation, projection, projection_ref, inference_ref, status = primary
             processing, result_kind = job_outcome(passes, nonempty=any(p["status"]["result_kind"] == "nonempty"
@@ -740,8 +764,16 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             references.append(passes_ref)
             references.append(layer_outcomes(writer, projection, timing=request.timing, languages=request.languages, passes=passes,
                                               diarization=request.diarization))
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
+        reconciled = True
+        _generation_error(writer, exc)
         status = Status(Processing.CANCELLED, ResultKind.PARTIAL, context_currency=ContextCurrency.CURRENT)
+        if cloud_outputs and primary:
+            planned, segmentation, projection, projection_ref, inference_ref, _ = primary
+            references.append(record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes",
+                PRODUCER, {"primary_projection_id": str(projection.header.id)}, status,
+                tuple(dict.fromkeys(Reference.from_dict(ref) for p in passes for ref in p["references"])),
+                {"passes": passes, "source_plan_id": str(shared_planned.plan.id)})))
     except (ProviderFailure, OSError, ValueError, KeyError, TypeError) as exc:
         problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(ErrorCode.INVALID_REQUEST,
             "Pipeline input or stage output is invalid", arguments={"operation": "submit"})
@@ -752,7 +784,11 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         if prepared:
             prepared.close()
     if not reconciled:
-        _reconcile_safely(writer, cloud_budget, lookup_transport)
+        try:
+            _reconcile_safely(writer, cloud_budget, lookup_transport)
+        except KeyboardInterrupt as exc:
+            _generation_error(writer, exc)
+            status = replace(status, processing=Processing.CANCELLED)
     status = replace(status, reference_integrity=ReferenceIntegrity.MISSING if writer.manifest.gaps else ReferenceIntegrity.INTACT)
     writer.manifest = replace(writer.manifest, status=status, fallbacks=tuple(fallbacks))
     outcome_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-outcome", PRODUCER,
@@ -777,15 +813,16 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
 def _reconcile_safely(writer, budget, transport):
     try:
         reconcile(writer, budget, transport)
-    except (Exception, KeyboardInterrupt) as exc:
+    except Exception as exc:
         _generation_error(writer, exc)
 
 
 def _generation_error(writer, exc):
     try:
         record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-error", PRODUCER,
-            {}, Status(Processing.UNAVAILABLE), (), {"failure_type": type(exc).__name__}))
-    except (Exception, KeyboardInterrupt):
+            {}, Status(Processing.CANCELLED if isinstance(exc, KeyboardInterrupt) else Processing.UNAVAILABLE),
+            (), {"failure_type": type(exc).__name__, "user_cancel": isinstance(exc, KeyboardInterrupt)}))
+    except Exception:
         return
 
 

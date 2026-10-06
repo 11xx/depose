@@ -142,7 +142,13 @@ def test_lookup_failures_never_fail_transcription(context, failure):
         return HTTPResponse(failure, b'{"error":{}}', headers={"retry-after": "60"} if failure == 429 else {})
     transport = Transport(lookup=lookup)
     result, directory = execute(context, transport)
-    assert result.status.processing is Processing.SUCCEEDED and result.counts["utterances"] == 1
+    expected = Processing.CANCELLED if failure == "interrupt" else Processing.SUCCEEDED
+    assert result.status.processing is expected and result.counts["utterances"] == 1
+    if failure == "interrupt":
+        from ai_transcribe.provider_cli import exit_code
+        assert exit_code(result) == 130
+        assert any(r.status.processing is Processing.CANCELLED for r in records(directory)
+                   if r.kind == "cloud-generation-lookup")
     report = _route_report(records(directory))
     assert report["actual_cost_usd"] is None and report["reserved_unconfirmed_cost_usd"] > 0
     attempts = next(r.data["attempts"] for r in records(directory) if r.kind == "cloud-generation-lookup")
@@ -263,3 +269,73 @@ def test_real_get_transport_uses_auth_query_and_bounds(monkeypatch):
                         client(transport=httpx.MockTransport(handler), **kwargs))
     returned = HTTPTransport().generation("gen-example", timeout=2)
     assert returned.status == 200 and len(seen) == 1
+
+
+@pytest.mark.parametrize("lookup_result", ["failed", "not-published", "new-version", "invalid-timing"])
+def test_qualified_route_aligns_after_unusable_generation_timing(context, tmp_path, monkeypatch, lookup_result):
+    from test_cohere_route import install, engine_worker
+    candidate = qualified()
+    candidate = replace(candidate, structured_timing=replace(candidate.structured_timing, reported_model=DATED_MODEL))
+    original = catalog.cloud_candidates
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(candidate if c.model == candidate.model else c
+                                                                  for c in original()))
+    request, policy, store = context
+    install(policy, tmp_path, "cpu")
+    calls = []
+    worker = engine_worker(policy, tmp_path, monkeypatch, calls)
+    raw = {"text": " Example text ", "segments": [{"text": " Example text ", "start": .1, "end": 1.2}],
+           "words": [{"word": "Example", "start": .1, "end": .7}, {"word": "text", "start": .8, "end": 1.2}]}
+    if lookup_result == "invalid-timing":
+        raw["words"][0]["start"] = -1
+    def lookup(identifier):
+        if lookup_result in ("failed", "not-published"):
+            return HTTPResponse(401 if lookup_result == "failed" else 404, b'{"error":{}}')
+        return metadata(identifier, model=DATED_MODEL if lookup_result == "invalid-timing" else "microsoft/mai-transcribe-2-other")
+    transport = Transport([HTTPResponse(200, json.dumps(raw).encode(), headers={"x-generation-id": "gen-align"})], lookup)
+    def checked_worker(*args, **kwargs):
+        assert transport.events[-1][0] == "lookup"
+        return worker(*args, **kwargs)
+    result = provide(replace(request, engine="openrouter", model=candidate.model, timing="word", languages=("pt",)),
+        store=store, policy=policy, runner=TransportTools(duration=2), worker=checked_worker, http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == ["qwen3-align"] and result.counts["words"] == 2
+    directory = Path(request.bundle_dir)
+    assert summary(directory)["projection"]["timing_origins"] == ["aligned"]
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("charge", [0, .001])
+def test_zero_response_usage_requires_lookup_confirmation(context, charge):
+    transport = Transport([HTTPResponse(200, json.dumps({"text": "Example", "usage": {"cost": charge}}).encode(),
+        headers={"x-generation-id": "gen-zero"})], lambda identifier: HTTPResponse(401, b'{"error":{}}'))
+    result, directory = execute(context, transport)
+    report = _route_report(records(directory))
+    assert result.status.processing is Processing.SUCCEEDED
+    assert report["actual_cost_usd"] == (charge if charge else None)
+    assert (report["reserved_unconfirmed_cost_usd"] > 0) == (charge == 0)
+
+
+def test_usage_allowlists_metadata_and_retains_full_evidence(context, tmp_path):
+    transport = Transport(lookup=lambda identifier: metadata(identifier, workspace_id="example-account",
+        origin="https://www.example.com/private", external_user="example-user", http_referer="private-referrer",
+        provider_responses=[{"status": 200, "provider_name": "Azure", "account_secret": "example-hidden"}]))
+    result, directory = execute(context, transport)
+    assert result.status.processing is Processing.SUCCEEDED
+    render(directory, tmp_path / "exports")
+    usage = (tmp_path / "exports/usage.json").read_text()
+    assert "example-account" not in usage and "example-hidden" not in usage and "private-referrer" not in usage
+    assert "workspace_id" not in usage and "origin" not in usage and "external_user" not in usage
+    lookup = next(r.data for r in records(directory) if r.kind == "cloud-generation-lookup")
+    assert lookup["metadata"]["workspace_id"] == "example-account"
+
+
+def test_enrichment_interrupt_records_user_cancel(context, monkeypatch):
+    def interrupt(*args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr("ai_transcribe.surface.enrich_result", interrupt)
+    transport = Transport()
+    result, directory = execute(context, transport)
+    assert result.status.processing is Processing.CANCELLED and result.counts["utterances"] == 1
+    assert transport.events == [("transcription", "openrouter"), ("lookup", "gen-example")]
+    assert any(r.data.get("user_cancel") for r in records(directory) if r.kind == "cloud-generation-error")
+    assert verify_bundle(directory) == ()

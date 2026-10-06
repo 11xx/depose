@@ -233,8 +233,9 @@ structured timing requires observed served identity and valid timing.
 
 After all cloud transcription dispatches in a job, metadata lookups reconcile
 each retained generation ID. Transcription is not retried during this phase.
-Lookup failure, cancellation or unavailable metadata leaves the transcript
-usable and its cost unconfirmed. Each lookup has its own
+Lookup failure or unavailable metadata leaves the transcript usable and its
+cost unconfirmed. Ctrl-C records a user cancellation, retains completed text
+and billing evidence, and stops lookup and enrichment work. Each lookup has its own
 `cloud-generation-lookup` evidence, with retained response bytes, HTTP statuses,
 attempt timestamps, elapsed time, retry waits and failure types. The original
 `cloud-request` evidence is immutable. `cloud-generation-request` and
@@ -263,12 +264,18 @@ including dated versions, and provider names remain distinct from requested
 model aliases. A structured-timing qualification names the exact served
 model/provider; a different version, conflicting response-body identity, or
 invalid timing degrades timing. Lookup identity alone never qualifies a route.
+For word-timing jobs, local alignment is decided after reconciliation: segments
+still missing words use the existing alignment fallback, including unavailable
+lookups, model substitutions and invalid provider timing. Native valid words
+are preserved. Job word and utterance counts describe selected pass projections;
+provisional projections remain available as evidence.
 
 A received OpenRouter response without `X-Generation-ID` is labelled
 `no-generation-created`, with `unconfirmed: true`. This is the strongest
 available observation: there is no ID to query, but header absence cannot
 prove that the server created no billing record or charged nothing. An absent
-ID or a zero-cost response without an ID cannot confirm a zero charge. Its
+ID cannot confirm a zero charge. Zero response usage, with or without an ID,
+remains unconfirmed unless generation metadata confirms the zero. Its
 unconfirmed reservation stays in the conservative total. Explicit positive
 response usage remains billing evidence. A transport failure with no response
 is labelled `response-unavailable`, since generation creation is unknown.
@@ -277,7 +284,9 @@ is labelled `response-unavailable`, since generation creation is unknown.
 total, and reserved unconfirmed spend. They also report the count and reserved
 cost of `no generation created (unconfirmed)` requests. Per-request usage
 includes the cost source, confirmation state, served identity and lookup
-evidence. The total actual cost remains unknown while any dispatched request's
+evidence. Generation exports allow model, provider, charge, timestamps, latency,
+finish reasons and audit IDs; account identifiers, origin, referrer and arbitrary
+provider fields remain only in bundle evidence. The total actual cost remains unknown while any dispatched request's
 cost is unconfirmed. Confirmed lookup charges replace their reservations only
 after dispatches have stopped, including a confirmed zero for a failed request.
 Estimates govern admission during transcription; reconciliation cannot

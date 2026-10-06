@@ -18,8 +18,30 @@ MAX_QUERIES = 64
 JOB_SECONDS = 15.0
 ATTEMPTS = 3
 INTERVAL = .25
+GENERATION_FIELDS = {"id", "api_type", "model", "provider_name", "total_cost", "latency",
+                     "generation_time", "created_at", "request_id", "upstream_id", "finish_reason",
+                     "native_finish_reason", "cancelled", "upstream_inference_cost"}
 _lock = threading.Lock()
 _next_query = 0.0
+
+
+def export_request(request):
+    result = dict(request)
+    if "generation" in result:
+        generation = result["generation"]
+        exported = {key: generation[key] for key in (
+            "generation_id", "state", "lookup", "cached", "unconfirmed", "cost_unconfirmed_reason",
+            "first_observed_available_at_utc", "first_observed_available_after_dispatch_seconds", "attempts")
+            if key in generation}
+        if isinstance(generation.get("metadata"), dict):
+            metadata = generation["metadata"]
+            exported["metadata"] = {key: metadata[key] for key in GENERATION_FIELDS if key in metadata}
+            if isinstance(metadata.get("provider_responses"), list):
+                exported["metadata"]["provider_responses"] = [
+                    {key: attempt[key] for key in ("id", "model_permaslug", "provider_name", "status", "latency")
+                     if key in attempt} for attempt in metadata["provider_responses"] if isinstance(attempt, dict)]
+        result["generation"] = exported
+    return result
 
 
 class _BudgetExhausted(Exception):
@@ -146,18 +168,31 @@ class GenerationLookup:
         ref = record(self.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-lookup",
             PRODUCER, {"max_attempts": ATTEMPTS, "job_seconds": JOB_SECONDS,
                        "max_queries": MAX_QUERIES, "min_interval_seconds": INTERVAL},
-            Status(Processing.SUCCEEDED if metadata else Processing.UNAVAILABLE), tuple(refs), data))
+            Status(Processing.CANCELLED if self.cancelled else Processing.SUCCEEDED if metadata else Processing.UNAVAILABLE), tuple(refs), data))
         self.cache[generation_id] = data, ref
+        if self.cancelled:
+            raise KeyboardInterrupt
         return data, ref
 
 
 def reconcile(writer, budget, transport):
     """Finalize spend only after transcription dispatches have stopped."""
+    try:
+        _reconcile_requests(writer, budget, transport)
+    finally:
+        _update_budget(budget)
+
+
+def _reconcile_requests(writer, budget, transport):
     lookup = GenerationLookup(writer, transport)
     seen = set()
     for index, original, request_ref in budget.requests:
         data = dict(original)
         actual = budget.reported_costs[index]
+        if (data["route"].startswith("openrouter:") and actual == 0
+                and data.get("cost_source") != "generation-total-cost"):
+            actual = None
+            budget.reported_costs[index] = None
         source = "response-usage" if actual is not None else "estimate"
         refs = [request_ref]
         if data["route"].startswith("openrouter:"):
@@ -198,6 +233,9 @@ def reconcile(writer, budget, transport):
             PRODUCER, {}, Status(Processing.SUCCEEDED), tuple(refs), data))
         budget.reconciled[data["attempt_id"]] = data, enriched
         budget.references.append(enriched)
+
+
+def _update_budget(budget):
     estimates = [Decimal(str(data["estimated_cost_usd"])) for _, data, _ in budget.requests]
     budget.unconfirmed_usd = sum((estimate for estimate, actual in zip(estimates, budget.reported_costs)
                                  if actual is None), Decimal(0))

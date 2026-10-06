@@ -18,6 +18,7 @@ from . import _durability as disk
 from .auth import try_resolve_api_key
 from .convert import convert, descriptor_path
 from .cloud import route_suppliers
+from .cloud_generation import export_request
 from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Problem, Processing,
                      ProviderFailure, Recovery, Sha256, json_bytes)
 from .evidence import _artifact_path, _verify
@@ -242,7 +243,7 @@ def _route_report(records):
             "conservative_cost_usd": outcome.data.get("conservative_cost_usd") if outcome else None,
             "no_generation_created_unconfirmed_cost_usd": outcome.data.get("no_generation_created_unconfirmed_cost_usd", 0) if outcome else 0,
             "no_generation_created_unconfirmed_count": outcome.data.get("no_generation_created_unconfirmed_count", 0) if outcome else 0,
-            "requests": requests,
+            "requests": [export_request(r) for r in requests],
             "reserved_unconfirmed_cost_usd": outcome.data.get("reserved_unconfirmed_cost_usd", 0) if outcome else 0,
             "reported_cost_subtotal_usd": float(sum(Decimal(str(c)) for c in reported)) if reported else None}
 

@@ -143,7 +143,8 @@ def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, mon
     transport = next(r.data["plan"] for r in evidence if r.kind == "transport-plan")
     assert max(c["input_end"] - c["input_start"] for c in transport["chunks"]) == 62
     assert passes[1]["route"].startswith("local:qwen3-align:")
-    selection = next(r for r in evidence if r.kind == "layer-selection")
+    selection = next(r for r in evidence if r.kind == "layer-selection"
+                     and r.data["projection_id"] == passes[0]["projection_id"])
     assert all(u["text"] != u["timing"] and u["timing_basis"] == "aligned" for u in selection.data["units"])
     align_inference = next(r for r in evidence if r.kind == "inference" and r.data["engine"] == "qwen3-align")
     admission = align_inference.data["gpu_admission"]
