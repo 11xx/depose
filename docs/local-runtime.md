@@ -486,6 +486,36 @@ length. Encoder frames do not constrain
 autoregressive output length; unusual byte-fallback text or repeated output
 can still exhaust a finite bound.
 
+Mandarin reference rates measured offline with the pinned tokenizer cover five
+recordings and 296 subtitle intervals. Counts use the original reference text,
+SentencePiece text tokens without prompt or EOS, and each subtitle's display
+duration. The cached `tokenizer.model` and `tokenizer.json` agree on every
+interval's count. Whole-recording rates include gaps; annotated rates divide
+by the sum of subtitle durations.
+
+| Reference type | Recording tokens/s | Annotated tokens/s | Maximum interval tokens/s |
+| --- | ---: | ---: | ---: |
+| Monologue | 5.10 | 5.19 | 6.83 |
+| Conversation | 7.47 | 7.83 | 9.73 |
+| Fast speech | 7.69 | 8.35 | 12.22 |
+| Long conversation | 5.30 | 5.36 | 7.29 |
+| Song | 2.12 | 2.72 | 3.57 |
+
+The measured maximum is 12.2211 tokens/s over a 10.31-second subtitle interval.
+The 25 tokens/s budget retains 12.7789 tokens/s of headroom: 104.6% above that
+maximum, or 2.05 times the observed rate. The budget is 25 tokens/s. Subtitle
+interval averages do not establish an instantaneous bound within an interval
+or a guarantee for other transcripts, languages or byte-fallback distributions.
+
+`war/token_rate_audit.py` reproduces this calculation with local files and the
+Cohere runtime's Python, which includes SentencePiece. It loads only the
+tokenizer, uses no GPU, makes no network requests and emits aggregate counts
+rather than reference text:
+
+```bash
+"$COHERE_PYTHON" war/token_rate_audit.py /srv/media/corpus.json /srv/media/tokenizer.model
+```
+
 The duration bound limits the generation cost of a loop; the repetition flag
 makes it visible. Token and character counts are different, so the bound is not
 a hard character limit.
