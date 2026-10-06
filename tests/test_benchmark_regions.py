@@ -271,6 +271,7 @@ def test_retained_control_audit_uses_evidence_and_never_overwrites_reports(tmp_p
     assert gate["metrics"]["control_core_limit_seconds"] == pytest.approx(2.02)
     assert gate["metrics"]["false_positive_excess_seconds"] == 0
     assert gate["metrics"]["control_core_passes"] is True
+    assert gate["control_inserted_characters_source"]["basis"] == "report-sourced"
     assert off["metrics"]["control_core_passes"] is False
     assert hashes == {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in hashes}
     with pytest.raises(FileExistsError):
@@ -541,3 +542,26 @@ def test_control_floor_disables_only_trusted_vocal_presence_vetoes(audio, uncert
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
     metrics = control_core_metrics(detected, reference, RegionPolicy(mode="gate"), 100 * 16000)
     assert metrics["untrusted_frame_floor_seconds"] == (2 if uncertainty == "vocal" else 5)
+
+
+def test_control_insertion_counts_use_verified_projections_instead_of_report_counts(tmp_path):
+    import control_audit
+    from ai_transcribe.evidence import _projection
+    from test_evidence import bundle
+
+    directory = tmp_path / "media"
+    manifest = bundle(directory)
+    header, _ = _projection((directory / manifest.projections[0].path).read_bytes())
+    report = {"plan_id": str(header.plan_id), "passes": [],
+              "recording": {"language": "en", "tags": ["silence-control"],
+                            "reference_segments": [{"start": 0, "end": 1, "text": ""}]},
+              "region_metrics": {"control_inserted_characters": 999}}
+    count, source = control_audit.inserted_characters(report, directory)
+    assert count == 13
+    assert source["basis"] == "retained-projection"
+    assert source["projection"] == manifest.projections[0].to_dict()
+    report["region_metrics"]["control_inserted_characters"] = 0
+    assert control_audit.inserted_characters(report, directory)[0] == 13
+    report["plan_id"] = "unmatched-plan"
+    count, source = control_audit.inserted_characters(report, directory)
+    assert count == 0 and source["basis"] == "report-sourced" and source["reason"]

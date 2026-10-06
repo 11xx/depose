@@ -504,6 +504,12 @@ bundle, follows the region pass and executable plan to their selection maps,
 and uses the digest-bound native vocal evidence for the floor. The separate
 `ai-transcribe-control-audit/1` report records input hashes, selection metrics,
 insertion reduction against the matching off arm and criterion outcomes.
+Insertion counts are recomputed from a unique verified projection matching
+the plan and retained pass references. Each count names its projection and
+manifest digest. Counts without a usable projection are explicitly
+`report-sourced`, with a reason and report digest; hashing a report does not
+bind its transcription to the media bundle. Historical phonotope v1 evidence
+is reported separately from bundle integrity and remains usable for audits.
 It preserves the original worker status and qualification eligibility;
 diagnostic control passes do not certify failed workers or other gate audits.
 Unavailable evidence stays explicit. The output path must not exist and source

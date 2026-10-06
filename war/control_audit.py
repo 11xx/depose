@@ -8,8 +8,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from ai_transcribe.domain import ChunkPlan, EvidenceManifest, EvidenceRecord, Selection, SpeechMap
-from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.domain import ChunkPlan, EvidenceManifest, EvidenceRecord, Selection, SpeechMap, ProviderFailure
+from ai_transcribe.evidence import verify_bundle, _projection
+from ai_transcribe.everyday import _artifact_bytes
 from ai_transcribe.region_policy import RegionPolicy
 
 from local_regions import control_core_metrics, detector_tail_seconds
@@ -17,7 +18,8 @@ from local_scores import score
 
 
 def selection_metrics(report, directory):
-    issues = verify_bundle(directory)
+    contracts = {}
+    issues = verify_bundle(directory, phonotope_contracts=contracts)
     if issues:
         raise ValueError("retained bundle failed verification")
     manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
@@ -57,7 +59,33 @@ def selection_metrics(report, directory):
         "records": [inventory[path].to_dict() for path in
                     (region_pass["record"]["path"], plan_path, selection_path,
                      f"records/{detected_record.id}.json")],
-        "vocal_evidence": detected_map.options["vocal_evidence"]}
+        "vocal_evidence": detected_map.options["vocal_evidence"], "phonotope_contracts": contracts}
+
+
+def inserted_characters(report, directory):
+    fallback = report["region_metrics"]["control_inserted_characters"]
+    source = {"basis": "report-sourced", "reason": "no unique retained projection for the report plan"}
+    try:
+        if verify_bundle(directory):
+            raise ValueError("retained bundle failed verification")
+        body = (directory / "manifest.json").read_bytes()
+        manifest = EvidenceManifest.from_bytes(body)
+        expected = {p["record"]["path"] for p in report.get("passes", []) if p.get("record")}
+        candidates = []
+        for artifact in manifest.projections:
+            header, rows = _projection(_artifact_bytes(directory, manifest, artifact.path))
+            if str(header.plan_id) == report["plan_id"] and expected <= {r.path for r in header.references}:
+                candidates.append((artifact, rows))
+        if len(candidates) != 1:
+            return fallback, source
+        artifact, rows = candidates[0]
+        from local_route import projection_words
+        words = projection_words(SimpleNamespace(utterances=[r for r in rows if r.kind == "utterance"]))
+        count = score(report["recording"], words)["controls"]["inserted_characters"]
+        return count, {"basis": "retained-projection", "manifest_sha256": hashlib.sha256(body).hexdigest(),
+                       "projection": artifact.to_dict()}
+    except (OSError, ValueError, KeyError, TypeError, ProviderFailure) as exc:
+        return fallback, {**source, "reason": str(exc)}
 
 
 def recompute_controls(run):
@@ -80,16 +108,22 @@ def recompute_controls(run):
         except (OSError, ValueError, KeyError, TypeError) as exc:
             row.update(status="unavailable", reason=str(exc))
         else:
-            baseline = next((r for _, _, r in reports if r["recording"]["id"] == row["recording"]
+            baseline = next(((p, b, r) for p, b, r in reports if r["recording"]["id"] == row["recording"]
                 and {k: v for k, v in r["variant"].items() if k != "region_policy"} ==
                     {k: v for k, v in variant.items() if k != "region_policy"}
                 and r["variant"]["region_policy"]["mode"] == "off"), None)
-            chars = report["region_metrics"]["control_inserted_characters"]
-            off_chars = baseline["region_metrics"]["control_inserted_characters"] if baseline else None
+            chars, chars_source = inserted_characters(report, path.parent.parent / "media")
+            chars_source["report_sha256"] = hashlib.sha256(body).hexdigest()
+            if baseline:
+                off_chars, off_source = inserted_characters(baseline[2], baseline[0].parent.parent / "media")
+                off_source["report_sha256"] = hashlib.sha256(baseline[1]).hexdigest()
+            else:
+                off_chars, off_source = None, None
             reduction = 1 - chars / off_chars if chars is not None and off_chars else None
             inserted_passes = reduction >= .95 if reduction is not None else None
             row.update(status="recomputed", metrics=metrics, provenance=provenance,
                        control_inserted_characters=chars, ungated_inserted_characters=off_chars,
+                       control_inserted_characters_source=chars_source, ungated_inserted_characters_source=off_source,
                        inserted_character_reduction=reduction, inserted_character_passes=inserted_passes,
                        control_criteria_pass=(metrics["control_core_passes"] and inserted_passes)
                            if metrics["control_core_passes"] is not None and inserted_passes is not None else None)
@@ -98,7 +132,7 @@ def recompute_controls(run):
         raise ValueError("run has no retained control reports")
     return {"schema": "ai-transcribe-control-audit/1", "source_run": run.name,
             "criterion": "selected <= untrusted-frame floor",
-            "floor_basis": "trusted scores zeroed; uncertainty, minimum runs, bridging and padding retained; vocal-presence veto disabled",
+            "floor_basis": "trusted scores zeroed; uncertainty, minimum runs, bridging and padding retained; trusted vocal-presence veto disabled",
             "rows": rows}
 
 
