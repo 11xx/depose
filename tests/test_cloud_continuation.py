@@ -61,6 +61,46 @@ def test_remaining_chunks_change_route_with_exported_attribution(context, monkey
     assert verify_bundle(directory) == ()
 
 
+def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context, monkeypatch, mocked_wait, tmp_path):
+    from ai_transcribe.convert import convert
+    from test_provider_surface import summary
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    left = "An example telling you what it thinks"
+    right = "telling you what it thinks next example"
+    calls = []
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        if model == models[0] and len(calls) > 1:
+            return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
+        return HTTPResponse(200, json.dumps({"text": left if model == models[0] else right, "cost": .001}).encode())
+    request = request_options(request)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=120), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == [models[0]] * 4 + [models[1]]
+    directory = Path(request.bundle_dir)
+    projection = summary(directory)["projection"]
+    header, *rows = map(json.loads, (directory / projection["file"]).read_text().splitlines())
+    routes = {"chunk-1": f"openrouter:{models[0]}", "chunk-2": f"openrouter:{models[1]}"}
+    assert header["options"]["chunk_routes"] == routes
+    boundary, = header["options"]["chunk_text_overlap"]["boundaries"]
+    assert boundary["merged"] and boundary["reason"] == "bounded-local-alignment"
+    assert boundary["left"] == boundary["owner"] == "chunk-1" and boundary["right"] == "chunk-2"
+    assert boundary["removed_right_prefix"] == "telling you what it thinks "
+    assert [r["text"] for r in rows if r["kind"] == "utterance"] == [left, "next example"]
+    retained = records(directory)
+    response_texts = [json.loads((directory / r.data["response"]["path"]).read_bytes())["text"]
+                      for r in retained if r.kind == "cloud-request" and r.data.get("http_status") == 200]
+    assert sorted(response_texts) == sorted([left, right])
+    segments = tmp_path / "segments.jsonl"
+    convert(directory, projection=header["id"], format="segments-jsonl", output=segments)
+    exported = [json.loads(line) for line in segments.read_text().splitlines()]
+    assert [(r["text"], r["route"]) for r in exported] == [(left, routes["chunk-1"]), ("next example", routes["chunk-2"])]
+    assert " ".join(r["text"] for r in exported).count("telling you what it thinks") == 1
+    assert verify_bundle(directory) == ()
+
+
 @pytest.mark.parametrize("failure", ["disabled", "500", "charged", "output", "timeout", "cancel"])
 def test_continuation_requires_enabled_safe_429(context, monkeypatch, mocked_wait, failure):
     request, policy, store = context

@@ -339,7 +339,9 @@ everything through the shared run, including up to three preceding unmatched
 units. Raw responses remain intact. The projection header's `chunk_text_overlap`
 records each boundary's rule, language, search windows, expected size, threshold,
 matched length, offsets and decision reason. Merges also retain the normalized
-run, original left tail, omitted right prefix and owner.
+run, original left tail, omitted right prefix and owner. Across a continuation
+boundary, the merge keeps the left chunk's route and removes a prefix supplied
+by the right chunk's route; `chunk_routes` and boundary evidence record both.
 
 Text alignment does not establish timestamps or exact acoustic ownership.
 Different wording, compound numbers and short or repetitive overlaps can retain
