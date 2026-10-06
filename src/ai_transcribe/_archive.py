@@ -14,7 +14,7 @@ import zstandard as zstd
 
 from . import _durability as disk
 
-LEVEL = 3
+LEVEL = 11
 MANIFEST_MAX_BYTES = 64 * 1024 * 1024
 _TAG = b"ai-transcribe-zstd/1"
 PREFIX = b"\x50\x2a\x4d\x18" + struct.pack("<I", len(_TAG)) + _TAG

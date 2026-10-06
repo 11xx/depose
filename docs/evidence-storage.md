@@ -13,7 +13,7 @@ exports and `runs/run-<id>/evidence/`. Provider calls use their explicit
 
 SHA-256 names, manifest lengths and references describe logical bytes. After
 manifest publication and closure verification, text and detector artifacts use
-independent, checksummed zstd level-3 frames when storage saves at least 5%.
+independent, checksummed zstd level-11 frames when storage saves at least 5%.
 Compressed members retain their logical filenames. Their storage prefix is a
 zstd skippable frame containing `ai-transcribe-zstd/1`, followed by one zstd
 frame; ordinary unmarked bytes remain literal. Files with these exact extensions
@@ -180,6 +180,19 @@ dictionary itself. These measurements represent a 50-minute podcast and a
 | Short | 9 | 2.288 | 1.658 | 1.38 | 302.2 | 1078.9 |
 | Short | 19 | 2.288 | 1.656 | 1.38 | 14.4 | 971.5 |
 
+The podcast's retained text (approximately 14 MB), compressed per member:
+
+| Level | Stored MB | Compression seconds per bundle |
+|---:|---:|---:|
+| 3 | 6.28 | 0.38 |
+| 9 | 6.00 | 0.50 |
+| 11 | 5.99 | 0.64 |
+| 19 | 5.84 | 3.67 |
+
+Decompression speed is independent of the compression level. Level 11 balances
+long-term storage and the one-time compression cost. Level-3 frames use the
+same storage marker and remain readable without migration or recompression.
+
 Record comparisons:
 
 | Job | Mode | Level | Stored MB | Ratio | Compress MB/s | Decompress MB/s |
@@ -226,9 +239,7 @@ Dictionary training took 78.5 ms for the podcast and
 118 and 27 records; their dictionary training took
 14.3 and 4.6 ms.
 
-Level 3 preserves fast writes and reads. Level 9 saves only about 0.293 MB on
-the podcast and 0.002 MB on the short job; level 19 saves about 0.484/0.004 MB
-at substantially higher compression cost. Packing saves about 0.154/0.019 MB
+Packing saves about 0.154/0.019 MB
 of records at level 3. Dictionaries improve the podcast holdout slightly,
 while their storage overhead outweighs savings for the short job. Independent
 frames keep member access and crash recovery simple without an index or a

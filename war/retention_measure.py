@@ -60,7 +60,7 @@ def main():
         small_training_ms = round((time.perf_counter() - started) * 1000, 1)
         packed = b''.join(struct.pack('<I', len(body)) + body for body in records)
         rows, per_file = [], []
-        for level in (3, 9, 19):
+        for level in (3, 9, 11, 19):
             per_file.extend({'path': path, 'level': level, **measure([body], level)}
                             for path, body in members)
             for label, data, dictionary_data in [('per-file', bodies, None), ('records-per-file', records, None),

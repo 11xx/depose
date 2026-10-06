@@ -37,6 +37,20 @@ def test_compression_roundtrip_and_standard_inspection(tmp_path):
                               capture_output=True, check=True).stdout == original
 
 
+def test_level_three_members_remain_readable_with_level_eleven_writer(tmp_path, monkeypatch):
+    directory = tmp_path / "historical"
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "LEVEL", 3)
+        manifest = bundle(directory)
+    physical = {a.path: (directory / a.path).read_bytes() for group in ("files", "records", "projections")
+                for a in getattr(manifest, group)}
+    assert any(body.startswith(archive.PREFIX) for body in physical.values())
+    archive.compress_bundle(directory)
+    assert archive.read_bytes(directory / "manifest.json") == manifest.to_bytes()
+    assert verify_bundle(directory) == ()
+    assert all((directory / path).read_bytes() == body for path, body in physical.items())
+
+
 @pytest.mark.parametrize('damage', ['truncated', 'checksum', 'trailing', 'logical'])
 def test_corrupt_compressed_members_fail_verification(tmp_path, damage):
     directory = tmp_path / 'bundle'
