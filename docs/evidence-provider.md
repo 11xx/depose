@@ -783,7 +783,9 @@ tracks and attributed maps without requiring settled projection rules. Executabl
 bound to the registered executable identity and bytes.
 `published-unsynced` (exit 8) continues to destination verification and records
 the publication outcome in `options.phonotope_execution`; detection is not
-retried. `metadata-limit` (exit 4) refuses the input. `asset-integrity` (exit 9)
+retried. `metadata-limit` (exit 4) makes regions unavailable for the input
+without retrying. Observe continues with fixed segmentation, and gate follows
+its `requires_regions` rule. `asset-integrity` (exit 9)
 makes regions unavailable until an intact executable is registered. Bundle
 `integrity` (exit 4) remains an evidence refusal.
 

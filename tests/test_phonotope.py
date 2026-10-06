@@ -614,7 +614,8 @@ def test_published_unsynced_requires_verification_without_redetection(context, t
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-def test_metadata_limit_refuses_input_without_retry_or_asr(context, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode,required", [("observe", False), ("gate", False), ("gate", True)])
+def test_metadata_limit_makes_regions_unavailable_without_retry(context, tmp_path, monkeypatch, mode, required):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     executable(tmp_path, policy.paths, "metadata-limit")
@@ -626,17 +627,22 @@ def test_metadata_limit_refuses_input_without_retry_or_asr(context, tmp_path, mo
         return run(self, arguments, timeout=timeout)
 
     monkeypatch.setattr(PinnedExecutable, "run", observed)
+    chunks = []
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("ASR after metadata-limit refusal")
+    def worker(path, *args, **kwargs):
+        assert not required, "ASR with required unavailable regions"
+        chunks.extend(json.loads(path.read_text())["chunks"])
+        return fake_worker(path, *args, **kwargs)
 
-    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
-                     runner=FakeTools(duration=30), worker=forbidden)
+    result = provide(replace(request, region_mode=mode, requires_regions=required, fallback=False),
+                     store=store, policy=policy, runner=FakeTools(duration=100), worker=worker)
     assert operations == ["detect"]
-    assert result.status.processing is Processing.FAILED
-    problem = next(p for p in result.problems if p.code is ErrorCode.INVALID_REQUEST)
-    assert "metadata-limit" in problem.recovery[0].arguments["integrity_reason"]
-    assert not any(p.code is ErrorCode.REGIONS_FAILED for p in result.problems)
+    assert result.status.processing is (Processing.UNAVAILABLE if required else Processing.SUCCEEDED)
+    problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_UNAVAILABLE)
+    assert "metadata-limit" in problem.message
+    assert "per-input limit" in problem.message
+    assert not any(p.code in (ErrorCode.INVALID_REQUEST, ErrorCode.REGIONS_FAILED) for p in result.problems)
+    assert [(c["core_start"], c["core_end"]) for c in chunks] == ([] if required else [(0, 60), (60, 100)])
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 

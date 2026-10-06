@@ -190,8 +190,11 @@ def _invoke(executable, arguments, operation, duration, *, execution=None):
         if error["code"] == "asset-integrity":
             raise LocalError("regions-unavailable", "phonotope embedded assets are corrupt (asset-integrity)",
                              "Register an intact phonotope executable.") from exc
+        if error["code"] == "metadata-limit":
+            raise LocalError("regions-unavailable", "phonotope metadata exceeds the per-input limit (metadata-limit)",
+                             "Submit with regions off or split the input before classification.") from exc
         if error["code"] in {"digest-mismatch", "sample-count-mismatch", "unsupported-format",
-                              "invalid-json", "invalid-contract", "integrity", "metadata-limit"}:
+                              "invalid-json", "invalid-contract", "integrity"}:
             raise ValueError(f"phonotope refused input or evidence integrity ({error['code']})") from exc
         if error["code"] == "arguments":
             raise LocalError("regions-unavailable", "phonotope does not support the detection interface",

@@ -80,7 +80,10 @@ release version must match the pinned executable's `--version`; a mismatch is
 an integrity failure.
 Clock comparison preserves binary64 values, including signed zero. Invalid
 input or bundle integrity (`integrity`, exit 4) refuses recognition.
-`metadata-limit` (exit 4) refuses this input without retrying detection.
+`metadata-limit` (exit 4) makes regions unavailable for that input without
+retrying detection. Observe continues with fixed segmentation; gate continues
+only when `requires_regions` is false. The problem retains the metadata-limit
+cause separately from integrity failures.
 `asset-integrity` (exit 9) means the executable's embedded assets are corrupt:
 regions are unavailable, with recovery to register an intact executable.
 It never becomes an input or evidence refusal and is not retried. Detector
