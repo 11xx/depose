@@ -271,3 +271,65 @@ def test_transient_attempt_reservations_stop_retries_at_ceiling(context, mocked_
     assert latest["wait_reason"] == "cost-ceiling-exceeded" and not latest["retry_scheduled"]
     assert latest["billing"] == "documented-unbilled"
     assert verify_bundle(directory) == ()
+
+
+def test_job_wait_limit_is_shared_across_chunks(context, mocked_wait):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"}) if len(calls) % 2 else HTTPResponse(
+            200, b'{"text":"Example", "usage":{"cost":0.001}}')
+    request = cloud(request, cloud_retry={"retry_job_max_wait_seconds": 1})
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
+    assert result.status.processing is Processing.FAILED and result.counts["utterances"] == 1
+    assert len(calls) == 3 and mocked_wait == [1]
+    directory = Path(request.bundle_dir)
+    inference = next(r.data for r in records(directory) if r.kind == "inference")
+    assert inference["requests"][-1]["wait_reason"] == "job-wait-limit"
+    outcome = next(r.data for r in records(directory) if r.kind == "provider-outcome")
+    assert outcome["retry_wait_seconds"] == 1
+    assert verify_bundle(directory) == ()
+
+
+def test_job_wait_limit_is_shared_across_fallback_routes(context, monkeypatch, mocked_wait):
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body)["model"])
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
+    result = provide(replace(request, prefer="cloud", fallback=False, cloud_retry={"retry_job_max_wait_seconds": 1}),
+                     store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert calls == [models[0], models[0], models[1]] and mocked_wait == [1]
+    assert all(r.data["requests"][-1]["wait_reason"] == "job-wait-limit"
+               for r in records(Path(request.bundle_dir)) if r.kind == "inference")
+
+
+def test_job_wait_setting_is_validated_overridden_and_frozen(context, capsys):
+    from ai_transcribe import cli
+    request, policy, store = context
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[cloud]\nretry_job_max_wait_seconds = 12')
+    submitted = submit(cloud(request), store=store)
+    frozen = store.job_status(submitted.job_id).submission.request
+    path.write_text('[cloud]\nretry_job_max_wait_seconds = 6')
+    assert ProvideRequest.from_dict(frozen).to_dict()["cloud_retry"]["retry_job_max_wait_seconds"] == 12
+    assert cli.main(["settings", "--cloud-retry-job-max-wait-seconds", "2", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["cloud_retry"]["retry_job_max_wait_seconds"] == 2
+
+
+@pytest.mark.parametrize("value", [-1, float('inf'), float('nan'), True, 3601, 10**1000])
+def test_invalid_job_wait_limit(value):
+    with pytest.raises(ValueError):
+        retry_policy({"retry_job_max_wait_seconds": value})
+
+
+def test_previous_frozen_retry_policy_uses_builtin_job_wait_limit():
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[cloud]\nretry_job_max_wait_seconds = 2')
+    older = {key: value for key, value in DEFAULTS.items() if key != "retry_job_max_wait_seconds"}
+    assert retry_policy(older)["retry_job_max_wait_seconds"] == 60

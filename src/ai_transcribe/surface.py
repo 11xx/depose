@@ -98,6 +98,11 @@ class ProvideRequest(Wire):
                 del value[key]
         return value
 
+    def reuse_dict(self):
+        value = self.to_dict()
+        value.pop("cloud_retry", None)
+        return value
+
     def __post_init__(self):
         if not self.source or not self.bundle_dir:
             raise ValueError("source and bundle directory are required")
@@ -670,6 +675,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         {"status": status.to_dict(), "problems": [p.to_dict() for p in problems],
          "estimated_cost_usd": float(cloud_budget.committed_usd),
          "reserved_unconfirmed_cost_usd": float(cloud_budget.unconfirmed_usd),
+         "retry_wait_seconds": cloud_budget.retry_wait_seconds,
          "actual_cost_usd": cloud_budget.actual_cost_usd if cloud_budget.reported_costs else 0.0}, tuple(fallbacks)))
     write_summary(writer, acquired=acquired, acquisition_ref=acquisition_ref, prepared=prepared,
                   segmentation=segmentation, planned=planned, projection=projection, projection_ref=projection_ref,

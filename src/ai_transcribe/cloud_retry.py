@@ -9,14 +9,16 @@ from email.utils import parsedate_to_datetime
 from .settings import read_settings, validate
 
 DEFAULTS = {"retry_max_attempts": 3, "retry_max_wait_seconds": 30.0,
-            "retry_wait_cap_seconds": 10.0, "retry_base_seconds": 1.0}
+            "retry_wait_cap_seconds": 10.0, "retry_base_seconds": 1.0,
+            "retry_job_max_wait_seconds": 60.0}
 TRANSIENT = {429, 500, 502, 503, 504}
 
 
 def policy(value=None):
     if value is not None and (not isinstance(value, dict) or set(value) - DEFAULTS.keys()):
         raise ValueError("cloud_retry: unknown option or invalid table")
-    configured = read_settings() if value is None or set(value) != DEFAULTS.keys() else {}
+    retained_keys = DEFAULTS.keys() - {"retry_job_max_wait_seconds"}
+    configured = read_settings() if value is None or not retained_keys <= value.keys() else {}
     result = {key: configured.get(key, default) for key, default in DEFAULTS.items()}
     result.update(value or {})
     for key, item in result.items():

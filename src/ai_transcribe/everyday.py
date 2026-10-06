@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 from . import _durability as disk
 from .auth import try_resolve_api_key
 from .convert import convert, descriptor_path
-from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, Problem, Processing,
+from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Problem, Processing,
                      ProviderFailure, Recovery, Sha256, json_bytes)
 from .evidence import _artifact_path, _verify
 from .inputs import _safe_name, inspect_source, offline_source_id, output_directory
@@ -50,12 +50,16 @@ def _request(args, source, info, bundle):
 
 
 def _signature(request):
-    value = request.to_dict()
+    return _signature_value(request.reuse_dict())
+
+
+def _signature_value(value):
+    value = dict(value)
     del value["bundle_dir"]
-    if not request.source.startswith(("https://", "http://")):
-        value["source_sha256"] = str(observe(Path(request.source)).sha256)
-    if request.info_json:
-        value["info_sha256"] = str(observe(Path(request.info_json)).sha256)
+    if not value["source"].startswith(("https://", "http://")):
+        value["source_sha256"] = str(observe(Path(value["source"])).sha256)
+    if value.get("info_json"):
+        value["info_sha256"] = str(observe(Path(value["info_json"])).sha256)
     return str(Sha256.of(json_bytes(value)))
 
 
@@ -204,13 +208,16 @@ def _route_report(records):
     final = list(dict.fromkeys(p["route"] for r in records if r.kind == "transcription-passes"
         for p in r.data["passes"] if p["kind"] == "transcribe" and p["projection_id"] and p["route"]))
     waits = [{"route": r["route"], "chunk": r["interval"]["id"], "attempt": r["attempt_number"],
-              "seconds": r["wait_seconds"], "reason": r["wait_reason"]}
-             for r in requests if r.get("retry_scheduled")]
+              "seconds": r["wait_seconds"], "reason": r["wait_reason"],
+              "state": r.get("wait_state", "completed"),
+              "elapsed_seconds": r.get("wait_elapsed_seconds")}
+             for r in requests if r.get("retry_scheduled") or r.get("wait_state") == "cancelled"]
     reported = [r["provider_reported_cost_usd"] for r in requests if r.get("provider_reported_cost_usd") is not None]
     cost_basis = "provider-reported" if any(r.data.get("route_kind") == "cloud" for r in inferences) else "local"
     return {"routes_tried": tried, "final_routes": final, "cost_basis": cost_basis,
             "retry_count": sum(r.get("retried", False) for r in requests),
             "wait_seconds": sum(w["seconds"] for w in waits), "waits": waits,
+            "cancelled": bool(outcome and outcome.status.processing is Processing.CANCELLED),
             "unbilled_error_count": sum(r.get("billing") == "documented-unbilled" for r in requests),
             "actual_cost_usd": outcome.data.get("actual_cost_usd") if outcome else None,
             "reserved_unconfirmed_cost_usd": outcome.data.get("reserved_unconfirmed_cost_usd", 0) if outcome else 0,
@@ -312,9 +319,12 @@ def _cost(records, *, reused):
     print("Routes tried: " + (" -> ".join(report["routes_tried"]) or "none"), file=sys.stderr)
     print("Final routes: " + (", ".join(report["final_routes"]) or "none"), file=sys.stderr)
     print(f"Cloud retries: {report['retry_count']}; recorded waits: {report['wait_seconds']:g}s", file=sys.stderr)
+    if report["cancelled"]:
+        print("Job cancelled", file=sys.stderr)
     for wait in report["waits"]:
         print(f"  {wait['route']} / {wait['chunk']} / attempt {wait['attempt']}: "
-              f"{wait['seconds']:g}s ({wait['reason']})", file=sys.stderr)
+              f"{wait['seconds']:g}s ({wait['reason']})"
+              + (f"; cancelled after {wait['elapsed_seconds']:g}s" if wait["state"] == "cancelled" else ""), file=sys.stderr)
     print(f"Reserved but unconfirmed spend: ${report['reserved_unconfirmed_cost_usd']}", file=sys.stderr)
     if report["actual_cost_usd"] is None and report["reported_cost_subtotal_usd"] is not None:
         print(f"Reported cost subtotal: ${report['reported_cost_subtotal_usd']} (incomplete)", file=sys.stderr)
@@ -484,6 +494,10 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
     with _lock(directory):
         entry = _current(directory)
         reused = entry is not None and entry["request_sha256"] == signature and not args.force
+        if entry is not None and not reused and not args.force:
+            saved = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request
+            reused = (entry["request_sha256"] == _signature_value(saved)
+                      and _signature(ProvideRequest.from_dict(saved)) == signature)
         if reused:
             bundle = _bundle_path(directory, entry)
             result = job_result(entry["job_id"], store=store)

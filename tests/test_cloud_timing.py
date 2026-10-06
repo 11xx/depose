@@ -72,7 +72,9 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     timing = TimingObservation.from_dict(record.data['timing'])
     assert timing.basis is origin and timing.reason == reason
     assert timing.status == ('degraded' if reason else 'accepted')
-    assert timing.requested_provider == 'azure'
+    assert timing.provider_options == {'azure': {}}
+    assert 'requested_provider' not in record.data
+    assert record.data['provider_options'] == calls[0]['provider']['options']
     assert timing.reported_provider == response(name)['provider']
     assert timing.requested_model == timing.reported_model == candidate.model
     assert timing.qualification['fixture_sha256'] == candidate.structured_timing.fixture_sha256
@@ -265,3 +267,15 @@ def test_live_qualification_refusal_replays_offline_without_qualifying(context):
     timing=TimingObservation.from_dict(record.data['timing'])
     assert timing.status == 'unavailable' and timing.reason == 'http-429'
     assert timing.qualification is None and candidate.structured_timing is None
+
+
+
+def test_timing_observation_reads_historical_provider_label_as_forwarded_options():
+    original = {
+        "status": "unqualified", "basis": "chunk-only", "reason": "route-not-qualified",
+        "requested_model": "microsoft/mai-transcribe-2", "requested_provider": "azure",
+        "reported_model": None, "reported_provider": None, "qualification": None,
+    }
+    observed = TimingObservation.from_dict(original)
+    assert observed.provider_options == {"azure": {}}
+    assert "requested_provider" not in observed.to_dict()

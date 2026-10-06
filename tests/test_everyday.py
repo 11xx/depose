@@ -9,6 +9,7 @@ import pytest
 from ai_transcribe import cli, everyday
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.convert import verify_conversion
+from ai_transcribe.surface import ProvideRequest
 from ai_transcribe.domain import EvidenceManifest, OpaqueId, Processing, Sha256
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.inputs import output_directory
@@ -541,3 +542,80 @@ def test_everyday_reports_known_subtotal_when_a_chunk_cost_is_missing(context, t
     assert "reported cost unavailable" in stderr
     report = json.loads((path.parent / "usage.json").read_bytes())["route_report"]
     assert report["reported_cost_subtotal_usd"] == .000123456789 and report["actual_cost_usd"] is None
+
+
+def test_retry_settings_and_flags_preserve_job_reuse(command, capsys):
+    from ai_transcribe.settings import settings_path
+    argv, request, policy, store, tools, calls = command
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[cloud]\nretry_max_attempts = 2\nretry_job_max_wait_seconds = 12')
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, _ = current(output.parent)
+    frozen = store.job_status(OpaqueId.parse(first["job_id"])).submission.request
+    assert frozen["cloud_retry"]["retry_max_attempts"] == 2
+    path.write_text('[cloud]\nretry_max_attempts = 4\nretry_job_max_wait_seconds = 6')
+    assert cli.main([*args, "--cloud-retry-max-attempts", "5", "--cloud-retry-job-max-wait-seconds", "3"]) == 0
+    output, stderr = transcript(capsys)
+    assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
+    assert "Task cost: $0 (reused job)" in stderr
+    assert store.job_status(OpaqueId.parse(first["job_id"])).submission.request == frozen
+
+
+@pytest.mark.parametrize("change_source", [False, True])
+def test_retry_aware_signature_from_existing_job_is_reused(command, monkeypatch, capsys, change_source):
+    from ai_transcribe import cloud_retry
+    argv, request, policy, store, tools, calls = command
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    original = everyday._signature
+    defaults = cloud_retry.DEFAULTS
+    with monkeypatch.context() as legacy:
+        legacy.setattr(cloud_retry, "DEFAULTS", {key: value for key, value in defaults.items() if key != "retry_job_max_wait_seconds"})
+        legacy.setattr(everyday, "_signature", lambda request: everyday._signature_value(request.to_dict()))
+        assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, _ = current(output.parent)
+    frozen = store.job_status(OpaqueId.parse(first["job_id"])).submission.request
+    assert "retry_job_max_wait_seconds" not in frozen["cloud_retry"]
+    assert first["request_sha256"] != original(ProvideRequest.from_dict(frozen))
+    if change_source:
+        Path(request.source).write_bytes(b"Different example container")
+    assert cli.main([*args, "--cloud-retry-max-attempts", "1"]) == 0
+    output, stderr = transcript(capsys)
+    if change_source:
+        assert current(output.parent)[0]["job_id"] != first["job_id"] and len(calls["http"]) == 2
+    else:
+        assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
+        assert "Task cost: $0 (reused job)" in stderr
+
+
+def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_path, monkeypatch, capsys):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "2"})
+    def interrupt(_):
+        raise KeyboardInterrupt
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
+    def execute(args):
+        return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    monkeypatch.setattr(cli, "run_everyday", execute)
+    assert cli.main([request.source, "--output-dir", str(tmp_path / "output"), "--model", "openrouter:microsoft/mai-transcribe-2"]) != 0
+    output, stderr = transcript(capsys)
+    entry, bundle = current(output.parent)
+    assert len(calls) == 1 and store.job_status(OpaqueId.parse(entry["job_id"])).status.processing is Processing.CANCELLED
+    evidence = records(bundle)
+    inference = next(r for r in evidence if r.kind == "inference")
+    assert inference.status.processing is Processing.CANCELLED
+    attempt = next(r for r in evidence if r.kind == "cloud-request")
+    assert attempt.status.processing is Processing.CANCELLED
+    assert attempt.data["wait_state"] == "cancelled" and not attempt.data["retry_scheduled"]
+    report = json.loads((output.parent / "usage.json").read_bytes())["route_report"]
+    assert report["cancelled"] and report["waits"][0]["state"] == "cancelled"
+    assert report["routes_tried"] == ["openrouter:microsoft/mai-transcribe-2"]
+    assert report["retry_count"] == 0 and report["reserved_unconfirmed_cost_usd"] > 0
+    assert "Job cancelled" in stderr and "; cancelled" in stderr
+    assert verify_bundle(bundle) == ()

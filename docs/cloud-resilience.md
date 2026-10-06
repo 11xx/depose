@@ -1,7 +1,8 @@
 # Cloud retries and route availability
 
 A chunk has at most three attempts, ten seconds per retry wait, and thirty
-seconds of total scheduled waiting by default. Network processing time is
+seconds of total scheduled waiting per chunk, with sixty seconds shared across
+the entire job, by default. Network processing time is
 separate: the HTTP transport uses a 120-second timeout and a 30-second connect
 timeout. HTTP timeouts bound individual network operations, not an overall chunk or job
 deadline. The total wait limit applies only to scheduled retry sleeps.
@@ -12,14 +13,21 @@ retry_max_attempts = 3
 retry_max_wait_seconds = 30.0
 retry_wait_cap_seconds = 10.0
 retry_base_seconds = 1.0
+retry_job_max_wait_seconds = 60.0
 ```
 
 Attempts must be an integer from 1 to 10. Wait values must be finite numbers
-from zero to sixty seconds. A job's `cloud_retry` object overrides these keys;
+from zero to sixty seconds for chunk waits and from zero to 3,600 seconds for
+the job wait limit. A job's `cloud_retry` object overrides these keys;
 unspecified keys use settings or built-in defaults. Submission retains every
-resolved value. CLI overrides use `--cloud-retry-max-attempts`,
+resolved value. Retry policy is excluded from transcript reuse identity:
+changing these settings or flags reuses an existing job. Its original policy
+stays frozen. Stored signatures that included retry settings are checked against
+the original submission before reuse; source/content changes still miss reuse.
+CLI overrides use `--cloud-retry-max-attempts`,
 `--cloud-retry-max-wait-seconds`, `--cloud-retry-wait-cap-seconds`, and
-`--cloud-retry-base-seconds`. One attempt disables retries.
+`--cloud-retry-base-seconds`, and `--cloud-retry-job-max-wait-seconds`. One
+attempt disables retries.
 
 HTTP 429, 500, 502, 503 and 504 are transient. A complete OpenRouter error
 response without transcript output or reported charges is eligible under a
@@ -42,6 +50,11 @@ check. Each `cloud-request` evidence record retains the HTTP status, allowed
 rate-limit/request-identification headers, exact retained response bytes,
 attempt number, billing treatment, chosen wait and reason. Successful retries
 carry `retried=true`. Authorization and cookies are excluded from headers.
+A retry wait has a scheduling record before sleeping and a terminal request
+record with completed or cancelled wait state and elapsed time. Ctrl-C during
+a wait cancels the request evidence, inference and job without another dispatch;
+the completed HTTP dispatch retains its original outcome. CLI and usage exports
+retain the cancelled wait and any reserved spend.
 
 Read/write timeouts, connection resets after dispatch, interrupted or oversized
 responses, transcript output in an error response and reported charges do not
@@ -61,7 +74,10 @@ The [speech-to-text guide](https://openrouter.ai/docs/guides/overview/multimodal
 uses `/api/v1/audio/transcriptions`. Its structured MAI-Transcribe-2 example
 requests `response_format: "verbose_json"` and
 `timestamp_granularities: ["segment", "word"]`. Normalized timing fields belong
-at the top level. Azure diarization is a provider option. The MAI adapter requests this shape even before qualification, retaining
+at the top level. Azure diarization is a provider option. Request evidence
+records the forwarded `provider_options`, such as `{ "azure": {} }`, separately
+from the reported provider. These options select neither Azure nor any other
+provider. The MAI adapter requests this shape even before qualification, retaining
 structure in response evidence. Projection remains chunk-timed until a live
 qualification establishes returned provider/model identity and valid timing.
 
@@ -117,3 +133,22 @@ cost report. Failed-request billing assumptions and reserved-but-unconfirmed spe
 labelled separately. Reusing
 a job prints its recorded route/wait history and job cost with zero cost for the
 current invocation. `usage.json` contains the same `route_report` object.
+
+
+## Job waiting bound
+
+For each attempted route/pass `r` with `C_r` transport chunks, the per-chunk
+scheduled-wait bound is `W = min(retry_max_wait_seconds,
+(retry_max_attempts - 1) * retry_wait_cap_seconds)`. Without a shared job limit,
+waiting could grow to `sum(C_r * W)`: long recordings multiply the chunk limit,
+and fallback routes or additional cloud passes add their own waits. Transport
+subdivision can increase `C_r`.
+
+The shared job limit bounds scheduled retry waiting to
+`min(retry_job_max_wait_seconds, sum(C_r * W))`. The budget spans every cloud
+chunk, fallback route and `--also` pass in the job. A wait that cannot fit ends
+retries with `job-wait-limit`; fallback eligibility is unchanged, and fresh route
+requests can still execute without a retry wait. Zero excludes positive retry
+waits. Scheduled waits reserve their duration before sleeping; cancellation
+retains that reservation and records elapsed time. Network processing, local
+work and operating-system scheduling overhead are outside this wait budget.

@@ -69,6 +69,7 @@ retry_max_attempts = 3
 retry_max_wait_seconds = 30.0
 retry_wait_cap_seconds = 10.0
 retry_base_seconds = 1.0
+retry_job_max_wait_seconds = 60.0
 [local]
 gpu_memory_margin_mb = 512
 ```
@@ -79,7 +80,8 @@ share one job ceiling. `ai-transcribe settings --json` prints each effective
 value and its source (`default`, `settings` or `request`); it accepts the same
 policy overrides as transcription. `provider list` also reports the policy.
 Submissions retain the effective values and sources, so pending jobs keep their
-policy even if the settings file changes. Request reuse includes that policy.
+policy even if the settings file changes. Request reuse includes routing
+policy and excludes retry settings.
 
 Region selection defaults to `observe` for every engine family. Without a
 registered provider, inherited modes resolve to `off`; ordinary transcription stays complete and regions are

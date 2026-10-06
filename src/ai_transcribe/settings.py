@@ -9,7 +9,7 @@ from pathlib import Path
 
 DEFAULTS = {"prefer": "local", "fallback": True, "max_cost_usd": 0.20, "gpu_memory_margin_mb": 512}
 SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd", "retry_max_attempts", "retry_max_wait_seconds",
-                      "retry_wait_cap_seconds", "retry_base_seconds"),
+                      "retry_wait_cap_seconds", "retry_base_seconds", "retry_job_max_wait_seconds"),
             "local": ("gpu_memory_margin_mb",)}
 
 
@@ -22,6 +22,7 @@ def validate(key, value):
         "prefer": lambda: value in ("local", "cloud") and isinstance(value, str),
         "fallback": lambda: type(value) is bool,
         "max_cost_usd": lambda: type(value) in (int, float) and math.isfinite(value) and value >= 0,
+        "retry_job_max_wait_seconds": lambda: type(value) in (int, float) and 0 <= value <= 3600 and math.isfinite(value),
         "retry_max_attempts": lambda: type(value) is int and 1 <= value <= 10,
         **{name: lambda: type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 60
            for name in ("retry_max_wait_seconds", "retry_wait_cap_seconds", "retry_base_seconds")},
@@ -113,6 +114,7 @@ def add_policy_arguments(parser):
 
 
 def add_retry_arguments(parser):
+    parser.add_argument("--cloud-retry-job-max-wait-seconds", type=float, help="Maximum total retry wait across all cloud routes and chunks")
     parser.add_argument("--cloud-retry-max-attempts", type=int, help="Maximum attempts per chunk (1–10)")
     parser.add_argument("--cloud-retry-max-wait-seconds", type=float, help="Maximum total retry wait per chunk")
     parser.add_argument("--cloud-retry-wait-cap-seconds", type=float, help="Maximum individual retry wait")

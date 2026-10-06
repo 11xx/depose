@@ -11,7 +11,7 @@ import httpx
 
 from . import catalog
 from .cloud_retry import TRANSIENT, billing, wait as retry_wait
-from .cloud_timing import normalize, observation, requested_provider, structured_request
+from .cloud_timing import normalize, observation, provider_options, structured_request
 from .auth import AuthError, resolve_api_key
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
                      PlanInterval, Problem, Processing, Producer, ProviderFailure,
@@ -347,7 +347,7 @@ class CloudEngine:
                 return AttemptOutcome(Status(Processing.SUCCEEDED), (response_ref,))
 
             request_data = {"requested_model": route.model,
-                            "requested_provider": requested_provider(candidate),
+                            "provider_options": provider_options(candidate),
                             "estimated_cost_usd": request_estimate, "interval": chunk.to_dict(),
                             "payload_sha256": str(Sha256.of(request.body)), "request": request_ref.to_dict()}
             rows.append({"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
@@ -408,15 +408,38 @@ class CloudEngine:
                         attempt_problems = (problem,)
                     else:
                         chosen_wait, wait_reason = retry_wait(request_data.get("response_headers", {}), number, options)
+                        if wait_reason != "retry-after-exceeds-cap" and (
+                                context.budget.retry_wait_seconds + chosen_wait > options["retry_job_max_wait_seconds"]):
+                            chosen_wait, wait_reason = 0.0, "job-wait-limit"
                         if waited + chosen_wait > options["retry_max_wait_seconds"]:
                             chosen_wait, wait_reason = 0.0, "total-wait-limit"
                 again = retryable and number < options["retry_max_attempts"] and wait_reason not in (
-                    "attempt-limit", "total-wait-limit", "cost-ceiling-exceeded", "retry-after-exceeds-cap") and status is not Processing.CANCELLED
+                    "attempt-limit", "total-wait-limit", "cost-ceiling-exceeded", "retry-after-exceeds-cap", "job-wait-limit") and status is not Processing.CANCELLED
                 request_data["problems"] = [p.to_dict() for p in attempt_problems]
                 request_data.update(wait_seconds=chosen_wait, wait_reason=wait_reason, retry_scheduled=again,
-                                    retried=number > 1, cumulative_wait_seconds=waited + chosen_wait)
+                                    retried=number > 1, cumulative_wait_seconds=waited + chosen_wait,
+                                    cumulative_job_wait_seconds=context.budget.retry_wait_seconds + chosen_wait,
+                                    wait_state="not-scheduled")
+                wait_ref = None
+                if again:
+                    wait_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-retry-wait",
+                        PRODUCER, options, Status(Processing.NOT_RUN),
+                        tuple(r for r in (planned.record, price_ref, request_ref, response_ref) if r),
+                        {**request_data, "wait_state": "scheduled"}))
+                    refs.append(wait_ref)
+                    context.budget.retry_wait_seconds += chosen_wait
+                    wait_started = time.monotonic()
+                    try:
+                        self.sleep(chosen_wait)
+                        request_data["wait_state"] = "completed"
+                    except KeyboardInterrupt:
+                        status, unavailable, again = Processing.CANCELLED, None, False
+                        attempt_problems = ()
+                        request_data.update(status=status.value, retry_scheduled=False,
+                                            wait_state="cancelled", problems=[])
+                    request_data["wait_elapsed_seconds"] = max(0.0, time.monotonic() - wait_started)
                 request_evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-request", PRODUCER,
-                    {}, Status(status), tuple(r for r in (planned.record, price_ref, request_ref, response_ref) if r), request_data))
+                    {}, Status(status), tuple(r for r in (planned.record, price_ref, request_ref, response_ref, wait_ref) if r), request_data))
                 refs.append(request_evidence)
                 requests.append(request_data)
                 if sent or request_data.get("billing") == "documented-unbilled":
@@ -425,7 +448,6 @@ class CloudEngine:
                 if not again:
                     problems.extend(attempt_problems)
                     break
-                self.sleep(chosen_wait)
                 waited += chosen_wait
                 unavailable = None
             rows.append({"record": "chunk-end", "chunk": {"id": chunk.id},
@@ -441,10 +463,11 @@ class CloudEngine:
                 "actual_cost_usd": context.budget.actual_cost_usd,
                 "committed_cost_usd": float(context.budget.committed_usd),
                 "reserved_unconfirmed_cost_usd": float(context.budget.unconfirmed_usd),
+                "retry_wait_seconds": context.budget.retry_wait_seconds,
                 "started_at": started_at, "finished_at": time.time(),
                 "problem": unavailable.to_dict() if unavailable else None,
                 "requested_model": route.model, "reported_models": [r.get("reported_model") for r in requests],
-                "requested_providers": [r.get("requested_provider") for r in requests],
+                "provider_options": [r.get("provider_options") for r in requests],
                 "reported_providers": [r.get("reported_provider") for r in requests],
                 "timing_observations": [r["timing"] for r in requests if "timing" in r],
                 "requests": requests, "retry_policy": context.policy.cloud_retry,

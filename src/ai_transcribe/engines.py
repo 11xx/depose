@@ -19,6 +19,7 @@ from .stage_tools import Runner
 class CloudBudget:
     committed_usd: Decimal = Decimal(0)
     unconfirmed_usd: Decimal = Decimal(0)
+    retry_wait_seconds: float = 0.0
     reported_costs: list[float | None] = field(default_factory=list)
     references: list[Reference] = field(default_factory=list)
 

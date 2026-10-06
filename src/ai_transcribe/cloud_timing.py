@@ -17,10 +17,19 @@ class TimingObservation(Wire):
     basis: TimingOrigin
     reason: str | None
     requested_model: str
-    requested_provider: str | None
+    provider_options: dict
     reported_model: str | None
     reported_provider: str | None
     qualification: dict | None
+
+
+    @classmethod
+    def from_dict(cls, value):
+        value = dict(value)
+        if "requested_provider" in value:
+            provider = value.pop("requested_provider")
+            value.setdefault("provider_options", {provider: {}} if provider else {})
+        return super().from_dict(value)
 
 
 def structured_request(candidate):
@@ -35,15 +44,14 @@ def structured_request(candidate):
     return {}
 
 
-def requested_provider(candidate):
-    options = structured_request(candidate).get("provider", {}).get("options", {})
-    return next(iter(options), None)
+def provider_options(candidate):
+    return structured_request(candidate).get("provider", {}).get("options", {})
 
 
 def observation(candidate, raw, *, status="unavailable", reason=None):
     qualification = candidate.structured_timing
     return TimingObservation(status, TimingOrigin.CHUNK_ONLY, reason, candidate.model,
-        requested_provider(candidate),
+        provider_options(candidate),
         raw.get("model") if isinstance(raw.get("model"), str) else None,
         raw.get("provider") if isinstance(raw.get("provider"), str) else None,
         asdict(qualification) if qualification else None)

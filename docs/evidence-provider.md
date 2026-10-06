@@ -428,7 +428,8 @@ Missing declared arrays or contradictions discard the chunk's native timing and
 retain its full text on the core interval. No words receive estimated times.
 Unqualified routes ignore unsolicited timing fields. A typed `TimingObservation`
 in each `cloud-request` records `accepted`, `degraded`, `unqualified` or
-`unavailable`, its basis, reason and requested/reported identities. Timing
+`unavailable`, its basis, reason, requested model, forwarded `provider_options` and reported
+model/provider identities. Timing
 degradation completes the transcription without activating route fallback.
 
 OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
@@ -463,7 +464,8 @@ JSON interpretation cannot remove the response artifact. Transport exceptions
 leave the child attempt indeterminate and prevent further automatic dispatch.
 A response interrupted during reading retains its prefix with the same rule.
 
-Price evidence and the duration estimate are rechecked before every request.
+Price evidence and the duration estimate are rechecked before each chunk.
+Each retry checks its reserved estimate against the remaining cost ceiling.
 Missing or stale rates refuse with `cost-unverifiable`; an estimate exceeding
 the ceiling refuses with `cost-ceiling-exceeded`, naming `--max-cost`.
 The job also tracks conservative charges for every authorized request, including
@@ -1021,8 +1023,11 @@ The [configuration file](../README.md#configuration) is read with stdlib TOML.
 `ProvideRequest` accepts optional `prefer`, `fallback`, `max_cost_usd` and
 `gpu_memory_margin_mb` overrides. Submission resolves them before storing the
 request and freezes their values and provenance in `policy_sources`. Running
-that job uses the retained snapshot. Changing settings participates in everyday
-request reuse and produces a different request fingerprint.
+that job uses the retained snapshot. Routing settings participate in everyday
+request reuse and produce a different request fingerprint. Retry policy is
+frozen separately in `cloud_retry` and is excluded from reuse identity.
+[Cloud resilience](cloud-resilience.md) defines its chunk/job wait limits and
+per-job overrides.
 
 `ai-transcribe settings --json` observes the effective defaults without reading
 credentials or local assets. `--prefer`, `--fallback` / `--no-fallback`, `--max-cost` and
