@@ -46,6 +46,16 @@ def detection(directory):
     return SpeechMap.from_dict(record.data["speech_map"])
 
 
+def retain_evidence_document(writer, body):
+    from ai_transcribe.domain import Artifact, Sha256
+
+    manifest = writer.finish()
+    digest = Sha256.of(body)
+    artifact = Artifact(f"files/sha256-{digest}.json", digest, len(body), "phonotope-evidence")
+    (writer.directory / artifact.path).write_bytes(body)
+    (writer.directory / "manifest.json").write_bytes(replace(manifest, files=(*manifest.files, artifact)).to_bytes())
+
+
 def test_sparse_native_spikes_do_not_select_whole_partition_cells(audio, tmp_path):
     from ai_transcribe.local.assets import LocalPaths
     from ai_transcribe.regions import RegionSegmenter
@@ -532,21 +542,12 @@ def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
 
 @pytest.mark.parametrize("mode", ["missing-energy-rule", "missing-class-rule", "missing-segment-rule", "missing-resolved-device"])
 def test_retained_prerelease_document_is_refused_as_contract_mismatch(audio, tmp_path, mode):
-    from ai_transcribe.domain import Sha256
-
     reference, writer = audio
     directory = tmp_path / "historical"
     bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
                        "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, mode)
     body = (directory / "evidence.json").read_bytes()
-    writer.finish()
-    destination = writer.directory / "files" / f"sha256-{Sha256.of(body)}.json"
-    destination.write_bytes(body)
-    manifest_path = writer.directory / "manifest.json"
-    manifest = json.loads(manifest_path.read_bytes())
-    manifest["files"].append({"path": str(destination.relative_to(writer.directory)),
-                              "sha256": str(Sha256.of(body)), "bytes": len(body), "role": "phonotope-evidence"})
-    manifest_path.write_text(json.dumps(manifest))
+    retain_evidence_document(writer, body)
     problems = verify_bundle(writer.directory)
     assert len(problems) == 1
     assert "phonotope-regions/1 contract mismatch" in problems[0].message
@@ -703,7 +704,9 @@ def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_p
     assert result.status.processing is Processing.SUCCEEDED, result.problems
     contracts = {}
     assert verify_bundle(directory, phonotope_contracts=contracts) == ()
-    assert "historical" in contracts.values()
+    evidence_paths = {a["path"] for a in json.loads((directory / "manifest.json").read_bytes())["files"]
+                      if a["role"] == "phonotope-evidence"}
+    assert contracts == {path: "historical" for path in evidence_paths}
     inspected = job_result(result.job_id, store=store)
     assert inspected.status.reference_integrity is not ReferenceIntegrity.CORRUPT
     assert inspected.data["phonotope_contracts"] == contracts
@@ -808,4 +811,60 @@ def test_resolved_devices_and_null_cpu_identity_survive_ingestion(context, tmp_p
     result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
                      runner=FakeTools(duration=30), worker=fake_worker)
     assert result.status.processing is Processing.SUCCEEDED, result.problems
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    directory = Path(request.bundle_dir)
+    contracts = {}
+    assert verify_bundle(directory, phonotope_contracts=contracts) == ()
+    evidence_path = detection(directory).options["bundle"]["files"]["evidence.json"]["path"]
+    assert contracts == {evidence_path: "settled"}
+
+
+@pytest.mark.parametrize("field", ["disagreement-kind", "requested-device", "smoothing-frames", "nullable-device"])
+def test_earlier_prerelease_shapes_are_incompatible(audio, tmp_path, field):
+    from ai_transcribe.phonotope import EVIDENCE, retained_document
+    from historical_phonotope_fixture import historical_bundle
+
+    reference, writer = audio
+    directory = tmp_path / "prerelease"
+    historical_bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
+        "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, mode="conflict")
+    evidence = json.loads((directory / "evidence.json").read_bytes())
+    values = evidence["passes"][1]["options"]["values"]
+    if field == "disagreement-kind":
+        assert evidence["disagreements"]
+        for disagreement in evidence["disagreements"]:
+            del disagreement["kind"]
+    elif field == "requested-device":
+        del values["requested_device"]
+    elif field == "smoothing-frames":
+        for cls in values["classes"]:
+            del cls["smoothing_frames"]
+    else:
+        values["device"] = None
+    body = json.dumps(evidence).encode()
+    with pytest.raises(ValueError, match="phonotope-regions/1 contract mismatch"):
+        retained_document(body, EVIDENCE)
+    retain_evidence_document(writer, body)
+    problems = verify_bundle(writer.directory)
+    assert len(problems) == 1
+    assert "phonotope-regions/1 contract mismatch" in problems[0].message
+    assert "digest" not in problems[0].message
+
+
+@pytest.mark.parametrize("mode", ["gpu-device-cpu-identity", "null-success-device", "empty-device"])
+def test_retained_device_mismatch_reports_the_settled_error(audio, tmp_path, mode):
+    from ai_transcribe.phonotope import EVIDENCE, _json, retained_document
+
+    reference, writer = audio
+    directory = tmp_path / "invalid-device"
+    bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
+        "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, mode)
+    body = (directory / "evidence.json").read_bytes()
+    with pytest.raises(ValueError, match="resolved device or CPU identity") as strict:
+        _json(body, EVIDENCE)
+    with pytest.raises(ValueError) as retained:
+        retained_document(body, EVIDENCE)
+    assert str(retained.value) == str(strict.value)
+    retain_evidence_document(writer, body)
+    problems = verify_bundle(writer.directory)
+    assert len(problems) == 1
+    assert str(strict.value) in problems[0].message

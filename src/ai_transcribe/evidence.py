@@ -277,7 +277,7 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
                         if length > 64 * 1024 * 1024:
                             raise ValueError("phonotope contract mismatch: document exceeds contract limit")
                         _, contract = retained_document(bytes(body), phonotope_shapes[artifact.role])
-                        if phonotope_contracts is not None:
+                        if phonotope_contracts is not None and artifact.role == "phonotope-evidence":
                             phonotope_contracts[path] = contract
                         contents[path] = bytes(body)
                     except LocalError as exc:

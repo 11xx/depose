@@ -6,8 +6,8 @@ from pathlib import Path
 from phonotope_fixture import bundle, canonical, digest, summary
 
 
-def historical_bundle(directory, descriptor):
-    bundle(directory, descriptor, "music")
+def historical_bundle(directory, descriptor, mode="music"):
+    bundle(directory, descriptor, mode)
     evidence = json.loads((directory / "evidence.json").read_bytes())
     for item in evidence["passes"]:
         values = item["options"]["values"]

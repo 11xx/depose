@@ -107,9 +107,11 @@ hysteresis. Native frames supply selection scores; verified smoothed states
 and hysteresis determine active labels.
 
 Detection always runs against the reference PCM; retained region bundles are
-historical outputs and are not reused for detection. Bundle inspection applies
-the strict phonotope document contracts and reports a contract mismatch for
-incompatible retained evidence, including missing rule identifiers. The
+historical outputs and are not reused for detection. Bundle inspection accepts
+the settled contract and the last pre-settled shape with rule-free options and
+a non-nullable device. Compatibility states apply only to evidence documents;
+manifest and partition contracts are shared by both shapes. Incompatible
+retained evidence reports the settled reader's contract mismatch. The
 executable verification cache remains scoped to executable identity and bytes;
 evidence contract compatibility does not invalidate its entries.
 

@@ -153,10 +153,13 @@ def retained_document(body, shape):
     """Read settled or historical evidence without changing retained bytes."""
     try:
         return _json(body, shape), "settled"
-    except ValueError:
+    except ValueError as settled_error:
         if shape is not EVIDENCE:
             raise
-        return _json(body, shape, historical=True), "historical"
+        try:
+            return _json(body, shape, historical=True), "historical"
+        except ValueError:
+            raise settled_error from None
 
 
 def _invoke(executable, arguments, operation, duration, *, execution=None):
