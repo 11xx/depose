@@ -16,12 +16,10 @@ DEFAULTS = {"retry_max_attempts": 3, "retry_max_wait_seconds": 30.0,
 TRANSIENT = {429, 500, 502, 503, 504}
 
 
-def policy(value=None):
+def policy(value=None, *, frozen=False):
     if value is not None and (not isinstance(value, dict) or set(value) - DEFAULTS.keys()):
         raise ValueError("cloud_retry: unknown option or invalid table")
-    retained_keys = {"retry_max_attempts", "retry_max_wait_seconds", "retry_wait_cap_seconds",
-                     "retry_base_seconds", "retry_job_max_wait_seconds"}
-    configured = read_settings() if value is None or not retained_keys <= value.keys() else {}
+    configured = {} if frozen or value is not None and DEFAULTS.keys() <= value.keys() else read_settings()
     result = {key: configured.get(key, default) for key, default in DEFAULTS.items()}
     result.update(value or {})
     for key, item in result.items():

@@ -28,8 +28,12 @@ a qualifying 429 extends that limit; a subsequent 5xx or setup failure uses
 the ordinary limit. Wait values must be finite numbers
 from zero to sixty seconds for chunk waits and from zero to 3,600 seconds for
 the job wait limit. A job's `cloud_retry` object overrides these keys;
-unspecified keys use settings or built-in defaults. Submission retains every
-resolved value. API overrides and CLI flags share this merge: supplying all
+unspecified keys use settings or built-in defaults, including when the override
+supplies every legacy retry key. Submission retains every resolved value with
+`cloud_retry_frozen: true`. Stored-submission readers explicitly freeze older
+requests before filling absent keys with built-in defaults; current operator
+settings cannot alter a frozen job. API overrides without the frozen marker
+inherit each omitted setting. API overrides and CLI flags share this merge: supplying all
 per-chunk keys still inherits the configured job wait limit unless explicitly
 overridden. Retry policy is excluded from transcript reuse identity:
 changing these settings or flags reuses an existing job. Its original policy
@@ -68,7 +72,10 @@ rate-limit/request-identification headers, exact retained response bytes,
 attempt number, billing treatment, chosen wait and reason. Dispatch records
 include `dispatched_at_utc` (UTC ISO 8601) and `dispatch_job_offset_seconds`
 (monotonic seconds from pipeline start, shared across routes and passes).
-Undispatched requests retain null timestamps. Benchmark spend records carry
+Known credential and connection-setup refusals retain null timestamps and do
+not move the route's dispatch clock. Confirmed responses and ambiguous delivery
+retain the transport invocation's timestamp; response receipt publishes that
+captured start time rather than substituting completion time. Benchmark spend records carry
 the same fields at their guarded transport boundary and retain the allowed
 response headers. Successful retries
 carry `retried=true`. Authorization and cookies are excluded from headers.

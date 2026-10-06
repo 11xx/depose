@@ -257,15 +257,21 @@ class CloudEngine:
                     refs.append(record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-pacing-wait",
                         PRODUCER, options, Status(state), (scheduled,), data)))
             dispatched = time.monotonic()
-            pace.last_dispatch = dispatched
-            request_data.update(dispatch_job_offset_seconds=max(0.0, dispatched - context.budget.started_monotonic),
-                                dispatched_at_utc=datetime.fromtimestamp(time.time(), timezone.utc).isoformat())
+            dispatch_data = {"dispatch_job_offset_seconds": max(0.0, dispatched - context.budget.started_monotonic),
+                             "dispatched_at_utc": datetime.fromtimestamp(time.time(), timezone.utc).isoformat()}
+            def mark_dispatched():
+                pace.last_dispatch = dispatched
+                request_data.update(dispatch_data)
             context.budget.commit(request_data["estimated_cost_usd"])
             try:
                 response = self.transport(request)
             except (TransportUnavailable, httpx.ConnectError, httpx.ConnectTimeout):
                 context.budget.refund(request_data["estimated_cost_usd"])
                 raise
+            except BaseException:
+                mark_dispatched()
+                raise
+            mark_dispatched()
             pace.observe(response.status, _response_headers(response.headers), options,
                          monotonic=time.monotonic(), wall=time.time())
             return response
@@ -383,7 +389,7 @@ class CloudEngine:
                     if response.status == 429 and treatment == "documented-unbilled":
                         pace = PACER.route(route.id)
                         with pace.lock:
-                            if pace.interval > 0:
+                            if pace.interval > 0 and pace.headers == request_data["response_headers"]:
                                 pace.rate_limit_eligible = True
                     retryable = response.status in TRANSIENT and treatment == "documented-unbilled"
                     if route.backend == "openrouter":

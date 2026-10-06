@@ -76,11 +76,13 @@ class ProvideRequest(Wire):
     region_options: dict | None = None
     region_policy_sources: dict | None = None
     cloud_retry: dict | None = None
+    cloud_retry_frozen: bool = False
 
     def to_dict(self):
         from .cloud_retry import policy as retry_policy
         value = super().to_dict()
-        value["cloud_retry"] = retry_policy(self.cloud_retry)
+        value["cloud_retry"] = retry_policy(self.cloud_retry, frozen=self.cloud_retry_frozen)
+        value["cloud_retry_frozen"] = True
         resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
                                     max_cost_usd=self.max_cost_usd, gpu_memory_margin_mb=self.gpu_memory_margin_mb)
         value.update(resolved.values, policy_sources=resolved.evidence())
@@ -101,14 +103,17 @@ class ProvideRequest(Wire):
     def reuse_dict(self):
         value = self.to_dict()
         value.pop("cloud_retry", None)
+        value.pop("cloud_retry_frozen", None)
         return value
 
     def __post_init__(self):
         if not self.source or not self.bundle_dir:
             raise ValueError("source and bundle directory are required")
         from .cloud_retry import policy as retry_policy
+        if type(self.cloud_retry_frozen) is not bool:
+            raise ValueError("cloud_retry_frozen: expected boolean")
         if self.cloud_retry is not None:
-            retry_policy(self.cloud_retry)
+            retry_policy(self.cloud_retry, frozen=self.cloud_retry_frozen)
         region_overrides(region_mode=self.region_mode, requires_regions=self.requires_regions,
                          region_provider=self.region_provider, region_options=self.region_options)
         if self.region_policy_sources is not None:
@@ -312,7 +317,7 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
         from .enrich import run_enrichment
         return run_enrichment(identifier, snapshot, store=store, policy=policy, runner=runner,
                               worker=worker, authority=authority)
-    request = _request(snapshot.submission.request)
+    request = _request({**snapshot.submission.request, "cloud_retry_frozen": True})
     policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline,
                                       prefer=request.prefer, fallback=request.fallback,
                                       gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources,

@@ -355,3 +355,41 @@ def test_four_key_api_override_inherits_and_freezes_job_wait_setting(context):
     assert frozen["cloud_retry"] == {**older, "retry_job_max_wait_seconds": 2}
     path.write_text('[cloud]\nretry_job_max_wait_seconds = 6')
     assert ProvideRequest.from_dict(frozen).to_dict()["cloud_retry"] == frozen["cloud_retry"]
+
+
+def test_complete_legacy_override_inherits_every_omitted_setting(context):
+    request, _, store = context
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[cloud]\nrate_limit_chunk_fallback = false\nretry_rate_limit_max_attempts = 12\npacing_wait_seconds_per_chunk = 20')
+    legacy = {key: DEFAULTS[key] for key in ("retry_max_attempts", "retry_max_wait_seconds", "retry_wait_cap_seconds",
+                                           "retry_base_seconds", "retry_job_max_wait_seconds")}
+    options = retry_policy(legacy)
+    assert options["rate_limit_chunk_fallback"] is False
+    assert options["retry_rate_limit_max_attempts"] == 12
+    assert options["pacing_wait_seconds_per_chunk"] == 20
+    submitted = submit(cloud(request, cloud_retry=legacy), store=store)
+    frozen = store.job_status(submitted.job_id).submission.request
+    assert frozen["cloud_retry_frozen"] is True and frozen["cloud_retry"] == options
+    path.write_text('[cloud]\nrate_limit_chunk_fallback = true\nretry_rate_limit_max_attempts = 2')
+    assert ProvideRequest.from_dict(frozen).to_dict()["cloud_retry"] == options
+
+
+def test_older_stored_submission_uses_frozen_builtin_defaults(context, monkeypatch):
+    request, policy, store = context
+    retained = cloud(request).to_dict()
+    retained.pop("cloud_retry_frozen")
+    for key in ("retry_rate_limit_max_attempts", "rate_limit_chunk_fallback", "pacing_wait_seconds_per_chunk"):
+        retained["cloud_retry"].pop(key)
+    receipt = store.submit(retained)
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[cloud]\nrate_limit_chunk_fallback = false\nretry_rate_limit_max_attempts = 12\npacing_wait_seconds_per_chunk = 20')
+    result = run(receipt.job_id, store=store, policy=policy, runner=FakeTools(duration=1),
+                 http_transport=lambda _: HTTPResponse(200, b'{"text":"Example"}'))
+    assert result.status.processing is Processing.SUCCEEDED
+    data = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "inference")
+    assert data["retry_policy"]["rate_limit_chunk_fallback"] is True
+    assert data["retry_policy"]["retry_rate_limit_max_attempts"] == 8
+    assert data["retry_policy"]["pacing_wait_seconds_per_chunk"] == 10
+    assert store.job_status(receipt.job_id).submission.request == retained

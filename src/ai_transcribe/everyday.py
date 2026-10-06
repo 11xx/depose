@@ -516,7 +516,7 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
                     raise
             else:
                 reused = (entry["request_sha256"] == _signature_value(saved)
-                          and _signature(ProvideRequest.from_dict(saved)) == signature)
+                          and _signature(ProvideRequest.from_dict({**saved, "cloud_retry_frozen": True})) == signature)
         if reused:
             bundle = _bundle_path(directory, entry)
             result = job_result(entry["job_id"], store=store)

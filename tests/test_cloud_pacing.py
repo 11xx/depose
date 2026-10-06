@@ -183,3 +183,29 @@ def test_sixty_chunks_complete_with_separate_scaling_pacing_allowance(context, m
     assert sum(waits) == pytest.approx(outcome["pacing_wait_seconds"] + outcome["retry_wait_seconds"])
     assert not any(r.data.get("pacing_refusal") for r in retained if r.kind == "cloud-request")
     assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("failure", ["credentials", "connect", "connect-timeout"])
+def test_known_undispatched_failures_leave_timestamps_and_pacing_clock_untouched(context, monkeypatch, failure):
+    import httpx
+    from ai_transcribe import cloud as adapter
+    from ai_transcribe.cloud import TransportUnavailable
+    request, policy, store = context
+    clock = [10.0]
+    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
+    pace = adapter.PACER.route("openrouter:microsoft/mai-transcribe-2")
+    pace.last_dispatch = 1
+    pace.last_accepted_dispatch = 1
+    def transport(_):
+        clock[0] += 1
+        if failure == "credentials":
+            raise TransportUnavailable
+        raise (httpx.ConnectError if failure == "connect" else httpx.ConnectTimeout)("Example setup failure")
+    request = cloud(request, cloud_retry={"retry_max_attempts": 1})
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.UNAVAILABLE
+    request_data = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request")
+    assert request_data["dispatched_at_utc"] is None and request_data["dispatch_job_offset_seconds"] is None
+    assert pace.last_dispatch == pace.last_accepted_dispatch == 1
+    outcome = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "provider-outcome")
+    assert outcome["estimated_cost_usd"] == outcome["reserved_unconfirmed_cost_usd"] == 0
