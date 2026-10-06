@@ -73,6 +73,10 @@ Setting `PHONOTOPE_BIN` also verifies every reconstructed bundle with the real
 binary.
 The trust probe uses `Policy(1, 0, 0, 0)` on recipes whose vocal scores are
 strictly below 1; this probe does not measure trust for scores exactly equal to 1.
+A synthetic hour with varying binary32 scores and sparse spikes checks that
+each detection/region/plan record stays below 200 KB and all nine tested records
+stay below 500 KB, including repeated cap reductions. Integrity tests require
+planning to reject changed native sidecars and changed region records.
 
 ```sh
 uv run pytest -q tests/test_frame_parity.py
