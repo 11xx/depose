@@ -438,9 +438,8 @@ Each report and `summary.md` includes:
   samples. Trusted detector-classified vocal-presence vetoes are disabled for
   this counterfactual so false alarms remain visible. The floor includes edge
   padding and the uncovered tail; it is not the raw duration of uncertain cells.
-  `control_core_limit_seconds = untrusted_frame_floor_seconds +
-  2 * padding_seconds + uncovered_detector_tail_seconds` adds a separate
-  tolerance to that floor. `false_positive_excess_seconds` is selected time
+  `control_core_limit_seconds = untrusted_frame_floor_seconds` uses that
+  floor as the complete tolerance. `false_positive_excess_seconds` is selected time
   minus the floor, clamped at zero. `control_core_passes` compares integer sample
   counts against the limit. Missing native evidence retains null measurements,
   rather than a zero floor or a pass. Recording rows show floor, excess, tail,
@@ -472,12 +471,11 @@ policy evaluation and accuracy totals; they do not claim completed recognition.
 
 These measurements supply controls and subtitle/Whisper audits for gate
 qualification. On pure non-vocal controls, gate acceptance requires ASR
-selected core time of at most the untrusted-frame floor plus `2 * padding_seconds`
-and any uncovered detector tail per control, and at least 95% fewer inserted
+selected core time of at most the untrusted-frame floor per control, and at least 95% fewer inserted
 characters versus ungated transcription. At 1 s padding, a fully trusted,
-continuously non-vocal control has 2 s of floor and selected core, a 4 s control
+continuously non-vocal control has 2 s of floor and selected core, a 2 s control
 limit, and 4 s of dispatched input. A 20 ms uncovered detector tail gives a
-2.02 s floor, a 4.04 s limit and 4.02 s of input. Interior uncertainty can raise
+2.02 s floor, a 2.02 s limit and 4.02 s of input. Interior uncertainty can raise
 the floor further through minimum-run, bridging and padding rules.
 Input dispatch includes chunk context and
 is reported alongside for information. Gate acceptance also requires

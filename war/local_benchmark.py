@@ -362,7 +362,7 @@ def write_summary(path, reports):
                   f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}"]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
     lines.extend(["", "## Region audits per recording", "",
-        "Pure non-vocal control acceptance: selected core time is at most the untrusted-frame floor plus 2 × padding_seconds plus the uncovered detector tail per control, and inserted characters drop by at least 95% versus ungated transcription.", "",
+        "Pure non-vocal control acceptance: selected core time is at most the untrusted-frame floor per control, and inserted characters drop by at least 95% versus ungated transcription.", "",
         "The floor selects untrusted frames with trusted vocal scores zeroed, preserving run length, bridging, boundary padding and uncovered samples. Trusted vocal-presence vetoes do not inflate it. False-positive excess is selected core time minus the floor, clamped at zero.", "",
         "Selected core seconds count the selection map once, before chunk context. ASR input dispatched seconds are reported for information and include chunk context. Worker eligibility does not establish gate acceptance.", "",
         "Subtitle and auditor counts show contained/overlapping normalized units. Unavailable audits cannot qualify a gate.", "",

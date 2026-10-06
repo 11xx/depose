@@ -97,7 +97,7 @@ def recompute_controls(run):
     if not rows:
         raise ValueError("run has no retained control reports")
     return {"schema": "ai-transcribe-control-audit/1", "source_run": run.name,
-            "criterion": "selected <= untrusted-frame floor + 2 * padding + uncovered tail",
+            "criterion": "selected <= untrusted-frame floor",
             "floor_basis": "trusted scores zeroed; uncertainty, minimum runs, bridging and padding retained; vocal-presence veto disabled",
             "rows": rows}
 

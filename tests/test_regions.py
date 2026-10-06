@@ -258,3 +258,20 @@ def test_detector_failure_keeps_unknown_coverage_even_for_empty_asr(audio):
     projection = project(tuple(rows), planned.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
                          references=(segmentation.record, planned.record))
     assert {c.state for c in projection.coverage} == {CoverageState.CLASSIFICATION_UNKNOWN, CoverageState.TRANSCRIBED_EMPTY}
+
+
+def test_control_floor_rejects_one_trusted_false_alarm_island(audio):
+    from local_regions import control_core_metrics
+
+    reference, writer = audio
+    detected = segment_audio(reference, writer, segmenter=MapSegmenter(
+        region_map(reference, [low(40), vocal(40.01), low(100)], writer=writer)))
+    policy = RegionPolicy(mode="gate")
+    result = segment_audio(reference, writer, segmenter=RegionSegmenter(detected, policy, {}))
+    samples = sum(round(r.end * reference.sample_rate) - round(r.start * reference.sample_rate)
+                  for r in result.speech_map.regions if r.selection is Selection.SELECTED)
+    metrics = control_core_metrics(detected, reference, policy, samples)
+    assert metrics["untrusted_frame_floor_seconds"] == 2
+    assert metrics["control_core_limit_seconds"] == 2
+    assert metrics["false_positive_excess_seconds"] > 2
+    assert metrics["control_core_passes"] is False

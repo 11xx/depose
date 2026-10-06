@@ -69,10 +69,7 @@ def untrusted_frame_floor_samples(detected, reference, policy):
 
 def control_core_metrics(detected, reference, policy, selected_samples):
     floor = untrusted_frame_floor_samples(detected, reference, policy)
-    tail = detector_tail_seconds(detected, reference)
-    allowance = (2 * round(policy.padding_seconds * reference.sample_rate)
-                 + round(tail * reference.sample_rate)) if tail is not None else None
-    limit = floor + allowance if floor is not None and allowance is not None else None
+    limit = floor
     return {"untrusted_frame_floor_seconds": floor / reference.sample_rate if floor is not None else None,
             "false_positive_excess_seconds": max(0, selected_samples - floor) / reference.sample_rate
                 if floor is not None else None,

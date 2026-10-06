@@ -47,7 +47,7 @@ def test_control_floor_preserves_uncertainty_minimum_padding_and_bridging(audio,
     metrics = control_core_metrics(detected, reference, RegionPolicy(mode="gate", **options), 100 * 16000)
     assert metrics["untrusted_frame_floor_seconds"] == floor
     assert metrics["false_positive_excess_seconds"] == 100 - floor
-    assert metrics["control_core_limit_seconds"] == floor + 2 * options.get("padding_seconds", 1)
+    assert metrics["control_core_limit_seconds"] == floor
     assert metrics["control_core_passes"] is False
 
 
@@ -122,7 +122,7 @@ def test_regions_shared_across_engines_and_audited_against_ungated_words(tmp_pat
     assert len(bench.language_totals(reports)) == 6
     text = (output / "summary.md").read_text()
     assert "Region totals per stratum" in text and "Whisper would skip" in text
-    assert "selected core time is at most the untrusted-frame floor plus 2 × padding_seconds" in text
+    assert "selected core time is at most the untrusted-frame floor per control" in text
     assert "Selected core s" in text and "ASR input dispatched s" in text
     summary = json.loads((output / "summary.json").read_text())
     assert summary["schema"] == "ai-transcribe-local-benchmark-summary/3"
@@ -229,7 +229,7 @@ def test_pure_control_reports_selected_core_tail_allowance_and_input_dispatch(tm
     assert metrics["uncovered_detector_tail_seconds"] == pytest.approx(tail)
     assert metrics["untrusted_frame_floor_seconds"] == pytest.approx(2 * padding + tail)
     assert metrics["false_positive_excess_seconds"] == 0
-    assert metrics["control_core_limit_seconds"] == pytest.approx(4 * padding + 2 * tail)
+    assert metrics["control_core_limit_seconds"] == pytest.approx(2 * padding + tail)
     assert metrics["control_core_passes"] is True
     assert metrics["asr_seconds_dispatched"] == pytest.approx(4 * padding + tail)
     assert metrics["control_inserted_characters"] is not None
@@ -268,7 +268,7 @@ def test_retained_control_audit_uses_evidence_and_never_overwrites_reports(tmp_p
     off, gate = revised["rows"]
     assert gate["status"] == "recomputed"
     assert gate["metrics"]["untrusted_frame_floor_seconds"] == pytest.approx(2.02)
-    assert gate["metrics"]["control_core_limit_seconds"] == pytest.approx(4.04)
+    assert gate["metrics"]["control_core_limit_seconds"] == pytest.approx(2.02)
     assert gate["metrics"]["false_positive_excess_seconds"] == 0
     assert gate["metrics"]["control_core_passes"] is True
     assert off["metrics"]["control_core_passes"] is False
@@ -388,7 +388,7 @@ def test_gate_on_instrumental_requires_asr_assets_for_padded_edges(tmp_path):
     assert gate["regions"]["skipped"] == [{"start": 1, "end": 60.25, "reason": "not-transcribed-non-vocal"}]
     assert gate["region_metrics"]["asr_seconds_dispatched"] == 0
     assert gate["region_metrics"]["selected_core_seconds"] == 2
-    assert gate["region_metrics"]["control_core_limit_seconds"] == 4
+    assert gate["region_metrics"]["control_core_limit_seconds"] == 2
     assert gate["region_metrics"]["control_inserted_characters"] is None
     assert gate["region_metrics"]["control_loops"] is None
     assert gate["passes"] == []
@@ -457,7 +457,7 @@ def test_cohere_observe_and_gate_dispatch_passes_on_same_map(tmp_path, monkeypat
     assert 0 < gate["region_metrics"]["asr_seconds_dispatched"] < 61.25 and auditor["status"] == "skipped"
     assert gate["region_metrics"]["selected_core_seconds"] == 2
     assert gate["region_metrics"]["uncovered_detector_tail_seconds"] == 0
-    assert gate["region_metrics"]["control_core_limit_seconds"] == 4
+    assert gate["region_metrics"]["control_core_limit_seconds"] == 2
     assert gate["region_metrics"]["asr_seconds_dispatched"] == 4
     assert gate["regions"]["skipped"] == [{"start": 1, "end": 60.25, "reason": "not-transcribed-non-vocal"}]
 
