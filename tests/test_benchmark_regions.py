@@ -142,6 +142,7 @@ def test_live_phonotope_bundle_runs_observe_gate_and_automatic_auditor(tmp_path,
 @pytest.mark.parametrize("mode,code,reason", [("crash", "regions-failed", "detect failed (exit 101"),
     ("verify-crash", "regions-failed", "verify failed (exit 101"),
     ("verify-execution-failure", "regions-failed", "verify failed (detector)"),
+    ("schema", "regions-unavailable", "Unsupported phonotope contract phonotope-regions/2"),
     ("digest", "invalid-request", "valid map of the unchanged prepared audio")])
 def test_skipped_phonotope_reports_distinguish_execution_failure_from_invalid_evidence(tmp_path, monkeypatch, mode, code, reason):
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")

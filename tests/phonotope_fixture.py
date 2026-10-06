@@ -168,6 +168,10 @@ def bundle(directory, descriptor, mode):
                                       "input_passes": [p["id"] for p in passes]}, "disagreements": disagreements(passes, samples)}
     if mode == "schema":
         evidence["schema"] = "phonotope-regions/2"
+    elif mode == "producer-version":
+        evidence["producer"]["version"] = "2026.10.4"
+    elif mode == "producer-name":
+        evidence["producer"]["name"] = "example"
     elif mode == "digest":
         descriptor["pcm_sha256"] = "0" * 64
     elif mode == "clock":
@@ -202,10 +206,13 @@ def bundle(directory, descriptor, mode):
     (directory / "evidence.json").write_bytes(body)
     partition = {key: evidence[key] for key in ("input", "fusion", "partition")}
     partition.update(schema="phonotope-partition/1", evidence_sha256=digest(body))
+    if mode == "schema-partition":
+        partition["schema"] = "phonotope-partition/2"
     (directory / "partition.json").write_bytes(canonical(partition))
     files = [{"path": p.name, "role": "track" if p.suffix == ".track" else p.stem,
               "sha256": digest(p.read_bytes()), "bytes": p.stat().st_size} for p in sorted(directory.iterdir())]
-    (directory / "manifest.json").write_bytes(canonical({"schema": "phonotope-bundle/1", "files": files}))
+    (directory / "manifest.json").write_bytes(canonical({
+        "schema": "phonotope-bundle/2" if mode == "schema-manifest" else "phonotope-bundle/1", "files": files}))
 
 
 def summary(directory):
@@ -234,8 +241,8 @@ def main(mode):
         import time
         Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
         time.sleep(60)
-    if mode in ("failure", "provider-unavailable", "exit-mismatch") or mode in ("verify-failure", "verify-execution-failure") and operation == "verify":
-        print(canonical({"schema": "phonotope-cli/1", "status": "error", "operation": operation,
+    if mode in ("failure", "provider-unavailable", "exit-mismatch", "schema-cli-error") or mode in ("verify-failure", "verify-execution-failure") and operation == "verify":
+        print(canonical({"schema": "phonotope-cli/2" if mode == "schema-cli-error" else "phonotope-cli/1", "status": "error", "operation": operation,
                          "error": {"code": "provider-unavailable" if mode == "provider-unavailable" else
                                    "detector" if operation == "detect" or mode == "verify-execution-failure" else "integrity",
                                    "message": "Example failure", "exit_code": 7 if mode == "exit-mismatch" else
@@ -259,5 +266,5 @@ def main(mode):
         directory = Path(sys.argv[2])
         for member in json.loads((directory / "manifest.json").read_bytes())["files"]:
             assert digest((directory / member["path"]).read_bytes()) == member["sha256"]
-    print(canonical({"schema": "phonotope-cli/1", "operation": operation, "status": "ok",
+    print(canonical({"schema": "phonotope-cli/2" if mode == "schema-cli" else "phonotope-cli/1", "operation": operation, "status": "ok",
                      "result": summary(directory)}).decode(), end="")

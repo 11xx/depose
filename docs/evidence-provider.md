@@ -804,8 +804,10 @@ Unselected classified non-speech is `not-selected`; other unselected regions are
 `not-attempted` unless their classification is `unknown`. Selected cores that
 never start are `not-attempted`; started incomplete cores are `failed`, alongside
 any yielded text. Complete cores without owned text are `transcribed-empty`.
-`classification-unknown` describes failed, unsupported or uncovered (`unknown`) regions:
-it records unselected regions and completed cores with text. A complete
+`classification-unknown` describes regions whose label states or detector
+failure establish an unknown classification. Missing scores keep uncovered
+spans selected independently of their classification. Unknown coverage records
+unselected regions and completed cores with text. A complete
 `unclassified` core with text and no classified source cells emits no coverage
 record; the map and its segmentation reference establish that no classification
 was made. Classified

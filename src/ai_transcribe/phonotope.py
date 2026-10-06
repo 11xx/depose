@@ -108,6 +108,13 @@ def _json(body, shape):
         raise ValueError("nonfinite phonotope number")
 
     value = json.loads(body, object_pairs_hook=pairs, parse_constant=constant)
+    if isinstance(value, dict) and "schema" in shape:
+        supported = next(iter(shape["schema"]))
+        schema = value.get("schema")
+        if (isinstance(schema, str) and schema != supported
+                and re.fullmatch(re.escape(supported.split("/")[0]) + r"/[0-9]+", schema)):
+            raise LocalError("regions-unavailable", f"Unsupported phonotope contract {schema}; expected {supported}",
+                             "Register a compatible phonotope executable or submit with regions off.")
     _shape(value, shape)
     return value
 
@@ -380,6 +387,9 @@ class PhonotopeRegionsAdapter:
             if detected != verified:
                 raise ValueError("phonotope verification differs from detection")
             evidence, manifest_bytes, members = _bundle(directory, verified, reference)
+            producer = evidence["producer"]
+            if executable.identity["version"].split()[:2] != [producer["name"], producer["version"]]:
+                raise ValueError("phonotope producer name or version differs from pinned executable")
             for p in evidence["passes"]:
                 if p["options"]["kind"] == "detector":
                     execution = p["options"]["values"]

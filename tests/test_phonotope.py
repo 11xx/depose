@@ -113,7 +113,7 @@ def test_gate_retains_unknown_and_records_nonvocal_coverage(context, tmp_path, m
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-@pytest.mark.parametrize("mode", ["digest", "clock", "signed-zero", "count", "schema", "unknown-field", "duplicate-field", "verify-failure",
+@pytest.mark.parametrize("mode", ["digest", "clock", "signed-zero", "count", "producer-name", "producer-version", "unknown-field", "duplicate-field", "verify-failure",
                                   "missing-device", "device-mismatch", "missing-smoothing", "zero-smoothing", "conflict-duplicate",
                                   "conflict-missing-label", "conflict-kind", "conflict-extra"])
 def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
@@ -127,7 +127,36 @@ def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
     result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
                      runner=FakeTools(duration=30), worker=forbidden)
     assert result.status.processing is Processing.FAILED
-    assert any(p.code is ErrorCode.INVALID_REQUEST for p in result.problems)
+    problem = next(p for p in result.problems if p.code is ErrorCode.INVALID_REQUEST)
+    if mode.startswith("producer-"):
+        assert "producer name or version differs from pinned executable" in problem.recovery[0].arguments["integrity_reason"]
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("mode", ["schema", "schema-manifest", "schema-partition", "schema-cli", "schema-cli-error"])
+@pytest.mark.parametrize("region_mode", [None, "observe", "gate"])
+@pytest.mark.parametrize("required", [False, True])
+def test_unsupported_contract_is_unavailable_with_recovery(context, tmp_path, mode, region_mode, required):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, mode)
+    chunks = []
+
+    def worker(path, *args, **kwargs):
+        assert not required, "ASR with incompatible required region provider"
+        chunks.extend(json.loads(path.read_text())["chunks"])
+        return fake_worker(path, *args, **kwargs)
+
+    result = provide(replace(request, region_mode=region_mode, requires_regions=required, fallback=False),
+                     store=store, policy=policy, runner=FakeTools(duration=100), worker=worker)
+    assert result.status.processing is (Processing.UNAVAILABLE if required else Processing.SUCCEEDED)
+    problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_UNAVAILABLE)
+    assert "Unsupported phonotope contract" in problem.message and "/2; expected" in problem.message
+    assert [r.operation for r in problem.recovery] == ["local register", "submit"]
+    assert "compatible phonotope executable" in problem.recovery[0].arguments["recovery"]
+    assert [(c["core_start"], c["core_end"]) for c in chunks] == ([] if required else [(0, 60), (60, 100)])
+    layer = next(r.data["layers"]["regions"] for r in records(Path(request.bundle_dir)) if r.kind == "evidence-layers")
+    assert layer["state"] == "unavailable"
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 

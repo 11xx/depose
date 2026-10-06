@@ -84,7 +84,7 @@ def classify_regions(writer, prepared, planned, segmentation, *, provider="phono
         state, integrity_failure = Processing.FAILED, True
         problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(
             ErrorCode.INVALID_REQUEST, "Region adapter must return a valid map of the unchanged prepared audio",
-            field="regions", arguments={"provider": provider})
+            field="regions", arguments={"provider": provider, "integrity_reason": str(exc)})
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         state = Processing.FAILED
         problem = Problem.make(ErrorCode.REGIONS_FAILED, "Region detector failed; audio remains selected",

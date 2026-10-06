@@ -64,8 +64,11 @@ justify exclusion. Raw evidence and consumer selections remain separate.
 
 `PhonotopeRegionsAdapter` calls the registered executable's `detect` command
 with the prepared WAV, complete-file SHA-256, sample count and literal clock,
-then calls `verify`. Its strict `phonotope-regions/1` reader rejects unsupported
-schemas, unknown or duplicate fields, invalid scores and identity mismatches.
+then calls `verify`. Unsupported versions of phonotope's CLI or bundle contracts
+make regions unavailable with executable-registration or policy-change recovery.
+The strict v1 reader rejects unknown or duplicate fields, invalid scores and
+identity mismatches. The bundle's producer name and release version must match
+the pinned executable's `--version`; a mismatch is an integrity failure.
 Clock comparison preserves binary64 values, including signed zero. Invalid
 input or bundle integrity refuses recognition. Detector crashes, timeouts and
 non-integrity execution errors leave region evidence unavailable and fail open
@@ -88,7 +91,9 @@ detector-native namespaced scores, fusion and disagreement evidence. Native
 tracks supply interval maxima for gating, including evaluated absent labels;
 partition segment maxima preserve hysteresis activity. Scores remain
 uncalibrated. Energy-only output cannot establish vocal absence. Unsupported
-vocal classes and uncovered sample spans produce selected unknown regions.
+or unevaluated vocal states produce selected unknown regions. Uncovered spans
+stay selected when speech or singing scores are missing; their classification
+follows the label states and need not be unknown.
 Failed or unavailable subpasses keep their outcomes and any verified score
 prefix; available region evidence carries a partial pass result.
 Default detection requests energy and FireRed AED. Both pass records remain
