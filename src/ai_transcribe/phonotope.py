@@ -262,8 +262,10 @@ def _map(paths, evidence, reference, references):
                 raise ValueError("missing phonotope label states")
     bounds = sorted(bounds)
     maxima = {key: _track_maxima(paths, p, bounds, reference.samples) for key, p in passes.items()}
-    detectors = {key: Producer(p["detector"]["name"], p["detector"]["version"]) for key, p in passes.items()}
-    producer = Producer(evidence["producer"]["name"], evidence["producer"]["version"])
+    detectors = {key: Producer(p["detector"]["name"], p["detector"]["version"], p["detector"]["revision"])
+                 for key, p in passes.items()}
+    producer = Producer(evidence["producer"]["name"], evidence["producer"]["version"],
+                        evidence["producer"]["commit"], evidence["producer"]["dirty"])
     regions, active_labels, observations = [], {}, {}
     partition_starts = [c["span"]["start"] for c in evidence["partition"]]
     state_rows = {key: {label: [s for s in p["states"] if s["label"] == label] for label in LABELS}
@@ -292,8 +294,9 @@ def _map(paths, evidence, reference, references):
             label, key, score = item["label"], item["pass_id"], item["maximum"]
             if label not in labels or labels[label].score < score:
                 labels[label] = RegionLabel(label, detectors[key], score)
-        vocal = {label: [states[key][label] for key, p in passes.items() if p["track"] and
-                        any(c["label"] == label for c in p["track"]["columns"])] for label in ("speech", "singing")}
+        vocal = {label: [states[key][label] for key, p in passes.items() if p["options"]["kind"] == "detector" and
+                        any(c["label"] == label for c in p["options"]["values"]["classes"])]
+                 for label in ("speech", "singing")}
         unknown = any(not values or any(s in {"not-evaluated", "not-requested"} for s in values) for values in vocal.values())
         uncertain = any("uncertain" in values for values in vocal.values())
         present = any("present" in values for values in vocal.values())

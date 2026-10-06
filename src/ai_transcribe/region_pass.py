@@ -99,7 +99,10 @@ def classify_regions(writer, prepared, planned, segmentation, *, provider="phono
                                  selection_reason="detector failed: selected") for r in fallback.regions),
             options={**fallback.options, "detector_failure": problem.to_dict()})
         detected = segment_audio(prepared, writer, segmenter=ReturnedRegionMap(fallback))
-    status = Status(state, ResultKind.NONEMPTY if state is Processing.SUCCEEDED else ResultKind.NONE)
+    partial = detected and any(p["outcome"]["status"] in ("failed", "unavailable")
+                               for p in detected.speech_map.options.get("passes", []))
+    status = Status(state, ResultKind.PARTIAL if state is Processing.SUCCEEDED and partial else
+                   ResultKind.NONEMPTY if state is Processing.SUCCEEDED else ResultKind.NONE)
     entry, pass_ref = pass_record(writer, "classify-regions", selected.id, planned, segmentation,
         status=status, consumed=(prepared.record, plan_ref), outputs=(detected.record,) if detected else (),
         problems=(problem,) if problem else ())

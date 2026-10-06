@@ -293,9 +293,13 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) ->
                     if len(set(identifiers)) != len(identifiers):
                         problems.append(_invalid(path + ".id", "Duplicate transcript record ID"))
                     utterances = {r.id for r in records if isinstance(r, Utterance)}
+                    coverage = {r.id for r in records if isinstance(r, Coverage)}
                     for record in records:
-                        if isinstance(record, ReviewFlag) and record.utterance_id not in utterances:
-                            problems.append(_invalid(path + ".utterance_id", "Review flag names an absent utterance"))
+                        if isinstance(record, ReviewFlag):
+                            if record.utterance_id is not None and record.utterance_id not in utterances:
+                                problems.append(_invalid(path + ".utterance_id", "Review flag names an absent utterance"))
+                            if record.coverage_id is not None and record.coverage_id not in coverage:
+                                problems.append(_invalid(path + ".coverage_id", "Review flag names absent coverage"))
                     rows = (header, *records)
                 for row_index, row in enumerate(rows):
                     for index, reference in enumerate(row.references):

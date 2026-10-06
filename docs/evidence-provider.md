@@ -33,7 +33,10 @@ region IDs and attributed region labels. Timing origins are `engine`, `aligned`,
 `interpolated`, `chunk-only`, or `untimed`; untimed text has null endpoints.
 Coverage names `not-selected`, `transcribed-empty`, `failed`,
 `not-attempted`, or `classification-unknown`. A review flag attributes a concern
-to a producer and an utterance; it does not remove text.
+to a producer and exactly one subject: `utterance_id`, or `coverage_id` with
+null `utterance_id`. Coverage reviews can describe empty vocal output without
+inventing an utterance. An absent `coverage_id` retains the utterance-only form.
+Flags do not remove text.
 
 `ai-transcribe-provider/1` is a `ProviderEnvelope` containing an operation,
 optional job ID, mutation receipt, status, handles, counts and typed problems.
@@ -643,6 +646,11 @@ Consumer selection maps retain the detector's finer partition in
 `options.label_regions`. Timed utterances take labels from its intersecting
 cells; chunk timing uses the owned core interval. Label boundaries do not
 fragment executable windows.
+Detector maps retain native interval scores for selection and their
+`options.active_labels` for projection. Projected core labels describe active
+classes; inactive vocal scores stay in the retained detector evidence and
+namespaced labels. A positive singing label marks text as lyrics in Markdown,
+SRT and WebVTT conversion.
 
 ## Acquisition
 
@@ -796,10 +804,11 @@ Unselected classified non-speech is `not-selected`; other unselected regions are
 `not-attempted` unless their classification is `unknown`. Selected cores that
 never start are `not-attempted`; started incomplete cores are `failed`, alongside
 any yielded text. Complete cores without owned text are `transcribed-empty`.
-`classification-unknown` is reserved for detector-failed (`unknown`) regions:
+`classification-unknown` describes failed, unsupported or uncovered (`unknown`) regions:
 it records unselected regions and completed cores with text. A complete
-`unclassified` core with text emits no coverage record; the map and its
-segmentation reference establish that no classification was made. Classified
+`unclassified` core with text and no classified source cells emits no coverage
+record; the map and its segmentation reference establish that no classification
+was made. Classified
 cores record intervals without emitted text as `transcribed-empty`. Coverage
 describes observations, not a guarantee of silence or transcript accuracy.
 
@@ -817,7 +826,11 @@ normalization. Defaults are “thank you for watching”, “thanks for watching
 “please subscribe”. The diagnostic flag requires no-speech probability above
 0.6 together with average log probability below -1.0. Contiguous token loops
 flag at least three repetitions of a phrase of up to eight words. Flags name
-the projector and their utterance; they never delete suspected text.
+the projector and their subject; they never delete suspected text. Text wholly
+inside evaluated non-vocal cells receives `text-in-non-vocal-region`. Completed
+empty coverage overlapping observed speech or singing receives
+`empty-output-in-vocal-region` with a coverage subject. Failed recognition and
+unknown vocal capability do not establish empty vocal output.
 `read_worker_output` accepts flushed JSONL records and ignores only a malformed,
 unterminated final record. The raw worker artifact retains those bytes, and
 absence of completion leaves the corresponding core incomplete.
@@ -985,6 +998,8 @@ Gate uses `max(speech, singing)` and excludes only continuously low vocal
 scores in sufficiently long runs after short-gap bridging; music cannot
 cause exclusion. Uncertain, failed and unavailable classifications stay
 selected. These thresholds are recorded options, not calibrated guarantees.
+Observed vocal presence remains selected even when its native maximum is below
+the consumer threshold; recorded detector hysteresis determines presence.
 `--regions`, `--requires-regions` / `--no-requires-regions`, `--region-provider`
 and `--region-vocal-threshold`, `--region-min-skip-seconds`,
 `--region-bridge-seconds`, `--region-padding-seconds` supply request overrides.
@@ -1089,14 +1104,18 @@ text and `local:qwen3-align` for words; either `--timestamps word` or a later
 Retained PCM is reused; disposable PCM is decoded from retained audio with
 exact digest, sample and clock equality required before a worker starts.
 
-Converter version 3 defaults to the selected primary or latest contribution
+Converter version 4 defaults to the selected primary or latest contribution
 projection when `--projection` is omitted. Its descriptor options include
 `timing_quality`, `chunk_only`, the exact `layer_selection` artifact and
 `unit_provenance`, keyed by utterance ID. Each unit names text, timing and
 language suppliers, source windows or utterances, word suppliers, speakers and
 region-label evidence. These options preserve attribution for every output
 format, including SRT. Human command output also reports chunk-only timing.
-Version-2 descriptors retain their recorded rendering and verification rules.
+Its `region_labels` option records singing-as-lyrics presentation: Markdown
+uses a lyrics annotation, and SRT/WebVTT use a `[lyrics]` prefix. Markdown
+shows coverage review reasons beside empty-output observations; WebVTT retains
+the complete flag as a note. SRT review loss remains recorded in its descriptor.
+Version-2 and version-3 descriptors retain their rendering and verification rules.
 
 Enrichment preserves speaker text units when normalized aligned units match
 their complete original text in order. Units cannot be divided across a word

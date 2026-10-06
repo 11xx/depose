@@ -719,17 +719,26 @@ class Coverage(Wire):
 @dataclass(frozen=True)
 class ReviewFlag(Wire):
     id: OpaqueId
-    utterance_id: OpaqueId
+    utterance_id: OpaqueId | None
     producer: Producer
     reason: str
     references: tuple[Reference, ...]
     kind: Literal["review-flag"] = "review-flag"
+    coverage_id: OpaqueId | None = None
+
+    def to_dict(self):
+        value = super().to_dict()
+        if self.coverage_id is None:
+            del value["coverage_id"]
+        return value
 
     def __post_init__(self):
         if self.kind != "review-flag":
             raise ValueError("expected review flag")
         require_kind(self.id, IdKind.RECORD)
-        require_kind(self.utterance_id, IdKind.RECORD)
+        if (self.utterance_id is None) == (self.coverage_id is None):
+            raise ValueError("review flag requires one utterance or coverage subject")
+        require_kind(self.utterance_id or self.coverage_id, IdKind.RECORD)
 
 
 @dataclass(frozen=True)

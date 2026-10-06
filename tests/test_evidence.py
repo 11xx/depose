@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from ai_transcribe.domain import (
-    ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer,
+    Coverage, CoverageState, ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer,
     ProviderFailure, Reference, ReferenceIntegrity, ReviewFlag, Sha256,
     Status, TimingOrigin, TranscriptHeader, Utterance,
 )
@@ -65,6 +65,27 @@ def test_verbatim_bundle_closure_and_manifest_last(tmp_path):
     with pytest.raises(ProviderFailure) as exc:
         writer(directory)
     assert exc.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_coverage_reviews_require_a_retained_subject(tmp_path, missing):
+    with writer(tmp_path / "bundle") as output:
+        segmentation, plan = record(kind=IdKind.SEGMENTATION), record(kind=IdKind.PLAN)
+        output.add_record(segmentation)
+        output.add_record(plan)
+        header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), output.manifest.job_id,
+                                  PRODUCER, (), segmentation.id, plan.id, {})
+        coverage = Coverage(OpaqueId.mint(IdKind.RECORD), 0, 1, CoverageState.TRANSCRIBED_EMPTY, (), "example empty output")
+        flag = ReviewFlag(OpaqueId.mint(IdKind.RECORD), None, PRODUCER, "example review", (),
+                          coverage_id=OpaqueId.mint(IdKind.RECORD) if missing else coverage.id)
+        output.add_projection(header, (coverage, flag))
+        if missing:
+            with pytest.raises(ProviderFailure) as exc:
+                output.finish()
+            assert "coverage_id" in exc.value.problem.field
+        else:
+            output.finish()
+            assert verify_bundle(output.directory) == ()
 
 
 def test_verbatim_record_bytes_and_identical_blob_reuse(tmp_path):

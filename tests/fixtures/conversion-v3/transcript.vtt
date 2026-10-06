@@ -1,0 +1,32 @@
+WEBVTT
+
+NOTE timing-quality
+Timing includes chunk-only inference-window intervals.
+
+record-0000000000000000000000000000000a
+00:00:00.125 --> 00:00:01.875
+<v Speaker A>Hello, café &amp; &lt;world&gt;!
+Second line.</v>
+
+record-0000000000000000000000000000000b
+00:00:02.000 --> 00:00:03.250
+Thanks for watching!
+
+NOTE coverage
+{"end":5.0,"id":"record-00000000000000000000000000000014","kind":"coverage","reason":"Example not-selected observation","references":[{"path":"files/sha256-7c1ff7ce7001921a5f56f6793f7812b3cbfb1ce7a17b207393ad136aed83970d.json"},{"path":"records/plan-00000000000000000000000000000003.json"}],"start":4.0,"state":"not-selected"}
+
+NOTE coverage
+{"end":6.0,"id":"record-00000000000000000000000000000015","kind":"coverage","reason":"Example transcribed-empty observation","references":[{"path":"files/sha256-7c1ff7ce7001921a5f56f6793f7812b3cbfb1ce7a17b207393ad136aed83970d.json"},{"path":"records/plan-00000000000000000000000000000003.json"}],"start":5.0,"state":"transcribed-empty"}
+
+NOTE coverage
+{"end":7.0,"id":"record-00000000000000000000000000000016","kind":"coverage","reason":"Example failed observation","references":[{"path":"files/sha256-7c1ff7ce7001921a5f56f6793f7812b3cbfb1ce7a17b207393ad136aed83970d.json"},{"path":"records/plan-00000000000000000000000000000003.json"}],"start":6.0,"state":"failed"}
+
+NOTE coverage
+{"end":8.0,"id":"record-00000000000000000000000000000017","kind":"coverage","reason":"Example not-attempted observation","references":[{"path":"files/sha256-7c1ff7ce7001921a5f56f6793f7812b3cbfb1ce7a17b207393ad136aed83970d.json"},{"path":"records/plan-00000000000000000000000000000003.json"}],"start":7.0,"state":"not-attempted"}
+
+NOTE coverage
+{"end":9.0,"id":"record-00000000000000000000000000000018","kind":"coverage","reason":"Example classification-unknown observation","references":[{"path":"files/sha256-7c1ff7ce7001921a5f56f6793f7812b3cbfb1ce7a17b207393ad136aed83970d.json"},{"path":"records/plan-00000000000000000000000000000003.json"}],"start":8.0,"state":"classification-unknown"}
+
+NOTE review-flag
+{"id":"record-0000000000000000000000000000001e","kind":"review-flag","producer":{"modified":false,"package":"example-engine","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1"},"reason":"marker-phrase: possible hallucination --\u003e retain text","references":[{"path":"files/sha256-7c1ff7ce7001921a5f56f6793f7812b3cbfb1ce7a17b207393ad136aed83970d.json"},{"path":"records/plan-00000000000000000000000000000003.json"}],"utterance_id":"record-0000000000000000000000000000000b"}
+

@@ -146,7 +146,12 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
                                                   planned.record if planned else None, outcome_ref)}
     status = {**writer.manifest.status.to_dict(), "references": _references(outcome_ref)}
     coverage = coverage_summary(projection, references=_references(projection_ref, outcome_ref), planned=planned)
-    groups = (source, acquisition_group, retained, inference, projection_group, status, coverage)
+    region_passes = [_record(writer, Reference(a.path)) for a in writer.manifest.records if a.role == "evidence-pass"]
+    region_passes = [p for p in region_passes if p.data["kind"] == "classify-regions"]
+    regions = {"passes": [{"kind": p.data["kind"], "provider": p.data["route"], "status": p.data["status"],
+                          "record": {"path": f"records/{p.id}.json"}} for p in region_passes],
+               "references": _references(*(Reference(f"records/{p.id}.json") for p in region_passes))}
+    groups = (source, acquisition_group, retained, inference, projection_group, status, coverage, regions)
     if projection:
         projection_group["references"] = _references(
             *(Reference.from_dict(r) for r in projection_group["references"]), *projection.header.references)
@@ -161,7 +166,7 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
         {"layer_suppliers": suppliers}, writer.manifest.status, refs,
         {"schema": "ai-transcribe-transcription-summary/1", "source": source, "acquisition": acquisition_group,
          "retained_audio": retained, "inference": inference, "projection": projection_group,
-         "status": status, "coverage": coverage}))
+         "status": status, "coverage": coverage, "regions": regions}))
 
 
 def _observed_bitrate(writer, reference):

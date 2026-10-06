@@ -123,6 +123,22 @@ def test_flags_are_attributed_and_do_not_delete_text():
     assert result.header.options["review"] == ReviewPolicy().to_dict()
 
 
+def test_empty_vocal_review_targets_coverage_without_inventing_text():
+    plan, speech_map = fixture([Classification.SPEECH, Classification.NON_SPEECH])
+    a, b = plan.chunks
+    row = segment(b)
+    row["native"].update(start=1.25, end=1.75)
+    result = projection(plan, speech_map, [start(a), end(a), start(b), row, end(b)])
+    assert len(result.utterances) == 1
+    assert any(f.reason.startswith("text-in-non-vocal-region") and f.utterance_id == result.utterances[0].id
+               for f in result.flags)
+    reviews = [f for f in result.flags if f.reason.startswith("empty-output-in-vocal-region")]
+    assert len(reviews) == 1 and reviews[0].utterance_id is None
+    coverage = next(c for c in result.coverage if c.id == reviews[0].coverage_id)
+    assert coverage.state is CoverageState.TRANSCRIBED_EMPTY
+    assert reviews[0] == type(reviews[0]).from_bytes(reviews[0].to_bytes())
+
+
 def test_no_speech_needs_both_scores_and_marker_policy_is_configurable():
     plan, speech_map = fixture()
     a = plan.chunks[0]

@@ -45,6 +45,8 @@ observation and CPU execution options before adapter invocation. The
 One detection is shared by routes using that provider; each route applies its
 own frozen [region policy](evidence-provider.md#operator-settings-and-submissions).
 Language identification and recognition consume that route's selected windows.
+The transcription summary's `regions` group names the classification passes,
+their providers, statuses and retained pass-record references.
 
 `ai_transcribe.region_pass.RegionAdapter.classify` receives the prepared audio,
 verified executable, work directory, execution options and evidence writer,
@@ -78,6 +80,8 @@ tracks supply interval maxima for gating, including evaluated absent labels;
 partition segment maxima preserve hysteresis activity. Scores remain
 uncalibrated. Energy-only output cannot establish vocal absence. Unsupported
 vocal classes and uncovered sample spans produce selected unknown regions.
+Failed or unavailable subpasses keep their outcomes and any verified score
+prefix; available region evidence carries a partial pass result.
 
 Register a regular executable by absolute path:
 

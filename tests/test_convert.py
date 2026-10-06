@@ -60,8 +60,9 @@ def test_golden_bytes_descriptors_determinism_and_immutable_bundle(bundle, tmp_p
 
 
 @pytest.mark.parametrize("format", OUTPUTS)
-def test_retained_version_two_conversions_remain_verifiable(bundle, tmp_path, format):
-    legacy = FIXTURE.with_name("conversion-v2")
+@pytest.mark.parametrize("version", [2, 3])
+def test_retained_conversions_remain_verifiable(bundle, tmp_path, format, version):
+    legacy = FIXTURE.with_name(f"conversion-v{version}")
     output = tmp_path / OUTPUTS[format]
     output.write_bytes((legacy / output.name).read_bytes())
     descriptor_path(output).write_bytes(descriptor_path(legacy / output.name).read_bytes())

@@ -12,7 +12,7 @@ PRODUCER = Producer("ai-transcribe.region-policy", "1")
 
 
 def vocal_score(region, *, aggregation):
-    if (aggregation != "maximum" or region.classification is Classification.UNKNOWN
+    if (aggregation != "maximum" or region.classification in (Classification.UNKNOWN, Classification.SPEECH)
             or region.selection is Selection.UNKNOWN):
         return None
     scores = {label.label: label.score for label in region.labels}
@@ -57,6 +57,7 @@ class RegionSegmenter:
             return source.regions[max(0, bisect_right(starts, left) - 1):bisect_left(starts, right)]
 
         options.update(label_regions=[region.to_dict() for region in source.regions],
+                       active_labels=source.options.get("active_labels", {}),
                        source_segmentation_id=str(source.id))
         if self.policy.mode == "observe":
             regions = tuple(replace(region, labels=_labels(overlapping(region.start, region.end)),

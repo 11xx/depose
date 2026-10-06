@@ -167,7 +167,7 @@ class _Output:
         self.body.extend(value if isinstance(value, bytes) else value.encode("utf-8"))
         if record is not None:
             subjects = ((record.id,) if isinstance(record, Utterance) else
-                        (record.utterance_id,) if isinstance(record, ReviewFlag) else ())
+                        (record.utterance_id,) if isinstance(record, ReviewFlag) and record.utterance_id is not None else ())
             origins = {str(subject): self.origins[str(subject)] for subject in subjects}
             self.mappings.append(OutputMapping(start, len(self.body), subjects, (record.id, *related), origins))
 
@@ -214,22 +214,38 @@ def _stamp(seconds, separator="."):
     return f"{sign}{hours:02d}:{minutes:02d}:{seconds:02d}{separator}{fraction:03d}"
 
 
-def _md(header, rows, *, annotate_chunk=True):
+def _lyrics(row):
+    return any(label.label == "singing" for label in row.labels)
+
+
+def _md(header, rows, *, annotate_chunk=True, annotate_regions=False):
     output = _Output(rows)
     output.add("# Transcript\n")
     flags = {}
+    coverage_flags = {}
     for row in rows:
         if isinstance(row, ReviewFlag):
             flags.setdefault(row.utterance_id, []).append(row)
+            if row.coverage_id is not None:
+                coverage_flags.setdefault(row.coverage_id, []).append(row)
     coverage_states = (CoverageState.FAILED, CoverageState.NOT_ATTEMPTED, CoverageState.CLASSIFICATION_UNKNOWN)
-    coverage = iter(sorted((row for row in rows if isinstance(row, Coverage) and row.state in coverage_states),
+    coverage = iter(sorted((row for row in rows if isinstance(row, Coverage) and
+                            (row.state in coverage_states or annotate_regions and row.id in coverage_flags)),
                            key=lambda row: row.start))
     pending = next(coverage, None)
 
     def note(row):
         output.add("\n")
-        output.add(f"**[{_md_stamp(row.start)}–{_md_stamp(row.end)}]** "
-                   f"*(coverage: {row.state.value.replace('-', ' ')})*\n", row)
+        text = f"**[{_md_stamp(row.start)}–{_md_stamp(row.end)}]** *(coverage: {row.state.value.replace('-', ' ')})*"
+        reviews = coverage_flags.get(row.id, ()) if annotate_regions else ()
+        if not reviews:
+            output.add(text + "\n", row)
+        else:
+            output.add(text, row)
+            for review in reviews:
+                reason = review.reason.partition(":")[0].replace("-", " ")
+                output.add(f" *(review: {_md_text(reason)})*", review)
+            output.add("\n")
 
     for row in rows:
         if not isinstance(row, Utterance):
@@ -243,7 +259,8 @@ def _md(header, rows, *, annotate_chunk=True):
                   "(aligned) " if row.timing_origin is TimingOrigin.ALIGNED else "")
         speaker = f"{_md_text(row.speaker)}: " if row.speaker is not None else ""
         output.add("\n")
-        output.add(f"**[{stamp}]** {marker}{speaker}{_md_text(row.text)}", row)
+        lyrics = "*(lyrics)* " if annotate_regions and _lyrics(row) else ""
+        output.add(f"**[{stamp}]** {marker}{speaker}{lyrics}{_md_text(row.text)}", row)
         for flag in flags.get(row.id, ()):
             reason = flag.reason.partition(":")[0].replace("-", " ")
             output.add(f" *(review: {_md_text(reason)})*", flag)
@@ -295,7 +312,7 @@ def _speaker(speaker):
     return escape(" ".join(_lf(speaker).split()), quote=False)
 
 
-def _vtt(header, rows, *, annotate_chunk=True):
+def _vtt(header, rows, *, annotate_chunk=True, annotate_regions=False):
     utterances = _timed(rows)
     output = _Output(rows)
     output.add("WEBVTT\n\n")
@@ -303,6 +320,8 @@ def _vtt(header, rows, *, annotate_chunk=True):
         output.add("NOTE timing-quality\nTiming includes chunk-only inference-window intervals.\n\n")
     for row in utterances:
         text = _cue_text(row.text)
+        if annotate_regions and _lyrics(row):
+            text = "[lyrics] " + text
         if row.speaker is not None:
             text = f"<v {_speaker(row.speaker)}>{text}</v>"
         output.add(f"{row.id}\n{_stamp(row.start)} --> {_stamp(row.end)}\n{text}\n\n", row)
@@ -313,10 +332,12 @@ def _vtt(header, rows, *, annotate_chunk=True):
     return output
 
 
-def _srt(header, rows):
+def _srt(header, rows, *, annotate_regions=False):
     output = _Output(rows)
     for index, row in enumerate(_timed(rows), 1):
         text = _cue_text(row.text)
+        if annotate_regions and _lyrics(row):
+            text = "[lyrics] " + text
         if row.speaker is not None:
             text = f"{_speaker(row.speaker)}: {text}"
         output.add(f"{index}\n{_stamp(row.start, ',')} --> {_stamp(row.end, ',')}\n{text}\n\n", row)
@@ -350,13 +371,18 @@ def _losses(format):
             "text": ()}
 
 
-def _render(source, header, rows, format, name, *, version="3"):
+def _render(source, header, rows, format, name, *, version="4"):
     if format not in FORMATS:
         raise _request_error("format", "Unsupported conversion format")
-    if version not in ("2", "3"):
+    if version not in ("2", "3", "4"):
         raise _invalid("converter.version", "Unsupported converter version")
     renderer = {"md": _md, "vtt": _vtt, "srt": _srt, "segments-jsonl": _segments}[format]
-    output = renderer(header, rows, annotate_chunk=version == "3") if format in ("md", "vtt") else renderer(header, rows)
+    if format in ("md", "vtt"):
+        output = renderer(header, rows, annotate_chunk=version != "2", annotate_regions=version == "4")
+    elif format == "srt":
+        output = renderer(header, rows, annotate_regions=version == "4")
+    else:
+        output = renderer(header, rows)
     body = bytes(output.body)
     options = {"format": format, "ordering": "projection", "line_endings": "LF"}
     normalizations = ()
@@ -372,15 +398,22 @@ def _render(source, header, rows, format, name, *, version="3"):
         options.update(timestamp_precision="milliseconds", rounding="half-away-from-zero",
                        blank_payload_lines="remove", markup="entity-escaped",
                        speaker="voice-annotation" if format == "vtt" else "text-prefix")
-    if version == "3":
+    if version in ("3", "4"):
         options.update(timing_quality=sorted({r.timing_origin.value for r in rows if isinstance(r, Utterance)}),
                        chunk_only=any(isinstance(r, Utterance) and r.timing_origin is TimingOrigin.CHUNK_ONLY for r in rows))
         if "_conversion_layer_selection" in header.options:
             options.update(layer_selection=header.options["_conversion_layer_selection"],
                            unit_provenance=header.options["_conversion_unit_provenance"])
+    if version == "4" and format in ("md", "srt", "vtt"):
+        options.update(region_labels="singing-as-lyrics")
+        if format == "md":
+            options.update(coverage_reviews="reason-prefix")
+    losses = _losses(format)
+    if version == "4" and format == "segments-jsonl" and any(isinstance(r, ReviewFlag) and r.coverage_id is not None for r in rows):
+        losses["review_flags"] = ("Coverage-subject review flags.",)
     descriptor = ConversionDescriptor(source,
         Converter(f"ai-transcribe.convert.{format}", version, options),
-        Artifact(name, Sha256.of(body), len(body), format), _losses(format), tuple(output.mappings),
+        Artifact(name, Sha256.of(body), len(body), format), losses, tuple(output.mappings),
         normalizations=normalizations)
     return body, descriptor
 

@@ -3,7 +3,7 @@ import pytest
 from ai_transcribe.domain import (
     Classification, ContextCurrency, CostEstimate, Coverage, CoverageState,
     ErrorCode, EvidenceManifest, IdKind, OpaqueId, Problem, Producer,
-    ProviderEnvelope, Processing, Receipt, ReferenceIntegrity, RegionLabel, ResultKind,
+    ProviderEnvelope, Processing, Receipt, ReferenceIntegrity, RegionLabel, ResultKind, ReviewFlag,
     SampleClock, SchemaError, Selection, Sha256, SpeechMap, SpeechRegion, Status,
     TimingOrigin, TranscriptHeader, TranscriptWord, Utterance,
 )
@@ -20,6 +20,13 @@ def test_identity_and_digest_are_separate():
         OpaqueId.parse(str(Sha256.of(b"example")))
     with pytest.raises(TypeError):
         OpaqueId("job-example")
+
+
+@pytest.mark.parametrize("utterance,coverage", [(False, False), (True, True)])
+def test_review_requires_exactly_one_subject(utterance, coverage):
+    with pytest.raises(ValueError):
+        ReviewFlag(OpaqueId.mint(IdKind.RECORD), OpaqueId.mint(IdKind.RECORD) if utterance else None,
+                   PRODUCER, "example review", (), coverage_id=OpaqueId.mint(IdKind.RECORD) if coverage else None)
 
 
 def test_all_status_axes_survive_round_trip():

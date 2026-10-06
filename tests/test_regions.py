@@ -85,6 +85,11 @@ def test_gate_bridges_short_gaps_keeps_islands_and_pads_long_nonvocal_runs(audio
     assert verify_bundle(writer.directory) == ()
 
 
+def test_present_vocals_are_selected_even_with_low_native_scores(audio):
+    segmentation = selected(audio, [(100, {"speech": .1, "singing": .1}, Classification.SPEECH)])
+    assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)
+
+
 @pytest.mark.parametrize("score,expected", [(.149, Selection.NOT_SELECTED), (.15, Selection.SELECTED), (.9, Selection.SELECTED)])
 def test_strict_threshold_and_music_never_vetoes_voice(audio, score, expected):
     segmentation = selected(audio, [low(100, singing=score)])

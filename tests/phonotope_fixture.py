@@ -59,6 +59,9 @@ def bundle(directory, descriptor, mode):
                 "classes": [{"label": label, "hysteresis": HYSTERESIS} for label in LABELS[:3]]}},
             "states": []}
         count = (1 + (samples - 400) // 160 if samples >= 400 else 0) if mode == "tail" else (samples + 159) // 160
+        if mode == "partial":
+            count //= 2
+            learned["outcome"] = {"status": "failed", "error_code": "detector-failed"}
         covered = min(samples, count * 160)
         split = min(5 * 16000, covered) if mode in ("three-class", "singing") else 0
         runs = [(0, split, "singing" if mode == "singing" else "speech"), (split, covered, "music")]

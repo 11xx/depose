@@ -105,8 +105,9 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     contributed = tuple(u for u in contributed if source_units.get(str(u.id), {}).get("window") in windows)
     utterances = tuple(sorted((*original, *contributed), key=lambda u: (u.start is None, u.start or 0)))
     ids = {u.id for u in utterances}
+    coverage_ids = {c.id for c in source.coverage}
     for flag in (*source.flags, *candidate.flags):
-        if flag.utterance_id in ids:
+        if flag.utterance_id in ids or flag.coverage_id in coverage_ids:
             flags.append(flag)
         else:
             flags.extend(replace(flag, id=OpaqueId.mint(IdKind.RECORD), utterance_id=identifier)
@@ -161,6 +162,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     chunks = {chunk.id: chunk for chunk in plan.chunks}
     regions_by_id = {region.id: region for region in speech_map.regions}
     label_regions = tuple(SpeechRegion.from_dict(r) for r in speech_map.options.get("label_regions", [])) or speech_map.regions
+    active_labels = speech_map.options.get("active_labels", {})
     label_starts = [plan.clock.offset + r.start * plan.sample_rate * plan.clock.rate for r in label_regions]
     for chunk in plan.chunks:
         region = regions_by_id.get(chunk.region_id)
@@ -240,13 +242,19 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         labelled = tuple(r for r in label_regions[max(0, bisect_right(label_starts, start) - 1):label_end]
                          if (source(r.start) <= start < source(r.end) if start == end
                              else source(r.start) < end and source(r.end) > start))
-        labels = tuple(dict.fromkeys(label for region in labelled for label in region.labels))
+        labels = tuple(dict.fromkeys(label for region in labelled for label in region.labels
+            if str(region.id) not in active_labels or label.label not in {"speech", "singing", "music", "silence", "other"}
+            or label.label in active_labels[str(region.id)]))
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
                               references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"))
         utterances.append(utterance)
         source_units[str(utterance.id)] = {"window": identifier, "segment_index": row.get("segment_index")}
 
         by_chunk[identifier].append(utterance)
+        if text.strip() and labelled and all(r.classification is Classification.NON_SPEECH for r in labelled):
+            flag(utterance, "text-in-non-vocal-region: evaluated speech and singing are absent")
+        if not text.strip() and any(r.classification is Classification.SPEECH for r in labelled):
+            flag(utterance, "empty-output-in-vocal-region: observed vocals have no supplied text")
         if any(word.timing_origin is TimingOrigin.UNTIMED for word in words):
             flag(utterance, "alignment-unmatched-unit: null intervals retain supplied text without inferred timing")
         if not native_words and (start < source(chunk.core_start) or end > source(chunk.core_end)):
@@ -265,7 +273,15 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
 
     def cover(start, end, state, reason, decision=None):
         if end > start:
-            coverage.append(Coverage(OpaqueId.mint(IdKind.RECORD), start, end, state, references, reason, decision=decision))
+            item = Coverage(OpaqueId.mint(IdKind.RECORD), start, end, state, references, reason, decision=decision)
+            coverage.append(item)
+            if state is CoverageState.TRANSCRIBED_EMPTY and any(
+                    (r.classification is Classification.SPEECH or
+                     set(active_labels.get(str(r.id), ())) & {"speech", "singing"})
+                    and source(r.start) < end and source(r.end) > start for r in label_regions):
+                flags.append(ReviewFlag(OpaqueId.mint(IdKind.RECORD), None, PRODUCER,
+                    "empty-output-in-vocal-region: completed recognition has no text over observed vocals",
+                    references, coverage_id=item.id))
 
     for region in speech_map.regions:
         if region.selection is not Selection.SELECTED:
@@ -304,11 +320,11 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                 state, reason = CoverageState.FAILED, "core inference incomplete; yielded text retained"
             elif not by_chunk[chunk.id]:
                 state, reason = CoverageState.TRANSCRIBED_EMPTY, "completed core has no owned text"
-            elif region.classification is Classification.UNKNOWN:
-                if failed_detector:
-                    continue
+            elif region.classification is Classification.UNKNOWN and not failed_detector:
                 state, reason = CoverageState.CLASSIFICATION_UNKNOWN, "text retained; detector could not classify this region"
-            elif region.classification is Classification.UNCLASSIFIED:
+            elif (region.classification is Classification.UNCLASSIFIED or failed_detector) and not any(
+                    r.classification in (Classification.SPEECH, Classification.NON_SPEECH)
+                    and source(r.start) < end and source(r.end) > start for r in label_regions):
                 continue
             else:
                 position = start

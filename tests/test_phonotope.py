@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -7,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.domain import Classification, CoverageState, ErrorCode, Processing, Selection, SpeechMap
+from ai_transcribe.domain import Classification, CoverageState, ErrorCode, Processing, ResultKind, Selection, SpeechMap
 from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.convert import convert, verify_conversion
 from ai_transcribe.local.executable import register_executable
 from ai_transcribe.region_pass import PhonotopeRegionsAdapter
 from ai_transcribe.surface import provide
@@ -33,7 +35,7 @@ def detection(directory):
     return SpeechMap.from_dict(record.data["speech_map"])
 
 
-@pytest.mark.parametrize("mode", ["energy", "three-class", "singing", "tail"])
+@pytest.mark.parametrize("mode", ["energy", "three-class", "singing", "tail", "partial"])
 def test_live_contract_and_shared_detection(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -45,6 +47,7 @@ def test_live_contract_and_shared_detection(context, tmp_path, mode):
     speech_map = detection(directory)
     assert speech_map.options["passes"][0]["states"][0]["state"] == "not-evaluated"
     assert any(label.label == "energy:rms" for r in speech_map.regions for label in r.labels)
+    assert all(label.detector.revision == "example" for r in speech_map.regions for label in r.labels)
     retained = speech_map.options["bundle"]
     assert set(retained["files"]) == {"energy.track", "evidence.json", "partition.json"} | ({"aed.track"} if mode != "energy" else set())
     for source, ref in retained["files"].items():
@@ -54,14 +57,20 @@ def test_live_contract_and_shared_detection(context, tmp_path, mode):
     assert len(passes) == 1 and passes[0].data["status"]["processing"] == "succeeded"
     layers = next(r.data["layers"] for r in records(directory) if r.kind == "evidence-layers")
     assert layers["regions"]["state"] == "available"
+    summary = next(r.data for r in records(directory) if r.kind == "transcription-summary")
+    assert summary["regions"]["passes"][0]["kind"] == "classify-regions"
+    assert summary["regions"]["passes"][0]["provider"] == "local:phonotope"
     selections = [r.data["speech_map"] for r in records(directory) if r.kind == "segmentation" and "region_policy" in r.options]
     assert all([(r["start"], r["end"], r["selection"]) for r in m["regions"]] == [(0, 30, "selected")] for m in selections)
-    if mode in ("energy", "tail"):
+    if mode in ("energy", "tail", "partial"):
         unknown = [r for r in speech_map.regions if r.classification is Classification.UNKNOWN]
         assert unknown and all(r.selection is Selection.SELECTED for r in unknown)
         assert any(r["state"] == "classification-unknown" for _, rows in projections(directory) for r in rows if r["kind"] == "coverage")
         if mode == "tail":
             assert unknown[-1].start == 29.98 and unknown[-1].end == 30
+        if mode == "partial":
+            assert unknown[-1].start == 15 and result.status.result_kind is ResultKind.PARTIAL
+            assert speech_map.options["passes"][1]["outcome"] == {"status": "failed", "error_code": "detector-failed"}
     else:
         assert {label.label for r in speech_map.regions for label in r.labels} >= {"speech", "singing", "music", "example:speech"}
     assert verify_bundle(directory) == ()
@@ -116,6 +125,67 @@ def test_typed_detector_failure_fails_open_even_when_required(context, tmp_path)
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
+def test_reference_clock_with_negative_origin_survives_detection(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, "energy")
+    tools = FakeTools(duration=30)
+    tools.decode_offset = -3.25
+    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+                     runner=tools, worker=fake_worker)
+    assert result.status.processing is Processing.SUCCEEDED
+    directory = Path(request.bundle_dir)
+    region_bundle = detection(directory).options["bundle"]
+    evidence = json.loads((directory / region_bundle["files"]["evidence.json"]["path"]).read_bytes())
+    assert evidence["input"]["clock"] == {"offset": -3.25, "rate": 1 / 16000}
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("mode", ["music", "singing"])
+def test_region_projections_lyrics_and_empty_vocal_reviews(context, tmp_path, mode):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, mode)
+    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+                     runner=FakeTools(duration=30), worker=fake_worker)
+    assert result.status.processing is Processing.SUCCEEDED
+    directory = Path(request.bundle_dir)
+    rows = projections(directory)[0][1]
+    utterances = [r for r in rows if r["kind"] == "utterance"]
+    assert bool([l for u in utterances for l in u["labels"] if l["label"] == "singing"]) == (mode == "singing")
+    assert any(r["kind"] == "review-flag" and r["reason"].startswith("text-in-non-vocal-region") for r in rows) == (mode == "music")
+    for format in ("md", "srt", "vtt"):
+        output = tmp_path / ("transcript." + format)
+        descriptor = convert(directory, format=format, output=output)
+        assert descriptor.converter.version == "4"
+        assert ("lyrics" in output.read_text()) == (mode == "singing")
+        assert verify_conversion(directory, output) == ()
+    assert verify_bundle(directory) == ()
+
+
+def test_observe_empty_vocal_review_and_conversion_have_coverage_subject(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, "singing")
+
+    def empty_worker(path, output_path, **kwargs):
+        return fake_worker(path, output_path, text=None, **kwargs)
+
+    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+                     runner=FakeTools(duration=30), worker=empty_worker)
+    assert result.status.processing is Processing.SUCCEEDED
+    directory = Path(request.bundle_dir)
+    rows = projections(directory)[0][1]
+    assert not any(r["kind"] == "utterance" for r in rows)
+    review = next(r for r in rows if r["kind"] == "review-flag")
+    assert review["utterance_id"] is None and review["coverage_id"]
+    assert review["reason"].startswith("empty-output-in-vocal-region")
+    output = tmp_path / "empty.md"
+    convert(directory, format="md", output=output)
+    assert "review: empty output in vocal region" in output.read_text()
+    assert verify_conversion(directory, output) == () and verify_bundle(directory) == ()
+
+
 @pytest.mark.skipif(not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into real CPU detection")
 def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
     from ai_transcribe.local.assets import LocalPaths
@@ -128,7 +198,13 @@ def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
                                                options={"device": "cpu", "threads": 1}, writer=writer)
     assert result.duration == prepared.duration and prepared.record in result.references
     assert result.options["bundle"]["samples"] == prepared.samples
-    for mode in ("energy", "three-class", "singing", "music", "tail"):
+    replay = tmp_path / "retained-replay"
+    replay.mkdir()
+    for name, ref in {**result.options["bundle"]["files"], "manifest.json": result.options["bundle"]["manifest"]}.items():
+        shutil.copyfile(writer.directory / ref["path"], replay / name)
+    checked = subprocess.run([str(binary), "verify", str(replay), "--json"], capture_output=True)
+    assert checked.returncode == 0, checked.stdout.decode()
+    for mode in ("energy", "three-class", "singing", "music", "tail", "partial"):
         destination = tmp_path / ("synthetic-" + mode)
         bundle(destination, {"pcm_sha256": str(prepared.content.sha256), "samples": prepared.samples,
                             "sample_rate": 16000, "format": "s16le-mono", "clock": prepared.clock.to_dict()}, mode)
