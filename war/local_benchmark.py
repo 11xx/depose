@@ -24,6 +24,7 @@ from ai_transcribe.local.preflight import preflight
 from ai_transcribe.local.worker import DECODING, WORKER_SCHEMA
 from ai_transcribe.local.families import compute_types
 from ai_transcribe.prepare import prepare_audio
+from ai_transcribe.region_policy import RegionPolicy
 from ai_transcribe.segment import plan_chunks, segment_audio
 from ai_transcribe.stage_tools import subprocess_runner
 
@@ -51,13 +52,13 @@ def variants(settings):
     if profile not in ("cuda", "cpu"):
         raise ValueError("profile must be cuda or cpu")
     models = settings.get("models", ["large-v3", "turbo"])
-    computes = settings.get("compute_types", ["float16", "int8_float16"])
+    computes = settings.get("compute_types", list(compute_types("faster-whisper", profile)))
     if "routes" in settings:
         raise ValueError("use arms with a transcription route and explicit passes")
     if (not isinstance(models, list) or any(not isinstance(model, str) or not model for model in models)
             or not isinstance(computes, list) or not computes
-            or any(compute not in ("float16", "int8_float16") for compute in computes)):
-        raise ValueError("models must be names/digests and compute_types float16 or int8_float16")
+            or any(compute not in compute_types("faster-whisper", profile) for compute in computes)):
+        raise ValueError("models must be names/digests and compute_types must match the profile")
     repeats = settings.get("repeats", 3)
     if type(repeats) is not int or not 1 <= repeats <= 100:
         raise ValueError("repeats must be an integer from 1 to 100")
@@ -68,10 +69,12 @@ def variants(settings):
         raise ValueError("arms must contain at least one arm")
     result, seen = [], set()
     for arm in arms:
-        if not isinstance(arm, dict) or set(arm) - {"id", "route", "models", "compute_types", "passes", "bundles"}:
+        if not isinstance(arm, dict) or set(arm) - {"id", "route", "models", "compute_types", "passes", "bundles",
+                                                   "region_policies", "region_options"}:
             raise ValueError("unknown arm option")
         identifier = arm.get("id")
-        if not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", identifier) or identifier in seen:
+        if (not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", identifier)
+                or identifier in seen or identifier == "whisper-auditor"):
             raise ValueError("arm IDs must be unique safe names")
         seen.add(identifier)
         route = arm["route"]
@@ -85,22 +88,47 @@ def variants(settings):
         arm_models = arm.get("models", ["large-v3", "turbo"]) if engine == "faster-whisper" else [engine]
         arm_computes = arm.get("compute_types", computes if engine == "faster-whisper" else
                                list(compute_types("qwen3-align" if engine == "retained-cloud" else engine, profile)))
-        allowed = ("float16", "int8_float16") if engine == "faster-whisper" else compute_types("qwen3-align" if engine == "retained-cloud" else engine, profile)
+        allowed = compute_types("qwen3-align" if engine == "retained-cloud" else engine, profile)
         if (not isinstance(arm_models, list) or not arm_models or any(not isinstance(m, str) or not m for m in arm_models)
                 or not isinstance(arm_computes, list) or not arm_computes or any(c not in allowed for c in arm_computes)):
             raise ValueError("invalid arm models or compute_types")
         bundles = arm.get("bundles", {})
         if not isinstance(bundles, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not v for k, v in bundles.items()):
             raise ValueError("retained bundles must map recording IDs to bundle directories")
+        modes = arm.get("region_policies", settings.get("region_policies", ["off"]))
+        if not isinstance(modes, list) or not modes or any(mode not in ("off", "observe", "gate") for mode in modes):
+            raise ValueError("region_policies must be a nonempty list of off, observe or gate")
+        if not isinstance(settings.get("region_options", {}), dict) or not isinstance(arm.get("region_options", {}), dict):
+            raise ValueError("region_options must be a table")
+        options = {**settings.get("region_options", {}), **arm.get("region_options", {})}
+        if set(options) - {"vocal_threshold", "min_skip_seconds", "bridge_seconds", "padding_seconds"}:
+            raise ValueError("unknown benchmark region option")
+        provider = settings.get("region_provider", "phonotope")
+        for mode in modes:
+            RegionPolicy(mode=mode, provider=provider, **options)
         result.extend({"arm": identifier, "engine": engine, "model": model, "route": route, "passes": passes,
+                       "region_policy": RegionPolicy(mode=mode, provider=provider, **options).to_dict(),
                        "compute_type": compute, "profile": profile, "batch_size": 1, "repeat": repeat,
                        **({"bundles": bundles} if engine == "retained-cloud" else {})}
-                      for model, compute, repeat in itertools.product(dict.fromkeys(arm_models), dict.fromkeys(arm_computes), range(1, repeats + 1)))
+                      for model, compute, repeat, mode in itertools.product(dict.fromkeys(arm_models), dict.fromkeys(arm_computes),
+                                                                           range(1, repeats + 1), dict.fromkeys(modes)))
+    if any(v["region_policy"]["mode"] != "off" and v["engine"] != "retained-cloud" for v in result):
+        for repeat in range(1, repeats + 1):
+            if not any(v["engine"] == "faster-whisper" and v["model"] == "large-v3" and v["repeat"] == repeat
+                       and v["region_policy"]["mode"] == "off" for v in result):
+                result.append({"arm": "whisper-auditor", "engine": "faster-whisper", "model": "large-v3",
+                    "route": "local:faster-whisper", "passes": [], "compute_type": compute_types("faster-whisper", profile)[0], "profile": profile,
+                    "batch_size": 1, "repeat": repeat, "auditor_only": True,
+                    "region_policy": RegionPolicy(mode="off", provider=provider).to_dict()})
     return result
 
 
 def asset_key(variant):
     return variant["engine"], variant["model"], variant["profile"], tuple(variant["passes"])
+
+
+def reported_model(report):
+    return (report.get("retained_source") or {}).get("route", report["variant"]["model"])
 
 
 def lifted_words(records, reference):
@@ -200,6 +228,8 @@ def run_attempt(clip, variant, assets, reference, plan, directory, settings, pre
                       "inference": inference / reference.duration if inference is not None else None,
                       "with_media_stages": (elapsed + preparation["wall_seconds"]) / reference.duration},
               "resources": sampler.report(), "scores": score(clip, words),
+              "asr_seconds_dispatched": sum(r["sample_end"] - r["sample_start"] for r in records
+                                            if r["record"] == "chunk-start") / reference.sample_rate,
               "passes": [{"kind": "transcribe", "route": variant["route"], "status": status}],
               "stages": [{"engine": "faster-whisper", "resources": sampler.report()}],
               "qualification_eligible": complete and identity_matches,
@@ -214,26 +244,33 @@ def skipped_report(clip, variant, directory, preparation, reason, *, created=Fal
     empty = {"rss": {"peak_bytes": None}, "vram": {"devices": {}}}
     report = {"schema": SCHEMA, "recording": clip, "variant": variant, "status": "skipped", "error": reason,
               "qualification_eligible": False, "identity_matches_request": False, "words": [],
-              "scores": score(clip, []), "wall_seconds": {"worker": None, "load": None, "decode": None, "inference": None},
+              "scores": score({**clip, "reference_segments": [], "word_boundaries": []}, []),
+              "asr_seconds_dispatched": 0,
+              "wall_seconds": {"worker": None, "load": None, "decode": None, "inference": None},
               "rtf": {"worker": None}, "resources": empty, "preparation": preparation, "stages": [], "passes": []}
     write_json(directory / "report.json", report)
     return report
 
 
+def resolve_assets(variant, paths):
+    if variant["engine"] in ("cohere-transcribe", "retained-cloud"):
+        engines = (["cohere-transcribe"] if variant["engine"] == "cohere-transcribe" else []) + variant["passes"]
+        return tuple(preflight(variant["profile"], verify_model(engine, paths=paths)["manifest_digest"],
+                               paths=paths, engine=engine) for engine in engines)
+    model = verify_model(variant["model"], paths=paths)
+    return preflight(variant["profile"], model["manifest_digest"], paths=paths)
+
+
 def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner,
-               launcher=launch_worker, sampler_factory=ResourceSampler):
+               launcher=launch_worker, sampler_factory=ResourceSampler, region_adapter=None):
+    from local_regions import detect_regions, region_attempt, finish_region_audits
+
     matrix = variants(settings)
     assets = {}
     for variant in matrix:
         key = asset_key(variant)
-        if key not in assets:
-            if variant["engine"] in ("cohere-transcribe", "retained-cloud"):
-                assets[key] = tuple(preflight(variant["profile"], verify_model(engine, paths=paths)["manifest_digest"],
-                                             paths=paths, engine=engine) for engine in
-                                    (["cohere-transcribe"] if variant["engine"] == "cohere-transcribe" else []) + variant["passes"])
-            else:
-                model = verify_model(variant["model"], paths=paths)
-                assets[key] = preflight(variant["profile"], model["manifest_digest"], paths=paths)
+        if key not in assets and variant["region_policy"]["mode"] == "off" and not variant.get("auditor_only"):
+            assets[key] = resolve_assets(variant, paths)
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "settings.json", settings)
     (output / "corpus.json").write_bytes(corpus["manifest_bytes"])
@@ -254,24 +291,34 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
                 preparation = {"wall_seconds": time.perf_counter() - started, "evidence": "../media/manifest.json",
                                "manifest_sha256": hashlib.sha256(corpus["manifest_bytes"]).hexdigest(),
                                "speech_map_id": str(segmentation.speech_map.id)}
+                regions, measurement = detect_regions(matrix, writer, reference, plan, segmentation, clip_directory,
+                    paths=paths, adapter=region_adapter, sampler_factory=sampler_factory,
+                    interval=settings.get("sample_interval_seconds", .5))
+                preparation["regions"] = measurement
+                preparation["wall_seconds"] += measurement["wall_seconds"]
+                clip_reports = []
                 for index, variant in enumerate(matrix, 1):
-                    report = run_attempt(clip, variant, assets[asset_key(variant)], reference, plan,
-                                         clip_directory / f"run-{index:03}", settings, preparation,
-                                         paths=paths, launcher=launcher, sampler_factory=sampler_factory,
-                                         writer=writer, segmentation=segmentation, runner=runner)
+                    report = region_attempt(clip, variant, assets, reference, plan, segmentation, regions,
+                        clip_directory / f"run-{index:03}", settings, preparation, paths=paths, launcher=launcher,
+                        sampler_factory=sampler_factory, writer=writer, runner=runner)
+                    clip_reports.append(report)
                     reports.append(report)
                     write_summary(output / "summary.md", reports)
                     if report["status"] == "interrupted":
+                        finish_region_audits(clip_reports, clip_directory)
+                        write_summary(output / "summary.md", reports)
                         writer.finish()
                         return reports
+                finish_region_audits(clip_reports, clip_directory)
+                write_summary(output / "summary.md", reports)
                 writer.finish()
     return reports
 
 
 def write_summary(path, reports):
     lines = ["# Local benchmark observations", "", "These measurements do not change catalog defaults.", "",
-             "| Recording | Language | Arm | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM above baseline MiB | Peak RSS MiB |",
-             "|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
+             "| Recording | Language | Arm | Policy | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM above baseline MiB | Peak RSS MiB |",
+             "|---|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
     def cell(value):
         if value is None:
             return "unavailable"
@@ -288,7 +335,8 @@ def write_summary(path, reports):
         status = report["status"]
         if status == "complete" and not report["identity_matches_request"]:
             status += " (identity mismatch)"
-        values = [report["recording"]["id"], report["recording"]["language"], variant.get("arm"), variant["model"],
+        values = [report["recording"]["id"], report["recording"]["language"], variant.get("arm"),
+                  variant.get("region_policy", {}).get("mode", "off"), reported_model(report),
                   variant["compute_type"], variant["repeat"], status, wall["load"], wall["decode"],
                   wall["inference"], report["rtf"]["worker"], (scores["wer"] or {}).get("rate"),
                   (scores["cer"] or {}).get("rate"), scores["omissions"], scores["insertions"],
@@ -296,28 +344,98 @@ def write_summary(path, reports):
                   f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}", vram,
                   rss / 1024**2 if rss is not None else None]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
+    for report in reports:
+        if report["status"] == "skipped":
+            v = report["variant"]
+            lines.append(f"\nSkipped {cell(report['recording']['id'])}/{cell(v['arm'])}/{cell(v['region_policy']['mode'])}: {cell(report['error'])}")
     lines.extend(["", "## Per-language totals", "",
-                  "Only complete attempts with matching device, compute type and model identity contribute.", "",
-                  "| Language | Arm | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Timing matched/reference | Timing p50/p95 s |",
-                  "|---|---|---|---|---:|---|---:|---:|---|---|"])
+                  "Complete worker attempts with matching identities and attributed gate abstentions contribute.", "",
+                  "| Language | Arm | Policy | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Timing matched/reference | Timing p50/p95 s |",
+                  "|---|---|---|---|---|---:|---|---:|---:|---|---|"])
     for group in language_totals(reports):
         timing = group["timestamps"]
-        values = [group["language"], group["arm"], group["model"], group["compute_type"], group["repeat"],
+        values = [group["language"], group["arm"], group["region_policy"].get("mode", "off"), group["model"], group["compute_type"], group["repeat"],
                   f"{group['eligible_clips']}/{group['attempted_clips']}",
                   (group["wer"] or {}).get("rate"), (group["cer"] or {}).get("rate"),
                   f"{timing['matched_units']}/{timing['reference_units']}",
                   f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}"]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
+    lines.extend(["", "## Region audits per recording", "",
+        "Subtitle and auditor counts show contained/overlapping normalized units. Unavailable audits cannot qualify a gate.", "",
+        "| Recording | Arm | Policy | Compute | Repeat | ASR dispatched s | Control inserted chars | Control loops | Subtitle skipped | Subtitle would skip | Whisper would skip |",
+        "|---|---|---|---|---:|---:|---:|---:|---|---|---|"])
+    def audit_cell(value):
+        return f"{value['contained_units']}/{value['overlapping_units']}" if value is not None else "unavailable"
+    for report in reports:
+        if "region_metrics" not in report:
+            continue
+        v, m = report["variant"], report["region_metrics"]
+        values = [report["recording"]["id"], v["arm"], v["region_policy"]["mode"], v["compute_type"], v["repeat"],
+                  m["asr_seconds_dispatched"], m["control_inserted_characters"], m["control_loops"],
+                  audit_cell(m["subtitle_audit"]), audit_cell(m["would_skip_subtitle_audit"]), audit_cell(m["whisper_audit"])]
+        lines.append("| " + " | ".join(map(cell, values)) + " |")
+    lines.extend(["", "## Region totals per stratum", "",
+        "Strata are language and each category tag; recordings with several tags appear in each. Diagnostics include partial worker output.", "",
+        "| Language | Stratum | Arm | Policy | Model | Compute | Repeat | Eligible/observed/attempted | ASR dispatched s | Control chars | Loops | Subtitle skipped audits and units | Whisper audits and units |",
+        "|---|---|---|---|---|---|---:|---|---:|---:|---:|---|---|"])
+    for group in stratum_totals(reports):
+        subtitle, whisper = group["subtitle_audit"], group["whisper_audit"]
+        values = [group["language"], group["stratum"], group["arm"], group["policy"], group["model"], group["compute_type"],
+            group["repeat"], f"{group['eligible_clips']}/{group['observed_clips']}/{group['attempted_clips']}",
+            group["asr_seconds_dispatched"], group["control_inserted_characters"], group["control_loops"],
+            f"{subtitle['available_clips']}: {subtitle['contained_units']}/{subtitle['overlapping_units']}",
+            f"{whisper['available_clips']}: {whisper['contained_units']}/{whisper['overlapping_units']}"]
+        lines.append("| " + " | ".join(map(cell, values)) + " |")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.with_suffix(".json").write_text(json.dumps({"schema": "ai-transcribe-local-benchmark-summary/1",
+        "normalizations": sorted({r["scores"]["normalization"] for r in reports}),
+        "languages": language_totals(reports), "strata": stratum_totals(reports)},
+        ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def stratum_totals(reports):
+    groups = {}
+    for report in reports:
+        if "region_metrics" not in report:
+            continue
+        v, clip, metrics = report["variant"], report["recording"], report["region_metrics"]
+        for tag in dict.fromkeys(clip.get("tags") or ["untagged"]):
+            key = (clip["language"], tag, v["arm"], reported_model(report), v["compute_type"], v["repeat"],
+                   json.dumps(v["region_policy"], sort_keys=True), report["scores"].get("normalization", "unknown"))
+            group = groups.setdefault(key, {"language": key[0], "stratum": tag, "arm": v["arm"], "model": reported_model(report),
+                "compute_type": v["compute_type"], "repeat": v["repeat"], "policy": v["region_policy"]["mode"],
+                "region_policy": v["region_policy"], "normalization": key[-1],
+                "attempted_clips": 0, "observed_clips": 0, "eligible_clips": 0,
+                "asr_seconds_dispatched": 0, "control_inserted_characters": None, "control_loops": None,
+                **{name: {"available_clips": 0, "contained_units": 0, "overlapping_units": 0}
+                   for name in ("subtitle_audit", "would_skip_subtitle_audit", "whisper_audit")}})
+            group["attempted_clips"] += 1
+            group["eligible_clips"] += int(report["qualification_eligible"])
+            group["asr_seconds_dispatched"] += metrics["asr_seconds_dispatched"]
+            if report["status"] == "skipped":
+                continue
+            group["observed_clips"] += 1
+            for name in ("control_inserted_characters", "control_loops"):
+                if metrics[name] is not None:
+                    group[name] = (group[name] or 0) + metrics[name]
+            for name in ("subtitle_audit", "would_skip_subtitle_audit", "whisper_audit"):
+                if metrics[name] is not None:
+                    group[name]["available_clips"] += 1
+                    for count in ("contained_units", "overlapping_units"):
+                        group[name][count] += metrics[name][count]
+    return list(groups.values())
 
 
 def language_totals(reports):
     groups = {}
     for report in reports:
         variant = report["variant"]
-        key = (report["recording"]["language"], variant["model"], variant["compute_type"], variant["repeat"], variant.get("arm"))
+        policy = variant.get("region_policy", {})
+        key = (report["recording"]["language"], reported_model(report), variant["compute_type"], variant["repeat"], variant.get("arm"),
+               json.dumps(policy, sort_keys=True), report["scores"]["normalization"])
         group = groups.setdefault(key, {"language": key[0], "model": key[1], "compute_type": key[2],
-                                        "repeat": key[3], "arm": key[4], "attempted_clips": 0, "eligible_clips": 0,
+                                        "repeat": key[3], "arm": key[4], "region_policy": policy, "normalization": key[-1],
+                                        "attempted_clips": 0, "eligible_clips": 0,
                                         "wer": None, "cer": None,
                                         "timestamps": {"matched_units": 0, "reference_units": 0,
                                                        "boundary_errors_seconds": []}})

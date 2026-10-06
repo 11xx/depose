@@ -231,8 +231,10 @@ Levenshtein distance gives substitutions, deletions (omissions) and insertions.
 Equal-cost paths prefer diagonal, deletion, then insertion. Rates are
 `(substitutions + deletions + insertions) / reference units`, represented as
 fractions. The summary pools counts per language/arm/model/compute/repetition;
-it does not average clip percentages. Only complete runs with matching
-observed device, compute type and model identity enter those totals.
+it does not average clip percentages. Complete worker runs with matching
+observed device, compute type and model identity, and attributed gate
+abstentions, enter those totals. Region policy options, normalization version
+and the retained cloud supplier/model are part of group identity.
 
 Word times are lifted from the actual `sample_start` offset through the
 preparation sample-to-source clock. Words belong to the chunk whose core
@@ -269,14 +271,15 @@ or partial terminal output cannot qualify as a complete run. The recording's
 `media/` evidence bundle retains input audio, reference PCM, preparation logs,
 clock mapping, map and plan. `corpus.json` retains the exact manifest bytes and
 `settings.json` the selected settings. `summary.md` is refreshed after each
-attempt and includes per-clip rows and per-language totals.
+attempt and includes per-clip rows and per-language totals. `summary.json`
+retains structured accuracy and stratum metrics.
 
 Wall times distinguish worker load, PCM decode and exhausted-generator
 inference. Worker elapsed includes launcher preflight and process startup.
 RTF divides wall time by the prepared recording duration, counting each core
 once rather than double-counting padding. `rtf.worker` measures the fresh-worker
 attempt; `rtf.inference` excludes load, decode and startup; `rtf.with_media_stages`
-adds the shared acquisition/preparation/map/plan time to worker elapsed. The
+adds shared acquisition/preparation/map/plan/classification time to worker elapsed. The
 shared stage cost is counted once for each hypothetical standalone attempt.
 Inference RTF is not a measured warm end-to-end run or a warm reload benchmark.
 
@@ -359,3 +362,72 @@ requirement is measured: 4,919 MiB above baseline on an RTX 3080 with batch-one
 windows of at most 35 seconds. Admission adds its configured margin. Qwen3
 memory remains a duration-scaled estimate until stage measurements qualify it.
 No corpus or model weights belong in this workspace.
+
+### Region policy arms and audits
+
+`settings.region_policies = ["off", "observe", "gate"]` expands each local arm
+across the three policies. An arm can override this list. Each recording has
+one `classify-regions` pass shared across engines, compute types and repetitions;
+selection remains specific to each arm. Shared classification wall time and
+sampled memory live in `preparation.regions`. `settings.region_provider` names the
+registered provider (default `phonotope`). Optional `[settings.region_options]`
+and `[settings.arms.region_options]` tables freeze `vocal_threshold`,
+`min_skip_seconds`, `bridge_seconds` and `padding_seconds`. Their defaults are
+vocal score 0.15, minimum skip 10 s, bridge 2 s and padding 1 s.
+The provider's region policy selects confidently non-vocal long runs using
+speech and singing maxima. Music alone cannot exclude a run.
+
+Off uses the fixed plan. Observe records labels and selects all samples. Gate
+uses the selected regions and capped engine windows. Empty selection records
+`abstained`, attributed exclusions and zero dispatch; it loads no recognizer or
+aligner. An unavailable or failed region pass skips observe/gate arms with its
+exact reason. Integrity failures refuse the recording before recognition.
+The phonotope adapter must implement its wire contract; executable registration
+alone does not make classification available. Preview performs no detection.
+Retained-cloud arms should use `region_policies = ["off"]`: frozen cloud text
+cannot be redispatched under another policy without a transcription request.
+Requested non-off retained arms are skipped with that reason.
+
+A successful, ungated large-v3 result supplies the Whisper auditor for its
+recording and repetition. FP16 is preferred over INT8_FLOAT16 when both exist.
+If no large-v3 off arm is configured, the matrix appends a reserved
+`whisper-auditor` arm (CUDA FP16 or CPU INT8) for each repetition. These auditors
+run only with available region evidence and installed assets; missing assets
+leave an explicit unavailable audit. There are no automatic downloads. CPU
+Whisper arms accept INT8; the CUDA matrix accepts FP16 and INT8_FLOAT16.
+
+Each report and `summary.md` includes:
+
+- ASR seconds actually dispatched, from retained `chunk-start` sample bounds;
+  this includes padding and counts only started windows. Retained cloud arms
+  dispatch zero new ASR seconds. Alignment seconds are separate stage timings.
+- Normalized inserted characters for `music`/`silence-control` recordings with
+  explicitly empty reference windows, and repetition loops for music/silence
+  controls. Lyrics-bearing songs do not assert empty reference text.
+- A subtitle audit of normalized reference units whose complete display interval
+  is contained in a skipped run, plus a conservative count of any overlap.
+  Every unit in a subtitle segment inherits its display interval; the harness
+  does not invent word timings. Reports retain the offending text, intervals
+  and regions. English/Portuguese units are words; Chinese units are folded
+  characters. Missing subtitle annotations yield an unavailable audit.
+- The same subtitle audit for would-be-skipped runs, including off/observe arms,
+  and an ungated large-v3 word audit over those runs. Null/non-word timing cannot
+  supply the Whisper audit. Missing or failed auditors remain unavailable.
+
+`summary.json` retains language accuracy totals and region metrics per stratum
+(language × each category tag, or `untagged`). The Markdown summary presents
+both recording and stratum rows. Policy options are part of group identity.
+Recordings with multiple tags appear in each stratum. Eligible, observed and
+attempted counts stay separate; partial worker output remains diagnostic.
+Unavailable audits are never zero-word passes. Attributed abstentions can enter
+policy evaluation and accuracy totals; they do not claim completed recognition.
+
+These measurements supply controls and subtitle/Whisper audits for gate
+qualification. Gate acceptance also needs at least 95% fewer control insertions,
+no instrumental-control ASR dispatch, zero subtitle units in skipped runs and
+review of the Whisper findings. Public vocal stems must independently show at
+most 0.5% of vocal duration inside would-be-skipped runs. Subtitle windows are
+creator display evidence, not verbatim transcripts; their coverage must be
+checked before interpreting zero findings. Thresholds are starting values,
+not calibration guarantees. The operator annotation remains separate evidence;
+Whisper recall must be qualified before changing its default observe policy.

@@ -14,6 +14,7 @@ from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.local.assets import MODEL_MANIFEST, LocalPaths, write_json
 from ai_transcribe.local.models import build_manifest, import_model
 from ai_transcribe.local.runtime import install_runtime
+from test_provider_surface import context
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "war"))
 import benchmark as cloud
@@ -56,9 +57,9 @@ def test_partial_annotations_timing_and_controls():
                "reference_segments": [{"start": 0, "end": 4, "text": ""}]}
     silent = score(control, [])
     assert silent["wer"]["rate"] is None
-    assert silent["controls"] == {"repetition_loops": 0, "silence_hallucinations": 0}
+    assert silent["controls"] == {"repetition_loops": 0, "silence_hallucinations": 0, "inserted_characters": 0}
     hallucination = score(control, [word("thank you thank you thank you", 0, 1)])
-    assert hallucination["controls"] == {"repetition_loops": 1, "silence_hallucinations": 1}
+    assert hallucination["controls"] == {"repetition_loops": 1, "silence_hallucinations": 1, "inserted_characters": 24}
     assert hallucination["insertions"] == 6
     assert score({"language": "en"}, [word("hello", 0, 1)])["wer"] is None
 
@@ -428,7 +429,7 @@ def test_dry_run_does_not_verify_or_load_and_cloud_preview_still_works(tmp_path,
     monkeypatch.setattr(bench, "verify_model", lambda *args, **kwargs: pytest.fail("verified on dry run"))
     assert bench.main(["--manifest", str(path), "--output", str(tmp_path / "results")]) == 0
     assert not (tmp_path / "results").exists()
-    assert json.loads(capsys.readouterr().out)["attempts"] == 15
+    assert json.loads(capsys.readouterr().out)["attempts"] == 45
     assert cloud.main([]) == 0
     assert "Dry run only" in capsys.readouterr().out
 
@@ -518,7 +519,6 @@ def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(cont
     assert verify_bundle(tmp_path / "results/synthetic/run-001/evidence") == ()
 
 
-from test_provider_surface import context
 
 
 @pytest.mark.parametrize("arm", [
@@ -582,3 +582,27 @@ def test_truncated_cohere_never_dispatches_alignment(tmp_path, monkeypatch):
     assert calls == ["cohere-transcribe"]
     assert report["status"] == "failed" and not report["qualification_eligible"]
     assert report["words"]
+
+
+def test_language_totals_keep_normalization_versions_separate():
+    report = {"recording": {"language": "zh"},
+              "variant": {"model": "large-v3", "compute_type": "float16", "repeat": 1},
+              "qualification_eligible": True,
+              "scores": score({"language": "zh", "reference_segments": [{"start": 0, "end": 1, "text": "傳統"}]},
+                              [word("传统", 0, 1)])}
+    older = copy.deepcopy(report)
+    older["scores"]["normalization"] = "nfkc-casefold-letter-number-mark-spaces/1"
+    assert len(bench.language_totals([report, older])) == 2
+
+
+def test_retained_suppliers_do_not_pool_accuracy_under_one_model():
+    report = {"recording": {"language": "en"},
+              "variant": {"arm": "cloud-align", "model": "retained-cloud", "compute_type": "float32", "repeat": 1},
+              "qualification_eligible": True,
+              "scores": score({"language": "en", "reference_segments": [{"start": 0, "end": 1, "text": "one"}]},
+                              [word("one", 0, 1)])}
+    first, second = copy.deepcopy(report), copy.deepcopy(report)
+    first["retained_source"] = {"route": "openai:example-a"}
+    second["retained_source"] = {"route": "openrouter:example-b"}
+    groups = bench.language_totals([first, second])
+    assert {g["model"] for g in groups} == {"openai:example-a", "openrouter:example-b"}

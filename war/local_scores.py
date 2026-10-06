@@ -116,6 +116,25 @@ def repetition_loops(tokens):
     return count
 
 
+def interval_audit(items, skipped, language, *, word_timing=False):
+    findings, contained, overlapping = [], 0, 0
+    total = 0
+    for item in items:
+        if word_timing and (item.get("timing") != "word" or item.get("start") is None):
+            continue
+        tokens = units(item["text"], language)
+        total += len(tokens)
+        overlaps = [r for r in skipped if item["start"] < r["end"] and item["end"] > r["start"]]
+        inside = any(r["start"] <= item["start"] and item["end"] <= r["end"] for r in overlaps)
+        if overlaps:
+            contained += len(tokens) if inside else 0
+            overlapping += len(tokens)
+            findings.append({"text": item["text"], "start": item["start"], "end": item["end"],
+                             "units": len(tokens), "contained": inside, "regions": overlaps})
+    return {"normalization": NORMALIZATION, "unit_kind": "characters" if language == "zh" else "words",
+            "reference_units": total, "contained_units": contained, "overlapping_units": overlapping, "findings": findings}
+
+
 def score(clip, words):
     language = clip["language"]
     metrics = {}
@@ -146,6 +165,8 @@ def score(clip, words):
                 errors.extend(abs(reference[i][1][bound] - hypothesis[j][1][bound]) for bound in ("start", "end"))
     tokens = units(" ".join(word["text"] for word in words), language)
     controls = "silence-control" in clip.get("tags", []) or "music" in clip.get("tags", [])
+    empty_control = controls and bool(clip.get("reference_segments")) and all(
+        not units(span["text"], language) for span in clip["reference_segments"])
     return {"normalization": NORMALIZATION, **metrics,
             "primary_metric": "cer" if language == "zh" else "wer",
             "omissions": (metrics["cer" if language == "zh" else "wer"] or {}).get("deletion"),
@@ -154,4 +175,6 @@ def score(clip, words):
                            "unmatched_units": expected - matched, "boundary_errors_seconds": errors,
                            "p50_seconds": percentile(errors, .5), "p95_seconds": percentile(errors, .95)},
             "controls": {"repetition_loops": repetition_loops(tokens) if controls else None,
+                         "inserted_characters": len(units(" ".join(w["text"] for w in words), language, characters=True))
+                             if empty_control else None,
                          "silence_hallucinations": int(bool(tokens)) if "silence-control" in clip.get("tags", []) else None}}

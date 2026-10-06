@@ -6,6 +6,8 @@ batch_size = 1
 sample_interval_seconds = 0.5
 # Operator assertion retained with each run; the harness does not manage other apps.
 resident_context = "unspecified"
+region_policies = ["off", "observe", "gate"]
+region_provider = "phonotope"
 
 [[settings.arms]]
 id = "whisper"

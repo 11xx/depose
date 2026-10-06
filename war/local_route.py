@@ -122,6 +122,8 @@ def finish_attempt(clip, variant, reference, plan, source_plan, directory, prepa
               "rtf": {"worker": elapsed / reference.duration, "inference": inference / reference.duration,
                       "with_media_stages": (elapsed + preparation["wall_seconds"]) / reference.duration},
               "identity_matches_request": identities, "qualification_eligible": complete and identities}
+    report["asr_seconds_dispatched"] = 0 if source else sum(r["sample_end"] - r["sample_start"] for r in rows
+        if r["record"] == "chunk-start") / reference.sample_rate
     write_json(directory / "report.json", report)
     return report
 
@@ -147,9 +149,11 @@ def run_passes(clip, variant, assets, reference, plan, directory, settings, prep
     with sampler_factory(settings.get("sample_interval_seconds", .5)) as sampler:
         started = time.perf_counter()
         result = TransformerEngine(measured, launcher).infer(route, context, None)
+        partial = partial_windows(result.rows) or result.status is not Processing.SUCCEEDED
+        nonempty = any(r["record"] == "segment" and r["native"]["text"].strip() for r in result.rows)
+        kind = ResultKind.PARTIAL if partial else ResultKind.NONEMPTY if nonempty else ResultKind.SUCCESSFUL_EMPTY
         entry, text_ref = pass_record(writer, "transcribe", route.id, result.planned, segmentation,
-            status=Status(result.status, ResultKind.PARTIAL if partial_windows(result.rows) or result.status is not Processing.SUCCEEDED
-                          else ResultKind.NONEMPTY), inference=result.evidence)
+            status=Status(result.status, kind), inference=result.evidence)
         entries, rows = [entry], result.rows
         if variant["passes"] and result.status is Processing.SUCCEEDED and not partial_windows(rows):
             rows, entry, _, _ = align(writer, result.planned, segmentation, reference, rows,
