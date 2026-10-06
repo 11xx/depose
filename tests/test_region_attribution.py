@@ -48,7 +48,7 @@ def test_shared_label_sets_round_trip_and_export_without_utterance_copies(tmp_pa
     for format, name in (("md", "transcript.md"), ("segments-jsonl", "segments.jsonl")):
         output = tmp_path / name
         descriptor = convert(directory, projection=original.header.id, format=format, output=output)
-        assert descriptor.converter.version == "5"
+        assert descriptor.converter.version == "6"
         assert "unit_provenance" not in descriptor.converter.options
         units = unit_provenance(directory, descriptor)
         assert all("labels" not in u["region_labels"] and u["region_labels"]["label_set"]
@@ -119,3 +119,17 @@ def test_shared_map_options_recover_the_original_logical_map(tmp_path):
     wire = selected.to_dict()
     assert "label_regions" not in wire["options"]
     assert read_map(f"records/{selected.id}.json", contents.__getitem__) == selected
+
+
+@pytest.mark.parametrize("format,name", [("md", "transcript.md"), ("segments-jsonl", "segments.jsonl")])
+def test_retained_version_five_conversion_verifies(tmp_path, format, name):
+    from ai_transcribe.convert import _load, _render, descriptor_path
+    directory, original, _ = attributed_bundle(tmp_path)
+    source, header, rows = _load(directory, original.header.id)
+    body, descriptor = _render(source, header, rows, format, name, version="5")
+    output = tmp_path / name
+    output.write_bytes(body)
+    descriptor_path(output).write_bytes(descriptor.to_bytes())
+    assert verify_conversion(directory, output) == ()
+    if format == "md":
+        assert output.read_text().count("*(lyrics)*") == 2

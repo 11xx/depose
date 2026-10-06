@@ -60,7 +60,7 @@ def test_golden_bytes_descriptors_determinism_and_immutable_bundle(bundle, tmp_p
 
 
 @pytest.mark.parametrize("format", OUTPUTS)
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4])
 def test_retained_conversions_remain_verifiable(bundle, tmp_path, format, version):
     legacy = FIXTURE.with_name(f"conversion-v{version}")
     output = tmp_path / OUTPUTS[format]
@@ -543,3 +543,73 @@ def test_markdown_notes_only_failed_detectors_across_completed_cores(tmp_path, d
     assert len(projected.utterances) == body.count("Example") == 152
     assert len(projected.coverage) == body.count("*(coverage: classification unknown)*") == int(detector_failed)
     assert verify_conversion(directory, output) == ()
+
+
+def chunk_turns(rows):
+    first = rows[2]
+    first.update(text="First turn", speaker="A",
+                 labels=[{**rows[1]["labels"][0], "label": "singing"}])
+    second = {**first, "id": "record-0000000000000000000000000000000c", "text": "Second turn", "speaker": "B"}
+    rows.insert(3, second)
+    template = next(r for r in rows if r["kind"] == "review-flag")
+    template.update(utterance_id=second["id"], reason="marker-phrase: specific text")
+    rows.extend({**template, "id": f"record-{index:032x}", "utterance_id": u["id"],
+                 "reason": "region-conflict: speech; observations disagree"}
+                for index, u in enumerate((first, second), 64))
+    rows[0]["options"]["source_units"] = {u["id"]: {"window": "chunk-1"} for u in (first, second)}
+
+
+def test_chunk_turn_header_labels_reviews_and_exact_mappings(bundle, tmp_path):
+    rewrite_projection(bundle, TIMED, chunk_turns)
+    before = snapshot(bundle)
+    output = tmp_path / "transcript.md"
+    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
+    assert output.read_bytes() == (FIXTURE / "chunk-turns.md").read_bytes()
+    assert descriptor.converter.version == "6"
+    mappings = descriptor.mappings
+    header = next(m for m in mappings if len(m.utterance_ids) == 2 and b"chunk-only" in
+                  output.read_bytes()[m.byte_start:m.byte_end])
+    assert len(header.record_ids) == 2
+    shared = next(m for m in mappings if b"region conflict" in output.read_bytes()[m.byte_start:m.byte_end])
+    assert len(shared.record_ids) == len(shared.utterance_ids) == 2
+    assert set(shared.timing_origins.values()) == {TimingOrigin.CHUNK_ONLY}
+    assert verify_conversion(bundle, output) == () and snapshot(bundle) == before
+
+
+@pytest.mark.parametrize("format,separator", [("vtt", "."), ("srt", ",")])
+def test_chunk_turn_subtitles_share_exact_interval(bundle, tmp_path, format, separator):
+    rewrite_projection(bundle, TIMED, chunk_turns)
+    output = tmp_path / OUTPUTS[format]
+    convert(bundle, projection=TIMED, format=format, output=output)
+    body = output.read_text()
+    assert body.count(f"00:00:02{separator}000 --> 00:00:03{separator}250") == 2
+    assert body.count("First turn") == body.count("Second turn") == 1
+    assert verify_conversion(bundle, output) == ()
+
+
+@pytest.mark.parametrize("separation", ["window", "interval", "timing-origin"])
+def test_chunk_turn_grouping_requires_same_window_interval_and_origin(bundle, tmp_path, separation):
+    def separate(rows):
+        chunk_turns(rows)
+        if separation == "window":
+            rows[0]["options"]["source_units"][rows[3]["id"]]["window"] = "chunk-2"
+        elif separation == "interval":
+            rows[3]["end"] += 1
+        else:
+            rows[3]["timing_origin"] = "engine"
+    rewrite_projection(bundle, TIMED, separate)
+    output = tmp_path / "transcript.md"
+    convert(bundle, projection=TIMED, format="md", output=output)
+    assert output.read_text().count("**[00:00:02]**") == 2
+
+
+def test_empty_chunk_turn_keeps_header_attribution(bundle, tmp_path):
+    def empty(rows):
+        chunk_turns(rows)
+        rows[2].update(text="", speaker=None)
+    rewrite_projection(bundle, TIMED, empty)
+    output = tmp_path / "transcript.md"
+    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
+    assert output.read_text().count("**[00:00:02]**") == 1
+    assert any(len(m.utterance_ids) == 2 for m in descriptor.mappings)
+    assert verify_conversion(bundle, output) == ()
