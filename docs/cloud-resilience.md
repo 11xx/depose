@@ -354,7 +354,9 @@ across repeated content phrases; function-word motifs do not trigger them.
 Weak matches, gaps, absent context, incomplete output and timed output retain
 both copies.
 
-A shared boundary between completed chunk-only outputs records `empty-output`
+Boundary comparisons apply any preceding prefix cut before checking for empty
+text. A merge requires distinct surrounding text and retains a nonempty right
+suffix. A shared boundary between completed chunk-only outputs records `empty-output`
 when either chunk has no segments or empty text. Missing, incomplete or timed
 output records `missing-incomplete-or-timed-output`, including timed words
 outside the owned core.

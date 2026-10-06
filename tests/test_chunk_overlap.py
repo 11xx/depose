@@ -127,3 +127,17 @@ def test_empty_completed_text_has_its_own_boundary_reason(empty, side):
     cuts, (decision,) = own_chunk_text(chunks(), texts)
     assert not cuts and not decision["merged"]
     assert decision["reason"] == "empty-output"
+
+
+def test_middle_chunk_uses_only_text_retained_after_previous_boundary():
+    a, b = chunks()
+    b.input_end = 121
+    c = SimpleNamespace(id="c", core_start=120, core_end=180, input_start=119, input_end=180)
+    texts = {"a": "Example alpha beta gamma delta",
+             "b": "alpha beta gamma delta epsilon zeta eta theta",
+             "c": "epsilon zeta eta theta next example"}
+    cuts, (first, second) = own_chunk_text([a, b, c], texts)
+    assert first["merged"] and texts["b"][cuts["b"]:] == "epsilon zeta eta theta"
+    assert second["left_window"] == "epsilon zeta eta theta"
+    assert not second["merged"] and second["reason"] == "no-distinct-surrounding-text"
+    assert "c" not in cuts

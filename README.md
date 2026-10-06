@@ -123,7 +123,7 @@ automatic selection to the preferred kind. `--fallback` enables fallback for a
 single job even when settings disable it. `--backend local|openai|openrouter`
 restricts selection to that backend; an explicit model selects one route.
 Empty, poor and indeterminate results do not activate fallback. Safe exhausted
-OpenRouter 429s or edge statuses 520–524 can continue remaining chunks on another
+OpenRouter 429s or OpenRouter edge statuses 520–524 can continue remaining chunks on another
 eligible cloud route, with route attribution per chunk;
 `--no-cloud-rate-limit-chunk-fallback` disables this.
 Transient cloud failures receive bounded retries before another route is tried.

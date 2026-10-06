@@ -108,10 +108,10 @@ def own_chunk_text(chunks, texts, *, language=None):
         if a is None or b is None:
             decision["reason"] = "missing-incomplete-or-timed-output"
             continue
+        a = a[cuts.get(left.id, 0):]
         if not a.strip() or not b.strip():
             decision["reason"] = "empty-output"
             continue
-        a = a[cuts.get(left.id, 0):]
         tail, head = tokens(a, language), tokens(b, language)
         cjk = any(_cjk(char) for unit, _, _ in (*tail[-48:], *head[:48]) for char in unit)
         limit = min(64 if cjk else 32, math.floor(shared * (16 if cjk else 8)))

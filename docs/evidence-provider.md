@@ -856,8 +856,11 @@ an absent identity. Missing or unknown contract fields are refused.
 Detection runs for every request; retained phonotope bundles are historical
 outputs and are not reused. Integrity verification accepts settled documents
 and the last pre-settled v1 shape, which omits hysteresis and energy `rule`
-members and requires a non-nullable device. Earlier prerelease shapes are
-unsupported and verify as incompatible, including those without disagreement
+members and requires a non-nullable device. Historical compatibility checks
+validate CPU identity structure but do not require a nonempty device name or
+bind a non-null CPU identity to device `"cpu"`. These execution consistency
+requirements apply to settled documents and executable ingestion.
+Earlier prerelease shapes are unsupported and verify as incompatible, including those without disagreement
 `kind`, `requested_device` or class `smoothing_frames`. `job result` reports
 only evidence documents as `settled` or `historical` in
 `data.phonotope_contracts`; manifest and partition documents share the same

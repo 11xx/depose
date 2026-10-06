@@ -109,7 +109,10 @@ and hysteresis determine active labels.
 Detection always runs against the reference PCM; retained region bundles are
 historical outputs and are not reused for detection. Bundle inspection accepts
 the settled contract and the last pre-settled shape with rule-free options and
-a non-nullable device. Compatibility states apply only to evidence documents;
+a non-nullable device. Historical compatibility validates CPU identity structure
+but permits an empty device name and does not bind CPU identity to device `"cpu"`.
+Settled documents and executable ingestion require both consistency checks.
+Compatibility states apply only to evidence documents;
 manifest and partition contracts are shared by both shapes. Incompatible
 retained evidence reports the settled reader's contract mismatch. The
 executable verification cache remains scoped to executable identity and bytes;

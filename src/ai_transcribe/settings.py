@@ -125,9 +125,9 @@ def add_policy_arguments(parser):
 def add_retry_arguments(parser):
     continuation = parser.add_mutually_exclusive_group()
     continuation.add_argument("--cloud-rate-limit-chunk-fallback", action="store_true", default=None,
-                              help="Continue remaining chunks on another eligible cloud route after a safe OpenRouter 429 or edge status 520–524")
+                              help="Continue remaining chunks on another eligible cloud route after a safe OpenRouter 429 or OpenRouter edge status 520–524")
     continuation.add_argument("--no-cloud-rate-limit-chunk-fallback", dest="cloud_rate_limit_chunk_fallback", action="store_false",
-                              help="Preserve a partial transcript after a safe OpenRouter 429 or edge status 520–524 exhausts retries")
+                              help="Preserve a partial transcript after a safe OpenRouter 429 or OpenRouter edge status 520–524 exhausts retries")
     parser.add_argument("--cloud-retry-rate-limit-max-attempts", type=int, help="Maximum attempts for 429 with a short positive Retry-After (1–20)")
     parser.add_argument("--cloud-pacing-wait-seconds-per-chunk", type=float, help="Total pacing allowance per planned transport chunk (0–60 seconds)")
     parser.add_argument("--cloud-pacing-max-interval-seconds", type=float, help="Maximum learned route spacing and individual pacing wait; zero disables pacing")
