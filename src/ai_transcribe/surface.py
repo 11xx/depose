@@ -479,12 +479,16 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     region_result = region_results[region_policy.provider]
                     if region_result.integrity_failure:
                         raise ProviderFailure(region_result.problem)
-                    if region_policy.requires_regions and region_result.detected is None:
+                    if region_policy.requires_regions and region_result.problem is not None:
                         failure, previous = region_result.problem, route.id
                         continue
                     detected = region_result.detected
                 if detected is None:
                     segmentation, execution_plan = shared_segmentation, shared_planned
+                elif region_result.problem is not None:
+                    segmentation = detected
+                    execution_plan = plan_chunks(prepared, segmentation, writer,
+                                                 limits=shared_planned.plan.engine_limits)
                 else:
                     map_key = canonical_bytes({"policy": selected.region_policy, "detected": detected.record.to_dict()})
                     if map_key not in region_maps:

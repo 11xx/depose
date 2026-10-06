@@ -221,11 +221,25 @@ def main(mode):
         print("phonotope 2026.10.5 example")
         return
     operation = sys.argv[1]
-    if mode in ("failure", "provider-unavailable") or mode == "verify-failure" and operation == "verify":
+    if mode in ("crash", "malformed-error", "signal") or mode == "verify-crash" and operation == "verify":
+        if mode == "signal":
+            import os
+            import signal
+            os.kill(os.getpid(), signal.SIGKILL)
+        if mode == "malformed-error":
+            print("not a JSON envelope")
+        sys.exit(101)
+    if mode in ("hang", "verify-hang") and operation == ("verify" if mode == "verify-hang" else "detect"):
+        import os
+        import time
+        Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
+        time.sleep(60)
+    if mode in ("failure", "provider-unavailable", "exit-mismatch") or mode in ("verify-failure", "verify-execution-failure") and operation == "verify":
         print(canonical({"schema": "phonotope-cli/1", "status": "error", "operation": operation,
                          "error": {"code": "provider-unavailable" if mode == "provider-unavailable" else
-                                   "detector" if operation == "detect" else "integrity",
-                                   "message": "Example failure", "exit_code": 6 if operation == "detect" else 4}}).decode(), end="")
+                                   "detector" if operation == "detect" or mode == "verify-execution-failure" else "integrity",
+                                   "message": "Example failure", "exit_code": 7 if mode == "exit-mismatch" else
+                                   6 if operation == "detect" else 4}}).decode(), end="")
         sys.exit(6 if operation == "detect" else 4)
     if operation == "detect":
         parser = argparse.ArgumentParser()

@@ -112,16 +112,26 @@ def _json(body, shape):
     return value
 
 
-def _invoke(executable, arguments, operation):
+def _invoke(executable, arguments, operation, duration):
+    timeout = 120 + 120 * duration / 3600
     try:
-        result = executable.run(arguments, timeout=None)
+        result = executable.run(arguments, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise LocalError("regions-failed", f"phonotope {operation} timed out after {timeout:g} seconds",
+                         "Retry classification or submit with regions off.") from exc
     except subprocess.CalledProcessError as exc:
-        error = _json(exc.stdout, {"schema": {"phonotope-cli/1"}, "status": {"error"},
-            "operation": ({operation}, None), "error": {"code": str, "message": str, "exit_code": int}})["error"]
+        try:
+            error = _json(exc.stdout, {"schema": {"phonotope-cli/1"}, "status": {"error"},
+                "operation": ({operation}, None), "error": {"code": str, "message": str, "exit_code": int}})["error"]
+        except (ValueError, TypeError, UnicodeError) as invalid:
+            raise LocalError("regions-failed",
+                f"phonotope {operation} failed (exit {exc.returncode}; no valid error envelope)",
+                "Retry classification or submit with regions off.") from invalid
         if error["exit_code"] != exc.returncode:
-            raise ValueError("phonotope exit status differs from envelope") from exc
+            raise LocalError("regions-failed", f"phonotope {operation} exit status differs from its error envelope",
+                             "Retry classification or submit with regions off.") from exc
         if error["code"] in {"digest-mismatch", "sample-count-mismatch", "unsupported-format",
-                              "invalid-json", "invalid-contract", "integrity"} or operation == "verify":
+                              "invalid-json", "invalid-contract", "integrity"}:
             raise ValueError("phonotope refused input or evidence integrity") from exc
         if error["code"] == "arguments":
             raise LocalError("regions-unavailable", "phonotope does not support the detection interface",
@@ -365,8 +375,8 @@ class PhonotopeRegionsAdapter:
             detected = _invoke(executable, ["detect", "--pcm", str(reference.path), "--clock",
                 json.dumps(reference.clock.to_dict(), separators=(",", ":")), "--sha256", str(reference.content.sha256),
                 "--samples", str(reference.samples), "--out", str(directory), "--device", options["device"],
-                "--threads", str(options["threads"]), "--json"], "detect")
-            verified = _invoke(executable, ["verify", str(directory), "--json"], "verify")
+                "--threads", str(options["threads"]), "--json"], "detect", reference.duration)
+            verified = _invoke(executable, ["verify", str(directory), "--json"], "verify", reference.duration)
             if detected != verified:
                 raise ValueError("phonotope verification differs from detection")
             evidence, manifest_bytes, members = _bundle(directory, verified, reference)

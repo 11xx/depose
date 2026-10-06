@@ -88,7 +88,9 @@ def classify_regions(writer, prepared, planned, segmentation, *, provider="phono
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         state = Processing.FAILED
         problem = Problem.make(ErrorCode.REGIONS_FAILED, "Region detector failed; audio remains selected",
-                               arguments={"provider": provider, "failure_type": type(exc).__name__})
+            arguments={"provider": provider, "failure_type": type(exc).__name__,
+                       "recovery": "Retry classification or submit with regions off.",
+                       "request_changes": {"requires_regions": False, "region_mode": "off"}})
     if plan_ref is None:
         plan_ref = plan_pass(writer, "classify-regions", selected, planned, segmentation, prepared, options=OPTIONS)
     if state is Processing.FAILED and not integrity_failure:

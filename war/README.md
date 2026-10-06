@@ -385,8 +385,9 @@ bundle, skips observe/gate arms and automatic auditors with its exact reason
 and typed problem. These skipped attempts perform no ASR or model preflight;
 the matrix continues with the remaining recordings.
 Corrupted retained media fails bundle integrity validation.
-The phonotope adapter must implement its wire contract; executable registration
-alone does not make classification available. Preview performs no detection.
+Registering a compatible phonotope executable enables classification. Detector
+crashes and timeouts retain execution-failure reasons; invalid bundles retain
+integrity-failure reasons. Preview performs no detection.
 Retained-cloud arms should use `region_policies = ["off"]`: frozen cloud text
 cannot be redispatched under another policy without a transcription request.
 Requested non-off retained arms are skipped with that reason.

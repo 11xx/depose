@@ -11,7 +11,7 @@ import pytest
 from ai_transcribe.domain import Classification, CoverageState, ErrorCode, Processing, ResultKind, Selection, SpeechMap
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.convert import convert, verify_conversion
-from ai_transcribe.local.executable import register_executable
+from ai_transcribe.local.executable import PinnedExecutable, register_executable
 from ai_transcribe.region_pass import PhonotopeRegionsAdapter
 from ai_transcribe.surface import provide
 from test_media_stages import FakeTools
@@ -131,14 +131,69 @@ def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-def test_typed_detector_failure_fails_open_even_when_required(context, tmp_path):
+@pytest.mark.parametrize("mode", ["crash", "malformed-error", "signal", "verify-crash", "failure",
+                                  "verify-execution-failure", "exit-mismatch"])
+@pytest.mark.parametrize("region_mode", ["observe", "gate"])
+@pytest.mark.parametrize("required", [False, True])
+def test_execution_failure_falls_back_or_refuses_required_regions(context, tmp_path, mode, region_mode, required):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    executable(tmp_path, policy.paths, "failure")
-    result = provide(replace(request, region_mode="gate", requires_regions=True), store=store, policy=policy,
-                     runner=FakeTools(duration=30), worker=fake_worker)
-    assert result.status.processing is Processing.SUCCEEDED
-    assert any(p.code is ErrorCode.REGIONS_FAILED for p in result.problems)
+    executable(tmp_path, policy.paths, mode)
+    chunks = []
+
+    def worker(path, *args, **kwargs):
+        assert not required, "ASR without required regions"
+        chunks.extend(json.loads(path.read_text())["chunks"])
+        return fake_worker(path, *args, **kwargs)
+
+    result = provide(replace(request, region_mode=region_mode, requires_regions=required, fallback=False),
+                     store=store, policy=policy, runner=FakeTools(duration=100), worker=worker)
+    assert result.status.processing is (Processing.UNAVAILABLE if required else Processing.SUCCEEDED)
+    problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_FAILED)
+    assert "phonotope" in problem.message and "invalid-request" not in {p.code.value for p in result.problems}
+    assert problem.recovery[0].operation == "submit"
+    assert problem.recovery[0].arguments["request_changes"] == {"requires_regions": False, "region_mode": "off"}
+    assert [(c["core_start"], c["core_end"]) for c in chunks] == ([] if required else [(0, 60), (60, 100)])
+    if not required:
+        assert result.status.result_kind is ResultKind.PARTIAL
+        fallback = next(r for r in records(Path(request.bundle_dir)) if r.kind == "segmentation" and
+                        r.data["speech_map"]["producer"]["package"] == "ai-transcribe.region-fallback")
+        assert fallback.options["detector_failure"]["message"] == problem.message
+        assert all(r["classification"] == "unknown" for r in fallback.data["speech_map"]["regions"])
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("operation", ["detect", "verify"])
+@pytest.mark.parametrize("required", [False, True])
+def test_timeout_kills_process_and_preserves_typed_cause(context, tmp_path, monkeypatch, operation, required):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    pinned = executable(tmp_path, policy.paths, "hang" if operation == "detect" else "verify-hang")
+    run = PinnedExecutable.run
+    timeouts = []
+
+    def limited(self, arguments, *, timeout):
+        timeouts.append(timeout)
+        return run(self, arguments, timeout=.25 if arguments[0] == operation else timeout)
+
+    monkeypatch.setattr(PinnedExecutable, "run", limited)
+    calls = []
+
+    def worker(*args, **kwargs):
+        assert not required, "ASR after required region timeout"
+        calls.append(True)
+        return fake_worker(*args, **kwargs)
+
+    result = provide(replace(request, region_mode="gate", requires_regions=required, fallback=False),
+                     store=store, policy=policy, runner=FakeTools(duration=100), worker=worker)
+    assert result.status.processing is (Processing.UNAVAILABLE if required else Processing.SUCCEEDED)
+    assert bool(calls) is not required
+    assert timeouts == [120 + 120 * 100 / 3600] * (1 if operation == "detect" else 2)
+    problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_FAILED)
+    assert f"phonotope {operation} timed out" in problem.message
+    pid = int(Path(pinned.identity["path"]).with_suffix(".pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 

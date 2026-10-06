@@ -67,7 +67,13 @@ with the prepared WAV, complete-file SHA-256, sample count and literal clock,
 then calls `verify`. Its strict `phonotope-regions/1` reader rejects unsupported
 schemas, unknown or duplicate fields, invalid scores and identity mismatches.
 Clock comparison preserves binary64 values, including signed zero. Invalid
-input or bundle integrity refuses recognition; typed detector failures fail open.
+input or bundle integrity refuses recognition. Detector crashes, timeouts and
+non-integrity execution errors leave region evidence unavailable and fail open
+to fixed segmentation, retaining their typed cause. Each `detect` and `verify`
+call has a timeout of `120 + 120 * duration_seconds / 3600` seconds. The per-hour
+allowance is about 17 times the measured single-thread cost of 7 seconds per
+audio hour, with a two-minute startup allowance. A timed-out process is killed
+and reaped before fallback.
 Detection explicitly requests CPU execution with one AED thread. The reader
 requires the requested/resolved device and thread count to agree with that
 profile and retains each class's positive `smoothing_frames` with its
@@ -123,8 +129,9 @@ and their typed verification errors.
 A mode explicitly supplied in the request or operator settings requests the
 region pass even without registration: the layer is unavailable and fixed
 segmentation applies. With `requires_regions`, the route refuses before ASR with
-registration or explicit policy-change recovery. Actual detector failures
-fail open even when regions are required. Requested unavailable or failed
+registration or explicit policy-change recovery. Detector failures also refuse
+when regions are required, retaining retry or explicit policy-change recovery.
+Requested unavailable or failed
 regions make a successful transcription partial; their recorded cause remains
 visible. `--regions off` requests the fixed pipeline without a region pass.
 

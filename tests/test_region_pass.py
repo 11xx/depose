@@ -178,7 +178,7 @@ def test_detector_failure_keeps_audio_selected_and_records_unknown(context, tmp_
     install_assets(policy, tmp_path, profile="cpu")
     register(policy, tmp_path)
     adapter = FakeAdapter([low(30)], failure=RuntimeError("fixture detector failure"))
-    result = provide(replace(request, region_mode="gate", requires_regions=True), store=store, policy=policy,
+    result = provide(replace(request, region_mode="gate"), store=store, policy=policy,
                      runner=FakeTools(duration=30), worker=fake_worker, region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED
     assert result.status.result_kind is ResultKind.PARTIAL
