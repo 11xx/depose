@@ -212,25 +212,25 @@ def test_pure_control_reports_selected_core_tail_allowance_and_input_dispatch(tm
     assert verify_bundle(output / "synthetic/media") == ()
 
 
-def test_whisper_gate_benchmark_caps_padded_inputs_and_covers_selected_run(tmp_path, owned):
+def test_whisper_unskipped_benchmark_arms_preserve_fixed_plan(tmp_path, owned):
     from test_provider_surface import records
 
     paths, install = owned
     install()
     registered(paths, tmp_path)
     path, _ = manifest(tmp_path)
-    settings = {"repeats": 1, "region_policies": ["off", "gate"],
+    settings = {"repeats": 1, "region_policies": ["off", "observe", "gate"],
                 "arms": [{"id": "whisper", "route": "local:faster-whisper", "models": ["large-v3"],
                           "compute_types": ["float16"]}]}
     output = tmp_path / "results"
-    off, gate = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, output,
+    off, observe, gate = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, output,
         paths=paths, runner=FakeMedia(), sampler_factory=no_gpu_sampler, region_adapter=Adapter([vocal(61.25)]))
-    assert all(r["qualification_eligible"] for r in (off, gate))
+    assert all(r["qualification_eligible"] for r in (off, observe, gate))
     plan = next(r.data["plan"] for r in records(output / "synthetic/media") if r.kind == "chunk-plan"
                 and r.options.get("region_policy", {}).get("mode") == "gate")
-    assert plan["engine_limits"]["max_input_seconds"] == 60
-    assert [(c["core_start"], c["core_end"]) for c in plan["chunks"]] == [(0, 58), (58, 61.25)]
-    assert all(c["input_end"] - c["input_start"] <= 60 for c in plan["chunks"])
+    assert plan["engine_limits"]["max_input_seconds"] is None
+    assert [(c["core_start"], c["core_end"]) for c in plan["chunks"]] == [(0, 61.25)]
+    assert off["asr_seconds_dispatched"] == observe["asr_seconds_dispatched"] == gate["asr_seconds_dispatched"] == 61.25
     assert not gate["regions"]["skipped"]
     assert verify_bundle(output / "synthetic/media") == ()
 

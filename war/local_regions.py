@@ -79,11 +79,12 @@ def region_attempt(clip, variant, assets, reference, plan, segmentation, regions
         source_plan = plan
         if policy.mode != "off":
             segmentation = selected(reference, writer, regions, policy)
+            skips_audio = any(r.selection is Selection.NOT_SELECTED for r in segmentation.speech_map.regions)
             plan = plan_chunks(reference, segmentation, writer,
                 limits=EngineLimits(Producer("ai-transcribe.local-benchmark", "1"),
                                     max_input_seconds=35 if variant["engine"] == "cohere-transcribe" else
-                                        60 if policy.mode == "gate" else None),
-                padding_seconds=policy.padding_seconds)
+                                        60 if skips_audio else None),
+                padding_seconds=policy.padding_seconds if skips_audio else source_plan.plan.options["padding_seconds"])
         if not plan.plan.chunks:
             directory.mkdir()
             entry, _ = pass_record(writer, "transcribe", variant["route"], plan, segmentation,

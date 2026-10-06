@@ -11,7 +11,7 @@ from . import catalog
 from .acquire import SuppliedProvenance, acquire_local, acquire_url
 from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecord, Fallback,
     IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
-    ReferenceIntegrity, ResultKind, Status, Wire, json_bytes, EngineLimits)
+    ReferenceIntegrity, ResultKind, Selection, Status, Wire, json_bytes, EngineLimits)
 from .evidence import EvidenceWriter, verify_bundle
 from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine
 from .engines import CloudBudget, EngineContext, LocalEngine
@@ -495,14 +495,16 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                         region_maps[map_key] = segment_audio(prepared, writer,
                             segmenter=RegionSegmenter(detected, region_policy, selected.region_policy, request.region_seconds))
                     segmentation = region_maps[map_key]
+                    skips_audio = any(r.selection is Selection.NOT_SELECTED for r in segmentation.speech_map.regions)
                     plan_key = (map_key, route.engine == "cohere-transcribe")
                     if plan_key not in region_plans:
                         region_plans[plan_key] = plan_chunks(prepared, segmentation, writer,
                             limits=EngineLimits(Producer("ai-transcribe.cohere-transcribe-worker" if plan_key[1] else
                                                          "ai-transcribe.faster-whisper-worker", "1"),
                                                 max_input_seconds=35 if plan_key[1] else
-                                                    60 if region_policy.mode == "gate" else None),
-                            padding_seconds=region_policy.padding_seconds)
+                                                    60 if skips_audio else None),
+                            padding_seconds=region_policy.padding_seconds if skips_audio else
+                                            shared_planned.plan.options["padding_seconds"])
                     execution_plan = region_plans[plan_key]
                 language_pass, window_languages = None, None
                 transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)

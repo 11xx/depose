@@ -210,17 +210,40 @@ def test_off_and_absent_regions_preserve_fixed_planning(audio):
             (r.start, r.end, r.classification) for r in fixed.regions]
 
 
-def test_long_runs_split_at_low_vocal_points_under_padded_cap(audio):
-    segmentation = selected(audio, [vocal(20), low(22), vocal(50), low(52), vocal(80), low(82), vocal(100)])
+@pytest.mark.parametrize("mode", ["observe", "gate"])
+@pytest.mark.parametrize("cap", [None, 35, 60])
+def test_unskipped_plans_match_fixed_cores_inputs_and_cap_reductions(audio, mode, cap):
+    segmentation = selected(audio, [vocal(20), low(22), vocal(50), low(52), vocal(80), low(82), vocal(100)],
+                            policy=RegionPolicy(mode=mode))
     reference, writer = audio
-    planned = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR, max_input_seconds=35))
-    assert planned.plan.chunks[0].core_end == 22 - 1 / 16000
-    assert all(round((c.input_end - c.input_start) * 16000) <= 35 * 16000 for c in planned.plan.chunks)
-    assert all(left.core_end == right.core_start for left, right in zip(planned.plan.chunks, planned.plan.chunks[1:]))
-    assert planned.plan.chunks[-1].core_end == 100
-    assert len(planned.plan.parents) == 1
-    bounded = bound_plan(reference, planned, writer, max_input_seconds=20)
-    assert all(round((c.input_end - c.input_start) * 16000) <= 20 * 16000 for c in bounded.plan.chunks)
+    fixed = segment_audio(reference, writer)
+    limits = EngineLimits(DETECTOR, max_input_seconds=cap)
+    planned = plan_chunks(reference, segmentation, writer, limits=limits)
+    baseline = plan_chunks(reference, fixed, writer, limits=limits)
+    assert [c.worker_chunk() for c in planned.plan.chunks] == [c.worker_chunk() for c in baseline.plan.chunks]
+    for smaller in (20, 10):
+        planned = bound_plan(reference, planned, writer, max_input_seconds=smaller)
+        baseline = bound_plan(reference, baseline, writer, max_input_seconds=smaller)
+        assert [c.worker_chunk() for c in planned.plan.chunks] == [c.worker_chunk() for c in baseline.plan.chunks]
+
+
+def test_observe_plan_matches_off_even_with_hypothetical_skips(audio):
+    reference, writer = audio
+    observed = selected(audio, [vocal(20), low(70), vocal(100)], policy=RegionPolicy())
+    fixed = segment_audio(reference, writer)
+    assert observed.speech_map.options["would_skip"]
+    for cap in (None, 35):
+        limits = EngineLimits(DETECTOR, max_input_seconds=cap)
+        plan = plan_chunks(reference, observed, writer, limits=limits)
+        baseline = plan_chunks(reference, fixed, writer, limits=limits)
+        assert [c.worker_chunk() for c in plan.plan.chunks] == [c.worker_chunk() for c in baseline.plan.chunks]
+
+
+def test_gate_splits_fixed_cores_only_at_actual_skips(audio):
+    reference, writer = audio
+    segmentation = selected(audio, [vocal(10), low(45), vocal(100)])
+    plan = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR))
+    assert [(c.core_start, c.core_end) for c in plan.plan.chunks] == [(0, 11), (44, 60), (60, 100)]
 
 
 def test_detector_failure_keeps_unknown_coverage_even_for_empty_asr(audio):

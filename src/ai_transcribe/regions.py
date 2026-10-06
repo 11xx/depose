@@ -185,8 +185,14 @@ class RegionSegmenter:
             cursor = right
         if cursor < reference.samples:
             ranges.append((cursor, reference.samples, None))
-        regions, decisions = [], {}
+        fixed_ends = [_bound(region.end, reference) for region in fixed.regions]
+        preserved = []
         for left, right, span in ranges:
+            bounds = ([left, *fixed_ends[bisect_right(fixed_ends, left):bisect_left(fixed_ends, right)], right]
+                      if span is None else [left, right])
+            preserved.extend((start, end, span) for start, end in zip(bounds, bounds[1:]))
+        regions, decisions = [], {}
+        for left, right, span in preserved:
             overlaps = overlapping(left / reference.sample_rate, right / reference.sample_rate)
             identifier = OpaqueId.mint(IdKind.RECORD)
             skip = span is not None

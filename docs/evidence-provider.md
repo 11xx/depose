@@ -762,8 +762,9 @@ sample count are retained in the plan options.
 `RegionSegmenter(detected, policy, policy_sources)` derives a separate consumer
 selection map while retaining the attributed detector map by reference.
 `off` and absent regions use fixed segmentation. `observe` keeps the same fixed
-cores and attaches labels. `gate` merges adjacent selected cells into core
-runs, retaining every short vocal island. Interior non-vocal gaps at most
+cores, inputs and capped subdivisions and attaches labels. Gate selection
+preserves fixed boundaries and splits cores only at actual excluded spans,
+retaining every short vocal island. Interior non-vocal gaps at most
 `bridge_seconds` stay selected. Longer runs qualify for exclusion only if they
 meet `min_skip_seconds` and every native AED frame has trusted speech and
 singing scores with `max(speech, singing) < vocal_threshold`.
@@ -785,16 +786,16 @@ merge into `vocal_track` cells by decision: trusted low, trusted high, or
 untrusted/vetoed. Each cell records its frame range and vocal score minimum and
 maximum. The region map's `vocal_evidence_reference` names the detection record;
 it contains no native score rows.
-Long gate and observe regions split at the lowest decision-cell maximum
-within the padded input cap, preferring the latest
-eligible sample on a tie and reserving a valid minimum tail. Gate and observe
-retain the same merged decision cells and hypothetical skip spans; observe keeps
-all samples selected. Missing scores use
-the fixed capped subdivision rule. Plans retain a `vocal_track_reference` to
+Gate and observe retain the same merged decision cells and hypothetical skip
+spans. Observe selects all samples and reproduces the off-mode executable plan.
+Gate uses that same plan when no samples are excluded, including its input
+padding. With actual exclusions, gate uses the policy padding and the fixed
+capped subdivision rule. Vocal scores do not move chunk boundaries.
+Plans retain a `vocal_track_reference` to
 the region record and the policy, without copying cells or native rows.
 Further cap reductions read that region record and check its retained digest.
 Cohere's padded input cap is 35 seconds;
-faster-whisper gate planning caps padded inputs at 60 seconds.
+faster-whisper gate planning with actual exclusions caps padded inputs at 60 seconds.
 
 `PlannedAudio.worker_request(prepared, language="auto")` returns the existing
 `WorkerRequest`, with only executable chunks in the worker's ID/core/input

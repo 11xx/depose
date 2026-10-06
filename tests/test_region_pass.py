@@ -198,7 +198,8 @@ def test_detector_failure_keeps_audio_selected_and_records_unknown(context, tmp_
 
 
 @pytest.mark.parametrize("mode", ["off", "observe", "gate"])
-def test_whisper_gate_caps_long_selected_runs_and_preserves_all_cores(context, tmp_path, mode):
+@pytest.mark.parametrize("padding", [0, 1, 3])
+def test_whisper_unskipped_modes_preserve_fixed_inputs(context, tmp_path, mode, padding):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     register(policy, tmp_path)
@@ -208,17 +209,39 @@ def test_whisper_gate_caps_long_selected_runs_and_preserves_all_cores(context, t
         chunks.extend(json.loads(path.read_text())["chunks"])
         return fake_worker(path, *args, **kwargs)
 
-    result = provide(replace(request, region_mode=mode), store=store, policy=policy,
+    result = provide(replace(request, region_mode=mode, region_options={"padding_seconds": padding}), store=store, policy=policy,
                      runner=FakeTools(duration=130), worker=worker, region_adapter=FakeAdapter([vocal(130)]))
     assert result.status.processing is Processing.SUCCEEDED
-    expected = [(0, 58), (58, 116), (116, 130)] if mode == "gate" else [(0, 60), (60, 120), (120, 130)]
+    expected = [(0, 60), (60, 120), (120, 130)]
     assert [(c["core_start"], c["core_end"]) for c in chunks] == expected
     if mode == "gate":
-        assert all(c["input_end"] - c["input_start"] <= 60 for c in chunks)
         plan = next(r.data["plan"] for r in records(Path(request.bundle_dir)) if r.kind == "chunk-plan"
                     and "region_policy" in r.options)
-        assert plan["engine_limits"]["max_input_seconds"] == 60
-        assert [(p["core_start"], p["core_end"]) for p in plan["parents"]] == [(0, 130)]
+        assert plan["engine_limits"]["max_input_seconds"] is None
+        assert not plan["parents"]
+    assert [(c["input_start"], c["input_end"]) for c in chunks] == [(0, 61), (59, 121), (119, 130)]
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("mode,cells", [("off", [vocal(100)]), ("observe", [vocal(10), low(100)]),
+                                      ("gate", [vocal(20), low(22), vocal(100)])])
+def test_cohere_observation_and_unskipped_gate_match_off_windows(context, tmp_path, monkeypatch, mode, cells):
+    request, policy, store = context
+    install(policy, tmp_path)
+    register(policy, tmp_path)
+    calls, chunks = [], []
+    transcription = engine_worker(policy, tmp_path, monkeypatch, calls)
+    def worker(path, *args, **kwargs):
+        chunks.extend(json.loads(path.read_text())["chunks"])
+        return transcription(path, *args, **kwargs)
+    result = provide(replace(request, region_mode=mode, region_options={"padding_seconds": 3},
+                             engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",)),
+                     store=store, policy=policy, runner=FakeTools(duration=100), worker=worker,
+                     region_adapter=FakeAdapter(cells))
+    assert result.status.processing is Processing.SUCCEEDED
+    assert [(c["id"], c["core_start"], c["core_end"], c["input_start"], c["input_end"]) for c in chunks] == [
+        ("chunk-1.1", 0, 33, 0, 34), ("chunk-1.2", 33, 60, 32, 61),
+        ("chunk-2.1", 60, 93, 59, 94), ("chunk-2.2", 93, 100, 92, 100)]
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
