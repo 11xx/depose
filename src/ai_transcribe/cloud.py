@@ -153,16 +153,15 @@ def transport_plan(route, context):
         filters = f"atrim=start_sample={start}:end_sample={end},asetpts=PTS-STARTPTS"
         argv = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i",
                 str(context.prepared.path), "-map", "0:a:0", "-vn", "-map_metadata", "-1",
-                "-af", filters, *media.safe_codec_args, str(path)]
+                "-af", filters, "-bitexact", "-flags:a", "+bitexact", *media.safe_codec_args, str(path)]
         result = run(context.runner, argv)
         audio = path.read_bytes()
-        audio_ref = published(context.writer.add_bytes(audio, extension=media.safe_extension, role="cloud-input"), "cloud-input")
         log_ref = published(context.writer.add_bytes(result.stderr, extension="txt", role="transport-log"), "transport-log")
-        references.extend((audio_ref, log_ref))
+        references.append(log_ref)
         adaptation = {"interval": chunk.to_dict(), "adaptation": "reference-pcm-reencode",
                       "filters": filters, "codec": media.safe_codec, "format": media.safe_extension,
                       "codec_args": list(media.safe_codec_args), "max_upload_bytes": media.max_chunk_bytes,
-                      "audio": audio_ref.to_dict(), "audio_sha256": str(Sha256.of(audio)), "bytes": len(audio),
+                      "bitexact": True, "audio_sha256": str(Sha256.of(audio)), "bytes": len(audio),
                       "log": log_ref.to_dict(), "min_region_seconds": min_seconds,
                       "min_region_samples": minimum}
         if len(audio) > media.max_chunk_bytes:
@@ -185,7 +184,7 @@ def transport_plan(route, context):
             return
         chunks.append(chunk)
         adaptations.append(adaptation)
-        path.unlink()
+        path.replace(context.work / f"transport-{adaptation['audio_sha256']}.{media.safe_extension}")
 
     try:
         for chunk in source.chunks:
@@ -362,7 +361,9 @@ class CloudEngine:
                 else:
                     problems.append(problem)
                 break
-            audio = (context.writer.directory / adaptation["audio"]["path"]).read_bytes()
+            audio = (context.work / f"transport-{adaptation['audio_sha256']}.{adaptation['format']}").read_bytes()
+            if str(Sha256.of(audio)) != adaptation["audio_sha256"] or len(audio) != adaptation["bytes"]:
+                raise invalid("transport", "Upload bytes differ from the transport plan")
             request = self.request(route, audio, adaptation["format"], context)
             request_ref = published(context.writer.add_bytes(request.body, extension="bin", role="http-request-body"), "http-request")
             refs.append(request_ref)

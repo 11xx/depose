@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from ai_transcribe.cloud import HTTPResponse, RESPONSE_MAX_BYTES
-from ai_transcribe.domain import ErrorCode, Processing, Sha256, json_bytes
+from ai_transcribe.domain import EvidenceManifest, ErrorCode, Processing, Sha256, json_bytes
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.jobs import AttemptState, DispatchGrant
 from ai_transcribe.provider import provide, run
@@ -446,19 +446,44 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
         out.setframerate(16000)
         out.writeframes(b"\x00\x00" * 32000)
     request = replace(request, source=str(source), engine=backend, model=model)
-    result = provide(request, store=store, policy=policy,
-                     http_transport=lambda r: HTTPResponse(200, b'{"text":"Example"}'))
+    payloads = []
+    def transport(request):
+        payloads.append(request)
+        return HTTPResponse(200, b'{"text":"Example"}')
+    result = provide(request, store=store, policy=policy, http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     directory = Path(request.bundle_dir)
     plan = next(r for r in records(directory) if r.kind == "transport-plan")
     adaptation = plan.data["adaptations"][0]
     assert adaptation["format"] == extension
-    encoded = directory / adaptation["audio"]["path"]
+    assert "audio" not in adaptation
+    assert not any(a.role == "cloud-input" for a in EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes()).files)
+    if backend == "openrouter":
+        audio = base64.b64decode(json.loads(payloads[0].body)["input_audio"]["data"])
+    else:
+        audio = payloads[0].body.split(b'filename="audio.' + extension.encode() + b'"\r\n', 1)[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
+    assert str(Sha256.of(audio)) == adaptation["audio_sha256"]
+    assert len(audio) == adaptation["bytes"]
+    encoded = tmp_path / f"uploaded.{extension}"
+    encoded.write_bytes(audio)
     probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(encoded)],
                                      capture_output=True, check=True).stdout)
     assert abs(float(probe["format"]["duration"]) - 2) < .1
     assert float(probe["format"].get("start_time", 0)) == 0
     assert probe["streams"][0]["codec_name"] == adaptation["codec"]
+    preparation = next(r for r in records(directory) if r.kind == "preparation")
+    retained = next(a for a in EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes()).files
+                    if a.role == "retained-audio")
+    reference = tmp_path / "reference.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(directory / retained.path),
+                    "-af", preparation.options["filters"], "-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1",
+                    str(reference)], check=True)
+    assert str(Sha256.of(reference.read_bytes())) == preparation.data["output"]["sha256"]
+    regenerated = tmp_path / f"regenerated.{extension}"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(reference), "-map", "0:a:0", "-vn",
+                    "-map_metadata", "-1", "-af", adaptation["filters"], "-bitexact", "-flags:a", "+bitexact",
+                    *adaptation["codec_args"], str(regenerated)], check=True)
+    assert regenerated.read_bytes() == audio
     assert verify_bundle(directory) == ()
 
 
@@ -535,7 +560,8 @@ def test_transport_refuses_uploads_that_require_subminimum_children(context, mon
     assert refusal.data["adaptations"] == []
     rejected = refusal.data["rejected_adaptations"][0]
     assert rejected["bytes"] > cap
-    assert len((directory / rejected["audio"]["path"]).read_bytes()) == rejected["bytes"]
+    assert "audio" not in rejected
+    assert len(rejected["audio_sha256"]) == 64
     assert verify_bundle(directory) == ()
 
 

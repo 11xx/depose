@@ -476,7 +476,15 @@ Plain Ogg encoding starts at zero rather than using the segment muxer.
 
 Every HTTP attempt stores a credential-free snapshot with method, endpoint,
 nonsecret headers, exact payload in base64, its SHA-256, plan and interval.
-The bundle retains those same payload bytes. Credentials are resolved inside
+The bundle retains those same payload bytes. Upload audio exists in job scratch
+through dispatch; the bundle retains its SHA-256 and length in each transport
+adaptation, including rejected oversized encodings. The retained audio,
+preparation filters and clock, plan intervals, encoder identity, codec arguments
+and bitexact flags describe regeneration. Decode the retained audio with the
+preparation parameters, check its reference PCM digest, then apply the
+adaptation's sample trim and codec parameters with `-bitexact -flags:a +bitexact`.
+Check the resulting bytes against `audio_sha256` and `bytes`; encoder versions
+must match for byte identity. Historical bundles may also inventory upload audio. Credentials are resolved inside
 the production transport and appear only in the authorization header.
 `run(..., http_transport=callable)` injects a transport without resolving keys.
 The transport receives `HTTPRequest` and returns `HTTPResponse`.
