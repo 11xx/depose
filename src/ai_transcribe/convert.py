@@ -59,9 +59,20 @@ class ConversionDescriptor(Wire):
     comparisons: tuple[ConversionSource, ...] = ()
 
     def to_dict(self):
+        from .compact import pack
         value = super().to_dict()
+        if self.converter.version == "5":
+            value["mappings"] = pack(value["mappings"])
         if not self.comparisons:
             del value["comparisons"]
+        return value
+
+    @staticmethod
+    def _wire_input(value):
+        from .compact import unpack
+        if (isinstance(value, dict) and isinstance(value.get("converter"), dict)
+                and value["converter"].get("version") == "5"):
+            return {**value, "mappings": unpack(value.get("mappings"))}
         return value
 
     def __post_init__(self):
@@ -144,7 +155,7 @@ def _load(directory, projection):
                     raise _invalid("layer_selection", "Layer selection changed after verification")
                 selected_record = EvidenceRecord.from_bytes(selection_bytes)
                 data = selected_record.data
-                if selected_record.kind != "layer-selection" or data.get("schema") != "ai-transcribe-layer-selection/1":
+                if selected_record.kind != "layer-selection" or data.get("schema") not in ("ai-transcribe-layer-selection/1", "ai-transcribe-layer-selection/2"):
                     raise _invalid("layer_selection", "Projection must name a supported layer selection record")
                 header = replace(header, options={**header.options, "_conversion_layer_selection": selected.to_dict(),
                     "_conversion_unit_provenance": {u["utterance_id"]: u for u in data["units"]}})
@@ -281,6 +292,10 @@ def _md(header, rows, *, annotate_chunk=True, annotate_regions=False):
 
 def _segments(header, rows):
     output = _Output(rows)
+    if header.schema == "ai-transcribe-transcript/2":
+        output.add(json_bytes({"kind": "region-attribution", "schema": "ai-transcribe-region-attribution/1",
+                               "source": header.options.get("region_attribution"),
+                               "reference_sets": header.options.get("reference_sets", {})}))
     flags = {}
     for row in rows:
         if isinstance(row, ReviewFlag):
@@ -382,15 +397,17 @@ def _losses(format):
 
 
 def _render(source, header, rows, format, name, *, version="4"):
+    if version == "4" and header.schema == "ai-transcribe-transcript/2":
+        version = "5"
     if format not in FORMATS:
         raise _request_error("format", "Unsupported conversion format")
-    if version not in ("2", "3", "4"):
+    if version not in ("2", "3", "4", "5"):
         raise _invalid("converter.version", "Unsupported converter version")
     renderer = {"md": _md, "vtt": _vtt, "srt": _srt, "segments-jsonl": _segments}[format]
     if format in ("md", "vtt"):
-        output = renderer(header, rows, annotate_chunk=version != "2", annotate_regions=version == "4")
+        output = renderer(header, rows, annotate_chunk=version != "2", annotate_regions=version in ("4", "5"))
     elif format == "srt":
-        output = renderer(header, rows, annotate_regions=version == "4")
+        output = renderer(header, rows, annotate_regions=version in ("4", "5"))
     else:
         output = renderer(header, rows)
     body = bytes(output.body)
@@ -408,24 +425,42 @@ def _render(source, header, rows, format, name, *, version="4"):
         options.update(timestamp_precision="milliseconds", rounding="half-away-from-zero",
                        blank_payload_lines="remove", markup="entity-escaped",
                        speaker="voice-annotation" if format == "vtt" else "text-prefix")
-    if version in ("3", "4"):
+    if version in ("3", "4", "5"):
         options.update(timing_quality=sorted({r.timing_origin.value for r in rows if isinstance(r, Utterance)}),
                        chunk_only=any(isinstance(r, Utterance) and r.timing_origin is TimingOrigin.CHUNK_ONLY for r in rows))
         if "_conversion_layer_selection" in header.options:
-            options.update(layer_selection=header.options["_conversion_layer_selection"],
-                           unit_provenance=header.options["_conversion_unit_provenance"])
-    if version == "4" and format in ("md", "srt", "vtt"):
+            options.update(layer_selection=header.options["_conversion_layer_selection"])
+            if version == "5":
+                options.update(unit_provenance_reference=header.options["_conversion_layer_selection"],
+                               unit_provenance_index="utterance_id")
+            else:
+                options["unit_provenance"] = header.options["_conversion_unit_provenance"]
+    if version in ("4", "5") and format in ("md", "srt", "vtt"):
         options.update(region_labels="singing-as-lyrics")
         if format == "md":
             options.update(coverage_reviews="reason-prefix")
     losses = _losses(format)
-    if version == "4" and format == "segments-jsonl" and any(isinstance(r, ReviewFlag) and r.coverage_id is not None for r in rows):
+    if version in ("4", "5") and format == "segments-jsonl" and any(isinstance(r, ReviewFlag) and r.coverage_id is not None for r in rows):
         losses["review_flags"] = ("Coverage-subject review flags.",)
     descriptor = ConversionDescriptor(source,
         Converter(f"ai-transcribe.convert.{format}", version, options),
         Artifact(name, Sha256.of(body), len(body), format), losses, tuple(output.mappings),
         normalizations=normalizations)
     return body, descriptor
+
+
+def unit_provenance(bundle, descriptor):
+    """Recover exact supplying units from a digest-verified source bundle."""
+    source, header, _ = _load(bundle, descriptor.source.projection_id)
+    if source != descriptor.source:
+        raise _invalid("conversion.source", "Conversion source differs")
+    return header.options.get("_conversion_unit_provenance", {})
+
+
+def read_projection(bundle, projection=None):
+    """Read a verified projection with shared region labels recovered exactly."""
+    _, header, rows = _load(bundle, projection)
+    return header, rows
 
 
 def descriptor_path(output: Path) -> Path:

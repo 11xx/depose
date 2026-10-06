@@ -222,6 +222,10 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
 
 
 def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref=None, language_basis=None, prior_units=None):
+    from .attribution import publish
+    header, _ = publish(writer, projection.header, projection.records,
+                        catalogue=projection.label_catalogue or None)
+    projection = replace(projection, header=header)
     units = []
     for utterance in projection.utterances:
         prior = (prior_units or {}).get(str(utterance.id), {})
@@ -237,8 +241,10 @@ def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref
                       "language_basis": language_basis if language_ref else prior.get("language_basis", language_basis),
                       "timing_basis": utterance.timing_origin.value,
                       "speaker": {"value": utterance.speaker, "source": unit_text.to_dict()} if utterance.speaker is not None else None,
-                      "region_labels": {"source": {"path": f"records/{projection.header.segmentation_id}.json"},
-                                        "labels": [label.to_dict() for label in utterance.labels]} if utterance.labels else None,
+                      "region_labels": ({"source": {"path": projection.header.options["region_attribution"]["path"]},
+                                         "label_set": utterance.label_set} if utterance.label_set else
+                                        {"source": {"path": f"records/{projection.header.segmentation_id}.json"},
+                                         "labels": [label.to_dict() for label in utterance.labels]}) if utterance.labels else None,
                       "words": [{"index": i, "text": unit_text.to_dict(),
                                  "timing": (Reference.from_dict(prior["words"][i]["timing"]) if prior.get("words") else
                                             timing_ref if word.timing_origin in (TimingOrigin.ALIGNED, TimingOrigin.UNTIMED) and timing_ref
@@ -250,7 +256,8 @@ def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref
     refs = tuple(dict.fromkeys((text_ref, *supplier_refs)))
     selection = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "layer-selection", PRODUCER,
         {"precedence": ["explicit", "native", "aligned", "derived", "chunk"]}, Status(Processing.SUCCEEDED), refs,
-        {"schema": "ai-transcribe-layer-selection/1", "projection_id": str(projection.header.id), "units": units}))
+        {"schema": "ai-transcribe-layer-selection/2" if projection.header.schema == "ai-transcribe-transcript/2" else
+                   "ai-transcribe-layer-selection/1", "projection_id": str(projection.header.id), "units": units}))
     return replace(projection, header=replace(projection.header,
         references=tuple(dict.fromkeys((*projection.header.references, *refs, selection))),
         options={**projection.header.options, "layer_selection": selection.to_dict()}),

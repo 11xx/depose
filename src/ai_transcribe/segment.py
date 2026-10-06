@@ -93,7 +93,9 @@ def segment_audio(reference: PreparedAudio, writer: EvidenceWriter, *,
         raise invalid("segmentation", "Segmenter must return a full-duration map of the prepared audio") from exc
     _same_reference(reference, reference.content.sha256, reference.samples, reference.sample_rate)
     evidence = record(writer, EvidenceRecord(speech_map.id, "segmentation", speech_map.producer,
-        speech_map.options, Status(Processing.SUCCEEDED), speech_map.references,
+        {**{key: value for key, value in speech_map.options.items() if key not in {
+            "label_regions", "active_labels", "region_observations", "disagreements", "passes", "vocal_track"}},
+         "options_from": "data.speech_map"}, Status(Processing.SUCCEEDED), speech_map.references,
         {"speech_map": speech_map.to_dict(), "reference_pcm": reference.content.to_dict(),
          "samples": reference.samples, "sample_rate": reference.sample_rate}))
     return SegmentedAudio(speech_map, evidence, reference.content.sha256, writer.directory)

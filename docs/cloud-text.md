@@ -95,7 +95,9 @@ Regrouping and word ownership retain provider text order. Dense region attributi
 can supply hundreds of labels to each projected turn. Wire decoding resolves class
 metadata once, and closure verification shares a projection's decoded records
 within its operation. Work scales with the serialized attribution inventory;
-projection and conversion preserve every attributed label. A synthetic regression
+projection and conversion preserve every attributed label. Shared label sets and
+canonical catalogues retain each distinct attribution once, with digest-bound
+references from utterances and exports. A synthetic regression
 covers 400 words, 40 alternating segments and 600 detector frames through
 projection, publication, export and conversion verification with a five-second
 runtime bound.

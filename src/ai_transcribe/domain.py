@@ -7,7 +7,7 @@ import math
 import re
 import secrets
 import types
-from dataclasses import MISSING, dataclass, field, fields, is_dataclass
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
 from enum import Enum
 from functools import cache
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
@@ -190,6 +190,8 @@ def _decode(annotation, value, path):
         if isinstance(annotation, type) and issubclass(annotation, Enum):
             return annotation(value)
         if is_dataclass(annotation):
+            if hasattr(annotation, "_wire_input"):
+                value = annotation._wire_input(value)
             if not isinstance(value, dict):
                 raise ValueError("expected object")
             members, names, hints = _wire_schema(annotation)
@@ -418,6 +420,20 @@ class EvidenceRecord(Wire):
     data: dict[str, Any] | None = None
     fallbacks: tuple[Fallback, ...] = ()
 
+    def to_dict(self):
+        from .compact import pack, unpack
+        value = super().to_dict()
+        if self.kind in ("layer-selection", "region-attribution"):
+            value["data"] = pack(unpack(self.data))
+        return value
+
+    @staticmethod
+    def _wire_input(value):
+        from .compact import unpack
+        if isinstance(value, dict) and value.get("kind") in ("layer-selection", "region-attribution"):
+            return {**value, "data": unpack(value.get("data"))}
+        return value
+
 
 @dataclass(frozen=True)
 class EvidenceManifest(Wire):
@@ -492,6 +508,21 @@ class SpeechMap(Wire):
     references: tuple[Reference, ...]
     regions: tuple[SpeechRegion, ...]
     options: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self):
+        from .compact import pack
+        value = super().to_dict()
+        if "source_segmentation_id" in self.options and "label_regions" in self.options:
+            options = value["options"]
+            shared = {key: options.pop(key) for key in ("label_regions", "active_labels", "disagreements") if key in options}
+            options["label_regions_reference"] = {"path": f"records/{self.options['source_segmentation_id']}.json",
+                                                  "sha256": str(Sha256.of(json_bytes(shared))), "fields": list(shared)}
+        return pack(value)
+
+    @staticmethod
+    def _wire_input(value):
+        from .compact import unpack
+        return unpack(value)
 
     def __post_init__(self):
         require_kind(self.id, IdKind.SEGMENTATION)
@@ -648,11 +679,27 @@ class TranscriptHeader(Wire):
     segmentation_id: OpaqueId
     plan_id: OpaqueId
     options: dict[str, Any]
-    schema: Literal["ai-transcribe-transcript/1"] = TRANSCRIPT_SCHEMA
+    schema: Literal["ai-transcribe-transcript/1", "ai-transcribe-transcript/2"] = TRANSCRIPT_SCHEMA
     kind: Literal["header"] = "header"
 
+    def to_dict(self):
+        from .compact import pack
+        value = super().to_dict()
+        if self.schema == "ai-transcribe-transcript/2" and "source_units" in self.options:
+            value["options"]["source_units"] = pack(self.options["source_units"])
+        return value
+
+    @staticmethod
+    def _wire_input(value):
+        from .compact import unpack
+        if isinstance(value, dict) and value.get("schema") == "ai-transcribe-transcript/2":
+            options = value.get("options")
+            if isinstance(options, dict) and "source_units" in options:
+                return {**value, "options": {**options, "source_units": unpack(options["source_units"])}}
+        return value
+
     def __post_init__(self):
-        if self.schema != TRANSCRIPT_SCHEMA or self.kind != "header":
+        if self.schema not in (TRANSCRIPT_SCHEMA, "ai-transcribe-transcript/2") or self.kind != "header":
             raise ValueError("unsupported transcript header")
         for identifier, kind in ((self.id, IdKind.PROJECTION), (self.job_id, IdKind.JOB),
                                  (self.segmentation_id, IdKind.SEGMENTATION), (self.plan_id, IdKind.PLAN)):
@@ -694,6 +741,19 @@ class Utterance(Wire):
     labels: tuple[RegionLabel, ...] = ()
     speaker: str | None = None
     kind: Literal["utterance"] = "utterance"
+    label_set: str | None = None
+    reference_set: str | None = None
+
+    def to_dict(self):
+        value = _encode(replace(self, labels=() if self.label_set else self.labels,
+                                references=() if self.reference_set else self.references))
+        if self.label_set is None:
+            del value["label_set"]
+        else:
+            value["labels"] = []
+        if self.reference_set is None:
+            del value["reference_set"]
+        return value
 
     def __post_init__(self):
         if self.kind != "utterance":

@@ -300,7 +300,8 @@ def test_conversions_select_contribution_and_retain_unit_suppliers_without_sourc
     descriptor = convert(destination, format=format, output=output)
     assert str(descriptor.source.projection_id) == result.data["projection_id"]
     assert descriptor.converter.options["timing_quality"] == ["aligned"]
-    units = descriptor.converter.options["unit_provenance"]
+    from ai_transcribe.convert import unit_provenance
+    units = unit_provenance(destination, descriptor)
     assert units and all(u["text"] != u["timing"] and u["language"] for u in units.values())
     assert verify_conversion(destination, output) == ()
 
@@ -345,7 +346,8 @@ def test_alignment_preserves_exact_speaker_text_units(context, tmp_path, monkeyp
     descriptor = convert(destination, format="vtt", output=tmp_path / "speakers.vtt")
     assert "<v chunk chunk-1 speaker A>Example</v>" in (tmp_path / "speakers.vtt").read_text()
     assert "<v chunk chunk-1 speaker B>text</v>" in (tmp_path / "speakers.vtt").read_text()
-    units = descriptor.converter.options["unit_provenance"]
+    from ai_transcribe.convert import unit_provenance
+    units = unit_provenance(destination, descriptor)
     assert len(units) == 2 and all(u["source"]["source_utterance_id"] for u in units.values())
     assert all(u["source"]["speaker_scope"] == "chunk-local" for u in units.values())
     assert verify_bundle(destination) == ()

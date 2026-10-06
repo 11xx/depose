@@ -50,7 +50,7 @@ def test_remaining_chunks_change_route_with_exported_attribution(context, monkey
     convert(directory, projection=text_pass["projection_id"], format="segments-jsonl", output=segments)
     assert markdown.read_text().count("First") == 1 and markdown.read_text().count("Remaining") == 2
     assert all(f"route: openrouter:{model}" in markdown.read_text() for model in models)
-    assert [json.loads(line)["route"] for line in segments.read_text().splitlines()] == [
+    assert [row["route"] for row in map(json.loads, segments.read_text().splitlines()) if row["kind"] == "utterance"] == [
         f"openrouter:{models[0]}", f"openrouter:{models[1]}", f"openrouter:{models[1]}"]
     report = _route_report(retained)
     assert report["final_routes"] == [f"openrouter:{m}" for m in models]
@@ -95,7 +95,7 @@ def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context
     assert sorted(response_texts) == sorted([left, right])
     segments = tmp_path / "segments.jsonl"
     convert(directory, projection=header["id"], format="segments-jsonl", output=segments)
-    exported = [json.loads(line) for line in segments.read_text().splitlines()]
+    exported = [row for row in map(json.loads, segments.read_text().splitlines()) if row["kind"] == "utterance"]
     assert [(r["text"], r["route"]) for r in exported] == [(left, routes["chunk-1"]), ("next example", routes["chunk-2"])]
     assert " ".join(r["text"] for r in exported).count("telling you what it thinks") == 1
     assert verify_bundle(directory) == ()

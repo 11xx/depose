@@ -468,12 +468,14 @@ def test_region_projections_lyrics_and_empty_vocal_reviews(context, tmp_path, mo
     directory = Path(request.bundle_dir)
     rows = projections(directory)[0][1]
     utterances = [r for r in rows if r["kind"] == "utterance"]
-    assert bool([l for u in utterances for l in u["labels"] if l["label"] == "singing"]) == (mode == "singing")
+    from ai_transcribe.convert import read_projection
+    _, recovered = read_projection(directory)
+    assert any(l.label == "singing" for u in recovered if u.kind == "utterance" for l in u.labels) == (mode == "singing")
     assert any(r["kind"] == "review-flag" and r["reason"].startswith("text-in-non-vocal-region") for r in rows) == (mode == "music")
     for format in ("md", "srt", "vtt"):
         output = tmp_path / ("transcript." + format)
         descriptor = convert(directory, format=format, output=output)
-        assert descriptor.converter.version == "4"
+        assert descriptor.converter.version == "5"
         assert ("lyrics" in output.read_text()) == (mode == "singing")
         assert verify_conversion(directory, output) == ()
     assert verify_bundle(directory) == ()

@@ -26,7 +26,7 @@ length, SHA-256 and role. `EvidenceRecord` carries an ID, extensible kind,
 producer, effective options, status, explicit references, opaque data and
 fallbacks. Only the explicit `references` fields establish closure edges.
 
-`ai-transcribe-transcript/1` is JSONL: one `TranscriptHeader`, followed by
+`ai-transcribe-transcript/1` and `/2` are JSONL: one `TranscriptHeader`, followed by
 `Utterance`, `Coverage`, and `ReviewFlag` records. The header identifies the
 projection, job, segmentation, plan, producer, options and evidence references.
 Utterances preserve text, speaker, words, source-time intervals, timing origins,
@@ -509,6 +509,39 @@ result with layer-selection checks. Conversion reuses that decoding after checki
 the selected artifact's current length and digest and confirming the manifest is
 unchanged. Verification reads and checks every declared artifact on each operation;
 all words, region labels, references and review flags retain their wire values.
+
+## Shared region attribution
+
+Transcript `/2` utterances reference a `label_set` in the header's
+`region_attribution` artifact binding. That record stores each distinct interval's
+ordered labels as indices into its segmentation map's canonical label catalogue.
+The artifact length, SHA-256, decoded-data digest and each label-set digest bind
+recovery. `read_projection(bundle, projection)` verifies the source closure and
+returns utterances with exact producer identities, scores and label order restored.
+In-memory utterances retain their labels; serialized utterances carry references.
+Transcript `/2` also shares identical reference tuples through header
+`reference_sets`; verified readers restore their exact order. Transcript `/1`
+inline labels and references remain readable.
+
+Converter version `5` segments JSONL starts with the attribution artifact binding.
+Its utterance rows reference shared sets. Conversion descriptors reference the
+verified layer-selection artifact instead of copying every supplying unit.
+`unit_provenance(bundle, descriptor)` recovers those units by utterance ID.
+Legacy converter versions retain their formats and verification behavior.
+
+Derived metadata uses the `ai-transcribe-json/1` envelope when large: canonical
+UTF-8 JSON compressed with DEFLATE and encoded as base64, with the decoded byte
+length and SHA-256. Readers bound expansion, reject trailing data, duplicate keys
+and non-finite values, and verify the digest. Speech maps, source-unit tables,
+layer selections and conversion byte mappings recover their full logical values.
+Native provider and Phonotope artifacts remain verbatim.
+
+Segmentation records keep effective settings with `options_from: data.speech_map`;
+large map options have one authoritative copy. Selected maps reference their
+source map's label regions, active labels and disagreements through a digest-bound
+`label_regions_reference`. `read_map(path, read)` follows declared closure edges,
+checks identities and digests, and restores the full map for enrichment. Per-region
+observations and detector states remain exact within the lossless map encoding.
 
 ## Transcription summary
 

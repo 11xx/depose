@@ -247,6 +247,8 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
     from .surface import _infer
     projection_ref = Reference(request["projection"]["path"])
     header, source_rows = _projection((writer.directory / projection_ref.path).read_bytes())
+    from .attribution import hydrate
+    source_rows = hydrate(header, source_rows, lambda path: (writer.directory / path).read_bytes())
     original_projection = Projection(header, tuple(r for r in source_rows if r.kind == "utterance"),
         tuple(r for r in source_rows if r.kind == "coverage"), tuple(r for r in source_rows if r.kind == "review-flag"))
     prior_selection = header.options.get("layer_selection")
@@ -256,7 +258,9 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
         prior_units = {u["utterance_id"]: u for u in prior.data["units"]}
     planned = PlannedAudio(ChunkPlan.from_dict(next(r.data["plan"] for r in records if r.id == header.plan_id)),
                            Reference(f"records/{header.plan_id}.json"))
-    segmentation = SegmentedAudio(SpeechMap.from_dict(next(r.data["speech_map"] for r in records if r.id == header.segmentation_id)),
+    from .attribution import read_map
+    segmentation = SegmentedAudio(read_map(f"records/{header.segmentation_id}.json",
+                                           lambda path: (writer.directory / path).read_bytes()),
                                  Reference(f"records/{header.segmentation_id}.json"), planned.plan.reference_sha256)
     prepared = _prepared(writer, records, planned, work, runner)
     inference = next((r for r in records if r.kind == "inference" and Reference(f"records/{r.id}.json") in header.references), None)

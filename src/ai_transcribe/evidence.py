@@ -88,6 +88,10 @@ class EvidenceWriter:
 
     def add_projection(self, header: TranscriptHeader,
                        records: Iterable[Utterance | Coverage | ReviewFlag]) -> Reference | None:
+        from .attribution import publish, share_references
+        records = tuple(records)
+        header, records = publish(self, header, records)
+        header, records = share_references(header, records)
         if header.job_id != self.manifest.job_id:
             raise ValueError("projection job does not match publication")
         def chunks():
@@ -226,7 +230,12 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
 
     def projection(path):
         if path not in decoded:
-            decoded[path] = _projection(contents[path])
+            from .attribution import hydrate
+            header, rows = _projection(contents[path])
+            try:
+                decoded[path] = header, hydrate(header, rows, contents.__getitem__)
+            except (ValueError, KeyError, TypeError) as exc:
+                raise SchemaError("header.region_attribution", str(exc)) from exc
         return decoded[path]
 
     folders = {}
@@ -454,7 +463,7 @@ def _check_pass(record, entries, problems):
 
 def _check_selection(record, contents, problems, *, projection=None):
     try:
-        if record.data["schema"] != "ai-transcribe-layer-selection/1":
+        if record.data["schema"] not in ("ai-transcribe-layer-selection/1", "ai-transcribe-layer-selection/2"):
             raise ValueError("Unsupported layer selection schema")
         path = f"records/{record.id}.json"
         identifier = record.data.get("projection_id")
@@ -480,6 +489,12 @@ def _check_selection(record, contents, problems, *, projection=None):
             suppliers.extend(unit[k]["source"] for k in ("speaker", "region_labels") if unit.get(k))
             if len(unit["words"]) != len(utterances[unit["utterance_id"]].words):
                 raise ValueError("Layer selection word count differs")
+            attribution = unit.get("region_labels")
+            if attribution and "label_set" in attribution:
+                row = utterances[unit["utterance_id"]]
+                if (attribution["label_set"] != row.label_set or attribution["source"]["path"] !=
+                        header.options["region_attribution"]["path"]):
+                    raise ValueError("Layer region attribution differs")
             for index, word in enumerate(unit["words"]):
                 if word["index"] != index:
                     raise ValueError("Layer selection word indexes differ")

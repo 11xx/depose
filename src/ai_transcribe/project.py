@@ -8,8 +8,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .chunk_overlap import RULE, own_chunk_text
+from .attribution import label_key
 from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
-                     OpaqueId, Producer, ProviderFailure, Reference, ReviewFlag, Selection, SpeechMap, SpeechRegion,
+                     OpaqueId, Producer, ProviderFailure, Reference, ReviewFlag, Selection, SpeechMap, SpeechRegion, RegionLabel,
                      TimingOrigin, TranscriptHeader, TranscriptWord, Utterance, Wire)
 from .stage_tools import invalid, json_object
 
@@ -42,6 +43,7 @@ class Projection:
     completed_windows: tuple[str, ...] = ()
     repeated_windows: tuple[str, ...] = ()
     empty_windows: tuple[str, ...] = ()
+    label_catalogue: tuple[RegionLabel, ...] = ()
 
     @property
     def records(self):
@@ -277,6 +279,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     sample_rate = None
     utterances, flags, source_units = [], [], {}
     by_chunk = {key: [] for key in chunks}
+    attribution_cache = {}
     repeated_windows = {r["chunk"]["id"] for r in rows if r["record"] == "repetition-loop"}
     conflicts = {}
     for conflict in speech_map.options.get("disagreements", []):
@@ -356,18 +359,21 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         else:
             start, end = source(chunk.core_start), source(chunk.core_end)
             text, origin = native["text"], TimingOrigin.CHUNK_ONLY
-        regions = tuple(region for region in speech_map.regions
-                        if (source(region.start) <= start < source(region.end) if start == end
-                            else source(region.start) < end and source(region.end) > start))
-        label_end = bisect_right(label_starts, end) if start == end else bisect_left(label_starts, end)
-        labelled = tuple(r for r in label_regions[max(0, bisect_right(label_starts, start) - 1):label_end]
-                         if (source(r.start) <= start < source(r.end) if start == end
-                             else source(r.start) < end and source(r.end) > start))
-        labels = tuple(dict.fromkeys(label for region in labelled for label in region.labels
-            if str(region.id) not in active_labels or label.label not in {"speech", "singing", "music", "silence", "other"}
-            or label.label in active_labels[str(region.id)]))
+        if (start, end) not in attribution_cache:
+            regions = tuple(region for region in speech_map.regions
+                            if (source(region.start) <= start < source(region.end) if start == end
+                                else source(region.start) < end and source(region.end) > start))
+            label_end = bisect_right(label_starts, end) if start == end else bisect_left(label_starts, end)
+            labelled = tuple(r for r in label_regions[max(0, bisect_right(label_starts, start) - 1):label_end]
+                             if (source(r.start) <= start < source(r.end) if start == end
+                                 else source(r.start) < end and source(r.end) > start))
+            labels = tuple(dict.fromkeys(label for region in labelled for label in region.labels
+                if str(region.id) not in active_labels or label.label not in {"speech", "singing", "music", "silence", "other"}
+                or label.label in active_labels[str(region.id)]))
+            attribution_cache[start, end] = regions, labelled, labels, label_key(labels) if labels else None
+        regions, labelled, labels, label_set = attribution_cache[start, end]
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
-                              references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"))
+                              references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"), label_set=label_set)
         utterances.append(utterance)
         source_units[str(utterance.id)] = {"window": identifier,
             "segment_index": row.get("segment_index", native.get("_source_index")),
@@ -479,6 +485,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                                "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock",
                                "source_units": source_units,
                                **({"speaker_scope": "chunk-local"} if any(
-                                   u.get("speaker_scope") == "chunk-local" for u in source_units.values()) else {})})
+                                   u.get("speaker_scope") == "chunk-local" for u in source_units.values()) else {})},
+                              schema="ai-transcribe-transcript/2")
     return Projection(header, tuple(utterances), tuple(coverage), tuple(flags), completed,
-                      tuple(sorted(repeated_windows)), empty_windows)
+                      tuple(sorted(repeated_windows)), empty_windows,
+                      tuple(dict.fromkeys(label for region in label_regions for label in region.labels)))
