@@ -500,7 +500,7 @@ def satisfied_attachment(directory, manifest, acquisition, locations, *, client,
         if keep_source:
             local = data.get("disposition") == "retained-locally" and _retained_identity(
                 thin, data.get("source"), data["identity"], "acquired-media")
-            if local and not only_hold:
+            if local and not only_hold and client is None:
                 return location, evidence, None
             if client:
                 if data.get("disposition") != "held" or data.get("archive_id") != client.archive_id:

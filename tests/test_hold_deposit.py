@@ -641,16 +641,51 @@ def test_repeated_keep_skips_deposit_and_local_copy_after_fresh_verification(con
         assert cli.calls == []
 
 
-def test_cached_local_retention_satisfies_keep_after_storage_refusal(context, tmp_path):
+def test_cached_local_retention_retries_available_hold_after_storage_refusal(context, tmp_path):
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
     cli.exit = ("deposit", 6)
     first = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
     assert first.data["source_custody"]["disposition"] == "retained-locally"
     second = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
-    assert second.data["reused"] is True
-    assert second.data["bundle_dir"] == first.data["bundle_dir"]
-    assert len([v for v, _ in cli.calls if v == "deposit"]) == 1
+    assert not second.data.get("reused")
+    assert second.data["source_custody"]["disposition"] == "retained-locally"
+    assert len([v for v, _ in cli.calls if v == "deposit"]) == 2
+
+
+@pytest.mark.parametrize("outcome", ["held", "deposit-refused", "verification-refused"])
+def test_local_fallback_moves_to_available_hold_and_preserves_evidence(context, tmp_path, outcome):
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    cli.exit = ("resolve", 6)
+    first = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
+    assert first.data["source_custody"]["disposition"] == "retained-locally"
+    local = Path(first.data["bundle_dir"])
+    before = {p.relative_to(local): p.read_bytes() for p in local.rglob("*") if p.is_file()}
+    registrations = context[2].custody_locations(first.job_id)
+    source_bytes = Path(context[0].source).read_bytes()
+    Path(context[0].source).unlink()
+    cli.exit = ("deposit", 6) if outcome == "deposit-refused" else None
+    def verify(value):
+        assert before == {p.relative_to(local): p.read_bytes() for p in local.rglob("*") if p.is_file()}
+        assert context[2].custody_locations(first.job_id) == registrations
+        if outcome == "verification-refused":
+            value["holdings"][0]["availability"] = "missing"
+        return value
+    cli.change_verification = verify
+    second = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False,
+                            runner=lambda *a: pytest.fail("retained source must satisfy discovery"))
+    assert second.status.processing is Processing.SUCCEEDED
+    assert not second.data.get("reused")
+    data = second.data["source_custody"]
+    assert data["disposition"] == ("held" if outcome == "held" else "retained-locally")
+    assert before == {p.relative_to(local): p.read_bytes() for p in local.rglob("*") if p.is_file()}
+    assert context[2].custody_locations(first.job_id)[:-1] == registrations
+    if outcome == "held":
+        assert data["hold_state"] == "verified"
+        assert (cli.root / data["holding"]["locator"]).read_bytes() == source_bytes
+    else:
+        assert read_bytes(Path(second.data["bundle_dir"]) / data["source"]["path"]) == source_bytes
 
 
 def test_bad_current_hold_does_not_satisfy_cached_keep(context, tmp_path):

@@ -230,7 +230,11 @@ job without another transcription request. Explicit keep choices perform only
 custody work and register its evidence. A registered attachment that satisfies
 the requested keep choices is reused after verification; the CLI reports
 `Source custody already satisfied`. A general keep request can reuse a verified
-local fallback. Hold-only requires the configured archive and fresh verification
+local fallback while the hold is unavailable. When a custodian client is
+available, a keep request deposits the retained source and verifies its holding
+before recording a held disposition. The local attachment remains registered
+and its bytes remain retained evidence, including after a deposit or verification
+refusal. Hold-only requires the configured archive and fresh verification
 of the receipt's holding and bytes. PCM choices require an artifact matching
 the recorded reference identity. Reuse publishes no additional thin bundle and
 copies no source. An explicit different `--bundle-dir` requests a separate
