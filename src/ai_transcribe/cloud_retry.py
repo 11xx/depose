@@ -62,6 +62,6 @@ def billing(response, raw, backend):
         return "reported-charge"
     if any(raw.get(key) for key in ("text", "segments", "words", "choices")):
         return "output-present"
-    if response.status >= 500 and not isinstance(raw.get("error"), dict):
+    if response.status in TRANSIENT and not isinstance(raw.get("error"), dict):
         return "unverified"
     return "documented-unbilled" if backend == "openrouter" and response.status in TRANSIENT else "unverified"

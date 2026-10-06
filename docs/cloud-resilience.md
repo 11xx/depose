@@ -33,8 +33,8 @@ attempt disables retries.
 
 HTTP 429, 500, 502, 503 and 504 are transient. A complete OpenRouter error
 response without transcript output or reported charges is eligible under a
-recorded failed-request billing assumption. A 5xx response must parse to an
-object containing an `error` object; empty bodies and proxy HTML are unverified
+recorded failed-request billing assumption. A 429 or 5xx response must parse to an
+object containing an `error` object; empty bodies and proxy HTML are `unverified`
 and are not retried. A confirmed connection setup
 failure (`ConnectError` or `ConnectTimeout`) is eligible for either backend.
 HTTP 400, 401, 403 and 404 are never retried. Direct OpenAI error responses

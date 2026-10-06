@@ -215,17 +215,23 @@ def test_cli_retry_overrides(capsys):
 
 
 @pytest.mark.parametrize("body", [b"", b"<html>Proxy failure</html>", b'{}', b'{"error":"unavailable"}'])
-@pytest.mark.parametrize("status", [500, 502, 503, 504])
-def test_unverified_gateway_body_does_not_retry(context, body, status):
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_unverified_gateway_body_does_not_retry(context, mocked_wait, body, status):
     request, policy, store = context
     calls = []
     def transport(payload):
         calls.append(payload)
         return HTTPResponse(status, body)
     provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
-    assert len(calls) == 1
-    record = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request")
+    assert len(calls) == 1 and not mocked_wait
+    directory = Path(request.bundle_dir)
+    record = next(r.data for r in records(directory) if r.kind == "cloud-request")
     assert record["billing"] == "unverified" and not record["retry_scheduled"]
+    assert record["wait_reason"] == "billing-unverified" and record["http_status"] == status
+    outcome = next(r.data for r in records(directory) if r.kind == "provider-outcome")
+    assert outcome["actual_cost_usd"] is None
+    assert outcome["reserved_unconfirmed_cost_usd"] == pytest.approx(record["estimated_cost_usd"])
+    assert verify_bundle(directory) == ()
 
 
 @pytest.mark.parametrize("value", ["600", "Thu, 01 Jan 1970 00:10:00 GMT"])
