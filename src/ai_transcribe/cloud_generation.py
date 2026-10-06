@@ -227,6 +227,7 @@ def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds):
                                       "lookup": ref.to_dict(), "cached": was_cached}
                 metadata = evidence["metadata"]
                 if metadata:
+                    data.update(reported_model=None, reported_provider=None)
                     for field, key in (("reported_model", "model"), ("reported_provider", "provider_name")):
                         value = metadata.get(key)
                         if isinstance(value, str) and value.strip():

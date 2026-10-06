@@ -121,7 +121,7 @@ def test_identical_provider_ids_in_two_chunks_have_distinct_labels():
     rows = []
     for interval in plan.chunks:
         raw = {"text": "Example.", "segments": [{"text": "Example.", "speaker": 0}]}
-        native, timing = normalize(OPENROUTER_MAI_2, raw, interval)
+        native, timing = normalize(OPENROUTER_MAI_2, raw, interval, identity=raw)
         native, _ = assemble(raw, interval, native, timing, DEFAULTS, diarization=True)
         rows.extend([start(interval), *[{"record": "segment", "chunk": {"id": interval.id}, "native": n}
                                       for n in native], end(interval)])
@@ -288,7 +288,7 @@ def test_qualified_blank_segments_do_not_shift_speaker_labels(blank):
            "segments": [{"text": "First.", "speaker": 0, "start": .1, "end": .5},
                         {"text": blank, "speaker": 9, "start": .5, "end": .6},
                         {"text": "Second.", "speaker": 1, "start": .6, "end": .9}]}
-    native, timing = normalize(qualified(("segment",)), raw, interval)
+    native, timing = normalize(qualified(("segment",)), raw, interval, identity=raw)
     assert timing.status == "accepted"
     assert [n["_source_index"] for n in native] == [0, 2]
     native, _ = assemble(raw, interval, native, timing, DEFAULTS, diarization=True)

@@ -118,7 +118,7 @@ def test_contradictions_retain_valid_segments_or_chunk_text(change, reason):
     plan, _ = fixture()
     raw = copy.deepcopy(response('word-timing'))
     change(raw)
-    native, timing = normalize(qualified(), raw, plan.chunks[0])
+    native, timing = normalize(qualified(), raw, plan.chunks[0], identity=raw)
     assert timing.status == 'degraded' and timing.reason == reason
     if reason in ('inconsistent-segments-text', 'reported-model-substitution', 'missing-reported-provider',
                   'missing-reported-model', 'missing-or-invalid-segments'):
@@ -139,7 +139,7 @@ def test_qualified_word_midpoints_use_source_clock_and_overlap_ownership():
         raw = {'text':'left boundary right', 'model':OPENROUTER_MAI_2.model, 'provider':'Azure',
                'words':[{'word':text, 'start':left-offset, 'end':right-offset} for text,left,right in
                         [('left',1.5,1.9),('boundary',1.9,2.1),('right',2.4,2.6)]]}
-        native, timing = normalize(qualified(('word',)), raw, chunk)
+        native, timing = normalize(qualified(('word',)), raw, chunk, identity=raw)
         assert timing.status == 'accepted'
         rows.extend([start(chunk), *[{'record':'segment', 'chunk':{'id':chunk.id}, 'native':n} for n in native], end(chunk)])
     result = projection(plan, speech_map, rows)
@@ -160,7 +160,7 @@ def test_provider_segment_intervals_are_distinct_from_projected_cloud_word_bound
     else:
         raw.pop('segments')
     grains = ('segment', 'word') if with_segments else ('word',)
-    native, timing = normalize(qualified(grains), raw, chunk)
+    native, timing = normalize(qualified(grains), raw, chunk, identity=raw)
     assert timing.status == 'accepted'
     assert native[0]['segment_timing_origin'] == (TimingOrigin.CLOUD_SEGMENT.value if with_segments
                                                  else TimingOrigin.CLOUD_WORD_DERIVED.value)
@@ -182,7 +182,7 @@ def test_segment_only_cloud_overlap_is_retained_and_flagged():
     chunk = plan.chunks[1]
     raw = {'text':'Hello lake.', 'model':OPENROUTER_MAI_2.model, 'provider':'Azure',
            'segments':[{'text':'Hello lake.', 'start':0, 'end':2}]}
-    native, timing = normalize(qualified(('segment',)), raw, chunk)
+    native, timing = normalize(qualified(('segment',)), raw, chunk, identity=raw)
     result = projection(plan, speech_map, [start(chunk), {'record':'segment', 'chunk':{'id':chunk.id}, 'native':native[0]}, end(chunk)])
     assert timing.status == 'accepted'
     assert result.utterances[0].timing_origin is TimingOrigin.CLOUD_SEGMENT
@@ -292,3 +292,14 @@ def test_timing_observation_reads_historical_provider_label_as_forwarded_options
     observed = TimingObservation.from_dict(original)
     assert observed.provider_options == {"azure": {}}
     assert "requested_provider" not in observed.to_dict()
+
+
+def test_response_identity_cannot_qualify_timing_without_lookup():
+    plan, _ = fixture()
+    raw = response('word-timing')
+    native, timing = normalize(qualified(), raw, plan.chunks[0], identity={})
+    assert timing.status == 'degraded' and timing.reason == 'missing-reported-provider'
+    assert timing.reported_model is None and timing.reported_provider is None
+    assert all(not row['words'] for row in native)
+    with pytest.raises(TypeError, match='identity'):
+        normalize(qualified(), raw, plan.chunks[0])

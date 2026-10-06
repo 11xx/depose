@@ -189,7 +189,7 @@ class SpendRun:
                             "retry_after": retry_after(response), "error": error,
                             "reported_model": raw.get("model") if isinstance(raw.get("model"), str) else None,
                             "reported_provider": raw.get("provider") if isinstance(raw.get("provider"), str) else None}
-                        entry.update(timing_report(candidate(variant["route"]), raw, chunk))
+                        entry.update(timing_report(candidate(variant["route"]), raw, chunk, identity={}))
                         self.append(entry)
                         if not undispatched:
                             requests.append(entry)
@@ -213,16 +213,16 @@ def retry_after(response):
     return next((str(value) for key, value in headers.items() if key.lower() == "retry-after"), None)
 
 
-def timing_report(row, raw, chunk):
+def timing_report(row, raw, chunk, *, identity):
     segments = raw.get("segments") if isinstance(raw.get("segments"), list) else []
     words = raw.get("words") if isinstance(raw.get("words"), list) else []
     nested_words = any(isinstance(s, dict) and isinstance(s.get("words"), list) and s["words"] for s in segments)
     carried = "word" if words or nested_words else "segment" if segments else "none"
     if row.backend == "openrouter":
         try:
-            _, observed = normalize(row, raw, chunk)
+            _, observed = normalize(row, raw, chunk, identity=identity)
         except (ValueError, TypeError, KeyError, ProviderFailure):
-            observed = observation(row, raw, reason="invalid-response")
+            observed = observation(row, raw, identity=identity, reason="invalid-response")
         return {"timing_structure": carried, "timing_observation": observed.to_dict()}
     return {"timing_structure": carried, "timing_observation": None}
 

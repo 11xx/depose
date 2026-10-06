@@ -300,7 +300,7 @@ OPENROUTER_MAI_2 = ModelCandidate(
         response_format="verbose_json", granularities=("segment", "word"),
         reported_model="microsoft/mai-transcribe-2-20260903", reported_provider="Azure",
         observed_on="2026-10-06", fixture="tests/fixtures/cloud/mai-qualification-2026-10-06.json",
-        fixture_sha256="6eb7b0064bb61ee979c11fb37ee459f42cbd83c442b31fba3176c573d25e5ddb",
+        fixture_sha256="46e40a632f98934a47722141b31a89433eb9f03def75267ae171d3af8af80a66",
     ),
     timing_qualification_attempt={
         "status": "unavailable", "reason": "http-429", "observed_on": "2026-10-05",

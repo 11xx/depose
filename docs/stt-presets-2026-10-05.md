@@ -110,7 +110,7 @@ cost $0.00025. The transcription body contains no provider/model identity.
 
 The sanitized live response and the lookup's identity, API type and cost are in
 [`mai-qualification-2026-10-06.json`](../tests/fixtures/cloud/mai-qualification-2026-10-06.json),
-SHA-256 `6eb7b0064bb61ee979c11fb37ee459f42cbd83c442b31fba3176c573d25e5ddb`.
+SHA-256 `46e40a632f98934a47722141b31a89433eb9f03def75267ae171d3af8af80a66`.
 Account, request and generation identifiers are omitted. Other structured
 adapter fixtures are synthetic offline examples, rather than live qualifications.
 
@@ -120,14 +120,17 @@ chunk input bounds. Segment checks use the same production `_units` validator,
 independent of words. Counts describe response payload validity, not accuracy or
 the availability of runtime lookup identity:
 
-| Retained run | Responses | Word pass / fail | Segment pass / fail | Failure reasons |
+| Retained evidence | Responses | Word pass / fail | Segment pass / fail | Failure reasons |
 |---|---:|---:|---:|---|
-| `cli-gen-001` | 19 | 19 / 0 | 19 / 0 | none |
-| `cli-long-004` | 50 | 48 / 2 | 50 / 0 | `nonmonotonic-words` in two responses |
+| Short real-speech recording | 19 | 19 / 0 | 19 / 0 | none |
+| Long real-speech recording | 50 | 48 / 2 | 50 / 0 | `nonmonotonic-words` in two responses |
 | Total | 69 | 67 / 2 | 69 / 0 | both word failures retain valid segments |
 
 The word pass rate is 97.1%; the segment pass rate is 100%. These observations
-support both granularities with per-response validation. Eleven HTTP 429 attempts
+support both granularities with per-response validation. Both observed word-timing
+failures step backwards by less than 0.3 seconds about 29.9 seconds into a chunk,
+suggesting a likely provider-side seam. Validation catches structural errors; it
+cannot detect plausible but shifted times. Eleven HTTP 429 attempts
 in the first run and one in the second supply no timing and are excluded from
 the payload denominator. Eighteen successful responses in the first run retain
 matching generation-lookup identity; one has no confirmed identity. The second

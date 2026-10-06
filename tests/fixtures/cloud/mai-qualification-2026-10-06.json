@@ -154,5 +154,18 @@
     "channels": 1,
     "text": "The quick brown fox jumps over the lazy dog. Synthetic speech provides a public timing fixture for qualification.",
     "sha256": "25acf8f0dbe9c1644ddae51626627e3f1637e2284b2513cfc0116e53263ad316"
+  },
+  "request": {
+    "language": "en",
+    "temperature": 0,
+    "provider": {
+      "options": {
+        "azure": {
+          "diarization": {
+            "enabled": true
+          }
+        }
+      }
+    }
   }
 }

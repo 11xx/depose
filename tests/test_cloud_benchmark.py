@@ -308,8 +308,8 @@ def test_cloud_named_slice_keeps_shifted_source_clock_and_word_scores(tmp_path):
     assert report["cloud"]["requests"][0]["timing_structure"] == "word"
 
 
-@pytest.mark.parametrize("provider,status", [("example", "accepted"), ("substitute", "degraded")])
-def test_openrouter_carried_timing_cannot_bypass_generation_identity(tmp_path, monkeypatch, provider, status):
+@pytest.mark.parametrize("provider", ["example", "substitute"])
+def test_openrouter_carried_timing_cannot_bypass_generation_identity(tmp_path, monkeypatch, provider):
     from ai_transcribe import catalog
     from ai_transcribe.catalog.presets import StructuredTimingQualification
 
@@ -327,8 +327,9 @@ def test_openrouter_carried_timing_cannot_bypass_generation_identity(tmp_path, m
     report, = run(tmp_path, config(f"openrouter:{row.model}"),
                   transport=lambda r: HTTPResponse(200, json.dumps(raw).encode()))
     result, = report["cloud"]["requests"]
-    assert result["timing_structure"] == "word" and result["timing_observation"]["status"] == status
-    assert result["timing_observation"]["basis"] == ("native-cloud-word" if status == "accepted" else "chunk-only")
+    assert result["timing_structure"] == "word" and result["timing_observation"]["status"] == "degraded"
+    assert result["timing_observation"]["basis"] == "chunk-only"
+    assert result["timing_observation"]["reason"] == "missing-reported-provider"
     assert report["words"] and all(word['timing'] == 'chunk-only' for word in report['words'])
     assert report["scores"]["timestamps"]["matched_units"] == 0
 

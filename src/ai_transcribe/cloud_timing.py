@@ -50,9 +50,8 @@ def provider_options(candidate):
     return structured_request(candidate).get("provider", {}).get("options", {})
 
 
-def observation(candidate, raw, *, status="unavailable", reason=None, identity=None):
+def observation(candidate, raw, *, status="unavailable", reason=None, identity):
     qualification = candidate.structured_timing
-    identity = raw if identity is None else identity
     return TimingObservation(status, TimingOrigin.CHUNK_ONLY, reason, candidate.model,
         provider_options(candidate),
         identity.get("model") if isinstance(identity.get("model"), str) else None,
@@ -95,8 +94,8 @@ def _units(raw, field, text_field, duration, required, *, consistent=True):
     return values
 
 
-def normalize(candidate, raw, chunk, *, identity=None):
-    """Retain provider turns and accept only independently consistent timing."""
+def normalize(candidate, raw, chunk, *, identity):
+    """Accept consistent timing only with the qualified generation-lookup identity."""
     fallback = chunk_text(raw)
     qualification = candidate.structured_timing
     observed = observation(candidate, raw, identity=identity)
@@ -105,12 +104,12 @@ def normalize(candidate, raw, chunk, *, identity=None):
     output = []
     try:
         for field, expected in (("provider", qualification.reported_provider), ("model", qualification.reported_model)):
-            value = (raw if identity is None else identity).get(field)
+            value = identity.get(field)
             if not isinstance(value, str) or not value.strip():
                 raise _TimingInvalid(f"missing-reported-{field}")
             if value.casefold() != expected.casefold():
                 raise _TimingInvalid(f"reported-{field}-substitution")
-            if identity is not None and raw.get(field) is not None and raw[field] != value:
+            if raw.get(field) is not None and raw[field] != value:
                 raise _TimingInvalid(f"reported-{field}-conflict")
         if not isinstance(raw.get("text"), str):
             raise _TimingInvalid("missing-transcript-text")

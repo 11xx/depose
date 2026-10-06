@@ -202,8 +202,7 @@ def test_live_mai_qualification_projects_lookup_verified_timing(context, timing)
     assert result.counts['words'] == 18
     assert calls[0]['response_format'] == retained['response_format']
     assert calls[0]['timestamp_granularities'] == retained['granularities']
-    assert calls[0]['provider'] == {'options': {'azure': {'diarization': {'enabled': True}}}}
-    assert calls[0]['language'] == 'en' and calls[0]['temperature'] == 0
+    assert {key: calls[0][key] for key in retained['request']} == retained['request']
     directory = Path(request.bundle_dir)
     initial = next(r.data for r in records(directory) if r.kind == 'cloud-request')
     assert initial['timing']['reason'] == 'missing-reported-provider'
@@ -227,6 +226,8 @@ def test_live_mai_qualification_projects_lookup_verified_timing(context, timing)
     ('failed-lookup', 'missing-reported-provider'),
     ('no-lookup', 'missing-reported-provider'),
     ('body-identity-only', 'missing-reported-provider'),
+    ('lookup-without-provider', 'missing-reported-provider'),
+    ('lookup-without-model', 'missing-reported-model'),
     ('nonmonotonic-words', 'nonmonotonic-words'),
 ])
 def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatch, failure, reason):
@@ -244,7 +245,7 @@ def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatc
             units = [{**w, 'matched': True} for w in response('mai-qualification-2026-10-06')['response']['words']]
             return {'text': text, 'raw': units, 'units': units, 'word_lists': [[w['word'] for w in units]]}
     monkeypatch.setattr(transformer_worker, 'load_backend', lambda *args: Backend())
-    if failure == 'body-identity-only':
+    if failure in ('body-identity-only', 'lookup-without-provider', 'lookup-without-model'):
         raw.update(model=retained['generation']['model'], provider=retained['generation']['provider_name'])
     if failure == 'nonmonotonic-words':
         raw['words'][1]['start'] = .01
@@ -254,6 +255,11 @@ def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatc
         fields = dict(retained['generation'])
         if failure == 'new-version':
             fields['model'] = 'microsoft/mai-transcribe-2-other'
+        if failure in ('lookup-without-provider', 'lookup-without-model'):
+            absent = 'provider_name' if failure == 'lookup-without-provider' else 'model'
+            body = json.loads(metadata(identifier, **fields).body)
+            body['data'].pop(absent)
+            return HTTPResponse(200, json.dumps(body).encode())
         return metadata(identifier, **fields)
     headers = {} if failure in ('no-lookup', 'body-identity-only') else {'x-generation-id': 'gen-example'}
     transport = Transport([HTTPResponse(200, json.dumps(raw).encode(), headers=headers)], lookup)
@@ -266,6 +272,10 @@ def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatc
     directory = Path(request.bundle_dir)
     inference = next(r.data for r in records(directory) if r.kind == 'cloud-generation-inference')
     assert inference['timing_observations'][0]['reason'] == reason
+    if failure in ('lookup-without-provider', 'lookup-without-model'):
+        absent = 'reported_provider' if failure == 'lookup-without-provider' else 'reported_model'
+        assert inference['requests'][0][absent] is None
+        assert inference['timing_observations'][0][absent] is None
     assert summary(directory)['projection']['timing_origins'] == ['aligned']
     assert verify_bundle(directory) == ()
 

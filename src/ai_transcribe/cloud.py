@@ -435,7 +435,7 @@ class CloudEngine:
                     retryable = (response.status in TRANSIENT and treatment == "documented-unbilled"
                                  or edge_retryable(response.status, treatment, route.backend))
                     if route.backend == "openrouter":
-                        request_data["timing"] = {**observation(candidate, raw or {}, reason=f"http-{response.status}").to_dict(),
+                        request_data["timing"] = {**observation(candidate, raw or {}, identity={}, reason=f"http-{response.status}").to_dict(),
                                                   "provider_options": request_data["provider_options"]}
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))

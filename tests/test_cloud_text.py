@@ -33,7 +33,7 @@ def test_interleaved_flat_words_never_replace_segment_text(adapter):
         assert observed["word_assignment"]["reason"] == "ambiguous-word-segment-overlap"
     else:
         native, timing = normalize(qualified() if adapter == "qualified" else
-                                  replace(OPENROUTER_MAI_2, structured_timing=None), raw, chunk)
+                                  replace(OPENROUTER_MAI_2, structured_timing=None), raw, chunk, identity=raw)
         assert timing.basis is (TimingOrigin.CLOUD_SEGMENT if adapter == "qualified" else TimingOrigin.CHUNK_ONLY)
         assert timing.reason == ("ambiguous-word-segment-overlap" if adapter == "qualified" else "route-not-qualified")
     result = projection(plan, speech_map, [start(chunk), *[
@@ -50,7 +50,7 @@ def test_provider_boundaries_survive_without_word_timing(adapter, segments):
     if segments:
         raw["segments"] = [{"text": "First segment."}, {"text": "Second segment."}]
     native = (_native(raw, plan.chunks[0]) if adapter == "openai" else
-              normalize(OPENROUTER_MAI_2, raw, plan.chunks[0])[0])
+              normalize(OPENROUTER_MAI_2, raw, plan.chunks[0], identity=raw)[0])
     assert [n["text"] for n in native] == (["First segment.", "Second segment."] if segments else
                                           ["First line.", "Second line."])
     assert all(not n["words"] for n in native)
@@ -65,11 +65,11 @@ def test_disjoint_segments_consume_words_by_text_and_midpoints(adapter):
     raw["words"] = [{"word": word, "start": left, "end": right} for word, left, right in
                     [("Red", .1, .2), ("green.", .3, .5), ("Blue", .6, .8), ("gold.", 1.2, 1.3)]]
     native = (_native(raw, plan.chunks[0]) if adapter == "openai" else
-              normalize(qualified(), raw, plan.chunks[0])[0])
+              normalize(qualified(), raw, plan.chunks[0], identity=raw)[0])
     assert [[w["word"] for w in n["words"]] for n in native] == [["Red", "green."], ["Blue", "gold."]]
     raw["words"][1]["word"] = "Blue"
     native = (_native(raw, plan.chunks[0]) if adapter == "openai" else
-              normalize(qualified(), raw, plan.chunks[0])[0])
+              normalize(qualified(), raw, plan.chunks[0], identity=raw)[0])
     assert all(not n["words"] for n in native)
 
 
@@ -82,7 +82,7 @@ def test_chunk_boundary_cut_crosses_provider_segment_boundaries():
     ]
     rows = []
     for chunk, raw in inputs:
-        native, _ = normalize(OPENROUTER_MAI_2, raw, chunk)
+        native, _ = normalize(OPENROUTER_MAI_2, raw, chunk, identity=raw)
         rows.extend([start(chunk), *[{"record": "segment", "chunk": {"id": chunk.id}, "native": n}
                                     for n in native], end(chunk)])
     result = projection(plan, speech_map, rows)
@@ -97,7 +97,7 @@ def test_explicit_segment_owned_words_preserve_overlapping_turns(adapter):
     raw["segments"][0]["words"] = [raw["words"][0], raw["words"][2]]
     raw["segments"][1]["words"] = [raw["words"][1], raw["words"][3]]
     native = (_native(raw, plan.chunks[0]) if adapter == "openai" else
-              normalize(qualified(), raw, plan.chunks[0])[0])
+              normalize(qualified(), raw, plan.chunks[0], identity=raw)[0])
     assert [[w["word"] for w in n["words"]] for n in native] == [["Red", "green."], ["Blue", "gold."]]
 
 
@@ -112,7 +112,7 @@ def test_word_boundary_jitter_preserves_text_order_and_original_word_intervals(a
         assert observed["word_assignment"] == {"rule": "segment-text-order-and-midpoint/1", "reason": None}
     else:
         raw.update(model=OPENROUTER_MAI_2.model, provider="Azure")
-        native, timing = normalize(qualified(), raw, interval)
+        native, timing = normalize(qualified(), raw, interval, identity=raw)
         assert timing.status == "accepted" and timing.basis is TimingOrigin.CLOUD_WORD
     assert [[w["word"] for w in n["words"]] for n in native] == [["Hello", "lake."], ["Next", "phrase."]]
     assert native[0]["words"][1]["end"] == 1.02 and native[0]["end"] == 1.0
