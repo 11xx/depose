@@ -50,13 +50,16 @@ speaker diarization or word alignment.
 
 Every OpenRouter `cloud-request` records `text_assembly`: rule, effective options,
 source segment indices, chunk-local speaker IDs, merged text and provider spans.
-Qualified timing retains provider segments instead of applying the heuristic.
-Regrouped unqualified spans retain `chunk-only` timing and the approximate export
-marker. Projection `source_units` records `text_timing_basis` as
-`unqualified-provider-regrouping-span`, the input-relative
-`provider_span_input_seconds`, and contributing `fragment_indices`. These bounds
-do not satisfy a segment or word timing request. Separate unqualified fragments
-retain the core interval. Exposed speaker IDs carry `speaker_scope: chunk-local`
+Qualified timing retains nonempty provider segments instead of applying the
+heuristic. Speaker labels pair by original source index; blank segments cannot
+shift the labels of subsequent turns.
+Every chunk-only turn retains its chunk's core interval, including regrouped
+turns and separate fragments. Provider spans supply grouping evidence only;
+they cannot establish coverage gaps, overlap reviews or enrichment ordering.
+Projection `source_units` records `text_timing_basis: chunk-core`, the
+input-relative `provider_span_input_seconds` for regrouped turns, and contributing
+`fragment_indices`. Provider spans do not satisfy a segment or word timing
+request. Exposed speaker IDs carry `speaker_scope: chunk-local`
 in the projection header and in each supplying unit.
 
 ## Word ownership and chunk boundaries

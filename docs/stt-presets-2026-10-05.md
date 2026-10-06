@@ -84,7 +84,7 @@ date and sanitized fixture digest. No OpenRouter route in this snapshot has
 such a qualification. Missing or invalid word timing retains independently
 valid segment timing with a reason; invalid segment timing retains chunk-only
 text. Unsolicited timing on an unqualified route stays chunk-only, with an
-explicit approximate span basis for [regrouped speaker turns](cloud-text.md). [Cloud execution](evidence-provider.md#cloud-execution) defines
+provider span metadata for [regrouped speaker turns](cloud-text.md). [Cloud execution](evidence-provider.md#cloud-execution) defines
 validation and projection rules.
 
 ## Timing qualification observations

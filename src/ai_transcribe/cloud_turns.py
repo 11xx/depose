@@ -120,16 +120,16 @@ def assemble(raw, chunk, native, timing, options, *, diarization=False):
         native = []
         for turn in turns:
             item = {"text": turn["text"], "words": [], "word_joiner": " ",
-                    "fragment_indices": turn["fragment_indices"]}
+                    "fragment_indices": turn["fragment_indices"], "text_timing_basis": "chunk-core"}
             if len(turn["fragment_indices"]) > 1:
-                item.update(start=turn["start"], end=turn["end"], segment_timing_origin="chunk-only",
-                            provider_span_input_seconds={"start": turn["start"], "end": turn["end"]},
-                            text_timing_basis="unqualified-provider-regrouping-span")
+                item["provider_span_input_seconds"] = {"start": turn["start"], "end": turn["end"]}
             speaker_label(item, turn.get("speaker"), chunk, enabled=diarization)
             native.append(item)
     else:
         evidence = {"rule": RULE, "speaker_scope": "chunk-local", "options": options,
                     "groups": [], "reason": "qualified-timing-keeps-provider-segments"}
-        for item, segment in zip(native, text_segments(raw)):
+        segments = {s["_source_index"]: s for s in text_segments(raw)}
+        for item in native:
+            segment = segments.get(item.get("_source_index"), {})
             speaker_label(item, segment.get("speaker"), chunk, enabled=diarization)
     return native, evidence

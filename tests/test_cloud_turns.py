@@ -10,11 +10,12 @@ from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse, OpenAIEngine, OpenRouterEngine
 from ai_transcribe.cloud_timing import normalize, structured_request
 from ai_transcribe.cloud_turns import DEFAULTS, assemble, policy, regroup
-from ai_transcribe.domain import ErrorCode, Processing
+from ai_transcribe.domain import Classification, ErrorCode, Processing
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide
 from ai_transcribe.settings import settings_path
 from ai_transcribe.surface import ProvideRequest
+from test_cloud_timing import qualified
 from test_media_stages import FakeTools
 from test_project import end, fixture, projection, start
 from test_provider_surface import context, records, summary
@@ -101,7 +102,7 @@ def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
     utterances = [r for r in rows if r["kind"] == "utterance"]
     assert [u["text"] for u in utterances[:2]] == ["欢迎来到声音工坊。", "声音工坊。"]
     assert all(u["timing_origin"] == "chunk-only" and not u["words"] for u in utterances)
-    assert (utterances[0]["start"], utterances[0]["end"]) == (.2, 6.539)
+    assert all((u["start"], u["end"]) == (0, 20) for u in utterances)
     assert all((u["speaker"] is not None) == diarize for u in utterances)
     if diarize:
         assert rows[0]["options"]["speaker_scope"] == "chunk-local"
@@ -109,7 +110,8 @@ def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
     else:
         assert "speaker_scope" not in rows[0]["options"]
     units = rows[0]["options"]["source_units"]
-    assert units[utterances[0]["id"]]["text_timing_basis"] == "unqualified-provider-regrouping-span"
+    assert units[utterances[0]["id"]]["text_timing_basis"] == "chunk-core"
+    assert units[utterances[0]["id"]]["provider_span_input_seconds"] == {"start": .2, "end": 6.539}
     assert verify_bundle(directory) == ()
 
 
@@ -226,3 +228,72 @@ def test_chunk_overlap_ownership_uses_regrouped_text_and_preserves_other_speaker
                                                  "Shared boundary has four tokens", "Next example"]
     boundary = result.header.options["chunk_text_overlap"]["boundaries"][0]
     assert boundary["merged"] and boundary["removed_right_prefix"] == "Shared boundary has four tokens "
+
+
+def speech_windows():
+    plan, speech_map = fixture([Classification.SPEECH, Classification.SPEECH])
+    regions = tuple(replace(r, start=i * 20, end=(i + 1) * 20) for i, r in enumerate(speech_map.regions))
+    speech_map = replace(speech_map, duration=40, regions=regions)
+    chunks = tuple(replace(c, core_start=i * 20, core_end=(i + 1) * 20,
+                           input_start=max(0, i * 20 - 1), input_end=min(40, (i + 1) * 20 + 1))
+                   for i, c in enumerate(plan.chunks))
+    return replace(plan, samples=4000, chunks=chunks), speech_map
+
+
+def cloud_rows(interval, raw):
+    native = OpenRouterEngine(None).native(OPENROUTER_MAI_2, raw, interval, {})
+    return [start(interval), *[{"record": "segment", "chunk": {"id": interval.id}, "native": n}
+                              for n in native], end(interval)]
+
+
+def test_alignment_merge_preserves_restored_regrouped_window_order():
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = speech_windows()
+    left, right = plan.chunks
+    rows = [*cloud_rows(left, {"text": "Previous window."}), *cloud_rows(right, response())]
+    source = projection(plan, speech_map, rows)
+    raw = projection(plan, speech_map, rows, text_ownership=False)
+    aligned = {"record": "segment", "chunk": {"id": left.id}, "native": {
+        "text": "Previous window.", "words": [{"word": "Previous", "start": 19.5, "end": 19.6},
+                                               {"word": "window.", "start": 19.6, "end": 19.7}],
+        "timing_origin": "aligned", "word_joiner": " "}}
+    candidate = projection(plan, speech_map, [start(left), aligned, end(left), *rows[3:]], text_ownership=False)
+    merged = merge_timing(source, candidate, raw_source=raw, plan=plan, aligned_windows=(left.id,))
+    assert [u.text for u in merged.utterances] == [u.text for u in source.utterances]
+    assert merged.utterances[0].timing_origin.value == "aligned"
+    assert all((u.start, u.end) == (25, 45) for u in merged.utterances[1:])
+
+
+def test_unqualified_regrouping_spans_cannot_create_vocal_gaps_or_overlap_reviews():
+    plan, speech_map = speech_windows()
+    raw = response()
+    raw["segments"] = raw["segments"][:9]
+    rows = [row for interval in plan.chunks for row in cloud_rows(interval, raw)]
+    result = projection(plan, speech_map, rows)
+    assert len(result.utterances) == 4
+    assert [(u.start, u.end) for u in result.utterances] == [(5, 25), (5, 25), (25, 45), (25, 45)]
+    assert result.coverage == ()
+    assert not any(f.reason.startswith(("empty-output-in-vocal-region", "unresolved-overlap")) for f in result.flags)
+    units = result.header.options["source_units"]
+    assert all("provider_span_input_seconds" in units[str(u.id)] for u in result.utterances)
+
+
+@pytest.mark.parametrize("blank", ["", " \t"])
+def test_qualified_blank_segments_do_not_shift_speaker_labels(blank):
+    plan, speech_map = fixture()
+    interval = plan.chunks[0]
+    raw = {"text": "First.\nSecond.", "model": OPENROUTER_MAI_2.model, "provider": "Azure",
+           "segments": [{"text": "First.", "speaker": 0, "start": .1, "end": .5},
+                        {"text": blank, "speaker": 9, "start": .5, "end": .6},
+                        {"text": "Second.", "speaker": 1, "start": .6, "end": .9}]}
+    native, timing = normalize(qualified(("segment",)), raw, interval)
+    assert timing.status == "accepted"
+    assert [n["_source_index"] for n in native] == [0, 2]
+    native, _ = assemble(raw, interval, native, timing, DEFAULTS, diarization=True)
+    result = projection(plan, speech_map, [start(interval), *[
+        {"record": "segment", "chunk": {"id": interval.id}, "native": n} for n in native], end(interval)])
+    assert [(u.text, u.speaker) for u in result.utterances] == [
+        ("First.", "chunk c0 speaker 0"), ("Second.", "chunk c0 speaker 1")]
+    assert [result.header.options["source_units"][str(u.id)]["segment_index"]
+            for u in result.utterances] == [0, 2]

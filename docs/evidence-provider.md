@@ -424,7 +424,7 @@ Provider segments supply text in returned order. Without segments, each nonempty
 line of top-level text is a separate utterance. Flat words never supply chunk-only
 text. Unqualified routes retain these boundaries while ignoring unsolicited timing.
 [Structured cloud text](cloud-text.md) defines chunk-local speaker regrouping and
-its explicitly approximate provider spans.
+its unqualified provider span metadata.
 
 Qualified timing requires finite numeric intervals within the chunk input,
 ordered starts, and transcript consistency after Unicode, case, whitespace and
@@ -497,7 +497,7 @@ interval. OpenAI direct timestamps keep `engine` timing. Each unit lifts
 through the plan's reference clock exactly once. Word midpoints belong to
 half-open cores; segment-only overlap is retained with an `unresolved-overlap`
 review flag. Responses without accepted native timing use `chunk-only`; regrouped turns
-record their approximate provider span basis separately. Empty output is a
+retain provider spans as metadata on core-timed units. Empty output is a
 successful-empty result and cannot activate fallback.
 
 ## Transcription summary

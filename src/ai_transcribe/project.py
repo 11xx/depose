@@ -369,7 +369,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
                               references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"))
         utterances.append(utterance)
-        source_units[str(utterance.id)] = {"window": identifier, "segment_index": row.get("segment_index"),
+        source_units[str(utterance.id)] = {"window": identifier,
+            "segment_index": row.get("segment_index", native.get("_source_index")),
             **{key: native[key] for key in ("fragment_indices", "provider_span_input_seconds", "text_timing_basis",
                                            "speaker_scope", "speaker_id") if key in native}}
 

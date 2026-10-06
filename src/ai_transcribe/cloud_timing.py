@@ -69,6 +69,13 @@ def _units(raw, field, text_field, duration, required, *, consistent=True):
         return []
     if not isinstance(values, list) or required and raw["text"].strip() and not values:
         raise _TimingInvalid(f"missing-or-invalid-{field}")
+    if field == "segments":
+        values = [{**item, "_source_index": index} if isinstance(item, dict) else item
+                  for index, item in enumerate(values)
+                  if not (isinstance(item, dict) and isinstance(item.get(text_field), str)
+                          and not item[text_field].strip())]
+        if required and raw["text"].strip() and not values:
+            raise _TimingInvalid(f"missing-or-invalid-{field}")
     previous = (0, 0)
     for item in values:
         if not isinstance(item, dict) or not isinstance(item.get(text_field), str) or not item[text_field].strip():
@@ -107,7 +114,8 @@ def normalize(candidate, raw, chunk):
         duration = chunk.input_end - chunk.input_start
         segments = _units(raw, "segments", "text", duration, "segment" in qualification.granularities)
         output = [{"text": s["text"], "start": s["start"], "end": s["end"], "words": [],
-                   "word_joiner": " ", "segment_timing_origin": TimingOrigin.CLOUD_SEGMENT.value} for s in segments]
+                   "word_joiner": " ", "_source_index": s["_source_index"],
+                   "segment_timing_origin": TimingOrigin.CLOUD_SEGMENT.value} for s in segments]
         words = _units(raw, "words", "word", duration, "word" in qualification.granularities,
                        consistent=not segments)
         if segments and words:
