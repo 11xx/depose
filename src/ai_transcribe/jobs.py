@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from . import _durability as disk
 from .domain import (
@@ -116,6 +116,31 @@ class JobSnapshot(Wire):
     attempts: tuple[AttemptRecord, ...]
     problems: tuple[Problem, ...]
     fallbacks: tuple[Fallback, ...]
+
+
+@dataclass(frozen=True)
+class CustodyLocation(Wire):
+    bundle_dir: str
+    manifest_sha256: Sha256
+    source_manifest_sha256: Sha256
+    source_bundle_id: OpaqueId
+    acquisition_id: OpaqueId
+
+    def __post_init__(self):
+        if not Path(self.bundle_dir).is_absolute():
+            raise ValueError("Custody evidence requires an absolute bundle directory")
+        require_kind(self.source_bundle_id, IdKind.BUNDLE)
+        require_kind(self.acquisition_id, IdKind.ACQUISITION)
+
+
+@dataclass(frozen=True)
+class CustodyLocations(Wire):
+    job_id: OpaqueId
+    locations: tuple[CustodyLocation, ...] = ()
+    schema: Literal["ai-transcribe-custody-locations/1"] = "ai-transcribe-custody-locations/1"
+
+    def __post_init__(self):
+        require_kind(self.job_id, IdKind.JOB)
 
 
 class DispatchAuthority(Protocol):
@@ -279,6 +304,30 @@ class JobStore:
         require_kind(job_id, IdKind.JOB)
         with self._connection() as connection:
             return connection.execute("SELECT 1 FROM jobs WHERE id=?", (str(job_id),)).fetchone() is not None
+
+    def custody_locations(self, job_id: OpaqueId) -> tuple[CustodyLocation, ...]:
+        require_kind(job_id, IdKind.JOB)
+        with self._connection() as connection:
+            return self._custody_locations(connection, job_id).locations
+
+    @staticmethod
+    def _custody_locations(connection, job_id):
+        row = connection.execute("SELECT value FROM metadata WHERE name=?", (f"custody:{job_id}",)).fetchone()
+        document = CustodyLocations.from_bytes(row["value"]) if row else CustodyLocations(job_id)
+        if document.job_id != job_id:
+            raise SchemaError("custody.job_id", "Custody registration belongs to another job")
+        return document
+
+    def register_custody(self, job_id: OpaqueId, location: CustodyLocation):
+        require_kind(job_id, IdKind.JOB)
+        location = CustodyLocation.from_bytes(location.to_bytes())
+        with self._transaction() as connection:
+            document = self._custody_locations(connection, job_id)
+            if location in document.locations:
+                return
+            document = replace(document, locations=(*document.locations, location))
+            connection.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
+                               (f"custody:{job_id}", document.to_bytes()))
 
     def job_status(self, job_id: OpaqueId) -> JobSnapshot:
         require_kind(job_id, IdKind.JOB)

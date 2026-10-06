@@ -326,7 +326,9 @@ prepared audio with the recorded recipe and composes the recorded source offset.
 callers pass `source_path` to `enrich`. The enrichment request freezes that path
 and its custody configuration. The request digest binds those locations and
 settings because they authorize the exact source-discovery execution of a queued
-job; changing them requires a distinct request, even when the source bytes match.
+job. Registered custody attachments are frozen by location and manifest digest,
+verified and imported before audio preparation. Changing these bindings requires
+a distinct request, even when the source bytes match.
 PCM digest, sample count, sample rate and source clock
 must equal the original preparation before a pass runs. Clock equality alone
 cannot authorize different samples. A mismatch is a typed refusal with no

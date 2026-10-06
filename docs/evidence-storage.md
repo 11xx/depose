@@ -84,7 +84,8 @@ keep default. Without a keep request, the source is cited.
 `--keep-temp-media` independently retains reference PCM; it does not request
 source custody. The job request freezes the keep policy and hold configuration.
 
-A `source-custody` evidence record states `held`, `retained-locally` or `cited`.
+A `source-custody` evidence record states `held`, `retained-locally`, `cited`
+or `not-kept` for a refused keep operation.
 A local fallback includes its reason. The job's outcome handles include this
 record, and `job result` reports it as `data.source_custody`. The everyday CLI
 reports the disposition and receipt-declared shared byte count.
@@ -143,13 +144,13 @@ Deposits use caller `ai-transcribe` and the acquisition's `custody_subject` in
 `ai-transcribe/sources`. Mediahold owns content deduplication; the consumer
 copies sources into a temporary staging file and does not link hold files.
 Availability admission validates the configured archive UUID and schema and
-calls the read-only resolve interface before acquisition. Every deposit failure permits local fallback for `--keep-source`, including
+calls the read-only resolve interface before acquisition. Every deposit failure
+permits local fallback for `--keep-source`, including
 refusals, invalid receipts, failed verification, staging failures and transport
 errors. The fallback reason is recorded. A failed operation after invoking
 deposit records `hold_state: "indeterminate"`: it may have committed, but its
 custody is not relied on. Failure before invoking deposit records
-`hold_state: "not-deposited"`. A hold-only
-request never falls back to bundle retention, including when storage fails after
+`hold_state: "not-deposited"`. A hold-only request never falls back to bundle retention, including when storage fails after
 admission. Its custody failure is recorded as `not-kept`. URL downloads for keep
 requests live outside disposable stage scratch. On a hold-only failure the
 download remains in `source-recovery/JOB_ID/` beside the bundle, and its path
@@ -165,25 +166,25 @@ Stream durations are finite non-negative numbers or null for unknown values,
 including ffprobe `N/A`. Portable extensions contain at most 12 characters.
 URL acquisitions supply their canonical URL and `origin: "web"` with `fetched`
 time authority. Local sources supply `canonical_url: null`, `origin: "local"`
-and `import` time authority, using ai-transcribe's recorded acquisition clock. Local deposits
-require mediahold's local-origin capture contract. A local supplier's info JSON
-does not turn its acquisition into a web fetch.
+and `import` time authority, using ai-transcribe's recorded acquisition clock.
+Local deposits require mediahold's local-origin capture contract. A local
+supplier's info JSON does not turn its acquisition into a web fetch.
 
 Receipts are matched to the archive, caller, operation key, request digest,
 subject and every declared artifact field. Managed locators must match the
 source's segregated rendition path. Fresh `mediahold verify` results must name
 the receipt's holding as present with the expected identity; failures of unrelated
-holdings under the same subject do not reject the deposited source; the consumer hashes
-the held file before relying on custody. Receipt `shared_with` is retained as
+holdings under the same subject do not reject the deposited source. The consumer
+hashes the held file before relying on custody. Receipt `shared_with` is retained as
 historical evidence and reported with the artifact's size, not inferred by the
 consumer. Source files remain untouched.
 
-The `deposit:2` request policy and acquisition ID bind a replay-safe operation key. Capture time, producer,
-metadata and staging path remain identical across repetitions for the same
+The `deposit:2` request policy and acquisition ID bind a replay-safe operation
+key. Capture time, producer, metadata and staging path remain identical across repetitions for the same
 acquisition and archive, including after relocating the bundle. Consumer staging
 lives under `$XDG_CACHE_HOME/ai-transcribe/custody/ACQUISITION_ID/` (default
-`~/.cache`); its location does not depend on the bundle directory. Staging bytes are removed after each attempt; empty
-staging directories preserve the per-acquisition concurrency lock location.
+`~/.cache`); its location does not depend on the bundle directory. Staging bytes
+are removed after each attempt; empty staging directories preserve the per-acquisition concurrency lock location.
 Repeating a deposit returns its historical receipt and requires fresh custody
 verification before success is reported.
 
@@ -194,11 +195,30 @@ ai-transcribe custody deposit /srv/media/evidence --source-path /srv/media/recor
 ai-transcribe custody deposit /srv/media/evidence --bundle-dir /srv/media/held-evidence --json
 ```
 
-The command uses digest-checked source discovery and publishes a separate
+The command uses digest-checked source discovery and publishes a thin evidence
 bundle, reported as `data.bundle_dir`, under a sibling `custody/` directory by
-default. It copies original evidence unchanged and adds a source-manifest and
-custody record with the receipt, verification and locator. Use that resulting
-bundle for later audio-dependent passes; the original bundle remains unchanged.
+default. It contains the original manifest as a digest-bound citation and one
+custody record with the acquisition ID, receipt, verification and locator.
+It contains no copy of the original media, records or projections. A failure
+publishes its reason, uncertain hold state and recovery path instead.
+
+The job store registers the thin bundle's location and manifest digest against
+the original job and source manifest. Submissions, attempts and original evidence
+remain immutable. `job result` reports the latest custody record and registered
+`custody_evidence` locations. `enrich JOB_ID` freezes those bindings in its request,
+verifies them before execution and imports the custody evidence for source
+discovery. A changed or missing registered attachment is refused. Explicit bundle
+paths can also discover registrations through the default job store.
+
+Everyday reuse excludes custody settings, source retention and PCM retention
+from the transcription signature. Changing these choices reuses the original
+job without another transcription request. Explicit keep choices perform only
+custody work and register its evidence. Source retention falls back locally in
+an attachment; PCM retention preserves the reference PCM independently. Derived
+prepared audio is retained when its recorded bytes can be reproduced; a refused
+reproduction records its reason. Historical signatures with retention fields
+remain recognizable. A changed source digest or inference choice still requires
+a distinct job. `--force` explicitly starts one.
 A prepared rendition cannot stand in for the acquired source. Historical bundles
 use their recorded provider acquisition time when the acquisition record omits
 capture time; without recorded acquisition time the deposit refuses.

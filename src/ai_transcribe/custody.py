@@ -73,7 +73,7 @@ def _holdings(config, acquisition, expected, invoke):
 
 
 def resolve_source(directory, manifest, acquisition, work, *, source_path=None, custody=None,
-                   runner=subprocess_runner, custodian_runner=subprocess.run):
+                   runner=subprocess_runner, custodian_runner=subprocess.run, custody_evidence=None):
     """Prefer a retained copy, then explicit path, custodian, local path and URL."""
     from .everyday import _artifact_bytes
     from .settings import read_settings
@@ -106,13 +106,25 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
             return found
     config = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
     from .domain import EvidenceRecord
-    for artifact in reversed(manifest.records):
-        if artifact.role != "source-custody":
+    locations = custody_locations(manifest.job_id) if custody_evidence is None else custody_evidence
+    attachments = load_custody_evidence(directory, manifest, locations)
+    for location, thin, evidence in reversed(attachments):
+        if evidence.data.get("identity") != expected.to_dict() or evidence.data.get("acquisition_id") != str(acquisition.id):
             continue
-        evidence = EvidenceRecord.from_bytes(_artifact_bytes(Path(directory), manifest, artifact.path))
+        if evidence.data.get("disposition") == "retained-locally":
+            relative = evidence.data["source"]["path"]
+            path = Path(work) / ("custody-source" + Path(relative).suffix)
+            path.write_bytes(_artifact_bytes(Path(location.bundle_dir), thin, relative))
+            found = candidate(path, "custody-bundle")
+            if found:
+                return found
+    own_evidence = [EvidenceRecord.from_bytes(_artifact_bytes(Path(directory), manifest, a.path))
+                    for a in manifest.records if a.role == "source-custody"]
+    for evidence in reversed([*own_evidence, *(evidence for _, _, evidence in attachments)]):
         data = evidence.data
         if (data.get("disposition") != "held" or data.get("identity") != expected.to_dict()
-                or Reference(f"records/{acquisition.id}.json") not in evidence.references):
+                or not (Reference(f"records/{acquisition.id}.json") in evidence.references
+                        or data.get("acquisition_id") == str(acquisition.id))):
             continue
         root = (config["root"] if config.get("archive_id") == data["archive_id"] else data["root"])
         locator = Path(data["holding"]["locator"])
@@ -207,8 +219,10 @@ def reference_audio(directory, manifest, records, preparation, work, **options):
 
     data = preparation.data
     reference = Path(work) / "reference.wav"
-    if data.get("pcm"):
-        reference.write_bytes(_artifact_bytes(Path(directory), manifest, data["pcm"]["path"]))
+    retained = next((a for a in manifest.files if a.role == "reference-pcm"
+                     and str(a.sha256) == data["output"]["sha256"] and a.bytes == data["output"]["bytes"]), None)
+    if data.get("pcm") or retained:
+        reference.write_bytes(_artifact_bytes(Path(directory), manifest, data["pcm"]["path"] if data.get("pcm") else retained.path))
     else:
         source = prepared_input(directory, manifest, records, preparation, work, **options)
         result = run(options.get("runner", subprocess_runner), _ffmpeg(source, reference, preparation.options["filters"],
@@ -329,15 +343,17 @@ def _deposit_source(client, acquisition, path, *, captured_at=None):
                 "holding": receipt["artifacts"][0]["holding"],
                 "shared_bytes": expected.bytes if receipt["artifacts"][0]["holding"].get("shared_with") else 0}
     finally:
-        if source_parent is not None:
-            os.close(source_parent)
-        if locked and staged is not None:
-            try:
-                os.unlink(staged.name, dir_fd=descriptor)
-            except FileNotFoundError:
-                pass
-        os.fsync(descriptor)
-        os.close(descriptor)
+        try:
+            if source_parent is not None:
+                os.close(source_parent)
+            if locked and staged is not None:
+                try:
+                    os.unlink(staged.name, dir_fd=descriptor)
+                except FileNotFoundError:
+                    pass
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def keep_acquired(acquired, writer, *, client, keep, only_hold=False, reason=None):
@@ -374,16 +390,79 @@ def keep_acquired(acquired, writer, *, client, keep, only_hold=False, reason=Non
     return acquired, data, ref
 
 
-def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, runner=subprocess_runner, custodian_runner=None):
+def custody_locations(job_id, store=None):
+    from .jobs import JobStore
+    if store is not None:
+        return store.custody_locations(job_id)
+    try:
+        with JobStore(create=False) as owned:
+            return owned.custody_locations(job_id)
+    except ProviderFailure:
+        return ()
+
+
+def load_custody_evidence(directory, manifest, locations):
+    from .domain import Sha256
+    from .jobs import CustodyLocation
+    from .everyday import _records, _artifact_bytes
+    from .evidence import read_bytes
+
+    locations = [CustodyLocation.from_dict(location) if isinstance(location, dict) else location for location in locations]
+    locations = [location for location in locations if location.source_bundle_id == manifest.id]
+    if not locations:
+        return []
+    digest = Sha256.of(read_bytes(Path(directory) / "manifest.json"))
+    attachments = []
+    for location in locations:
+        if location.source_manifest_sha256 != digest:
+            continue
+        path = Path(location.bundle_dir)
+        if Sha256.of(read_bytes(path / "manifest.json")) != location.manifest_sha256:
+            raise invalid("custody", "Custody evidence manifest differs from its job registration")
+        thin, records = _records(path)
+        if thin.job_id != manifest.job_id or thin.projections or len(records) != 1 or records[0].kind != "source-custody":
+            raise invalid("custody", "Custody attachment must be a thin evidence bundle for this job")
+        evidence = records[0]
+        source = evidence.data["source_bundle"]
+        if (source["id"] != str(manifest.id) or source["manifest_sha256"] != str(digest)
+                or evidence.data["acquisition_id"] != str(location.acquisition_id)
+                or Sha256.of(_artifact_bytes(path, thin, source["manifest"]["path"])) != digest
+                or any(a.role not in ("source-manifest", "acquired-media", "retained-audio", "reference-pcm") for a in thin.files)):
+            raise invalid("custody", "Custody attachment differs from its source binding")
+        attachments.append((location, thin, evidence))
+    return attachments
+
+
+def import_custody_evidence(writer, attachments):
+    from .everyday import _artifact_bytes
+    from .stage_tools import published
+
+    for location, manifest, evidence in attachments:
+        directory = Path(location.bundle_dir)
+        for artifact in manifest.files:
+            published(writer.add_bytes(_artifact_bytes(directory, manifest, artifact.path),
+                      extension=artifact.path.rsplit(".", 1)[1], role=artifact.role), artifact.path)
+        published(writer.add_record(evidence), f"records/{evidence.id}.json")
+
+
+def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, runner=subprocess_runner,
+                   custodian_runner=None, store=None, only_hold=True, keep_source=True, keep_pcm=False):
     from datetime import datetime, timezone
     import tempfile
-    from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderEnvelope, Reference, Status
-    from .enrich import _copy_source
+    import shutil
+    from .acquire import _extension
+    from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderEnvelope, Status, Sha256
     from .everyday import _records
     from .evidence import EvidenceWriter, read_bytes
+    from .jobs import CustodyLocation, JobStore
     from .settings import read_settings
-    from .stage_tools import published, record
+    from .stage_tools import import_file, published, record
 
+    if store is None:
+        with JobStore() as owned:
+            return deposit_bundle(source, bundle_dir=bundle_dir, source_path=source_path, custody=custody,
+                runner=runner, custodian_runner=custodian_runner, store=owned, only_hold=only_hold,
+                keep_source=keep_source, keep_pcm=keep_pcm)
     directory = Path(source).expanduser().absolute()
     manifest, records = _records(directory)
     acquisitions = [r for r in records if r.kind == "acquisition"]
@@ -391,7 +470,7 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
         raise invalid("source", "Deposit requires exactly one acquisition")
     acquisition = acquisitions[0]
     config = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
-    client, _ = keeping_client(False, True, config, invoke=custodian_runner)
+    client, reason = keeping_client(keep_source and not only_hold, keep_source and only_hold, config, invoke=custodian_runner)
     destination = (Path(bundle_dir).expanduser().absolute() if bundle_dir else
                    directory.parent / "custody" / str(OpaqueId.mint(IdKind.BUNDLE)))
     if destination == directory or destination.is_relative_to(directory):
@@ -401,36 +480,82 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
                       and Reference(f"records/{acquisition.id}.json") in r.references), None)
     captured_at = datetime.fromtimestamp(timestamp, timezone.utc).isoformat().replace("+00:00", "Z") if timestamp else None
     producer = Producer("ai-transcribe.custody", "1")
-    with EvidenceWriter(destination, job_id=manifest.job_id, producer=producer, status=manifest.status) as writer:
-        _copy_source(directory, manifest, writer)
-        if read_bytes(directory / "manifest.json") != body:
-            raise invalid("source", "Source manifest changed during custody evidence import")
+    failure = None
+    with EvidenceWriter(destination, job_id=manifest.job_id, producer=producer) as writer:
         source_ref = published(writer.add_bytes(body, extension="json", role="source-manifest"), "source-manifest")
         recovery = directory.parent / "source-recovery" / str(manifest.job_id)
         recovery.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="deposit-", dir=recovery))
         path = None
-        failure = None
+        keep_refs = []
         try:
-            path = resolve_source(directory, manifest, acquisition, work, source_path=source_path, custody=config,
-                                  runner=runner, custodian_runner=custodian_runner or subprocess.run)
-            data = deposit_source(client, acquisition, path, captured_at=captured_at)
+            data = {"disposition": "cited", "identity": acquisition.data["observation"]["content"]}
+            if keep_source:
+                path = resolve_source(directory, manifest, acquisition, work, source_path=source_path, custody=config,
+                                      runner=runner, custodian_runner=custodian_runner or subprocess.run,
+                                      custody_evidence=custody_locations(manifest.job_id, store))
+            indeterminate = False
+            if client:
+                try:
+                    data = deposit_source(client, acquisition, path, captured_at=captured_at)
+                except Exception as exc:
+                    reason = str(exc)
+                    indeterminate = getattr(exc, "indeterminate", False)
+                    if only_hold:
+                        raise
+                    client = None
+            if keep_source and client is None:
+                expected = ByteObservation.from_dict(acquisition.data["observation"]["content"])
+                source_copy = import_file(writer, path, expected, extension=_extension(path), role="acquired-media")
+                keep_refs.append(source_copy)
+                data = {"disposition": "retained-locally", "identity": expected.to_dict(), "reason": reason,
+                        "hold_state": "indeterminate" if indeterminate else "not-deposited", "source": source_copy.to_dict()}
+            if keep_source and not only_hold:
+                preparation = next((r for r in records if r.kind == "preparation"), None)
+                if preparation and preparation.data["input"] != acquisition.data["observation"]["content"]:
+                    try:
+                        prepared = prepared_input(directory, manifest, records, preparation, work,
+                                                  source_path=path, custody=config, runner=runner)
+                        reference = import_file(writer, prepared, ByteObservation.from_dict(preparation.data["input"]),
+                                                extension=_extension(prepared), role="retained-audio")
+                        keep_refs.append(reference)
+                        data["prepared_audio"] = reference.to_dict()
+                    except Exception as exc:
+                        data["prepared_audio_reason"] = str(exc)
+            if keep_pcm:
+                preparation = next((r for r in records if r.kind == "preparation"), None)
+                if preparation is None:
+                    raise invalid("reference_pcm", "PCM retention requires recorded preparation")
+                pcm = reference_audio(directory, manifest, records, preparation, work,
+                    source_path=path or source_path, custody=config, runner=runner,
+                    custody_evidence=custody_locations(manifest.job_id, store))
+                reference = import_file(writer, pcm, ByteObservation.from_dict(preparation.data["output"]),
+                                        extension="wav", role="reference-pcm")
+                keep_refs.append(reference)
+                data["pcm"] = reference.to_dict()
         except Exception as exc:
             failure = invalid("custody", "Deposit failed: " + str(exc) + "; recovery directory remains at " + str(work)).problem
             data = {"disposition": "not-kept", "identity": acquisition.data["observation"]["content"],
                     "reason": str(exc), "hold_state": "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited",
                     "recovery_source": str(path) if path else None, "recovery_directory": str(work)}
-        else:
-            import shutil
-            shutil.rmtree(work)
-        data["source_bundle"] = {"id": str(manifest.id), "manifest": source_ref.to_dict()}
+        if read_bytes(directory / "manifest.json") != body:
+            raise invalid("source", "Source manifest changed during custody evidence publication")
+        data["acquisition_id"] = str(acquisition.id)
+        data["source_bundle"] = {"id": str(manifest.id), "manifest": source_ref.to_dict(), "manifest_sha256": str(Sha256.of(body))}
+        status = Status(Processing.FAILED if failure else Processing.SUCCEEDED)
         record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", producer,
-            {"keep_source_in_hold": True}, Status(Processing.FAILED if failure else Processing.SUCCEEDED),
-            (source_ref, Reference(f"records/{acquisition.id}.json")), data))
-        writer.finish()
-    return ProviderEnvelope("custody deposit", manifest.job_id, status=Status(Processing.FAILED if failure else Processing.SUCCEEDED),
+            {"keep_source": keep_source, "keep_source_in_hold": only_hold, "retain_pcm": keep_pcm},
+            status, (source_ref, *keep_refs), data))
+        from dataclasses import replace
+        writer.manifest = replace(writer.manifest, status=status)
+        finished = writer.finish()
+    location = CustodyLocation(str(destination), Sha256.of(finished.to_bytes()), Sha256.of(body), manifest.id, acquisition.id)
+    store.register_custody(manifest.job_id, location)
+    if not failure:
+        shutil.rmtree(work)
+    return ProviderEnvelope("custody deposit", manifest.job_id, status=status,
         handles=(Reference("manifest.json"),), problems=(failure,) if failure else (),
-        data={"bundle_dir": str(destination), "source_custody": data})
+        data={"bundle_dir": str(destination), "source_custody": data, "custody_evidence": location.to_dict()})
 
 
 def add_keep_arguments(parser):

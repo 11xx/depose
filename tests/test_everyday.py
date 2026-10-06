@@ -693,3 +693,75 @@ def test_source_retention_setting_and_flags_are_recorded(command, tmp_path, caps
     evidence = records(bundle)
     assert next(r for r in evidence if r.kind == "acquisition").options["retain_source"] is expected
     assert next(r for r in evidence if r.kind == "preparation").options["retain_source"] is expected
+
+
+@pytest.mark.parametrize("legacy", ["none", "retention", "missing-retention"])
+def test_keep_flag_changes_reuse_the_job_without_another_paid_request(command, capsys, monkeypatch, legacy):
+    argv, request, policy, store, tools, calls = command
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    if legacy != "none":
+        with monkeypatch.context() as previous:
+            def signature(request):
+                value = request.to_dict()
+                value.pop("cloud_retry", None)
+                value.pop("cloud_retry_frozen", None)
+                value.pop("custody", None)
+                value.pop("keep_source_in_hold", None)
+                if legacy == "missing-retention":
+                    value.pop("retain_source", None)
+                return everyday._signature_value(value, include_custody=True)
+            previous.setattr(everyday, "_signature", signature)
+            assert cli.main(args) == 0
+    else:
+        assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, bundle = current(output.parent)
+    saved = store.job_status(OpaqueId.parse(first["job_id"]))
+    before = tree(bundle)
+    assert cli.main([*args, "--keep-source"]) == 0
+    output, report = transcript(capsys)
+    assert current(output.parent)[0]["job_id"] == first["job_id"]
+    assert len(calls["http"]) == 1 and "Task cost: $0 (reused job)" in report
+    assert "Source: retained-locally" in report
+    assert store.job_status(OpaqueId.parse(first["job_id"])) == saved
+    assert tree(bundle) == before
+    assert cli.main([*args, "--no-keep-source"]) == 0
+    output, _ = transcript(capsys)
+    assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
+
+
+def test_pcm_retention_change_reuses_job_and_retains_only_reference_pcm(command, capsys):
+    argv, _, _, store, _, calls = command
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, _ = current(output.parent)
+    assert cli.main([*args, "--keep-temp-media"]) == 0
+    output, report = transcript(capsys)
+    assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
+    result = everyday.job_result(first["job_id"], store=store)
+    from ai_transcribe.everyday import _records
+    manifest, _ = _records(Path(result.data["custody_evidence"][-1]["bundle_dir"]))
+    assert "reference-pcm" in {a.role for a in manifest.files}
+    assert not {"acquired-media", "retained-audio"} & {a.role for a in manifest.files}
+    assert "Task cost: $0 (reused job)" in report
+
+
+def test_hold_only_flag_change_reuses_job_and_registers_custody(command, tmp_path, monkeypatch, capsys):
+    from test_hold_deposit import HoldCLI
+    from ai_transcribe.settings import settings_path
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    argv, _, _, store, _, calls = command
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, _ = current(output.parent)
+    hold = HoldCLI(tmp_path / "hold")
+    settings_path().parent.mkdir(parents=True, exist_ok=True)
+    settings_path().write_text(f'[custody]\ncustodian = "mediahold"\nroot = "{hold.root}"\narchive_id = "{hold.config["archive_id"]}"\n')
+    monkeypatch.setattr("ai_transcribe.mediahold.subprocess.run", hold)
+    assert cli.main([*args, "--keep-source-in-hold"]) == 0
+    output, report = transcript(capsys)
+    assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
+    assert "Source: held" in report and "Task cost: $0 (reused job)" in report
+    assert everyday.job_result(first["job_id"], store=store).data["source_custody"]["disposition"] == "held"

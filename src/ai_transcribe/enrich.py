@@ -114,9 +114,12 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
         "language_route": _route(policy, "faster-whisper", route if not align else None, profile) if lid else None,
         "policy": {key: value for key, value in policy.scope().items() if key != "as_of"}}
     from .settings import read_settings
-    from .custody import validate_settings
+    from .custody import validate_settings, load_custody_evidence
     request["source_path"] = str(Path(source_path).expanduser().absolute()) if source_path else None
     request["custody"] = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
+    attachments = load_custody_evidence(directory, manifest, store.custody_locations(manifest.job_id))
+    if attachments:
+        request["custody_evidence"] = [location.to_dict() for location, _, _ in attachments]
     digest = str(Sha256.of(json_bytes(request)))
     destination = Path(bundle_dir).expanduser().absolute() if bundle_dir else directory.parent / "contributions" / digest
     if destination == directory or destination.is_relative_to(directory):
@@ -229,6 +232,10 @@ def _execute(request, attempt, policy, runner, worker):
             raise invalid("source", "Source bundle differs from the submitted digest")
         with EvidenceWriter(Path(request["bundle_dir"]), job_id=source_manifest.job_id, producer=PRODUCER) as writer:
             _copy_source(source, source_manifest, writer)
+            from .custody import load_custody_evidence, import_custody_evidence
+            attachments = load_custody_evidence(source, source_manifest, request.get("custody_evidence", []))
+            import_custody_evidence(writer, attachments)
+            records = [*records, *(evidence for _, _, evidence in attachments)]
             manifest_ref = published(writer.add_bytes(body, extension="json", role="source-manifest"), "source")
             with tempfile.TemporaryDirectory(prefix=".enrich-", dir=writer.directory.parent) as temporary:
                 return _pipeline(request, attempt, policy, runner, worker, writer, records, Path(temporary), manifest_ref)

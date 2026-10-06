@@ -130,6 +130,8 @@ class ProvideRequest(Wire):
         value = self.to_dict()
         value.pop("cloud_retry", None)
         value.pop("cloud_retry_frozen", None)
+        for key in ("retain_source", "retain_pcm", "keep_source_in_hold", "custody"):
+            value.pop(key, None)
         return value
 
     def __post_init__(self):
@@ -289,6 +291,7 @@ def job_status(job_id, *, store: JobStore | None = None):
         handles=handles, counts={"attempts": len(snapshot.attempts)}, problems=snapshot.problems,
         data={"request_sha256": str(snapshot.submission.request_sha256),
               "bundle_dir": snapshot.submission.request["bundle_dir"],
+              "custody_evidence": [location.to_dict() for location in store.custody_locations(snapshot.submission.job_id)],
               "policy": snapshot.submission.request.get("policy_sources"),
               "fallbacks": [item.to_dict() for item in snapshot.fallbacks]})
 
@@ -313,6 +316,14 @@ def job_result(job_id, *, store: JobStore | None = None):
     expected_job = submission.get("source_job_id", str(envelope.job_id))
     if str(manifest.job_id) != expected_job:
         problem = Problem.make(ErrorCode.BUNDLE_INVALID, "Result bundle belongs to another job", field="manifest.job_id")
+        return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=ReferenceIntegrity.CORRUPT),
+                       problems=(*envelope.problems, problem))
+    from .custody import load_custody_evidence
+    try:
+        attachments = load_custody_evidence(directory, manifest, store.custody_locations(manifest.job_id))
+    except (ProviderFailure, OSError, ValueError, KeyError, TypeError) as exc:
+        problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(
+            ErrorCode.BUNDLE_INVALID, "Registered custody evidence is missing or invalid", field="custody")
         return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=ReferenceIntegrity.CORRUPT),
                        problems=(*envelope.problems, problem))
     contribution = None
@@ -348,7 +359,8 @@ def job_result(job_id, *, store: JobStore | None = None):
                          "phonotope_contracts": phonotope_contracts,
                          "source_recovery_directory": next((EvidenceRecord.from_bytes(read_bytes(directory / a.path)).data.get("source_recovery_directory")
                              for a in reversed(manifest.records) if a.role == "provider-outcome"), None),
-                         "source_custody": next((EvidenceRecord.from_bytes(read_bytes(directory / a.path)).data
+                         "custody_evidence": [location.to_dict() for location, _, _ in attachments],
+                         "source_custody": attachments[-1][2].data if attachments else next((EvidenceRecord.from_bytes(read_bytes(directory / a.path)).data
                              for a in reversed(manifest.records) if a.role == "source-custody"), None),
                          **({"projection_id": contribution.data["projection"]["id"]} if contribution else {})})
 

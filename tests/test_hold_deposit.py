@@ -208,16 +208,17 @@ def test_existing_bundle_deposit_preserves_records_and_replays_stable_request(co
     for result in (first, second):
         destination = Path(result.data["bundle_dir"])
         manifest, evidence = _records(destination)
-        originals = _records(directory)[1]
-        assert all(any(r.to_bytes() == original.to_bytes() for r in evidence) for original in originals)
+        assert len(evidence) == 1 and evidence[0].kind == "source-custody"
+        assert len(manifest.files) == 1 and manifest.files[0].role == "source-manifest"
+        assert not manifest.projections
+        assert evidence[0].data["source_bundle"]["manifest_sha256"] == str(Sha256.of(read_bytes(directory / "manifest.json")))
         assert verify_bundle(destination) == ()
     Path(context[0].source).unlink()
-    destination = Path(second.data["bundle_dir"])
-    manifest, evidence = _records(destination)
+    manifest, evidence = _records(directory)
     acquisition = next(r for r in evidence if r.kind == "acquisition")
     work = tmp_path / "resolution"
     work.mkdir()
-    resolved = resolve_source(destination, manifest, acquisition, work, custody={},
+    resolved = resolve_source(directory, manifest, acquisition, work, custody={},
                               custodian_runner=lambda *a, **k: pytest.fail("recorded locator requires no CLI"))
     assert str(Sha256.of(resolved.read_bytes())) == acquisition.data["observation"]["content"]["sha256"]
 
@@ -365,7 +366,9 @@ def test_keep_flags_are_mutually_exclusive():
 
 
 @pytest.mark.parametrize("duration,expected", [("12.5", 12.5), ("0", 0.0), ("N/A", None), (None, None)])
-def test_ffprobe_shaped_deposit_validates_against_mediahold_schema(context, tmp_path, duration, expected):
+def test_ffprobe_shaped_deposit_validates_against_mediahold_schema(context, tmp_path, monkeypatch, duration, expected):
+    import sys
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
     schema = pytest.importorskip("mediahold.schema")
     class ProbeTools(FakeTools):
         def __call__(self, argv):
@@ -491,3 +494,85 @@ def test_bundle_deposit_failure_preserves_reacquired_download(context, tmp_path)
     assert Path(data["recovery_source"]).read_bytes() == tools.download_bytes
     assert custody_record(Path(result.data["bundle_dir"])).data == data
     assert verify_bundle(Path(result.data["bundle_dir"])) == ()
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_thin_deposit_is_registered_against_immutable_job(context, tmp_path, retained):
+    from ai_transcribe.provider import job_result
+    original = transcribe(context, retain_source=retained)
+    directory = Path(context[0].bundle_dir)
+    before = context[2].job_status(original.job_id)
+    cli = HoldCLI(tmp_path / "hold")
+    deposited = deposit_bundle(directory, custody=cli.config, custodian_runner=cli, store=context[2])
+    thin, records = _records(Path(deposited.data["bundle_dir"]))
+    assert len(thin.files) == len(thin.records) == 1
+    assert thin.files[0].role == "source-manifest" and not thin.projections
+    assert not {"acquired-media", "retained-audio", "reference-pcm"} & {a.role for a in thin.files}
+    assert records[0].data["source_bundle"]["manifest_sha256"] == original.data["manifest_sha256"]
+    assert context[2].job_status(original.job_id) == before
+    found = job_result(original.job_id, store=context[2])
+    assert found.data["bundle_dir"] == str(directory)
+    assert found.data["source_custody"]["disposition"] == "held"
+    assert found.data["custody_evidence"][0]["bundle_dir"] == deposited.data["bundle_dir"]
+    from ai_transcribe.jobs import JobStore
+    with JobStore(context[2].directory, create=False) as reopened:
+        assert job_result(original.job_id, store=reopened).data["custody_evidence"] == found.data["custody_evidence"]
+
+
+def test_job_enrichment_uses_registered_thin_custody_after_local_source_is_removed(context, tmp_path, monkeypatch):
+    from ai_transcribe.provider import enrich, job_result, provide
+    from test_cohere_route import install, engine_worker
+    request, policy, store = context
+    install(policy, tmp_path)
+    calls = []
+    worker = engine_worker(policy, tmp_path, monkeypatch, calls)
+    tools = FakeTools(duration=61.25)
+    original = provide(replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu", languages=("pt",)),
+        store=store, policy=policy, runner=tools, worker=worker)
+    cli = HoldCLI(tmp_path / "hold")
+    deposited = deposit_bundle(request.bundle_dir, custody=cli.config, custodian_runner=cli, store=store)
+    Path(request.source).unlink()
+    result = enrich(original.job_id, align=True, language="pt", profile="cpu", store=store, policy=policy,
+                    custody={}, runner=tools, worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == ["cohere-transcribe", "qwen3-align"]
+    saved = store.job_status(result.job_id).submission.request
+    assert saved["custody_evidence"][0]["bundle_dir"] == deposited.data["bundle_dir"]
+    assert job_result(original.job_id, store=store).data["source_custody"]["disposition"] == "held"
+    assert verify_bundle(Path(result.data["bundle_dir"])) == ()
+
+
+def test_changed_thin_evidence_is_refused_by_job_result_and_enrichment(context, tmp_path):
+    from ai_transcribe.provider import job_result, enrich
+    from ai_transcribe.domain import ReferenceIntegrity
+    original = transcribe(context)
+    cli = HoldCLI(tmp_path / "hold")
+    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2])
+    directory = Path(deposited.data["bundle_dir"])
+    (directory / "manifest.json").write_bytes(b"changed manifest")
+    found = job_result(original.job_id, store=context[2])
+    assert found.status.reference_integrity is ReferenceIntegrity.CORRUPT
+    with pytest.raises(ProviderFailure, match="differs"):
+        enrich(original.job_id, identify_language=True, wait=False, store=context[2], policy=context[1])
+
+
+def test_staging_cleanup_failure_releases_the_replay_lock(context, tmp_path, monkeypatch):
+    import os
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    unlink = os.unlink
+    failed = False
+    def interrupted(name, **options):
+        nonlocal failed
+        if name == "source.webm" and not failed:
+            failed = True
+            raise OSError("cleanup failed")
+        return unlink(name, **options)
+    monkeypatch.setattr(os, "unlink", interrupted)
+    first = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2])
+    assert first.status.processing is Processing.FAILED
+    assert first.data["source_custody"]["hold_state"] == "indeterminate"
+    second = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2])
+    assert second.status.processing is Processing.SUCCEEDED
+    assert second.data["source_custody"]["disposition"] == "held"
+    assert len(cli.receipts) == 1

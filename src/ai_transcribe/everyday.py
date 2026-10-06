@@ -59,8 +59,11 @@ def _signature(request):
     return _signature_value(request.reuse_dict())
 
 
-def _signature_value(value):
+def _signature_value(value, *, include_custody=False):
     value = dict(value)
+    if not include_custody:
+        for key in ("retain_source", "retain_pcm", "keep_source_in_hold", "custody"):
+            value.pop(key, None)
     del value["bundle_dir"]
     if not value["source"].startswith(("https://", "http://")):
         value["source_sha256"] = str(observe(Path(value["source"])).sha256)
@@ -567,7 +570,13 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
         reused = available and entry["request_sha256"] == signature
         if available and not reused:
             saved = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request
-            reused = (entry["request_sha256"] == _signature_value(saved)
+            without_retry = {k: v for k, v in saved.items() if k not in ("cloud_retry", "cloud_retry_frozen")}
+            variants = [saved, without_retry]
+            variants.extend({k: v for k, v in value.items() if k not in ("custody", "keep_source_in_hold")}
+                            for value in (saved, without_retry))
+            prior_signatures = {_signature_value(value, include_custody=include)
+                                for value in variants for include in (False, True)}
+            reused = (entry["request_sha256"] in prior_signatures
                       and _signature(ProvideRequest.from_dict({**saved, "cloud_retry_frozen": True})) == signature)
         if reused:
             bundle = _bundle_path(directory, entry)
@@ -576,6 +585,14 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
                 raise invalid(CURRENT, "Job and bundle handles disagree")
             if result.problems and any(p.code is ErrorCode.BUNDLE_INVALID for p in result.problems):
                 raise ProviderFailure(next(p for p in result.problems if p.code is ErrorCode.BUNDLE_INVALID))
+            if request.retain_source or request.keep_source_in_hold or request.retain_pcm:
+                from .custody import deposit_bundle
+                kept = deposit_bundle(bundle, source_path=request.source if not request.source.startswith(("https://", "http://")) else None,
+                    custody=request.custody or {}, runner=runner, store=store, only_hold=request.keep_source_in_hold,
+                    keep_source=bool(request.retain_source) or request.keep_source_in_hold, keep_pcm=request.retain_pcm)
+                result = job_result(entry["job_id"], store=store)
+                if kept.problems:
+                    result = replace(result, status=kept.status, problems=(*result.problems, *kept.problems))
         else:
             bundle = directory / "runs" / f"run-{uuid4().hex}" / "evidence"
             request = replace(request, bundle_dir=str(bundle))
@@ -602,7 +619,10 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
             print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
         if (bundle / "manifest.json").exists():
             path = render(bundle, directory)
-            _, evidence = _records(bundle)
+            manifest, evidence = _records(bundle)
+            from .custody import load_custody_evidence
+            attachments = load_custody_evidence(bundle, manifest, store.custody_locations(manifest.job_id))
+            evidence.extend(e for _, _, e in attachments)
             if path:
                 print(path, flush=True)
             _cost(evidence, reused=reused, bundle=bundle)

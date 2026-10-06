@@ -206,6 +206,10 @@ fallback, and preserves derived prepared Opus. `--keep-source-in-hold` requires
 an available hold before acquisition. `--keep-temp-media` retains reference PCM
 independently. `[custody].retain_source = true` sets the operator keep default;
 `--no-keep-source` overrides it. Jobs freeze the selected retention value.
+Changes to keep choices reuse an existing transcript and perform only explicit
+custody work; they do not submit another inference request.
+`custody deposit BUNDLE` publishes thin evidence registered against the job,
+so `enrich JOB_ID` discovers it without copying the original media.
 HTTP responses and audio-free request recipes remain evidence.
 [Source custody](evidence-storage.md#source-custody) describes optional mediahold
 resolution, explicit deposits and later audio reproduction.
