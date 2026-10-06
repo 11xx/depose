@@ -1,0 +1,2044 @@
+{
+  "schema": "ai-transcribe-frame-parity/1",
+  "phonotope_version": "phonotope 2026.10.5 (48cdafa0ecd2d859574e491cfbb98134a4a76700)",
+  "phonotope_sha256": "2e5b469379bbf728ce75cff2fa76cbff896a52e76156e60eff784cd0df3937e9",
+  "oracle_sha256": {
+    "policy.py": "5c0d59b4afd0e32b50c7d2cecf1e97a71b707368c235f4813f97c8c1ec0b4f95",
+    "detect.py": "10bf89dcb1963db2f82c63ddbd1dd4b680c3e3bd8e6588bebf7afaf997373802",
+    "prepare.py": "96a49b6496d71a6ee97b841b07114993ab7609283647884e80eab2be1b45f92a"
+  },
+  "cases": [
+    {
+      "id": "instrumental-sparse-spikes",
+      "samples": 2400000,
+      "bands": [
+        [
+          4000,
+          4001,
+          0.43,
+          0.02
+        ],
+        [
+          8000,
+          8001,
+          0.43,
+          0.02
+        ],
+        [
+          12000,
+          12001,
+          0.43,
+          0.02
+        ]
+      ],
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "d79f2da038982aacaec201df8d3ffc5af5e08fc84f2483fe3057c78027e7ccb2",
+        "manifest_sha256": "041043d6b90fb26bc62d96b1156b075e84e70211e2ed294733c4ae4db36b3eec",
+        "passes": 2,
+        "samples": 2400000
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              624000
+            ],
+            [
+              656160,
+              1264000
+            ],
+            [
+              1296160,
+              1904000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              624000
+            ],
+            [
+              656160,
+              1264000
+            ],
+            [
+              1296160,
+              1904000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              0,
+              640000
+            ],
+            [
+              640160,
+              1280000
+            ],
+            [
+              1280160,
+              1920000
+            ],
+            [
+              1920160,
+              2400000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              1,
+              639999
+            ],
+            [
+              640161,
+              1279999
+            ],
+            [
+              1280161,
+              1919999
+            ],
+            [
+              1920161,
+              2399999
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              2384000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": [
+            [
+              8000,
+              632000
+            ],
+            [
+              648160,
+              1272000
+            ],
+            [
+              1288160,
+              1912000
+            ]
+          ]
+        }
+      ],
+      "trusted_spans": [
+        [
+          0,
+          2400000
+        ]
+      ]
+    },
+    {
+      "id": "speech-and-singing",
+      "samples": 1600000,
+      "bands": [
+        [
+          3500,
+          4500,
+          0.9,
+          0.02
+        ],
+        [
+          7000,
+          8000,
+          0.01,
+          0.9
+        ]
+      ],
+      "reverse_columns": true,
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "daf5df1b63215c6d8a72ecd7119cd1a696799b64fc8a55a2c1ac7e18d58f920f",
+        "manifest_sha256": "bf8350f05e8daa67b863f1b41b775cf491ccbe8765d8a18e70e03950134c6c80",
+        "passes": 2,
+        "samples": 1600000
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              544000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              544000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              0,
+              560000
+            ],
+            [
+              720000,
+              1120000
+            ],
+            [
+              1280000,
+              1600000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              1,
+              559999
+            ],
+            [
+              720001,
+              1119999
+            ],
+            [
+              1280001,
+              1599999
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              544000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": [
+            [
+              8000,
+              552000
+            ]
+          ]
+        }
+      ],
+      "trusted_spans": [
+        [
+          0,
+          1600000
+        ]
+      ]
+    },
+    {
+      "id": "uncertain-low-band",
+      "samples": 1600000,
+      "bands": [
+        [
+          3500,
+          4500,
+          0.1,
+          0.02
+        ]
+      ],
+      "speech_off": 0.05,
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "cd73c5c9f8ec6caccdb022bc86b404dee3a8e65b1d952e4b790add92fba81ff5",
+        "manifest_sha256": "c3d3d5292be03a33fecf992c928063efea8e4d1925adc240307f027a65786a10",
+        "passes": 2,
+        "samples": 1600000
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              544000
+            ],
+            [
+              736000,
+              1584000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              544000
+            ],
+            [
+              736000,
+              1584000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              0,
+              560000
+            ],
+            [
+              720000,
+              1600000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              1,
+              559999
+            ],
+            [
+              720001,
+              1599999
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              544000
+            ],
+            [
+              736000,
+              1584000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": [
+            [
+              8000,
+              552000
+            ],
+            [
+              728000,
+              1592000
+            ]
+          ]
+        }
+      ],
+      "trusted_spans": [
+        [
+          0,
+          560000
+        ],
+        [
+          720000,
+          1600000
+        ]
+      ]
+    },
+    {
+      "id": "uncovered-snip-tail",
+      "samples": 1600073,
+      "tail": "snip",
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "e374769ff6eec564ebe8a4a811d5d80335c46efdd677793388ca13bcfae39082",
+        "manifest_sha256": "bfdfd423b8f0ac0d570102eeea571064cad0a4807148d0a1157f026e9177058d",
+        "passes": 2,
+        "samples": 1600073
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              1583680
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              1583680
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              0,
+              1599680
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              1,
+              1599679
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              1583680
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": [
+            [
+              8000,
+              1591680
+            ]
+          ]
+        }
+      ],
+      "trusted_spans": [
+        [
+          0,
+          1599680
+        ]
+      ]
+    },
+    {
+      "id": "clipped-edges-and-origin",
+      "samples": 480073,
+      "origin": 37,
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "c0a2edf7ea25b528e1667fe65b072116b3628885ec99f68fd91e54a44f8ede31",
+        "manifest_sha256": "73f58477791f01a5d0e5b99d9be8f481bc5e39dddbcb11f82ef9eed4b2b644b6",
+        "passes": 2,
+        "samples": 480073
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16037,
+              464073
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16037,
+              464073
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              37,
+              480073
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              38,
+              480072
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16037,
+              464073
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": [
+            [
+              8037,
+              472073
+            ]
+          ]
+        }
+      ],
+      "trusted_spans": [
+        [
+          37,
+          480073
+        ]
+      ]
+    },
+    {
+      "id": "bridge-and-duration-boundaries",
+      "samples": 640000,
+      "bands": [
+        [
+          200,
+          300,
+          0.43,
+          0.02
+        ],
+        [
+          500,
+          501,
+          0.43,
+          0.02
+        ],
+        [
+          801,
+          802,
+          0.43,
+          0.02
+        ],
+        [
+          3800,
+          3801,
+          0.43,
+          0.02
+        ]
+      ],
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "67a892617fa40654503bbeb7ee43982dfa9983e8e9bee9f7ef9f93b6d9c83dfc",
+        "manifest_sha256": "a7ae422aa66f927377ab35fc0adf653488a4001e99c791ddf81cbde8faac92c2",
+        "passes": 2,
+        "samples": 640000
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              0,
+              32000
+            ],
+            [
+              80160,
+              128160
+            ],
+            [
+              128320,
+              608000
+            ],
+            [
+              608160,
+              640000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              1,
+              31999
+            ],
+            [
+              80161,
+              128159
+            ],
+            [
+              128321,
+              607999
+            ],
+            [
+              608161,
+              639999
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              624000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": []
+        }
+      ],
+      "trusted_spans": [
+        [
+          0,
+          640000
+        ]
+      ]
+    },
+    {
+      "id": "threshold-equality",
+      "samples": 1120000,
+      "bands": [
+        [
+          3000,
+          3001,
+          0.25,
+          0.02
+        ]
+      ],
+      "thresholds": [
+        0.25
+      ],
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        },
+        {
+          "threshold": 0.25,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "2577a996d1c1964a6c771860f47e6cb0eec314f50dab2171ebbddc8b54c84968",
+        "manifest_sha256": "2e28a5056dfcc802cadd045302bb350486bfa5112153ddad3946547c9b49fca3",
+        "passes": 2,
+        "samples": 1120000
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              464000
+            ],
+            [
+              496160,
+              1104000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              464000
+            ],
+            [
+              496160,
+              1104000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              0,
+              480000
+            ],
+            [
+              480160,
+              1120000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              1,
+              479999
+            ],
+            [
+              480161,
+              1119999
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              1104000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": [
+            [
+              488160,
+              1112000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.25,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              464000
+            ],
+            [
+              496160,
+              1104000
+            ]
+          ]
+        }
+      ],
+      "trusted_spans": [
+        [
+          0,
+          1120000
+        ]
+      ]
+    },
+    {
+      "id": "binary32-threshold",
+      "samples": 1120000,
+      "bands": [
+        [
+          3000,
+          3001,
+          0.2,
+          0.02
+        ]
+      ],
+      "thresholds": [
+        0.200000003,
+        0.20000002
+      ],
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        },
+        {
+          "threshold": 0.200000003,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.20000002,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "c6a583b0ef7d84c23fadf1fc4893941d190f8c964762543599d9d260100ebdf3",
+        "manifest_sha256": "14e8b333ab197930db0d3ed7dc13d86703514f042217c523eb199d23f6d81ac1",
+        "passes": 2,
+        "samples": 1120000
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              464000
+            ],
+            [
+              496160,
+              1104000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              464000
+            ],
+            [
+              496160,
+              1104000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              0,
+              480000
+            ],
+            [
+              480160,
+              1120000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              1,
+              479999
+            ],
+            [
+              480161,
+              1119999
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              1104000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": [
+            [
+              488160,
+              1112000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.200000003,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              464000
+            ],
+            [
+              496160,
+              1104000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.20000002,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              1104000
+            ]
+          ]
+        }
+      ],
+      "trusted_spans": [
+        [
+          0,
+          1120000
+        ]
+      ]
+    },
+    {
+      "id": "detector-presence-veto",
+      "samples": 1600000,
+      "bands": [
+        [
+          0,
+          10000,
+          0.1,
+          0.02
+        ]
+      ],
+      "speech_on": 0.05,
+      "speech_off": 0.05,
+      "presence_veto": true,
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "6ee15289a7d958b7f9b36c77342d62b0796505afbdf3884d99c34f0cd2b558b2",
+        "manifest_sha256": "8cb656efcca4182ea69869f9a742bc8c2e09b040b70cdebdfb5a964558f3fafc",
+        "passes": 2,
+        "samples": 1600000
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              1584000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              1584000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              0,
+              1600000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              1,
+              1599999
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              1584000
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": [
+            [
+              8000,
+              1592000
+            ]
+          ]
+        }
+      ],
+      "trusted_spans": [
+        [
+          0,
+          1600000
+        ]
+      ]
+    },
+    {
+      "id": "failed-native-prefix",
+      "samples": 1600000,
+      "failed_prefix": true,
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "6c10f0cd5ac20115e57323849c9a466bb45660a4aaa9593e4ca3fdb6f5fbc66a",
+        "manifest_sha256": "68f5b41e80d4c191bda42779528f78c80f752ce1a75b741f3c1ee53a5f23f62d",
+        "passes": 2,
+        "samples": 1600000
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": []
+        }
+      ],
+      "trusted_spans": []
+    },
+    {
+      "id": "no-aed",
+      "samples": 1600000,
+      "mode": "energy",
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "d8697fd3a98092d1c28fa30d703ccb4a2a381a13db81dcaea60e49ad748b61a3",
+        "manifest_sha256": "b6207cf57e49e453e93e1a4ea81b0762c6cec398a966ea21e5795b6cb8406e9a",
+        "passes": 2,
+        "samples": 1600000
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": []
+        }
+      ],
+      "trusted_spans": []
+    },
+    {
+      "id": "zero-frame-snip",
+      "samples": 399,
+      "tail": "snip",
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "summary": {
+        "evidence_sha256": "19906e8cfbbe0138e8b30848941092df644cefbb56743ed653e9d872297f894f",
+        "manifest_sha256": "a997425b8123f5d986a45e45efb20cc8be00ac34addcb53833724c81a371008c",
+        "passes": 2,
+        "samples": 399
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": []
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": []
+        }
+      ],
+      "trusted_spans": []
+    },
+    {
+      "id": "native-silence",
+      "samples": 576001,
+      "policies": [
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30,
+          "bridge_seconds": 30,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 0
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 1,
+          "bridge_seconds": 2,
+          "padding_seconds": 6.25e-05
+        },
+        {
+          "threshold": 0.5,
+          "minimum_seconds": 30,
+          "bridge_seconds": 2,
+          "padding_seconds": 1
+        },
+        {
+          "threshold": 0.2,
+          "minimum_seconds": 30.0000625,
+          "bridge_seconds": 2,
+          "padding_seconds": 0.5
+        }
+      ],
+      "native_files": {
+        "aed.track": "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",
+        "energy.track": "eNrtxrEJwCAAAMGAfcBNzAS2go2IA2V0CxE3sLqHh2tl9JrSF55TfLf+vGZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZm5tuex3MA1g==",
+        "evidence.json": "eNq9WEtz4ygQvu+v2OJsZwEBknLdmvtc9jQ15ULQ2NRIQoukzGRT/u/bSH7HzmNevkRq4KPVj6+780Ss7/U6AjTQDj25//R5QdzY+9CS+yfi224cVp3ue0hrBFqI60eyIBoswZ1xrIHcEz0M0VfjAHY5tnh0Oe9bRmi0by3E5QMj28UMl3BNHcyX9BCc6wFF9I4imh5gesSf4hIPuBAbjcukZ6qGZRPagJd3pln1G82lwpW8ZLzMOTO54yYrJdVUWEorapxROi8F17oAJpzgUnMBqqpK4IUtLM2oyQDxet10Nazm65nC2/cy/GiZo4ChLp2Ogx8mw3x6IrWuoO6Pj0lHX0NrEmCjv/lmbBAsfVYDut09JkuuvMXNO0tu0Yh9pydjQ2v316FwwOvQGNu04+CAJ2JhADOEmA4k6bBqdOsd9MPK+jX+2fmw9i3oNcwvrW6Sm7oN2m8IHdzv/dP0yZwRuhgM9L1v1+coER78HAtEFMZqpykYy20hS5kLECUzDu1ZsExooXOVU4qADxB3hzjl6o7RO5m87yKqsVrH9P1PZBO61cHIaPQFCdGvfXsUomjQPll2Mr2uEforhlP4etyTcYrIG12HhFmDG1bTNfNxBNycCFIEnth+Qb749uw9dMm/fYK6XHrQ9QjTSpN0nF19pkdSdxOh34TarmzlULpUGMxbvDaMgwnJB+jlGENcmWDxrR3renL1MPYpgEZjACym1naWwkWAdQBmQ16LmN1ZPIDeXkLSHF8T6Gmstmjr9U/BapAuzE/Sap9Bb8XC2O2RuM5QwrCB+P36YNgPUc/0VD1OPhAZz9SCmFCPTTv7ZBcfmEHLFAN+GG3Se6fD7NhWD/4BVrvsm0PpPuVc0nYHUPlWx8fjyRMbXD2Om8LXpasDUsALMC8ogAnuB10v/4MYpq/d50emkoE6PWwOm+9mS6CtDnQrKgcFkwWrpIQSbUpzyHmpcuBGSmRVW5pSO8czqKyzNneWFhQ5WmbWIT2g4cfWBOQINDaSTPqIN5EaYbKyVBlEcYq7wlEQjBaVLvIMpBQ6YxKcMsaanIpCUFZRIZDxK8aQmDJKbtCi8zEpc59q2m02JKbInXIsg6QA0mAuM2mtM6UxWVbktuSqMBXPRJVTVnArlTISOG7PjBZ5Rs751GSIIUoojFGlEryiAEpmikOlGatKy5hRIMUZn7If49G+9d0VEhX0JokyyS9pFO/YE+lssV0I1qBjOwme0+jBwadEWqUm4AAraJlSrD6Wus1jP6Bjen+gXewWLil3EreXUtyYGglB558sFRVKSFxor8m3iysc2wQkkhQDew1lCtUfV+qgxdm1Rz7+rfceuPvKrRivphuxXUGC9cPjlJzRbHxy5RgnRvk23bRMYgRxoNPCChM4efDTXrDUx8VlRT4jcIP1b2qfyIcZ48+/P/5DkAwwVB68SeB495SO4QE1QGoguOPDNzBjCq6Pe3HKqX8xoJC6VxdH44h6Y6acpM8dF3eczIVa2xTMv746S1XQq3VHV89K15sq/Az5Y2X+XUq9qVd4h1Y3Gob36PSWnuNddnpv43Eb65e0HymPr7QfvV83waepy+jaV3GCuEJm543AvuDtlk/aiNfwDpFwA3C3/nbEvR+v482rZz2KLItDj4Ll53mDUnHsBBzLDa2qNBjmTuuM21wJx5lkwC2OhyrT2CiIDB8Mz0qs4k5Jk1fA3GWD8mJsfZ6msxjsaOA3dC/IUo0f3jeMWR8Tdztd9/B8Erw9rfVmg9P76V4c59eprv/Fkr1hvf+PwavF6eXKNA3GYZ6Qt9f64GdDc1IuYJ3BMXt3fPd+HLRfm6m3f/wPwjp5Ew==",
+        "manifest.json": "eNqFkLuOE0EQRXM+o2Oz1KOf+yuIoLse2GBmLHtAWq387/QGawYSsls3uOeoXoOfznYLz59fw3jZ3lJkAjiES9+O4Tl006ft2uV7OITrerZZvZ+3Y6eUZzEodnYsAmNQK1S8dyYtOTphQiONCpl7Fok8gxA3dfGcpAxDD/fDns75QbfFrl9f/itQ4nCrmCqOlKwBIBQr1HIxkpSqgjZp3Z3YhrpqcYUKSC2xOsDfAnHH/3VSW8Sevt3W5Y/Ae713wIZAzd2b9cilJMzNWOuc72QmnMEIRy9t+PxNoy6TzpBSlmJp7B0S4UPh0q/baTutyz8Oj34vYb2qcdYSHasIO0wdmh8RFVE399zGcE5WlVK0CILVGEkK1sYa7l/mmhztR39DHNdl3daLfRw/Fz3bJwz3D78BpQ+nAw==",
+        "partition.json": "eNpFkd1uwyAMhe/3GFw3G5AApa9STZEDZkULJAqk2lT13ef0Z83VkbHPsb9cGJ6jx+ywLyeQSrMDE1ZwaUMIFqFrjVFCW2z9PnAOEtG1mqMUAxg7BOmNleCsaluulHYG1cB2LKwlTpkdLizmea39DKVgYYcjw4zL1y+1AHr2uWPLOiJlQq1LHNaKvlkzjTb3vmbBBDF7XJqzYNfd3W7zdePkvjcxhVCQSvydkxtUvEn6tFQ0EKYlAT2zIvSITZryROGzS697jRXSGimcCdK1VnHgned84C44TVd2EmCPogudVCA71MNgUe793vOWuxbJr0CaR+zv8UJT+rNGRytDBUG7zLDUWG9gjhc2woBjecltxzhuv4IME/zEtCYy285KCPkhN5J99NT8IHkliGWGG2zM/hlHxUpxBON663AnIklT84kI1GnG5n+bDyL79gfD3aGl"
+      },
+      "summary": {
+        "evidence_sha256": "191029fff9ea43775169e3d8f00a2eec360e21ba79bf2d792ac95330556c7e5b",
+        "manifest_sha256": "33afc8e0f58f071bc14ac7d51215807d7733410d6758febc79f3ebf281b7d0cb",
+        "passes": 2,
+        "samples": 576001
+      },
+      "vectors": [
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              559680
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30,
+            "bridge_seconds": 30,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              559680
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 0
+          },
+          "skipped": [
+            [
+              0,
+              575680
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 1,
+            "bridge_seconds": 2,
+            "padding_seconds": 6.25e-05
+          },
+          "skipped": [
+            [
+              1,
+              575679
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.5,
+            "minimum_seconds": 30,
+            "bridge_seconds": 2,
+            "padding_seconds": 1
+          },
+          "skipped": [
+            [
+              16000,
+              559680
+            ]
+          ]
+        },
+        {
+          "policy": {
+            "threshold": 0.2,
+            "minimum_seconds": 30.0000625,
+            "bridge_seconds": 2,
+            "padding_seconds": 0.5
+          },
+          "skipped": [
+            [
+              8000,
+              567680
+            ]
+          ]
+        }
+      ],
+      "trusted_spans": [
+        [
+          0,
+          575680
+        ]
+      ]
+    }
+  ]
+}

@@ -104,6 +104,8 @@ maxima describe labels; partition segment maxima preserve hysteresis activity. S
 uncalibrated. Energy-only output cannot establish vocal absence. Unsupported
 or unevaluated vocal states produce selected unknown regions. Uncovered vocal
 spans stay selected with unknown classification.
+The [native-frame parity contract](frame-level-gating.md) documents exact
+selection and golden vectors from phonotope's qualification policy.
 Failed or unavailable subpasses keep their outcomes and any verified score
 prefix; available region evidence carries a partial pass result. Exit 0
 establishes publication, not successful AED execution. Only a successful
