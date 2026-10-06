@@ -17,8 +17,7 @@ TRANSIENT = {429, 500, 502, 503, 504}
 def policy(value=None):
     if value is not None and (not isinstance(value, dict) or set(value) - DEFAULTS.keys()):
         raise ValueError("cloud_retry: unknown option or invalid table")
-    retained_keys = DEFAULTS.keys() - {"retry_job_max_wait_seconds"}
-    configured = read_settings() if value is None or not retained_keys <= value.keys() else {}
+    configured = read_settings() if value is None or not DEFAULTS.keys() <= value.keys() else {}
     result = {key: configured.get(key, default) for key, default in DEFAULTS.items()}
     result.update(value or {})
     for key, item in result.items():

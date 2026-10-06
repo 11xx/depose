@@ -20,7 +20,9 @@ Attempts must be an integer from 1 to 10. Wait values must be finite numbers
 from zero to sixty seconds for chunk waits and from zero to 3,600 seconds for
 the job wait limit. A job's `cloud_retry` object overrides these keys;
 unspecified keys use settings or built-in defaults. Submission retains every
-resolved value. Retry policy is excluded from transcript reuse identity:
+resolved value. API overrides and CLI flags share this merge: supplying all
+per-chunk keys still inherits the configured job wait limit unless explicitly
+overridden. Retry policy is excluded from transcript reuse identity:
 changing these settings or flags reuses an existing job. Its original policy
 stays frozen. Stored signatures that included retry settings are checked against
 the original submission before reuse; source/content changes still miss reuse.

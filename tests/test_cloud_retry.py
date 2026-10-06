@@ -279,14 +279,20 @@ def test_transient_attempt_reservations_stop_retries_at_ceiling(context, mocked_
     assert verify_bundle(directory) == ()
 
 
-def test_job_wait_limit_is_shared_across_chunks(context, mocked_wait):
+@pytest.mark.parametrize("override_job_limit", [True, False])
+def test_job_wait_limit_is_shared_across_chunks(context, mocked_wait, override_job_limit):
     request, policy, store = context
     calls = []
     def transport(payload):
         calls.append(payload)
         return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"}) if len(calls) % 2 else HTTPResponse(
             200, b'{"text":"Example", "usage":{"cost":0.001}}')
-    request = cloud(request, cloud_retry={"retry_job_max_wait_seconds": 1})
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'[cloud]\nretry_job_max_wait_seconds = {60 if override_job_limit else 1}')
+    overrides = {"retry_job_max_wait_seconds": 1} if override_job_limit else {
+        key: value for key, value in DEFAULTS.items() if key != "retry_job_max_wait_seconds"}
+    request = cloud(request, cloud_retry=overrides)
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
     assert result.status.processing is Processing.FAILED and result.counts["utterances"] == 1
     assert len(calls) == 3 and mocked_wait == [1]
@@ -333,9 +339,14 @@ def test_invalid_job_wait_limit(value):
         retry_policy({"retry_job_max_wait_seconds": value})
 
 
-def test_previous_frozen_retry_policy_uses_builtin_job_wait_limit():
+def test_four_key_api_override_inherits_and_freezes_job_wait_setting(context):
+    request, policy, store = context
     path = settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('[cloud]\nretry_job_max_wait_seconds = 2')
     older = {key: value for key, value in DEFAULTS.items() if key != "retry_job_max_wait_seconds"}
-    assert retry_policy(older)["retry_job_max_wait_seconds"] == 60
+    submitted = submit(cloud(request, cloud_retry=older), store=store)
+    frozen = store.job_status(submitted.job_id).submission.request
+    assert frozen["cloud_retry"] == {**older, "retry_job_max_wait_seconds": 2}
+    path.write_text('[cloud]\nretry_job_max_wait_seconds = 6')
+    assert ProvideRequest.from_dict(frozen).to_dict()["cloud_retry"] == frozen["cloud_retry"]
