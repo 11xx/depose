@@ -283,7 +283,7 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
                 descriptor = disk.open_regular(folders[folder], name)
                 with os.fdopen(descriptor, "rb") as source:
                     digest, length = hashlib.sha256(), 0
-                    body = bytearray() if folder != "files" or artifact.role in phonotope_shapes else None
+                    body = bytearray() if folder != "files" or artifact.role in (*phonotope_shapes, "http-request-recipe") else None
                     for block in archive.logical_chunks(source, limit=artifact.bytes):
                         digest.update(block)
                         length += len(block)
@@ -305,6 +305,13 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
                         problems.append(_invalid(path, exc.detail))
                     except (ValueError, TypeError, UnicodeError) as exc:
                         problems.append(_invalid(path, f"Retained phonotope contract mismatch: {exc}"))
+                elif artifact.role == "http-request-recipe":
+                    from .request_payload import validate
+                    try:
+                        value = validate(json.loads(body))
+                        _check_reference(value["regeneration"]["plan"]["path"], path + ".plan", entries, gaps, problems)
+                    except (ValueError, KeyError, TypeError, UnicodeError) as exc:
+                        problems.append(_invalid(path, f"Retained HTTP recipe is invalid: {exc}"))
                 elif body is not None:
                     contents[path] = bytes(body)
             except OSError:

@@ -36,7 +36,12 @@ def test_openai_exact_payload_grant_response_and_summary(context):
     def transport(payload):
         child = store.job_status(job_id).attempts[-1]
         assert child.grant is not None and child.parent_id is not None
-        assert base64.b64decode(child.request["payload_base64"]) == payload.body
+        assert "payload_base64" not in child.request
+        assert child.request["payload_bytes"] == len(payload.body)
+        from ai_transcribe.request_payload import assemble
+        saved = json.loads(read_bytes(Path(request.bundle_dir) / child.request["payload_artifact"]["path"]))
+        audio = payload.body.split(b'filename="audio.m4a"', 1)[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
+        assert assemble(saved, audio) == payload.body
         assert child.request["payload_sha256"] == str(Sha256.of(payload.body))
         assert child.request_sha256 == Sha256.of(json_bytes(child.request))
         assert b'Authorization' not in payload.body and "Authorization" not in child.request["headers"]
@@ -485,6 +490,12 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
                     "-map_metadata", "-1", "-af", adaptation["filters"], "-bitexact", "-flags:a", "+bitexact",
                     *adaptation["codec_args"], str(regenerated)], check=True)
     assert read_bytes(regenerated) == audio
+    from ai_transcribe.request_payload import reconstruct_request, reconstruct_snapshot
+    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
+    artifact = next(a for a in manifest.files if a.role == "http-request-recipe")
+    assert reconstruct_request(directory, artifact.path) == payloads[0].body
+    child = next(a for a in store.job_status(result.job_id).attempts if a.parent_id is not None)
+    assert reconstruct_snapshot(directory, child.request) == payloads[0].body
     assert verify_bundle(directory) == ()
 
 

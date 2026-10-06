@@ -55,10 +55,10 @@ class HTTPRequest:
     content_type: str
     body: bytes
 
-    def snapshot(self):
+    def snapshot(self, payload_artifact):
         return {"backend": self.backend, "method": "POST", "url": self.url,
                 "headers": {"Content-Type": self.content_type, "Accept-Encoding": "identity"},
-                "payload_base64": base64.b64encode(self.body).decode("ascii"),
+                "payload_artifact": payload_artifact.to_dict(), "payload_bytes": len(self.body),
                 "payload_sha256": str(Sha256.of(self.body))}
 
 
@@ -366,7 +366,11 @@ class CloudEngine:
             if str(Sha256.of(audio)) != adaptation["audio_sha256"] or len(audio) != adaptation["bytes"]:
                 raise invalid("transport", "Upload bytes differ from the transport plan")
             request = self.request(route, audio, adaptation["format"], context)
-            request_ref = published(context.writer.add_bytes(request.body, extension="bin", role="http-request-body"), "http-request")
+            from .request_payload import recipe
+            request_recipe = recipe(request.body, request.content_type, plan=planned.record.path,
+                                    chunk_id=chunk.id, audio=audio)
+            request_ref = published(context.writer.add_bytes(json_bytes(request_recipe), extension="json",
+                                                            role="http-request-recipe"), "http-request")
             refs.append(request_ref)
             raw, response_ref, child, sent = None, None, None, False
             retryable = False
@@ -481,7 +485,7 @@ class CloudEngine:
                                 "retry_policy": options, "dispatch_job_offset_seconds": None, "dispatched_at_utc": None}
                 try:
                     child = context.store.dispatch(context.attempt.job_id, route=route.id,
-                        request={**request.snapshot(), "attempt_number": number, "plan_id": str(planned.plan.id), "chunk": chunk.to_dict()},
+                        request={**request.snapshot(request_ref), "attempt_number": number, "plan_id": str(planned.plan.id), "chunk": chunk.to_dict()},
                         parent_id=context.attempt.id, authority=context.authority, executor=execute)
                     status = child.outcome.status.processing
                     attempt_problems = child.outcome.problems

@@ -9,7 +9,7 @@ exports and `runs/run-<id>/evidence/`. Provider calls use their explicit
 - `manifest.json`: bundle identity, status and logical artifact inventory.
 - `records/<id>.json`: plans, clocks, encoding parameters, requests and outcomes.
 - `projections/<id>.jsonl`: attributed transcript records.
-- `files/sha256-<digest>.<ext>`: retained media, exact HTTP bodies and detector artifacts.
+- `files/sha256-<digest>.<ext>`: retained media, HTTP response bodies, request recipes and detector artifacts.
 
 SHA-256 names, manifest lengths and references describe logical bytes. After
 manifest publication and closure verification, text and detector artifacts use
@@ -41,8 +41,10 @@ Upload audio is temporary job data. Transport adaptations retain its digest,
 length, sample interval, codec parameters and encoder identity. The preparation
 record describes decoding retained media and its reference PCM digest and
 clock. Byte reproduction requires the same encoder version and bitexact flags.
-Exact HTTP bodies retain the complete dispatched payload, including embedded
-audio. Historical bundles with separate upload audio remain valid.
+HTTP responses retain their logical bytes. Requests retain audio-free skeletons,
+wire templates, payload digests and transport-plan recipes. Reconstruction checks
+the reference PCM, upload audio and final payload digests without network access.
+Historical full request bodies are byte-preserving reconstruction sources. Historical bundles with separate upload audio remain valid.
 
 The binding is `zstandard==0.25.0`, locked in `uv.lock`, under BSD-3-Clause.
 It supports Python 3.12 independently of standard-library zstd availability.

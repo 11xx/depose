@@ -475,8 +475,13 @@ A short recording remains one input; its upload must fit without subdivision.
 Plain Ogg encoding starts at zero rather than using the segment muxer.
 
 Every HTTP attempt stores a credential-free snapshot with method, endpoint,
-nonsecret headers, exact payload in base64, its SHA-256, plan and interval.
-The bundle retains those same payload bytes. Upload audio exists in job scratch
+nonsecret headers, payload SHA-256 and length, a bundle recipe reference, plan
+and interval. Runtime snapshots contain no upload media. The bundle retains an
+`http-request-recipe` JSON skeleton with the audio replaced by its digest and
+length, exact wire prefix and suffix, and a transport-plan regeneration reference.
+`ai_transcribe.request_payload.reconstruct_request(bundle, path)` reproduces the
+HTTP bytes offline and checks both upload-audio and payload digests. Literal
+historical `http-request-body` artifacts remain readable and verifiable. Upload audio exists in job scratch
 through dispatch; the bundle retains its SHA-256 and length in each transport
 adaptation, including rejected oversized encodings. The retained audio,
 preparation filters and clock, plan intervals, encoder identity, codec arguments
