@@ -3,24 +3,41 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from bisect import bisect_left, bisect_right
+from pathlib import Path
 import struct
 
 from .domain import Classification, IdKind, OpaqueId, Producer, Selection, SpeechMap, SpeechRegion
 from .region_policy import RegionPolicy
+from .phonotope import _native_rows
 from .segment import FixedSegmenter, SegmentedAudio, _bound, _sample_option
 
 PRODUCER = Producer("ai-transcribe.region-policy", "1")
 
 
-def vocal_score(frame):
-    if not frame["trusted"] or frame["veto"]:
-        return None
-    return max(frame["speech"], frame["singing"])
+def _vocal_rows(detected):
+    evidence = detected.speech_map.options["vocal_evidence"]
+    if detected.directory is None:
+        raise ValueError("native vocal evidence requires its bundle directory")
+    relative = Path(evidence["reference"]["path"])
+    root = Path(detected.directory).resolve()
+    if relative.is_absolute() or ".." in relative.parts or not (root / relative).parent.resolve().is_relative_to(root):
+        raise ValueError("native vocal reference must stay inside its bundle")
+    columns = [c["label"] for c in evidence["track"]["columns"]]
+    speech, singing = columns.index("speech"), columns.index("singing")
+    origin, hop = (evidence["frame_grid"][key] for key in ("origin_samples", "hop_samples"))
+    spans = evidence["trusted_spans"]
+    starts = [s["start"] for s in spans]
+    for frame, scores in _native_rows(root / relative, evidence["track"]):
+        left, right = origin + frame * hop, min(evidence["samples"], origin + (frame + 1) * hop)
+        index = bisect_right(starts, left) - 1
+        trusted = index >= 0 and right <= spans[index]["end"]
+        yield frame, left, right, max(scores[speech], scores[singing]), trusted
 
 
-def _frame_track(source, reference):
+def _frame_track(detected, reference, policy, *, veto=True):
+    source = detected.speech_map
     evidence = source.options.get("vocal_evidence")
-    if not evidence or evidence.get("schema") != "phonotope-vocal-frames/1":
+    if not evidence or evidence.get("schema") != "phonotope-vocal-track/1":
         return []
     if evidence["samples"] != reference.samples or evidence["sample_rate"] != reference.sample_rate:
         raise ValueError("vocal frames must describe the prepared reference")
@@ -28,7 +45,7 @@ def _frame_track(source, reference):
     count = evidence["track"]["frames"]
     unsafe = []
     for region in source.regions:
-        if (region.classification in (Classification.UNKNOWN, Classification.SPEECH)
+        if veto and (region.classification in (Classification.UNKNOWN, Classification.SPEECH)
                 or region.selection is Selection.UNKNOWN):
             first = max(0, (_bound(region.start, reference) - origin) // hop)
             last = min(count, (_bound(region.end, reference) - origin + hop - 1) // hop)
@@ -38,18 +55,22 @@ def _frame_track(source, reference):
                 else:
                     unsafe.append((first, last))
     unsafe_starts = [a for a, b in unsafe]
-    cuts = sorted({point for span in unsafe for point in span})
+    threshold = struct.unpack("<f", struct.pack("<f", policy.vocal_threshold))[0]
     track = []
-    for run in evidence["runs"]:
-        first, last = run["first_frame"], run["end_frame"]
-        boundaries = [first, *cuts[bisect_right(cuts, first):bisect_left(cuts, last)], last]
-        for a, b in zip(boundaries, boundaries[1:]):
-            index = bisect_right(unsafe_starts, a) - 1
-            veto = index >= 0 and a < unsafe[index][1]
-            cell = {**run, "first_frame": a, "end_frame": b, "veto": veto,
-                    "start": origin + a * hop, "end": min(reference.samples, origin + b * hop)}
-            cell["score"] = vocal_score(cell)
+    for frame, left, right, score, trusted in _vocal_rows(detected):
+        index = bisect_right(unsafe_starts, frame) - 1
+        vetoed = index >= 0 and frame < unsafe[index][1]
+        decision = ("untrusted-or-vetoed" if not trusted or vetoed else
+                    "trusted-low" if score < threshold else "trusted-high")
+        if track and track[-1]["decision"] == decision:
+            cell = track[-1]
+            cell.update(end=right, end_frame=frame + 1,
+                        minimum=min(cell["minimum"], score), maximum=max(cell["maximum"], score))
+        else:
+            cell = {"start": left, "end": right, "first_frame": frame, "end_frame": frame + 1,
+                    "decision": decision, "minimum": score, "maximum": score}
             track.append(cell)
+        cell["score"] = cell["maximum"] if decision != "untrusted-or-vetoed" else None
     return track
 
 
@@ -75,17 +96,29 @@ def _skip_runs(track, policy, sample_rate):
                      and run["end"] - run["start"] <= bridge)]
 
 
-def _score_statistics(track, starts, span, grid):
-    left, right = span["start"], span["end"]
-    cells = track[max(0, bisect_right(starts, left) - 1):bisect_left(starts, right)]
-    weights = [min(right, c["end"]) - max(left, c["start"]) for c in cells]
-    scores = [c["score"] for c in cells]
+def _score_statistics(detected, skipped):
+    if not skipped:
+        return
+    grid = detected.speech_map.options["vocal_evidence"]["frame_grid"]
     origin, hop = grid["origin_samples"], grid["hop_samples"]
-    return {"frame_range": [(left - origin) // hop, (right - origin + hop - 1) // hop],
-            "vocal_score": max(scores),
-            "vocal_score_statistics": {"minimum": min(scores), "maximum": max(scores),
-                "mean": sum(s * w for s, w in zip(scores, weights)) / sum(weights),
-                "samples": sum(weights), "weighting": "clipped-hop-samples"}}
+    statistics = [{"minimum": 1.0, "maximum": 0.0, "weighted": 0.0, "samples": 0} for _ in skipped]
+    index = 0
+    for frame, left, right, score, trusted in _vocal_rows(detected):
+        while index < len(skipped) and skipped[index]["end"] <= left:
+            index += 1
+        if index == len(skipped):
+            continue
+        weight = min(right, skipped[index]["end"]) - max(left, skipped[index]["start"])
+        if weight > 0:
+            stats = statistics[index]
+            stats.update(minimum=min(stats["minimum"], score), maximum=max(stats["maximum"], score),
+                         weighted=stats["weighted"] + score * weight, samples=stats["samples"] + weight)
+    for span, stats in zip(skipped, statistics):
+        span.update(frame_range=[(span["start"] - origin) // hop, (span["end"] - origin + hop - 1) // hop],
+                    vocal_score=stats["maximum"],
+                    vocal_score_statistics={"minimum": stats["minimum"], "maximum": stats["maximum"],
+                        "mean": stats["weighted"] / stats["samples"], "samples": stats["samples"],
+                        "weighting": "clipped-hop-samples"})
 
 
 def _labels(regions):
@@ -127,12 +160,10 @@ class RegionSegmenter:
                        active_labels=source.options.get("active_labels", {}),
                        disagreements=source.options.get("disagreements", []),
                        source_segmentation_id=str(source.id))
-        track = _frame_track(source, reference)
+        track = _frame_track(self.detected, reference, self.policy)
         skipped = _skip_runs(track, self.policy, reference.sample_rate)
-        track_starts = [cell["start"] for cell in track]
-        for span in skipped:
-            span.update(_score_statistics(track, track_starts, span, source.options["vocal_evidence"]["frame_grid"]))
-        options.update(vocal_evidence=source.options.get("vocal_evidence"), vocal_track=track,
+        _score_statistics(self.detected, skipped)
+        options.update(vocal_evidence_reference=self.detected.record.to_dict(), vocal_track=track,
                        would_skip=skipped,
                        gap_bridging="retain-interior-non-vocal-gaps-at-most-bridge-seconds",
                        padding_basis="retain-both-candidate-ends-including-recording-edges",

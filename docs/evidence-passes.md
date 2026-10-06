@@ -94,8 +94,10 @@ digest in the consumer bundle. The detector map records the original member
 names and their retained references so the flat phonotope bundle can be
 reconstructed for verification. It also records per-pass outcomes, label states,
 detector-native namespaced scores, fusion and disagreement evidence. Native
-tracks supply an exact run-length view of AED speech/singing scores and frame
-trust in `options.vocal_evidence`, bound to the sidecar descriptor and digest.
+tracks supply AED speech/singing scores. The detection map's
+`options.vocal_evidence` contains a compact retained-file reference, native
+descriptor/digest, frame grid and fully trusted sample spans. Native rows stay
+in the binary sidecar; selection streams and rechecks its complete digest.
 Frame starts are `origin_samples + i * hop_samples`; ends are clipped to the
 input sample count. A frame is trusted only when both vocal classes fully
 contain it in a present or absent state and no uncovered span intersects it.

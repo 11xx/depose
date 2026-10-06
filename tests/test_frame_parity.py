@@ -9,7 +9,7 @@ import pytest
 from ai_transcribe.domain import Reference, SampleClock, Selection, Sha256
 from ai_transcribe.phonotope import _bundle, _map
 from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter, _skip_runs
+from ai_transcribe.regions import RegionSegmenter, _frame_track, _skip_runs
 from frame_parity_fixture import replay_native, synthetic_bundle
 from phonotope_fixture import summary
 
@@ -32,7 +32,7 @@ def native_case(request, tmp_path):
         clock=SampleClock.from_dict(descriptor["clock"]), record=Reference("records/reference.json"))
     evidence, _, _ = _bundle(directory, case["summary"], reference)
     source = _map({p.name: p for p in directory.iterdir()}, evidence, reference, ())
-    detected = SimpleNamespace(speech_map=source, record=Reference("records/detected.json"))
+    detected = SimpleNamespace(speech_map=source, record=Reference("records/detected.json"), directory=directory)
     return case, directory, reference, detected
 
 
@@ -41,16 +41,9 @@ def test_native_frame_trust_matches_qualification_oracle(native_case):
     evidence = detected.speech_map.options["vocal_evidence"]
     spans = []
     if evidence:
-        origin, hop = (evidence["frame_grid"][key] for key in ("origin_samples", "hop_samples"))
         assert evidence["track"] == next(p["track"] for p in detected.speech_map.options["passes"] if p["id"] == "aed")
-        for run in evidence["runs"]:
-            if not run["trusted"]:
-                continue
-            left, right = origin + run["first_frame"] * hop, min(reference.samples, origin + run["end_frame"] * hop)
-            if spans and spans[-1][1] == left:
-                spans[-1][1] = right
-            else:
-                spans.append([left, right])
+        spans = [[s["start"], s["end"]] for s in evidence["trusted_spans"]]
+        assert "runs" not in evidence
     assert spans == case["trusted_spans"]
 
 
@@ -61,8 +54,7 @@ def test_skip_spans_match_qualification_golden_vectors(native_case):
         policy = RegionPolicy(mode="gate", vocal_threshold=p["threshold"], min_skip_seconds=p["minimum_seconds"],
                               bridge_seconds=p["bridge_seconds"], padding_seconds=p["padding_seconds"])
         gate = RegionSegmenter(detected, policy, {}).segment(reference)
-        raw = [{**c, "score": max(c["speech"], c["singing"]) if c["trusted"] else None}
-               for c in gate.options["vocal_track"]]
+        raw = _frame_track(detected, reference, policy, veto=False)
         assert [[s["start"], s["end"]] for s in _skip_runs(raw, policy, reference.sample_rate)] == vector["skipped"]
         actual = [[round(r.start * reference.sample_rate), round(r.end * reference.sample_rate)]
                   for r in gate.regions if r.selection is Selection.NOT_SELECTED]

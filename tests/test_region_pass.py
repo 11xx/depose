@@ -40,7 +40,7 @@ class FakeAdapter:
             raise self.failure
         if self.mutate:
             reference.path.write_bytes(b"changed reference")
-        speech_map = region_map(reference, self.cells)
+        speech_map = region_map(reference, self.cells, writer=writer)
         return replace(speech_map, references=(*speech_map.references, output))
 
 

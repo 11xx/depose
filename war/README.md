@@ -392,9 +392,16 @@ recording edges. Detector-classified vocal presence remains selected as an
 additional conservative veto; music does not participate in exclusion.
 Fully non-vocal recordings dispatch the retained edges under these defaults.
 
-Off uses the fixed plan. Observe records labels, native frame evidence and
+Off uses the fixed plan. Observe records labels, a native-evidence reference and
 hypothetical skips while selecting all samples. Observe projections and gate
-arms use the same frame track and selection policy. Gate
+arms use the same merged decision cells and selection policy. The detection
+record references the digest-bound binary track; region maps store cells merged
+by trusted-low, trusted-high or untrusted/vetoed decision, with frame ranges and
+vocal minima/maxima. Plans reference their region maps instead of copying cells.
+Observe splits regions exceeding an engine's padded cap at low-vocal points.
+Its chunk boundaries can differ from fixed left-to-right subdivision; benchmark
+comparisons with fixed-subdivision runs must retain and compare the actual plans.
+Gate
 uses the selected regions and padded inputs capped at 60 seconds for
 faster-whisper or 35 seconds for Cohere. Empty selection records
 `abstained`, attributed exclusions and zero dispatch; it loads no recognizer or

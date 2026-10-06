@@ -51,8 +51,8 @@ def test_sparse_native_spikes_do_not_select_whole_partition_cells(audio, tmp_pat
     assert next(label.score for label in source.regions[0].labels if label.label == "speech") > .4
     frames = source.options["vocal_evidence"]
     assert frames["track"] == source.options["passes"][1]["track"]
-    assert all(run["trusted"] for run in frames["runs"])
-    assert len(frames["runs"]) == 5
+    assert frames["trusted_spans"] == [{"start": 0, "end": reference.samples}]
+    assert "runs" not in frames
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
     gate = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
     observe = RegionSegmenter(detected, RegionPolicy(mode="observe"), {}).segment(reference)

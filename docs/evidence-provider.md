@@ -767,8 +767,9 @@ runs, retaining every short vocal island. Interior non-vocal gaps at most
 `bridge_seconds` stay selected. Longer runs qualify for exclusion only if they
 meet `min_skip_seconds` and every native AED frame has trusted speech and
 singing scores with `max(speech, singing) < vocal_threshold`.
-`options.vocal_evidence` records the frame grid, native track descriptor and
-exact score/trust runs. Each frame starts at `origin_samples + i * hop_samples`
+The detection map's `options.vocal_evidence` records the retained sidecar
+reference, frame grid, native track descriptor and fully trusted sample spans.
+Selection streams native scores and verifies the sidecar digest. Each frame starts at `origin_samples + i * hop_samples`
 and ends at the next hop or the input end. Both vocal states must fully contain
 the frame as present or absent; uncertainty, unevaluated states and overlap
 with uncovered spans prevent trust. Missing frame evidence stays selected.
@@ -779,13 +780,20 @@ Music scores do not participate in this decision.
 
 The minimum run duration is measured before padding. Selection retains
 `padding_seconds` at both ends of each candidate, including recording edges;
-a fully non-vocal recording dispatches the retained edges. Gated long runs
-split at the lowest retained vocal score within the padded input cap, preferring the latest
+a fully non-vocal recording dispatches the retained edges. Consecutive frames
+merge into `vocal_track` cells by decision: trusted low, trusted high, or
+untrusted/vetoed. Each cell records its frame range and vocal score minimum and
+maximum. The region map's `vocal_evidence_reference` names the detection record;
+it contains no native score rows.
+Long gate and observe regions split at the lowest decision-cell maximum
+within the padded input cap, preferring the latest
 eligible sample on a tie and reserving a valid minimum tail. Gate and observe
-retain the same native frame track and hypothetical skip spans; observe keeps
+retain the same merged decision cells and hypothetical skip spans; observe keeps
 all samples selected. Missing scores use
-the fixed capped subdivision rule. Plans retain that score track and policy
-through further cap reductions. Cohere's padded input cap is 35 seconds;
+the fixed capped subdivision rule. Plans retain a `vocal_track_reference` to
+the region record and the policy, without copying cells or native rows.
+Further cap reductions read that region record and check its retained digest.
+Cohere's padded input cap is 35 seconds;
 faster-whisper gate planning caps padded inputs at 60 seconds.
 
 `PlannedAudio.worker_request(prepared, language="auto")` returns the existing

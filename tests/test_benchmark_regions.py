@@ -21,7 +21,7 @@ class Adapter:
         self.calls.append(reference.content.sha256)
         if self.failure:
             raise self.failure
-        return region_map(reference, self.cells)
+        return region_map(reference, self.cells, writer=writer)
 
 
 def registered(paths, tmp_path):

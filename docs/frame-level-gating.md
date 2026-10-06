@@ -1,9 +1,10 @@
 # Native-frame gate parity
 
 The region gate consumes phonotope's digest-verified AED sidecar.
-`options.vocal_evidence` binds the track descriptor and
-frame grid to an exact run-length view of speech/singing scores and trust.
-The retained native sidecar supplies the complete column matrix.
+The detection map's `options.vocal_evidence` binds the retained-file reference,
+track descriptor, frame grid and fully trusted sample spans. The retained native
+sidecar supplies the complete column matrix. Selection streams its rows and
+rechecks the digest without retaining a per-frame JSON matrix.
 
 For frame `i`, the half-open sample cell is
 `[origin_samples + i * hop_samples, min(origin_samples + (i + 1) * hop_samples, samples))`.
@@ -26,12 +27,20 @@ unknown classification or uncertain selection. Phonotope's score/trust rule can
 skip a trusted present frame below the consumer threshold; the presence veto
 keeps it selected. This is a conservative restriction of the qualified rule.
 
-Gate and observe retain the same `vocal_track` and `would_skip` spans. Observe
+Gate and observe retain the same merged `vocal_track` and `would_skip` spans.
+Consecutive frames merge by decision class: trusted low, trusted high, or
+untrusted/vetoed. Cells carry sample bounds, half-open frame ranges and vocal
+minimum/maximum scores, so changing scores within a decision class does not
+grow the JSON. A `vocal_evidence_reference` names the detection record. Observe
 selects the full input. Excluded regions retain their supplier labels and record
 the policy, candidate span before padding, half-open frame ranges, and native
 vocal minimum/maximum/mean. The mean weights each overlapping hop by its clipped
 sample length. Benchmark arms and their hypothetical skips use `RegionSegmenter`
-over that same evidence.
+over that same evidence. Plans reference the region record through
+`vocal_track_reference`; they do not copy its cells. `bound_plan` reads the
+referenced region map, verifies its retained digest and preserves that reference.
+Excluded-span statistics use a second streamed native pass to preserve exact
+scores inside padding boundaries.
 
 ## Golden vectors
 
@@ -62,6 +71,8 @@ sample spans with the committed oracle outputs. They check native trust
 independently of the presence veto and assert matching observe/gate evidence.
 Setting `PHONOTOPE_BIN` also verifies every reconstructed bundle with the real
 binary.
+The trust probe uses `Policy(1, 0, 0, 0)` on recipes whose vocal scores are
+strictly below 1; this probe does not measure trust for scores exactly equal to 1.
 
 ```sh
 uv run pytest -q tests/test_frame_parity.py

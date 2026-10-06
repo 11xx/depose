@@ -1,4 +1,5 @@
 from dataclasses import replace
+from math import gcd
 import struct
 
 import pytest
@@ -29,25 +30,43 @@ def audio(tmp_path):
         prepared.close()
 
 
-def region_map(reference, cells, *, aggregation="maximum"):
+def region_map(reference, cells, *, aggregation="maximum", writer=None):
     regions, runs, start = [], [], 0
+    hop = gcd(160, *(round(end * reference.sample_rate) for end, scores, classification in cells))
     for end, scores, classification in cells:
         labels = tuple(RegionLabel(label, DETECTOR, score) for label, score in scores.items())
         regions.append(SpeechRegion(OpaqueId.mint(IdKind.RECORD), start, end, classification,
                                     Selection.SELECTED, "detector observation", labels))
-        runs.append({"first_frame": round(start * reference.sample_rate),
-                     "end_frame": round(end * reference.sample_rate),
+        runs.append({"first_frame": round(start * reference.sample_rate) // hop,
+                     "end_frame": round(end * reference.sample_rate) // hop,
                      "speech": struct.unpack("<f", struct.pack("<f", scores.get("speech", 0)))[0],
                      "singing": struct.unpack("<f", struct.pack("<f", scores.get("singing", 0)))[0],
                      "trusted": {"speech", "singing"} <= scores.keys() and classification is not Classification.UNKNOWN})
         start = end
-    evidence = {"schema": "phonotope-vocal-frames/1", "pass_id": "aed", "samples": reference.samples,
-                "sample_rate": reference.sample_rate,
-                "frame_grid": {"origin_samples": 0, "hop_samples": 1, "window_samples": 1, "tail": "partial"},
-                "track": {"path": "example.track", "frames": reference.samples}, "runs": runs}
+    evidence, refs = None, (reference.record,)
+    if writer is not None and aggregation == "maximum":
+        def chunks():
+            yield b"PHTRK001" + struct.pack("<I", 2)
+            for run in runs:
+                row = struct.pack("<ff", run["speech"], run["singing"])
+                for first in range(run["first_frame"], run["end_frame"], 4096):
+                    count = min(4096, run["end_frame"] - first)
+                    yield struct.pack("<QI", first, count)
+                    yield row * count
+        retained = writer.add_chunks(chunks(), extension="track", role="synthetic-vocal-track")
+        artifact = next(a for a in writer.manifest.files if a.path == retained.path)
+        evidence = {"schema": "phonotope-vocal-track/1", "pass_id": "aed", "samples": reference.samples,
+                    "sample_rate": reference.sample_rate, "reference": retained.to_dict(),
+                    "frame_grid": {"origin_samples": 0, "hop_samples": hop, "window_samples": hop, "tail": "partial"},
+                    "track": {"path": "example.track", "frames": runs[-1]["end_frame"],
+                              "bytes": artifact.bytes, "sha256": str(artifact.sha256),
+                              "columns": [{"label": label, "native_name": "example:" + label,
+                                           "kind": "sigmoid-uncalibrated"} for label in ("speech", "singing")]},
+                    "trusted_spans": [{"start": r["first_frame"] * hop, "end": r["end_frame"] * hop}
+                                      for r in runs if r["trusted"]]}
+        refs = (*refs, retained)
     return SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration, DETECTOR,
-                     (reference.record,), tuple(regions), {"score_aggregation": aggregation,
-                         "vocal_evidence": evidence if aggregation == "maximum" else None})
+                     refs, tuple(regions), {"score_aggregation": aggregation, "vocal_evidence": evidence})
 
 
 class MapSegmenter:
@@ -60,7 +79,7 @@ class MapSegmenter:
 
 def selected(audio, cells, *, policy=None, aggregation="maximum"):
     reference, writer = audio
-    detected = segment_audio(reference, writer, segmenter=MapSegmenter(region_map(reference, cells, aggregation=aggregation)))
+    detected = segment_audio(reference, writer, segmenter=MapSegmenter(region_map(reference, cells, aggregation=aggregation, writer=writer)))
     policy = policy or RegionPolicy(mode="gate")
     evidence = effective_region_policies(region_mode=policy.mode)["cohere-transcribe"]
     return segment_audio(reference, writer, segmenter=RegionSegmenter(detected, policy, evidence))
@@ -147,7 +166,7 @@ def test_incomplete_uncertain_or_mean_evidence_fails_open(audio, aggregation, ce
 
 def test_uncertain_selection_stays_selected_with_low_scores(audio):
     reference, writer = audio
-    source = region_map(reference, [low(100)])
+    source = region_map(reference, [low(100)], writer=writer)
     source = replace(source, regions=(replace(source.regions[0], selection=Selection.UNKNOWN),))
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
     result = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
@@ -156,7 +175,7 @@ def test_uncertain_selection_stays_selected_with_low_scores(audio):
 
 def test_partition_maxima_without_native_frames_cannot_establish_absence(audio):
     reference, writer = audio
-    source = region_map(reference, [low(100)])
+    source = region_map(reference, [low(100)], writer=writer)
     source = replace(source, options={"score_aggregation": "maximum"})
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
     result = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
