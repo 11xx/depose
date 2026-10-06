@@ -16,18 +16,20 @@ def replay(trace, interval, *, paced):
     available, finished, extra_wait = 0.0, 0.0, 0.0
     outcomes = {}
     max_job_wait = 0.0
+    max_pacing_fraction = 0.0
     for job in trace["jobs"]:
         now = max(job["start_seconds"], finished)
-        job_wait, refused = 0.0, False
+        job_wait, pacing_wait, refused = 0.0, 0.0, False
+        allowance = len(job["requests"]) * DEFAULTS["pacing_wait_seconds_per_chunk"]
         for index, request in enumerate(job["requests"]):
             key = (job["job"], index)
             delay = pace.delay(now, DEFAULTS["pacing_max_interval_seconds"]) if paced else 0.0
-            if refused or delay > DEFAULTS["pacing_max_interval_seconds"] or job_wait + delay > DEFAULTS["retry_job_max_wait_seconds"]:
+            if refused or delay > DEFAULTS["pacing_max_interval_seconds"] or pacing_wait + delay > allowance:
                 refused = True
                 outcomes[key] = None
                 continue
             now += delay
-            job_wait += delay
+            pacing_wait += delay
             extra_wait += delay
             pace.last_dispatch = now
             status = 200 if now + 1e-8 >= available else 429
@@ -45,7 +47,8 @@ def replay(trace, interval, *, paced):
                 job_wait += request["wait_seconds"]
             finished = now
         max_job_wait = max(max_job_wait, job_wait)
-    return {"outcomes": outcomes, "pacing_seconds": extra_wait, "max_job_wait_seconds": max_job_wait}
+        max_pacing_fraction = max(max_pacing_fraction, pacing_wait / allowance)
+    return {"outcomes": outcomes, "pacing_seconds": extra_wait, "max_job_wait_seconds": max_job_wait, "max_pacing_fraction": max_pacing_fraction}
 
 
 def test_trace_preserves_retained_statuses_and_has_no_private_identifiers():
@@ -59,8 +62,8 @@ def test_trace_preserves_retained_statuses_and_has_no_private_identifiers():
 
 
 @pytest.mark.parametrize("interval,unpaced_429,refused,avoided,pacing_seconds", [
-    (1, 32, 0, 31, 279.791), (2, 99, 0, 98, 543.531), (3, 120, 1, 119, 877.601),
-    (4, 131, 4, 126, 1068.812), (6, 157, 17, 142, 1405.528)])
+    (1, 32, 0, 31, 278.810), (2, 99, 0, 98, 541.886), (3, 120, 0, 119, 879.428),
+    (4, 131, 0, 130, 1088.996), (6, 157, 0, 156, 1525.623)])
 def test_minimum_interval_server_replay(interval, unpaced_429, refused, avoided, pacing_seconds):
     trace = json.loads(TRACE.read_text())
     baseline = replay(trace, interval, paced=False)
@@ -73,3 +76,4 @@ def test_minimum_interval_server_replay(interval, unpaced_429, refused, avoided,
     assert scheduled["pacing_seconds"] == pytest.approx(pacing_seconds, abs=.001)
     assert scheduled["max_job_wait_seconds"] <= DEFAULTS["retry_job_max_wait_seconds"]
     assert scheduled["pacing_seconds"] > 0
+    assert scheduled["max_pacing_fraction"] <= 1

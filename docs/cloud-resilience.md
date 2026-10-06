@@ -3,11 +3,11 @@
 A chunk has at most three attempts for ordinary transient failures and eight
 for an eligible 429 carrying a positive `Retry-After` within the retry wait cap.
 The default bounds are ten seconds per retry wait, thirty seconds of retry
-waiting per chunk, and sixty seconds of scheduled retry and pacing waiting
-shared across the entire job. Network processing time is
+waiting per chunk, and sixty seconds of retry waiting shared across the entire
+job. Pacing has a separate allowance of ten seconds per planned transport chunk. Network processing time is
 separate: the HTTP transport uses a 120-second timeout and a 30-second connect
 timeout. HTTP timeouts bound individual network operations, not an overall chunk or job
-deadline. The total wait limit applies to scheduled retry and pacing sleeps.
+deadline. Retry and pacing sleeps use separate allowances.
 
 ```toml
 [cloud]
@@ -18,6 +18,7 @@ retry_base_seconds = 1.0
 retry_job_max_wait_seconds = 60.0
 retry_rate_limit_max_attempts = 8
 pacing_max_interval_seconds = 10.0
+pacing_wait_seconds_per_chunk = 10.0
 rate_limit_chunk_fallback = true
 ```
 
@@ -42,6 +43,8 @@ CLI overrides use `--cloud-retry-max-attempts`,
 attempt disables retries, including the larger rate-limit budget.
 `--cloud-retry-rate-limit-max-attempts` and
 `--cloud-pacing-max-interval-seconds` override their settings.
+`--cloud-pacing-wait-seconds-per-chunk` sets the pacing allowance per planned
+transport chunk (zero to sixty seconds).
 
 HTTP 429, 500, 502, 503 and 504 are transient. A complete OpenRouter error
 response without transcript output or reported charges is eligible under a
@@ -112,9 +115,15 @@ until it fits; it is never shortened to send early. Different routes have
 independent state. Dispatch, pacing and response observation are serialized
 per route, including concurrent jobs in one process. State is not persisted
 across process restarts. Retry sleeps already elapsed satisfy the cooldown;
-pacing only schedules the remaining delay before a dispatch. These waits count
-toward the shared job allowance and have scheduled and terminal evidence,
-including cancellation and elapsed duration. No transport reservation is made
+pacing only schedules the remaining delay before a dispatch, anchored to the
+last accepted dispatch rather than a rejected request. Scheduled pacing waits
+consume `pacing_wait_seconds`, independently of the retry wait limit. Their
+job allowance is `pacing_wait_seconds_per_chunk * sum(C_r)`, where `C_r` is the
+transport chunk count of each attempted cloud route/pass plan, including
+continuation plans and upload subdivisions. Each plan allocates its allowance
+before dispatch. Pacing evidence and outcomes retain allocated chunk counts,
+allowance, spent waits and rate-limit provenance. Scheduled and terminal wait
+evidence includes cancellation and elapsed duration. No transport reservation is made
 for a refused or cancelled pacing wait.
 
 Allowed response headers include `Retry-After`, every `X-RateLimit-*`,
@@ -184,8 +193,11 @@ region policy, preserving the pass's selected audio; it never crosses to local.
 Only a complete 429 classified `documented-unbilled` permits continuation.
 Exhaustion includes attempt and wait bounds and an over-cap `Retry-After`.
 A paced retry refused before dispatch preserves eligibility from the immediately
-preceding safe 429. A pacing refusal after a successful response does not
-establish rate-limit continuation eligibility.
+preceding safe 429. A pacing refusal after a successful response can continue when the route's
+interval was learned from a complete, documented-unbilled 429. This provenance
+is retained across successful requests and jobs in the process. Pacing refusals
+learned only from successful-response capacity headers do not permit rate-limit
+continuation.
 Reported charges, output-bearing errors, unverified bodies, ambiguous delivery,
 cancellation and other HTTP failures stop with a partial transcript. A
 continuation that fails on another eligible 429 may advance again; other failures
@@ -219,18 +231,22 @@ For each attempted route/pass `r` with `C_r` transport chunks, let
 `A = max(retry_max_attempts, retry_rate_limit_max_attempts)` (or one when
 ordinary retries are disabled). The per-chunk retry-wait bound is
 `W = min(retry_max_wait_seconds, (A - 1) * retry_wait_cap_seconds)`.
-Each dispatch may additionally schedule at most `pacing_max_interval_seconds`.
-Without the shared job allowance, waits are bounded by
-`sum(C_r * (W + A * pacing_max_interval_seconds))`.
+Retry waiting across every cloud route, chunk and pass is bounded by
+`min(retry_job_max_wait_seconds, sum(C_r * W))`. A retry wait that cannot fit
+ends retries with `job-wait-limit`.
 
-The shared job limit bounds all scheduled cloud waiting to
-`retry_job_max_wait_seconds`, spanning chunks, fallback routes and additional
-passes. A wait that cannot fit refuses the retry or paced dispatch with
-`job-wait-limit`. An independent route without a pending cooldown can still
-execute. Zero excludes positive waits. Scheduled waits reserve their duration
-before sleeping; cancellation retains the wait reservation and records elapsed
-time. Network processing, lock contention, local work and operating-system
-scheduling overhead are outside this wait budget.
+Each dispatch may additionally schedule at most `pacing_max_interval_seconds`.
+The total pacing allowance is `pacing_wait_seconds_per_chunk * sum(C_r)`.
+A pacing wait that cannot fit is refused with `pacing-total-wait-limit`; one
+above the individual cap is refused with `pacing-wait-exceeds-cap`. With the
+defaults, sixty transport chunks have a separate 600-second pacing allowance
+and a sixty-second retry allowance. Zero excludes positive waits from the
+corresponding allowance. An independent route without a pending cooldown can
+still execute. Scheduled waits reserve their duration before sleeping;
+cancellation retains that wait reservation and records elapsed time. Network
+processing, lock contention, local work and operating-system scheduling
+overhead are outside these allowances. CLI usage reports split pacing and
+retry waiting and retain the pacing allowance.
 
 ## Modeled timing replay
 
@@ -248,16 +264,18 @@ traffic, provider switching or changing capacity. Both comparisons keep the
 same request slots, retained transport durations and original retry sleeps,
 even after a modeled success. The pacing comparison runs the production learner,
 shares route state across passes, and enforces the default ten-second pacing
-cap and sixty-second job wait allowance. Unaffordable waits stop the pass;
-remaining slots are counted as undispatched.
+cap and separate sixty-second retry allowance. Its modeled pacing plan has
+one chunk per retained request slot and allocates ten seconds for each slot;
+this isolates scheduling without simulating chunk completion. Unaffordable
+waits stop the pass and remaining slots are counted as undispatched.
 
 | Modeled interval | Unpaced 429s | Paced 429s | Denied slots admitted with pacing | Undispatched slots | Added pacing seconds |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 second | 32 | 1 | 31 | 0 | 279.791 |
-| 2 seconds | 99 | 1 | 98 | 0 | 543.531 |
-| 3 seconds | 120 | 1 | 119 | 1 | 877.601 |
-| 4 seconds | 131 | 1 | 126 | 4 | 1068.812 |
-| 6 seconds | 157 | 1 | 142 | 17 | 1405.528 |
+| 1 second | 32 | 1 | 31 | 0 | 278.810 |
+| 2 seconds | 99 | 1 | 98 | 0 | 541.886 |
+| 3 seconds | 120 | 1 | 119 | 0 | 879.428 |
+| 4 seconds | 131 | 1 | 130 | 0 | 1088.996 |
+| 6 seconds | 157 | 1 | 156 | 0 | 1525.623 |
 
 All counts in this table are simulated. Admitted slots count only a baseline
 modeled 429 that becomes a dispatched modeled success, excluding undispatched

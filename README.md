@@ -72,6 +72,7 @@ retry_base_seconds = 1.0
 retry_job_max_wait_seconds = 60.0
 retry_rate_limit_max_attempts = 8
 pacing_max_interval_seconds = 10.0
+pacing_wait_seconds_per_chunk = 10.0
 rate_limit_chunk_fallback = true
 [local]
 gpu_memory_margin_mb = 512

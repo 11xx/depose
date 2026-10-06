@@ -10,7 +10,7 @@ from pathlib import Path
 DEFAULTS = {"prefer": "local", "fallback": True, "max_cost_usd": 0.20, "gpu_memory_margin_mb": 512}
 SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd", "retry_max_attempts", "retry_max_wait_seconds",
                       "retry_wait_cap_seconds", "retry_base_seconds", "retry_job_max_wait_seconds",
-                      "retry_rate_limit_max_attempts", "pacing_max_interval_seconds", "rate_limit_chunk_fallback"),
+                      "retry_rate_limit_max_attempts", "pacing_max_interval_seconds", "pacing_wait_seconds_per_chunk", "rate_limit_chunk_fallback"),
             "local": ("gpu_memory_margin_mb",)}
 
 
@@ -29,7 +29,7 @@ def validate(key, value):
            for name in ("retry_rate_limit_max_attempts",)},
         "retry_max_attempts": lambda: type(value) is int and 1 <= value <= 10,
         **{name: lambda: type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 60
-           for name in ("retry_max_wait_seconds", "retry_wait_cap_seconds", "retry_base_seconds", "pacing_max_interval_seconds")},
+           for name in ("retry_max_wait_seconds", "retry_wait_cap_seconds", "retry_base_seconds", "pacing_max_interval_seconds", "pacing_wait_seconds_per_chunk")},
         "gpu_memory_margin_mb": lambda: type(value) is int and value >= 0,
     }[key]()
     if not valid:
@@ -124,6 +124,7 @@ def add_retry_arguments(parser):
     continuation.add_argument("--no-cloud-rate-limit-chunk-fallback", dest="cloud_rate_limit_chunk_fallback", action="store_false",
                               help="Preserve a partial transcript when its cloud route exhausts a safe 429")
     parser.add_argument("--cloud-retry-rate-limit-max-attempts", type=int, help="Maximum attempts for 429 with a short positive Retry-After (1–20)")
+    parser.add_argument("--cloud-pacing-wait-seconds-per-chunk", type=float, help="Total pacing allowance per planned transport chunk (0–60 seconds)")
     parser.add_argument("--cloud-pacing-max-interval-seconds", type=float, help="Maximum learned route spacing and individual pacing wait; zero disables pacing")
     parser.add_argument("--cloud-retry-job-max-wait-seconds", type=float, help="Maximum total retry wait across all cloud routes and chunks")
     parser.add_argument("--cloud-retry-max-attempts", type=int, help="Maximum attempts per chunk (1–10)")

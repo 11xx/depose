@@ -220,7 +220,7 @@ def test_pacing_cancellation_preserves_output_without_reserving_undispatched_chu
 
 
 @pytest.mark.parametrize("after_429", [True, False])
-def test_paced_retry_refusal_retains_rate_limit_continuation_eligibility(context, monkeypatch, after_429):
+def test_pacing_refusal_after_success_retains_safe_rate_limit_eligibility(context, monkeypatch, after_429):
     request, policy, store = context
     models = two_clouds(monkeypatch)
     clock, calls = [0.0], []
@@ -232,13 +232,13 @@ def test_paced_retry_refusal_retains_rate_limit_continuation_eligibility(context
         model = json.loads(payload.body)["model"]
         calls.append(model)
         clock[0] += 1
-        if model == models[0] and len(calls) > 1:
+        if model == models[0] and len(calls) == 2:
             return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "2"})
         headers = {} if after_429 else {"x-ratelimit-reset-requests": "4s", "x-ratelimit-limit-requests": "1"}
         return HTTPResponse(200, b'{"text":"Example","cost":0.001}', headers=headers)
-    request = replace(request, prefer="cloud", fallback=False, cloud_retry={"retry_job_max_wait_seconds": 2})
+    request = replace(request, prefer="cloud", fallback=False, cloud_retry={"pacing_wait_seconds_per_chunk": 0})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is (Processing.SUCCEEDED if after_429 else Processing.FAILED), result.to_dict()
-    assert calls == ([models[0]] * 2 + [models[1]] * 2 if after_429 else [models[0]])
+    assert calls == ([models[0]] * 3 + [models[1]] if after_429 else [models[0]])
     assert len(result.data["fallbacks"]) == (1 if after_429 else 0)
     assert verify_bundle(Path(request.bundle_dir)) == ()

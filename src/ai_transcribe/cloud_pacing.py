@@ -32,6 +32,7 @@ class RoutePace:
     last_dispatch: float | None = None
     last_accepted_dispatch: float | None = None
     interval_basis: dict = field(default_factory=dict)
+    rate_limit_eligible: bool = False
     cooldown_until: float = 0.0
     headers: dict = field(default_factory=dict)
     lock: threading.RLock = field(default_factory=threading.RLock)
@@ -39,7 +40,7 @@ class RoutePace:
     def delay(self, now, cap):
         if cap == 0:
             return 0.0
-        spacing = self.last_dispatch + min(self.interval, cap) if self.last_dispatch is not None else 0.0
+        spacing = self.last_accepted_dispatch + min(self.interval, cap) if self.last_accepted_dispatch is not None else 0.0
         return max(0.0, max(spacing, self.cooldown_until) - now)
 
     def observe(self, status, headers, options, *, monotonic, wall):

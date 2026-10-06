@@ -19,7 +19,7 @@ def test_route_pacing_learns_spacing_and_preserves_long_cooldown():
     pace = RoutePace(last_dispatch=0)
     pace.observe(429, {"retry-after": "4"}, DEFAULTS, monotonic=1, wall=0)
     assert pace.interval == 4 and pace.delay(2, 10) == 3
-    pace.last_dispatch = 5
+    pace.last_dispatch = pace.last_accepted_dispatch = 5
     assert pace.delay(6, 10) == 3
     pace.observe(429, {"retry-after": "600"}, DEFAULTS, monotonic=6, wall=0)
     assert pace.interval == 10 and pace.delay(7, 10) == 599
@@ -92,17 +92,17 @@ def test_pacing_survives_between_jobs_in_one_process(context, mocked_wait):
     assert mocked_wait == [2, 2]
 
 
-def test_pacing_refuses_dispatch_when_job_wait_is_exhausted(context, mocked_wait):
+def test_pacing_refuses_dispatch_when_its_own_allowance_is_exhausted(context, mocked_wait):
     request, policy, store = context
     calls = []
     def transport(payload):
         calls.append(payload)
         return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"}) if len(calls) == 1 else HTTPResponse(200, b'{"text":"Example"}')
-    request = cloud(request, cloud_retry={"retry_job_max_wait_seconds": 1})
+    request = cloud(request, cloud_retry={"retry_job_max_wait_seconds": 1, "pacing_wait_seconds_per_chunk": 0})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
     assert result.status.processing is Processing.FAILED and len(calls) == 2
     blocked = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request" and r.data.get("pacing_refusal"))
-    assert blocked["pacing_refusal"] == "job-wait-limit" and blocked["dispatched_at_utc"] is None
+    assert blocked["pacing_refusal"] == "pacing-total-wait-limit" and blocked["dispatched_at_utc"] is None
 
 
 def test_larger_rate_limit_budget_recovers_fourth_attempt(context, mocked_wait):
@@ -124,7 +124,7 @@ def test_retry_after_learns_full_spacing_from_latest_accepted_dispatch():
     assert pace.interval == 4.5
     assert pace.interval_basis == {"reason": "retry-after-from-accepted-dispatch", "retry_after_seconds": 3,
                                    "accepted_to_response_seconds": 1.5}
-    assert pace.delay(2, 10) == 3.5
+    assert pace.delay(2, 10) == 2.5
     pace.observe(429, {"retry-after": "4"}, DEFAULTS, monotonic=9, wall=0)
     assert pace.interval == 10
 
@@ -150,3 +150,36 @@ def test_long_retry_after_keeps_bounded_spacing_and_full_cooldown():
     pace.observe(429, {"retry-after": "3601"}, DEFAULTS, monotonic=1, wall=0)
     assert pace.interval == 10 and pace.delay(2, 10) == 3600
     assert pace.headers == {"retry-after": "3601"}
+
+
+@pytest.mark.parametrize("server_interval", [2, 3, 4])
+def test_sixty_chunks_complete_with_separate_scaling_pacing_allowance(context, monkeypatch, server_interval):
+    import math
+    request, policy, store = context
+    clock, available, statuses, waits = [0.0], [0.0], [], []
+    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
+    def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", sleep)
+    def transport(payload):
+        dispatched = clock[0]
+        status = 200 if dispatched + 1e-8 >= available[0] else 429
+        headers = {} if status == 200 else {"retry-after": str(math.ceil(available[0] - dispatched))}
+        if status == 200:
+            available[0] = dispatched + server_interval
+        statuses.append(status)
+        clock[0] += 1.5
+        return HTTPResponse(status, b'{"text":"Example","cost":0.0001}' if status == 200 else b'{"error":{}}', headers=headers)
+    request = cloud(replace(request, region_seconds=2))
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=120), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert statuses.count(200) == 60 and statuses.count(429) == 1
+    retained = records(Path(request.bundle_dir))
+    outcome = next(r.data for r in retained if r.kind == "provider-outcome")
+    assert outcome["pacing_chunks"] == 60 and outcome["pacing_allowance_seconds"] == 600
+    assert 60 < outcome["pacing_wait_seconds"] <= 600
+    assert outcome["retry_wait_seconds"] <= DEFAULTS["retry_job_max_wait_seconds"]
+    assert sum(waits) == pytest.approx(outcome["pacing_wait_seconds"] + outcome["retry_wait_seconds"])
+    assert not any(r.data.get("pacing_refusal") for r in retained if r.kind == "cloud-request")
+    assert verify_bundle(Path(request.bundle_dir)) == ()

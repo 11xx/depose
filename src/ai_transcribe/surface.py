@@ -687,6 +687,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
          "estimated_cost_usd": float(cloud_budget.committed_usd),
          "reserved_unconfirmed_cost_usd": float(cloud_budget.unconfirmed_usd),
          "retry_wait_seconds": cloud_budget.retry_wait_seconds,
+         "pacing_wait_seconds": cloud_budget.pacing_wait_seconds,
+         "pacing_chunks": cloud_budget.pacing_chunks,
+         "pacing_allowance_seconds": cloud_budget.pacing_chunks * policy.cloud_retry["pacing_wait_seconds_per_chunk"],
          "actual_cost_usd": cloud_budget.actual_cost_usd if cloud_budget.reported_costs else 0.0}, tuple(fallbacks)))
     write_summary(writer, acquired=acquired, acquisition_ref=acquisition_ref, prepared=prepared,
                   segmentation=segmentation, planned=planned, projection=projection, projection_ref=projection_ref,

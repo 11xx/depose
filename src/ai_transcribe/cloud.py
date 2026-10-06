@@ -224,12 +224,16 @@ class CloudEngine:
         pace = PACER.route(route.id)
         with pace.lock:
             delay = pace.delay(time.monotonic(), options["pacing_max_interval_seconds"])
+            allowance = context.budget.pacing_chunks * options["pacing_wait_seconds_per_chunk"]
             request_data["pacing"] = {"interval_seconds": min(pace.interval, options["pacing_max_interval_seconds"]),
-                                      "learned_headers": pace.headers, "basis": pace.interval_basis, "wait_seconds": delay}
+                                      "learned_headers": pace.headers, "basis": pace.interval_basis, "wait_seconds": delay,
+                                      "rate_limit_eligible": pace.rate_limit_eligible,
+                                      "planned_chunks": context.budget.pacing_chunks, "allowance_seconds": allowance,
+                                      "cumulative_wait_seconds": context.budget.pacing_wait_seconds}
             if delay > options["pacing_max_interval_seconds"]:
                 raise TransportUnavailable("pacing-wait-exceeds-cap")
-            if context.budget.retry_wait_seconds + delay > options.get("retry_job_max_wait_seconds", 60.0):
-                raise TransportUnavailable("job-wait-limit")
+            if context.budget.pacing_wait_seconds + delay > allowance:
+                raise TransportUnavailable("pacing-total-wait-limit")
             if delay > 0:
                 data = {"route": route.id, "interval": request_data["interval"],
                         "attempt_number": request_data["attempt_number"], "wait_seconds": delay,
@@ -237,7 +241,7 @@ class CloudEngine:
                 scheduled = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-pacing-wait",
                     PRODUCER, options, Status(Processing.NOT_RUN), (), data))
                 refs.append(scheduled)
-                context.budget.retry_wait_seconds += delay
+                context.budget.pacing_wait_seconds += delay
                 started = time.monotonic()
                 state = Processing.SUCCEEDED
                 try:
@@ -276,6 +280,7 @@ class CloudEngine:
         from .stage_tools import json_object
 
         planned, adaptations = transport_plan(route, context)
+        context.budget.pacing_chunks += len(planned.plan.chunks)
         rows = [{"record": "audio", "sample_rate": planned.plan.sample_rate}]
         refs = [context.route_ref, context.price_ref, planned.record]
         requests = []
@@ -333,7 +338,7 @@ class CloudEngine:
                     request_data["response_headers"] = _response_headers(response.headers)
                 except TransportUnavailable as exc:
                     sent = False
-                    if str(exc) in ("pacing-wait-exceeds-cap", "job-wait-limit"):
+                    if str(exc) in ("pacing-wait-exceeds-cap", "pacing-total-wait-limit"):
                         request_data.update(billing="not-dispatched", pacing_refusal=str(exc))
                         return refuse(Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud pacing wait cannot fit",
                             arguments={"route": route.id, "reason": str(exc)}))
@@ -375,6 +380,11 @@ class CloudEngine:
                 if not 200 <= response.status < 300:
                     treatment = billing(replace(response, truncated=truncated), raw, route.backend)
                     request_data["billing"] = treatment
+                    if response.status == 429 and treatment == "documented-unbilled":
+                        pace = PACER.route(route.id)
+                        with pace.lock:
+                            if pace.interval > 0:
+                                pace.rate_limit_eligible = True
                     retryable = response.status in TRANSIENT and treatment == "documented-unbilled"
                     if route.backend == "openrouter":
                         request_data["timing"] = observation(candidate, raw or {}, reason=f"http-{response.status}").to_dict()
@@ -523,6 +533,9 @@ class CloudEngine:
                 "committed_cost_usd": float(context.budget.committed_usd),
                 "reserved_unconfirmed_cost_usd": float(context.budget.unconfirmed_usd),
                 "retry_wait_seconds": context.budget.retry_wait_seconds,
+                "pacing_wait_seconds": context.budget.pacing_wait_seconds,
+                "pacing_chunks": context.budget.pacing_chunks,
+                "pacing_allowance_seconds": context.budget.pacing_chunks * context.policy.cloud_retry["pacing_wait_seconds_per_chunk"],
                 "started_at": started_at, "finished_at": time.time(),
                 "problem": unavailable.to_dict() if unavailable else None,
                 "requested_model": route.model, "reported_models": [r.get("reported_model") for r in requests],
@@ -569,9 +582,10 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
         requests = inference_data(current).get("requests", ())
         last = requests[-1] if requests else {}
         dispatched = requests[-2] if last.get("pacing_refusal") and len(requests) > 1 else last
+        eligible_pacing = last.get("pacing_refusal") and last.get("pacing", {}).get("rate_limit_eligible", False)
+        eligible_dispatch = dispatched.get("http_status") == 429 and dispatched.get("billing") == "documented-unbilled"
         return (current.status in (Processing.FAILED, Processing.UNAVAILABLE)
-                and dispatched.get("http_status") == 429 and dispatched.get("billing") == "documented-unbilled"
-                and not last.get("retry_scheduled"))
+                and (eligible_dispatch or eligible_pacing) and not last.get("retry_scheduled"))
 
     def completed(current):
         return {r["chunk"]["id"] for r in current.rows if r["record"] == "chunk-end" and r["status"] == "complete"}
@@ -641,5 +655,8 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
          "committed_cost_usd": float(context.budget.committed_usd),
          "reserved_unconfirmed_cost_usd": float(context.budget.unconfirmed_usd),
          "retry_wait_seconds": context.budget.retry_wait_seconds,
+                "pacing_wait_seconds": context.budget.pacing_wait_seconds,
+                "pacing_chunks": context.budget.pacing_chunks,
+                "pacing_allowance_seconds": context.budget.pacing_chunks * context.policy.cloud_retry["pacing_wait_seconds_per_chunk"],
          "problems": [p.to_dict() for p in problems]}))
     return EngineResult(PlannedAudio(plan, plan_ref), evidence, rows, state, problems=problems, chunk_routes=chunk_routes)
