@@ -287,6 +287,49 @@ def test_aligned_window_without_owned_utterances_has_missing_output_boundary():
     assert merged.header.options["chunk_text_overlap"]["boundaries"][0]["reason"] == "missing-incomplete-or-timed-output"
 
 
+@pytest.mark.parametrize("empty_side", [0, 1])
+@pytest.mark.parametrize("status", ["complete", "partial", None])
+@pytest.mark.parametrize("empty_segment", [False, True])
+def test_empty_output_boundary_distinguishes_completion(empty_side, status, empty_segment):
+    plan, speech_map = fixture()
+    rows = []
+    for index, chunk in enumerate(plan.chunks):
+        if index == empty_side:
+            if status is not None:
+                rows.extend([start(chunk), *([segment(chunk, "", start=None, end=None)] if empty_segment else []), end(chunk, status)])
+        else:
+            rows.extend([start(chunk), segment(chunk, "Example text", start=None, end=None), end(chunk)])
+    result = projection(plan, speech_map, rows)
+    boundary, = result.header.options["chunk_text_overlap"]["boundaries"]
+    assert not boundary["merged"]
+    assert boundary["reason"] == ("empty-output" if status == "complete" else "missing-incomplete-or-timed-output")
+    if not empty_segment:
+        assert [u.text for u in result.utterances] == ["Example text"]
+    if status == "complete" and not empty_segment:
+        assert result.empty_windows == (plan.chunks[empty_side].id,)
+        assert any(c.state is CoverageState.TRANSCRIBED_EMPTY for c in result.coverage)
+
+
+@pytest.mark.parametrize("aligned_empty", [False, True])
+def test_timing_merge_preserves_empty_completed_window_reason(aligned_empty):
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture([Classification.UNCLASSIFIED] * 3)
+    a, b, c = plan.chunks
+    rows = [start(a), end(a), start(b), segment(b, "Example text", start=None, end=None), end(b),
+            start(c), segment(c, "Timed example", start=None, end=None), end(c)]
+    source = projection(plan, speech_map, rows)
+    raw = projection(plan, speech_map, rows, text_ownership=False)
+    candidate = projection(plan, speech_map, [*rows[:5], start(c), segment(c, "Timed example",
+        words=[{"word": "Timed", "start": 1.1, "end": 1.2}, {"word": "example", "start": 1.3, "end": 1.4}],
+        timing_origin="aligned"), end(c)], text_ownership=False)
+    merged = merge_timing(source, candidate, raw_source=raw, plan=plan,
+                          aligned_windows=(a.id, c.id) if aligned_empty else (c.id,))
+    reasons = [b["reason"] for b in merged.header.options["chunk_text_overlap"]["boundaries"]]
+    assert reasons == ["missing-incomplete-or-timed-output" if aligned_empty else "empty-output", "missing-incomplete-or-timed-output"]
+    assert [u.text for u in merged.utterances] == ["Example text", "Timed example"]
+
+
 def test_legacy_projection_can_replay_without_text_ownership():
     plan, speech_map = fixture()
     a, b = plan.chunks

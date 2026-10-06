@@ -41,6 +41,7 @@ class Projection:
     flags: tuple[ReviewFlag, ...]
     completed_windows: tuple[str, ...] = ()
     repeated_windows: tuple[str, ...] = ()
+    empty_windows: tuple[str, ...] = ()
 
     @property
     def records(self):
@@ -147,7 +148,8 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
              for u in utterances}
     boundaries = source.header.options.get("chunk_text_overlap")
     if raw_source is not None and plan is not None:
-        utterances, units, boundaries = _owned_text(utterances, units, plan, raw_source.completed_windows, language)
+        utterances, units, boundaries = _owned_text(utterances, units, plan, raw_source.completed_windows, language,
+                                                   empty_windows=set(raw_source.empty_windows) - windows)
     ids = {u.id for u in utterances}
     coverage_ids = {c.id for c in source.coverage}
     prior_flags, flags = flags, []
@@ -224,12 +226,12 @@ def _text_reviews(utterances, units, policy, repeated_windows=()):
     return flags
 
 
-def _owned_text(utterances, units, plan, completed, language):
+def _owned_text(utterances, units, plan, completed, language, *, empty_windows=()):
     by_chunk = {chunk.id: [] for chunk in plan.chunks}
     for utterance in utterances:
         by_chunk[units[str(utterance.id)]["window"]].append(utterance)
     texts = {identifier: " ".join(u.text for u in items)
-             if items and identifier in completed
+             if (items or identifier in empty_windows) and identifier in completed
              and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in items)
              else None for identifier, items in by_chunk.items()}
     cuts, boundaries = own_chunk_text(plan.chunks, texts, language=language)
@@ -378,9 +380,12 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             flag(utterance, "no-speech-low-logprob: both configured thresholds exceeded")
     language = language or next((r.get("language") for r in rows if r.get("language")), None)
     completed = tuple(identifier for identifier, outcome in ends.items() if outcome["status"] == "complete")
+    segment_windows = {row["chunk"]["id"] for row in rows if row["record"] == "segment"}
+    empty_windows = tuple(identifier for identifier in completed if identifier not in segment_windows)
     ownership = None
     if text_ownership:
-        utterances, source_units, ownership = _owned_text(utterances, source_units, plan, completed, language)
+        utterances, source_units, ownership = _owned_text(utterances, source_units, plan, completed, language,
+                                                        empty_windows=empty_windows)
         by_chunk = {key: [] for key in chunks}
         for utterance in utterances:
             by_chunk[source_units[str(utterance.id)]["window"]].append(utterance)
@@ -463,4 +468,5 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                                **({"chunk_text_overlap": ownership} if ownership is not None else {}),
                                "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock",
                                "source_units": source_units})
-    return Projection(header, tuple(utterances), tuple(coverage), tuple(flags), completed, tuple(sorted(repeated_windows)))
+    return Projection(header, tuple(utterances), tuple(coverage), tuple(flags), completed,
+                      tuple(sorted(repeated_windows)), empty_windows)

@@ -118,3 +118,12 @@ def test_shifted_repetition_and_recurring_motifs_keep_both_copies(left, right):
     cuts, (decision,) = own_chunk_text(chunks(), {"a": left, "b": right})
     assert not cuts
     assert decision["reason"] == "repetitive-context"
+
+
+@pytest.mark.parametrize("empty", ["", " \t"])
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_empty_completed_text_has_its_own_boundary_reason(empty, side):
+    texts = {"a": "An example telling you what it thinks", "b": "telling you what it thinks next example", side: empty}
+    cuts, (decision,) = own_chunk_text(chunks(), texts)
+    assert not cuts and not decision["merged"]
+    assert decision["reason"] == "empty-output"

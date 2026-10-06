@@ -334,6 +334,11 @@ across repeated content phrases; function-word motifs do not trigger them.
 Weak matches, gaps, absent context, incomplete output and timed output retain
 both copies.
 
+A shared boundary between completed chunk-only outputs records `empty-output`
+when either chunk has no segments or empty text. Missing, incomplete or timed
+output records `missing-incomplete-or-timed-output`, including timed words
+outside the owned core.
+
 The left chunk keeps its spelling and punctuation. The right projection omits
 everything through the shared run, including up to three preceding unmatched
 units. Raw responses remain intact. The projection header's `chunk_text_overlap`
