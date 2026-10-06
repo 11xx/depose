@@ -83,6 +83,7 @@ class RoutePace:
             if min(cap, interval) >= self.interval:
                 self.interval = min(cap, interval)
                 self.interval_basis = basis
+                self.rate_limit_eligible = False
                 self.headers = dict(headers)
             self.cooldown_until = max(self.cooldown_until, monotonic + cooldown)
 

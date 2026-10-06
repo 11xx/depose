@@ -38,6 +38,18 @@ def test_request_limit_headers_and_exhausted_capacity(suffix):
     assert pace.interval == 8 and pace.delay(2, 10) == 7
 
 
+@pytest.mark.parametrize("reset,expected_eligible", [(None, True), ("1s", True), ("4s", False), ("30s", False)])
+def test_rate_limit_eligibility_follows_the_retained_interval_basis(reset, expected_eligible):
+    pace = RoutePace(last_dispatch=0)
+    pace.observe(429, {"retry-after": "4"}, DEFAULTS, monotonic=1, wall=0)
+    pace.rate_limit_eligible = True
+    headers = {} if reset is None else {"x-ratelimit-reset-requests": reset, "x-ratelimit-remaining-requests": "0"}
+    pace.observe(200, headers, DEFAULTS, monotonic=5, wall=0)
+    assert pace.rate_limit_eligible is expected_eligible
+    assert pace.interval_basis["reason"] == ("retry-after" if expected_eligible else "request-reset-capacity")
+    assert pace.headers == ({"retry-after": "4"} if expected_eligible else headers)
+
+
 @pytest.mark.parametrize("headers", [{}, {"retry-after": "bad"}, {"x-ratelimit-reset": "bad", "x-ratelimit-limit": "1"},
     {"x-ratelimit-reset-tokens": "8s", "x-ratelimit-limit-tokens": "1"},
     {"x-ratelimit-reset": "8s", "x-ratelimit-limit": "nan"}])

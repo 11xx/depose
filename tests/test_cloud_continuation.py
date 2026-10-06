@@ -244,6 +244,38 @@ def test_pacing_refusal_after_success_retains_safe_rate_limit_eligibility(contex
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
+@pytest.mark.parametrize("reset,refusal", [("4s", "pacing-total-wait-limit"), ("30s", "pacing-wait-exceeds-cap")])
+def test_success_capacity_basis_replaces_rate_limit_continuation_eligibility(context, monkeypatch, reset, refusal):
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    clock, calls = [0.0], []
+    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
+    def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", sleep)
+    headers = {"x-ratelimit-reset-requests": reset, "x-ratelimit-remaining-requests": "0"}
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        clock[0] += 1
+        if len(calls) == 2:
+            return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "2"})
+        return HTTPResponse(200, b'{"text":"Example","cost":0.001}', headers=headers if len(calls) == 3 else {})
+    request = replace(request, prefer="cloud", fallback=False, cloud_retry={"pacing_wait_seconds_per_chunk": 0})
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is Processing.FAILED, result.to_dict()
+    assert calls == [models[0]] * 3 and not result.data["fallbacks"]
+    assert result.counts["utterances"] == 2
+    retained = records(Path(request.bundle_dir))
+    blocked = next(r.data for r in retained if r.kind == "cloud-request" and r.data.get("pacing_refusal"))
+    assert blocked["pacing_refusal"] == refusal and blocked["dispatched_at_utc"] is None
+    assert blocked["pacing"]["basis"] == {"reason": "request-reset-capacity", "reset_seconds": float(reset[:-1]), "capacity": 0}
+    assert blocked["pacing"]["learned_headers"] == headers
+    assert blocked["pacing"]["rate_limit_eligible"] is False
+    assert not any(r.kind == "cloud-continuation" for r in retained)
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
 @pytest.mark.parametrize("same_backend", [True, False])
 def test_mixed_pass_summary_and_usage_preserve_all_supplier_identities(context, monkeypatch, tmp_path, same_backend):
     from ai_transcribe import catalog

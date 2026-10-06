@@ -202,7 +202,10 @@ Exhaustion includes attempt and wait bounds and an over-cap `Retry-After`.
 A paced retry refused before dispatch preserves eligibility from the immediately
 preceding safe 429. A pacing refusal after a successful response can continue when the route's
 interval was learned from a complete, documented-unbilled 429. This provenance
-is retained across successful requests and jobs in the process. Pacing refusals
+is retained across successful requests and jobs in the process while the learned
+basis remains in effect. Replacing that basis clears its continuation eligibility;
+a complete, documented-unbilled 429 can establish eligibility for the replacement.
+Pacing refusals
 learned only from successful-response capacity headers do not permit rate-limit
 continuation.
 Reported charges, output-bearing errors, unverified bodies, ambiguous delivery,
