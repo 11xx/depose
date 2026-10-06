@@ -324,7 +324,10 @@ uses the [source resolver](evidence-storage.md#source-custody), reproduces
 prepared audio with the recorded recipe and composes the recorded source offset.
 `enrich --source-path /srv/media/recording.webm` supplies a candidate; Python
 callers pass `source_path` to `enrich`. The enrichment request freezes that path
-and its custody configuration. PCM digest, sample count, sample rate and source clock
+and its custody configuration. The request digest binds those locations and
+settings because they authorize the exact source-discovery execution of a queued
+job; changing them requires a distinct request, even when the source bytes match.
+PCM digest, sample count, sample rate and source clock
 must equal the original preparation before a pass runs. Clock equality alone
 cannot authorize different samples. A mismatch is a typed refusal with no
 inference. Qwen3 alignment admits inputs of at most 300 seconds, measured from

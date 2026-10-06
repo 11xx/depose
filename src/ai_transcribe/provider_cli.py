@@ -86,8 +86,8 @@ def main(argv):
     execution.add_argument("--diarize", action="store_true")
     execution.add_argument("--chunk-seconds", type=float, default=60)
     execution.add_argument("--keep-temp-media", action="store_true")
-    execution.add_argument("--keep-source", action="store_true", default=None)
-    execution.add_argument("--no-keep-source", dest="keep_source", action="store_false")
+    from .custody import add_keep_arguments
+    add_keep_arguments(execution)
     execution.add_argument("--cookies-from-browser")
     execution.add_argument("--operation-key")
     execution.add_argument("--json", action="store_true")
@@ -132,7 +132,8 @@ def main(argv):
                 also=tuple(args.also), sort=args.sort, use_case=args.use_case,
                 timing="any" if args.timestamps == "chunk" else args.timestamps, languages=tuple(args.language),
                 prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize,
-                region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media, retain_source=True if args.keep_temp_media else args.keep_source,
+                region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media, retain_source=args.keep_source,
+                keep_source_in_hold=args.keep_source_in_hold,
                 cookies_from_browser=args.cookies_from_browser, **region_arguments(args)),
                 operation_key=args.operation_key)
     except ProviderFailure as exc:

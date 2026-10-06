@@ -265,7 +265,8 @@ Each operation returns `ai-transcribe-provider/1`. A request accepts `source`,
 Requests also accept `backend` (`auto`, `local`, `openai`, `openrouter`),
 `also` (explicit catalog routes), `sort` (`preset` or `speed`), `use_case`,
 `timing` (`any`, `segment`, `word`), `languages`, `prompt`, `keywords`,
-`diarization`, `region_seconds` (60), `retain_pcm` (false), `retain_source` (default from `[custody]`, otherwise false), and
+`diarization`, `region_seconds` (60), `retain_pcm` (false), `retain_source` (keep policy, default from `[custody]`, otherwise false),
+`keep_source_in_hold` (false), `custody` (frozen hold settings), and
 `cookies_from_browser`. Presets filter candidates by the requested capabilities;
 explicit models and extra routes refuse unsupported flags with `invalid-request`
 before submission. Language, prompt and keyword values reach the engine request.
@@ -309,10 +310,14 @@ full-duration map and chunk plan, resolves routes, runs the selected engine,
 projects its output, writes a summary, and publishes the manifest last.
 Disposable media and stage scratch files are removed after publication or failure.
 `retain_pcm=True` keeps the reference PCM as an inventoried evidence artifact.
-`retain_source=True` retains acquired media and prepared Opus. The effective
-boolean is frozen in the job request and acquisition/preparation records.
-A historical submitted snapshot with an omitted `retain_source` field keeps
-its false default; operator settings apply to unsubmitted requests.
+`retain_source=True` requests source keeping through the configured hold, with
+bundle retention as fallback, and preserves derived prepared Opus.
+`keep_source_in_hold=True` requires an available hold and forbids local source
+fallback. The job request freezes the keep policy and custody settings;
+`source-custody` records the selected disposition and verified receipt or local
+retention. A historical submitted snapshot with an omitted `retain_source`
+field cites the acquired source and retains prepared Opus; operator settings
+apply to unsubmitted requests. See [source custody](evidence-storage.md#source-custody).
 The bundle keeps supplied or downloaded info JSON when available, native worker
 JSONL and logs, worker requests, model/runtime identity snapshots, catalog and
 price evidence, map, plans and projections. Acquisition records source SHA-256,

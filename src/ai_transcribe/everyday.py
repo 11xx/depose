@@ -50,7 +50,8 @@ def _request(args, source, info, bundle):
         use_case=args.for_use_case, timing="any" if args.timestamps == "chunk" else args.timestamps,
         languages=tuple(args.language), prompt=args.prompt, keywords=tuple(args.keyword),
         diarization=args.diarize, region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,
-        retain_source=True if args.keep_temp_media else args.keep_source,
+        retain_source=args.keep_source,
+        keep_source_in_hold=args.keep_source_in_hold,
         cookies_from_browser=args.cookies_from_browser, **region_arguments(args)))
 
 
@@ -359,6 +360,8 @@ def render(bundle, directory):
 def _cost(records, *, reused, bundle=None):
     report = _route_report(records)
     outcome = _cost_outcome(records)
+    from .custody import report_custody
+    report_custody(records)
     print("Routes tried: " + (" -> ".join(report["routes_tried"]) or "none"), file=sys.stderr)
     print("Final routes: " + (", ".join(report["final_routes"]) or "none"), file=sys.stderr)
     for chunk in report["chunk_routes"]:
@@ -542,7 +545,10 @@ def run(args, *, store=None, policy=None, runner=None, worker=None, http_transpo
         return render_only(args.source, output_dir=args.output_dir, info_json=args.info_json)
     if not args.source:
         raise invalid("source", "URL or local media is required")
-    _request(args, args.source, str(args.info_json) if args.info_json else None, "unused")
+    initial = _request(args, args.source, str(args.info_json) if args.info_json else None, "unused")
+    if initial.keep_source_in_hold:
+        from .custody import keeping_client
+        keeping_client(False, True, initial.custody or {})
     source, info, metadata = inspect_source(args.source, args.info_json, runner,
                                           cookies_from_browser=args.cookies_from_browser)
     directory = output_directory(args.output_dir, metadata).absolute()

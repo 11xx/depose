@@ -71,22 +71,43 @@ language passes and request-payload regeneration use a common source resolver.
 The acquisition record binds SHA-256, size, container, streams, local path or
 URL, extractor format, info JSON digest and `custody_subject`. Preparation binds
 prepared-media bytes, reference PCM bytes, sample count, sample rate and clock.
-`--keep-source` (Python `retain_source=True`) retains acquired and prepared media;
-`--keep-temp-media` also keeps PCM. `--no-keep-source` overrides a configured
-retention default. The job request and bundle records freeze retention.
+`--keep-source` (Python `retain_source=True`, or `[custody].retain_source = true`)
+keeps the acquired source in the configured mediahold archive when available.
+Without an available hold it retains the acquired source and prepared Opus in
+bundle closure. With a hold, derived prepared Opus remains in the bundle to
+preserve byte reproduction across toolchain changes; native audio-only Opus
+is resolved directly from custody.
+`--keep-source-in-hold` (Python `keep_source_in_hold=True`) keeps the acquired
+source only in the hold and refuses before acquisition when it is unavailable.
+It does not retain prepared Opus. `--no-keep-source` overrides the configured
+keep default. Without a keep request, the source is cited.
+`--keep-temp-media` independently retains reference PCM; it does not request
+source custody. The job request freezes the keep policy and hold configuration.
+
+A `source-custody` evidence record states `held`, `retained-locally` or `cited`.
+A local fallback includes its reason. The job's outcome handles include this
+record, and `job result` reports it as `data.source_custody`. The everyday CLI
+reports the disposition and receipt-declared shared byte count.
+Jobs whose submission snapshot omits `retain_source` retain prepared Opus,
+matching their submission contract, while citing the acquired source.
 
 Resolution uses a verified bundle copy first, then a caller-supplied path,
-configured custodian, recorded local path and finally re-acquisition from the
-recorded URL with the exact format ID. Every candidate requires the recorded
-SHA-256 and size. Failed candidates allow the next location to be tried; if none
-match, the refusal includes the recorded identity and attempted locations and
-observations. A changed URL rendition cannot replace the recorded source.
+recorded custody locator, configured custodian, recorded local path and finally
+re-acquisition from the recorded URL with the exact format ID. Every candidate
+requires the recorded SHA-256 and size. Custody locators are root-relative;
+a matching configured archive UUID permits using a relocated root. Failed
+candidates allow the next location to be tried; if none match, the refusal
+includes the recorded identity and attempted locations and observations.
+A changed URL rendition cannot replace the recorded source.
 Prepared Opus reproduction checks its own digest before decoding; PCM digest,
-sample count and clock must match before any later pass. Tool-version changes
-can prevent byte reproduction and cause a refusal.
+sample count and clock must match before any later pass. A non-identical
+re-encode refuses with the recorded encoder identity. Use `--keep-source` for
+non-Opus sources whose encoding toolchain may change: the prepared Opus is
+retained with the evidence.
 
 ```sh
 ai-transcribe /srv/media/recording.webm --keep-source
+ai-transcribe /srv/media/recording.webm --keep-source-in-hold
 ai-transcribe enrich JOB_ID --align --language en --source-path /srv/media/recording.webm
 ```
 
@@ -105,58 +126,66 @@ archive_id = "00000000-0000-0000-0000-000000000001"
 ```
 
 Omit `custodian`, `root` and `archive_id` together to disable custodian lookup.
-Ai-transcribe requires no mediahold installation when it is unconfigured. A
-configured lookup calls `mediahold resolve --root ROOT --request - --json`, with
-`mediahold.request/1`, the expected archive UUID, caller `ai-transcribe`, the
-recorded subject, null profile and `media` requirement. It accepts
-`mediahold.result/1` containing `mediahold.resolve/1` captures and hashes matching
-managed or external holdings itself. Resolve does not establish availability.
-An absent executable or unavailable holding allows local/URL fallback.
+Ai-transcribe requires no mediahold installation when it is unconfigured.
+A configured lookup calls `mediahold resolve --root ROOT --request - --json`,
+with `mediahold.request/1`, the expected archive UUID, caller `ai-transcribe`,
+the recorded subject, null profile and `media` requirement. It accepts
+`mediahold.result/1` containing `mediahold.resolve/1` captures and hashes
+matching managed or external holdings itself. Resolve does not establish
+availability. An absent executable or unavailable holding allows local/URL
+fallback during source discovery.
 
 ### Explicit mediahold deposit
 
-Ai-transcribe never deposits automatically. An operator keeps a source by
-saving its acquired bytes (for URL input, `--keep-source` preserves them) and
-submitting a `mediahold deposit` request. Use the acquisition's `custody_subject`
-unchanged, its observed digest/size/container/streams, and the acquired media
-path. Prepared Opus is a derivative and does not stand in for acquired bytes.
-Use a fresh operation key, the archive's actual UUID, the recorded acquisition
-time with its authority, and the actual producer/downloader identities.
+Only keep requests and `custody deposit` request a deposit. Neither a cited
+transcription, rendering, enrichment nor request reconstruction deposits media.
+Deposits use caller `ai-transcribe` and the acquisition's `custody_subject` in
+`ai-transcribe/sources`. Mediahold owns content deduplication; the consumer
+copies sources into a temporary staging file and does not link hold files.
+Availability admission validates the configured archive UUID and schema and
+calls the read-only resolve interface before acquisition. Connectivity and
+storage failures permit local fallback for `--keep-source`. Invalid receipts,
+identity conflicts and failed integrity verification refuse the job. A hold-only
+request never falls back locally, including when storage fails after admission.
 
-An illustrative request, with a placeholder digest, is:
+The `mediahold.request/1` deposit has a null profile and one `media` artifact
+with declared size, SHA-256, format, container and normalized probed streams.
+URL acquisitions supply their canonical URL and `origin: "web"` with `fetched`
+time authority. Local sources supply `canonical_url: null`, `origin: "local"`
+and `source` time authority, using the recorded observation time. Local deposits
+require mediahold's local-origin capture contract. A local supplier's info JSON
+does not turn its acquisition into a web fetch.
 
-```json
-{
-  "schema": "mediahold.request/1",
-  "expected_archive_id": "00000000-0000-0000-0000-000000000001",
-  "caller_id": "ai-transcribe",
-  "operation_key": "deposit-example-source",
-  "subjects": [{"platform": "ai-transcribe", "kind": "sources", "native_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
-  "profile": null,
-  "requirements": ["media"],
-  "bounds": {},
-  "deposit": [{
-    "subject": {"platform": "ai-transcribe", "kind": "sources", "native_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-    "canonical_url": "https://www.example.com/watch/example",
-    "captured_at": "2026-01-01T00:00:00Z",
-    "time_authority": "fetched",
-    "producer": {"name": "example-downloader", "version": "1"},
-    "artifacts": [{"artifact_id": "source", "source_path": "/srv/media/source.webm", "child_id": null,
-      "role": "media", "format_id": "example-format", "container": "matroska,webm", "streams": [],
-      "size": 15, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]
-  }]
-}
-```
+Receipts are matched to the archive, caller, operation key, request digest,
+subject and every declared artifact field. Managed locators must match the
+source's segregated rendition path. Fresh `mediahold verify` results must name
+the receipt's holding as present with the expected identity; the consumer hashes
+the held file before relying on custody. Receipt `shared_with` is retained as
+historical evidence and reported with the artifact's size, not inferred by the
+consumer. Source files remain untouched.
+
+An acquisition ID binds a replay-safe operation key. Capture time, producer,
+metadata and staging path remain identical across repetitions for the same
+source bundle and archive. Staging bytes are removed after each attempt; empty
+staging directories preserve the per-acquisition concurrency lock location.
+Repeating a deposit returns its historical receipt and requires fresh custody
+verification before success is reported.
+
+For an existing bundle:
 
 ```sh
-mediahold deposit --root /srv/media/archive --request /srv/media/deposit.json --json
-mediahold verify --root /srv/media/archive --request /srv/media/deposit.json --json
+ai-transcribe custody deposit /srv/media/evidence --source-path /srv/media/recording.webm
+ai-transcribe custody deposit /srv/media/evidence --bundle-dir /srv/media/held-evidence --json
 ```
 
-Source paths must be absolute regular files without symlink traversal. Deposit
-copies declared bytes and checks their size and digest. Keep the original until
-fresh verification establishes custody availability. Mediahold's deposit and
-resolve interfaces express this workflow without an ai-transcribe dependency.
+The command uses digest-checked source discovery and publishes a separate
+bundle, reported as `data.bundle_dir`, under a sibling `custody/` directory by
+default. It copies original evidence unchanged and adds a source-manifest and
+custody record with the receipt, verification and locator. Use that resulting
+bundle for later audio-dependent passes; the original bundle remains unchanged.
+A prepared rendition cannot stand in for the acquired source. Historical bundles
+use their recorded provider acquisition time when the acquisition record omits
+capture time; without recorded acquisition time the deposit refuses.
 
 ## Codec measurements
 

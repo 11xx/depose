@@ -183,7 +183,7 @@ def test_v1_directory_and_render_input_are_untouched(command, capsys):
     assert tree(directory) == before
 
 
-def test_keep_temp_media_retains_pcm_and_source(command, tmp_path, capsys):
+def test_keep_temp_media_retains_pcm_without_keeping_source(command, tmp_path, capsys):
     argv, _, policy, _, tools, _ = command
     tools.codec = "aac"
     install_assets(policy, tmp_path, profile="cpu")
@@ -191,7 +191,8 @@ def test_keep_temp_media_retains_pcm_and_source(command, tmp_path, capsys):
     path, _ = transcript(capsys)
     _, bundle = current(path.parent)
     manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
-    assert {"reference-pcm", "acquired-media", "retained-audio"} <= {a.role for a in manifest.files}
+    assert "reference-pcm" in {a.role for a in manifest.files}
+    assert not {"acquired-media", "retained-audio"} & {a.role for a in manifest.files}
 
 
 def test_default_non_opus_input_cites_prepared_and_observed_source_digest(command, tmp_path, capsys):

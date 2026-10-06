@@ -6,6 +6,7 @@ import re
 import shutil
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -100,7 +101,8 @@ def acquire_local(path: Path, writer: EvidenceWriter, *, provenance: SuppliedPro
     reference = record(writer, EvidenceRecord(identifier, "acquisition", PRODUCER,
         {"source_type": "local", "local_path": str(path), "retain_source": retain_source}, Status(Processing.SUCCEEDED),
         tuple(item for item in (facts.probe_output, source, info) if item is not None),
-        {"observation": facts.to_dict(), "custody_subject": subject(facts.content), "provenance": supplied}))
+        {"observation": facts.to_dict(), "captured_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+         "custody_subject": subject(facts.content), "provenance": supplied}))
     return AcquiredMedia(identifier, writer.directory.absolute() / source.path if source else path,
                          facts, reference, source, info, provenance.format_id if provenance else None)
 
@@ -184,8 +186,10 @@ def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
             {"source_type": "url", "url": url, "metadata_argv": metadata_argv, "download_argv": argv,
              "format_policy": "original-audio-native-opus-else-best", "retain_source": retain_source},
             Status(Processing.SUCCEEDED), tuple(ref for ref in (facts.probe_output, source, info, selection) if ref),
-            {"observation": facts.to_dict(), "custody_subject": subject(facts.content), "selected_format": selected,
-             "format_id": format_id, "yt_dlp": downloader.to_dict(), "ffmpeg": ffmpeg.to_dict(),
+            {"observation": facts.to_dict(), "captured_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+             "custody_subject": subject(facts.content), "selected_format": selected,
+             "format_id": format_id, "canonical_url": actual.get("webpage_url") or url,
+             "yt_dlp": downloader.to_dict(), "ffmpeg": ffmpeg.to_dict(),
              "info_json": info.to_dict(), "selection_info": selection.to_dict()}))
         keep_download = source is None
         return AcquiredMedia(identifier, writer.directory.absolute() / source.path if source else path,

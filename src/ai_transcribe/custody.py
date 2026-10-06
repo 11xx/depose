@@ -6,7 +6,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from .domain import ProviderFailure, SampleClock, json_bytes
+from .domain import ProviderFailure, Reference, SampleClock, json_bytes
 from .stage_tools import ByteObservation, invalid, observe, run, subprocess_runner
 
 
@@ -104,6 +104,27 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
         if found:
             return found
     config = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
+    from .domain import EvidenceRecord
+    for artifact in reversed(manifest.records):
+        if artifact.role != "source-custody":
+            continue
+        evidence = EvidenceRecord.from_bytes(_artifact_bytes(Path(directory), manifest, artifact.path))
+        data = evidence.data
+        if (data.get("disposition") != "held" or data.get("identity") != expected.to_dict()
+                or Reference(f"records/{acquisition.id}.json") not in evidence.references):
+            continue
+        root = (config["root"] if config.get("archive_id") == data["archive_id"] else data["root"])
+        locator = Path(data["holding"]["locator"])
+        if locator.is_absolute() or ".." in locator.parts or data["holding"]["kind"] != "managed":
+            tried.append({"origin": "custody-evidence", "error": "invalid managed locator"})
+            continue
+        path = Path(root) / locator
+        if not path.resolve().is_relative_to(Path(root).resolve()):
+            tried.append({"origin": "custody-evidence", "error": "managed locator escapes its root"})
+            continue
+        found = candidate(path, "custody-evidence")
+        if found:
+            return found
     if config.get("custodian"):
         try:
             paths = _holdings(config, acquisition, expected, custodian_runner)
@@ -149,6 +170,7 @@ def prepared_input(directory, manifest, records, preparation, work, **options):
     from .everyday import _artifact_bytes
 
     expected = ByteObservation.from_dict(preparation.data["input"])
+    rendition = None
     retained = next((a for a in manifest.files if str(a.sha256) == str(expected.sha256)
                      and a.bytes == expected.bytes), None)
     if retained:
@@ -173,7 +195,8 @@ def prepared_input(directory, manifest, records, preparation, work, **options):
             if observe(source).to_dict() != acquisition.data["observation"]["content"]:
                 raise invalid("source", "Resolved source changed during preparation")
     if observe(path) != expected:
-        raise invalid("source", "Prepared media differs from recorded identity: " + json.dumps(expected.to_dict()))
+        raise invalid("source", "Prepared media differs from recorded identity: " + json.dumps({"identity": expected.to_dict(),
+            "encoder": rendition.producer.to_dict() if rendition else preparation.producer.to_dict()}, sort_keys=True))
     return path
 
 
@@ -198,3 +221,207 @@ def reference_audio(directory, manifest, records, preparation, work, **options):
     if observe(reference).to_dict() != data["output"] or _wav_samples(reference) != data["samples"]:
         raise invalid("reference_pcm", "Reused PCM must have the exact recorded digest and sample count")
     return reference
+
+
+def keeping_client(keep, only_hold, config, *, invoke=None):
+    from .mediahold import Client, HoldUnavailable
+
+    if not keep and not only_hold:
+        return None, None
+    try:
+        return Client(config, invoke=invoke), None
+    except HoldUnavailable as exc:
+        if only_hold:
+            raise invalid("custody", "Source requires an available hold before acquisition: " + str(exc)) from exc
+        return None, str(exc)
+
+
+def _deposit_request(client, acquisition, source, captured_at):
+    facts = acquisition.data["observation"]
+    streams = [{"index": s["index"], "kind": s["codec_type"], "codec": s.get("codec_name"),
+                "language": s.get("tags", {}).get("language"), "width": s.get("width"), "height": s.get("height"),
+                "duration": s.get("duration")} for s in facts["streams"]]
+    expected = ByteObservation.from_dict(facts["content"])
+    identity = acquisition.data.get("custody_subject") or subject(expected)
+    if identity != subject(expected):
+        raise invalid("custody_subject", "Deposit requires the ai-transcribe source subject")
+    web = acquisition.options["source_type"] == "url"
+    producer = {"name": acquisition.producer.package, "version": acquisition.producer.version}
+    if web:
+        downloader = acquisition.data["yt_dlp"]
+        producer["downloader"] = {"name": downloader["package"], "version": downloader["version"]}
+    request = client.request(f"deposit:{acquisition.id}", [identity])
+    request["deposit"] = [{"subject": identity, "canonical_url": acquisition.data.get("canonical_url") or acquisition.options.get("url"),
+        "origin": "web" if web else "local", "captured_at": captured_at, "time_authority": "fetched" if web else "source",
+        "producer": producer, "artifacts": [{"artifact_id": "source", "source_path": str(source), "child_id": None,
+            "role": "media", "format_id": acquisition.data.get("format_id") or (acquisition.data.get("provenance") or {}).get("format_id"),
+            "container": facts["container"], "streams": streams, "size": expected.bytes, "sha256": str(expected.sha256)}]}]
+    return request
+
+
+def deposit_source(client, acquisition, path, staging_parent, *, captured_at=None):
+    import fcntl
+    import os
+    from . import _durability as disk
+    from .acquire import _extension
+
+    captured_at = acquisition.data.get("captured_at") or captured_at
+    if not captured_at:
+        raise invalid("captured_at", "Deposit requires recorded acquisition time")
+    expected = ByteObservation.from_dict(acquisition.data["observation"]["content"])
+    if observe(path) != expected:
+        raise invalid("source", "Deposit source differs from acquisition identity")
+    staging = Path(staging_parent).absolute() / ".custody-source" / str(acquisition.id)
+    descriptor = disk.open_directory(staging, create=True)
+    source_parent = None
+    locked = False
+    staged = None
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError as exc:
+            raise invalid("custody", "A source deposit is already in progress") from exc
+        staged = staging / ("source." + _extension(Path(acquisition.data["observation"]["probe_argv"][-1])))
+        source_parent = disk.open_directory(Path(path).absolute().parent)
+        with os.fdopen(disk.open_regular(source_parent, Path(path).name), "rb") as original:
+            def chunks():
+                while block := original.read(1024 * 1024):
+                    yield block
+            disk.publish_chunks(descriptor, descriptor, lambda digest: staged.name, chunks())
+        if observe(staged) != expected or observe(path) != expected:
+            raise invalid("source", "Source changed during deposit staging")
+        request = _deposit_request(client, acquisition, staged, captured_at)
+        receipt, verification = client.deposit(request)
+        return {"disposition": "held", "custodian": "mediahold", "archive_id": client.archive_id,
+                "root": str(client.root), "subject": request["subjects"][0], "identity": expected.to_dict(),
+                "request": request, "receipt": receipt, "verification": verification,
+                "holding": receipt["artifacts"][0]["holding"],
+                "shared_bytes": expected.bytes if receipt["artifacts"][0]["holding"].get("shared_with") else 0}
+    finally:
+        if source_parent is not None:
+            os.close(source_parent)
+        if locked and staged is not None:
+            try:
+                os.unlink(staged.name, dir_fd=descriptor)
+            except FileNotFoundError:
+                pass
+        os.fsync(descriptor)
+        os.close(descriptor)
+
+
+def keep_acquired(acquired, writer, *, client, keep, only_hold=False, reason=None):
+    from dataclasses import replace
+    from .acquire import _extension
+    from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, Status
+    from .evidence import read_bytes
+    from .mediahold import CustodyError, HoldUnavailable
+    from .stage_tools import import_file, record
+
+    acquisition = EvidenceRecord.from_bytes(read_bytes(writer.directory / acquired.record.path))
+    data = {"disposition": "cited", "identity": acquired.facts.content.to_dict()}
+    if client:
+        try:
+            data = deposit_source(client, acquisition, acquired.path, writer.directory.parent)
+        except HoldUnavailable as exc:
+            if only_hold:
+                raise invalid("custody", "Source hold became unavailable: " + str(exc)) from exc
+            reason = str(exc)
+            client = None
+        except CustodyError as exc:
+            raise invalid("custody", str(exc)) from exc
+    if keep and client is None:
+        source = acquired.source or import_file(writer, acquired.path, acquired.facts.content,
+                                               extension=_extension(acquired.path), role="acquired-media")
+        acquired = replace(acquired, source=source, path=writer.directory.absolute() / source.path)
+        data = {"disposition": "retained-locally", "identity": acquired.facts.content.to_dict(),
+                "source": source.to_dict(), "reason": reason}
+    ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", Producer("ai-transcribe.custody", "1"),
+        {"keep_source": keep, "keep_source_in_hold": only_hold}, Status(Processing.SUCCEEDED),
+        tuple(r for r in (acquired.record, acquired.source) if r), data))
+    return acquired, data, ref
+
+
+def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, runner=subprocess_runner, custodian_runner=None):
+    from datetime import datetime, timezone
+    import tempfile
+    from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderEnvelope, Reference, Status
+    from .enrich import _copy_source
+    from .everyday import _records
+    from .evidence import EvidenceWriter, read_bytes
+    from .settings import read_settings
+    from .stage_tools import published, record
+
+    directory = Path(source).expanduser().absolute()
+    manifest, records = _records(directory)
+    acquisitions = [r for r in records if r.kind == "acquisition"]
+    if len(acquisitions) != 1:
+        raise invalid("source", "Deposit requires exactly one acquisition")
+    acquisition = acquisitions[0]
+    config = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
+    client, _ = keeping_client(False, True, config, invoke=custodian_runner)
+    destination = (Path(bundle_dir).expanduser().absolute() if bundle_dir else
+                   directory.parent / "custody" / str(OpaqueId.mint(IdKind.BUNDLE)))
+    if destination == directory or destination.is_relative_to(directory):
+        raise invalid("bundle_dir", "Custody evidence storage must be outside the source bundle")
+    body = read_bytes(directory / "manifest.json")
+    timestamp = next((r.data["acquired_at"] for r in records if r.kind == "provider-acquisition"
+                      and Reference(f"records/{acquisition.id}.json") in r.references), None)
+    captured_at = datetime.fromtimestamp(timestamp, timezone.utc).isoformat().replace("+00:00", "Z") if timestamp else None
+    producer = Producer("ai-transcribe.custody", "1")
+    with EvidenceWriter(destination, job_id=manifest.job_id, producer=producer, status=manifest.status) as writer:
+        _copy_source(directory, manifest, writer)
+        if read_bytes(directory / "manifest.json") != body:
+            raise invalid("source", "Source manifest changed during custody evidence import")
+        source_ref = published(writer.add_bytes(body, extension="json", role="source-manifest"), "source-manifest")
+        with tempfile.TemporaryDirectory(prefix=".custody-", dir=destination.parent) as work:
+            path = resolve_source(directory, manifest, acquisition, work, source_path=source_path, custody=config,
+                                  runner=runner, custodian_runner=custodian_runner or subprocess.run)
+            data = deposit_source(client, acquisition, path, directory.parent, captured_at=captured_at)
+        data["source_bundle"] = {"id": str(manifest.id), "manifest": source_ref.to_dict()}
+        record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", producer,
+            {"keep_source_in_hold": True}, Status(Processing.SUCCEEDED),
+            (source_ref, Reference(f"records/{acquisition.id}.json")), data))
+        writer.finish()
+    return ProviderEnvelope("custody deposit", manifest.job_id, status=Status(Processing.SUCCEEDED),
+        handles=(Reference("manifest.json"),), data={"bundle_dir": str(destination), "source_custody": data})
+
+
+def add_keep_arguments(parser):
+    keep = parser.add_mutually_exclusive_group()
+    keep.add_argument("--keep-source", action="store_true", default=None,
+                      help="Keep the source in the configured hold, with bundle retention as fallback")
+    keep.add_argument("--keep-source-in-hold", action="store_true",
+                      help="Keep the source only in the hold; refuse before acquisition if unavailable")
+    keep.add_argument("--no-keep-source", dest="keep_source", action="store_false", help="Cite the source without keeping it")
+
+
+def report_custody(records):
+    import sys
+    custody = next((r.data for r in reversed(records) if r.kind == "source-custody"), None)
+    if custody:
+        print("Source: " + custody["disposition"], file=sys.stderr)
+        if custody.get("shared_bytes"):
+            print(f"Shared source bytes: {custody['shared_bytes']} ({custody['holding']['shared_with']})", file=sys.stderr)
+
+
+def main(argv):
+    from .domain import Processing, ProviderEnvelope, Status
+    from .provider_cli import Parser, exit_code
+
+    parser = Parser(prog="ai-transcribe custody")
+    commands = parser.add_subparsers(dest="command", required=True)
+    deposit = commands.add_parser("deposit", help="Deposit an existing bundle's source and publish separate custody evidence")
+    deposit.add_argument("bundle")
+    deposit.add_argument("--bundle-dir", help="Destination for the bundle containing custody evidence")
+    deposit.add_argument("--source-path", help="Digest-matching acquired source candidate")
+    deposit.add_argument("--json", action="store_true")
+    try:
+        args = parser.parse_args(argv)
+        result = deposit_bundle(args.bundle, bundle_dir=args.bundle_dir, source_path=args.source_path)
+    except ProviderFailure as exc:
+        result = ProviderEnvelope("custody deposit", status=Status(Processing.FAILED), problems=(exc.problem,))
+    except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        result = ProviderEnvelope("custody deposit", status=Status(Processing.FAILED), problems=(invalid("custody", str(exc)).problem,))
+    print(result.to_bytes().decode(), end="")
+    return exit_code(result)

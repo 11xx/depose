@@ -200,9 +200,11 @@ are verified before rendering. The job store lives under
 Source media is cited by SHA-256, size, container, streams and acquisition
 provenance. Native Opus is decoded verbatim; other inputs use a recorded Opus
 transcode at 64 kbps. The prepared identity, reference PCM digest and source
-clock bind every pass. Media is disposable by default. `--keep-source` retains
-both acquired media and prepared Opus; `--keep-temp-media` also retains reference
-PCM. `[custody].retain_source = true` sets the operator default;
+clock bind every pass. Media is disposable by default. `--keep-source` keeps
+the acquired source in an available configured hold, with bundle retention as
+fallback, and preserves derived prepared Opus. `--keep-source-in-hold` requires
+an available hold before acquisition. `--keep-temp-media` retains reference PCM
+independently. `[custody].retain_source = true` sets the operator keep default;
 `--no-keep-source` overrides it. Jobs freeze the selected retention value.
 HTTP responses and audio-free request recipes remain evidence.
 [Source custody](evidence-storage.md#source-custody) describes optional mediahold

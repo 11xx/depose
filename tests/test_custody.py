@@ -178,7 +178,7 @@ def test_historical_snapshot_omitted_retention_stays_frozen_when_settings_change
         assert ProvideRequest.from_dict(snapshot).to_dict() == snapshot
 
 
-def test_running_historical_snapshot_records_false_retention_after_settings_change(context):
+def test_running_historical_snapshot_retains_prepared_audio_after_settings_change(context):
     from ai_transcribe.cloud import HTTPResponse
     from ai_transcribe.provider import run
     from ai_transcribe.domain import Processing
@@ -196,4 +196,33 @@ def test_running_historical_snapshot_records_false_retention_after_settings_chan
     assert result.status.processing is Processing.SUCCEEDED
     evidence = bundle_records(Path(request.bundle_dir))
     assert next(r for r in evidence if r.kind == "acquisition").options["retain_source"] is False
-    assert next(r for r in evidence if r.kind == "preparation").options["retain_source"] is False
+    assert next(r for r in evidence if r.kind == "preparation").options["retain_source"] is True
+    from ai_transcribe.everyday import _records
+    manifest, _ = _records(Path(request.bundle_dir))
+    assert any(a.role == "retained-audio" for a in manifest.files)
+
+
+def test_nonidentical_reencode_refusal_names_recorded_encoder(tmp_path):
+    from ai_transcribe.custody import prepared_input
+
+    source = tmp_path / "source.wav"
+    source.write_bytes(b"original")
+    tools = FakeTools(duration=1, codec="aac")
+    with writer(tmp_path / "bundle") as output:
+        acquired = acquire_local(source, output, runner=tools)
+        with prepare_audio(acquired, output, work_directory=tmp_path, runner=tools):
+            pass
+        evidence = records(output)
+        preparation = next(r for r in evidence if r.kind == "preparation")
+        rendition = next(r for r in evidence if r.kind == "retained-audio")
+        work = tmp_path / "reencode"
+        work.mkdir()
+        def different(argv, **options):
+            result = tools(argv, **options)
+            if argv[0] == "ffmpeg" and "libopus" in argv:
+                Path(argv[-1]).write_bytes(b"different encoder output")
+            return result
+        with pytest.raises(ProviderFailure, match="Prepared media differs") as caught:
+            prepared_input(output.directory, output.manifest, evidence, preparation, work, runner=different)
+        diagnostic = json.loads(caught.value.problem.message.split(": ", 1)[1])
+        assert diagnostic["encoder"] == rendition.producer.to_dict()

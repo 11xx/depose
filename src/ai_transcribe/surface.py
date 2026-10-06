@@ -66,6 +66,8 @@ class ProvideRequest(Wire):
     region_seconds: float = 60.0
     retain_pcm: bool = False
     retain_source: bool | None = None
+    keep_source_in_hold: bool = False
+    custody: dict | None = None
     cookies_from_browser: str | None = None
 
     prefer: str | None = None
@@ -93,6 +95,13 @@ class ProvideRequest(Wire):
         else:
             value["retain_source"] = (self.retain_source if self.retain_source is not None
                                       else read_settings().get("custody", {}).get("retain_source", False))
+        from .custody import validate_settings
+        if self.custody is not None or self.policy_sources is None:
+            value["custody"] = validate_settings(self.custody if self.custody is not None else read_settings().get("custody", {}))
+        else:
+            del value["custody"]
+            if not self.keep_source_in_hold:
+                del value["keep_source_in_hold"]
         value["cloud_text"] = text_policy(self.cloud_text, frozen=self.cloud_text_frozen)
         value["cloud_text_frozen"] = True
         value["cloud_text_legacy"] = self.cloud_text_legacy or self.cloud_text_frozen and self.cloud_text is None
@@ -124,6 +133,11 @@ class ProvideRequest(Wire):
         return value
 
     def __post_init__(self):
+        from .custody import validate_settings
+        if self.custody is not None:
+            validate_settings(self.custody)
+        if type(self.keep_source_in_hold) is not bool:
+            raise ValueError("keep_source_in_hold: expected boolean")
         if self.retain_source is not None and type(self.retain_source) is not bool:
             raise ValueError("retain_source: expected boolean")
         if not self.source or not self.bundle_dir:
@@ -332,15 +346,17 @@ def job_result(job_id, *, store: JobStore | None = None):
                          "artifacts": [item.to_dict() for item in artifacts],
                          "content_job_id": str(manifest.job_id),
                          "phonotope_contracts": phonotope_contracts,
+                         "source_custody": next((EvidenceRecord.from_bytes(read_bytes(directory / a.path)).data
+                             for a in reversed(manifest.records) if a.role == "source-custody"), None),
                          **({"projection_id": contribution.data["projection"]["id"]} if contribution else {})})
 
 
 def run(job_id, *, store: JobStore | None = None, authority=None, policy: ProviderPolicy | None = None,
-        runner=subprocess_runner, worker=launch_worker, http_transport=None, region_adapter=None):
+        runner=subprocess_runner, worker=launch_worker, http_transport=None, region_adapter=None, custodian_runner=None):
     if store is None:
         with JobStore() as owned:
             return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker,
-                       http_transport=http_transport, region_adapter=region_adapter)
+                       http_transport=http_transport, region_adapter=region_adapter, custodian_runner=custodian_runner)
     identifier = _identifier(job_id)
     snapshot = store.job_status(identifier)
     if snapshot.attempts:
@@ -362,7 +378,7 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
         store.dispatch(identifier, route="provider-pipeline", request=request.to_dict(), authority=authority,
                        require_unattempted=True,
                        executor=lambda attempt: _execute(request, policy, store, attempt, runner, worker,
-                                                         authority, http_transport, region_adapter))
+                                                         authority, http_transport, region_adapter, custodian_runner))
     except ProviderFailure as exc:
         if exc.problem.code not in (ErrorCode.INVALID_REQUEST, ErrorCode.DISPATCH_INDETERMINATE) or not store.job_status(identifier).attempts:
             raise
@@ -409,12 +425,12 @@ def _unavailable(code, detail, route=None):
     return Problem.make(ErrorCode(code), detail, arguments={"route": route, "operation": "local status"})
 
 
-def _execute(request, policy, store, attempt, runner, worker, authority, http_transport, region_adapter):
+def _execute(request, policy, store, attempt, runner, worker, authority, http_transport, region_adapter, custodian_runner):
     try:
         with EvidenceWriter(Path(request.bundle_dir), job_id=attempt.job_id, producer=PRODUCER) as writer:
             with tempfile.TemporaryDirectory(prefix=".provider-", dir=writer.directory.parent) as work:
                 return _pipeline(request, policy, store, attempt, runner, worker, writer, Path(work), authority,
-                                 http_transport, region_adapter)
+                                 http_transport, region_adapter, custodian_runner)
     except ProviderFailure as exc:
         return AttemptOutcome(Status(Processing.FAILED), problems=(exc.problem,))
     except OSError:
@@ -422,7 +438,7 @@ def _execute(request, policy, store, attempt, runner, worker, authority, http_tr
             "Pipeline requires writable bundle storage", arguments={"operation": "store open"}),))
 
 
-def _pipeline(request, policy, store, attempt, runner, worker, writer, work, authority, http_transport, region_adapter):
+def _pipeline(request, policy, store, attempt, runner, worker, writer, work, authority, http_transport, region_adapter, custodian_runner):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
@@ -430,12 +446,17 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     cloud_budget = CloudBudget()
     lookup_transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
     cloud_outputs = []
+    source_custody = custody_ref = None
     reconciliation_started = False
     pending_rows = ()
     try:
+        from .custody import keeping_client, keep_acquired
+        client, retention_reason = keeping_client(request.retain_source, request.keep_source_in_hold,
+                                                request.custody or {}, invoke=custodian_runner)
+        retain_local = bool(request.retain_source) and client is None and not request.keep_source_in_hold
         if urlparse(request.source).scheme in ("http", "https"):
             acquired = acquire_url(request.source, writer, work_directory=work, runner=runner,
-                                   cookies_from_browser=request.cookies_from_browser, retain_source=bool(request.retain_source))
+                                   cookies_from_browser=request.cookies_from_browser, retain_source=retain_local)
         else:
             provenance = None
             if request.info_json:
@@ -443,7 +464,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 info = json_object(info_bytes, "info_json")
                 format_id = info.get("format_id")
                 provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
-            acquired = acquire_local(Path(request.source), writer, provenance=provenance, retain_source=bool(request.retain_source), runner=runner)
+            acquired = acquire_local(Path(request.source), writer, provenance=provenance, retain_source=retain_local, runner=runner)
         acquisition_record = EvidenceRecord.from_bytes(read_bytes(writer.directory / acquired.record.path))
         tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()
         acquisition_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
@@ -452,7 +473,14 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
              "format_id": acquired.format_id, "url": acquisition_record.options.get("url"),
              "supplier_asserted": bool(acquisition_record.data.get("provenance"))}))
         references.append(acquisition_ref)
-        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner, retain_pcm=request.retain_pcm, retain_audio=bool(request.retain_source))
+        acquired, source_custody, custody_ref = keep_acquired(acquired, writer, client=client,
+            keep=bool(request.retain_source), only_hold=request.keep_source_in_hold, reason=retention_reason)
+        references.append(custody_ref)
+        derived_audio = acquired.facts.codec != "opus" or any(s.get("codec_type") != "audio" for s in acquired.facts.streams)
+        retain_audio = (not request.keep_source_in_hold and (request.retain_source is None
+                        or bool(request.retain_source) and (source_custody["disposition"] != "held" or derived_audio)))
+        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner,
+                                 retain_pcm=request.retain_pcm, retain_audio=retain_audio)
         segmentation = segment_audio(prepared, writer, segmenter=FixedSegmenter(request.region_seconds))
         planned = plan_chunks(prepared, segmentation, writer,
                               limits=EngineLimits(Producer("ai-transcribe.faster-whisper-worker", "1")))
@@ -809,6 +837,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         policy.scope(), status, tuple(dict.fromkeys((*references, *cloud_budget.references, *((projection_ref,) if projection_ref else ()),
                                         *((inference_ref,) if inference_ref else ())))),
         {"status": status.to_dict(), "problems": [p.to_dict() for p in problems],
+         "source_custody": source_custody,
          "estimated_cost_usd": float(cloud_budget.committed_usd),
          **cost_report(cloud_budget),
          "reserved_unconfirmed_cost_usd": float(cloud_budget.unconfirmed_usd),
@@ -821,7 +850,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                   segmentation=segmentation, planned=planned, projection=projection, projection_ref=projection_ref,
                   inference_ref=inference_ref, outcome_ref=outcome_ref)
     manifest = writer.finish()
-    return AttemptOutcome(manifest.status, (Reference("manifest.json"),), tuple(problems))
+    return AttemptOutcome(manifest.status, tuple(r for r in (Reference("manifest.json"), custody_ref) if r), tuple(problems))
 
 
 def _reconcile_safely(writer, budget, transport, *, max_seconds):

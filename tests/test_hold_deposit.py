@@ -1,0 +1,354 @@
+import copy
+import json
+import shutil
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from ai_transcribe.cloud import HTTPResponse
+from ai_transcribe.custody import deposit_bundle, resolve_source
+from ai_transcribe.domain import Processing, ProviderFailure, Sha256
+from ai_transcribe.everyday import _records
+from ai_transcribe.evidence import read_bytes, verify_bundle
+from ai_transcribe.mediahold import request_digest
+from ai_transcribe.provider import provide
+from ai_transcribe.settings import settings_path
+from test_media_stages import FakeTools
+from test_provider_surface import context
+
+ARCHIVE_ID = "00000000-0000-0000-0000-000000000001"
+
+
+class HoldCLI:
+    def __init__(self, root):
+        self.root = root
+        root.mkdir()
+        (root / "archive.json").write_text(json.dumps({"schema": "mediahold.archive/2", "archive_id": ARCHIVE_ID,
+            "case_sensitive": True, "created_at": "2026-01-01T00:00:00Z"}))
+        self.config = {"custodian": "mediahold", "root": str(root), "archive_id": ARCHIVE_ID}
+        self.calls = []
+        self.receipts = {}
+        self.shared = False
+        self.exit = None
+        self.change_receipt = lambda value: value
+        self.change_verification = lambda value: value
+        self.duplicate_json = False
+        self.corrupt_bytes = False
+
+    def __call__(self, argv, **options):
+        assert argv == ["mediahold", argv[1], "--root", str(self.root), "--request", "-", "--json"]
+        assert options["timeout"] == 30
+        request = json.loads(options["input"])
+        self.calls.append((argv[1], request))
+        if self.exit and argv[1] == self.exit[0]:
+            return subprocess.CompletedProcess(argv, self.exit[1], b"{}", b"fixture failure")
+        if argv[1] == "resolve":
+            value = {"schema": "mediahold.resolve/1", "items": [] if not request["subjects"] else [
+                {"subject": request["subjects"][0], "found": False, "captures": []}]}
+        elif argv[1] == "deposit":
+            [entry] = request["deposit"]
+            [declared] = entry["artifacts"]
+            digest = request_digest(request)
+            key = request["operation_key"]
+            if key in self.receipts:
+                assert self.receipts[key]["request_digest"] == digest, "replay conflicts with historical request"
+            else:
+                locator = f"ai-transcribe/sources/{declared['sha256']}/renditions/self/{declared['format_id'] or 'media'}/{declared['sha256']}{Path(declared['source_path']).suffix}"
+                held = self.root / locator
+                held.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(declared["source_path"], held)
+                if self.corrupt_bytes:
+                    held.write_bytes(b"corrupt holding")
+                artifact = {k: v for k, v in declared.items() if k != "source_path"}
+                artifact.update(derived_from=[], holding={"kind": "managed", "locator": locator, "name": None,
+                    "verified_at": "2026-01-01T00:00:00Z", **({"shared_with": "example/media/peer.webm"} if self.shared else {})})
+                self.receipts[key] = {"schema": "mediahold.receipt/1", "archive_id": ARCHIVE_ID, "operation_id": "operation-example",
+                    "caller_id": request["caller_id"], "operation_key": key, "request_digest": digest,
+                    "committed_at": "2026-01-01T00:00:00Z", "acquisitions": ["capture-example"], "profile_digest": None,
+                    "outcomes": [{"subject": request["subjects"][0], "status": "satisfied", "failures": [],
+                        "coverage": {"fulfilled": ["media"], "missing": [], "unknown": []}}], "artifacts": [artifact]}
+            value = self.change_receipt(copy.deepcopy(self.receipts[key]))
+        elif argv[1] == "verify":
+            artifacts = [r["artifacts"][0] for r in self.receipts.values()]
+            value = self.change_verification({"schema": "mediahold.verify/1", "ok": True, "issues": [], "holdings": [
+                {"artifact_id": a["artifact_id"], "capture_locator": "example/capture.json", "sha256": a["sha256"], "size": a["size"],
+                    **{k: a["holding"][k] for k in ("kind", "locator", "name")}, "availability": "present",
+                    "checked_at": "2026-01-01T00:00:00Z"} for a in artifacts]})
+        else:
+            pytest.fail("unexpected mediahold verb")
+        body = json.dumps({"schema": "mediahold.result/1", "ok": True, "result": value}).encode()
+        if self.duplicate_json and argv[1] == "deposit":
+            body = body.replace(b'"ok": true', b'"ok": true, "ok": true', 1)
+        return subprocess.CompletedProcess(argv, 0, body, b"")
+
+
+def transcribe(context, *, cli=None, tools=None, **options):
+    request, policy, store = context
+    return provide(replace(request, engine="openai", model="gpt-transcribe", **options), store=store, policy=policy,
+                   runner=tools or FakeTools(duration=1), custodian_runner=cli,
+                   http_transport=lambda request: HTTPResponse(200, b'{"text":"Example"}'))
+
+
+def custody_record(directory):
+    return next(r for r in reversed(_records(directory)[1]) if r.kind == "source-custody")
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_cite_only_never_consults_or_deposits_in_hold(context, tmp_path, configured):
+    cli = HoldCLI(tmp_path / "hold")
+    result = transcribe(context, custody=cli.config if configured else {},
+                        cli=lambda *a, **k: pytest.fail("cite-only invoked mediahold"))
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.data["source_custody"]["disposition"] == "cited"
+    assert custody_record(Path(context[0].bundle_dir)).data["disposition"] == "cited"
+
+
+@pytest.mark.parametrize("source_type,only_hold", [("local", False), ("local", True), ("url", False), ("url", True)])
+def test_explicit_deposit_binds_source_and_verifies_before_reporting_held(context, tmp_path, source_type, only_hold):
+    cli = HoldCLI(tmp_path / "hold")
+    cli.shared = True
+    original = Path(context[0].source).read_bytes()
+    options = {"source": "https://www.example.com/watch/example", "info_json": None} if source_type == "url" else {}
+    result = transcribe(context, cli=cli, custody=cli.config, retain_source=not only_hold,
+                        keep_source_in_hold=only_hold, **options)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert [c[0] for c in cli.calls] == ["resolve", "deposit", "verify"]
+    _, request = cli.calls[1]
+    [capture] = request["deposit"]
+    assert request["caller_id"] == "ai-transcribe"
+    assert capture["subject"]["platform"] == "ai-transcribe"
+    assert capture["subject"]["kind"] == "sources"
+    assert capture["captured_at"].endswith("Z")
+    assert capture["origin"] == ("web" if source_type == "url" else "local")
+    assert capture["time_authority"] == ("fetched" if source_type == "url" else "source")
+    assert capture["canonical_url"] == options.get("source")
+    directory = Path(context[0].bundle_dir)
+    manifest, records = _records(directory)
+    acquisition = next(r for r in records if r.kind == "acquisition")
+    assert capture["subject"] == acquisition.data["custody_subject"]
+    assert capture["artifacts"][0]["sha256"] == acquisition.data["observation"]["content"]["sha256"]
+    assert capture["artifacts"][0]["streams"][0]["kind"] == "audio"
+    assert "acquired-media" not in {a.role for a in manifest.files}
+    assert result.data["source_custody"]["disposition"] == "held"
+    assert result.data["source_custody"]["shared_bytes"] == capture["artifacts"][0]["size"]
+    assert any(h.path == f"records/{custody_record(directory).id}.json" for h in result.handles)
+    assert not list(directory.parent.glob(".custody-source/*/source.*"))
+    assert Path(context[0].source).read_bytes() == original
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("availability", ["unconfigured", "missing-root", "missing-cli", "timeout", "storage"])
+def test_keep_falls_back_locally_when_hold_unavailable(context, tmp_path, availability):
+    cli = HoldCLI(tmp_path / "hold")
+    config = cli.config
+    if availability == "unconfigured":
+        config = {}
+    elif availability == "missing-root":
+        config = {**config, "root": str(tmp_path / "absent")}
+    elif availability == "missing-cli":
+        def missing(*a, **k):
+            raise FileNotFoundError("mediahold")
+        cli = missing
+    elif availability == "timeout":
+        def timeout(*a, **k):
+            raise subprocess.TimeoutExpired("mediahold", 30)
+        cli = timeout
+    else:
+        cli.exit = ("deposit", 6)
+    result = transcribe(context, cli=cli, custody=config, retain_source=True, tools=FakeTools(codec="aac", duration=1))
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.data["source_custody"]["disposition"] == "retained-locally"
+    assert result.data["source_custody"]["reason"]
+    manifest, _ = _records(Path(context[0].bundle_dir))
+    assert {"acquired-media", "retained-audio"} <= {a.role for a in manifest.files}
+
+
+@pytest.mark.parametrize("availability", ["unconfigured", "missing-root", "missing-cli", "wrong-archive"])
+def test_hold_only_refuses_before_any_acquisition(context, tmp_path, availability):
+    cli = HoldCLI(tmp_path / "hold")
+    config = cli.config
+    if availability == "unconfigured":
+        config = {}
+    elif availability == "missing-root":
+        config = {**config, "root": str(tmp_path / "absent")}
+    elif availability == "missing-cli":
+        def missing(*a, **k):
+            raise FileNotFoundError("mediahold")
+        cli = missing
+    else:
+        config = {**config, "archive_id": "00000000-0000-0000-0000-000000000002"}
+    tools = FakeTools(duration=1)
+    result = transcribe(context, cli=cli, custody=config, keep_source_in_hold=True, tools=tools)
+    assert result.status.processing is Processing.FAILED
+    assert "before acquisition" in result.problems[0].message
+    assert tools.argv == []
+    assert not any(r.kind == "acquisition" for r in _records(Path(context[0].bundle_dir))[1])
+
+
+def test_existing_bundle_deposit_preserves_records_and_replays_stable_request(context, tmp_path):
+    result = transcribe(context)
+    assert result.status.processing is Processing.SUCCEEDED
+    directory = Path(context[0].bundle_dir)
+    before = {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    cli = HoldCLI(tmp_path / "hold")
+    first = deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
+    second = deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
+    requests = [r for verb, r in cli.calls if verb == "deposit"]
+    assert len(requests) == 2 and requests[0] == requests[1]
+    assert len(cli.receipts) == 1
+    assert before == {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    for result in (first, second):
+        destination = Path(result.data["bundle_dir"])
+        manifest, evidence = _records(destination)
+        originals = _records(directory)[1]
+        assert all(any(r.to_bytes() == original.to_bytes() for r in evidence) for original in originals)
+        assert verify_bundle(destination) == ()
+    Path(context[0].source).unlink()
+    destination = Path(second.data["bundle_dir"])
+    manifest, evidence = _records(destination)
+    acquisition = next(r for r in evidence if r.kind == "acquisition")
+    work = tmp_path / "resolution"
+    work.mkdir()
+    resolved = resolve_source(destination, manifest, acquisition, work, custody={},
+                              custodian_runner=lambda *a, **k: pytest.fail("recorded locator requires no CLI"))
+    assert str(Sha256.of(resolved.read_bytes())) == acquisition.data["observation"]["content"]["sha256"]
+
+
+def test_hold_failure_after_admission_refuses_without_local_source(context, tmp_path):
+    cli = HoldCLI(tmp_path / "hold")
+    cli.exit = ("deposit", 6)
+    result = transcribe(context, cli=cli, custody=cli.config, keep_source_in_hold=True)
+    assert result.status.processing is Processing.FAILED
+    assert "became unavailable" in result.problems[0].message
+    manifest, records = _records(Path(context[0].bundle_dir))
+    assert not {"acquired-media", "retained-audio"} & {a.role for a in manifest.files}
+    assert not any(r.kind == "preparation" for r in records)
+
+
+def corrupt_receipt(receipt, kind):
+    if kind in ("archive_id", "caller_id", "operation_key", "request_digest", "schema", "committed_at"):
+        receipt[kind] = "incorrect"
+    elif kind == "profile_digest":
+        receipt[kind] = "a" * 64
+    elif kind == "acquisitions":
+        receipt[kind] = []
+    elif kind == "subject":
+        receipt["outcomes"][0]["subject"]["kind"] = "other"
+    elif kind == "coverage":
+        receipt["outcomes"][0]["coverage"]["missing"] = ["media"]
+    elif kind == "unknown":
+        receipt["unexpected"] = True
+    elif kind in ("size", "sha256", "streams"):
+        receipt["artifacts"][0][kind] = True if kind == "size" else "incorrect"
+    elif kind == "extra-artifact":
+        receipt["artifacts"].append(copy.deepcopy(receipt["artifacts"][0]))
+    else:
+        holding = receipt["artifacts"][0]["holding"]
+        if kind == "absolute":
+            holding["locator"] = "/srv/media/escape.webm"
+        elif kind == "namespace":
+            holding["locator"] = holding["locator"].replace("ai-transcribe/sources", "other/sources")
+        elif kind == "traversal":
+            holding["locator"] = "../escape.webm"
+        elif kind == "rendition":
+            holding["locator"] = holding["locator"].replace("/self/media/", "/other/media/")
+        elif kind == "shared":
+            holding["shared_with"] = "../escape.webm"
+    return receipt
+
+
+@pytest.mark.parametrize("kind", ["archive_id", "caller_id", "operation_key", "request_digest", "schema", "committed_at",
+    "profile_digest", "acquisitions", "subject", "coverage", "unknown", "size", "sha256", "streams", "extra-artifact",
+    "absolute", "namespace", "traversal", "rendition", "shared"])
+def test_invalid_receipts_refuse_job_without_inference_or_local_fallback(context, tmp_path, kind):
+    cli = HoldCLI(tmp_path / "hold")
+    cli.change_receipt = lambda r: corrupt_receipt(r, kind)
+    result = transcribe(context, cli=cli, custody=cli.config, retain_source=True)
+    assert result.status.processing is Processing.FAILED
+    assert not any(r.kind == "preparation" for r in _records(Path(context[0].bundle_dir))[1])
+    assert [verb for verb, _ in cli.calls] == ["resolve", "deposit"]
+
+
+@pytest.mark.parametrize("kind", ["schema", "ok", "issues", "holdings", "locator", "corrupt", "duplicate-json", "conflict"])
+def test_fresh_verification_and_receipt_json_are_required(context, tmp_path, kind):
+    cli = HoldCLI(tmp_path / "hold")
+    def changed(value):
+        if kind in ("schema", "ok", "issues", "holdings"):
+            value[kind] = {"schema": "other", "ok": False, "issues": [{"code": "missing"}], "holdings": []}[kind]
+        elif kind == "locator":
+            value["holdings"][0]["locator"] = "example/different.webm"
+        return value
+    cli.change_verification = changed
+    cli.corrupt_bytes = kind == "corrupt"
+    cli.duplicate_json = kind == "duplicate-json"
+    cli.exit = ("deposit", 5) if kind == "conflict" else None
+    result = transcribe(context, cli=cli, custody=cli.config, retain_source=True)
+    assert result.status.processing is Processing.FAILED
+    assert not any(r.kind == "preparation" for r in _records(Path(context[0].bundle_dir))[1])
+
+
+def test_cli_hold_only_refuses_before_url_metadata_or_acquisition(tmp_path, monkeypatch, capsys):
+    from ai_transcribe.cli import main
+    monkeypatch.setattr("ai_transcribe.everyday.inspect_source", lambda *a, **k: pytest.fail("inspected source before hold admission"))
+    assert main(["https://www.example.com/watch/example", "--keep-source-in-hold", "--output-dir", str(tmp_path / "output")]) == 2
+    assert "before acquisition" in capsys.readouterr().err
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("only_hold", [False, True])
+def test_held_nonopus_preserves_prepared_audio_only_for_keep_fallback_policy(context, tmp_path, only_hold):
+    cli = HoldCLI(tmp_path / "hold")
+    result = transcribe(context, cli=cli, custody=cli.config, retain_source=True,
+                        keep_source_in_hold=only_hold, tools=FakeTools(codec="aac", duration=1))
+    assert result.status.processing is Processing.SUCCEEDED
+    manifest, records = _records(Path(context[0].bundle_dir))
+    assert "acquired-media" not in {a.role for a in manifest.files}
+    assert ("retained-audio" in {a.role for a in manifest.files}) is not only_hold
+    assert next(r for r in records if r.kind == "preparation").options["retain_source"] is not only_hold
+
+
+def test_custody_configuration_and_keep_default_are_frozen_on_submission(context, tmp_path):
+    from ai_transcribe.provider import submit, run
+    cli = HoldCLI(tmp_path / "hold")
+    request, policy, store = context
+    settings = settings_path()
+    settings.parent.mkdir(parents=True)
+    settings.write_text(f'[custody]\nretain_source = true\ncustodian = "mediahold"\nroot = "{cli.root}"\narchive_id = "{ARCHIVE_ID}"\n')
+    submitted = submit(replace(request, engine="openai", model="gpt-transcribe"), store=store)
+    snapshot = store.job_status(submitted.job_id).submission.request
+    assert snapshot["custody"] == {**cli.config, "retain_source": True}
+    assert snapshot["retain_source"] is True
+    settings.write_text('[custody]\nretain_source = false\n')
+    result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=1), custodian_runner=cli,
+                 http_transport=lambda request: HTTPResponse(200, b'{"text":"Example"}'))
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.data["source_custody"]["disposition"] == "held"
+
+
+def test_custody_cli_deposit_reports_contribution_and_shared_bytes(context, tmp_path, monkeypatch, capsys):
+    from ai_transcribe.cli import main
+    from ai_transcribe.custody import report_custody
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    cli.shared = True
+    settings = settings_path()
+    settings.parent.mkdir(parents=True)
+    settings.write_text(f'[custody]\ncustodian = "mediahold"\nroot = "{cli.root}"\narchive_id = "{ARCHIVE_ID}"\n')
+    monkeypatch.setattr("ai_transcribe.mediahold.subprocess.run", cli)
+    destination = tmp_path / "custody-evidence"
+    assert main(["custody", "deposit", context[0].bundle_dir, "--bundle-dir", str(destination), "--json"]) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["data"]["bundle_dir"] == str(destination)
+    assert envelope["data"]["source_custody"]["disposition"] == "held"
+    assert envelope["data"]["source_custody"]["shared_bytes"] > 0
+    report_custody(_records(destination)[1])
+    output = capsys.readouterr().err
+    assert "Source: held" in output and "Shared source bytes:" in output
+
+
+def test_keep_flags_are_mutually_exclusive():
+    from ai_transcribe.cli import _parse_args
+    with pytest.raises(ProviderFailure):
+        _parse_args(["/srv/media/source.webm", "--keep-source", "--keep-source-in-hold"])
