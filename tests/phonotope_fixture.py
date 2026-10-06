@@ -270,6 +270,7 @@ def bundle(directory, descriptor, mode):
             conflict["observations"][0]["extra"] = True
     if requested_mode in {"unavailable-nonnull-device", "unrequested-nonnull-device"}:
         learned["options"]["values"]["device"] = "cpu"
+        learned["options"]["values"]["cpu_identity"] = deepcopy(CPU_IDENTITY)
     elif requested_mode == "gpu-device-cpu-identity":
         learned["options"]["values"]["device"] = "cuda"
     body = canonical(evidence)

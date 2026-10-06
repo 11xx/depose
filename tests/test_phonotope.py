@@ -271,8 +271,7 @@ def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, r
                                   "cpu-identity-empty-features", "cpu-identity-type", "cpu-identity-missing",
                                   "missing-energy-rule", "unknown-energy-rule", "missing-class-rule", "unknown-class-rule",
                                   "missing-segment-rule", "unknown-segment-rule", "missing-resolved-device",
-                                  "null-success-device", "empty-device", "null-device-cpu-identity", "null-device-null-cpu-identity",
-                                  "unavailable-nonnull-device", "unrequested-nonnull-device", "gpu-device-cpu-identity"])
+                                  "null-success-device", "empty-device", "null-device-cpu-identity", "gpu-device-cpu-identity"])
 def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -555,7 +554,8 @@ def test_retained_prerelease_document_is_refused_as_contract_mismatch(audio, tmp
 
 
 @pytest.mark.skipif(not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into native energy-only evidence")
-def test_real_unrequested_aed_accepts_null_resolved_device(audio, tmp_path):
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_real_unrequested_aed_resolved_device(audio, tmp_path, device):
     from ai_transcribe.phonotope import _bundle, _invoke
 
     reference, _ = audio
@@ -564,14 +564,20 @@ def test_real_unrequested_aed_accepts_null_resolved_device(audio, tmp_path):
     detected = _invoke(pinned, ["detect", "--pcm", str(reference.path), "--clock",
         json.dumps(reference.clock.to_dict()), "--sha256", str(reference.content.sha256),
         "--samples", str(reference.samples), "--out", str(directory), "--passes", "energy",
-        "--device", "cuda", "--json"], "detect", reference.duration)
+        "--device", device, "--json"], "detect", reference.duration)
     verified = _invoke(pinned, ["verify", str(directory), "--json"], "verify", reference.duration)
     assert verified == detected
     evidence, _, _ = _bundle(directory, verified, reference)
     aed = evidence["passes"][1]
     assert aed["outcome"]["status"] == "not-requested"
-    assert aed["options"]["values"]["device"] is None
-    assert "cpu_identity" not in aed["options"]["values"]
+    values = aed["options"]["values"]
+    assert values["requested_device"] == device
+    if device == "cpu":
+        assert values["device"] == "cpu"
+        assert values["cpu_identity"]["architecture"]
+    else:
+        assert values["device"] is None
+        assert "cpu_identity" not in values
 
 
 @pytest.mark.parametrize("mode,code", [
@@ -768,13 +774,38 @@ def test_generic_segmentation_bundle_options_do_not_claim_phonotope_identity(aud
     assert verify_bundle(writer.directory) == ()
 
 
-@pytest.mark.parametrize("mode", ["unavailable-nonnull-device", "unrequested-nonnull-device", "gpu-device-cpu-identity"])
-def test_device_consistency_is_checked_by_the_document_reader(audio, tmp_path, mode):
+@pytest.mark.parametrize("status", ["succeeded", "failed", "unavailable", "not-requested"])
+@pytest.mark.parametrize("device", ["cpu", "cuda", "auto", "CPU", "", None])
+@pytest.mark.parametrize("identity", ["absent", "null", "present"])
+def test_device_consistency_is_checked_by_the_document_reader(audio, tmp_path, status, device, identity):
     from ai_transcribe.phonotope import EVIDENCE, _json
 
     reference, _ = audio
     directory = tmp_path / "devices"
     bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
-                       "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, mode)
-    with pytest.raises(ValueError, match="resolved device or CPU identity"):
-        _json((directory / "evidence.json").read_bytes(), EVIDENCE)
+                       "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, "music")
+    evidence = json.loads((directory / "evidence.json").read_bytes())
+    learned = evidence["passes"][1]
+    learned["outcome"]["status"] = status
+    learned["options"]["values"]["device"] = device
+    if identity != "absent":
+        learned["options"]["values"]["cpu_identity"] = CPU_IDENTITY if identity == "present" else None
+    body = json.dumps(evidence).encode()
+    valid = (device != "" and (device is not None or status != "succeeded")
+             and (identity != "present" or device == "cpu"))
+    if valid:
+        assert _json(body, EVIDENCE) == evidence
+    else:
+        with pytest.raises(ValueError, match="resolved device or CPU identity"):
+            _json(body, EVIDENCE)
+
+
+@pytest.mark.parametrize("mode", ["unavailable-nonnull-device", "unrequested-nonnull-device", "null-device-null-cpu-identity"])
+def test_resolved_devices_and_null_cpu_identity_survive_ingestion(context, tmp_path, mode):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, mode)
+    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+                     runner=FakeTools(duration=30), worker=fake_worker)
+    assert result.status.processing is Processing.SUCCEEDED, result.problems
+    assert verify_bundle(Path(request.bundle_dir)) == ()
