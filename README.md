@@ -1,6 +1,6 @@
 # ai-transcribe
 
-Local-first transcription with retained audio, evidence bundles and readable exports.
+Local-first transcription with cited source media, evidence bundles and readable exports.
 
 A transcript alone cannot show which audio was transcribed, which engine produced
 each passage, or where a run stopped. ai-transcribe keeps those facts beside the

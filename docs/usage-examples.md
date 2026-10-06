@@ -197,12 +197,16 @@ leave earlier visible exports in place. Evidence manifests publish last and
 are verified before rendering. The job store lives under
 `$XDG_STATE_HOME/ai-transcribe/jobs/`, with `~/.local/state` as the state default.
 
-Native Opus bytes are retained verbatim. Other inputs produce a recorded Opus
-transcode at 64 kbps, whose bytes are decoded to reference PCM for every pass.
-Original source digests and tool arguments remain recorded. Original bytes of
-transcoded inputs and reference PCM are disposable; `--keep-temp-media` retains
-both. Native Opus stays retained regardless of that flag.
-HTTP payloads, raw responses and cloud audio adaptations remain evidence.
+Source media is cited by SHA-256, size, container, streams and acquisition
+provenance. Native Opus is decoded verbatim; other inputs use a recorded Opus
+transcode at 64 kbps. The prepared identity, reference PCM digest and source
+clock bind every pass. Media is disposable by default. `--keep-source` retains
+both acquired media and prepared Opus; `--keep-temp-media` also retains reference
+PCM. `[custody].retain_source = true` sets the operator default;
+`--no-keep-source` overrides it. Jobs freeze the selected retention value.
+HTTP responses and audio-free request recipes remain evidence.
+[Source custody](evidence-storage.md#source-custody) describes optional mediahold
+resolution, explicit deposits and later audio reproduction.
 `meta.json` derives from retained source metadata; `usage.json` identifies the
 job, primary route, pass projections and total estimated/reported charges.
 Absent provider billing stays null. Task cost uses provider reports when complete,

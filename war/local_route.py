@@ -200,7 +200,7 @@ def run_retained(clip, variant, source, stages, reference, source_plan, director
         _copy_source(source, manifest, writer)
         with sampler_factory(settings.get("sample_interval_seconds", .5)) as sampler:
             started = time.perf_counter()
-            prepared = _prepared(writer, records, plan, directory, runner)
+            prepared = _prepared(writer, records, plan, directory, runner, source_path=clip["path"])
             if (prepared.content != reference.content or prepared.samples != reference.samples or prepared.clock != reference.clock):
                 raise ValueError("retained bundle PCM and clock must match the benchmark recording")
             rows = _native(writer, inference)

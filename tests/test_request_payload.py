@@ -6,8 +6,9 @@ import pytest
 from ai_transcribe.cloud import _multipart
 from ai_transcribe.domain import IdKind, OpaqueId, Sha256, ProviderFailure, json_bytes
 from ai_transcribe.request_payload import assemble, recipe, validate, reconstruct_request
-from ai_transcribe.evidence import EvidenceWriter, verify_bundle
+from ai_transcribe.evidence import EvidenceWriter, verify_bundle, read_bytes
 from test_evidence import writer
+from test_provider_surface import context
 
 
 def plan_path():
@@ -77,3 +78,36 @@ def test_ogg_serial_restoration_preserves_packets_and_valid_checksums(tmp_path):
     assert ogg_serial.restore(changed, ogg_serial.serial(audio)) == audio
     assert ogg_serial.restore(second.read_bytes(), ogg_serial.serial(audio)) == audio
     assert ogg_serial.restore(audio, ogg_serial.serial(audio)) == audio
+
+
+@pytest.mark.parametrize("retain_source", [False, True])
+def test_recipe_regenerates_from_moved_source_or_retained_bundle(context, tmp_path, retain_source):
+    from dataclasses import replace
+    from pathlib import Path
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.provider import provide
+    from ai_transcribe.request_payload import reconstruct_snapshot
+    from ai_transcribe.domain import EvidenceManifest
+    from test_media_stages import FakeTools
+
+    request, policy, store = context
+    payloads = []
+    def transport(payload):
+        payloads.append(payload.body)
+        return HTTPResponse(200, b'{"text":"Example transcript"}')
+    result = provide(replace(request, engine="openai", model="gpt-transcribe", retain_source=retain_source),
+        store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    directory = Path(request.bundle_dir)
+    moved = tmp_path / "moved.webm"
+    Path(request.source).rename(moved)
+    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
+    artifact = next(a for a in manifest.files if a.role == "http-request-recipe")
+    assert reconstruct_request(directory, artifact.path, source_path=moved, runner=FakeTools(duration=1)) == payloads[0]
+    if retain_source:
+        moved.unlink()
+        assert reconstruct_request(directory, artifact.path, runner=FakeTools(duration=1)) == payloads[0]
+    else:
+        moved.write_bytes(b"different revision")
+        with pytest.raises(ProviderFailure, match="Source resolution refused"):
+            reconstruct_request(directory, artifact.path, source_path=moved, runner=FakeTools(duration=1))
+    assert verify_bundle(directory) == ()

@@ -420,3 +420,24 @@ def test_cloud_window_above_aligner_limit_retains_text_with_unavailable_pass(con
     assert contribution.data["passes"][0]["status"]["processing"] == "unavailable"
     assert "Example" in read_bytes(destination / contribution.data["projection"]["path"]).decode("utf-8")
     assert verify_bundle(destination) == ()
+
+
+def test_alignment_resolves_moved_source_and_refuses_different_revision(context, tmp_path, monkeypatch):
+    request, policy, store = context
+    install(policy, tmp_path)
+    worker = engine_worker(policy, tmp_path, monkeypatch, [])
+    original = provide(replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu", languages=("pt",)),
+        store=store, policy=policy, runner=FakeTools(duration=61.25),
+        worker=worker)
+    moved = tmp_path / "moved.webm"
+    Path(request.source).rename(moved)
+    result = enrich(original.job_id, align=True, language="pt", profile="cpu", source_path=moved,
+        store=store, policy=policy, runner=FakeTools(duration=61.25),
+        worker=worker)
+    assert result.status.processing is Processing.SUCCEEDED, json.dumps(result.to_dict(), indent=2)
+    moved.write_bytes(b"different revision")
+    refused = enrich(original.job_id, align=True, language="pt", profile="cpu", source_path=moved,
+        operation_key="changed-source", bundle_dir=tmp_path / "refused", store=store, policy=policy, runner=FakeTools(duration=61.25),
+        worker=lambda *a, **k: pytest.fail("different source reached alignment"))
+    assert refused.status.processing is Processing.FAILED
+    assert "Source resolution refused" in refused.problems[0].message

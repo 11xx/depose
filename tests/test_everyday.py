@@ -194,7 +194,7 @@ def test_keep_temp_media_retains_pcm_and_source(command, tmp_path, capsys):
     assert {"reference-pcm", "acquired-media", "retained-audio"} <= {a.role for a in manifest.files}
 
 
-def test_default_non_opus_input_retains_transcode_and_observed_source_digest(command, tmp_path, capsys):
+def test_default_non_opus_input_cites_prepared_and_observed_source_digest(command, tmp_path, capsys):
     argv, request, policy, _, tools, _ = command
     tools.codec = "aac"
     install_assets(policy, tmp_path, profile="cpu")
@@ -204,6 +204,7 @@ def test_default_non_opus_input_retains_transcode_and_observed_source_digest(com
     manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
     assert "acquired-media" not in {a.role for a in manifest.files}
     assert "reference-pcm" not in {a.role for a in manifest.files}
+    assert "retained-audio" not in {a.role for a in manifest.files}
     acquired = next(r for r in records(bundle) if r.kind == "acquisition")
     assert acquired.data["observation"]["content"]["sha256"] == str(Sha256.of(read_bytes(Path(request.source))))
     assert verify_bundle(bundle) == ()
@@ -229,7 +230,7 @@ def test_auth_and_preset_commands_do_not_acquire(command, capsys, monkeypatch):
     assert not tools.argv and not calls["http"]
 
 
-def test_url_acquisition_identity_and_native_audio_are_retained(command, capsys, monkeypatch):
+def test_url_acquisition_identity_is_retained_without_native_audio(command, capsys, monkeypatch):
     argv, request, policy, store, _, calls = command
     from test_media_stages import audio_format
     metadata = {"id": "VIDEO_ID", "title": "Example recording", "upload_date": "20260102",
@@ -249,8 +250,9 @@ def test_url_acquisition_identity_and_native_audio_are_retained(command, capsys,
     assert path.parent.name == "Example channel __ 2026-01-02 __ Example recording [VIDEO_ID]"
     _, bundle = current(path.parent)
     manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
-    audio = next(a for a in manifest.files if a.role == "retained-audio")
-    assert read_bytes(bundle / audio.path) == tools.download_bytes
+    assert not {"retained-audio", "acquired-media"} & {a.role for a in manifest.files}
+    acquired = next(r for r in records(bundle) if r.kind == "acquisition")
+    assert acquired.data["observation"]["content"]["sha256"] == str(Sha256.of(tools.download_bytes))
     assert len([args for args in tools.argv if "--write-info-json" in args]) == 1
     assert verify_bundle(bundle) == ()
 
@@ -669,3 +671,24 @@ def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_p
     assert report["retry_count"] == 0 and report["reserved_unconfirmed_cost_usd"] > 0
     assert "Job cancelled" in stderr and "; cancelled" in stderr
     assert verify_bundle(bundle) == ()
+
+
+@pytest.mark.parametrize("configured,flag,expected", [(False, "--keep-source", True),
+    (True, "--no-keep-source", False), (True, None, True)])
+def test_source_retention_setting_and_flags_are_recorded(command, tmp_path, capsys, configured, flag, expected):
+    from ai_transcribe.settings import settings_path
+    argv, _, policy, _, tools, _ = command
+    tools.codec = "aac"
+    settings = settings_path()
+    settings.parent.mkdir(parents=True)
+    settings.write_text(f"[custody]\nretain_source = {str(configured).lower()}\n")
+    install_assets(policy, tmp_path, profile="cpu")
+    assert cli.main([*argv, *([flag] if flag else [])]) == 0
+    path, _ = transcript(capsys)
+    _, bundle = current(path.parent)
+    manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
+    assert ("acquired-media" in {a.role for a in manifest.files}) is expected
+    assert ("retained-audio" in {a.role for a in manifest.files}) is expected
+    evidence = records(bundle)
+    assert next(r for r in evidence if r.kind == "acquisition").options["retain_source"] is expected
+    assert next(r for r in evidence if r.kind == "preparation").options["retain_source"] is expected

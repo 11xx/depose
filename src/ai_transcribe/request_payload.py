@@ -102,10 +102,9 @@ def assemble(value, audio):
     return body
 
 
-def regenerate(directory, value, *, runner=subprocess_runner):
+def regenerate(directory, value, *, runner=subprocess_runner, source_path=None, custody=None):
     from .domain import EvidenceRecord
     from .everyday import _artifact_bytes, _records
-    from .prepare import _ffmpeg
 
     validate(value)
     directory = Path(directory)
@@ -123,20 +122,9 @@ def regenerate(directory, value, *, runner=subprocess_runner):
         raise invalid("request", "Request plan has no matching preparation record")
     with tempfile.TemporaryDirectory(prefix=".request-", dir=directory.absolute().parent) as work:
         work = Path(work)
-        data = preparation.data
-        reference = work / "reference.wav"
-        if data.get("pcm"):
-            reference.write_bytes(_artifact_bytes(directory, manifest, data["pcm"]["path"]))
-        else:
-            retained = next((a for a in manifest.files if str(a.sha256) == data["input"]["sha256"]), None)
-            if retained is None:
-                raise invalid("request", "Request preparation has no retained source audio")
-            source = work / ("retained." + Path(retained.path).suffix.lstrip("."))
-            source.write_bytes(_artifact_bytes(directory, manifest, retained.path))
-            run(runner, _ffmpeg(source, reference, preparation.options["filters"],
-                               ["-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1"]))
-        if str(Sha256.of(reference.read_bytes())) != data["output"]["sha256"]:
-            raise invalid("request", "Regenerated reference PCM differs from its retained digest")
+        from .custody import reference_audio
+        reference = reference_audio(directory, manifest, records, preparation, work,
+                                    runner=runner, source_path=source_path, custody=custody)
         output = work / ("upload." + adaptation["format"])
         flags = ["-bitexact", "-flags:a", "+bitexact"] if adaptation.get("bitexact") else []
         run(runner, ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i", str(reference),
@@ -149,7 +137,7 @@ def regenerate(directory, value, *, runner=subprocess_runner):
         return assemble(value, audio)
 
 
-def reconstruct_request(directory, path, *, runner=subprocess_runner):
+def reconstruct_request(directory, path, *, runner=subprocess_runner, source_path=None, custody=None):
     from .everyday import _artifact_bytes, _records
 
     manifest, _ = _records(Path(directory))
@@ -157,21 +145,21 @@ def reconstruct_request(directory, path, *, runner=subprocess_runner):
     if artifact is None or artifact.role not in ("http-request-body", "http-request-recipe"):
         raise invalid("request", "Expected an inventoried HTTP request artifact")
     body = _artifact_bytes(Path(directory), manifest, path)
-    return regenerate(directory, json.loads(body), runner=runner) if artifact.role == "http-request-recipe" else body
+    return regenerate(directory, json.loads(body), runner=runner, source_path=source_path, custody=custody) if artifact.role == "http-request-recipe" else body
 
 
-def reconstruct_snapshot(directory, snapshot, *, runner=subprocess_runner):
+def reconstruct_snapshot(directory, snapshot, *, runner=subprocess_runner, source_path=None, custody=None):
     if "payload_base64" in snapshot:
         body = base64.b64decode(snapshot["payload_base64"], validate=True)
     elif snapshot.get("payload_artifact"):
-        body = reconstruct_request(directory, snapshot["payload_artifact"]["path"], runner=runner)
+        body = reconstruct_request(directory, snapshot["payload_artifact"]["path"], runner=runner, source_path=source_path, custody=custody)
     else:
         from .everyday import _artifact_bytes, _records
         manifest, _ = _records(Path(directory))
         literal = next((a for a in manifest.files if a.role == "http-request-body"
                         and str(a.sha256) == snapshot["payload_sha256"]), None)
         body = (_artifact_bytes(Path(directory), manifest, literal.path) if literal else
-                regenerate(directory, snapshot["payload_recipe"], runner=runner))
+                regenerate(directory, snapshot["payload_recipe"], runner=runner, source_path=source_path, custody=custody))
     if str(Sha256.of(body)) != snapshot["payload_sha256"] or len(body) != snapshot.get("payload_bytes", len(body)):
         raise invalid("request", "Snapshot payload differs from its retained digest or length")
     return body

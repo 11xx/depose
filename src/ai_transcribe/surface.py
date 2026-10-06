@@ -65,7 +65,7 @@ class ProvideRequest(Wire):
     diarization: bool = False
     region_seconds: float = 60.0
     retain_pcm: bool = False
-    retain_source: bool = False
+    retain_source: bool | None = None
     cookies_from_browser: str | None = None
 
     prefer: str | None = None
@@ -87,6 +87,8 @@ class ProvideRequest(Wire):
         from .cloud_retry import policy as retry_policy
         from .cloud_turns import policy as text_policy
         value = super().to_dict()
+        from .settings import read_settings
+        value["retain_source"] = self.retain_source if self.retain_source is not None else read_settings().get("custody", {}).get("retain_source", False)
         value["cloud_text"] = text_policy(self.cloud_text, frozen=self.cloud_text_frozen)
         value["cloud_text_frozen"] = True
         value["cloud_text_legacy"] = self.cloud_text_legacy or self.cloud_text_frozen and self.cloud_text is None
@@ -104,7 +106,7 @@ class ProvideRequest(Wire):
                     "sort": "preset", "use_case": None, "timing": "any", "languages": [],
                     "prompt": None, "keywords": [], "diarization": False, "region_seconds": 60.0,
                     "prefer": None, "fallback": None, "gpu_memory_margin_mb": None, "policy_sources": None,
-                    "retain_pcm": False, "retain_source": False, "cookies_from_browser": None}
+                    "retain_pcm": False, "cookies_from_browser": None}
         defaults.update(region_mode=None, requires_regions=None, region_provider=None, region_options=None)
         for key, default in defaults.items():
             if value[key] == default:
@@ -118,6 +120,8 @@ class ProvideRequest(Wire):
         return value
 
     def __post_init__(self):
+        if self.retain_source is not None and type(self.retain_source) is not bool:
+            raise ValueError("retain_source: expected boolean")
         if not self.source or not self.bundle_dir:
             raise ValueError("source and bundle directory are required")
         from .cloud_retry import policy as retry_policy
@@ -444,7 +448,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
              "format_id": acquired.format_id, "url": acquisition_record.options.get("url"),
              "supplier_asserted": bool(acquisition_record.data.get("provenance"))}))
         references.append(acquisition_ref)
-        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner, retain_pcm=request.retain_pcm)
+        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner, retain_pcm=request.retain_pcm, retain_audio=request.retain_source)
         segmentation = segment_audio(prepared, writer, segmenter=FixedSegmenter(request.region_seconds))
         planned = plan_chunks(prepared, segmentation, writer,
                               limits=EngineLimits(Producer("ai-transcribe.faster-whisper-worker", "1")))

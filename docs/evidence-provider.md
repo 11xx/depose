@@ -265,7 +265,7 @@ Each operation returns `ai-transcribe-provider/1`. A request accepts `source`,
 Requests also accept `backend` (`auto`, `local`, `openai`, `openrouter`),
 `also` (explicit catalog routes), `sort` (`preset` or `speed`), `use_case`,
 `timing` (`any`, `segment`, `word`), `languages`, `prompt`, `keywords`,
-`diarization`, `region_seconds` (60), `retain_pcm` (false), `retain_source` (false), and
+`diarization`, `region_seconds` (60), `retain_pcm` (false), `retain_source` (default from `[custody]`, otherwise false), and
 `cookies_from_browser`. Presets filter candidates by the requested capabilities;
 explicit models and extra routes refuse unsupported flags with `invalid-request`
 before submission. Language, prompt and keyword values reach the engine request.
@@ -304,19 +304,22 @@ Child outcomes describe requests, while the pipeline outcome owns job status,
 result handles and terminal problems. Request failures retained on child
 attempts remain historical evidence when another eligible route succeeds.
 Parent linkage is retained in the job store.
-Execution acquires media, prepares retained audio and reference PCM, builds a
+Execution acquires media, prepares Opus and reference PCM, builds a
 full-duration map and chunk plan, resolves routes, runs the selected engine,
 projects its output, writes a summary, and publishes the manifest last.
-Disposable PCM and stage scratch files are removed after publication or failure.
+Disposable media and stage scratch files are removed after publication or failure.
 `retain_pcm=True` keeps the reference PCM as an inventoried evidence artifact.
-The bundle keeps retained Opus, supplied or downloaded info JSON
-when available, native worker JSONL and logs, worker requests, model/runtime
-identity snapshots, catalog and price evidence, map, plans and projections.
-For transcoded inputs, original source bytes are retained only with
-`retain_source=True`; acquisition always records their observed digest and byte
-length. Native Opus retention keeps audio-only inputs verbatim. Opus inputs with
+`retain_source=True` retains acquired media and prepared Opus. The effective
+boolean is frozen in the job request and acquisition/preparation records.
+The bundle keeps supplied or downloaded info JSON when available, native worker
+JSONL and logs, worker requests, model/runtime identity snapshots, catalog and
+price evidence, map, plans and projections. Acquisition records source SHA-256,
+size, local path or URL, format selection, info JSON identity, container and
+streams. Preparation records the prepared identity, PCM identity and clock.
+Native Opus preparation uses audio-only inputs verbatim. Opus inputs with
 video or other non-audio streams are remuxed into audio-only Matroska with stream
-copy and preserved source timestamps; original containers require source retention.
+copy and preserved source timestamps. Derived Opus uses bitexact encoding for
+[digest-checked reproduction](evidence-storage.md#source-custody).
 Absent supplier metadata stays unknown; local acquisition does not fabricate an
 info JSON file. No operation installs engines or downloads models. OpenAI and
 OpenRouter routes execute through the cloud engine.
@@ -591,7 +594,8 @@ facts are null. The groups are:
   version, format ID, info JSON file/digest and media file/digest, byte length,
   codec, bitrate and duration in milliseconds.
 - `retained_audio`: file, digest, bytes, codec, bitrate, `native`, `remux` or `transcode`
-  derivation, and source digest when derived.
+  derivation, and source digest when derived. The file is null when media is
+  cited; its digest and byte length still identify the prepared rendition.
 - `inference`: engine/version, model/repository/revision/manifest digest,
   model acquisition provenance (`hub-verified`, `supplier-asserted`, or unknown),
   observed device/compute type, decoding, language, local/cloud route kind,
@@ -759,7 +763,8 @@ effective arguments and a reference to the verbatim ffprobe JSON. A changing
 file, absent audio or unknown duration causes a typed `invalid-request` refusal.
 `SuppliedProvenance(info_json, yt_dlp_version, format_id)` records caller assertions
 separately from observed facts. Its exact JSON bytes are retained; assertions do
-not establish the file's origin. Source retention is an explicit local option.
+not establish the file's origin. Source retention is an explicit option; the record cites its local path and
+`custody_subject` whether or not source bytes enter closure.
 
 `acquire_url(url, writer, work_directory=...)` runs yt-dlp with configuration
 disabled, selects an audio-only format, prefers native Opus and otherwise uses
@@ -780,10 +785,11 @@ optional source and info JSON references, selected format ID and a usable path.
 `runner(argv) -> CompletedProcess[bytes]` is the subprocess seam for yt-dlp,
 ffprobe and ffmpeg; failures expose a `ProviderFailure` with a recovery operation.
 
-## Retained audio and reference samples
+## Prepared audio and reference samples
 
 `ai_transcribe.prepare.prepare_audio(acquired, writer, work_directory=...,
-retain_pcm=False, opus_kbps=64)` retains audio-only native Opus bytes unchanged.
+retain_pcm=False, retain_audio=False, opus_kbps=64)` prepares audio-only native
+Opus bytes unchanged. `retain_audio=True` retains the prepared media.
 Containers with non-audio streams and Opus are remuxed without re-encoding to
 audio-only Matroska, with `opus-remux` policy, exact arguments and input/output
 digests. The remux preserves source timestamps and Opus packet payloads. Other
@@ -792,14 +798,15 @@ codecs produce audio-only Opus with libopus; the bitrate accepts integers from
 artifacts. A derived artifact records source format ID and container, input and
 output digests and lengths, ffmpeg identity, exact arguments and filters.
 
-The retained file is decoded to 16-bit mono PCM WAV at 16 kHz. Preparation
+The prepared media is decoded to 16-bit mono PCM WAV at 16 kHz. Preparation
 records its input/output digests, sample count, format and retention policy.
 The WAV is disposable by default: `PreparedAudio.path` stays available in an
 owned temporary directory until `close()` or context-manager exit. With
 `retain_pcm=True` it names a retained bundle artifact. Logs and digest records
 are retained in both cases; an intentionally disposable WAV is not a closure
-reference or a missing-artifact gap. Retained audio is available through
-`retained_audio`, and its derivation through `retained_record`.
+reference or a missing-artifact gap. `retained_audio` is an optional bundle
+reference; `retained_content` binds the prepared media regardless of retention,
+and `retained_record` describes its derivation.
 
 `SampleClock(offset, rate)` maps a reference sample index to source audio
 presentation time: `offset + index * rate`, with rate in seconds per sample.

@@ -21,11 +21,11 @@ from .local.assets import LocalError
 from .local.launch import launch_worker
 from .passes import (PRODUCER, align as align_pass, auxiliary_route, identify_language, inputs,
                      layer_outcomes, pass_record, select_layers, job_outcome)
-from .prepare import PreparedAudio, _decode_reports, _ffmpeg, _wav_samples
+from .prepare import PreparedAudio
 from .project import Projection, merge_timing, project, read_worker_output
 from .provider import ProviderPolicy, RouteObservation
 from .segment import PlannedAudio, SegmentedAudio
-from .stage_tools import ByteObservation, invalid, observe, published, record, run, subprocess_runner
+from .stage_tools import ByteObservation, invalid, observe, published, record, subprocess_runner
 
 
 def _source(source, store):
@@ -88,12 +88,13 @@ def _prior_languages(header, records):
 
 def enrich(source, *, align=False, identify_language=False, language=None, route=None, profile=None,
            projection=None, bundle_dir=None, operation_key=None, wait=True, store=None, policy=None,
-           runner=subprocess_runner, worker=launch_worker, authority=None):
+           runner=subprocess_runner, worker=launch_worker, authority=None, source_path=None, custody=None):
     if store is None:
         with JobStore() as owned:
             return enrich(source, align=align, identify_language=identify_language, language=language, route=route,
                 profile=profile, projection=projection, bundle_dir=bundle_dir, operation_key=operation_key,
-                wait=wait, store=owned, policy=policy, runner=runner, worker=worker, authority=authority)
+                wait=wait, store=owned, policy=policy, runner=runner, worker=worker, authority=authority,
+                source_path=source_path, custody=custody)
     if not align and not identify_language:
         raise invalid("passes", "Request --align or --identify-language")
     if language is not None and (not isinstance(language, str) or not language or language == "auto"):
@@ -112,6 +113,10 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
         "align_route": _route(policy, "qwen3-align", route if align else None, profile) if align else None,
         "language_route": _route(policy, "faster-whisper", route if not align else None, profile) if lid else None,
         "policy": {key: value for key, value in policy.scope().items() if key != "as_of"}}
+    from .settings import read_settings
+    from .custody import validate_settings
+    request["source_path"] = str(Path(source_path).expanduser().absolute()) if source_path else None
+    request["custody"] = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
     digest = str(Sha256.of(json_bytes(request)))
     destination = Path(bundle_dir).expanduser().absolute() if bundle_dir else directory.parent / "contributions" / digest
     if destination == directory or destination.is_relative_to(directory):
@@ -167,7 +172,7 @@ def _copy_source(directory, manifest, writer):
     writer.manifest = replace(writer.manifest, gaps=manifest.gaps)
 
 
-def _prepared(writer, records, planned, work, runner):
+def _prepared(writer, records, planned, work, runner, *, source_path=None, custody=None):
     preparation = next((r for r in records if r.kind == "preparation"
                         and r.data["output"]["sha256"] == str(planned.plan.reference_sha256)), None)
     if preparation is None:
@@ -175,33 +180,21 @@ def _prepared(writer, records, planned, work, runner):
     data = preparation.data
     retained_record = next(r for r in records if r.kind == "retained-audio"
                            and Reference(f"records/{r.id}.json") in preparation.references)
-    retained = next(ref for ref in retained_record.references if ref.path.startswith("files/") and
-        any(a.path == ref.path and str(a.sha256) == data["input"]["sha256"] for a in writer.manifest.files))
+    retained = next((ref for ref in retained_record.references if ref.path.startswith("files/") and
+        any(a.path == ref.path and str(a.sha256) == data["input"]["sha256"] for a in writer.manifest.files)), None)
     pcm = Reference.from_dict(data["pcm"]) if data["pcm"] else None
-    if pcm:
-        path = writer.directory.absolute() / pcm.path
-    else:
-        path = work / "reference.wav"
-        filters = preparation.options["filters"]
-        argv = _ffmpeg(writer.directory.absolute() / retained.path, path, filters,
-                       ["-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1"])
-        result = run(runner, argv)
-        decoded_clock, samples, _, diagnostics = _decode_reports(result.stderr)
-        clock = SampleClock(data["source_offset"] + decoded_clock.offset, decoded_clock.rate)
-        if clock.to_dict() != data["clock"] or samples != data["samples"]:
-            raise invalid("clock", "Reprepared audio does not reproduce the recorded source clock")
-        log = published(writer.add_bytes(json_bytes(diagnostics), extension="json", role="ffmpeg-reference-log"), "clock")
-        record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "reference-reuse", PRODUCER,
-            {"argv": argv, "filters": filters}, Status(Processing.SUCCEEDED),
-            (Reference(f"records/{preparation.id}.json"), retained, log),
-            {"clock": clock.to_dict(), "samples": samples, "expected_pcm": data["output"]}))
-    content = observe(path)
-    if content.to_dict() != data["output"] or _wav_samples(path) != data["samples"]:
-        raise invalid("reference_pcm", "Reused PCM must have the exact recorded digest and sample count")
+    from .custody import reference_audio
+    path = reference_audio(writer.directory, writer.manifest, records, preparation, work,
+                           runner=runner, source_path=source_path, custody=custody)
     clock = SampleClock.from_dict(data["clock"])
     if (clock != planned.plan.clock or data["samples"] != planned.plan.samples
             or data["sample_rate"] != planned.plan.sample_rate):
         raise invalid("clock", "Preparation and executed plan clocks must agree")
+    content = observe(path)
+    record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "reference-reuse", PRODUCER,
+        {"source_path": str(source_path) if source_path else None}, Status(Processing.SUCCEEDED),
+        tuple(ref for ref in (Reference(f"records/{preparation.id}.json"), retained, pcm) if ref),
+        {"clock": clock.to_dict(), "samples": data["samples"], "expected_pcm": data["output"]}))
     retained_content = ByteObservation.from_dict(data["input"])
     return PreparedAudio(path, content, data["samples"], data["sample_rate"], clock,
         Reference(f"records/{preparation.id}.json"), pcm, retained, Reference(f"records/{retained_record.id}.json"), retained_content)
@@ -264,7 +257,8 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
     segmentation = SegmentedAudio(read_map(f"records/{header.segmentation_id}.json",
                                            lambda path: read_bytes(writer.directory / path)),
                                  Reference(f"records/{header.segmentation_id}.json"), planned.plan.reference_sha256)
-    prepared = _prepared(writer, records, planned, work, runner)
+    prepared = _prepared(writer, records, planned, work, runner, source_path=request.get("source_path"),
+                         custody=request.get("custody"))
     inference = next((r for r in records if r.kind == "inference" and Reference(f"records/{r.id}.json") in header.references), None)
     if inference is None:
         raise invalid("inference", "Selected projection has no transcription inference source")

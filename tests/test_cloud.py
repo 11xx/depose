@@ -478,12 +478,11 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
     assert float(probe["format"].get("start_time", 0)) == 0
     assert probe["streams"][0]["codec_name"] == adaptation["codec"]
     preparation = next(r for r in records(directory) if r.kind == "preparation")
-    retained = next(a for a in EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json")).files
-                    if a.role == "retained-audio")
-    reference = tmp_path / "reference.wav"
-    subprocess.run(["ffmpeg", "-v", "error", "-i", str(directory / retained.path),
-                    "-af", preparation.options["filters"], "-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1",
-                    str(reference)], check=True)
+    from ai_transcribe.custody import reference_audio
+    work = tmp_path / "regenerated-reference"
+    work.mkdir()
+    reference = reference_audio(directory, EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json")),
+                                records(directory), preparation, work)
     assert str(Sha256.of(read_bytes(reference))) == preparation.data["output"]["sha256"]
     regenerated = tmp_path / f"regenerated.{extension}"
     subprocess.run(["ffmpeg", "-v", "error", "-i", str(reference), "-map", "0:a:0", "-vn",

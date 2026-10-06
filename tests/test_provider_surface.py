@@ -178,7 +178,8 @@ def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
         assert data[group]["references"]
         for ref in data[group]["references"]:
             assert ref["path"] in inventory
-    for group in (data["retained_audio"], data["projection"], data["acquisition"]["info_json"], data["acquisition"]["media"]):
+    assert data["retained_audio"]["file"] is None
+    for group in (data["projection"], data["acquisition"]["info_json"]):
         artifact = inventory[group["file"]]
         assert group["sha256"] == str(artifact.sha256) == hashlib.sha256(read_bytes(directory / group["file"])).hexdigest()
     assert data["acquisition"]["info_json"]["sha256"] == hashlib.sha256(read_bytes(Path(request.info_json))).hexdigest()
@@ -365,6 +366,7 @@ def test_explicit_model_does_not_expand_to_cloud_and_request_conflict_is_invalid
 @pytest.mark.parametrize("missing", [False, True])
 def test_result_rechecks_reference_integrity(context, tmp_path, missing):
     request, policy, store = context
+    request = replace(request, retain_source=True)
     install_assets(policy, tmp_path, profile="cpu")
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=fake_worker)
     data = summary(Path(request.bundle_dir))

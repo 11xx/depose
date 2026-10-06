@@ -1,4 +1,4 @@
-"""Retained Opus and disposable reference PCM with explicit source clocks."""
+"""Prepared Opus and reference PCM with explicit source clocks and retention."""
 from __future__ import annotations
 
 import re
@@ -30,7 +30,7 @@ class PreparedAudio:
     clock: SampleClock
     record: Reference
     pcm: Reference | None
-    retained_audio: Reference
+    retained_audio: Reference | None
     retained_record: Reference
     retained_content: ByteObservation
     _temporary: Path | None = field(default=None, repr=False, compare=False)
@@ -103,7 +103,7 @@ def _ffmpeg(source: Path, output: Path, filters: str, codec_args: list[str]) -> 
 
 
 def prepare_audio(acquired: AcquiredMedia, writer: EvidenceWriter, *, work_directory: Path,
-                  retain_pcm: bool = False, opus_kbps: int = 64,
+                  retain_pcm: bool = False, retain_audio: bool = False, opus_kbps: int = 64,
                   runner: Runner = subprocess_runner) -> PreparedAudio:
     if type(opus_kbps) is not int or not 1 <= opus_kbps <= 64:
         raise invalid("opus_kbps", "Retained Opus bitrate must be an integer from 1 to 64 kbps")
@@ -116,36 +116,39 @@ def prepare_audio(acquired: AcquiredMedia, writer: EvidenceWriter, *, work_direc
         source_offset = 0.0
         audio_only = all(stream.get("codec_type") == "audio" for stream in acquired.facts.streams)
         if acquired.facts.codec == "opus" and audio_only:
-            retained = acquired.source or import_file(writer, acquired.path, acquired.facts.content,
+            retained = acquired.source or (import_file(writer, acquired.path, acquired.facts.content,
                                                        extension=_extension(acquired.path),
-                                                       role="retained-audio")
+                                                       role="retained-audio") if retain_audio else None)
+            retained_path = writer.directory.absolute() / retained.path if retained else acquired.path
             retained_content = acquired.facts.content
             retained_record = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "retained-audio",
                 PRODUCER, {"policy": "native-opus", "verbatim": True}, Status(Processing.SUCCEEDED),
-                (acquired.record, retained), {"content": retained_content.to_dict(), "derived": False}))
+                tuple(ref for ref in (acquired.record, retained) if ref), {"content": retained_content.to_dict(), "derived": False}))
         elif acquired.facts.codec == "opus":
             output = temporary / "retained.mka"
             argv = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-n", "-copyts",
                     "-i", str(acquired.path), "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1",
-                    "-c:a", "copy", "-avoid_negative_ts", "disabled", str(output)]
+                    "-bitexact", "-fflags", "+bitexact", "-c:a", "copy", "-avoid_negative_ts", "disabled", str(output)]
             result = run(runner, argv)
             log = published(writer.add_bytes(result.stderr, extension="txt", role="ffmpeg-remux-log"), "ffmpeg")
             facts = probe_media(output, writer, runner=runner)
             if facts.codec != "opus" or any(stream.get("codec_type") != "audio" for stream in facts.streams):
                 raise invalid("retained_audio", "ffmpeg must remux audio-only Opus")
             retained_content = facts.content
-            retained = import_file(writer, output, retained_content, extension="mka", role="retained-audio")
+            retained = import_file(writer, output, retained_content, extension="mka", role="retained-audio") if retain_audio else None
+            retained_path = writer.directory.absolute() / retained.path if retained else output
             retained_record = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "retained-audio",
                 ffmpeg, {"policy": "opus-remux", "argv": argv, "audio_codec": "copy",
                          "timestamp_policy": "preserve-source"}, Status(Processing.SUCCEEDED),
-                (acquired.record, retained, log, facts.probe_output),
+                tuple(ref for ref in (acquired.record, retained, log, facts.probe_output) if ref),
                 {"derived": True, "input": acquired.facts.content.to_dict(), "output": retained_content.to_dict(),
                  "source_format_id": acquired.format_id, "source_container": acquired.facts.container}))
-            output.unlink()
+            if retained:
+                output.unlink()
         else:
             output = temporary / "retained.opus"
             filters = "aresample=48000,ashowinfo,asetpts=PTS-STARTPTS"
-            argv = _ffmpeg(acquired.path, output, filters, ["-c:a", "libopus", "-b:a", f"{opus_kbps}k"])
+            argv = _ffmpeg(acquired.path, output, filters, ["-bitexact", "-flags:a", "+bitexact", "-c:a", "libopus", "-b:a", f"{opus_kbps}k"])
             result = run(runner, argv)
             source_clock, _, reports, diagnostics = _decode_reports(result.stderr)
             source_offset = source_clock.offset
@@ -154,15 +157,16 @@ def prepare_audio(acquired: AcquiredMedia, writer: EvidenceWriter, *, work_direc
             if facts.codec != "opus" or any(stream.get("codec_type") == "video" for stream in facts.streams):
                 raise invalid("retained_audio", "ffmpeg must produce audio-only Opus")
             retained_content = facts.content
-            retained = import_file(writer, output, retained_content, extension="opus", role="retained-audio")
+            retained = import_file(writer, output, retained_content, extension="opus", role="retained-audio") if retain_audio else None
+            retained_path = writer.directory.absolute() / retained.path if retained else output
             retained_record = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "retained-audio",
                 ffmpeg, {"policy": "opus-transcode", "opus_kbps": opus_kbps, "argv": argv, "filters": filters},
-                Status(Processing.SUCCEEDED), (acquired.record, retained, log, facts.probe_output),
+                Status(Processing.SUCCEEDED), tuple(ref for ref in (acquired.record, retained, log, facts.probe_output) if ref),
                 {"derived": True, "input": acquired.facts.content.to_dict(), "output": retained_content.to_dict(),
                  "source_format_id": acquired.format_id, "source_container": acquired.facts.container,
                  "source_clock": source_clock.to_dict(), "padding_priming_reports": reports}))
-            output.unlink()
-        retained_path = writer.directory.absolute() / retained.path
+            if retained:
+                output.unlink()
         path = temporary / "reference.wav"
         filters = "aformat=sample_fmts=s16:channel_layouts=mono,aresample=16000,ashowinfo,asetpts=PTS-STARTPTS"
         argv = _ffmpeg(retained_path, path, filters, ["-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1"])
@@ -176,8 +180,8 @@ def prepare_audio(acquired: AcquiredMedia, writer: EvidenceWriter, *, work_direc
         pcm = import_file(writer, path, content, extension="wav", role="reference-pcm") if retain_pcm else None
         log = published(writer.add_bytes(json_bytes(diagnostics), extension="json", role="ffmpeg-reference-log"), "ffmpeg")
         reference = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "preparation", ffmpeg,
-            {"retain_pcm": retain_pcm, "argv": argv, "filters": filters}, Status(Processing.SUCCEEDED),
-            (acquired.record, retained_record, retained, log, *((pcm,) if pcm else ())),
+            {"retain_pcm": retain_pcm, "retain_source": retain_audio, "argv": argv, "filters": filters}, Status(Processing.SUCCEEDED),
+            tuple(ref for ref in (acquired.record, retained_record, retained, log, pcm) if ref),
             {"derived": True, "input": retained_content.to_dict(), "output": content.to_dict(),
              "sample_rate": SAMPLE_RATE, "channels": 1, "bits_per_sample": 16, "samples": samples,
              "clock": clock.to_dict(), "clock_basis": "source-audio-presentation-timestamps",

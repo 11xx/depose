@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from .domain import (EvidenceRecord, IdKind, OpaqueId, Producer, Processing,
                      Reference, Status, Wire)
 from .evidence import EvidenceWriter
+from .custody import subject
 from .stage_tools import (ByteObservation, Runner, identity, import_file, invalid,
                           json_object, observe, published, record, run, subprocess_runner)
 
@@ -97,9 +98,9 @@ def acquire_local(path: Path, writer: EvidenceWriter, *, provenance: SuppliedPro
                     "yt_dlp_version": provenance.yt_dlp_version, "format_id": provenance.format_id}
     identifier = OpaqueId.mint(IdKind.ACQUISITION)
     reference = record(writer, EvidenceRecord(identifier, "acquisition", PRODUCER,
-        {"source_type": "local", "retain_source": retain_source}, Status(Processing.SUCCEEDED),
+        {"source_type": "local", "local_path": str(path), "retain_source": retain_source}, Status(Processing.SUCCEEDED),
         tuple(item for item in (facts.probe_output, source, info) if item is not None),
-        {"observation": facts.to_dict(), "provenance": supplied}))
+        {"observation": facts.to_dict(), "custody_subject": subject(facts.content), "provenance": supplied}))
     return AcquiredMedia(identifier, writer.directory.absolute() / source.path if source else path,
                          facts, reference, source, info, provenance.format_id if provenance else None)
 
@@ -140,7 +141,7 @@ def select_audio(metadata: dict) -> dict:
 
 
 def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
-                runner: Runner = subprocess_runner, cookies_from_browser: str | None = None, retain_source: bool = True) -> AcquiredMedia:
+                runner: Runner = subprocess_runner, cookies_from_browser: str | None = None, retain_source: bool = False) -> AcquiredMedia:
     parsed = urlparse(url)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
         raise invalid("source", "URL acquisition requires an HTTP or HTTPS URL")
@@ -183,7 +184,7 @@ def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
             {"source_type": "url", "url": url, "metadata_argv": metadata_argv, "download_argv": argv,
              "format_policy": "original-audio-native-opus-else-best", "retain_source": retain_source},
             Status(Processing.SUCCEEDED), tuple(ref for ref in (facts.probe_output, source, info, selection) if ref),
-            {"observation": facts.to_dict(), "selected_format": selected,
+            {"observation": facts.to_dict(), "custody_subject": subject(facts.content), "selected_format": selected,
              "format_id": format_id, "yt_dlp": downloader.to_dict(), "ffmpeg": ffmpeg.to_dict(),
              "info_json": info.to_dict(), "selection_info": selection.to_dict()}))
         keep_download = source is None

@@ -159,7 +159,7 @@ def test_url_download_keeps_actual_bytes_and_prefers_native_opus(tmp_path, write
         formats.insert(0, audio_format("251", "opus"))
     formats.append(audio_format("251-es", "opus", language="es", original=False))
     tools = FakeTools(formats)
-    acquired = acquire_url(URL, writer, work_directory=tmp_path, runner=tools)
+    acquired = acquire_url(URL, writer, work_directory=tmp_path, runner=tools, retain_source=True)
     assert acquired.format_id == ("251" if native else "140")
     assert read_bytes(acquired.path) == tools.download_bytes
     assert read_bytes(writer.directory / acquired.info_json.path) == tools.actual_info
@@ -191,7 +191,7 @@ def test_original_language_marker_without_note_is_honored(tmp_path, writer):
     original = audio_format("140", "aac")
     original["format_note"] = "medium"
     tools = FakeTools([original, audio_format("251-es", "opus", language="es", original=False)])
-    assert acquire_url(URL, writer, work_directory=tmp_path, runner=tools).format_id == "140"
+    assert acquire_url(URL, writer, work_directory=tmp_path, runner=tools, retain_source=True).format_id == "140"
 
 
 @pytest.mark.parametrize("case", ["dub-only", "video-only", "ambiguous", "changed-format", "missing-source",
@@ -219,7 +219,7 @@ def test_acquisition_refusals_are_typed(tmp_path, writer, case):
         tools.failed_tool = "ffprobe"
     with pytest.raises(ProviderFailure) as exc:
         if case in ("dub-only", "video-only", "ambiguous", "changed-format"):
-            acquire_url(URL, writer, work_directory=tmp_path, runner=tools)
+            acquire_url(URL, writer, work_directory=tmp_path, runner=tools, retain_source=True)
         else:
             provenance = SuppliedProvenance(b'{} {}') if case == "invalid-provenance" else None
             acquire_local(source, writer, provenance=provenance, runner=tools)
@@ -237,7 +237,7 @@ def test_prepare_retained_policy_and_disposable_pcm(tmp_path, writer, native, re
     tools.decode_offset = 0.25
     tools.transcode_offset = 2.0
     acquired = acquire_local(source, writer, runner=tools)
-    with prepare_audio(acquired, writer, work_directory=tmp_path, retain_pcm=retain_pcm, runner=tools) as prepared:
+    with prepare_audio(acquired, writer, retain_audio=True, work_directory=tmp_path, retain_pcm=retain_pcm, runner=tools) as prepared:
         assert prepared.samples == 20000
         assert prepared.duration == 1.25
         assert prepared.clock.source_time(16000) == (1.25 if native else 3.25)
@@ -286,7 +286,7 @@ def test_preparation_refusals_are_typed_and_clean_temporary_files(tmp_path, writ
     if case == "changed-source":
         source.write_bytes(b"changed audio")
     with pytest.raises(ProviderFailure) as exc:
-        prepare_audio(acquired, writer, work_directory=tmp_path,
+        prepare_audio(acquired, writer, retain_audio=True, work_directory=tmp_path,
                       opus_kbps=65 if case == "bitrate" else 64, runner=tools)
     assert exc.value.problem.code is ErrorCode.INVALID_REQUEST
     assert exc.value.problem.recovery
@@ -298,7 +298,7 @@ def test_lower_opus_bitrate_is_recorded(tmp_path, writer):
     source.write_bytes(b"aac")
     tools = FakeTools(codec="aac", duration=0.25)
     acquired = acquire_local(source, writer, provenance=SuppliedProvenance(b'{}', format_id="140"), runner=tools)
-    with prepare_audio(acquired, writer, work_directory=tmp_path, opus_kbps=32, runner=tools) as prepared:
+    with prepare_audio(acquired, writer, retain_audio=True, work_directory=tmp_path, opus_kbps=32, runner=tools) as prepared:
         retained = read_record(writer, prepared.retained_record)
         assert retained.options["opus_kbps"] == 32
         assert retained.data["source_format_id"] == "140"
@@ -316,7 +316,7 @@ def test_video_opus_remux_preserves_packets_and_source_clock(tmp_path, writer):
     acquired = acquire_local(source, writer)
     def probe(path, *args):
         return json.loads(subprocess.check_output(["ffprobe", "-v", "error", *args, "-of", "json", str(path)]))
-    with prepare_audio(acquired, writer, work_directory=tmp_path) as prepared:
+    with prepare_audio(acquired, writer, retain_audio=True, work_directory=tmp_path) as prepared:
         retained = writer.directory / prepared.retained_audio.path
         streams = probe(retained, "-show_streams")["streams"]
         assert len(streams) == 1 and streams[0]["codec_type"] == "audio"
@@ -346,7 +346,7 @@ def test_synthetic_ffmpeg_preparation_preserves_nonzero_clock(tmp_path, writer, 
                     "-af", "asetpts=PTS+2/TB", "-c:a", codec, str(source)],
                    check=True, capture_output=True)
     acquired = acquire_local(source, writer)
-    with prepare_audio(acquired, writer, work_directory=tmp_path) as prepared:
+    with prepare_audio(acquired, writer, retain_audio=True, work_directory=tmp_path) as prepared:
         assert 1.97 < prepared.clock.offset < 2.01
         assert 3.0 <= prepared.clock.source_time(prepared.samples) < 3.01
         assert prepared.sample_rate == 16000
@@ -363,7 +363,7 @@ def prepared(tmp_path, writer):
     source.write_bytes(b"native audio")
     tools = FakeTools(duration=121.25)
     acquired = acquire_local(source, writer, runner=tools)
-    with prepare_audio(acquired, writer, work_directory=tmp_path, runner=tools) as reference:
+    with prepare_audio(acquired, writer, retain_audio=True, work_directory=tmp_path, runner=tools) as reference:
         yield reference
 
 
@@ -545,7 +545,7 @@ def test_minimum_region_duration_preserves_every_sample(tmp_path, writer, durati
     source.write_bytes(b"native audio")
     tools = FakeTools(duration=duration)
     acquired = acquire_local(source, writer, runner=tools)
-    with prepare_audio(acquired, writer, work_directory=tmp_path, runner=tools) as reference:
+    with prepare_audio(acquired, writer, retain_audio=True, work_directory=tmp_path, runner=tools) as reference:
         segmentation = segment_audio(reference, writer)
         assert [(r.start, r.end) for r in segmentation.speech_map.regions] == expected
         options = read_record(writer, segmentation.record).options

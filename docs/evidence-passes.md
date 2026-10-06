@@ -312,15 +312,19 @@ Inherited summaries describe their original projections. The contribution
 record selects its merged projection and enrichment summary. Consumers verify
 the source-manifest digest and every inherited artifact against that manifest,
 then the contribution's ordinary closure and consumed digests before merging.
-The source directory need not remain accessible because its exact closure is
-retained in the contribution. Chained contributions preserve these bindings.
+The source bundle directory need not remain accessible because its exact
+closure is retained in the contribution. Cited media remains external to that
+closure and must be resolved for passes that consume audio. Chained contributions preserve these bindings.
 Primary bundles stay unchanged; consumers that ignore contributions continue
 to read their existing summary and projection contract. Contribution ingestion
 is a separate consumer operation and never overwrites source evidence.
 
 Retained reference PCM is reused verbatim. If it is disposable, preparation
-decodes retained audio with the recorded preparation recipe and composes the
-recorded source offset. PCM digest, sample count, sample rate and source clock
+uses the [source resolver](evidence-storage.md#source-custody), reproduces
+prepared audio with the recorded recipe and composes the recorded source offset.
+`enrich --source-path /srv/media/recording.webm` supplies a candidate; Python
+callers pass `source_path` to `enrich`. The enrichment request freezes that path
+and its custody configuration. PCM digest, sample count, sample rate and source clock
 must equal the original preparation before a pass runs. Clock equality alone
 cannot authorize different samples. A mismatch is a typed refusal with no
 inference. Qwen3 alignment admits inputs of at most 300 seconds, measured from

@@ -45,6 +45,8 @@ def _parse_args(argv):
     parser.add_argument("--profile", "--device", dest="profile", choices=("cpu", "cuda"))
     parser.add_argument("--compute-type", choices=("float16", "int8_float16", "int8", "bfloat16", "float32"))
     parser.add_argument("--force", action="store_true", help="Start a separate job and retain prior evidence and exports")
+    parser.add_argument("--keep-source", action="store_true", default=None, help="Retain acquired and prepared source media in the bundle")
+    parser.add_argument("--no-keep-source", dest="keep_source", action="store_false", help="Cite source media without retaining it")
     parser.add_argument("--keep-temp-media", action="store_true", help="Retain original source and reference PCM alongside the evidence")
     parser.add_argument("--render-only", action="store_true", help="Export an existing source, directory or bundle without network or inference")
     parser.add_argument("--check-auth", action="store_true")

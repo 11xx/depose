@@ -51,15 +51,112 @@ storage reader treat compressed bundles as corrupt. Versions without store-versi
 
 Upload audio is temporary job data. Transport adaptations retain its digest,
 length, sample interval, codec parameters and encoder identity. The preparation
-record describes decoding retained media and its reference PCM digest and
-clock. Byte reproduction requires the same encoder version and bitexact flags.
+record describes decoding prepared media and its reference PCM digest and
+clock. Media is retained only by explicit source or PCM retention policy. Byte reproduction requires the same encoder version and bitexact flags.
 HTTP responses retain their logical bytes. Requests retain audio-free skeletons,
-wire templates, payload digests and transport-plan recipes. Reconstruction checks
-the reference PCM, upload audio and final payload digests without network access.
+wire templates, payload digests and transport-plan recipes. Reconstruction resolves the source when needed and checks
+the reference PCM, upload audio and final payload digests. Retained or locally
+resolved sources require no network access.
 Historical full request bodies are byte-preserving reconstruction sources. Historical bundles with separate upload audio remain valid.
 
 The binding is `zstandard==0.25.0`, locked in `uv.lock`, under BSD-3-Clause.
 It supports Python 3.12 independently of standard-library zstd availability.
+
+## Source custody
+
+A bundle's closure contains evidence records and optional retained media.
+Cited source media is outside closure: verification, conversion, evidence `cat`
+and re-projection from retained hypotheses do not acquire audio. Later alignment,
+language passes and request-payload regeneration use a common source resolver.
+The acquisition record binds SHA-256, size, container, streams, local path or
+URL, extractor format, info JSON digest and `custody_subject`. Preparation binds
+prepared-media bytes, reference PCM bytes, sample count, sample rate and clock.
+`--keep-source` (Python `retain_source=True`) retains acquired and prepared media;
+`--keep-temp-media` also keeps PCM. `--no-keep-source` overrides a configured
+retention default. The job request and bundle records freeze retention.
+
+Resolution uses a verified bundle copy first, then a caller-supplied path,
+configured custodian, recorded local path and finally re-acquisition from the
+recorded URL with the exact format ID. Every candidate requires the recorded
+SHA-256 and size. Failed candidates allow the next location to be tried; if none
+match, the refusal includes the recorded identity and attempted locations and
+observations. A changed URL rendition cannot replace the recorded source.
+Prepared Opus reproduction checks its own digest before decoding; PCM digest,
+sample count and clock must match before any later pass. Tool-version changes
+can prevent byte reproduction and cause a refusal.
+
+```sh
+ai-transcribe /srv/media/recording.webm --keep-source
+ai-transcribe enrich JOB_ID --align --language en --source-path /srv/media/recording.webm
+```
+
+Python `reconstruct_request` and `reconstruct_snapshot` accept `source_path` and
+an optional `custody` configuration dictionary; otherwise they use operator
+settings. Both retained historical bundles and cited bundles use these readers.
+
+Optional settings in `$XDG_CONFIG_HOME/ai-transcribe/settings.toml`:
+
+```toml
+[custody]
+retain_source = false
+custodian = "mediahold"
+root = "/srv/media/archive"
+archive_id = "00000000-0000-0000-0000-000000000001"
+```
+
+Omit `custodian`, `root` and `archive_id` together to disable custodian lookup.
+Ai-transcribe requires no mediahold installation when it is unconfigured. A
+configured lookup calls `mediahold resolve --root ROOT --request - --json`, with
+`mediahold.request/1`, the expected archive UUID, caller `ai-transcribe`, the
+recorded subject, null profile and `media` requirement. It accepts
+`mediahold.result/1` containing `mediahold.resolve/1` captures and hashes matching
+managed or external holdings itself. Resolve does not establish availability.
+An absent executable or unavailable holding allows local/URL fallback.
+
+### Explicit mediahold deposit
+
+Ai-transcribe never deposits automatically. An operator keeps a source by
+saving its acquired bytes (for URL input, `--keep-source` preserves them) and
+submitting a `mediahold deposit` request. Use the acquisition's `custody_subject`
+unchanged, its observed digest/size/container/streams, and the acquired media
+path. Prepared Opus is a derivative and does not stand in for acquired bytes.
+Use a fresh operation key, the archive's actual UUID, the recorded acquisition
+time with its authority, and the actual producer/downloader identities.
+
+An illustrative request, with a placeholder digest, is:
+
+```json
+{
+  "schema": "mediahold.request/1",
+  "expected_archive_id": "00000000-0000-0000-0000-000000000001",
+  "caller_id": "ai-transcribe",
+  "operation_key": "deposit-example-source",
+  "subjects": [{"platform": "ai-transcribe", "kind": "sources", "native_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+  "profile": null,
+  "requirements": ["media"],
+  "bounds": {},
+  "deposit": [{
+    "subject": {"platform": "ai-transcribe", "kind": "sources", "native_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "canonical_url": "https://www.example.com/watch/example",
+    "captured_at": "2026-01-01T00:00:00Z",
+    "time_authority": "fetched",
+    "producer": {"name": "example-downloader", "version": "1"},
+    "artifacts": [{"artifact_id": "source", "source_path": "/srv/media/source.webm", "child_id": null,
+      "role": "media", "format_id": "example-format", "container": "matroska,webm", "streams": [],
+      "size": 15, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]
+  }]
+}
+```
+
+```sh
+mediahold deposit --root /srv/media/archive --request /srv/media/deposit.json --json
+mediahold verify --root /srv/media/archive --request /srv/media/deposit.json --json
+```
+
+Source paths must be absolute regular files without symlink traversal. Deposit
+copies declared bytes and checks their size and digest. Keep the original until
+fresh verification establishes custody availability. Mediahold's deposit and
+resolve interfaces express this workflow without an ai-transcribe dependency.
 
 ## Codec measurements
 

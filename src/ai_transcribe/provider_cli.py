@@ -10,7 +10,7 @@ from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status,
 from .settings import add_policy_arguments, effective_policy, settings_path
 from .cloud_retry import policy as retry_policy
 from .cloud_turns import arguments as text_arguments, policy as text_policy
-from .settings import retry_arguments
+from .settings import retry_arguments, read_settings
 from .region_policy import add_region_arguments, region_arguments, effective_region_policies
 from .stage_tools import invalid
 from .surface import ProvideRequest
@@ -86,12 +86,14 @@ def main(argv):
     execution.add_argument("--diarize", action="store_true")
     execution.add_argument("--chunk-seconds", type=float, default=60)
     execution.add_argument("--keep-temp-media", action="store_true")
-    execution.add_argument("--keep-source", action="store_true")
+    execution.add_argument("--keep-source", action="store_true", default=None)
+    execution.add_argument("--no-keep-source", dest="keep_source", action="store_false")
     execution.add_argument("--cookies-from-browser")
     execution.add_argument("--operation-key")
     execution.add_argument("--json", action="store_true")
     enrichment = commands.add_parser("enrich")
     enrichment.add_argument("source")
+    enrichment.add_argument("--source-path", help="Candidate source media; SHA-256 must match acquisition")
     enrichment.add_argument("--align", action="store_true")
     enrichment.add_argument("--identify-language", action="store_true")
     enrichment.add_argument("--language")
@@ -112,7 +114,7 @@ def main(argv):
         elif args.command == "enrich":
             result = enrich(args.source, align=args.align, identify_language=args.identify_language,
                             language=args.language, route=args.route, profile=args.profile,
-                            projection=args.projection, bundle_dir=args.bundle_dir, operation_key=args.operation_key)
+                            projection=args.projection, bundle_dir=args.bundle_dir, operation_key=args.operation_key, source_path=args.source_path)
         elif args.command == "jobs":
             if args.operation == "compact":
                 from .jobs import JobStore
@@ -130,7 +132,7 @@ def main(argv):
                 also=tuple(args.also), sort=args.sort, use_case=args.use_case,
                 timing="any" if args.timestamps == "chunk" else args.timestamps, languages=tuple(args.language),
                 prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize,
-                region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media, retain_source=args.keep_source or args.keep_temp_media,
+                region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media, retain_source=True if args.keep_temp_media else args.keep_source,
                 cookies_from_browser=args.cookies_from_browser, **region_arguments(args)),
                 operation_key=args.operation_key)
     except ProviderFailure as exc:
@@ -157,6 +159,7 @@ def settings_view(argv):
                                   gpu_memory_margin_mb=args.gpu_memory_margin_mb)
         result = ProviderEnvelope("settings", status=Status(Processing.SUCCEEDED),
                                   data={"file": str(settings_path()), "policy": policy.evidence(),
+                                        "custody": {"retain_source": False, **read_settings().get("custody", {})},
                                         "regions": effective_region_policies(**region_arguments(args)),
                                         "cloud_text": text_policy(
                                             text_arguments(args).get("cloud_text")),

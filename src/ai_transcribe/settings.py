@@ -51,6 +51,13 @@ def read_settings(path: Path | None = None) -> dict:
         raise ValueError(f"{path}: settings: {exc}") from exc
     result = {}
     for section, fields in value.items():
+        if section == "custody":
+            from .custody import validate_settings
+            try:
+                result[section] = validate_settings(fields)
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+            continue
         if section == "regions":
             from .region_policy import validate_region_settings
             try:

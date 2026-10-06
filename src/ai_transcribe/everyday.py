@@ -50,7 +50,7 @@ def _request(args, source, info, bundle):
         use_case=args.for_use_case, timing="any" if args.timestamps == "chunk" else args.timestamps,
         languages=tuple(args.language), prompt=args.prompt, keywords=tuple(args.keyword),
         diarization=args.diarize, region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,
-        retain_source=args.keep_temp_media,
+        retain_source=True if args.keep_temp_media else args.keep_source,
         cookies_from_browser=args.cookies_from_browser, **region_arguments(args)))
 
 
