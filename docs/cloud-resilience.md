@@ -101,7 +101,8 @@ it establishes neither a refund nor a zero cost. Before another attempt,
 `exceeds()` checks the shared reservation against the job ceiling. No wait or
 retry is scheduled when another estimate would breach it. Successful responses
 use the exact reported `usage.cost` or `usage.total_cost`; absent reports leave
-the job's actual cost unknown. Reserved-but-unconfirmed spend is reported
+the job's actual cost unknown until generation metadata confirms the charge.
+Reserved-but-unconfirmed spend is reported
 separately from reported charges. Observed charges remain counted even on errors.
 
 ## Route pacing

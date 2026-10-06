@@ -361,7 +361,9 @@ def _cost(records, *, reused):
               + (f"; cancelled after {wait['elapsed_seconds']:g}s" if wait["state"] == "cancelled" else ""), file=sys.stderr)
     print(f"Reserved but unconfirmed spend: ${report['reserved_unconfirmed_cost_usd']}", file=sys.stderr)
     if report["confirmed_cost_usd"] is not None:
-        print(f"Confirmed cost: ${report['confirmed_cost_usd']}; conservative total: ${report['conservative_cost_usd']}", file=sys.stderr)
+        incomplete = " (incomplete)" if report["actual_cost_usd"] is None else ""
+        print(f"Confirmed cost subtotal: ${report['confirmed_cost_usd']}{incomplete}; "
+              f"conservative total: ${report['conservative_cost_usd']}", file=sys.stderr)
     if report["no_generation_created_unconfirmed_count"]:
         print(f"No generation created (unconfirmed): {report['no_generation_created_unconfirmed_count']} requests; "
               f"${report['no_generation_created_unconfirmed_cost_usd']} reserved", file=sys.stderr)

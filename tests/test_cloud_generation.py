@@ -74,7 +74,7 @@ def test_exact_cost_identity_usage_and_reuse(context, tmp_path, capsys):
     assert report["confirmed_cost_usd"] == report["actual_cost_usd"] == .001694444
     assert report["conservative_cost_usd"] == .001694444 and report["reserved_unconfirmed_cost_usd"] == 0
     _cost(retained, reused=False)
-    assert "Confirmed cost: $0.001694444" in capsys.readouterr().err
+    assert "Confirmed cost subtotal: $0.001694444" in capsys.readouterr().err
     render(directory, tmp_path / "exports")
     usage = json.loads((tmp_path / "exports/usage.json").read_bytes())
     assert usage["confirmed_cost_usd"] == usage["total_cost"] == .001694444
@@ -103,7 +103,9 @@ def test_retry_missing_id_keeps_unconfirmed_reservation(context, monkeypatch, ca
     assert missing["generation"]["state"] == "no-generation-created"
     assert missing["cost_confirmation"] == "unconfirmed" and missing["provider_reported_cost_usd"] is None
     _cost(records(directory), reused=False)
-    assert "No generation created (unconfirmed): 1 requests" in capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    assert "No generation created (unconfirmed): 1 requests" in stderr
+    assert "Confirmed cost subtotal: $0.001694444 (incomplete)" in stderr
     assert verify_bundle(directory) == ()
 
 
