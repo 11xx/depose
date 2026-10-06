@@ -262,6 +262,15 @@ processing, lock contention, local work and operating-system scheduling
 overhead are outside these allowances. CLI usage reports split pacing and
 retry waiting and retain the pacing allowance.
 
+The pacing allowance scales with chunk count and has no absolute job cap.
+At the defaults, a three-hour recording with 180 sixty-second transport chunks
+allocates 1,800 seconds (about thirty minutes) per attempted route plan;
+fallback, continuation and additional passes each add an allowance for their
+own planned chunks. With two-second chunks and sixty seconds of pacing allowance
+per chunk, one such plan allocates ninety hours. These are waiting allowances,
+not predicted elapsed times. An overall wall-time ceiling would require a
+separate job-deadline policy and implementation.
+
 ## Modeled timing replay
 
 The sanitized timing fixture contains 34 MAI passes and 227 requests from a
