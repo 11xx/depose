@@ -328,3 +328,24 @@ unchanged; every job remains readable and SQLite integrity checks pass.
 
 These measurements use copies. Existing full-body bundles require no migration,
 and runtime-store compaction occurs only through explicit maintenance.
+
+
+## Cited-source bundle measurements
+
+Historical archives include separate upload audio and full-body HTTP requests.
+The archival representations below omit chunk audio and replace upload request
+bodies with digest-checked recipes. The cited-source representations also omit
+acquired and prepared media, preserving their identities, provenance and clocks.
+Measurements use disposable copies; every representation passes logical closure
+verification, without inference or provider requests.
+
+| Job | Original bytes | Retained source, level 3 | Cited source, level 3 | Cited source, level 11 | Reduction from original |
+|---|---:|---:|---:|---:|---:|
+| 50-minute podcast | 87,217,671 | 50,329,798 | 6,492,929 | 6,191,574 | 92.9% |
+| 19-minute talk | 35,964,664 | 21,321,809 | 2,530,152 | 2,467,379 | 93.1% |
+
+The source-media members occupy 43,836,509 and 18,791,294 bytes respectively.
+Record serialization, reference pruning and compression account for the
+remaining size differences. Source citation plus level 11 saves 87.7% and
+88.4% against the retained-source level-3 archives. The disposable copies are
+removed after measurement; the original bundles remain untouched.
