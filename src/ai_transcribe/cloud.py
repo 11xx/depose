@@ -225,7 +225,7 @@ class CloudEngine:
         with pace.lock:
             delay = pace.delay(time.monotonic(), options["pacing_max_interval_seconds"])
             request_data["pacing"] = {"interval_seconds": min(pace.interval, options["pacing_max_interval_seconds"]),
-                                      "learned_headers": pace.headers, "wait_seconds": delay}
+                                      "learned_headers": pace.headers, "basis": pace.interval_basis, "wait_seconds": delay}
             if delay > options["pacing_max_interval_seconds"]:
                 raise TransportUnavailable("pacing-wait-exceeds-cap")
             if context.budget.retry_wait_seconds + delay > options.get("retry_job_max_wait_seconds", 60.0):
@@ -568,8 +568,9 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
     def exhausted(current):
         requests = inference_data(current).get("requests", ())
         last = requests[-1] if requests else {}
+        dispatched = requests[-2] if last.get("pacing_refusal") and len(requests) > 1 else last
         return (current.status in (Processing.FAILED, Processing.UNAVAILABLE)
-                and last.get("http_status") == 429 and last.get("billing") == "documented-unbilled"
+                and dispatched.get("http_status") == 429 and dispatched.get("billing") == "documented-unbilled"
                 and not last.get("retry_scheduled"))
 
     def completed(current):

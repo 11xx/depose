@@ -18,3 +18,17 @@ HTTP 429 returned no model/provider identity, timing or billed cost. Its generic
 error message replaces the upstream message; other retained fields describe the
 synthetic input and request. The estimated cost was $0.0001477743 against a $0.02
 total cap. This refusal does not qualify the route.
+
+`mai-pacing-sequence.json` contains sanitized timing observations for 34 MAI
+passes: 227 request durations, statuses, `Retry-After` values and scheduled
+retry sleeps. Aggregate pass starts are relative to the earliest pass. A
+request's relative dispatch time is reconstructed by adding previous durations
+and sleeps to that pass start; no exact dispatch timestamps are available.
+The ledger SHA-256 binds the source snapshot. Recording names, request/run IDs,
+transcript text, generation IDs, paths and account data are excluded.
+
+The replay test uses a fixed minimum-interval server model and the production
+pacing learner, with shared process state and bounded job waiting. Model headers
+are generated from remaining bucket capacity; retained statuses provide the
+observed comparison count, not a causal server model. Results are simulations,
+including refused waits, with assumptions described in the resilience guide.

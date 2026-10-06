@@ -93,7 +93,11 @@ separately from reported charges. Observed charges remain counted even on errors
 
 A process retains pacing state independently for each backend/model route.
 A 429's `Retry-After` raises its minimum dispatch interval and establishes a
-cooldown from response receipt. Request headers `X-RateLimit-Limit`,
+cooldown from response receipt. When an accepted dispatch occurred within the
+pacing cap, its elapsed time through the 429 response is added to `Retry-After`
+to learn the full spacing rather than only the remaining cooldown. Older
+accepted dispatches do not inflate spacing. Evidence retains that calculation's
+basis, observed elapsed time and header delay. Request headers `X-RateLimit-Limit`,
 `X-RateLimit-Remaining`, and `X-RateLimit-Reset` (also the `-Requests` variants)
 can establish spacing as reset delay divided by remaining capacity, or the
 limit when remaining is absent. Zero remaining establishes a full reset
@@ -179,6 +183,9 @@ region policy, preserving the pass's selected audio; it never crosses to local.
 
 Only a complete 429 classified `documented-unbilled` permits continuation.
 Exhaustion includes attempt and wait bounds and an over-cap `Retry-After`.
+A paced retry refused before dispatch preserves eligibility from the immediately
+preceding safe 429. A pacing refusal after a successful response does not
+establish rate-limit continuation eligibility.
 Reported charges, output-bearing errors, unverified bodies, ambiguous delivery,
 cancellation and other HTTP failures stop with a partial transcript. A
 continuation that fails on another eligible 429 may advance again; other failures
@@ -224,3 +231,39 @@ execute. Zero excludes positive waits. Scheduled waits reserve their duration
 before sleeping; cancellation retains the wait reservation and records elapsed
 time. Network processing, lock contention, local work and operating-system
 scheduling overhead are outside this wait budget.
+
+## Modeled timing replay
+
+The sanitized timing fixture contains 34 MAI passes and 227 requests from a
+retained sequential transcription probe: 123 HTTP 200s and 104 HTTP 429s.
+Its rate-limit headers range from one to six seconds. Pass starts retain
+relative aggregate timing; request dispatch times are reconstructed from
+transport durations and scheduled retry waits. They omit per-request storage
+and scheduling overhead and are not observed dispatch timestamps.
+
+The offline replay uses a capacity-one token bucket: an accepted request
+consumes capacity until a fixed interval elapses, and an early request receives
+429 with the remaining interval rounded up as `Retry-After`. There is no external
+traffic, provider switching or changing capacity. Both comparisons keep the
+same request slots, retained transport durations and original retry sleeps,
+even after a modeled success. The pacing comparison runs the production learner,
+shares route state across passes, and enforces the default ten-second pacing
+cap and sixty-second job wait allowance. Unaffordable waits stop the pass;
+remaining slots are counted as undispatched.
+
+| Modeled interval | Unpaced 429s | Paced 429s | Denied slots admitted with pacing | Undispatched slots | Added pacing seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 second | 32 | 1 | 31 | 0 | 279.791 |
+| 2 seconds | 99 | 1 | 98 | 0 | 543.531 |
+| 3 seconds | 120 | 1 | 119 | 1 | 877.601 |
+| 4 seconds | 131 | 1 | 126 | 4 | 1068.812 |
+| 6 seconds | 157 | 1 | 142 | 17 | 1405.528 |
+
+All counts in this table are simulated. Admitted slots count only a baseline
+modeled 429 that becomes a dispatched modeled success, excluding undispatched
+slots. These models do not reproduce every retained status or identify the
+real server limit. Keeping retry slots and sleeps after modeled successes
+isolates scheduling and can exaggerate waiting compared with execution that
+stops retrying after success. The replay predicts neither recording completion
+nor paid cost savings. Dispatch timestamps and pacing evidence are required to
+measure live behaviour.

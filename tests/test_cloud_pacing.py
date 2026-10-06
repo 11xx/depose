@@ -114,3 +114,39 @@ def test_larger_rate_limit_budget_recovers_fourth_attempt(context, mocked_wait):
     result = provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED and len(calls) == 4
     assert mocked_wait == [1, 1, 1]
+
+
+def test_retry_after_learns_full_spacing_from_latest_accepted_dispatch():
+    pace = RoutePace(last_dispatch=0)
+    pace.observe(200, {}, DEFAULTS, monotonic=1, wall=0)
+    pace.last_dispatch = 1
+    pace.observe(429, {"retry-after": "3"}, DEFAULTS, monotonic=1.5, wall=0)
+    assert pace.interval == 4.5
+    assert pace.interval_basis == {"reason": "retry-after-from-accepted-dispatch", "retry_after_seconds": 3,
+                                   "accepted_to_response_seconds": 1.5}
+    assert pace.delay(2, 10) == 3.5
+    pace.observe(429, {"retry-after": "4"}, DEFAULTS, monotonic=9, wall=0)
+    assert pace.interval == 10
+
+
+def test_stale_accepted_dispatch_does_not_inflate_spacing():
+    pace = RoutePace(last_dispatch=0)
+    pace.observe(200, {}, DEFAULTS, monotonic=1, wall=0)
+    pace.last_dispatch = 100
+    pace.observe(429, {"retry-after": "2"}, DEFAULTS, monotonic=101, wall=0)
+    assert pace.interval == 2 and pace.interval_basis["reason"] == "retry-after"
+
+
+def test_zero_retry_after_does_not_infer_spacing_from_accepted_age():
+    pace = RoutePace(last_dispatch=0)
+    pace.observe(200, {}, DEFAULTS, monotonic=1, wall=0)
+    pace.last_dispatch = 2
+    pace.observe(429, {"retry-after": "0"}, DEFAULTS, monotonic=2, wall=0)
+    assert pace.interval == 0
+
+
+def test_long_retry_after_keeps_bounded_spacing_and_full_cooldown():
+    pace = RoutePace(last_dispatch=0)
+    pace.observe(429, {"retry-after": "3601"}, DEFAULTS, monotonic=1, wall=0)
+    assert pace.interval == 10 and pace.delay(2, 10) == 3600
+    assert pace.headers == {"retry-after": "3601"}

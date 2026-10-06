@@ -217,3 +217,28 @@ def test_pacing_cancellation_preserves_output_without_reserving_undispatched_chu
     outcome = next(r.data for r in retained if r.kind == "provider-outcome")
     assert outcome["reserved_unconfirmed_cost_usd"] == 0
     assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("after_429", [True, False])
+def test_paced_retry_refusal_retains_rate_limit_continuation_eligibility(context, monkeypatch, after_429):
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    clock, calls = [0.0], []
+    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
+    def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", sleep)
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        clock[0] += 1
+        if model == models[0] and len(calls) > 1:
+            return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "2"})
+        headers = {} if after_429 else {"x-ratelimit-reset-requests": "4s", "x-ratelimit-limit-requests": "1"}
+        return HTTPResponse(200, b'{"text":"Example","cost":0.001}', headers=headers)
+    request = replace(request, prefer="cloud", fallback=False, cloud_retry={"retry_job_max_wait_seconds": 2})
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is (Processing.SUCCEEDED if after_429 else Processing.FAILED), result.to_dict()
+    assert calls == ([models[0]] * 2 + [models[1]] * 2 if after_429 else [models[0]])
+    assert len(result.data["fallbacks"]) == (1 if after_429 else 0)
+    assert verify_bundle(Path(request.bundle_dir)) == ()

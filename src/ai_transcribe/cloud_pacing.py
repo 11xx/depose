@@ -30,6 +30,8 @@ def _seconds(value, now):
 class RoutePace:
     interval: float = 0.0
     last_dispatch: float | None = None
+    last_accepted_dispatch: float | None = None
+    interval_basis: dict = field(default_factory=dict)
     cooldown_until: float = 0.0
     headers: dict = field(default_factory=dict)
     lock: threading.RLock = field(default_factory=threading.RLock)
@@ -45,12 +47,21 @@ class RoutePace:
         if cap == 0:
             return
         interval, cooldown = 0.0, 0.0
+        basis = {}
+        if 200 <= status < 300:
+            self.last_accepted_dispatch = self.last_dispatch
         if status == 429:
             delay, reason = wait(headers, 1, {**options, "retry_wait_cap_seconds": 3600}, now=wall)
             if reason == "retry-after":
                 interval, cooldown = delay, delay
+                elapsed = monotonic - self.last_accepted_dispatch if self.last_accepted_dispatch is not None else None
+                basis = {"reason": "retry-after", "retry_after_seconds": delay}
+                if delay > 0 and elapsed is not None and 0 <= elapsed <= cap:
+                    interval += elapsed
+                    basis.update(reason="retry-after-from-accepted-dispatch", accepted_to_response_seconds=elapsed)
             elif reason == "retry-after-exceeds-cap":
-                cooldown = _seconds(headers["retry-after"], wall) or 0.0
+                interval = cooldown = _seconds(headers["retry-after"], wall) or 0.0
+                basis = {"reason": "retry-after", "retry_after_seconds": cooldown}
         for suffix in ("-requests", ""):
             reset = _seconds(headers.get("x-ratelimit-reset" + suffix), wall)
             remaining = headers.get("x-ratelimit-remaining" + suffix)
@@ -61,13 +72,18 @@ class RoutePace:
                 continue
             if reset is None or not math.isfinite(capacity) or capacity < 0:
                 continue
-            interval = max(interval, reset / max(1.0, capacity))
+            spacing = reset / max(1.0, capacity)
+            if spacing > interval:
+                interval = spacing
+                basis = {"reason": "request-reset-capacity", "reset_seconds": reset, "capacity": capacity}
             if capacity == 0:
                 cooldown = max(cooldown, reset)
         if interval or cooldown:
-            self.interval = max(self.interval, min(cap, interval))
+            if min(cap, interval) >= self.interval:
+                self.interval = min(cap, interval)
+                self.interval_basis = basis
+                self.headers = dict(headers)
             self.cooldown_until = max(self.cooldown_until, monotonic + cooldown)
-            self.headers = dict(headers)
 
 
 class RoutePacer:
