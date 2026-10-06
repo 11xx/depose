@@ -296,3 +296,28 @@ isolates scheduling and can exaggerate waiting compared with execution that
 stops retrying after success. The replay predicts neither recording completion
 nor paid cost savings. Dispatch timestamps and pacing evidence are required to
 measure live behaviour.
+
+## Chunk text ownership
+
+Word-timed output owns words whose midpoint lies in the half-open chunk core.
+Chunk-only output uses a text rule across adjacent, completed cores with shared
+input context. The left suffix and right prefix must match exactly after Unicode
+NFKC normalization, case folding and punctuation separation. CJK units are
+individual characters. The left chunk keeps its spelling and punctuation; the
+matched right prefix is omitted from the projection. Raw responses remain intact.
+
+The search is bounded by the shared input duration: six word units or twelve
+CJK character units per second, capped at 24 or 48 units respectively. A match
+containing both kinds consumes their combined duration allowance. Alignment
+requires at least four word units with three distinct units, or six CJK units
+with four distinct units. Word matches also require twelve normalized characters.
+Both chunks must contain surrounding text beyond the match. An immediately
+repeated matching phrase on either side prevents merging. Gaps, absent context, incomplete output,
+timed output and weak matches retain both copies.
+
+The projection header's `chunk_text_overlap` records every boundary's rule,
+shared duration, decision and reason. Merged boundaries also retain the normalized
+match, original left tail, omitted right prefix and owner. Text matching does
+not establish word timestamps or exact acoustic ownership. Different wording,
+short overlaps and repetitive speech can retain duplicates; a sufficiently
+distinct real repetition at a boundary can still resemble shared context.

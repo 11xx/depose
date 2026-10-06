@@ -155,6 +155,36 @@ def test_untimed_engine_segment_has_explicit_chunk_origin():
     assert projection(plan, speech_map, [start(a), row, end(a)]).utterances[0].timing_origin is TimingOrigin.CHUNK_ONLY
 
 
+def test_chunk_text_ownership_spans_segments_and_preserves_native_evidence():
+    from copy import deepcopy
+
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    def untimed(chunk, text):
+        return segment(chunk, text, start=None, end=None)
+    rows = [start(a), untimed(a, "An example telling you what it thinks"), end(a),
+            start(b), untimed(b, "Telling you,"), untimed(b, "what it thinks! Next example."), end(b)]
+    raw = deepcopy(rows)
+    result = projection(plan, speech_map, rows)
+    assert rows == raw
+    assert [u.text for u in result.utterances] == ["An example telling you what it thinks", "", "Next example."]
+    boundary, = result.header.options["chunk_text_overlap"]["boundaries"]
+    assert boundary["merged"] and boundary["left"] == a.id and boundary["right"] == b.id
+    assert result.utterances[-1].start == 7 and result.utterances[-1].end == 9
+    assert set(result.header.options["source_units"]) == {str(u.id) for u in result.utterances}
+
+
+def test_incomplete_chunk_text_is_retained_at_boundary():
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    rows = [start(a), segment(a, "An example telling you what it thinks", start=None, end=None), end(a),
+            start(b), segment(b, "telling you what it thinks next example", start=None, end=None), end(b, "partial")]
+    result = projection(plan, speech_map, rows)
+    assert result.utterances[1].text == "telling you what it thinks next example"
+    boundary, = result.header.options["chunk_text_overlap"]["boundaries"]
+    assert not boundary["merged"] and boundary["reason"] == "missing-incomplete-or-timed-output"
+
+
 def test_worker_offset_must_match_plan():
     plan, speech_map = fixture()
     row = start(plan.chunks[0])

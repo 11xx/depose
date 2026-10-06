@@ -7,6 +7,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .chunk_overlap import RULE, own_chunk_text
 from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
                      OpaqueId, Producer, ProviderFailure, Reference, ReviewFlag, Selection, SpeechMap, SpeechRegion,
                      TimingOrigin, TranscriptHeader, TranscriptWord, Utterance, Wire)
@@ -287,6 +288,18 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         if identifier in repeated_windows or _loop(tokens, review):
             flag(utterance, "repetition-loop: contiguous token sequence meets configured thresholds")
 
+    texts = {identifier: " ".join(u.text for u in units)
+             if ends.get(identifier, {}).get("status") == "complete"
+             and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in units)
+             else None for identifier, units in by_chunk.items()}
+    cuts, boundaries = own_chunk_text(plan.chunks, texts)
+    for identifier, cut in cuts.items():
+        for index, utterance in enumerate(by_chunk[identifier]):
+            owned = replace(utterance, text=utterance.text[min(cut, len(utterance.text)):])
+            utterances[utterances.index(utterance)] = owned
+            by_chunk[identifier][index] = owned
+            cut = max(0, cut - len(utterance.text) - 1)
+
     coverage = []
 
     def cover(start, end, state, reason, decision=None):
@@ -359,6 +372,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), job_id, PRODUCER, references,
                               speech_map.id, plan.id,
                               {"review": review.to_dict(), "overlap_ownership": "word-midpoint-in-half-open-core",
+                               "chunk_text_overlap": {"rule": RULE, "boundaries": boundaries},
                                "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock",
                                "source_units": source_units})
     return Projection(header, tuple(utterances), tuple(coverage), tuple(flags))
