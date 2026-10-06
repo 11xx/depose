@@ -3,10 +3,12 @@ import json
 
 import pytest
 
-from ai_transcribe.local.assets import LocalPaths
+from ai_transcribe.domain import ErrorCode, Problem, ProviderFailure
+from ai_transcribe.local.assets import LocalError, LocalPaths
 from ai_transcribe.evidence import verify_bundle
 from test_local_benchmark import bench, manifest, load_corpus, no_gpu_sampler, owned, FakeMedia
 from test_region_pass import register
+from test_phonotope import executable as phonotope_executable, detection
 from test_regions import low, vocal, region_map
 from local_scores import interval_audit
 
@@ -67,13 +69,19 @@ def test_regions_shared_across_engines_and_audited_against_ungated_words(tmp_pat
     assert persisted["region_metrics"]["whisper_audit"]["contained_units"] == 1
 
 
-@pytest.mark.parametrize("registered_binary,failure", [(False, None), (True, None), (True, RuntimeError("detector failed"))])
+@pytest.mark.parametrize("registered_binary,failure", [
+    (False, None), (True, None), (True, RuntimeError("detector failed")),
+    (True, ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Invalid region evidence", field="regions"))),
+    (True, LocalError("regions-failed", "Region detection failed", "Retry classification.")),
+    (True, LocalError("regions-unavailable", "Region provider unavailable", "Register a provider.")),
+])
 def test_unavailable_regions_skip_arms_and_automatic_auditor_without_model_preflight(tmp_path, monkeypatch, registered_binary, failure):
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     if registered_binary:
         registered(paths, tmp_path)
     adapter = Adapter([low(61.25)], failure) if failure else None
     monkeypatch.setattr(bench, "verify_model", lambda *args, **kwargs: pytest.fail("ASR preflight for unavailable regions"))
+    monkeypatch.setattr(bench, "preflight", lambda *args, **kwargs: pytest.fail("Model preflight for unavailable regions"))
     path, _ = manifest(tmp_path)
     settings = {"repeats": 1, "region_policies": ["observe", "gate"],
                 "arms": [{"id": "cohere", "route": "local:cohere-transcribe", "passes": ["qwen3-align"]}]}
@@ -84,8 +92,91 @@ def test_unavailable_regions_skip_arms_and_automatic_auditor_without_model_prefl
     assert all(r["status"] == "skipped" and r["error"] for r in reports)
     assert all(r["region_metrics"]["whisper_audit"] is None for r in reports)
     assert all(r["region_metrics"]["asr_seconds_dispatched"] == 0 for r in reports)
-    if registered_binary and failure is None:
-        assert all("wire adapter" in r["error"] for r in reports)
+    if not registered_binary:
+        code, message, state = "regions-unavailable", "Region executable is not registered", "unavailable"
+    elif failure is None:
+        code, message, state = "invalid-request", "Region adapter must return a valid map of the unchanged prepared audio", "failed"
+    elif isinstance(failure, ProviderFailure):
+        code, message, state = failure.problem.code.value, failure.problem.message, "failed"
+    elif isinstance(failure, LocalError):
+        code, message = failure.code, failure.detail
+        state = "failed" if code == "regions-failed" else "unavailable"
+    else:
+        code, message, state = "regions-failed", "Region detector failed; audio remains selected", "failed"
+    for report in reports:
+        assert report["error"] == report["regions"]["reason"] == message
+        assert report["regions"]["status"] == "unavailable"
+        entry = report["regions"]["pass"]
+        assert entry["status"]["processing"] == state
+        assert entry["problems"][0]["code"] == code
+        assert entry["problems"][0]["message"] == message
+    assert verify_bundle(tmp_path / "results/synthetic/media") == ()
+
+
+def test_live_phonotope_bundle_runs_observe_gate_and_automatic_auditor(tmp_path, owned):
+    paths, install = owned
+    install()
+    phonotope_executable(tmp_path, paths, "three-class")
+    path, _ = manifest(tmp_path)
+    settings = {"repeats": 1, "region_policies": ["observe", "gate"],
+                "arms": [{"id": "whisper", "route": "local:faster-whisper", "models": ["large-v3"],
+                          "compute_types": ["float16"]}]}
+    output = tmp_path / "results"
+    observe, gate, auditor = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, output,
+        paths=paths, runner=FakeMedia(), sampler_factory=no_gpu_sampler)
+    assert all(r["status"] == "complete" and r["qualification_eligible"] for r in (observe, gate, auditor))
+    assert observe["regions"]["pass"] == gate["regions"]["pass"] == auditor["regions"]["pass"]
+    assert observe["regions"]["pass"]["status"]["processing"] == "succeeded"
+    assert observe["regions"]["pass"]["route"] == "local:phonotope"
+    assert observe["asr_seconds_dispatched"] == auditor["asr_seconds_dispatched"] == 61.25
+    assert 0 < gate["asr_seconds_dispatched"] < 61.25
+    assert gate["regions"]["skipped"] == [{"start": 6, "end": 61.25, "reason": "not-transcribed-non-vocal"}]
+    assert auditor["variant"]["auditor_only"]
+    assert all(r["region_metrics"]["whisper_audit"] is not None for r in (observe, gate, auditor))
+    speech_map = detection(output / "synthetic/media")
+    assert speech_map.options["schema"] == "phonotope-regions/1"
+    assert {"energy.track", "aed.track", "evidence.json", "partition.json"} <= speech_map.options["bundle"]["files"].keys()
+    assert verify_bundle(output / "synthetic/media") == ()
+
+
+@pytest.mark.parametrize("failure", [
+    ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Invalid region evidence", field="regions")),
+    LocalError("regions-failed", "Region detection failed", "Retry classification."),
+])
+def test_region_provider_failure_skips_recording_and_matrix_continues(tmp_path, owned, monkeypatch, failure):
+    paths, install = owned
+    install()
+    registered(paths, tmp_path)
+    path, clip = manifest(tmp_path)
+    manifest(tmp_path, [clip, {**clip, "id": "next"}])
+
+    class IntermittentAdapter(Adapter):
+        def classify(self, *args, **kwargs):
+            if self.calls:
+                self.failure = None
+            return super().classify(*args, **kwargs)
+
+    adapter = IntermittentAdapter([low(30), vocal(61.25)], failure)
+    verify_model = bench.verify_model
+
+    def verified_after_regions(*args, **kwargs):
+        assert len(adapter.calls) == 2
+        return verify_model(*args, **kwargs)
+
+    monkeypatch.setattr(bench, "verify_model", verified_after_regions)
+    settings = {"repeats": 1, "region_policies": ["observe", "gate"],
+                "arms": [{"id": "whisper", "route": "local:faster-whisper", "models": ["large-v3"],
+                          "compute_types": ["float16"]}]}
+    output = tmp_path / "results"
+    reports = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, output,
+        paths=paths, runner=FakeMedia(), region_adapter=adapter, sampler_factory=no_gpu_sampler)
+    assert len(reports) == 6 and len(adapter.calls) == 2
+    assert all(r["recording"]["id"] == "synthetic" and r["status"] == "skipped"
+               and r["error"] and r["asr_seconds_dispatched"] == 0 for r in reports[:3])
+    assert all(r["recording"]["id"] == "next" and r["status"] == "complete"
+               and r["qualification_eligible"] for r in reports[3:])
+    assert all(r["region_metrics"]["whisper_audit"] is None for r in reports[:3])
+    assert verify_bundle(output / "synthetic/media") == verify_bundle(output / "next/media") == ()
 
 
 def test_gate_on_instrumental_abstains_without_asr_or_aligner_assets(tmp_path):
@@ -200,11 +291,8 @@ def test_selected_region_audits_follow_shifted_source_clock(tmp_path, owned):
 
 
 @pytest.mark.parametrize("mutate", [False, True])
-def test_region_integrity_failure_refuses_even_off_arm(tmp_path, owned, mutate):
-    from ai_transcribe.domain import ProviderFailure
-
-    paths, install = owned
-    install()
+def test_invalid_regions_prevent_preflight_and_dispatch(tmp_path, monkeypatch, mutate):
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     registered(paths, tmp_path)
     path, _ = manifest(tmp_path)
     class InvalidAdapter:
@@ -212,10 +300,23 @@ def test_region_integrity_failure_refuses_even_off_arm(tmp_path, owned, mutate):
             if mutate:
                 reference.path.write_bytes(b"changed PCM")
             return region_map(reference, [low(30)])
-    settings = {"repeats": 1, "region_policies": ["off", "gate"],
+    monkeypatch.setattr(bench, "verify_model", lambda *args, **kwargs: pytest.fail("ASR preflight after invalid regions"))
+    settings = {"repeats": 1, "region_policies": ["observe", "gate"],
                 "arms": [{"id": "whisper", "route": "local:faster-whisper", "models": ["large-v3"],
                           "compute_types": ["float16"]}]}
-    with pytest.raises(ProviderFailure):
-        bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, tmp_path / "results",
+    def run():
+        return bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, tmp_path / "results",
             paths=paths, runner=FakeMedia(), region_adapter=InvalidAdapter(), sampler_factory=no_gpu_sampler,
             launcher=lambda *args, **kwargs: pytest.fail("ASR after invalid regions"))
+
+    if mutate:
+        with pytest.raises(ProviderFailure, match="Artifact length differs"):
+            run()
+        reports = [json.loads((tmp_path / f"results/synthetic/run-{index:03}/report.json").read_text())
+                   for index in range(1, 4)]
+    else:
+        reports = run()
+    assert len(reports) == 3
+    assert all(r["status"] == "skipped" and r["asr_seconds_dispatched"] == 0 for r in reports)
+    assert all(r["regions"]["pass"]["status"]["processing"] == "failed" for r in reports)
+    assert all(r["regions"]["pass"]["problems"][0]["code"] == "invalid-request" for r in reports)

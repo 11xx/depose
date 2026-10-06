@@ -5,7 +5,7 @@ from dataclasses import replace
 import json
 import time
 
-from ai_transcribe.domain import (EngineLimits, Processing, Producer, ProviderFailure, ResultKind,
+from ai_transcribe.domain import (EngineLimits, Processing, Producer, ResultKind,
                                  Selection, Status)
 from ai_transcribe.passes import pass_record
 from ai_transcribe.local.assets import LocalError
@@ -27,8 +27,6 @@ def detect_regions(matrix, writer, reference, plan, segmentation, directory, *, 
     with sampler_factory(interval) as sampler:
         result = classify_regions(writer, reference, plan, segmentation,
             provider=requested[0]["region_policy"]["provider"], paths=paths, adapter=adapter, work_directory=work)
-    if result.integrity_failure:
-        raise ProviderFailure(result.problem)
     return result, {"wall_seconds": time.perf_counter() - started, "resources": sampler.report()}
 
 

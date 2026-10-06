@@ -380,8 +380,11 @@ speech and singing maxima. Music alone cannot exclude a run.
 Off uses the fixed plan. Observe records labels and selects all samples. Gate
 uses the selected regions and capped engine windows. Empty selection records
 `abstained`, attributed exclusions and zero dispatch; it loads no recognizer or
-aligner. An unavailable or failed region pass skips observe/gate arms with its
-exact reason. Integrity failures refuse the recording before recognition.
+aligner. An unavailable or failed region pass, including an invalid provider
+bundle, skips observe/gate arms and automatic auditors with its exact reason
+and typed problem. These skipped attempts perform no ASR or model preflight;
+the matrix continues with the remaining recordings.
+Corrupted retained media fails bundle integrity validation.
 The phonotope adapter must implement its wire contract; executable registration
 alone does not make classification available. Preview performs no detection.
 Retained-cloud arms should use `region_policies = ["off"]`: frozen cloud text
