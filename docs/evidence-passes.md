@@ -66,10 +66,13 @@ justify exclusion. Raw evidence and consumer selections remain separate.
 with the prepared WAV, complete-file SHA-256, sample count and literal clock,
 then calls `verify`. Unsupported versions of phonotope's CLI or bundle contracts
 make regions unavailable with executable-registration or policy-change recovery.
-The strict v1 reader rejects unknown or duplicate fields, invalid scores and
+Executable ingestion uses the strict v1 reader, rejecting unknown or duplicate fields, invalid scores and
 identity mismatches. Energy options, class hysteresis and segment hysteresis
 require the closed `rule: "consecutive-on-hysteresis-v1"` identifier, including
-energy evidence with no silence segments. Missing and unknown rules are refused.
+energy evidence with no silence segments. Missing and unknown rules are refused
+at ingestion. Retained historical v1 documents omit these rules; verified
+intact bundles report historical compatibility without blocking conversion,
+export or enrichment. Their native tracks remain readable for region audits.
 Detector options accept optional `cpu_identity` with its architecture, sorted unique CPU models and sorted unique feature sets. The
 original identity is retained in the detector map and provider evidence; its
 absence does not establish CPU equivalence. The bundle's producer name and

@@ -672,3 +672,90 @@ def test_corrupt_embedded_assets_require_intact_registration_without_retry(conte
     assert not any(p.code in (ErrorCode.INVALID_REQUEST, ErrorCode.REGIONS_FAILED) for p in result.problems)
     assert [(c["core_start"], c["core_end"]) for c in chunks] == ([] if required else [(0, 60), (60, 100)])
     assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_path):
+    from ai_transcribe.domain import ReferenceIntegrity
+    from ai_transcribe.everyday import _records
+    from ai_transcribe.enrich import enrich
+    from ai_transcribe.surface import job_result
+    from historical_phonotope_fixture import HistoricalAdapter
+
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, "music")
+    result = provide(replace(request, region_mode="observe"), store=store, policy=policy, runner=FakeTools(duration=100),
+                     worker=fake_worker, region_adapter=HistoricalAdapter())
+    directory = Path(request.bundle_dir)
+    assert result.status.processing is Processing.SUCCEEDED, result.problems
+    contracts = {}
+    assert verify_bundle(directory, phonotope_contracts=contracts) == ()
+    assert "historical" in contracts.values()
+    inspected = job_result(result.job_id, store=store)
+    assert inspected.status.reference_integrity is not ReferenceIntegrity.CORRUPT
+    assert inspected.data["phonotope_contracts"] == contracts
+    convert(directory, format="md", output=tmp_path / "converted")
+    assert _records(directory)[1]
+    submitted = enrich(directory, align=True, language="pt", wait=False, store=store, policy=policy)
+    assert not any(p.code is ErrorCode.BUNDLE_INVALID for p in submitted.problems)
+    detected = detection(directory)
+    from ai_transcribe.regions import RegionSegmenter
+    from ai_transcribe.region_policy import RegionPolicy
+    from ai_transcribe.segment import SegmentedAudio
+    from ai_transcribe.domain import Reference, Sha256
+    from types import SimpleNamespace
+    reference = SimpleNamespace(samples=1600000, sample_rate=16000, duration=100,
+                                record=detected.references[0])
+    source = SegmentedAudio(detected, Reference(f"records/{detected.id}.json"), Sha256.parse(
+        next(r for r in records(directory) if r.id == detected.id).data["reference_pcm"]["sha256"]), directory)
+    gate = RegionSegmenter(source, RegionPolicy(mode="gate"), {}).segment(reference)
+    assert any(r.selection is Selection.NOT_SELECTED for r in gate.regions)
+    evidence_path = next(path for path, state in contracts.items() if state == "historical")
+    (directory / evidence_path).write_bytes((directory / evidence_path).read_bytes() + b" ")
+    assert verify_bundle(directory)
+    assert job_result(result.job_id, store=store).status.reference_integrity is ReferenceIntegrity.CORRUPT
+
+
+@pytest.mark.parametrize("damage", ["identity", "binding", "clock", "reference"])
+def test_historical_bundle_verifies_identity_and_member_binding(audio, tmp_path, damage):
+    from ai_transcribe.domain import Sha256
+    from ai_transcribe.segment import segment_audio
+    from test_regions import MapSegmenter
+    from historical_phonotope_fixture import HistoricalAdapter
+
+    reference, writer = audio
+    speech_map = HistoricalAdapter().classify(reference, None, work_directory=tmp_path, options={}, writer=writer)
+    segmented = segment_audio(reference, writer, segmenter=MapSegmenter(speech_map))
+    writer.finish()
+    path = writer.directory / segmented.record.path
+    record = json.loads(path.read_bytes())
+    if damage == "identity":
+        record["data"]["samples"] += 1
+    elif damage == "reference":
+        record["references"] = []
+    elif damage == "binding":
+        record["options"]["bundle"]["files"]["evidence.json"] = record["options"]["bundle"]["files"]["partition.json"]
+    else:
+        prepared = writer.directory / reference.record.path
+        data = json.loads(prepared.read_bytes())
+        data["data"]["clock"]["offset"] += 1
+        path, record = prepared, data
+    body = json.dumps(record).encode()
+    path.write_bytes(body)
+    manifest_path = writer.directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    artifact = next(a for a in manifest["records"] if a["path"] == str(path.relative_to(writer.directory)))
+    artifact.update(sha256=str(Sha256.of(body)), bytes=len(body))
+    manifest_path.write_text(json.dumps(manifest))
+    assert verify_bundle(writer.directory)
+
+
+def test_generic_segmentation_bundle_options_do_not_claim_phonotope_identity(audio):
+    from ai_transcribe.segment import FixedSegmenter, segment_audio
+    from test_regions import MapSegmenter
+
+    reference, writer = audio
+    source = replace(FixedSegmenter().segment(reference), options={"bundle": {"opaque": "example"}})
+    segment_audio(reference, writer, segmenter=MapSegmenter(source))
+    writer.finish()
+    assert verify_bundle(writer.directory) == ()

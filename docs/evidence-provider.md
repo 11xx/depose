@@ -773,8 +773,13 @@ options and every class and segment hysteresis object. Learned options require
 a resolved `device`, which may be null only when the pass did not succeed;
 null forbids CPU identity. Missing or unknown contract fields are refused.
 Detection runs for every request; retained phonotope bundles are historical
-outputs and are not reused. Inspection refuses incompatible retained documents
-with a contract-mismatch message. Executable verification cache entries remain
+outputs and are not reused. Integrity verification accepts settled documents and the historical v1 shape
+without hysteresis or energy rules. `job result` reports each document as
+`settled` or `historical` in `data.phonotope_contracts`; this compatibility state
+is independent of reference integrity and permits conversion, export and
+enrichment. Digests, references and input identity remain mandatory. Documents
+matching neither shape are corrupt. Region consumers read retained native
+tracks and attributed maps without requiring settled projection rules. Executable verification cache entries remain
 bound to the registered executable identity and bytes.
 `published-unsynced` (exit 8) continues to destination verification and records
 the publication outcome in `options.phonotope_execution`; detection is not

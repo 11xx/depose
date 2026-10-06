@@ -60,16 +60,18 @@ PARTITION = {"schema": {"phonotope-partition/1"}, "evidence_sha256": "digest",
 SUMMARY = {"manifest_sha256": "digest", "evidence_sha256": "digest", "samples": int, "passes": int}
 
 
-def _shape(value, shape):
+def _shape(value, shape, *, historical=False):
+    if historical and shape is HYSTERESIS:
+        shape = {key: child for key, child in shape.items() if key != "rule"}
     if isinstance(shape, tuple):
         if value is not None:
-            _shape(value, shape[0])
+            _shape(value, shape[0], historical=historical)
     elif isinstance(shape, dict):
         if not isinstance(value, dict) or value.keys() != shape.keys():
             raise ValueError("unsupported phonotope fields")
         for key, child in shape.items():
-            _shape(value[key], child)
-        if shape is PASS and value["options"]["kind"] == "detector":
+            _shape(value[key], child, historical=historical)
+        if not historical and shape is PASS and value["options"]["kind"] == "detector":
             execution = value["options"]["values"]
             device = execution["device"]
             if (device == "" or device is None and
@@ -79,19 +81,24 @@ def _shape(value, shape):
         if not isinstance(value, list):
             raise ValueError("expected phonotope array")
         for item in value:
-            _shape(item, shape[0])
+            _shape(item, shape[0], historical=historical)
     elif isinstance(shape, set):
         if not isinstance(value, str) or value not in shape:
             raise ValueError("unsupported phonotope value")
     elif shape == "options":
-        _shape(value, {"kind": {"energy", "detector"}, "values": dict})
+        _shape(value, {"kind": {"energy", "detector"}, "values": dict}, historical=historical)
         options = ({"rule": RULE, "threshold_dbfs": float, "min_silence_samples": int} if value["kind"] == "energy" else
                    {"provider": str, "device": (str, None), "requested_device": str, "runtime_version": str,
                     "threads": "positive-integer", "block_frames": "positive-integer",
                     "classes": [{"label": LABELS, "smoothing_frames": "positive-integer", "hysteresis": HYSTERESIS}]})
+        if historical:
+            if value["kind"] == "energy":
+                del options["rule"]
+            else:
+                options["device"] = str
         if value["kind"] == "detector" and "cpu_identity" in value["values"]:
             options["cpu_identity"] = (CPU_IDENTITY, None)
-        _shape(value["values"], options)
+        _shape(value["values"], options, historical=historical)
         cpu = value["values"].get("cpu_identity")
         if cpu is not None and (not cpu["architecture"] or any(not model for model in cpu["models"])
                 or cpu["models"] != sorted(set(cpu["models"]))
@@ -113,7 +120,7 @@ def _shape(value, shape):
         raise ValueError("invalid phonotope field type")
 
 
-def _json(body, shape):
+def _json(body, shape, *, historical=False):
     def pairs(items):
         result = {}
         for key, value in items:
@@ -134,12 +141,22 @@ def _json(body, shape):
             raise LocalError("regions-unavailable", f"Unsupported phonotope contract {schema}; expected {supported}",
                              "Register a compatible phonotope executable or submit with regions off.")
     try:
-        _shape(value, shape)
+        _shape(value, shape, historical=historical)
     except ValueError as exc:
         if "schema" in shape:
             raise ValueError(f"{next(iter(shape['schema']))} contract mismatch: {exc}") from exc
         raise
     return value
+
+
+def retained_document(body, shape):
+    """Read settled or historical evidence without changing retained bytes."""
+    try:
+        return _json(body, shape), "settled"
+    except ValueError:
+        if shape is not EVIDENCE:
+            raise
+        return _json(body, shape, historical=True), "historical"
 
 
 def _invoke(executable, arguments, operation, duration, *, execution=None):

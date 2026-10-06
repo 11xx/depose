@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import struct
 from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
@@ -168,7 +169,7 @@ def _invalid(field: str, reason: str) -> Problem:
     return Problem.make(ErrorCode.BUNDLE_INVALID, reason, field=field)
 
 
-def verify_bundle(directory: Path) -> tuple[Problem, ...]:
+def verify_bundle(directory: Path, *, phonotope_contracts: dict | None = None) -> tuple[Problem, ...]:
     """Return closure problems without trusting paths or following symlinks."""
     try:
         directory = Path(directory).absolute()
@@ -186,7 +187,7 @@ def verify_bundle(directory: Path) -> tuple[Problem, ...]:
             return (_invalid(f"manifest{exc.field}", exc.reason),)
         except OSError:
             return (_invalid("manifest.json", "Manifest is missing or is not a regular file"),)
-        return _verify(root, manifest, require_manifest=True)
+        return _verify(root, manifest, require_manifest=True, phonotope_contracts=phonotope_contracts)
     finally:
         os.close(root)
 
@@ -212,9 +213,9 @@ def _gap_path(path: str) -> bool:
     ) and parts[1] not in (".", "..")
 
 
-def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) -> tuple[Problem, ...]:
+def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, phonotope_contracts: dict | None = None) -> tuple[Problem, ...]:
     from .local.assets import LocalError
-    from .phonotope import EVIDENCE, MANIFEST, PARTITION, _json
+    from .phonotope import EVIDENCE, MANIFEST, PARTITION, retained_document
 
     phonotope_shapes = {"phonotope-evidence": EVIDENCE, "phonotope-manifest": MANIFEST,
                         "phonotope-partition": PARTITION}
@@ -275,7 +276,10 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) ->
                     try:
                         if length > 64 * 1024 * 1024:
                             raise ValueError("phonotope contract mismatch: document exceeds contract limit")
-                        _json(bytes(body), phonotope_shapes[artifact.role])
+                        _, contract = retained_document(bytes(body), phonotope_shapes[artifact.role])
+                        if phonotope_contracts is not None:
+                            phonotope_contracts[path] = contract
+                        contents[path] = bytes(body)
                     except LocalError as exc:
                         problems.append(_invalid(path, exc.detail))
                     except (ValueError, TypeError, UnicodeError) as exc:
@@ -285,11 +289,16 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) ->
             except OSError:
                 problems.append(_invalid(f"{field}.path", "Artifact is missing or is not a regular file"))
         for path, body in contents.items():
+            if path.startswith("files/"):
+                continue
             try:
                 if path.startswith("records/"):
                     record = EvidenceRecord.from_bytes(body)
                     if path != f"records/{record.id}.json":
                         problems.append(_invalid(path + ".id", "Record ID and file name differ"))
+                    if (record.kind == "segmentation" and record.options.get("schema") == "phonotope-regions/1"
+                            and record.options.get("bundle")):
+                        _check_phonotope(record, entries, contents, problems)
                     if record.kind == "contribution":
                         _check_contribution(root, record, entries, problems)
                     if record.kind == "evidence-pass":
@@ -335,6 +344,49 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) ->
         for descriptor in folders.values():
             os.close(descriptor)
     return tuple(problems)
+
+
+def _check_phonotope(record, entries, contents, problems):
+    from .phonotope import EVIDENCE, MANIFEST, PARTITION, retained_document
+
+    try:
+        bundle = record.options["bundle"]
+        if not record.references:
+            raise ValueError("Phonotope preparation reference is missing")
+        def document(reference, shape):
+            return retained_document(contents[reference["path"]], shape)[0]
+        native = document(bundle["manifest"], MANIFEST)
+        evidence = document(bundle["files"]["evidence.json"], EVIDENCE)
+        partition = document(bundle["files"]["partition.json"], PARTITION)
+        if set(bundle["files"]) != {m["path"] for m in native["files"]}:
+            raise ValueError("Phonotope inventory binding differs")
+        for member in native["files"]:
+            artifact = entries[bundle["files"][member["path"]]["path"]][0]
+            if (str(artifact.sha256) != member["sha256"] or artifact.bytes != member["bytes"]
+                    or artifact.role != "phonotope-" + member["role"]):
+                raise ValueError("Phonotope member binding differs")
+        evidence_artifact = entries[bundle["files"]["evidence.json"]["path"]][0]
+        manifest_artifact = entries[bundle["manifest"]["path"]][0]
+        if (str(evidence_artifact.sha256) != bundle["evidence_sha256"]
+                or str(manifest_artifact.sha256) != bundle["manifest_sha256"]
+                or partition["evidence_sha256"] != bundle["evidence_sha256"]
+                or any(partition[key] != evidence[key] for key in ("input", "fusion", "partition"))):
+            raise ValueError("Phonotope document binding differs")
+        identity = evidence["input"]
+        reference = EvidenceRecord.from_bytes(contents[record.references[0].path]).data
+        if (identity["pcm_sha256"] != reference["output"]["sha256"]
+                or identity["samples"] != reference["samples"]
+                or identity["sample_rate"] != reference["sample_rate"]
+                or identity["format"] != "s16le-mono"
+                or any(struct.pack("!d", identity["clock"][key]) != struct.pack("!d", reference["clock"][key])
+                       for key in ("offset", "rate"))
+                or identity["pcm_sha256"] != record.data["reference_pcm"]["sha256"]
+                or identity["samples"] != record.data["samples"]
+                or identity["sample_rate"] != record.data["sample_rate"]
+                or bundle["samples"] != identity["samples"] or bundle["passes"] != len(evidence["passes"])):
+            raise ValueError("Phonotope reference identity differs")
+    except (KeyError, ValueError, TypeError) as exc:
+        problems.append(_invalid(f"records/{record.id}.json", str(exc)))
 
 
 def _check_reference(path, field, entries, gaps, problems):

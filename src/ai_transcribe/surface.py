@@ -243,7 +243,8 @@ def job_result(job_id, *, store: JobStore | None = None):
     directory = Path(envelope.data["bundle_dir"])
     if not any(handle.path == "manifest.json" for handle in envelope.handles):
         return replace(envelope, operation="job result")
-    problems = verify_bundle(directory)
+    phonotope_contracts = {}
+    problems = verify_bundle(directory, phonotope_contracts=phonotope_contracts)
     if problems:
         integrity = (ReferenceIntegrity.MISSING if all("missing" in p.message.lower() for p in problems)
                      else ReferenceIntegrity.CORRUPT)
@@ -282,6 +283,7 @@ def job_result(job_id, *, store: JobStore | None = None):
                          "manifest_sha256": str(observe(directory / "manifest.json").sha256),
                          "artifacts": [item.to_dict() for item in artifacts],
                          "content_job_id": str(manifest.job_id),
+                         "phonotope_contracts": phonotope_contracts,
                          **({"projection_id": contribution.data["projection"]["id"]} if contribution else {})})
 
 
