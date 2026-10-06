@@ -55,3 +55,25 @@ def test_literal_historical_request_reconstruction_is_byte_preserving(tmp_path):
         output.finish()
     assert verify_bundle(output.directory) == ()
     assert reconstruct_request(output.directory, ref.path) == b'{"input_audio":{"data":"AA=="}}'
+
+
+def test_ogg_serial_restoration_preserves_packets_and_valid_checksums(tmp_path):
+    import shutil
+    import subprocess
+    from ai_transcribe import ogg_serial
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg required")
+    first, second = tmp_path / "first.ogg", tmp_path / "second.ogg"
+    argv = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:a", "libopus"]
+    for path in (first, second):
+        subprocess.run([*argv, str(path)], check=True)
+    audio = first.read_bytes()
+    changed = ogg_serial.restore(audio, (ogg_serial.serial(audio) + 1) & 0xFFFFFFFF)
+    second.write_bytes(changed)
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(second), "-f", "null", "-"],
+                   capture_output=True, check=True)
+    assert ogg_serial.restore(changed, ogg_serial.serial(audio)) == audio
+    assert ogg_serial.restore(second.read_bytes(), ogg_serial.serial(audio)) == audio
+    assert ogg_serial.restore(audio, ogg_serial.serial(audio)) == audio

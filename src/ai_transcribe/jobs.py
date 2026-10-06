@@ -62,6 +62,13 @@ class AttemptRecord(Wire):
     outcome: AttemptOutcome | None = None
     fallbacks: tuple[Fallback, ...] = ()
     parent_id: OpaqueId | None = None
+    request_storage_sha256: Sha256 | None = None
+
+    def to_dict(self):
+        value = super().to_dict()
+        if self.request_storage_sha256 is None:
+            del value["request_storage_sha256"]
+        return value
 
     def __post_init__(self):
         require_kind(self.id, IdKind.ATTEMPT)
@@ -72,8 +79,20 @@ class AttemptRecord(Wire):
             raise ValueError("grant names a different attempt")
         if (self.state is AttemptState.INDETERMINATE) != (self.outcome is None):
             raise ValueError("attempt state and outcome disagree")
-        if not self.route or Sha256.of(json_bytes(self.request)) != self.request_sha256:
+        storage_digest = self.request_storage_sha256 or self.request_sha256
+        if not self.route or Sha256.of(json_bytes(self.request)) != storage_digest:
             raise ValueError("attempt route or request digest is invalid")
+        if self.request_storage_sha256 is not None:
+            from .request_payload import validate
+            if "payload_base64" in self.request:
+                raise ValueError("Compacted snapshots cannot contain upload media")
+            try:
+                value = validate(self.request.get("payload_recipe"))
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise ValueError("Invalid compacted snapshot recipe") from exc
+            if (value["payload_sha256"] != self.request.get("payload_sha256")
+                    or value["payload_bytes"] != self.request.get("payload_bytes")):
+                raise ValueError("Compacted snapshot payload metadata differs")
 
 
 @dataclass(frozen=True)
@@ -144,7 +163,7 @@ class JobStore:
             os.fsync(self._directory)
             with self._transaction() as connection:
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, 1):
+                if version not in (0, 1, 2):
                     raise ProviderFailure(Problem.make(ErrorCode.STORAGE_FAILURE, "Unsupported job store version",
                                                        arguments={"directory": str(self.directory)}))
                 connection.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value BLOB NOT NULL)")
@@ -156,7 +175,7 @@ class JobStore:
                     ordinal INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
                     job_id TEXT NOT NULL REFERENCES jobs(id), record BLOB NOT NULL)""")
                 connection.execute("CREATE INDEX IF NOT EXISTS attempts_by_job ON attempts(job_id, ordinal)")
-                connection.execute("PRAGMA user_version=1")
+                connection.execute(f"PRAGMA user_version={max(version, 1)}")
         except OSError as exc:
             self.close()
             raise self._storage_failure() from exc
@@ -213,6 +232,11 @@ class JobStore:
             except BaseException:
                 connection.rollback()
                 raise
+
+    def compact_payloads(self, *, vacuum: bool = False) -> dict:
+        """Remove legacy embedded payloads only through explicit maintenance."""
+        from .job_compaction import compact
+        return compact(self, vacuum=vacuum)
 
     def submit(self, request: dict[str, Any], *, operation_key: str | None = None) -> Receipt:
         try:

@@ -138,3 +138,71 @@ The copies retain historical encoder metadata and exact HTTP payloads. Record
 serialization and reference pruning account for the small difference between
 removed file bytes (11,913,041 / 2,235,698) and the intermediate size reduction.
 The compressor stored 239 podcast members and 48 short-job members as frames.
+
+
+## Job-store compaction
+
+Runtime state lives under `$XDG_STATE_HOME/ai-transcribe/jobs/jobs.sqlite3`,
+falling back to `~/.local/state/ai-transcribe/jobs/jobs.sqlite3`. Cloud snapshots
+contain payload digests, sizes and bundle recipe references. Opening the store,
+reading job status, resuming work and reconciling costs do not compact rows or
+redispatch indeterminate attempts.
+
+Explicit maintenance removes embedded `payload_base64` from historical rows:
+
+```sh
+ai-transcribe jobs compact --json
+ai-transcribe jobs compact --store-dir /srv/media/job-state --json
+ai-transcribe jobs compact --store-dir /srv/media/job-state --vacuum --json
+```
+
+The command validates original attempt and payload digests before making a
+transactional update. It preserves job submissions, receipts, outcomes,
+attempt IDs, ordering, parent relationships, grants and `request_sha256`.
+That digest identifies the originally authorized request. A compacted record's
+`request_storage_sha256` validates its audio-free representation separately.
+Compacted legacy snapshots carry a wire skeleton and a transport-plan recipe;
+dispatch snapshots reference the bundle's request recipe. Store version 2 accepts
+compacted records; version 1 stores are readable without compaction.
+
+The report distinguishes record bytes reclaimed, free SQLite page bytes and
+physical database bytes reclaimed. Without `--vacuum`, free pages are reusable
+inside the database and its file size usually stays constant. `--vacuum` returns
+that space to the filesystem. It is a separate SQLite operation after the
+compaction transaction; a failed vacuum leaves compacted records valid and can
+be retried with the same command.
+
+`ai_transcribe.request_payload.reconstruct_snapshot(bundle, snapshot)` reads a
+verified historical full body when available or regenerates from the source
+and recipe, checking the payload digest. Ogg recipes preserve the stream serial
+and restore page checksums for historical encodings with random serials.
+Missing source evidence or a digest mismatch refuses reconstruction; it does
+not authorize dispatch.
+
+## Request-payload retention measurements
+
+A 50-minute historical podcast contains 50 full-body request artifacts totaling
+15,896,112 logical bytes. A disposable copy with standalone chunk audio omitted
+and archival compression enabled occupies 62,238,853 bytes. Replacing those
+bodies with request recipes and updating contained references produces a
+verified 50,329,816-byte bundle: 11,909,037 fewer bytes (19.1%). A historical
+322,408-byte request regenerated from its retained source and recipe matches
+its original payload digest, including its recorded Ogg serial. Against the
+87,217,671-byte verbatim archive, the combined policy saves 42.3%.
+
+A consistent SQLite backup contains 29 jobs and 276 attempts. Explicit
+compaction transforms 247 embedded-payload snapshots. All job rows, attempt
+identities, ordering, grants, original request digests and outcomes compare
+unchanged; every job remains readable and SQLite integrity checks pass.
+
+| Store measurement | Bytes |
+|---|---:|
+| Database before compaction | 103,559,168 |
+| Attempt-record bytes reclaimed | 102,055,290 |
+| Database after compaction without vacuum | 103,559,168 |
+| Free pages available for reuse | 102,309,888 |
+| Database after vacuum | 1,232,896 |
+| Filesystem bytes reclaimed by vacuum | 102,326,272 |
+
+These measurements use copies. Existing full-body bundles require no migration,
+and runtime-store compaction occurs only through explicit maintenance.

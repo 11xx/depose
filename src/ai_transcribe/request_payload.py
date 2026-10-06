@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from .domain import Sha256
+from . import ogg_serial
 from .stage_tools import invalid, run, subprocess_runner
 
 SCHEMA = "ai-transcribe-http-request/1"
@@ -42,16 +43,20 @@ def recipe(body, content_type, *, plan, chunk_id, audio=None):
         skeleton = {"multipart": True, "audio": {"sha256": str(Sha256.of(audio)), "bytes": len(audio)}}
     else:
         raise ValueError("Unsupported retained request content type")
+    regeneration = {"plan": {"path": plan}, "chunk_id": chunk_id}
+    serial = ogg_serial.serial(audio)
+    if serial is not None:
+        regeneration["ogg_serial"] = serial
     return {"schema": SCHEMA, "payload_sha256": str(Sha256.of(body)), "payload_bytes": len(body),
             "content_type": content_type, "skeleton": skeleton,
             "wire": {"prefix": body[:start].decode("utf-8"), "suffix": body[end:].decode("utf-8"),
                      "audio_encoding": encoding},
             "audio": {"sha256": str(Sha256.of(audio)), "bytes": len(audio)},
-            "regeneration": {"plan": {"path": plan}, "chunk_id": chunk_id}}
+            "regeneration": regeneration}
 
 
 def validate(value):
-    if value.get("schema") != SCHEMA:
+    if not isinstance(value, dict) or value.get("schema") != SCHEMA:
         raise ValueError("Unsupported retained HTTP recipe")
     Sha256.parse(value["payload_sha256"])
     Sha256.parse(value["audio"]["sha256"])
@@ -67,6 +72,9 @@ def validate(value):
         raise ValueError("Request wire length differs from the payload length")
     from .domain import Reference
     Reference.from_dict(value["regeneration"]["plan"])
+    serial = value["regeneration"].get("ogg_serial")
+    if serial is not None and (type(serial) is not int or not 0 <= serial <= 0xFFFFFFFF):
+        raise ValueError("Invalid retained Ogg stream serial")
     if not isinstance(value["regeneration"]["chunk_id"], str):
         raise ValueError("Invalid request chunk identity")
     if encoding == "base64":
@@ -134,7 +142,11 @@ def regenerate(directory, value, *, runner=subprocess_runner):
         run(runner, ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i", str(reference),
                      "-map", "0:a:0", "-vn", "-map_metadata", "-1", "-af", adaptation["filters"],
                      *flags, *adaptation["codec_args"], str(output)])
-        return assemble(value, output.read_bytes())
+        audio = output.read_bytes()
+        serial = value["regeneration"].get("ogg_serial")
+        if serial is not None:
+            audio = ogg_serial.restore(audio, serial)
+        return assemble(value, audio)
 
 
 def reconstruct_request(directory, path, *, runner=subprocess_runner):

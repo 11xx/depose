@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import signal
+from pathlib import Path
 
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status
 from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status, provide, provider_list, enrich
@@ -52,9 +53,14 @@ def main(argv):
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--cursor")
     jobs = commands.add_parser("jobs")
-    status = jobs.add_subparsers(dest="operation", required=True).add_parser("status")
+    job_commands = jobs.add_subparsers(dest="operation", required=True)
+    status = job_commands.add_parser("status")
     status.add_argument("job")
     status.add_argument("--json", action="store_true")
+    compaction = job_commands.add_parser("compact", help="Explicitly discard embedded cloud payload audio")
+    compaction.add_argument("--store-dir", type=Path, help="Job-store directory; defaults to the configured state directory")
+    compaction.add_argument("--vacuum", action="store_true", help="Return free database pages to the filesystem")
+    compaction.add_argument("--json", action="store_true")
     execution = commands.add_parser("provide")
     execution.add_argument("source")
     execution.add_argument("--bundle-dir", required=True)
@@ -108,7 +114,13 @@ def main(argv):
                             language=args.language, route=args.route, profile=args.profile,
                             projection=args.projection, bundle_dir=args.bundle_dir, operation_key=args.operation_key)
         elif args.command == "jobs":
-            result = job_status(args.job)
+            if args.operation == "compact":
+                from .jobs import JobStore
+                with JobStore(args.store_dir) as store:
+                    report = store.compact_payloads(vacuum=args.vacuum)
+                result = ProviderEnvelope("jobs compact", status=Status(Processing.SUCCEEDED), data=report)
+            else:
+                result = job_status(args.job)
         else:
             result = provide(ProvideRequest(args.source, args.bundle_dir, args.info_json, args.engine,
                 args.model, args.preset, args.max_cost, args.price_max_age_days, args.offline,
