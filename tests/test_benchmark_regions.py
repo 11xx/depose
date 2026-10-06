@@ -521,3 +521,23 @@ def test_invalid_regions_prevent_preflight_and_dispatch(tmp_path, monkeypatch, m
     assert all(r["status"] == "skipped" and r["asr_seconds_dispatched"] == 0 for r in reports)
     assert all(r["regions"]["pass"]["status"]["processing"] == "failed" for r in reports)
     assert all(r["regions"]["pass"]["problems"][0]["code"] == "invalid-request" for r in reports)
+
+
+@pytest.mark.parametrize("uncertainty", ["classification", "selection", "vocal"])
+def test_control_floor_disables_only_trusted_vocal_presence_vetoes(audio, uncertainty):
+    from dataclasses import replace
+    from ai_transcribe.domain import Selection
+    from ai_transcribe.region_policy import RegionPolicy
+    from ai_transcribe.segment import segment_audio
+    from local_regions import control_core_metrics
+
+    reference, writer = audio
+    source = region_map(reference, [low(40), low(41), low(100)], writer=writer)
+    middle = source.regions[1]
+    middle = replace(middle, classification=Classification.UNKNOWN if uncertainty == "classification"
+        else Classification.SPEECH if uncertainty == "vocal" else middle.classification,
+        selection=Selection.UNKNOWN if uncertainty == "selection" else middle.selection)
+    source = replace(source, regions=(source.regions[0], middle, source.regions[2]))
+    detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
+    metrics = control_core_metrics(detected, reference, RegionPolicy(mode="gate"), 100 * 16000)
+    assert metrics["untrusted_frame_floor_seconds"] == (2 if uncertainty == "vocal" else 5)

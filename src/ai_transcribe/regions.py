@@ -45,8 +45,8 @@ def _frame_track(detected, reference, policy, *, veto=True):
     count = evidence["track"]["frames"]
     unsafe = []
     for region in source.regions:
-        if veto and (region.classification in (Classification.UNKNOWN, Classification.SPEECH)
-                or region.selection is Selection.UNKNOWN):
+        if (region.classification is Classification.UNKNOWN or region.selection is Selection.UNKNOWN
+                or veto and region.classification is Classification.SPEECH):
             first = max(0, (_bound(region.start, reference) - origin) // hop)
             last = min(count, (_bound(region.end, reference) - origin + hop - 1) // hop)
             if first < last:

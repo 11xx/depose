@@ -434,6 +434,7 @@ Each report and `summary.md` includes:
   prepared reference clock before chunk subdivision and input context.
   Pure non-vocal controls report `untrusted_frame_floor_seconds`: selection
   with every trusted native vocal score zeroed while retaining untrusted cells,
+  UNKNOWN classifications and UNKNOWN selections,
   minimum run duration, bridging, candidate-boundary padding and uncovered
   samples. Trusted detector-classified vocal-presence vetoes are disabled for
   this counterfactual so false alarms remain visible. The floor includes edge
