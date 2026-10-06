@@ -71,13 +71,13 @@ class Client:
                 "caller_id": "ai-transcribe", "operation_key": key, "subjects": subjects,
                 "profile": None, "requirements": ["media"] if requirements is None else requirements, "bounds": {}}
 
-    def execute(self, verb, request):
+    def execute(self, verb, request, *, statuses=(0,)):
         try:
             result = self.invoke(["mediahold", verb, "--root", str(self.root), "--request", "-", "--json"],
                                  input=json_bytes(request), capture_output=True, check=False, timeout=30)
         except (OSError, subprocess.SubprocessError) as exc:
             raise HoldUnavailable(str(exc)) from exc
-        if result.returncode:
+        if result.returncode not in statuses:
             if result.returncode in (4, 6):
                 raise HoldUnavailable(f"mediahold {verb} unavailable (exit {result.returncode})")
             raise CustodyError(f"mediahold {verb} refused (exit {result.returncode})")
@@ -148,16 +148,17 @@ class Client:
         try:
             receipt = self.execute("deposit", request)
             artifact = self.validate_receipt(receipt, request)
-            verified = self.execute("verify", self.request("verify:" + request_digest(request), request["subjects"], requirements=[]))
+            verified = self.execute("verify", self.request("verify:" + request_digest(request), request["subjects"], requirements=[]), statuses=(0, 5))
             _closed(verified, {"schema", "ok", "holdings", "issues"})
-            if (verified["schema"] != "mediahold.verify/1" or verified["ok"] is not True
-                    or verified["issues"] != [] or not isinstance(verified["holdings"], list)
-                    or not verified["holdings"] or any(h["availability"] != "present" for h in verified["holdings"])):
+            if (verified["schema"] != "mediahold.verify/1" or type(verified["ok"]) is not bool
+                    or not isinstance(verified["issues"], list) or not isinstance(verified["holdings"], list)
+                    or not verified["holdings"]):
                 raise ValueError("custody verification failed")
-            if not any(h["artifact_id"] == artifact["artifact_id"] and h["locator"] == artifact["holding"]["locator"]
+            selected = [h for h in verified["holdings"] if h["locator"] == artifact["holding"]["locator"]]
+            if not selected or not all(h["availability"] == "present" and h["artifact_id"] == artifact["artifact_id"] and h["locator"] == artifact["holding"]["locator"]
                        and h["kind"] == "managed" and h["name"] is None and h["sha256"] == artifact["sha256"]
-                       and type(h["size"]) is int and h["size"] == artifact["size"] for h in verified["holdings"]):
-                raise ValueError("verification omitted deposited bytes")
+                       and type(h["size"]) is int and h["size"] == artifact["size"] for h in selected):
+                raise ValueError("verification omitted or rejected deposited bytes")
             from .stage_tools import observe
             actual = observe(self.locate(artifact["holding"]))
             if str(actual.sha256) != artifact["sha256"] or actual.bytes != artifact["size"]:

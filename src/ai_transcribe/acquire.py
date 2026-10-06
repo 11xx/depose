@@ -80,7 +80,7 @@ def probe_media(path: Path, writer: EvidenceWriter, *, runner: Runner = subproce
 
 def _extension(path: Path) -> str:
     extension = path.suffix.lower().lstrip(".")
-    return extension if re.fullmatch(r"[a-z0-9]{1,16}", extension) else "bin"
+    return extension if re.fullmatch(r"[a-z0-9]{1,12}", extension) else "bin"
 
 
 def acquire_local(path: Path, writer: EvidenceWriter, *, provenance: SuppliedProvenance | None = None,

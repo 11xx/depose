@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import uuid
 from pathlib import Path
@@ -236,11 +237,19 @@ def keeping_client(keep, only_hold, config, *, invoke=None):
         return None, str(exc)
 
 
+def _stream(stream):
+    duration = stream.get("duration")
+    duration = None if duration in (None, "N/A") else float(duration)
+    if duration is not None and (not math.isfinite(duration) or duration < 0):
+        raise ValueError("Stream duration must be finite and non-negative")
+    return {"index": stream["index"], "kind": stream["codec_type"], "codec": stream.get("codec_name"),
+            "language": stream.get("tags", {}).get("language"), "width": stream.get("width"),
+            "height": stream.get("height"), "duration": duration}
+
+
 def _deposit_request(client, acquisition, source, captured_at):
     facts = acquisition.data["observation"]
-    streams = [{"index": s["index"], "kind": s["codec_type"], "codec": s.get("codec_name"),
-                "language": s.get("tags", {}).get("language"), "width": s.get("width"), "height": s.get("height"),
-                "duration": s.get("duration")} for s in facts["streams"]]
+    streams = [_stream(s) for s in facts["streams"]]
     expected = ByteObservation.from_dict(facts["content"])
     identity = acquisition.data.get("custody_subject") or subject(expected)
     if identity != subject(expected):
@@ -250,9 +259,9 @@ def _deposit_request(client, acquisition, source, captured_at):
     if web:
         downloader = acquisition.data["yt_dlp"]
         producer["downloader"] = {"name": downloader["package"], "version": downloader["version"]}
-    request = client.request(f"deposit:{acquisition.id}", [identity])
+    request = client.request(f"deposit:2:{acquisition.id}", [identity])
     request["deposit"] = [{"subject": identity, "canonical_url": acquisition.data.get("canonical_url") or acquisition.options.get("url"),
-        "origin": "web" if web else "local", "captured_at": captured_at, "time_authority": "fetched" if web else "source",
+        "origin": "web" if web else "local", "captured_at": captured_at, "time_authority": "fetched" if web else "import",
         "producer": producer, "artifacts": [{"artifact_id": "source", "source_path": str(source), "child_id": None,
             "role": "media", "format_id": acquisition.data.get("format_id") or (acquisition.data.get("provenance") or {}).get("format_id"),
             "container": facts["container"], "streams": streams, "size": expected.bytes, "sha256": str(expected.sha256)}]}]

@@ -81,7 +81,8 @@ class HoldCLI:
         body = json.dumps({"schema": "mediahold.result/1", "ok": True, "result": value}).encode()
         if self.duplicate_json and argv[1] == "deposit":
             body = body.replace(b'"ok": true', b'"ok": true, "ok": true', 1)
-        return subprocess.CompletedProcess(argv, 0, body, b"")
+        status = 5 if argv[1] == "verify" and not value["ok"] else 0
+        return subprocess.CompletedProcess(argv, status, body, b"")
 
 
 def transcribe(context, *, cli=None, tools=None, **options):
@@ -122,7 +123,7 @@ def test_explicit_deposit_binds_source_and_verifies_before_reporting_held(contex
     assert capture["subject"]["kind"] == "sources"
     assert capture["captured_at"].endswith("Z")
     assert capture["origin"] == ("web" if source_type == "url" else "local")
-    assert capture["time_authority"] == ("fetched" if source_type == "url" else "source")
+    assert capture["time_authority"] == ("fetched" if source_type == "url" else "import")
     assert capture["canonical_url"] == options.get("source")
     directory = Path(context[0].bundle_dir)
     manifest, records = _records(directory)
@@ -277,6 +278,8 @@ def test_fresh_verification_and_receipt_json_are_required(context, tmp_path, kin
     def changed(value):
         if kind in ("schema", "ok", "issues", "holdings"):
             value[kind] = {"schema": "other", "ok": False, "issues": [{"code": "missing"}], "holdings": []}[kind]
+        if kind in ("ok", "issues"):
+            value["holdings"][0]["availability"] = "corrupt"
         elif kind == "locator":
             value["holdings"][0]["locator"] = "example/different.webm"
         return value
@@ -352,3 +355,49 @@ def test_keep_flags_are_mutually_exclusive():
     from ai_transcribe.cli import _parse_args
     with pytest.raises(ProviderFailure):
         _parse_args(["/srv/media/source.webm", "--keep-source", "--keep-source-in-hold"])
+
+
+@pytest.mark.parametrize("duration,expected", [("12.5", 12.5), ("0", 0.0), ("N/A", None), (None, None)])
+def test_ffprobe_shaped_deposit_validates_against_mediahold_schema(context, tmp_path, duration, expected):
+    schema = pytest.importorskip("mediahold.schema")
+    class ProbeTools(FakeTools):
+        def __call__(self, argv):
+            result = super().__call__(argv)
+            if argv[0] == "ffprobe" and argv[1] != "-version":
+                value = json.loads(result.stdout)
+                value["streams"][0]["duration"] = duration
+                return subprocess.CompletedProcess(
+                    argv, result.returncode, json.dumps(value).encode(), result.stderr)
+            return result
+    cli = HoldCLI(tmp_path / "hold")
+    result = transcribe(context, cli=cli, custody=cli.config, retain_source=True, tools=ProbeTools(duration=1))
+    assert result.status.processing is Processing.SUCCEEDED
+    request = next(request for verb, request in cli.calls if verb == "deposit")
+    assert request["deposit"][0]["artifacts"][0]["streams"][0]["duration"] == expected
+    assert schema.validate("request", request) == request
+
+
+@pytest.mark.parametrize("duration", ["NaN", "inf", "-1"])
+def test_invalid_stream_duration_is_refused(duration):
+    from ai_transcribe.custody import _stream
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        _stream({"index": 0, "codec_type": "audio", "duration": duration})
+
+
+def test_verification_ignores_unrelated_unavailable_holding(context, tmp_path):
+    cli = HoldCLI(tmp_path / "hold")
+    def unrelated(value):
+        value["ok"] = False
+        value["issues"] = [{"code": "missing", "locator": "example/unrelated.webm"}]
+        value["holdings"].append({**value["holdings"][0], "locator": "example/unrelated.webm", "availability": "missing"})
+        return value
+    cli.change_verification = unrelated
+    result = transcribe(context, cli=cli, custody=cli.config, retain_source=True)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.data["source_custody"]["disposition"] == "held"
+
+
+@pytest.mark.parametrize("suffix,expected", [("abcdefghijkl", "abcdefghijkl"), ("abcdefghijklm", "bin")])
+def test_source_extensions_follow_mediahold_portable_limit(suffix, expected):
+    from ai_transcribe.acquire import _extension
+    assert _extension(Path("/srv/media/source." + suffix)) == expected

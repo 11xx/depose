@@ -150,21 +150,24 @@ request never falls back locally, including when storage fails after admission.
 
 The `mediahold.request/1` deposit has a null profile and one `media` artifact
 with declared size, SHA-256, format, container and normalized probed streams.
+Stream durations are finite non-negative numbers or null for unknown values,
+including ffprobe `N/A`. Portable extensions contain at most 12 characters.
 URL acquisitions supply their canonical URL and `origin: "web"` with `fetched`
 time authority. Local sources supply `canonical_url: null`, `origin: "local"`
-and `source` time authority, using the recorded observation time. Local deposits
+and `import` time authority, using ai-transcribe's recorded acquisition clock. Local deposits
 require mediahold's local-origin capture contract. A local supplier's info JSON
 does not turn its acquisition into a web fetch.
 
 Receipts are matched to the archive, caller, operation key, request digest,
 subject and every declared artifact field. Managed locators must match the
 source's segregated rendition path. Fresh `mediahold verify` results must name
-the receipt's holding as present with the expected identity; the consumer hashes
+the receipt's holding as present with the expected identity; failures of unrelated
+holdings under the same subject do not reject the deposited source; the consumer hashes
 the held file before relying on custody. Receipt `shared_with` is retained as
 historical evidence and reported with the artifact's size, not inferred by the
 consumer. Source files remain untouched.
 
-An acquisition ID binds a replay-safe operation key. Capture time, producer,
+The `deposit:2` request policy and acquisition ID bind a replay-safe operation key. Capture time, producer,
 metadata and staging path remain identical across repetitions for the same
 source bundle and archive. Staging bytes are removed after each attempt; empty
 staging directories preserve the per-acquisition concurrency lock location.
