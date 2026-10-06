@@ -317,6 +317,17 @@ Rescored reports retain prior scores, source report hashes and attempt status.
 Their evidence bundles stay in the recorded source directory. Failed attempts
 remain excluded from eligible summary totals.
 
+Add `--chunk-text-overlap` to apply the production chunk-only text ownership
+rule using retained plans and chunk completion evidence. The source reports,
+plans and native outputs remain read-only. Rescored reports retain boundary
+decisions and baseline scores; `overlap-summary.json` records whole-text WER/CER
+before and after per arm, pooling error counts over eligible recordings, plus
+merged and declined boundary counts over all attempts. Chinese contributes CER
+only. Reports already carrying the same ownership rule retain their projected
+text. Timed words keep their existing core ownership. See
+[chunk text ownership](../docs/cloud-resilience.md#chunk-text-ownership) for
+the matching thresholds and limits.
+
 ### Corpus format
 
 The UTF-8 JSON manifest has schema `ai-transcribe-benchmark-corpus/1` and a

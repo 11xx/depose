@@ -125,6 +125,40 @@ def test_budget_required_and_preflight_refusal_dispatches_nothing(tmp_path):
                 http_transport=lambda r: pytest.fail("paid dispatch"))
 
 
+def test_offline_overlap_rescoring_matches_production_and_preserves_source(tmp_path, monkeypatch):
+    import rescore
+
+    left = "An example telling you what it thinks"
+    right = "telling you what it thinks next example"
+    text = iter([left, right, "A separate final example"])
+    reports = bench.run_matrix(corpus(tmp_path, duration=180), config(), tmp_path / "results", budget_usd=.1,
+        runner=FakeTools(duration=180), sampler_factory=no_gpu_sampler,
+        http_transport=lambda r: HTTPResponse(200, json.dumps({"text": next(text)}).encode()))
+    report, = reports
+    assert report["words"][1]["text"] == "next example"
+    assert report["chunk_text_overlap"]["boundaries"][0]["merged"]
+    source = tmp_path / "results"
+    path, = source.rglob("report.json")
+    historical = dict(report)
+    historical.pop("chunk_text_overlap")
+    historical["words"] = [dict(word) for word in report["words"]]
+    historical["words"][1]["text"] = right
+    path.write_text(json.dumps(historical))
+    original = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    monkeypatch.setattr(cloud, "HTTPTransport", lambda: pytest.fail("offline rescoring constructed transport"))
+    output = tmp_path / "rescored-overlap"
+    assert rescore.main(["--input", str(source), "--output", str(output), "--chunk-text-overlap"]) == 0
+    rescored = json.loads((output / path.relative_to(source)).read_text())
+    assert rescored["words"] == report["words"]
+    assert rescored["rescoring"]["previous_scores"] == historical["scores"]
+    assert all(p.read_bytes() == body for p, body in original.items())
+    summary = json.loads((output / "overlap-summary.json").read_text())["arms"][0]
+    assert summary["eligible_reports"] == 1 and summary["merged"] == 1 and summary["declined"] == 1
+    assert summary["after"]["wer"]["insertion"] < summary["before"]["wer"]["insertion"]
+    repeated, = rescore.rescore(output, tmp_path / "rescored-again", chunk_text_overlap=True)
+    assert repeated["words"] == rescored["words"]
+
+
 def test_existing_spend_is_charged_and_unknown_cost_is_reserved(tmp_path):
     run(tmp_path, transport=lambda r: HTTPResponse(200, b'{"text":"Example"}'))
     total = cloud.ledger_total(tmp_path / "spend.jsonl")

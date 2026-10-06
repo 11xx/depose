@@ -113,6 +113,7 @@ def finish_attempt(clip, variant, reference, plan, source_plan, directory, prepa
     inference = sum(stage["wall_seconds"]["inference"] for stage in stage_reports)
     report = {"schema": SCHEMA, "recording": clip, "variant": variant, "status": status,
               "passes": entries, "stages": stage_reports, "words": words, "scores": score(clip, words),
+              "chunk_text_overlap": projection.header.options["chunk_text_overlap"],
               "source_plan_id": str(source_plan.plan.id), "plan_id": str(plan.plan.id),
               "plan_record": plan.record.to_dict(), "reference_sha256": str(reference.content.sha256),
               "clock": reference.clock.to_dict(), "preparation": preparation,
