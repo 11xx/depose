@@ -1,0 +1,342 @@
+"""Verified phonotope bundles over the consumer's reference sample clock."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+from bisect import bisect_right
+from dataclasses import replace
+from pathlib import Path
+
+from .domain import (Classification, IdKind, OpaqueId, Producer, RegionLabel,
+                     Selection, SpeechMap, SpeechRegion)
+from .local.assets import LocalError
+from .stage_tools import published
+
+LABELS = {"speech", "singing", "music", "silence", "other"}
+STATES = {"present", "absent", "uncertain", "not-evaluated", "not-requested"}
+SPAN = {"start": int, "end": int}
+CLOCK = {"offset": float, "rate": float}
+INPUT = {"pcm_sha256": "digest", "samples": int, "sample_rate": int, "format": str, "clock": CLOCK}
+HYSTERESIS = {"on": "score", "off": "score", "min_on_samples": int, "min_off_samples": int}
+COLUMN = {"native_name": str, "label": (LABELS, None),
+          "kind": {"sigmoid-uncalibrated", "rms-amplitude", "binary"}}
+TRACK = {"path": str, "sha256": "digest", "bytes": int, "frames": int, "columns": [COLUMN]}
+DETECTOR = {"name": str, "version": str, "revision": str, "asset_manifest_digests": ["digest"],
+            "preprocessing_digests": ["digest"], "lineage": ["digest"]}
+PASS = {"id": str, "kind": {"energy", "learned"}, "detector": DETECTOR,
+        "frame_grid": {"origin_samples": int, "hop_samples": int, "window_samples": int,
+                       "tail": {"partial", "snip"}},
+        "halo": {"left_frames": int, "right_frames": int}, "options": "options",
+        "outcome": {"status": {"succeeded", "failed", "unavailable", "not-requested"},
+                    "error_code": ({"detector-failed", "provider-unavailable", "invalid-scores",
+                                    "input-changed", "cancelled"}, None)},
+        "uncovered": [SPAN], "states": [{"span": SPAN, "label": LABELS, "state": STATES}],
+        "track": (TRACK, None)}
+CELL = {"span": SPAN, "labels": [{"label": LABELS, "pass_id": str, "mean": "score", "maximum": "score"}]}
+FUSION = {"rule": {"attributed-union-energy-remainder-v1"}, "input_passes": [str]}
+EVIDENCE = {"schema": {"phonotope-regions/1"}, "input": INPUT,
+            "producer": {"name": str, "version": str, "commit": str, "dirty": bool,
+                         "asset_manifest_digests": ["digest"]},
+            "passes": [PASS], "segments": [{"pass_id": str, "label": LABELS, "span": SPAN,
+                                           "score_mean": "score", "score_max": "score", "hysteresis": HYSTERESIS}],
+            "fusion": FUSION, "partition": [CELL],
+            "disagreements": [{"span": SPAN, "label": LABELS,
+                               "observations": [{"pass_id": str, "state": STATES, "score": ("score", None)}]}]}
+MANIFEST = {"schema": {"phonotope-bundle/1"},
+            "files": [{"path": str, "role": {"evidence", "partition", "track"}, "bytes": int, "sha256": "digest"}]}
+PARTITION = {"schema": {"phonotope-partition/1"}, "evidence_sha256": "digest",
+             "input": INPUT, "fusion": FUSION, "partition": [CELL]}
+SUMMARY = {"manifest_sha256": "digest", "evidence_sha256": "digest", "samples": int, "passes": int}
+
+
+def _shape(value, shape):
+    if isinstance(shape, tuple):
+        if value is not None:
+            _shape(value, shape[0])
+    elif isinstance(shape, dict):
+        if not isinstance(value, dict) or value.keys() != shape.keys():
+            raise ValueError("unsupported phonotope fields")
+        for key, child in shape.items():
+            _shape(value[key], child)
+    elif isinstance(shape, list):
+        if not isinstance(value, list):
+            raise ValueError("expected phonotope array")
+        for item in value:
+            _shape(item, shape[0])
+    elif isinstance(shape, set):
+        if not isinstance(value, str) or value not in shape:
+            raise ValueError("unsupported phonotope value")
+    elif shape == "options":
+        _shape(value, {"kind": {"energy", "detector"}, "values": dict})
+        options = ({"threshold_dbfs": float, "min_silence_samples": int} if value["kind"] == "energy" else
+                   {"provider": str, "device": str, "runtime_version": str, "threads": int,
+                    "block_frames": int, "classes": [{"label": LABELS, "hysteresis": HYSTERESIS}]})
+        _shape(value["values"], options)
+    elif shape == "digest":
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("invalid phonotope digest")
+    elif shape in (float, "score"):
+        if type(value) not in (int, float) or not math.isfinite(value) or shape == "score" and not 0 <= value <= 1:
+            raise ValueError("invalid phonotope number")
+    elif type(value) is not shape or shape is int and value < 0:
+        raise ValueError("invalid phonotope field type")
+
+
+def _json(body, shape):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate phonotope field")
+            result[key] = value
+        return result
+
+    def constant(value):
+        raise ValueError("nonfinite phonotope number")
+
+    value = json.loads(body, object_pairs_hook=pairs, parse_constant=constant)
+    _shape(value, shape)
+    return value
+
+
+def _invoke(executable, arguments, operation):
+    try:
+        result = executable.run(arguments, timeout=None)
+    except subprocess.CalledProcessError as exc:
+        error = _json(exc.stdout, {"schema": {"phonotope-cli/1"}, "status": {"error"},
+            "operation": ({operation}, None), "error": {"code": str, "message": str, "exit_code": int}})["error"]
+        if error["exit_code"] != exc.returncode:
+            raise ValueError("phonotope exit status differs from envelope") from exc
+        if error["code"] in {"digest-mismatch", "sample-count-mismatch", "unsupported-format",
+                              "invalid-json", "invalid-contract", "integrity"} or operation == "verify":
+            raise ValueError("phonotope refused input or evidence integrity") from exc
+        if error["code"] == "arguments":
+            raise LocalError("regions-unavailable", "phonotope does not support the detection interface",
+                             "Register an executable supporting phonotope-regions/1.") from exc
+        raise LocalError("regions-failed", f"phonotope {operation} failed ({error['code']})",
+                         "Retry classification or submit with regions off.") from exc
+    envelope = _json(result.stdout, {"schema": {"phonotope-cli/1"}, "status": {"ok"},
+                                    "operation": {operation}, "result": SUMMARY})
+    return envelope["result"]
+
+
+def _regular(path):
+    handle = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        handle.close()
+        raise ValueError("phonotope member must be regular")
+    return handle
+
+
+def _document(path, shape):
+    with _regular(path) as handle:
+        body = handle.read(64 * 1024 * 1024 + 1)
+    if len(body) > 64 * 1024 * 1024:
+        raise ValueError("phonotope document exceeds contract limit")
+    return body, _json(body, shape)
+
+
+def _identity(value, reference):
+    if (value["pcm_sha256"] != str(reference.content.sha256) or value["samples"] != reference.samples
+            or value["sample_rate"] != reference.sample_rate or value["format"] != "s16le-mono"
+            or any(struct.pack("!d", value["clock"][key]) != struct.pack("!d", getattr(reference.clock, key))
+                   for key in CLOCK)):
+        raise ValueError("phonotope input identity or clock differs from reference")
+
+
+def _bundle(directory, summary, reference):
+    manifest_bytes, manifest = _document(directory / "manifest.json", MANIFEST)
+    evidence_bytes, evidence = _document(directory / "evidence.json", EVIDENCE)
+    _, partition = _document(directory / "partition.json", PARTITION)
+    if (hashlib.sha256(manifest_bytes).hexdigest() != summary["manifest_sha256"]
+            or hashlib.sha256(evidence_bytes).hexdigest() != summary["evidence_sha256"]
+            or partition["evidence_sha256"] != summary["evidence_sha256"]
+            or summary["samples"] != reference.samples or summary["passes"] != len(evidence["passes"])):
+        raise ValueError("phonotope summary binding differs")
+    for document in (evidence, partition):
+        _identity(document["input"], reference)
+    if any(partition[key] != evidence[key] for key in ("input", "fusion", "partition")):
+        raise ValueError("phonotope partition differs from evidence")
+    members = manifest["files"]
+    names = [m["path"] for m in members]
+    if (names != sorted(set(names)) or "manifest.json" in names
+            or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in names)
+            or set(os.listdir(directory)) != {"manifest.json", *names}):
+        raise ValueError("invalid phonotope inventory")
+    inventory = {m["path"]: m for m in members}
+    if inventory.get("evidence.json", {}).get("role") != "evidence" or inventory.get("partition.json", {}).get("role") != "partition":
+        raise ValueError("missing phonotope documents")
+    if inventory["evidence.json"]["sha256"] != summary["evidence_sha256"]:
+        raise ValueError("phonotope evidence inventory differs")
+    for p in evidence["passes"]:
+        track = p["track"]
+        if track and inventory.get(track["path"]) != {key: track[key] for key in ("path", "bytes", "sha256")} | {"role": "track"}:
+            raise ValueError("phonotope track binding differs")
+    return evidence, manifest_bytes, members
+
+
+def _track_maxima(paths, p, bounds, samples):
+    track, grid = p["track"], p["frame_grid"]
+    maxima = [{} for _ in bounds[:-1]]
+    if track is None:
+        return maxima
+    columns = track["columns"]
+    if (grid["hop_samples"] <= 0 or grid["window_samples"] <= 0
+            or len({c["native_name"] for c in columns}) != len(columns)
+            or any(not re.fullmatch(r"[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+", c["native_name"]) for c in columns)):
+        raise ValueError("invalid phonotope frame grid or columns")
+    available = max(0, samples - grid["origin_samples"])
+    expected_frames = ((available + grid["hop_samples"] - 1) // grid["hop_samples"] if grid["tail"] == "partial" else
+                       1 + (available - grid["window_samples"]) // grid["hop_samples"] if available >= grid["window_samples"] else 0)
+    if track["frames"] > expected_frames or p["outcome"]["status"] == "succeeded" and track["frames"] != expected_frames:
+        raise ValueError("phonotope track differs from frame grid")
+    with _regular(paths[track["path"]]) as handle:
+        if handle.read(12) != b"PHTRK001" + struct.pack("<I", len(columns)) or not 1 <= len(columns) <= 256:
+            raise ValueError("invalid phonotope track header")
+        frame = 0
+        while header := handle.read(12):
+            if len(header) != 12:
+                raise ValueError("truncated phonotope block")
+            first, count = struct.unpack("<QI", header)
+            if first != frame or not count or count * len(columns) > 1048576:
+                raise ValueError("invalid phonotope block")
+            body = handle.read(count * len(columns) * 4)
+            if len(body) != count * len(columns) * 4:
+                raise ValueError("truncated phonotope scores")
+            for scores in struct.iter_unpack("<" + "f" * len(columns), body):
+                if any(not math.isfinite(score) or not 0 <= score <= 1 for score in scores):
+                    raise ValueError("invalid phonotope score")
+                if any(c["kind"] == "binary" and score not in (0, 1) for c, score in zip(columns, scores)):
+                    raise ValueError("invalid phonotope binary indicator")
+                left = grid["origin_samples"] + frame * grid["hop_samples"]
+                right = min(samples, left + grid["hop_samples"])
+                index = max(0, bisect_right(bounds, left) - 1)
+                while index < len(maxima) and bounds[index] < right:
+                    for column, score in zip(columns, scores):
+                        key = column["native_name"]
+                        maxima[index][key] = max(maxima[index].get(key, 0), score)
+                    index += 1
+                frame += 1
+        if frame != track["frames"]:
+            raise ValueError("phonotope frame count differs")
+    return maxima
+
+
+def _map(paths, evidence, reference, references):
+    passes = {p["id"]: p for p in evidence["passes"]}
+    if len(passes) != len(evidence["passes"]):
+        raise ValueError("duplicate phonotope pass")
+    bounds = {0, reference.samples}
+    cursor = 0
+    for cell in evidence["partition"]:
+        span = cell["span"]
+        if span["start"] != cursor or not cursor < span["end"] <= reference.samples:
+            raise ValueError("phonotope partition does not cover reference")
+        cursor = span["end"]
+        bounds.add(cursor)
+        if any(label["pass_id"] not in passes for label in cell["labels"]):
+            raise ValueError("unknown phonotope pass")
+    if cursor != reference.samples:
+        raise ValueError("phonotope partition has uncovered gaps")
+    for p in passes.values():
+        for item in (*p["states"], *p["uncovered"]):
+            span = item.get("span", item)
+            if not 0 <= span["start"] < span["end"] <= reference.samples:
+                raise ValueError("phonotope state outside reference")
+            bounds.update(span.values())
+        for label in LABELS:
+            cursor = 0
+            for state in (s for s in p["states"] if s["label"] == label):
+                if state["span"]["start"] != cursor:
+                    raise ValueError("phonotope states do not partition reference")
+                cursor = state["span"]["end"]
+            if cursor != reference.samples:
+                raise ValueError("missing phonotope label states")
+    bounds = sorted(bounds)
+    maxima = {key: _track_maxima(paths, p, bounds, reference.samples) for key, p in passes.items()}
+    detectors = {key: Producer(p["detector"]["name"], p["detector"]["version"]) for key, p in passes.items()}
+    producer = Producer(evidence["producer"]["name"], evidence["producer"]["version"])
+    regions, active_labels, observations = [], {}, {}
+    partition_starts = [c["span"]["start"] for c in evidence["partition"]]
+    state_rows = {key: {label: [s for s in p["states"] if s["label"] == label] for label in LABELS}
+                  for key, p in passes.items()}
+    state_starts = {key: {label: [s["span"]["start"] for s in rows] for label, rows in groups.items()}
+                    for key, groups in state_rows.items()}
+
+    for index, (left, right) in enumerate(zip(bounds, bounds[1:])):
+        active = evidence["partition"][bisect_right(partition_starts, left) - 1]["labels"]
+        states, scores, labels = {}, {}, {}
+        for key, p in passes.items():
+            states[key] = {label: rows[bisect_right(state_starts[key][label], left) - 1]["state"]
+                           for label, rows in state_rows[key].items()}
+            scores[key] = dict(maxima[key][index])
+            for name, score in scores[key].items():
+                if name not in labels or labels[name].score < score:
+                    labels[name] = RegionLabel(name, detectors[key], score)
+            for column in p["track"]["columns"] if p["track"] else ():
+                label, name = column["label"], column["native_name"]
+                if label and states[key][label] in {"present", "absent", "uncertain"} and name in scores[key]:
+                    score = max(scores[key][name], max((s["maximum"] for s in active
+                        if s["label"] == label and s["pass_id"] == key), default=0))
+                    if label not in labels or labels[label].score < score:
+                        labels[label] = RegionLabel(label, detectors[key], score)
+        for item in active:
+            label, key, score = item["label"], item["pass_id"], item["maximum"]
+            if label not in labels or labels[label].score < score:
+                labels[label] = RegionLabel(label, detectors[key], score)
+        vocal = {label: [states[key][label] for key, p in passes.items() if p["track"] and
+                        any(c["label"] == label for c in p["track"]["columns"])] for label in ("speech", "singing")}
+        unknown = any(not values or any(s in {"not-evaluated", "not-requested"} for s in values) for values in vocal.values())
+        uncertain = any("uncertain" in values for values in vocal.values())
+        present = any("present" in values for values in vocal.values())
+        classification = (Classification.UNKNOWN if unknown else Classification.SPEECH if present else
+                          Classification.UNCLASSIFIED if uncertain else Classification.NON_SPEECH)
+        identifier = OpaqueId.mint(IdKind.RECORD)
+        reason = "classification-unknown: selected" if unknown else "detector observation: consumer selects"
+        regions.append(SpeechRegion(identifier, left / reference.sample_rate, right / reference.sample_rate,
+            classification, Selection.UNKNOWN if uncertain and not unknown else Selection.SELECTED, reason, tuple(labels.values())))
+        active_labels[str(identifier)] = sorted({item["label"] for item in active})
+        observations[str(identifier)] = {"span": {"start": left, "end": right}, "states": states, "scores": scores}
+    return SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration, producer,
+        (reference.record, *references), tuple(regions),
+        {"schema": "phonotope-regions/1", "score_aggregation": "maximum", "passes": evidence["passes"],
+         "fusion": evidence["fusion"], "disagreements": evidence["disagreements"],
+         "active_labels": active_labels, "region_observations": observations})
+
+
+class PhonotopeRegionsAdapter:
+    def classify(self, reference, executable, *, work_directory, options, writer):
+        temporary = Path(tempfile.mkdtemp(prefix="regions-", dir=work_directory))
+        directory = temporary / "bundle"
+        try:
+            detected = _invoke(executable, ["detect", "--pcm", str(reference.path), "--clock",
+                json.dumps(reference.clock.to_dict(), separators=(",", ":")), "--sha256", str(reference.content.sha256),
+                "--samples", str(reference.samples), "--out", str(directory), "--json"], "detect")
+            verified = _invoke(executable, ["verify", str(directory), "--json"], "verify")
+            if detected != verified:
+                raise ValueError("phonotope verification differs from detection")
+            evidence, manifest_bytes, members = _bundle(directory, verified, reference)
+            references, retained = [], {}
+            for member in members:
+                ref = published(writer.add_file(directory / member["path"], extension="track" if member["role"] == "track" else "json",
+                                               role="phonotope-" + member["role"]), "regions")
+                artifact = next(a for a in writer.manifest.files if a.path == ref.path)
+                if str(artifact.sha256) != member["sha256"] or artifact.bytes != member["bytes"]:
+                    raise ValueError("phonotope member digest differs during retention")
+                references.append(ref)
+                retained[member["path"]] = ref.to_dict()
+            manifest_ref = published(writer.add_bytes(manifest_bytes, extension="json", role="phonotope-manifest"), "regions")
+            paths = {name: writer.directory / ref["path"] for name, ref in retained.items()}
+            speech_map = _map(paths, evidence, reference, (*references, manifest_ref))
+            return replace(speech_map, options={**speech_map.options,
+                "bundle": {"manifest": manifest_ref.to_dict(), "files": retained, **verified}})
+        finally:
+            shutil.rmtree(temporary)

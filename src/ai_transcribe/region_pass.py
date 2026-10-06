@@ -13,6 +13,7 @@ from .local.executable import PinnedExecutable, verify_executable
 from .passes import pass_record, plan_pass
 from .evidence import EvidenceWriter
 from .prepare import PreparedAudio
+from .phonotope import PhonotopeRegionsAdapter
 from .segment import FixedSegmenter, SegmentedAudio, _same_reference, segment_audio
 
 OPTIONS = {"device": "cpu", "threads": 1}
@@ -23,14 +24,6 @@ class RegionAdapter(Protocol):
                  work_directory: Path, options: dict, writer: EvidenceWriter) -> SpeechMap:
         """Validate provider evidence against the exact PCM, sample count and clock."""
         ...
-
-
-class PhonotopeRegionsAdapter:
-    """Adapter seam for the phonotope region evidence contract."""
-
-    def classify(self, reference, executable, *, work_directory, options, writer):
-        raise LocalError("regions-unavailable", "The phonotope regions wire adapter is unavailable",
-                         "Install a consumer with the phonotope adapter, or select regions off explicitly.")
 
 
 @dataclass(frozen=True)

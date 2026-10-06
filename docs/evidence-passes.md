@@ -60,9 +60,38 @@ Continuous-absence gating requires evaluated speech and singing interval
 maxima declared by `options.score_aggregation = "maximum"`; averages cannot
 justify exclusion. Raw evidence and consumer selections remain separate.
 
-`PhonotopeRegionsAdapter` is the named integration seam for the phonotope wire
-contract. It reports `regions-unavailable` until its contract reader and
-invocation are implemented. Registration alone does not supply that adapter.
+`PhonotopeRegionsAdapter` calls the registered executable's `detect` command
+with the prepared WAV, complete-file SHA-256, sample count and literal clock,
+then calls `verify`. Its strict `phonotope-regions/1` reader rejects unsupported
+schemas, unknown or duplicate fields, invalid scores and identity mismatches.
+Clock comparison preserves binary64 values, including signed zero. Invalid
+input or bundle integrity refuses recognition; typed detector failures fail open.
+Detection uses the executable's default CPU execution and retains its recorded
+per-pass execution options.
+
+Every manifest, evidence document, partition and native track is retained by
+digest in the consumer bundle. The detector map records the original member
+names and their retained references so the flat phonotope bundle can be
+reconstructed for verification. It also records per-pass outcomes, label states,
+detector-native namespaced scores, fusion and disagreement evidence. Native
+tracks supply interval maxima for gating, including evaluated absent labels;
+partition segment maxima preserve hysteresis activity. Scores remain
+uncalibrated. Energy-only output cannot establish vocal absence. Unsupported
+vocal classes and uncovered sample spans produce selected unknown regions.
+
+Register a regular executable by absolute path:
+
+```sh
+ai-transcribe local register phonotope /opt/phonotope/bin/phonotope
+```
+
+The opt-in integration test runs CPU detection and verifies synthetic bundles
+against a real executable when `PHONOTOPE_BIN` is set:
+
+```sh
+PHONOTOPE_BIN=/opt/phonotope/bin/phonotope uv run pytest -q tests/test_phonotope.py
+```
+
 If a mode comes from built-in family defaults and no provider is registered,
 route planning resolves it to `off` with provenance
 `default: no region provider registered`. No region pass is requested; the

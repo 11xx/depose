@@ -86,6 +86,10 @@ and partial evidence. To require a registered region provider for Cohere, config
 `requires_regions = true` under `[regions.cohere-transcribe]`.
 The [region policy reference](docs/evidence-provider.md#operator-settings-and-submissions)
 describes thresholds, provider registration and retained provenance.
+Register a region executable with `ai-transcribe local register phonotope
+/opt/phonotope/bin/phonotope`. The shared `classify-regions` pass verifies the
+prepared audio identity and clock and retains the complete detector bundle.
+Energy-only evidence observes sound without establishing vocal absence.
 
 Local-first and cloud-first one-off requests use the same shared ceiling:
 

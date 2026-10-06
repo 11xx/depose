@@ -202,14 +202,14 @@ def test_changed_binary_is_refused_and_requires_reregistration(context, tmp_path
 
 
 @pytest.mark.parametrize("mode", [None, "observe"])
-def test_wire_seam_is_explicitly_unavailable_even_for_registered_provider(context, tmp_path, mode):
+def test_registered_provider_must_supply_a_valid_wire_envelope(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     register(policy, tmp_path)
     result = provide(replace(request, region_mode=mode), store=store, policy=policy,
                      runner=FakeTools(duration=10), worker=fake_worker)
-    assert result.status.processing is Processing.SUCCEEDED
-    assert any(p.code is ErrorCode.REGIONS_UNAVAILABLE and "wire adapter" in p.message for p in result.problems)
+    assert result.status.processing is Processing.FAILED
+    assert any(p.code is ErrorCode.INVALID_REQUEST for p in result.problems)
 
 
 @pytest.mark.parametrize("mutate", [False, True])
