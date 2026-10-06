@@ -25,7 +25,8 @@ STATES = {"present", "absent", "uncertain", "not-evaluated", "not-requested"}
 SPAN = {"start": int, "end": int}
 CLOCK = {"offset": float, "rate": float}
 INPUT = {"pcm_sha256": "digest", "samples": int, "sample_rate": int, "format": str, "clock": CLOCK}
-HYSTERESIS = {"on": "score", "off": "score", "min_on_samples": int, "min_off_samples": int}
+RULE = {"consecutive-on-hysteresis-v1"}
+HYSTERESIS = {"rule": RULE, "on": "score", "off": "score", "min_on_samples": int, "min_off_samples": int}
 CPU_IDENTITY = {"architecture": str, "models": [str], "feature_sets": [[str]]}
 FAILURE_CODES = {"detector-failed", "provider-unavailable", "invalid-scores", "input-changed", "cancelled"}
 COLUMN = {"native_name": str, "label": (LABELS, None),
@@ -68,6 +69,12 @@ def _shape(value, shape):
             raise ValueError("unsupported phonotope fields")
         for key, child in shape.items():
             _shape(value[key], child)
+        if shape is PASS and value["options"]["kind"] == "detector":
+            execution = value["options"]["values"]
+            device = execution["device"]
+            if (device == "" or device is None and
+                    (value["outcome"]["status"] == "succeeded" or "cpu_identity" in execution)):
+                raise ValueError("invalid phonotope resolved device or CPU identity")
     elif isinstance(shape, list):
         if not isinstance(value, list):
             raise ValueError("expected phonotope array")
@@ -78,8 +85,8 @@ def _shape(value, shape):
             raise ValueError("unsupported phonotope value")
     elif shape == "options":
         _shape(value, {"kind": {"energy", "detector"}, "values": dict})
-        options = ({"threshold_dbfs": float, "min_silence_samples": int} if value["kind"] == "energy" else
-                   {"provider": str, "device": str, "requested_device": str, "runtime_version": str,
+        options = ({"rule": RULE, "threshold_dbfs": float, "min_silence_samples": int} if value["kind"] == "energy" else
+                   {"provider": str, "device": (str, None), "requested_device": str, "runtime_version": str,
                     "threads": "positive-integer", "block_frames": "positive-integer",
                     "classes": [{"label": LABELS, "smoothing_frames": "positive-integer", "hysteresis": HYSTERESIS}]})
         if value["kind"] == "detector" and "cpu_identity" in value["values"]:
@@ -126,11 +133,16 @@ def _json(body, shape):
                 and re.fullmatch(re.escape(supported.split("/")[0]) + r"/[0-9]+", schema)):
             raise LocalError("regions-unavailable", f"Unsupported phonotope contract {schema}; expected {supported}",
                              "Register a compatible phonotope executable or submit with regions off.")
-    _shape(value, shape)
+    try:
+        _shape(value, shape)
+    except ValueError as exc:
+        if "schema" in shape:
+            raise ValueError(f"{next(iter(shape['schema']))} contract mismatch: {exc}") from exc
+        raise
     return value
 
 
-def _invoke(executable, arguments, operation, duration):
+def _invoke(executable, arguments, operation, duration, *, execution=None):
     timeout = 120 + 120 * duration / 3600
     try:
         result = executable.run(arguments, timeout=timeout)
@@ -139,8 +151,14 @@ def _invoke(executable, arguments, operation, duration):
                          "Retry classification or submit with regions off.") from exc
     except subprocess.CalledProcessError as exc:
         try:
-            error = _json(exc.stdout, {"schema": {"phonotope-cli/1"}, "status": {"error"},
-                "operation": ({operation}, None), "error": {"code": str, "message": str, "exit_code": int}})["error"]
+            if exc.returncode == 8 and operation == "detect":
+                envelope = _json(exc.stdout, {"schema": {"phonotope-cli/1"}, "status": {"published-unsynced"},
+                    "operation": {"detect"}, "result": SUMMARY,
+                    "error": {"code": {"published-unsynced"}, "message": str, "exit_code": int}})
+                error = envelope["error"]
+            else:
+                error = _json(exc.stdout, {"schema": {"phonotope-cli/1"}, "status": {"error"},
+                    "operation": ({operation}, None), "error": {"code": str, "message": str, "exit_code": int}})["error"]
         except (ValueError, TypeError, UnicodeError) as invalid:
             raise LocalError("regions-failed",
                 f"phonotope {operation} failed (exit {exc.returncode}; no valid error envelope)",
@@ -148,9 +166,16 @@ def _invoke(executable, arguments, operation, duration):
         if error["exit_code"] != exc.returncode:
             raise LocalError("regions-failed", f"phonotope {operation} exit status differs from its error envelope",
                              "Retry classification or submit with regions off.") from exc
+        if exc.returncode == 8 and operation == "detect":
+            if execution is not None:
+                execution[operation] = {"status": "published-unsynced", "exit_code": 8, "error": error}
+            return envelope["result"]
+        if error["code"] == "asset-integrity":
+            raise LocalError("regions-unavailable", "phonotope embedded assets are corrupt (asset-integrity)",
+                             "Register an intact phonotope executable.") from exc
         if error["code"] in {"digest-mismatch", "sample-count-mismatch", "unsupported-format",
-                              "invalid-json", "invalid-contract", "integrity"}:
-            raise ValueError("phonotope refused input or evidence integrity") from exc
+                              "invalid-json", "invalid-contract", "integrity", "metadata-limit"}:
+            raise ValueError(f"phonotope refused input or evidence integrity ({error['code']})") from exc
         if error["code"] == "arguments":
             raise LocalError("regions-unavailable", "phonotope does not support the detection interface",
                              "Register an executable supporting phonotope-regions/1.") from exc
@@ -161,6 +186,8 @@ def _invoke(executable, arguments, operation, duration):
                          "Retry classification or submit with regions off.") from exc
     envelope = _json(result.stdout, {"schema": {"phonotope-cli/1"}, "status": {"ok"},
                                     "operation": {operation}, "result": SUMMARY})
+    if execution is not None:
+        execution[operation] = {"status": "ok", "exit_code": 0}
     return envelope["result"]
 
 
@@ -466,12 +493,13 @@ class PhonotopeRegionsAdapter:
     def classify(self, reference, executable, *, work_directory, options, writer):
         temporary = Path(tempfile.mkdtemp(prefix="regions-", dir=work_directory))
         directory = temporary / "bundle"
+        execution_facts = {}
         try:
             detected = _invoke(executable, ["detect", "--pcm", str(reference.path), "--clock",
                 json.dumps(reference.clock.to_dict(), separators=(",", ":")), "--sha256", str(reference.content.sha256),
                 "--samples", str(reference.samples), "--out", str(directory), "--device", options["device"],
-                "--threads", str(options["threads"]), "--json"], "detect", reference.duration)
-            verified = _invoke(executable, ["verify", str(directory), "--json"], "verify", reference.duration)
+                "--threads", str(options["threads"]), "--json"], "detect", reference.duration, execution=execution_facts)
+            verified = _invoke(executable, ["verify", str(directory), "--json"], "verify", reference.duration, execution=execution_facts)
             if detected != verified:
                 raise ValueError("phonotope verification differs from detection")
             evidence, manifest_bytes, members = _bundle(directory, verified, reference)
@@ -497,7 +525,7 @@ class PhonotopeRegionsAdapter:
             manifest_ref = published(writer.add_bytes(manifest_bytes, extension="json", role="phonotope-manifest"), "regions")
             paths = {name: writer.directory / ref["path"] for name, ref in retained.items()}
             speech_map = _map(paths, evidence, reference, (*references, manifest_ref), track_references=retained)
-            return replace(speech_map, options={**speech_map.options,
+            return replace(speech_map, options={**speech_map.options, "phonotope_execution": execution_facts,
                 "bundle": {"manifest": manifest_ref.to_dict(), "files": retained, **verified}})
         finally:
             shutil.rmtree(temporary)

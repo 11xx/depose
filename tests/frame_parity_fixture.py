@@ -236,6 +236,8 @@ def main():
         fixture = {"schema": "ai-transcribe-frame-parity/1",
                    "phonotope_version": subprocess.check_output([str(binary), "--version"], text=True).strip(),
                    "phonotope_sha256": digest(binary.read_bytes()),
+                   "bundle_phonotope_version": subprocess.check_output([str(binary), "--version"], text=True).strip(),
+                   "bundle_phonotope_sha256": digest(binary.read_bytes()),
                    "oracle_sha256": {name: digest((qualification / name).read_bytes())
                                      for name in ("policy.py", "detect.py", "prepare.py")},
                    "cases": json.loads(result.stdout)}

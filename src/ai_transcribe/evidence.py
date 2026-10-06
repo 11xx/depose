@@ -213,6 +213,11 @@ def _gap_path(path: str) -> bool:
 
 
 def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) -> tuple[Problem, ...]:
+    from .local.assets import LocalError
+    from .phonotope import EVIDENCE, MANIFEST, PARTITION, _json
+
+    phonotope_shapes = {"phonotope-evidence": EVIDENCE, "phonotope-manifest": MANIFEST,
+                        "phonotope-partition": PARTITION}
     problems, entries, gaps, contents = [], {}, set(), {}
     folders = {}
     for folder in ("files", "records", "projections"):
@@ -256,17 +261,26 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool) ->
                 descriptor = disk.open_regular(folders[folder], name)
                 with os.fdopen(descriptor, "rb") as source:
                     digest, length = hashlib.sha256(), 0
-                    body = bytearray() if folder != "files" else None
+                    body = bytearray() if folder != "files" or artifact.role in phonotope_shapes else None
                     for block in iter(lambda: source.read(1024 * 1024), b""):
                         digest.update(block)
                         length += len(block)
-                        if body is not None:
+                        if body is not None and (folder != "files" or length <= 64 * 1024 * 1024):
                             body.extend(block)
                 if length != artifact.bytes:
                     problems.append(_invalid(f"{field}.bytes", "Artifact length differs"))
                 if digest.hexdigest() != str(artifact.sha256):
                     problems.append(_invalid(f"{field}.sha256", "Artifact digest differs"))
-                if body is not None:
+                if artifact.role in phonotope_shapes:
+                    try:
+                        if length > 64 * 1024 * 1024:
+                            raise ValueError("phonotope contract mismatch: document exceeds contract limit")
+                        _json(bytes(body), phonotope_shapes[artifact.role])
+                    except LocalError as exc:
+                        problems.append(_invalid(path, exc.detail))
+                    except (ValueError, TypeError, UnicodeError) as exc:
+                        problems.append(_invalid(path, f"Retained phonotope contract mismatch: {exc}"))
+                elif body is not None:
                     contents[path] = bytes(body)
             except OSError:
                 problems.append(_invalid(f"{field}.path", "Artifact is missing or is not a regular file"))

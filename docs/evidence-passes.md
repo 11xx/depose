@@ -67,15 +67,21 @@ with the prepared WAV, complete-file SHA-256, sample count and literal clock,
 then calls `verify`. Unsupported versions of phonotope's CLI or bundle contracts
 make regions unavailable with executable-registration or policy-change recovery.
 The strict v1 reader rejects unknown or duplicate fields, invalid scores and
-identity mismatches. Detector options accept optional `cpu_identity` with its
-architecture, sorted unique CPU models and sorted unique feature sets. The
+identity mismatches. Energy options, class hysteresis and segment hysteresis
+require the closed `rule: "consecutive-on-hysteresis-v1"` identifier, including
+energy evidence with no silence segments. Missing and unknown rules are refused.
+Detector options accept optional `cpu_identity` with its architecture, sorted unique CPU models and sorted unique feature sets. The
 original identity is retained in the detector map and provider evidence; its
 absence does not establish CPU equivalence. The bundle's producer name and
 release version must match the pinned executable's `--version`; a mismatch is
 an integrity failure.
 Clock comparison preserves binary64 values, including signed zero. Invalid
-input or bundle integrity refuses recognition. Detector crashes, timeouts and
-non-integrity execution errors leave region evidence unavailable and fail open
+input or bundle integrity (`integrity`, exit 4) refuses recognition.
+`metadata-limit` (exit 4) refuses this input without retrying detection.
+`asset-integrity` (exit 9) means the executable's embedded assets are corrupt:
+regions are unavailable, with recovery to register an intact executable.
+It never becomes an input or evidence refusal and is not retried. Detector
+crashes, timeouts and non-integrity execution errors leave region evidence unavailable and fail open
 to fixed segmentation, retaining their typed cause. Each `detect` and `verify`
 call has a timeout of `120 + 120 * duration_seconds / 3600` seconds. The per-hour
 allowance is about 17 times the measured single-thread cost of 7 seconds per
@@ -83,11 +89,20 @@ audio hour, with a two-minute startup allowance. A timed-out process is killed
 and reaped before fallback.
 Detection explicitly requests CPU execution with one AED thread. The reader
 requires the requested device and thread count to agree with that profile;
-a successful learned pass must resolve to CPU. Unavailable outcomes retain
+a successful learned pass must resolve to CPU. The resolved `device` member is
+required and may be null only for a pass that did not succeed. A null device
+forbids any `cpu_identity` member. Unavailable and unrequested outcomes retain
 their requested provider/device without claiming execution. The reader
 retains each class's positive `smoothing_frames` with its
 hysteresis. Native frames supply selection scores; verified smoothed states
 and hysteresis determine active labels.
+
+Detection always runs against the reference PCM; retained region bundles are
+historical outputs and are not reused for detection. Bundle inspection applies
+the strict phonotope document contracts and reports a contract mismatch for
+incompatible retained evidence, including missing rule identifiers. The
+executable verification cache remains scoped to executable identity and bytes;
+evidence contract compatibility does not invalidate its entries.
 
 Every manifest, evidence document, partition and native track is retained by
 digest in the consumer bundle. The detector map records the original member
@@ -110,7 +125,13 @@ The [native-frame parity contract](frame-level-gating.md) documents exact
 selection and golden vectors from phonotope's qualification policy.
 Failed or unavailable subpasses keep their outcomes and any verified score
 prefix; available region evidence carries a partial pass result. Exit 0
-establishes publication, not successful AED execution. Only a successful
+establishes durably synced publication, not successful AED execution.
+`published-unsynced` (exit 8) retains a summary of a bundle verified in staging
+and published, with unconfirmed parent-directory durability. The adapter reads
+that summary and runs destination verification without redetecting; only a
+matching verified summary authorizes use. The detector map's
+`options.phonotope_execution` records the detect and verify statuses and exit
+codes, including the publication sync error. Only a successful
 vocal pass with native scores covering a span can establish absence there;
 failed, unavailable and unrequested vocal passes keep audio selected,
 including any retained prefix. `invalid-scores` is a typed failed-pass code.

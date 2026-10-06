@@ -7,7 +7,8 @@ import struct
 from pathlib import Path
 
 LABELS = ("speech", "singing", "music", "silence", "other")
-HYSTERESIS = {"on": 0.5, "off": 0.5, "min_on_samples": 0, "min_off_samples": 0}
+RULE = "consecutive-on-hysteresis-v1"
+HYSTERESIS = {"rule": RULE, "on": 0.5, "off": 0.5, "min_on_samples": 0, "min_off_samples": 0}
 CPU_IDENTITY = {"architecture": "example-arch", "models": ["Example CPU"],
                 "feature_sets": [["feature-a", "feature-b"]]}
 
@@ -74,7 +75,7 @@ def bundle(directory, descriptor, mode):
         "asset_manifest_digests": [], "preprocessing_digests": [], "lineage": []},
         "frame_grid": {"origin_samples": 0, "hop_samples": 160, "window_samples": 320, "tail": "partial"},
         "halo": {"left_frames": 0, "right_frames": 0},
-        "options": {"kind": "energy", "values": {"threshold_dbfs": -60.0, "min_silence_samples": 3200}},
+        "options": {"kind": "energy", "values": {"rule": RULE, "threshold_dbfs": -60.0, "min_silence_samples": 3200}},
         "outcome": {"status": "succeeded", "error_code": None}, "uncovered": [],
         "states": [{"label": label, "span": span(0, samples),
                     "state": "absent" if label == "silence" else "not-evaluated"} for label in LABELS],
@@ -89,7 +90,7 @@ def bundle(directory, descriptor, mode):
         "options": {"kind": "detector", "values": {"provider": "example", "device": "cpu", "requested_device": "cpu",
             "runtime_version": "1", "threads": 1, "block_frames": 4096,
             "classes": [{"label": label, "smoothing_frames": 5 if mode == "smoothing" else 1,
-                         "hysteresis": HYSTERESIS} for label in LABELS[:3]]}}, "states": []}
+                         "hysteresis": deepcopy(HYSTERESIS)} for label in LABELS[:3]]}}, "states": []}
     passes, segments, cells = [energy], [], []
     failures = {"aed-failed": ("failed", "detector-failed"),
                 "aed-invalid-scores": ("failed", "invalid-scores"),
@@ -100,8 +101,10 @@ def bundle(directory, descriptor, mode):
         status, code = failures[mode]
         learned.update(outcome={"status": status, "error_code": code}, track=None, uncovered=[span(0, samples)],
             states=[{"label": label, "span": span(0, samples), "state": "not-evaluated"} for label in LABELS])
+        if mode == "aed-unavailable":
+            learned["options"]["values"]["device"] = None
         if mode == "cuda-unavailable":
-            learned["options"]["values"].update(provider="CUDAExecutionProvider", device="cuda", requested_device="cuda")
+            learned["options"]["values"].update(provider="CUDAExecutionProvider", device=None, requested_device="cuda")
         passes.append(learned)
         cells = [{"span": span(0, samples), "labels": [
             {"pass_id": "energy", "label": "other", "mean": 1.0, "maximum": 1.0}]}]
@@ -142,7 +145,7 @@ def bundle(directory, descriptor, mode):
             for left, right, active in runs:
                 if label == active:
                     segments.append({"pass_id": "aed", "label": label, "span": span(left, right),
-                                     "score_mean": 1.0, "score_max": 1.0, "hysteresis": HYSTERESIS})
+                                     "score_mean": 1.0, "score_max": 1.0, "hysteresis": deepcopy(HYSTERESIS)})
         for left, right, label in runs:
             cells.append({"span": span(left, right), "labels": [
                 {"pass_id": "aed", "label": label, "mean": 1.0, "maximum": 1.0}]})
@@ -151,6 +154,8 @@ def bundle(directory, descriptor, mode):
                 {"pass_id": "energy", "label": "other", "mean": 1.0, "maximum": 1.0}]})
         passes.append(learned)
     else:
+        if mode == "energy":
+            learned["options"]["values"]["device"] = None
         passes.append(unrequested(learned, samples))
         cells = [{"span": span(0, samples), "labels": [
             {"pass_id": "energy", "label": "other", "mean": 1.0, "maximum": 1.0}]}]
@@ -163,7 +168,7 @@ def bundle(directory, descriptor, mode):
         energy["states"][3]["state"] = "present"
         segments.insert(0, {"pass_id": "energy", "label": "silence", "span": span(0, samples),
                             "score_mean": 1.0, "score_max": 1.0,
-                            "hysteresis": {"on": 1.0, "off": 1.0, "min_on_samples": 3200, "min_off_samples": 0}})
+                            "hysteresis": {"rule": RULE, "on": 1.0, "off": 1.0, "min_on_samples": 3200, "min_off_samples": 0}})
         for cell in cells:
             cell["labels"].append({"pass_id": "energy", "label": "silence", "mean": 1.0, "maximum": 1.0})
     elif mode == "presence":
@@ -177,7 +182,7 @@ def bundle(directory, descriptor, mode):
                              for label in LABELS]
         passes.append(checker)
         segments.append({"pass_id": "aed-check", "label": "music", "span": span(0, samples),
-                         "score_mean": 1.0, "score_max": 1.0, "hysteresis": HYSTERESIS})
+                         "score_mean": 1.0, "score_max": 1.0, "hysteresis": deepcopy(HYSTERESIS)})
         for cell in cells:
             cell["labels"].append({"pass_id": "aed-check", "label": "music", "mean": 1.0, "maximum": 1.0})
             cell["labels"].sort(key=lambda s: (LABELS.index(s["label"]), s["pass_id"]))
@@ -203,7 +208,27 @@ def bundle(directory, descriptor, mode):
                      "asset_manifest_digests": []}, "passes": passes, "segments": segments,
         "partition": cells, "fusion": {"rule": "attributed-union-energy-remainder-v1",
                                       "input_passes": [p["id"] for p in passes]}, "disagreements": disagreements(passes, samples)}
-    if mode == "schema":
+    if mode in ("missing-energy-rule", "unknown-energy-rule"):
+        values = energy["options"]["values"]
+        if mode.startswith("missing"):
+            del values["rule"]
+        else:
+            values["rule"] = "example-rule"
+    elif mode in ("missing-class-rule", "unknown-class-rule", "missing-segment-rule", "unknown-segment-rule"):
+        values = (learned["options"]["values"]["classes"][0]["hysteresis"] if "class" in mode
+                  else segments[0]["hysteresis"])
+        if mode.startswith("missing"):
+            del values["rule"]
+        else:
+            values["rule"] = "example-rule"
+    elif mode == "missing-resolved-device":
+        del learned["options"]["values"]["device"]
+    elif mode in ("null-success-device", "empty-device", "null-device-cpu-identity", "null-device-null-cpu-identity"):
+        learned["options"]["values"]["device"] = "" if mode == "empty-device" else None
+        if "cpu-identity" in mode:
+            learned["outcome"] = {"status": "failed", "error_code": "detector-failed"}
+            learned["options"]["values"]["cpu_identity"] = None if "null-cpu" in mode else deepcopy(CPU_IDENTITY)
+    elif mode == "schema":
         evidence["schema"] = "phonotope-regions/2"
     elif mode == "producer-version":
         evidence["producer"]["version"] = "2026.10.4"
@@ -280,6 +305,16 @@ def main(mode):
         import time
         Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
         time.sleep(60)
+    if mode in ("metadata-limit", "asset-integrity") or mode == "verify-asset-integrity" and operation == "verify":
+        code = "asset-integrity" if "asset-integrity" in mode else "metadata-limit"
+        exit_code = 9 if code == "asset-integrity" else 4
+        print(canonical({"schema": "phonotope-cli/1", "status": "error", "operation": operation,
+                         "error": {"code": code, "message": "Example failure", "exit_code": exit_code}}).decode(), end="")
+        sys.exit(exit_code)
+    if mode == "published-unsynced-verify-failure" and operation == "verify":
+        print(canonical({"schema": "phonotope-cli/1", "status": "error", "operation": "verify",
+                         "error": {"code": "integrity", "message": "Example failure", "exit_code": 4}}).decode(), end="")
+        sys.exit(4)
     if mode in ("failure", "provider-unavailable", "invalid-scores-error", "exit-mismatch", "schema-cli-error") or mode in ("verify-failure", "verify-execution-failure") and operation == "verify":
         print(canonical({"schema": "phonotope-cli/2" if mode == "schema-cli-error" else "phonotope-cli/1", "status": "error", "operation": operation,
                          "error": {"code": "invalid-scores" if mode == "invalid-scores-error" else
@@ -306,5 +341,18 @@ def main(mode):
         directory = Path(sys.argv[2])
         for member in json.loads((directory / "manifest.json").read_bytes())["files"]:
             assert digest((directory / member["path"]).read_bytes()) == member["sha256"]
+    if mode.startswith("published-unsynced") and operation == "detect":
+        result = summary(directory)
+        if mode == "published-unsynced-summary-mismatch":
+            result["samples"] += 1
+        envelope = {"schema": "phonotope-cli/1", "operation": "detect", "status": "published-unsynced",
+                    "result": result, "error": {"code": "published-unsynced", "message": "Example sync failure",
+                                               "exit_code": 7 if mode == "published-unsynced-exit-mismatch" else 8}}
+        if mode == "published-unsynced-extra":
+            envelope["extra"] = True
+        elif mode == "published-unsynced-error-code":
+            envelope["error"]["code"] = "example"
+        print(canonical(envelope).decode(), end="")
+        sys.exit(8)
     print(canonical({"schema": "phonotope-cli/2" if mode == "schema-cli" else "phonotope-cli/1", "operation": operation, "status": "ok",
                      "result": summary(directory)}).decode(), end="")

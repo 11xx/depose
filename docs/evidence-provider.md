@@ -768,6 +768,20 @@ retaining every short vocal island. Interior non-vocal gaps at most
 `bridge_seconds` stay selected. Longer runs qualify for exclusion only if they
 meet `min_skip_seconds` and every native AED frame has trusted speech and
 singing scores with `max(speech, singing) < vocal_threshold`.
+Phonotope evidence requires `rule: "consecutive-on-hysteresis-v1"` in energy
+options and every class and segment hysteresis object. Learned options require
+a resolved `device`, which may be null only when the pass did not succeed;
+null forbids CPU identity. Missing or unknown contract fields are refused.
+Detection runs for every request; retained phonotope bundles are historical
+outputs and are not reused. Inspection refuses incompatible retained documents
+with a contract-mismatch message. Executable verification cache entries remain
+bound to the registered executable identity and bytes.
+`published-unsynced` (exit 8) continues to destination verification and records
+the publication outcome in `options.phonotope_execution`; detection is not
+retried. `metadata-limit` (exit 4) refuses the input. `asset-integrity` (exit 9)
+makes regions unavailable until an intact executable is registered. Bundle
+`integrity` (exit 4) remains an evidence refusal.
+
 The detection map's `options.vocal_evidence` records the retained sidecar
 reference, frame grid, native track descriptor and fully trusted sample spans.
 Selection streams native scores and verifies the sidecar digest. Each frame starts at `origin_samples + i * hop_samples`

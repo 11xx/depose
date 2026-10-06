@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
 
@@ -28,6 +29,16 @@ def executable(tmp_path, paths, mode):
     binary.write_text(f"#!{sys.executable}\n" + body + f"\nmain({mode!r})\n")
     binary.chmod(0o755)
     return register_executable("phonotope", binary, paths=paths)
+
+
+def native_executable():
+    binary = Path(os.environ["PHONOTOPE_BIN"]).absolute()
+    version = subprocess.run([str(binary), "--version"], check=True, capture_output=True).stdout.decode().strip()
+
+    def run(arguments, *, timeout):
+        return subprocess.run([str(binary), *arguments], check=True, capture_output=True, timeout=timeout)
+
+    return SimpleNamespace(identity={"version": version}, run=run)
 
 
 def detection(directory):
@@ -100,6 +111,10 @@ def test_live_contract_and_shared_detection(context, tmp_path, mode):
     assert [p["id"] for p in speech_map.options["passes"]] == ["energy", "aed"]
     aed = speech_map.options["passes"][1]
     assert aed["options"]["values"]["requested_device"] == "cpu"
+    assert speech_map.options["passes"][0]["options"]["values"]["rule"] == "consecutive-on-hysteresis-v1"
+    assert all(c["hysteresis"]["rule"] == "consecutive-on-hysteresis-v1" for c in aed["options"]["values"]["classes"])
+    if mode == "energy":
+        assert aed["options"]["values"]["device"] is None
     assert {c["smoothing_frames"] for c in aed["options"]["values"]["classes"]} == ({5} if mode == "smoothing" else {1})
     if mode == "energy":
         assert aed["track"] is None and aed["outcome"]["status"] == "not-requested"
@@ -230,7 +245,7 @@ def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, r
 
     reference, writer = audio
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    pinned = (register_executable("phonotope", Path(os.environ["PHONOTOPE_BIN"]).absolute(), paths=paths) if real else
+    pinned = (native_executable() if real else
               executable(tmp_path, paths, "cuda-unavailable"))
     speech_map = PhonotopeRegionsAdapter().classify(reference, pinned, work_directory=tmp_path,
         options={"device": "cuda", "threads": 1}, writer=writer)
@@ -239,6 +254,8 @@ def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, r
     assert aed["track"] is None
     assert aed["options"]["values"]["requested_device"] == "cuda"
     assert aed["options"]["values"]["provider"] == "CUDAExecutionProvider"
+    assert aed["options"]["values"]["device"] is None
+    assert "cpu_identity" not in aed["options"]["values"]
     assert all(r.classification is Classification.UNKNOWN for r in speech_map.regions)
     detected = segment_audio(reference, writer, segmenter=ReturnedRegionMap(speech_map))
     selected = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
@@ -251,7 +268,10 @@ def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, r
                                   "missing-device", "device-mismatch", "missing-smoothing", "zero-smoothing", "conflict-duplicate",
                                   "conflict-missing-label", "conflict-kind", "conflict-extra", "success-no-track", "unknown-failure-code",
                                   "cpu-identity-extra", "cpu-identity-empty", "cpu-identity-duplicate", "cpu-identity-unsorted",
-                                  "cpu-identity-empty-features", "cpu-identity-type", "cpu-identity-missing"])
+                                  "cpu-identity-empty-features", "cpu-identity-type", "cpu-identity-missing",
+                                  "missing-energy-rule", "unknown-energy-rule", "missing-class-rule", "unknown-class-rule",
+                                  "missing-segment-rule", "unknown-segment-rule", "missing-resolved-device",
+                                  "null-success-device", "empty-device", "null-device-cpu-identity", "null-device-null-cpu-identity"])
 def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -479,7 +499,7 @@ def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
     prepared, writer = audio
     paths = LocalPaths(data=tmp_path / "local", cache=tmp_path / "cache", config=tmp_path / "config", hub=tmp_path / "hub")
     binary = Path(os.environ["PHONOTOPE_BIN"]).absolute()
-    pinned = register_executable("phonotope", binary, paths=paths)
+    pinned = native_executable()
     result = PhonotopeRegionsAdapter().classify(prepared, pinned, work_directory=tmp_path,
                                                options={"device": "cpu", "threads": 1}, writer=writer)
     assert result.duration == prepared.duration and prepared.record in result.references
@@ -508,3 +528,147 @@ def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
                             "sample_rate": 16000, "format": "s16le-mono", "clock": prepared.clock.to_dict()}, mode)
         checked = subprocess.run([str(binary), "verify", str(destination), "--json"], capture_output=True)
         assert checked.returncode == 0, checked.stdout.decode()
+
+
+@pytest.mark.parametrize("mode", ["missing-energy-rule", "missing-class-rule", "missing-segment-rule", "missing-resolved-device"])
+def test_retained_prerelease_document_is_refused_as_contract_mismatch(audio, tmp_path, mode):
+    from ai_transcribe.domain import Sha256
+
+    reference, writer = audio
+    directory = tmp_path / "historical"
+    bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
+                       "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, mode)
+    body = (directory / "evidence.json").read_bytes()
+    writer.finish()
+    destination = writer.directory / "files" / f"sha256-{Sha256.of(body)}.json"
+    destination.write_bytes(body)
+    manifest_path = writer.directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["files"].append({"path": str(destination.relative_to(writer.directory)),
+                              "sha256": str(Sha256.of(body)), "bytes": len(body), "role": "phonotope-evidence"})
+    manifest_path.write_text(json.dumps(manifest))
+    problems = verify_bundle(writer.directory)
+    assert len(problems) == 1
+    assert "phonotope-regions/1 contract mismatch" in problems[0].message
+    assert "digest" not in problems[0].message
+
+
+@pytest.mark.skipif(not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into native energy-only evidence")
+def test_real_unrequested_aed_accepts_null_resolved_device(audio, tmp_path):
+    from ai_transcribe.phonotope import _bundle, _invoke
+
+    reference, _ = audio
+    pinned = native_executable()
+    directory = tmp_path / "energy-only"
+    detected = _invoke(pinned, ["detect", "--pcm", str(reference.path), "--clock",
+        json.dumps(reference.clock.to_dict()), "--sha256", str(reference.content.sha256),
+        "--samples", str(reference.samples), "--out", str(directory), "--passes", "energy",
+        "--device", "cuda", "--json"], "detect", reference.duration)
+    verified = _invoke(pinned, ["verify", str(directory), "--json"], "verify", reference.duration)
+    assert verified == detected
+    evidence, _, _ = _bundle(directory, verified, reference)
+    aed = evidence["passes"][1]
+    assert aed["outcome"]["status"] == "not-requested"
+    assert aed["options"]["values"]["device"] is None
+    assert "cpu_identity" not in aed["options"]["values"]
+
+
+@pytest.mark.parametrize("mode,code", [
+    ("published-unsynced", None),
+    ("published-unsynced-verify-failure", ErrorCode.INVALID_REQUEST),
+    ("published-unsynced-summary-mismatch", ErrorCode.INVALID_REQUEST),
+    ("published-unsynced-exit-mismatch", ErrorCode.REGIONS_FAILED),
+    ("published-unsynced-extra", ErrorCode.REGIONS_FAILED),
+    ("published-unsynced-error-code", ErrorCode.REGIONS_FAILED),
+])
+def test_published_unsynced_requires_verification_without_redetection(context, tmp_path, monkeypatch, mode, code):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, mode)
+    operations = []
+    run = PinnedExecutable.run
+
+    def observed(self, arguments, *, timeout):
+        operations.append(arguments[0])
+        return run(self, arguments, timeout=timeout)
+
+    monkeypatch.setattr(PinnedExecutable, "run", observed)
+
+    def worker(*args, **kwargs):
+        assert code is not ErrorCode.INVALID_REQUEST, "ASR after invalid published evidence"
+        return fake_worker(*args, **kwargs)
+
+    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+                     runner=FakeTools(duration=30), worker=worker)
+    assert operations == (["detect"] if code is ErrorCode.REGIONS_FAILED else ["detect", "verify"])
+    assert result.status.processing is (Processing.FAILED if code is ErrorCode.INVALID_REQUEST else Processing.SUCCEEDED)
+    if code:
+        assert any(p.code is code for p in result.problems)
+    else:
+        assert not result.problems
+        facts = detection(Path(request.bundle_dir)).options["phonotope_execution"]
+        assert facts == {"detect": {"status": "published-unsynced", "exit_code": 8,
+                                   "error": {"code": "published-unsynced", "exit_code": 8, "message": "Example sync failure"}},
+                         "verify": {"status": "ok", "exit_code": 0}}
+        assert result.status.result_kind is ResultKind.NONEMPTY
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_metadata_limit_refuses_input_without_retry_or_asr(context, tmp_path, monkeypatch):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, "metadata-limit")
+    operations = []
+    run = PinnedExecutable.run
+
+    def observed(self, arguments, *, timeout):
+        operations.append(arguments[0])
+        return run(self, arguments, timeout=timeout)
+
+    monkeypatch.setattr(PinnedExecutable, "run", observed)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ASR after metadata-limit refusal")
+
+    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+                     runner=FakeTools(duration=30), worker=forbidden)
+    assert operations == ["detect"]
+    assert result.status.processing is Processing.FAILED
+    problem = next(p for p in result.problems if p.code is ErrorCode.INVALID_REQUEST)
+    assert "metadata-limit" in problem.recovery[0].arguments["integrity_reason"]
+    assert not any(p.code is ErrorCode.REGIONS_FAILED for p in result.problems)
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+@pytest.mark.parametrize("mode", ["asset-integrity", "verify-asset-integrity"])
+@pytest.mark.parametrize("required", [False, True])
+def test_corrupt_embedded_assets_require_intact_registration_without_retry(context, tmp_path, monkeypatch, mode, required):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, mode)
+    operations = []
+    run = PinnedExecutable.run
+
+    def observed(self, arguments, *, timeout):
+        operations.append(arguments[0])
+        return run(self, arguments, timeout=timeout)
+
+    monkeypatch.setattr(PinnedExecutable, "run", observed)
+    chunks = []
+
+    def worker(path, *args, **kwargs):
+        assert not required, "ASR after required provider asset failure"
+        chunks.extend(json.loads(path.read_text())["chunks"])
+        return fake_worker(path, *args, **kwargs)
+
+    result = provide(replace(request, region_mode="gate", requires_regions=required, fallback=False),
+                     store=store, policy=policy, runner=FakeTools(duration=100), worker=worker)
+    assert operations == (["detect"] if mode == "asset-integrity" else ["detect", "verify"])
+    assert result.status.processing is (Processing.UNAVAILABLE if required else Processing.SUCCEEDED)
+    problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_UNAVAILABLE)
+    assert "asset-integrity" in problem.message
+    assert "Register an intact phonotope executable" in problem.recovery[0].arguments["recovery"]
+    assert [r.operation for r in problem.recovery] == ["local register", "submit"]
+    assert not any(p.code in (ErrorCode.INVALID_REQUEST, ErrorCode.REGIONS_FAILED) for p in result.problems)
+    assert [(c["core_start"], c["core_end"]) for c in chunks] == ([] if required else [(0, 60), (60, 100)])
+    assert verify_bundle(Path(request.bundle_dir)) == ()

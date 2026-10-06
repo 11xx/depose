@@ -53,8 +53,11 @@ skip-policy vectors and 13 trust vectors. Expected spans come directly from
 phonotope's `tools/qualify/policy.py::skip_spans`, executed in that directory's
 uv project with its pinned NumPy 1.26.1. Its `detect.py::read_track` checks the
 native track digests before the oracle reads scores. The fixture records the
-oracle source digests, executable digest/version, and each verified bundle's
-manifest/evidence identities.
+oracle source digests and oracle executable digest/version. The separate
+`bundle_phonotope_version` and `bundle_phonotope_sha256` identify the executable
+used to verify the retained current-contract bundles; each bundle records its
+manifest/evidence identities. Bundle identities can be refreshed independently
+of the expected skip and trust spans.
 
 Twelve bundles use deterministic synthetic score recipes. Phonotope's real
 `verify` command accepts their native tracks, states, segments and projections.
