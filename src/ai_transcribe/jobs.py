@@ -144,17 +144,20 @@ def _indeterminate(attempt: AttemptRecord) -> Problem:
 
 
 class JobStore:
-    def __init__(self, directory: Path | None = None):
+    def __init__(self, directory: Path | None = None, *, create: bool = True):
         self.directory = Path(directory) if directory is not None else default_job_directory()
         self._directory = None
         self._closed = False
         self.database = self.directory.absolute() / "jobs.sqlite3"
         try:
-            self._directory = disk.open_directory(self.directory, create=True)
-            try:
-                descriptor = os.open("jobs.sqlite3", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                     0o600, dir_fd=self._directory)
-            except FileExistsError:
+            self._directory = disk.open_directory(self.directory, create=create)
+            if create:
+                try:
+                    descriptor = os.open("jobs.sqlite3", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                         0o600, dir_fd=self._directory)
+                except FileExistsError:
+                    descriptor = disk.open_regular(self._directory, "jobs.sqlite3")
+            else:
                 descriptor = disk.open_regular(self._directory, "jobs.sqlite3")
             try:
                 os.fsync(descriptor)
@@ -163,19 +166,27 @@ class JobStore:
             os.fsync(self._directory)
             with self._transaction() as connection:
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, 1, 2):
+                if version not in ((0, 1, 2) if create else (1, 2)):
                     raise ProviderFailure(Problem.make(ErrorCode.STORAGE_FAILURE, "Unsupported job store version",
                                                        arguments={"directory": str(self.directory)}))
-                connection.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value BLOB NOT NULL)")
-                connection.execute("INSERT OR IGNORE INTO metadata VALUES ('operation-key-secret', ?)", (secrets.token_bytes(32),))
-                connection.execute("""CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY, receipt_id TEXT UNIQUE NOT NULL, key_hash BLOB UNIQUE NOT NULL,
-                    request_sha256 TEXT NOT NULL, request BLOB NOT NULL, status BLOB NOT NULL)""")
-                connection.execute("""CREATE TABLE IF NOT EXISTS attempts (
-                    ordinal INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
-                    job_id TEXT NOT NULL REFERENCES jobs(id), record BLOB NOT NULL)""")
-                connection.execute("CREATE INDEX IF NOT EXISTS attempts_by_job ON attempts(job_id, ordinal)")
-                connection.execute(f"PRAGMA user_version={max(version, 1)}")
+                if not create:
+                    tables = {row[0] for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")}
+                    if not {"metadata", "jobs", "attempts"} <= tables:
+                        raise self._storage_failure()
+                    if connection.execute("SELECT 1 FROM metadata WHERE name='operation-key-secret'").fetchone() is None:
+                        raise self._storage_failure()
+                else:
+                    connection.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value BLOB NOT NULL)")
+                    connection.execute("INSERT OR IGNORE INTO metadata VALUES ('operation-key-secret', ?)", (secrets.token_bytes(32),))
+                    connection.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                        id TEXT PRIMARY KEY, receipt_id TEXT UNIQUE NOT NULL, key_hash BLOB UNIQUE NOT NULL,
+                        request_sha256 TEXT NOT NULL, request BLOB NOT NULL, status BLOB NOT NULL)""")
+                    connection.execute("""CREATE TABLE IF NOT EXISTS attempts (
+                        ordinal INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+                        job_id TEXT NOT NULL REFERENCES jobs(id), record BLOB NOT NULL)""")
+                    connection.execute("CREATE INDEX IF NOT EXISTS attempts_by_job ON attempts(job_id, ordinal)")
+                    connection.execute(f"PRAGMA user_version={max(version, 1)}")
         except OSError as exc:
             self.close()
             raise self._storage_failure() from exc
@@ -209,7 +220,7 @@ class JobStore:
         try:
             descriptor = disk.open_regular(self._directory, "jobs.sqlite3")
             os.close(descriptor)
-            connection = sqlite3.connect(self.database, timeout=30, isolation_level=None)
+            connection = sqlite3.connect(self.database.as_uri() + "?mode=rw", uri=True, timeout=30, isolation_level=None)
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA synchronous=FULL")

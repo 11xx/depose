@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import base64
 import os
+import sqlite3
 from dataclasses import replace
 
 from . import _durability as disk
-from .domain import Sha256, json_bytes
+from .domain import ErrorCode, Problem, ProviderFailure, Sha256, json_bytes
 from .request_payload import recipe
 
 
@@ -16,28 +17,34 @@ def compact(store, *, vacuum=False):
     before = store.database.stat().st_size
     reclaimed, count = 0, 0
     with store._transaction() as connection:
-        rows = connection.execute("SELECT ordinal, record FROM attempts ORDER BY ordinal")
+        rows = connection.execute("SELECT ordinal, id, record FROM attempts ORDER BY ordinal")
         for row in rows:
-            original = row["record"]
-            attempt = AttemptRecord.from_bytes(original)
-            snapshot = attempt.request
-            if "payload_base64" not in snapshot:
-                continue
-            body = base64.b64decode(snapshot["payload_base64"], validate=True)
-            if str(Sha256.of(body)) != snapshot["payload_sha256"]:
-                raise ValueError("Legacy snapshot payload digest differs")
             try:
-                saved = recipe(body, snapshot["headers"]["Content-Type"],
-                               plan=f"records/{snapshot['plan_id']}.json", chunk_id=snapshot["chunk"]["id"])
-            except (KeyError, UnicodeError) as exc:
-                raise ValueError("Legacy snapshot lacks valid regeneration metadata") from exc
-            request = {key: value for key, value in snapshot.items() if key != "payload_base64"}
-            request.update(payload_bytes=len(body), payload_recipe=saved)
-            compacted = replace(attempt, request=request, request_storage_sha256=Sha256.of(json_bytes(request)))
-            encoded = compacted.to_bytes()
-            reclaimed += len(original) - len(encoded)
-            connection.execute("UPDATE attempts SET record=? WHERE ordinal=?", (encoded, row["ordinal"]))
-            count += 1
+                original = row["record"]
+                attempt = AttemptRecord.from_bytes(original)
+                snapshot = attempt.request
+                if "payload_base64" not in snapshot:
+                    continue
+                body = base64.b64decode(snapshot["payload_base64"], validate=True)
+                if str(Sha256.of(body)) != snapshot["payload_sha256"]:
+                    raise ValueError("Legacy snapshot payload digest differs")
+                try:
+                    saved = recipe(body, snapshot["headers"]["Content-Type"],
+                                   plan=f"records/{snapshot['plan_id']}.json", chunk_id=snapshot["chunk"]["id"])
+                except (KeyError, UnicodeError) as exc:
+                    raise ValueError("Legacy snapshot lacks valid regeneration metadata") from exc
+                request = {key: value for key, value in snapshot.items() if key != "payload_base64"}
+                request.update(payload_bytes=len(body), payload_recipe=saved)
+                compacted = replace(attempt, request=request, request_storage_sha256=Sha256.of(json_bytes(request)))
+                encoded = compacted.to_bytes()
+                reclaimed += len(original) - len(encoded)
+                connection.execute("UPDATE attempts SET record=? WHERE ordinal=?", (encoded, row["ordinal"]))
+                count += 1
+            except sqlite3.Error as exc:
+                raise ProviderFailure(Problem.make(ErrorCode.STORAGE_FAILURE,
+                    f"Attempt {row['id']} could not be compacted", arguments={"attempt_id": row["id"]})) from exc
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                raise ValueError(f"Attempt {row['id']} could not be compacted: {exc}") from exc
         if count:
             connection.execute("PRAGMA user_version=2")
     if vacuum:

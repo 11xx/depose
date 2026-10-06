@@ -116,7 +116,7 @@ def main(argv):
         elif args.command == "jobs":
             if args.operation == "compact":
                 from .jobs import JobStore
-                with JobStore(args.store_dir) as store:
+                with JobStore(args.store_dir, create=False) as store:
                     report = store.compact_payloads(vacuum=args.vacuum)
                 result = ProviderEnvelope("jobs compact", status=Status(Processing.SUCCEEDED), data=report)
             else:

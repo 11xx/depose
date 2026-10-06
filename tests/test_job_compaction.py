@@ -64,8 +64,9 @@ def test_compaction_rolls_back_all_rows_if_a_payload_digest_differs(tmp_path):
             store.record_outcome(attempt.id, AttemptOutcome(Status(Processing.SUCCEEDED)))
         with sqlite3.connect(store.database) as db:
             before = db.execute("SELECT * FROM attempts ORDER BY ordinal").fetchall()
-        with pytest.raises(ValueError, match="payload digest"):
+        with pytest.raises(ValueError, match="payload digest") as failure:
             store.compact_payloads()
+        assert str(attempt.id) in str(failure.value)
         with sqlite3.connect(store.database) as db:
             assert db.execute("SELECT * FROM attempts ORDER BY ordinal").fetchall() == before
 
@@ -150,3 +151,44 @@ def test_compacted_recipe_shape_is_validated(value):
         AttemptRecord(OpaqueId.mint(IdKind.ATTEMPT), OpaqueId.mint(IdKind.JOB), "openrouter:example",
                       compacted, Sha256.of(json_bytes(request)),
                       request_storage_sha256=Sha256.of(json_bytes(compacted)))
+
+
+@pytest.mark.parametrize("missing", ["directory", "database", "uninitialized"])
+def test_compaction_cli_refuses_nonexistent_or_uninitialized_store(tmp_path, capsys, missing):
+    from ai_transcribe.cli import main
+
+    directory = tmp_path / "store"
+    if missing != "directory":
+        directory.mkdir()
+    if missing == "uninitialized":
+        with sqlite3.connect(directory / "jobs.sqlite3"):
+            pass
+    before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    directories = {p.relative_to(tmp_path) for p in tmp_path.rglob("*") if p.is_dir()}
+    assert main(["jobs", "compact", "--store-dir", str(directory), "--vacuum", "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"]["processing"] == "failed" and result["problems"]
+    assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    assert {p.relative_to(tmp_path) for p in tmp_path.rglob("*") if p.is_dir()} == directories
+
+
+def test_compaction_names_attempt_with_malformed_persisted_record(tmp_path):
+    request, _ = legacy_request(b"Example audio" * 100)
+    with JobStore(tmp_path / "store") as store:
+        receipt = store.submit({"bundle_dir": str(tmp_path / "bundle")})
+        attempt = store.register_attempt(receipt.job_id, route="openrouter:example", request=request)
+        with sqlite3.connect(store.database) as connection:
+            connection.execute("UPDATE attempts SET record=? WHERE id=?", (b"invalid", str(attempt.id)))
+        with pytest.raises(ValueError) as failure:
+            store.compact_payloads()
+        assert str(attempt.id) in str(failure.value)
+
+
+def test_existing_store_opens_without_initialization_or_version_change(tmp_path):
+    directory = tmp_path / "store"
+    with JobStore(directory) as store:
+        receipt = store.submit({"bundle_dir": str(tmp_path / "bundle")})
+    before = (directory / "jobs.sqlite3").read_bytes()
+    with JobStore(directory, create=False) as store:
+        assert store.job_status(receipt.job_id).submission.job_id == receipt.job_id
+    assert (directory / "jobs.sqlite3").read_bytes() == before

@@ -166,8 +166,10 @@ ai-transcribe jobs compact --store-dir /srv/media/job-state --json
 ai-transcribe jobs compact --store-dir /srv/media/job-state --vacuum --json
 ```
 
-The command validates original attempt and payload digests before making a
-transactional update. It preserves job submissions, receipts, outcomes,
+The command opens an existing store and refuses missing paths or uninitialized
+databases without creating directories, files or metadata. It validates original
+attempt and payload digests before making a transactional update. A row-level
+error names the offending attempt ID and rolls back all row updates. It preserves job submissions, receipts, outcomes,
 attempt IDs, ordering, parent relationships, grants and `request_sha256`.
 That digest identifies the originally authorized request. A compacted record's
 `request_storage_sha256` validates its audio-free representation separately.
