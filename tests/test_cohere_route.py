@@ -39,11 +39,17 @@ def engine_worker(policy, tmp_path, monkeypatch, calls, *, failure=None, null=Fa
             if self.engine == "cohere-transcribe":
                 self.windows += 1
                 native = {"text": " Example text ", "raw": [" Example text "]}
+                if failure == "repetition":
+                    native = {"text": "你好世界" * 3, "raw": ["你好世界" * 3]}
                 if failure == "truncation" or failure == "mixed-truncation" and self.windows == 1:
                     native["generation"] = {"generated_tokens": 1000, "max_new_tokens": 1000,
                                             "limit_reached": True, "eos_reached": False, "stop_reason": "max-new-tokens"}
                 return native
-            assert text == " Example text "
+            assert text == ("你好世界" * 3 if failure == "repetition" else " Example text ")
+            if failure == "repetition":
+                units = [{"word": char, "start": i * .05, "end": (i + 1) * .05, "matched": True}
+                         for i, char in enumerate(text)]
+                return {"text": text, "raw": units, "units": units, "word_lists": [list(text)]}
             if failure == "inference":
                 raise RuntimeError("example alignment failure")
             units = [{"word": "Example", "start": .25, "end": .75, "matched": True},
@@ -182,6 +188,26 @@ def test_unset_language_records_unavailable_identification_without_loading_coher
     inventory = next(r for r in records(Path(request.bundle_dir)) if r.kind == "transcription-passes")
     assert inventory.data["passes"][0]["kind"] == "identify-language"
     assert inventory.data["passes"][0]["status"]["processing"] == "unavailable"
+
+
+@pytest.mark.parametrize("timing", ["any", "word"])
+def test_repetition_observation_survives_projection_and_alignment(context, tmp_path, monkeypatch, timing):
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu",
+                      languages=("pt",), timing=timing)
+    calls = []
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=2),
+                     worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure="repetition"))
+    assert result.status.processing is Processing.SUCCEEDED
+    assert calls == (["cohere-transcribe", "qwen3-align"] if timing == "word" else ["cohere-transcribe"])
+    projection_path, = (Path(request.bundle_dir) / "projections").glob("*.jsonl")
+    rows = [json.loads(line) for line in projection_path.read_text().splitlines()]
+    utterance = next(row for row in rows if row["kind"] == "utterance")
+    assert utterance["text"] == "你好世界" * 3
+    assert any(row["kind"] == "review-flag" and row["utterance_id"] == utterance["id"]
+               and row["reason"].startswith("repetition-loop:") for row in rows)
+    assert verify_bundle(request.bundle_dir) == ()
 
 
 @pytest.mark.parametrize("timing", ["any", "word"])

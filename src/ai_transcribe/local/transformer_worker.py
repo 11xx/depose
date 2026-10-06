@@ -12,14 +12,17 @@ import wave
 from pathlib import Path
 
 from .assets import MODEL_MANIFEST, LocalError, read_json
-from .families import COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS, ALIGNER_MAX_INPUT_SECONDS, compute_types
+from .families import (COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS,
+                       COHERE_TOKENS_PER_SECOND, ALIGNER_MAX_INPUT_SECONDS, compute_types)
+from .hypotheses import repetition_observation
 from .models import verify_manifest
 from .snapshot import verify_snapshot
 from .worker import RecordWriter, WorkerInterrupted, WorkerRequest, _error, _interrupt, _version, configure_offline, serialize_native
 
 COHERE_DECODING = {"batch_size": 1, "compile": False, "pipeline_detokenization": False,
                    "punctuation": True, "do_sample": False, "num_beams": 1,
-                   "max_new_tokens": COHERE_MAX_NEW_TOKENS, "seed": 0}
+                   "max_new_tokens": COHERE_MAX_NEW_TOKENS,
+                   "tokens_per_second": COHERE_TOKENS_PER_SECOND, "seed": 0}
 COHERE_LANGUAGES = ("en", "fr", "de", "es", "it", "pt", "nl", "pl", "el", "ar", "ja", "zh", "vi", "ko")
 ALIGN_LANGUAGES = ("en", "pt", "zh", "yue", "fr", "de", "it", "ja", "ko", "ru", "es")
 ALIGN_DECODING = {"batch_size": 1, "compile": False, "seed": 0, "attention": "eager",
@@ -77,7 +80,8 @@ def cohere_hypothesis(model, processor, audio, language):
     inputs["decoder_input_ids"] = inputs.pop("input_ids")
     inputs["decoder_attention_mask"] = inputs.pop("attention_mask")
     prompt_ids = inputs["decoder_input_ids"].cpu().tolist()[0]
-    limit = COHERE_DECODING["max_new_tokens"]
+    limit = min(COHERE_DECODING["max_new_tokens"],
+                math.ceil(len(audio) * COHERE_DECODING["tokens_per_second"] / 16000) + 1)
     if len(prompt_ids) + limit > COHERE_DECODER_POSITIONS:
         raise ValueError("Cohere prompt and generation bound exceed decoder capacity")
     sequences = model.generate(**inputs, max_new_tokens=limit, do_sample=COHERE_DECODING["do_sample"],
@@ -236,6 +240,9 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
                           else backend.infer(audio, language))
                 writer.emit("alignment" if texts is not None else "hypothesis", chunk=current, sample_start=first, sample_end=last,
                             language=language, language_source=language_source, native=serialize_native(native))
+                repetition = repetition_observation(native["text"]) if texts is None else None
+                if repetition:
+                    writer.emit("repetition-loop", chunk=current, observation=repetition.to_dict())
                 truncation = None
                 if native.get("generation", {}).get("stop_reason") == "max-new-tokens":
                     truncation = {"code": "generation-truncated", "message": "Cohere reached its token bound without EOS",

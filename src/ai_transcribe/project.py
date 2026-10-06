@@ -173,6 +173,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     sample_rate = None
     utterances, flags, source_units = [], [], {}
     by_chunk = {key: [] for key in chunks}
+    repeated_windows = {r["chunk"]["id"] for r in rows if r["record"] == "repetition-loop"}
     conflicts = {}
     for conflict in speech_map.options.get("disagreements", []):
         conflict_starts, conflict_ends = conflicts.setdefault((conflict["kind"], conflict["label"]), ([], []))
@@ -283,7 +284,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                 and _number(native["no_speech_prob"]) > review.no_speech_threshold
                 and _number(native["avg_logprob"]) < review.low_logprob_threshold):
             flag(utterance, "no-speech-low-logprob: both configured thresholds exceeded")
-        if _loop(tokens, review):
+        if identifier in repeated_windows or _loop(tokens, review):
             flag(utterance, "repetition-loop: contiguous token sequence meets configured thresholds")
 
     coverage = []

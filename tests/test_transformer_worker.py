@@ -192,7 +192,8 @@ def test_native_api_adapter_accepts_prepared_pcm_and_offline_loads(job, monkeypa
             assert options == {"language": "pt", "punctuation": True}
             return "example prompt"
         def generate(self, **options):
-            assert options["max_new_tokens"] == worker.COHERE_DECODING["max_new_tokens"] == 1000
+            assert options["max_new_tokens"] == 39
+            assert worker.COHERE_DECODING["max_new_tokens"] == 1000
             assert options["do_sample"] is False and options["num_beams"] == 1
             assert options["decoder_start_token_id"] == 7 and options["use_cache"] is True
             assert options["return_dict_in_generate"] is False
@@ -255,27 +256,61 @@ def generator():
     return state
 
 
-@pytest.mark.parametrize("count,eos", [(300, True), (1000, True), (1000, False)])
+@pytest.mark.parametrize("count,eos", [(12, True), (26, True), (26, False)])
 def test_generation_counts_tokens_excluding_prompt_and_distinguishes_eos(generator, count, eos):
     generator.tokens = [20] * (count - int(eos)) + ([3] if eos else [])
     result = worker.cohere_hypothesis(generator.model, generator.processor, np.zeros(16000), "pt")
-    assert result["generation"] == {"generated_tokens": count, "max_new_tokens": 1000,
-        "limit_reached": count == 1000, "eos_reached": eos, "stop_reason": "eos" if eos else "max-new-tokens"}
+    assert result["generation"] == {"generated_tokens": count, "max_new_tokens": 26,
+        "limit_reached": count == 26, "eos_reached": eos, "stop_reason": "eos" if eos else "max-new-tokens"}
     assert len(result["raw"]["sequences"][0]) == 9 + count
     assert generator.decoded == [[20] * (count - int(eos))]
 
 
 def test_generation_capacity_is_checked_before_inference(generator):
-    generator.prompt = [7] * 25
+    generator.prompt = [7] * 1000
     with pytest.raises(ValueError, match="decoder capacity"):
         worker.cohere_hypothesis(generator.model, generator.processor, np.zeros(16000), "pt")
     assert not generator.calls
 
 
 def test_generation_without_eos_or_bound_is_not_complete(generator):
-    generator.tokens = [20] * 300
+    generator.tokens = [20] * 12
     with pytest.raises(ValueError, match="without EOS"):
         worker.cohere_hypothesis(generator.model, generator.processor, np.zeros(16000), "pt")
+
+
+@pytest.mark.parametrize("samples,limit", [(1, 2), (8000, 14), (16000, 26), (24000, 39),
+    (16000 * 10, 251), (16000 * 35, 876), (16000 * 40, 1000)])
+def test_generation_budget_scales_with_pcm_duration_and_keeps_outer_limit(generator, samples, limit):
+    generator.tokens = [20] * (limit - 1) + [3]
+    result = worker.cohere_hypothesis(generator.model, generator.processor, np.zeros(samples), "pt")
+    assert generator.calls[0]["max_new_tokens"] == limit
+    assert result["generation"]["max_new_tokens"] == limit
+    assert result["generation"]["generated_tokens"] == limit
+    assert limit >= min(1000, np.ceil(samples / 16000 * (600 / 60) * 2.5) + 1)
+
+
+@pytest.mark.parametrize("text,unit", [(" Repeat this! repeat this, REPEAT THIS.", "word"),
+    ("你好世界你好世界你好世界", "character"), ("こんにちはこんにちはこんにちは", "character")])
+def test_worker_records_typed_repetition_without_trimming_text(job, monkeypatch, text, unit):
+    from ai_transcribe.local.hypotheses import RepetitionObservation
+    class Backend:
+        def infer(self, audio, language):
+            return {"text": text, "raw": [text]}
+    monkeypatch.setattr(worker, "load_backend", lambda *args: Backend())
+    assert worker.run_worker(**job) == 0
+    rows = records(job)
+    repeated = next(row for row in rows if row["record"] == "repetition-loop")
+    observation = RepetitionObservation(**repeated["observation"])
+    assert observation.unit == unit and observation.repeats == 3
+    assert observation.code == "repetition-loop" and repeated["chunk"]["id"] == "example-window"
+    assert next(row for row in rows if row["record"] == "hypothesis")["native"]["text"] == text
+    assert next(row for row in rows if row["record"] == "segment")["native"]["text"] == text
+
+
+@pytest.mark.parametrize("text", ["", "Example text", "repeat this repeat this", "你好世界你好世界"])
+def test_repetition_detector_requires_three_complete_repetitions(text):
+    assert worker.repetition_observation(text) is None
 
 
 def test_truncation_retains_partial_text_and_continues_other_windows(job, monkeypatch):

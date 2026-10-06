@@ -464,8 +464,10 @@ seeks each retained input window, and allocates only that window's float samples
 Every window is capped at 35 seconds; the shared planner supplies core ownership
 and padding. Batch size is one, compilation and pipelined detokenization are off,
 greedy decoding is fixed, and no hypothesis is discarded before alignment.
-The worker passes `max_new_tokens=1000` to Cohere's `generate()` with the
-processor's decoder prompt and mask. The pinned `transcribe()` convenience API
+The worker passes `max_new_tokens=min(1000, ceil(input_seconds * 25) + 1)` to
+Cohere's `generate()` with the processor's decoder prompt and mask. Duration
+uses the actual input PCM, including padding; one token is reserved for EOS.
+The pinned `transcribe()` convenience API
 hardcodes 256 tokens, accepts no bound override and returns only text.
 `generation_config.json` supplies token identities; the `config.json` decoding
 beam fields do not control this generation call. The nine-token prompt plus
@@ -476,10 +478,26 @@ Cohere uses a 16384-piece SentencePiece BPE tokenizer with byte fallback.
 A 35-second window has about 438 encoder frames: a 10 ms feature stride and
 eightfold subsampling yield 12.5 frames/second. A conservative planning budget
 of two text tokens per encoder frame is 875 tokens, or 25 tokens/second
-(600 words/minute averaging 2.5 BPE tokens/word). The 1000-token bound leaves
-room for punctuation and EOS at that rate. Encoder frames do not constrain
+(600 words/minute averaging 2.5 BPE tokens/word). The duration allowance rounds
+upward and reserves EOS, giving 26 tokens for one second, 251 for ten seconds
+and 876 for 35 seconds, within the 1000-token outer limit. This engineering
+ceiling accommodates fast speech rather than estimating a typical transcript
+length. Encoder frames do not constrain
 autoregressive output length; unusual byte-fallback text or repeated output
 can still exhaust a finite bound.
+
+Token and character counts are different: a short residual window's repeated
+phrase is usually limited to a few hundred characters, but a 35-second window
+can contain more. The duration bound is not a hard character limit.
+
+Every Cohere hypothesis is checked for contiguous repetition after generation.
+A typed `repetition-loop` observation records the normalized phrase, unit,
+start, width and repetition count. Detection requires at least three repeats
+of one to eight case-folded words, ignoring punctuation, or two to 32 contiguous
+CJK characters. Word starts index normalized words; character starts index the
+case-folded hypothesis. Repetition adds an attributed review flag, including
+after alignment, while retaining the full hypothesis and its text. It does not
+trim text, stop generation or change an EOS-complete window's outcome.
 
 Every hypothesis retains the full generated sequence, generated-token count
 excluding the prompt but including EOS, the bound, `limit_reached`,
