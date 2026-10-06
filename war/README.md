@@ -122,6 +122,10 @@ one-second padded planning from the media library. Every matrix entry for a
 recording consumes the same prepared samples and initial speech map and plan. It
 never calls a cloud backend, installs assets or downloads models.
 
+Faster-whisper admission receives the catalog model name and compute type,
+so its memory requirement matches the production route's measured or estimated
+allowance. Unclassified model names use the conservative catalog fallback.
+
 The corpus manifest and recordings must live outside the repository. Results
 must live outside the repository or under ignored `war/runs/`. A results
 directory must not exist; runs retain private paths, transcripts, audio and

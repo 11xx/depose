@@ -288,6 +288,30 @@ def no_gpu_sampler(interval):
     return ResourceSampler(interval, rss_reader=lambda: 1024 ** 2, gpu_reader=lambda: {})
 
 
+@pytest.mark.parametrize("model,compute,peak", [("large-v3", "float16", 4200),
+    ("large-v3", "int8_float16", 2300), ("turbo", "float16", 3000)])
+def test_benchmark_admission_uses_catalog_model(tmp_path, owned, monkeypatch, model, compute, peak):
+    from ai_transcribe.local import admission
+    from test_gpu_admission import measured
+
+    paths, install = owned
+    install()
+    monkeypatch.setattr(admission, "measure_gpu", lambda: measured(6415))
+    observed = []
+    def launcher(*args, **kwargs):
+        assert kwargs["model_name"] == model
+        return bench.launch_worker(*args, **kwargs, gpu_memory_margin_mb=512,
+                                   admission_observer=observed.append)
+    path, _ = manifest(tmp_path)
+    reports = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"),
+        {"models": [model], "compute_types": [compute], "repeats": 1}, tmp_path / "results",
+        paths=paths, runner=FakeMedia(), launcher=launcher, sampler_factory=no_gpu_sampler)
+    assert reports[0]["status"] == "complete"
+    assert observed[0]["model"] == model and observed[0]["status"] == "admitted"
+    assert observed[0]["model_peak_mb"] == peak
+    assert observed[0]["required_mb"] == peak + 512
+
+
 def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path, monkeypatch):
     from test_cohere_route import install as install_stages, engine_worker
     from ai_transcribe.provider import ProviderPolicy

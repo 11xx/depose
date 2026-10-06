@@ -188,7 +188,8 @@ def run_attempt(clip, variant, assets, reference, plan, directory, settings, pre
         started = time.perf_counter()
         try:
             code = launcher(request_path, output_path, profile=variant["profile"],
-                            model_digest=assets.model["manifest_digest"], compute_type=variant["compute_type"], paths=paths)
+                            model_digest=assets.model["manifest_digest"], model_name=variant["model"],
+                            compute_type=variant["compute_type"], paths=paths)
         except (OSError, ValueError, LocalError) as exc:
             failure = exc.as_dict() if isinstance(exc, LocalError) else {"type": type(exc).__name__, "message": str(exc)}
         except KeyboardInterrupt:
