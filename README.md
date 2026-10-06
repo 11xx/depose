@@ -72,6 +72,7 @@ retry_base_seconds = 1.0
 retry_job_max_wait_seconds = 60.0
 retry_rate_limit_max_attempts = 8
 pacing_max_interval_seconds = 10.0
+rate_limit_chunk_fallback = true
 [local]
 gpu_memory_margin_mb = 512
 ```
@@ -118,7 +119,9 @@ activate cloud execution. `routing.fallback = false` or `--no-fallback` restrict
 automatic selection to the preferred kind. `--fallback` enables fallback for a
 single job even when settings disable it. `--backend local|openai|openrouter`
 restricts selection to that backend; an explicit model selects one route.
-Empty, poor, partial and indeterminate results do not activate fallback.
+Empty, poor and indeterminate results do not activate fallback. Safe exhausted
+429s can continue remaining chunks on another eligible cloud route, with route
+attribution per chunk; `--no-cloud-rate-limit-chunk-fallback` disables this.
 Transient cloud failures receive bounded retries before another route is tried.
 Every dispatched transient failure retains its estimate against the cost ceiling;
 reserved-but-unconfirmed spend is reported separately from provider charges. [Cloud retry policy](docs/cloud-resilience.md) documents billing

@@ -205,8 +205,12 @@ def _route_report(records):
             tried.insert(position, fallback.from_route)
         if fallback.to_route not in tried:
             tried.append(fallback.to_route)
-    final = list(dict.fromkeys(p["route"] for r in records if r.kind == "transcription-passes"
-        for p in r.data["passes"] if p["kind"] == "transcribe" and p["projection_id"] and p["route"]))
+    passes = [p for r in records if r.kind == "transcription-passes" for p in r.data["passes"]
+              if p["kind"] == "transcribe" and p["projection_id"] and p["route"]]
+    chunks = [{"projection_id": p["projection_id"], "chunk": chunk, "route": route}
+              for p in passes for chunk, route in p.get("chunk_routes", {}).items()]
+    final = list(dict.fromkeys(route for p in passes for route in
+                              (p["chunk_routes"].values() if p.get("chunk_routes") else (p["route"],))))
     waits = [{"route": r["route"], "chunk": r["interval"]["id"], "attempt": r["attempt_number"],
               "seconds": r["wait_seconds"], "reason": r["wait_reason"],
               "state": r.get("wait_state", "completed"),
@@ -219,7 +223,7 @@ def _route_report(records):
               "elapsed_seconds": w.get("elapsed_seconds", w.get("wait_elapsed_seconds"))} for w in waits]
     reported = [r["provider_reported_cost_usd"] for r in requests if r.get("provider_reported_cost_usd") is not None]
     cost_basis = "provider-reported" if any(r.data.get("route_kind") == "cloud" for r in inferences) else "local"
-    return {"routes_tried": tried, "final_routes": final, "cost_basis": cost_basis,
+    return {"routes_tried": tried, "final_routes": final, "chunk_routes": chunks, "cost_basis": cost_basis,
             "retry_count": sum(r.get("retried", False) for r in requests),
             "wait_seconds": sum(w["seconds"] for w in waits), "waits": waits,
             "cancelled": bool(outcome and outcome.status.processing is Processing.CANCELLED),
@@ -323,6 +327,8 @@ def _cost(records, *, reused):
     report = _route_report(records)
     print("Routes tried: " + (" -> ".join(report["routes_tried"]) or "none"), file=sys.stderr)
     print("Final routes: " + (", ".join(report["final_routes"]) or "none"), file=sys.stderr)
+    for chunk in report["chunk_routes"]:
+        print(f"  {chunk['chunk']}: {chunk['route']}", file=sys.stderr)
     print(f"Cloud retries: {report['retry_count']}; recorded waits: {report['wait_seconds']:g}s", file=sys.stderr)
     if report["cancelled"]:
         print("Job cancelled", file=sys.stderr)

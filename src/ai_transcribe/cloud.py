@@ -558,3 +558,87 @@ class OpenRouterEngine(CloudEngine):
             payload["language"] = context.languages[0]
         payload.update(structured_request(_candidate(route)))
         return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))
+
+
+def continue_rate_limited(route, result, context, candidates, transport, on_fallback):
+    """Retain completed chunks and retry only remaining cores on eligible cloud routes."""
+    def inference_data(current):
+        return EvidenceRecord.from_bytes((context.writer.directory / current.evidence.path).read_bytes()).data
+
+    def exhausted(current):
+        requests = inference_data(current).get("requests", ())
+        last = requests[-1] if requests else {}
+        return (current.status in (Processing.FAILED, Processing.UNAVAILABLE)
+                and last.get("http_status") == 429 and last.get("billing") == "documented-unbilled"
+                and not last.get("retry_scheduled"))
+
+    def completed(current):
+        return {r["chunk"]["id"] for r in current.rows if r["record"] == "chunk-end" and r["status"] == "complete"}
+
+    if not context.policy.cloud_retry["rate_limit_chunk_fallback"] or not completed(result) or not exhausted(result):
+        return result
+    if not candidates:
+        return result
+    history = [(route, result)]
+    completed_chunks, completed_rows, chunk_routes = [], [], {}
+    for next_route, price_ref in candidates:
+        done = completed(result)
+        completed_chunks.extend(replace(c, parent_id=None) for c in result.planned.plan.chunks if c.id in done)
+        completed_rows.extend(r for r in result.rows if r.get("chunk", {}).get("id") in done)
+        chunk_routes.update({identifier: route.id for identifier in done})
+        remaining = tuple(replace(c, parent_id=None) for c in result.planned.plan.chunks if c.id not in done)
+        source = result.planned.plan
+        plan = replace(source, id=OpaqueId.mint(IdKind.PLAN), producer=PRODUCER,
+            chunks=remaining, parents=(), references=(result.planned.record, result.evidence),
+            options={**source.options, "continuation_from_route": route.id})
+        plan_ref = record(context.writer, EvidenceRecord(plan.id, "cloud-continuation-plan", PRODUCER,
+            plan.options, Status(Processing.SUCCEEDED), plan.references, {"plan": plan.to_dict()}))
+        seconds = sum(c.input_end - c.input_start for c in remaining)
+        next_route = replace(next_route, cost=replace(next_route.cost, duration_seconds=seconds,
+            estimated_usd=float(Decimal(str(seconds)) * Decimal(str(next_route.cost.usd_per_minute)) / 60)))
+        failure = result.problems[-1] if result.problems else result.unavailable
+        on_fallback(route, next_route, failure, price_ref)
+        next_context = replace(context, planned=PlannedAudio(plan, plan_ref), price_ref=price_ref)
+        engine = (OpenAIEngine if next_route.backend == "openai" else OpenRouterEngine)(transport)
+        try:
+            result = engine.infer(next_route, next_context, failure)
+        except ProviderFailure as exc:
+            refusal = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-continuation-refusal",
+                PRODUCER, {"route": next_route.id}, Status(Processing.FAILED), (plan_ref, price_ref),
+                {"problem": exc.problem.to_dict()}))
+            result = EngineResult(next_context.planned, refusal, ({"record": "audio", "sample_rate": plan.sample_rate},),
+                                  Processing.FAILED, problems=(exc.problem,))
+        route = next_route
+        history.append((route, result))
+        price_refusal = (result.unavailable is not None and result.unavailable.code in
+                         (ErrorCode.COST_CEILING_EXCEEDED, ErrorCode.COST_UNVERIFIABLE)
+                         and not inference_data(result).get("requests"))
+        if not exhausted(result) and not price_refusal:
+            break
+    chunk_routes.update({r["chunk"]["id"]: route.id for r in result.rows if r.get("chunk")})
+    chunks = (*completed_chunks, *(replace(c, parent_id=None) for c in result.planned.plan.chunks))
+    references = tuple(dict.fromkeys(ref for _, item in history for ref in (item.planned.record, item.evidence)))
+    plan = replace(result.planned.plan, id=OpaqueId.mint(IdKind.PLAN), producer=PRODUCER,
+        chunks=chunks, parents=(), references=references,
+        options={**context.planned.plan.options, "chunk_routes": chunk_routes,
+                 "source_plan_id": str(context.planned.plan.id)})
+    plan_ref = record(context.writer, EvidenceRecord(plan.id, "cloud-continuation-plan", PRODUCER,
+        plan.options, Status(Processing.SUCCEEDED), references, {"plan": plan.to_dict()}))
+    rows = (result.rows[0], *completed_rows, *result.rows[1:])
+    state = Processing.FAILED if result.status is Processing.UNAVAILABLE else result.status
+    problems = result.problems or ((result.unavailable,) if result.unavailable else ())
+    data = [inference_data(item) for _, item in history]
+    first_data, last_data = data[0], data[-1]
+    evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-continuation", PRODUCER,
+        {"routing_policy": context.policy.policy_sources}, Status(state), (*references, plan_ref),
+        {**first_data, "chunk_routes": chunk_routes,
+         "route_inferences": [{"route": r.id, "inference": item.evidence.to_dict(), "status": item.status.value}
+                              for r, item in history],
+         "requests": [req for item in data for req in item.get("requests", ())],
+         "usage": [usage for item in data for usage in item.get("usage", ())],
+         "finished_at": last_data.get("finished_at"), "actual_cost_usd": context.budget.actual_cost_usd,
+         "committed_cost_usd": float(context.budget.committed_usd),
+         "reserved_unconfirmed_cost_usd": float(context.budget.unconfirmed_usd),
+         "retry_wait_seconds": context.budget.retry_wait_seconds,
+         "problems": [p.to_dict() for p in problems]}))
+    return EngineResult(PlannedAudio(plan, plan_ref), evidence, rows, state, problems=problems, chunk_routes=chunk_routes)

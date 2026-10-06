@@ -1,0 +1,219 @@
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ai_transcribe.cloud import HTTPResponse
+from ai_transcribe.domain import Processing
+from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.provider import provide
+from test_cloud_retry import mocked_wait, two_clouds
+from test_media_stages import FakeTools
+from test_provider_surface import context, records
+
+
+def request_options(request, **retry):
+    return replace(request, prefer="cloud", fallback=False,
+        cloud_retry={"retry_rate_limit_max_attempts": 3, "pacing_max_interval_seconds": 0, **retry})
+
+
+def test_remaining_chunks_change_route_with_exported_attribution(context, monkeypatch, mocked_wait, tmp_path, capsys):
+    from ai_transcribe.everyday import _cost, _route_report
+    from ai_transcribe.convert import convert
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    calls = []
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        if model == models[0] and len(calls) > 1:
+            return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
+        return HTTPResponse(200, json.dumps({"text": "First" if model == models[0] else "Remaining", "cost": .001}).encode())
+    request = request_options(request)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == [models[0]] * 4 + [models[1]] * 2
+    assert len(result.data["fallbacks"]) == 1
+    directory = Path(request.bundle_dir)
+    retained = records(directory)
+    continuation = next(r for r in retained if r.kind == "cloud-continuation")
+    assert continuation.data["chunk_routes"] == {
+        "chunk-1": f"openrouter:{models[0]}", "chunk-2": f"openrouter:{models[1]}", "chunk-3": f"openrouter:{models[1]}"}
+    assert continuation.data["reserved_unconfirmed_cost_usd"] > 0
+    inventory = next(r.data for r in retained if r.kind == "transcription-passes")
+    text_pass, = [p for p in inventory["passes"] if p["kind"] == "transcribe"]
+    assert text_pass["chunk_routes"] == continuation.data["chunk_routes"]
+    markdown, segments = tmp_path / "transcript.md", tmp_path / "segments.jsonl"
+    convert(directory, projection=text_pass["projection_id"], format="md", output=markdown)
+    convert(directory, projection=text_pass["projection_id"], format="segments-jsonl", output=segments)
+    assert markdown.read_text().count("First") == 1 and markdown.read_text().count("Remaining") == 2
+    assert all(f"route: openrouter:{model}" in markdown.read_text() for model in models)
+    assert [json.loads(line)["route"] for line in segments.read_text().splitlines()] == [
+        f"openrouter:{models[0]}", f"openrouter:{models[1]}", f"openrouter:{models[1]}"]
+    report = _route_report(retained)
+    assert report["final_routes"] == [f"openrouter:{m}" for m in models]
+    assert report["retry_count"] == 2 and len(report["chunk_routes"]) == 3
+    assert report["unbilled_error_count"] == 3
+    _cost(retained, reused=False)
+    assert f"chunk-2: openrouter:{models[1]}" in capsys.readouterr().err
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("failure", ["disabled", "500", "charged", "output", "timeout", "cancel"])
+def test_continuation_requires_enabled_safe_429(context, monkeypatch, mocked_wait, failure):
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    calls = []
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        assert model == models[0]
+        if len(calls) == 1:
+            return HTTPResponse(200, b'{"text":"First","cost":0.001}')
+        if failure == "timeout":
+            raise httpx.ReadTimeout("Example ambiguous response")
+        body = b'{"cost":0.003,"error":{}}' if failure == "charged" else b'{"text":"Partial","error":{}}' if failure == "output" else b'{"error":{}}'
+        return HTTPResponse(500 if failure == "500" else 429, body, headers={"retry-after": "1"})
+    if failure == "cancel":
+        def interrupt(_):
+            raise KeyboardInterrupt
+        monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
+    request = request_options(request, rate_limit_chunk_fallback=failure != "disabled")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is (Processing.CANCELLED if failure == "cancel" else Processing.FAILED)
+    assert result.counts["utterances"] == 1 and not result.data["fallbacks"]
+    assert not any(r.kind == "cloud-continuation" for r in records(Path(request.bundle_dir)))
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_continuation_checks_remaining_cost_and_keeps_failed_reservations(context, monkeypatch, mocked_wait):
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    from ai_transcribe import catalog
+    rows = tuple(next(row for row in catalog.cloud_candidates() if row.model == model) for model in reversed(models))
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
+        "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
+    calls = []
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        if len(calls) == 1:
+            return HTTPResponse(200, b'{"text":"First","cost":0.0042}')
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
+    request = replace(request_options(request), max_cost_usd=.01)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is Processing.FAILED
+    assert calls == [models[1], models[1]]
+    outcome = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "provider-outcome")
+    assert outcome["reserved_unconfirmed_cost_usd"] > 0
+    assert result.counts["utterances"] == 1
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_fallback_option_is_validated_and_cli_configurable(capsys):
+    from ai_transcribe import cli
+    from ai_transcribe.cloud_retry import policy
+    assert cli.main(["settings", "--no-cloud-rate-limit-chunk-fallback", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["cloud_retry"]["rate_limit_chunk_fallback"] is False
+    with pytest.raises(ValueError):
+        policy({"rate_limit_chunk_fallback": "false"})
+
+
+def test_continuation_preserves_completed_subdivisions_when_next_route_splits_again(context, monkeypatch, mocked_wait):
+    from ai_transcribe import catalog
+    from test_cloud import TransportTools
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    original = catalog.cloud_candidates()
+    def candidates():
+        return tuple(replace(c, media_policy=replace(c.media_policy, safe_extension="wav", safe_codec="pcm_s16le",
+            safe_codec_args=("-c:a", "pcm_s16le"), max_chunk_bytes=210000 if c.model == models[0] else 100000))
+            if c.model in models else c for c in original)
+    monkeypatch.setattr(catalog, "cloud_candidates", candidates)
+    calls = []
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        if len(calls) > 1 and model == models[0]:
+            return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
+        return HTTPResponse(200, b'{"text":"Example"}')
+    request = request_options(request)
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=12), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    retained = records(Path(request.bundle_dir))
+    combined = next(r.data for r in retained if r.kind == "cloud-continuation")
+    assert combined["chunk_routes"] == {"chunk-1.1": f"openrouter:{models[0]}",
+        "chunk-1.2.1": f"openrouter:{models[1]}", "chunk-1.2.2": f"openrouter:{models[1]}"}
+    plan = next(r.data["plan"] for r in retained if r.kind == "cloud-continuation-plan" and r.data["plan"]["options"].get("chunk_routes"))
+    assert [(c["core_start"], c["core_end"]) for c in plan["chunks"]] == [(0, 6), (6, 9), (9, 12)]
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_continuation_can_advance_through_multiple_clouds(context, monkeypatch, mocked_wait):
+    from ai_transcribe import catalog
+    request, policy, store = context
+    first, second = two_clouds(monkeypatch)
+    third = "gpt-transcribe"
+    rows = (*catalog.PRESETS["balanced"].candidates,
+            next(c for c in catalog.cloud_candidates() if c.backend == "openai" and c.model == third))
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS, "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
+    calls = []
+    def transport(payload):
+        model = third if payload.backend == "openai" else json.loads(payload.body)["model"]
+        calls.append(model)
+        if len(calls) > 1 and model != third:
+            return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
+        return HTTPResponse(200, b'{"text":"Example"}')
+    request = request_options(request)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == [first] * 4 + [second] * 3 + [third] * 2
+    assert len(result.data["fallbacks"]) == 2
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_unaffordable_continuation_candidate_is_skipped_before_dispatch(context, monkeypatch, mocked_wait):
+    from ai_transcribe import catalog
+    request, policy, store = context
+    first, second = "mistralai/voxtral-mini-transcribe", "microsoft/mai-transcribe-2"
+    third = "openai/whisper-large-v3-turbo"
+    rows = tuple(next(c for c in catalog.cloud_candidates() if c.model == model) for model in (first, second, third))
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS, "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
+    calls = []
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        assert model != second
+        if len(calls) == 1:
+            return HTTPResponse(200, b'{"text":"First","cost":0.0042}')
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"}) if model == first else HTTPResponse(200, b'{"text":"Remaining"}')
+    request = replace(request_options(request), max_cost_usd=.01)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls == [first, first, third, third]
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_pacing_cancellation_preserves_output_without_reserving_undispatched_chunk(context, monkeypatch):
+    request, policy, store = context
+    two_clouds(monkeypatch)
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(200, b'{"text":"First","cost":0.001}',
+            headers={"x-ratelimit-limit-requests": "1", "x-ratelimit-reset-requests": "1s"})
+    def interrupt(_):
+        raise KeyboardInterrupt
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
+    request = replace(request, prefer="cloud", fallback=False)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    assert result.status.processing is Processing.CANCELLED and len(calls) == 1
+    assert result.counts["utterances"] == 1 and not result.data["fallbacks"]
+    retained = records(Path(request.bundle_dir))
+    request_data = next(r.data for r in retained if r.kind == "cloud-request" and r.data.get("pacing_wait"))
+    assert request_data["pacing_wait"]["wait_state"] == "cancelled" and request_data["dispatched_at_utc"] is None
+    outcome = next(r.data for r in retained if r.kind == "provider-outcome")
+    assert outcome["reserved_unconfirmed_cost_usd"] == 0
+    assert verify_bundle(Path(request.bundle_dir)) == ()

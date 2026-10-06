@@ -18,6 +18,7 @@ retry_base_seconds = 1.0
 retry_job_max_wait_seconds = 60.0
 retry_rate_limit_max_attempts = 8
 pacing_max_interval_seconds = 10.0
+rate_limit_chunk_fallback = true
 ```
 
 Ordinary attempts must be an integer from 1 to 10; rate-limit attempts accept
@@ -165,13 +166,34 @@ explicit model stays on its selected route; disabling local fallback still
 allows other cloud candidates in a preset. Eligibility and runtime price
 checks both govern dispatch.
 
-A completed chunk commits the job to that transcription route. Subsequent
-chunks still receive safe retries, but exhausted failures preserve a partial
-transcript and stop. This prevents successful, billed chunks from being sent
-again and keeps every transcript pass attributable to one route. Separate
-`--also` passes retain their own route and projection. Supporting continuation
-with mixed cloud routes requires a projection and pass contract that carries
-route identity per chunk.
+An eligible exhausted 429 after completed chunks can continue the remaining
+cores on the next eligible cloud route in the resolved order. The default
+`rate_limit_chunk_fallback = true` favours completion for automatic cloud
+routing: completed chunks are retained, never resent, and the continuation's
+remaining padded estimate must fit alongside every retained reservation.
+`--no-cloud-rate-limit-chunk-fallback` disables continuation;
+`--cloud-rate-limit-chunk-fallback` enables it for a job. The setting is boolean
+and frozen with the job's retry policy. An explicit model has no alternate
+route. The continuation uses only cloud candidates with the same resolved
+region policy, preserving the pass's selected audio; it never crosses to local.
+
+Only a complete 429 classified `documented-unbilled` permits continuation.
+Exhaustion includes attempt and wait bounds and an over-cap `Retry-After`.
+Reported charges, output-bearing errors, unverified bodies, ambiguous delivery,
+cancellation and other HTTP failures stop with a partial transcript. A
+continuation that fails on another eligible 429 may advance again; other failures
+on that route stop. The billing label records an assumption, and every failed
+attempt's reservation remains counted. Completed chunks can differ in supplier
+and output style; users requiring a single route can disable continuation.
+
+A mixed pass retains each original inference and dispatch alongside continuation
+plans and the combined inference. Its pass and projection carry `chunk_routes`,
+including successful empty chunks. Markdown and segment JSONL exports attribute
+each utterance through its source window. CLI and usage reports enumerate the
+chunk routes and all suppliers used. Transport subdivision applies independently
+to remaining cores and its original parent relationships stay in referenced
+transport evidence. Text and overlap ownership follow the shared projection
+rules. Separate additional passes retain their own full audio and route policy.
 
 The everyday CLI prints routes tried, final transcription routes, retry count,
 and each scheduled wait with its chunk, attempt, duration and reason. Cost

@@ -218,6 +218,11 @@ def _lyrics(row):
     return any(label.label == "singing" for label in row.labels)
 
 
+def _chunk_route(header, row):
+    window = header.options.get("source_units", {}).get(str(row.id), {}).get("window")
+    return header.options.get("chunk_routes", {}).get(window)
+
+
 def _md(header, rows, *, annotate_chunk=True, annotate_regions=False):
     output = _Output(rows)
     output.add("# Transcript\n")
@@ -260,7 +265,9 @@ def _md(header, rows, *, annotate_chunk=True, annotate_regions=False):
         speaker = f"{_md_text(row.speaker)}: " if row.speaker is not None else ""
         output.add("\n")
         lyrics = "*(lyrics)* " if annotate_regions and _lyrics(row) else ""
-        output.add(f"**[{stamp}]** {marker}{speaker}{lyrics}{_md_text(row.text)}", row)
+        route = _chunk_route(header, row)
+        attribution = f"*(route: {_md_text(route)})* " if route else ""
+        output.add(f"**[{stamp}]** {marker}{speaker}{lyrics}{attribution}{_md_text(row.text)}", row)
         for flag in flags.get(row.id, ()):
             reason = flag.reason.partition(":")[0].replace("-", " ")
             output.add(f" *(review: {_md_text(reason)})*", flag)
@@ -280,7 +287,9 @@ def _segments(header, rows):
     for row in rows:
         if isinstance(row, Utterance):
             reviews = flags.get(row.id, [])
-            output.add(json_bytes({**row.to_dict(), "review_flags": [flag.to_dict() for flag in reviews]}),
+            route = _chunk_route(header, row)
+            output.add(json_bytes({**row.to_dict(), "review_flags": [flag.to_dict() for flag in reviews],
+                                   **({"route": route} if route else {})}),
                        row, tuple(flag.id for flag in reviews))
     return output
 

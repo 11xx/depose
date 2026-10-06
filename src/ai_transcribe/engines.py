@@ -81,6 +81,7 @@ class EngineResult:
     status: Processing
     unavailable: Problem | None = None
     problems: tuple[Problem, ...] = ()
+    chunk_routes: dict[str, str] = field(default_factory=dict)
 
 
 class Engine(Protocol):

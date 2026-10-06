@@ -13,7 +13,7 @@ from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecor
     IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
     ReferenceIntegrity, ResultKind, Selection, Status, Wire, json_bytes, EngineLimits)
 from .evidence import EvidenceWriter, verify_bundle
-from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine
+from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, continue_rate_limited
 from .engines import CloudBudget, EngineContext, LocalEngine
 from .jobs import AttemptOutcome, JobStore
 from .local.admission import admit_gpu
@@ -466,7 +466,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 if refusal:
                     previous, failure = refusal
             local_failure = failure if previous and previous.startswith("local:") else None
-            for selected in route_plan.routes:
+            for selected_index, selected in enumerate(route_plan.routes):
                 route = selected.route
                 if failure and route.backend == "local" and previous.startswith("local:") and (
                         failure.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE):
@@ -558,6 +558,15 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                           "No identified language is available", arguments={"operation": "enrich"}))
                 else:
                     result = engine.infer(route, context, local_failure or failure)
+                    if route.backend != "local":
+                        following = route_plan.routes[selected_index + 1:]
+                        candidates = [(s.route, price_refs[s.route.id]) for s in following
+                                      if s.route.backend != "local" and s.region_policy == selected.region_policy]
+                        def continued(previous_route, next_route, reason, price_ref):
+                            fallbacks.append(Fallback(previous_route.id, next_route.id, reason,
+                                replace(next_route.cost, price_evidence=price_ref)))
+                            store.record_fallbacks(attempt.id, tuple(fallbacks))
+                        result = continue_rate_limited(route, result, context, candidates, transport, continued)
                 failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status
                 planned = result.planned
                 pending_rows = rows
@@ -572,7 +581,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     status=Status(worker_status, ResultKind.NONE if worker_status is Processing.ABSTAINED else
                                   ResultKind.PARTIAL if partial_windows(rows) or worker_status is not Processing.SUCCEEDED
                                   else ResultKind.NONEMPTY if any(r["record"] == "segment" for r in rows) else ResultKind.SUCCESSFUL_EMPTY), inference=inference_ref,
-                    consumed=(prepared.record, *((language_pass,) if language_pass else ())))
+                    consumed=(prepared.record, *((language_pass,) if language_pass else ())),
+                    chunk_routes=result.chunk_routes)
                 text_entry["source_plan_id"] = str(shared_planned.plan.id)
                 passes.append(text_entry)
                 timing_pass, route_passes = None, [text_entry]
@@ -601,7 +611,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     language_basis="identified" if language_pass else "supplier-hint" if request.languages
                                    else "native" if route.engine == "faster-whisper" else None)
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
-                    "route": route.id, "source_plan_id": str(shared_planned.plan.id)}))
+                    "route": route.id, "source_plan_id": str(shared_planned.plan.id),
+                    **({"chunk_routes": result.chunk_routes} if result.chunk_routes else {})}))
                 projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
                 processing, result_kind = job_outcome(route_passes, nonempty=bool(projection.utterances))
                 status = Status(processing, result_kind, context_currency=ContextCurrency.CURRENT)

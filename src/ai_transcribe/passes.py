@@ -51,7 +51,7 @@ def inputs(writer, references):
 
 
 def pass_record(writer, kind, route, planned, segmentation, *, status, inference=None,
-                consumed=(), outputs=(), problems=(), alignment=None):
+                consumed=(), outputs=(), problems=(), alignment=None, chunk_routes=None):
     refs = tuple(dict.fromkeys((planned.record, segmentation.record, *consumed,
                               *((inference,) if inference else ()), *outputs)))
     entry = {"kind": kind, "route": route, "inference": inference.to_dict() if inference else None,
@@ -61,6 +61,8 @@ def pass_record(writer, kind, route, planned, segmentation, *, status, inference
              "inputs": inputs(writer, (planned.record, segmentation.record, *consumed)),
              "outputs": inputs(writer, outputs), "problems": [p.to_dict() for p in problems],
              "references": [ref.to_dict() for ref in refs]}
+    if chunk_routes:
+        entry["chunk_routes"] = chunk_routes
     if alignment is not None:
         entry["alignment"] = alignment
     ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-pass", PRODUCER,
