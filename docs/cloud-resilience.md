@@ -236,8 +236,11 @@ structured timing requires observed served identity and valid timing.
 After all cloud transcription dispatches in a job, metadata lookups reconcile
 each retained generation ID. Transcription is not retried during this phase.
 Lookup failure or unavailable metadata leaves the transcript usable and its
-cost unconfirmed. Ctrl-C records a user cancellation, retains completed text
-and billing evidence, and stops lookup and enrichment work. Each lookup has its own
+cost unconfirmed. For jobs with dispatched cloud requests, Ctrl-C records a
+cloud user-cancellation observation, retains completed text and billing evidence,
+and stops lookup and enrichment work. Cancellation before reconciliation finalizes
+response-usage costs with metadata lookups disabled; zero response costs retain
+their unconfirmed reservations. Each lookup has its own
 `cloud-generation-lookup` evidence, with retained response bytes, HTTP statuses,
 attempt timestamps, elapsed time, retry waits and failure types. The original
 `cloud-request` evidence is immutable. `cloud-generation-request` and
@@ -300,9 +303,10 @@ after dispatches have stopped, including a confirmed zero for a failed request.
 Estimates govern admission during transcription; reconciliation cannot
 retroactively make a refused retry executable.
 The CLI cost report ends with a one-line `ai-transcribe reconcile` hint when
-any dispatched cost remains unconfirmed, including reused jobs and render-only
+an unresolved request has a generation ID, including reused jobs and render-only
 exports. The hint names the retained bundle; requests without a generation ID
-still require billing evidence from another source.
+require billing evidence from another source. Reusing a reconciliation contribution
+also reports the bundle containing its latest cost outcome.
 
 ### Later reconciliation
 

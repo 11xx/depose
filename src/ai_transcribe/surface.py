@@ -422,7 +422,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     cloud_budget = CloudBudget()
     lookup_transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
     cloud_outputs = []
-    reconciled = False
+    reconciliation_started = False
     pending_rows = ()
     try:
         if urlparse(request.source).scheme in ("http", "https"):
@@ -695,9 +695,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                       language_pass, window_languages))
         if any(result.status is Processing.CANCELLED for _, result, *_ in cloud_outputs):
             raise KeyboardInterrupt
+        reconciliation_started = True
         _reconcile_safely(writer, cloud_budget, lookup_transport,
                           max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
-        reconciled = True
         for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in cloud_outputs:
             try:
                 enriched = enrich_result(result, context, lookup_transport)
@@ -766,8 +766,11 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             references.append(layer_outcomes(writer, projection, timing=request.timing, languages=request.languages, passes=passes,
                                               diarization=request.diarization))
     except KeyboardInterrupt as exc:
-        reconciled = True
-        _generation_error(writer, exc)
+        if not reconciliation_started:
+            _reconcile_safely(writer, cloud_budget, lookup_transport, max_seconds=0)
+        reconciliation_started = True
+        if cloud_budget.requests:
+            _generation_error(writer, exc)
         status = Status(Processing.CANCELLED, ResultKind.PARTIAL, context_currency=ContextCurrency.CURRENT)
         if cloud_outputs and primary:
             planned, segmentation, projection, projection_ref, inference_ref, _ = primary
@@ -784,12 +787,13 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     finally:
         if prepared:
             prepared.close()
-    if not reconciled:
+    if not reconciliation_started:
         try:
             _reconcile_safely(writer, cloud_budget, lookup_transport,
                               max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
         except KeyboardInterrupt as exc:
-            _generation_error(writer, exc)
+            if cloud_budget.requests:
+                _generation_error(writer, exc)
             status = replace(status, processing=Processing.CANCELLED)
     status = replace(status, reference_integrity=ReferenceIntegrity.MISSING if writer.manifest.gaps else ReferenceIntegrity.INTACT)
     writer.manifest = replace(writer.manifest, status=status, fallbacks=tuple(fallbacks))

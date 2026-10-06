@@ -353,6 +353,7 @@ def render(bundle, directory):
 
 def _cost(records, *, reused, bundle=None):
     report = _route_report(records)
+    outcome = _cost_outcome(records)
     print("Routes tried: " + (" -> ".join(report["routes_tried"]) or "none"), file=sys.stderr)
     print("Final routes: " + (", ".join(report["final_routes"]) or "none"), file=sys.stderr)
     for chunk in report["chunk_routes"]:
@@ -376,10 +377,11 @@ def _cost(records, *, reused, bundle=None):
         print(f"Reported cost subtotal: ${report['reported_cost_subtotal_usd']} (incomplete)", file=sys.stderr)
     if reused:
         amount, detail = "$0", "reused job"
+        if bundle is not None and outcome and outcome.kind == "cloud-cost-reconciliation":
+            print(f"Latest reconciliation bundle: {bundle}", file=sys.stderr)
         actual = report["actual_cost_usd"]
         print(f"Recorded job cost: ${actual}" if actual is not None else "Recorded job cost: unavailable", file=sys.stderr)
     else:
-        outcome = _cost_outcome(records)
         actual = report["actual_cost_usd"]
         estimate = outcome.data.get("estimated_cost_usd") if outcome else None
         if actual is not None:
@@ -391,8 +393,10 @@ def _cost(records, *, reused, bundle=None):
         if report["unbilled_error_count"]:
             detail += f"; {report['unbilled_error_count']} failed requests assumed unbilled; reservations retained"
     print(f"Task cost: {amount} ({detail})", file=sys.stderr)
-    if (report["reserved_unconfirmed_cost_usd"] > 0 or report["actual_cost_usd"] is None
-            and any(r.get("dispatched_at_utc") for r in report["requests"])):
+    if any(r.get("response_headers", {}).get("x-generation-id") and
+           (r.get("provider_reported_cost_usd") is None or
+            r.get("provider_reported_cost_usd") == 0 and r.get("cost_source") != "generation-total-cost")
+           for r in report["requests"]):
         target = shlex.quote(str(bundle)) if bundle is not None else "<bundle>"
         print(f"Unconfirmed cost remains; run: ai-transcribe reconcile {target}", file=sys.stderr)
 

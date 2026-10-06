@@ -431,13 +431,61 @@ def test_usage_allowlists_metadata_and_retains_full_evidence(context, tmp_path):
     assert lookup["metadata"]["workspace_id"] == "example-account"
 
 
-def test_enrichment_interrupt_records_user_cancel(context, monkeypatch):
+@pytest.mark.parametrize("charge", [0, .001])
+def test_enrichment_interrupt_records_user_cancel(context, monkeypatch, charge):
     def interrupt(*args):
         raise KeyboardInterrupt
     monkeypatch.setattr("ai_transcribe.surface.enrich_result", interrupt)
-    transport = Transport()
+    transport = Transport(lookup=lambda identifier: metadata(identifier, charge))
     result, directory = execute(context, transport)
     assert result.status.processing is Processing.CANCELLED and result.counts["utterances"] == 1
     assert transport.events == [("transcription", "openrouter"), ("lookup", "gen-example")]
     assert any(r.data.get("user_cancel") for r in records(directory) if r.kind == "cloud-generation-error")
+    assert _route_report(records(directory))["actual_cost_usd"] == charge
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("generation_id", [None, "gen-cancel"])
+def test_cancel_before_reconciliation_preserves_unconfirmed_zeros(context, tmp_path, monkeypatch, capsys,
+                                                                 generation_id):
+    def interrupt(_):
+        raise KeyboardInterrupt
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
+    headers = {"retry-after": "2"}
+    if generation_id:
+        headers["x-generation-id"] = generation_id
+    transport = Transport([HTTPResponse(503, b'{"error":{},"usage":{"cost":0}}',
+                                        headers=headers)],
+                          lambda _: pytest.fail("cancelled job dispatched a lookup"))
+    result, directory = execute(context, transport)
+    assert result.status.processing is Processing.CANCELLED
+    assert transport.events == [("transcription", "openrouter")]
+    retained = records(directory)
+    report = _route_report(retained)
+    assert report["actual_cost_usd"] is None
+    assert report["confirmed_cost_usd"] == 0
+    assert report["reserved_unconfirmed_cost_usd"] > 0
+    request, = report["requests"]
+    assert request["provider_reported_cost_usd"] is None
+    assert request["cost_confirmation"] == "unconfirmed"
+    assert any(r.data.get("user_cancel") for r in retained if r.kind == "cloud-generation-error")
+    _cost(retained, reused=False, bundle=directory)
+    assert ("ai-transcribe reconcile" in capsys.readouterr().err) is bool(generation_id)
+    render(directory, tmp_path / "exports")
+    usage = json.loads((tmp_path / "exports/usage.json").read_bytes())
+    assert usage["route_report"]["confirmed_cost_usd"] == 0
+    assert usage["route_report"]["reserved_unconfirmed_cost_usd"] > 0
+    assert verify_bundle(directory) == ()
+
+
+def test_local_cancel_does_not_record_cloud_generation_error(context, monkeypatch):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr("ai_transcribe.surface.prepare_audio", interrupt)
+    request, policy, store = context
+    result = provide(replace(request, engine="faster-whisper", model="large-v3", offline=True),
+                     store=store, policy=policy, runner=TransportTools(duration=1))
+    assert result.status.processing is Processing.CANCELLED
+    directory = Path(request.bundle_dir)
+    assert not any(r.kind == "cloud-generation-error" for r in records(directory))
     assert verify_bundle(directory) == ()
