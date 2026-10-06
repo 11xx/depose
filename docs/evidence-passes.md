@@ -75,7 +75,9 @@ intact bundles report historical compatibility without blocking conversion,
 export or enrichment. Their native tracks remain readable for region audits.
 Detector options accept optional `cpu_identity` with its architecture, sorted unique CPU models and sorted unique feature sets. The
 original identity is retained in the detector map and provider evidence; its
-absence does not establish CPU equivalence. The bundle's producer name and
+absence does not establish CPU equivalence. Unavailable and unrequested passes
+require a null device; a CPU identity field requires the resolved device
+`"cpu"`. The bundle's producer name and
 release version must match the pinned executable's `--version`; a mismatch is
 an integrity failure.
 Clock comparison preserves binary64 values, including signed zero. Invalid

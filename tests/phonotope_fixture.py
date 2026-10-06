@@ -68,6 +68,10 @@ def disagreements(passes, samples):
 
 
 def bundle(directory, descriptor, mode):
+    requested_mode = mode
+    mode = {"unavailable-nonnull-device": "aed-unavailable",
+            "unrequested-nonnull-device": "energy",
+            "gpu-device-cpu-identity": "cpu-identity"}.get(mode, mode)
     directory.mkdir()
     samples = descriptor["samples"]
     energy = {"id": "energy", "kind": "energy", "detector": {
@@ -264,6 +268,10 @@ def bundle(directory, descriptor, mode):
             conflict["kind"] = "unknown"
         else:
             conflict["observations"][0]["extra"] = True
+    if requested_mode in {"unavailable-nonnull-device", "unrequested-nonnull-device"}:
+        learned["options"]["values"]["device"] = "cpu"
+    elif requested_mode == "gpu-device-cpu-identity":
+        learned["options"]["values"]["device"] = "cuda"
     body = canonical(evidence)
     if mode == "duplicate-field":
         body = body.replace(b'"dirty":false', b'"dirty":false,"dirty":false')

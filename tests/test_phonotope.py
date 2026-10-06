@@ -271,7 +271,8 @@ def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, r
                                   "cpu-identity-empty-features", "cpu-identity-type", "cpu-identity-missing",
                                   "missing-energy-rule", "unknown-energy-rule", "missing-class-rule", "unknown-class-rule",
                                   "missing-segment-rule", "unknown-segment-rule", "missing-resolved-device",
-                                  "null-success-device", "empty-device", "null-device-cpu-identity", "null-device-null-cpu-identity"])
+                                  "null-success-device", "empty-device", "null-device-cpu-identity", "null-device-null-cpu-identity",
+                                  "unavailable-nonnull-device", "unrequested-nonnull-device", "gpu-device-cpu-identity"])
 def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -765,3 +766,15 @@ def test_generic_segmentation_bundle_options_do_not_claim_phonotope_identity(aud
     segment_audio(reference, writer, segmenter=MapSegmenter(source))
     writer.finish()
     assert verify_bundle(writer.directory) == ()
+
+
+@pytest.mark.parametrize("mode", ["unavailable-nonnull-device", "unrequested-nonnull-device", "gpu-device-cpu-identity"])
+def test_device_consistency_is_checked_by_the_document_reader(audio, tmp_path, mode):
+    from ai_transcribe.phonotope import EVIDENCE, _json
+
+    reference, _ = audio
+    directory = tmp_path / "devices"
+    bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
+                       "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, mode)
+    with pytest.raises(ValueError, match="resolved device or CPU identity"):
+        _json((directory / "evidence.json").read_bytes(), EVIDENCE)

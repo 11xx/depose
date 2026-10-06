@@ -74,8 +74,9 @@ def _shape(value, shape, *, historical=False):
         if not historical and shape is PASS and value["options"]["kind"] == "detector":
             execution = value["options"]["values"]
             device = execution["device"]
-            if (device == "" or device is None and
-                    (value["outcome"]["status"] == "succeeded" or "cpu_identity" in execution)):
+            if (device == "" or device is None and value["outcome"]["status"] == "succeeded"
+                    or value["outcome"]["status"] in {"unavailable", "not-requested"} and device is not None
+                    or "cpu_identity" in execution and device != "cpu"):
                 raise ValueError("invalid phonotope resolved device or CPU identity")
     elif isinstance(shape, list):
         if not isinstance(value, list):

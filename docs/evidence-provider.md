@@ -770,8 +770,9 @@ meet `min_skip_seconds` and every native AED frame has trusted speech and
 singing scores with `max(speech, singing) < vocal_threshold`.
 Phonotope evidence requires `rule: "consecutive-on-hysteresis-v1"` in energy
 options and every class and segment hysteresis object. Learned options require
-a resolved `device`, which may be null only when the pass did not succeed;
-null forbids CPU identity. Missing or unknown contract fields are refused.
+a resolved `device`: succeeded passes require a nonempty device, and unavailable
+or unrequested passes require null. Failed passes may retain the resolved
+device. A `cpu_identity` field requires device `"cpu"`, including a null identity. Missing or unknown contract fields are refused.
 Detection runs for every request; retained phonotope bundles are historical
 outputs and are not reused. Integrity verification accepts settled documents and the historical v1 shape
 without hysteresis or energy rules. `job result` reports each document as
