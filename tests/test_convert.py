@@ -565,7 +565,7 @@ def test_chunk_turn_header_labels_reviews_and_exact_mappings(bundle, tmp_path):
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
     assert output.read_bytes() == (FIXTURE / "chunk-turns.md").read_bytes()
-    assert descriptor.converter.version == "6"
+    assert descriptor.converter.version == "7"
     mappings = descriptor.mappings
     header = next(m for m in mappings if len(m.utterance_ids) == 2 and b"chunk-only" in
                   output.read_bytes()[m.byte_start:m.byte_end])
@@ -603,13 +603,62 @@ def test_chunk_turn_grouping_requires_same_window_interval_and_origin(bundle, tm
     assert output.read_text().count("**[00:00:02]**") == 2
 
 
-def test_empty_chunk_turn_keeps_header_attribution(bundle, tmp_path):
+@pytest.mark.parametrize("empty_indices", [(0,), (1,), (2,), (0, 1, 2)])
+def test_empty_chunk_turn_keeps_header_attribution(bundle, tmp_path, empty_indices):
+    def empty(rows):
+        chunk_turns(rows)
+        third = {**rows[3], "id": "record-0000000000000000000000000000000d", "text": "Third turn", "speaker": "C"}
+        rows.insert(4, third)
+        rows[0]["options"]["source_units"][third["id"]] = {"window": "chunk-1"}
+        for index in empty_indices:
+            rows[2 + index].update(text="", speaker=None)
+        rows[:] = [r for r in rows if r.get("reason") != "marker-phrase: specific text"]
+    rewrite_projection(bundle, TIMED, empty)
+    before = snapshot(bundle)
+    output = tmp_path / "transcript.md"
+    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
+    body = output.read_bytes()
+    assert body.count(b"**[00:00:02]**") == 1
+    block = next(p for p in body.split(b"\n\n") if b"**[00:00:02]**" in p)
+    assert [line.strip() for line in block.splitlines()[1:]] == [
+        text for index, text in enumerate((b"A: First turn", b"B: Second turn", b"C: Third turn"))
+        if index not in empty_indices]
+    header = next(m for m in descriptor.mappings if b"chunk-only" in body[m.byte_start:m.byte_end])
+    assert len(header.utterance_ids) == len(header.record_ids) == 3
+    assert set(header.timing_origins.values()) == {TimingOrigin.CHUNK_ONLY}
+    assert all(body[m.byte_start:m.byte_end].strip() for m in descriptor.mappings)
+    assert all(left.byte_end <= right.byte_start for left, right in zip(descriptor.mappings, descriptor.mappings[1:]))
+    assert verify_conversion(bundle, output) == () and snapshot(bundle) == before
+
+
+@pytest.mark.parametrize("content", ["speaker", "review"])
+def test_chunk_turn_without_text_retains_speaker_or_review(bundle, tmp_path, content):
+    def empty(rows):
+        chunk_turns(rows)
+        rows[3].update(text="", speaker="B" if content == "speaker" else None)
+        if content == "speaker":
+            rows[:] = [r for r in rows if r.get("reason") != "marker-phrase: specific text"]
+    rewrite_projection(bundle, TIMED, empty)
+    output = tmp_path / "transcript.md"
+    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
+    body = output.read_bytes()
+    text = b"B: " if content == "speaker" else b" *(review: marker phrase)*"
+    assert b"\n" + text + b"\n" in body
+    mapping = next(m for m in descriptor.mappings if body[m.byte_start:m.byte_end] == text)
+    assert tuple(map(str, mapping.utterance_ids)) == ("record-0000000000000000000000000000000c",)
+    assert verify_conversion(bundle, output) == ()
+
+
+def test_retained_empty_chunk_turn_conversion_remains_verifiable(bundle, tmp_path):
+    from ai_transcribe.convert import _load, _render
     def empty(rows):
         chunk_turns(rows)
         rows[2].update(text="", speaker=None)
     rewrite_projection(bundle, TIMED, empty)
+    source, header, rows = _load(bundle, TIMED)
     output = tmp_path / "transcript.md"
-    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
-    assert output.read_text().count("**[00:00:02]**") == 1
-    assert any(len(m.utterance_ids) == 2 for m in descriptor.mappings)
+    body, descriptor = _render(source, header, rows, "md", output.name, version="6")
+    assert b"  \n  \n" in body
+    output.write_bytes(body)
+    descriptor_path(output).write_bytes(descriptor.to_bytes())
     assert verify_conversion(bundle, output) == ()

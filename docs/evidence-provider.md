@@ -527,11 +527,12 @@ Transcript `/2` also shares identical reference tuples through header
 `reference_sets`; verified readers restore their exact order. Transcript `/1`
 inline labels and references remain readable.
 
-Converter versions `5` and `6` segments JSONL starts with the attribution artifact binding.
+For converter versions `5`–`7`, segments JSONL starts with the attribution artifact binding.
 Its utterance rows reference shared sets. Conversion descriptors reference the
 verified layer-selection artifact instead of copying every supplying unit.
 `unit_provenance(bundle, descriptor)` recovers those units by utterance ID.
-Version `6` records chunk-turn Markdown layout and retains compact mappings.
+Versions `6` and `7` record chunk-turn Markdown layout and retain compact mappings.
+Version `7` omits empty chunk-turn lines while preserving their header mappings.
 Legacy converter versions retain their formats and verification behavior.
 
 Derived metadata uses the `ai-transcribe-json/1` envelope when large: canonical
@@ -648,8 +649,9 @@ exact interval under one bold timestamp header, one turn per line with Markdown
 hard breaks. Without source-window metadata, equal intervals identify the group.
 Lyrics, route annotations, region-conflict and text-in-non-vocal-region reviews
 appear once in the header; other reviews remain beside their utterance. Descriptor
-mappings retain all supplying utterances and review records. Other utterances
-write one paragraph each, led by a bold start timestamp such
+mappings retain all supplying utterances and review records. A turn without text,
+a speaker or a turn-specific review emits no line and remains mapped to its
+chunk header. Other utterances write one paragraph each, led by a bold start timestamp such
 as `**[00:00:05]**`, followed by the speaker and text. Display timestamps truncate
 to whole seconds; exact intervals remain in the source projection. Utterance IDs
 and full timing origins belong to descriptor mappings. Engine timing has no

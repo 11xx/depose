@@ -62,7 +62,7 @@ class ConversionDescriptor(Wire):
     def to_dict(self):
         from .compact import pack
         value = super().to_dict()
-        if self.converter.version in ("5", "6"):
+        if self.converter.version in ("5", "6", "7"):
             value["mappings"] = pack(value["mappings"])
         if not self.comparisons:
             del value["comparisons"]
@@ -72,7 +72,7 @@ class ConversionDescriptor(Wire):
     def _wire_input(value):
         from .compact import unpack
         if (isinstance(value, dict) and isinstance(value.get("converter"), dict)
-                and value["converter"].get("version") in ("5", "6")):
+                and value["converter"].get("version") in ("5", "6", "7")):
             return {**value, "mappings": unpack(value.get("mappings"))}
         return value
 
@@ -245,7 +245,7 @@ def _chunk_groups(header, rows):
     return (tuple(group) for _, group in groupby((r for r in rows if isinstance(r, Utterance)), key))
 
 
-def _md(header, rows, *, annotate_chunk=True, annotate_regions=False, group_chunks=False):
+def _md(header, rows, *, annotate_chunk=True, annotate_regions=False, group_chunks=False, skip_empty_turns=False):
     output = _Output(rows)
     output.add("# Transcript\n")
     flags = {}
@@ -301,6 +301,7 @@ def _md(header, rows, *, annotate_chunk=True, annotate_regions=False, group_chun
                            tuple(r.id for r in reviews[1:]), subjects=tuple(r.utterance_id for r in reviews))
             output.add("  \n")
             for utterance in group:
+                start = len(output.body)
                 speaker = f"{_md_text(utterance.speaker)}: " if utterance.speaker is not None else ""
                 text = speaker + _md_text(utterance.text)
                 if text:
@@ -309,6 +310,8 @@ def _md(header, rows, *, annotate_chunk=True, annotate_regions=False, group_chun
                     if review.id not in shared_ids:
                         label = review.reason.partition(":")[0].replace("-", " ")
                         output.add(f" *(review: {_md_text(label)})*", review)
+                if skip_empty_turns and len(output.body) == start:
+                    continue
                 output.add("  \n" if utterance is not group[-1] else "\n")
             continue
         stamp = "untimed" if row.start is None else _md_stamp(row.start)
@@ -437,19 +440,19 @@ def _losses(format):
             "text": ()}
 
 
-def _render(source, header, rows, format, name, *, version="6"):
+def _render(source, header, rows, format, name, *, version="7"):
     if version == "4" and header.schema == "ai-transcribe-transcript/2":
         version = "5"
     if format not in FORMATS:
         raise _request_error("format", "Unsupported conversion format")
-    if version not in ("2", "3", "4", "5", "6"):
+    if version not in ("2", "3", "4", "5", "6", "7"):
         raise _invalid("converter.version", "Unsupported converter version")
     renderer = {"md": _md, "vtt": _vtt, "srt": _srt, "segments-jsonl": _segments}[format]
     if format in ("md", "vtt"):
-        output = renderer(header, rows, annotate_chunk=version != "2", annotate_regions=version in ("4", "5", "6"),
-                          **({"group_chunks": version == "6"} if format == "md" else {}))
+        output = renderer(header, rows, annotate_chunk=version != "2", annotate_regions=version in ("4", "5", "6", "7"),
+                          **({"group_chunks": version in ("6", "7"), "skip_empty_turns": version == "7"} if format == "md" else {}))
     elif format == "srt":
-        output = renderer(header, rows, annotate_regions=version in ("4", "5", "6"))
+        output = renderer(header, rows, annotate_regions=version in ("4", "5", "6", "7"))
     else:
         output = renderer(header, rows)
     body = bytes(output.body)
@@ -463,29 +466,31 @@ def _render(source, header, rows, format, name, *, version="6"):
         options.update(layout="timestamp-paragraphs", timestamp_precision="seconds", rounding="toward-zero",
                        review_notes="reason-prefix", coverage_notes=["failed", "not-attempted", "classification-unknown"],
                        markup="syntax-escaped", utterance_line_breaks="spaces")
-    if version == "6" and format == "md":
+    if version in ("6", "7") and format == "md":
         options.update(layout="chunk-turn-lines", chunk_reviews=["region-conflict", "text-in-non-vocal-region"],
                        turn_line_breaks="markdown-hard-breaks")
+        if version == "7":
+            options.update(empty_chunk_turns="omit-lines")
     if format in ("vtt", "srt"):
         options.update(timestamp_precision="milliseconds", rounding="half-away-from-zero",
                        blank_payload_lines="remove", markup="entity-escaped",
                        speaker="voice-annotation" if format == "vtt" else "text-prefix")
-    if version in ("3", "4", "5", "6"):
+    if version in ("3", "4", "5", "6", "7"):
         options.update(timing_quality=sorted({r.timing_origin.value for r in rows if isinstance(r, Utterance)}),
                        chunk_only=any(isinstance(r, Utterance) and r.timing_origin is TimingOrigin.CHUNK_ONLY for r in rows))
         if "_conversion_layer_selection" in header.options:
             options.update(layer_selection=header.options["_conversion_layer_selection"])
-            if version in ("5", "6"):
+            if version in ("5", "6", "7"):
                 options.update(unit_provenance_reference=header.options["_conversion_layer_selection"],
                                unit_provenance_index="utterance_id")
             else:
                 options["unit_provenance"] = header.options["_conversion_unit_provenance"]
-    if version in ("4", "5", "6") and format in ("md", "srt", "vtt"):
+    if version in ("4", "5", "6", "7") and format in ("md", "srt", "vtt"):
         options.update(region_labels="singing-as-lyrics")
         if format == "md":
             options.update(coverage_reviews="reason-prefix")
     losses = _losses(format)
-    if version in ("4", "5", "6") and format == "segments-jsonl" and any(isinstance(r, ReviewFlag) and r.coverage_id is not None for r in rows):
+    if version in ("4", "5", "6", "7") and format == "segments-jsonl" and any(isinstance(r, ReviewFlag) and r.coverage_id is not None for r in rows):
         losses["review_flags"] = ("Coverage-subject review flags.",)
     descriptor = ConversionDescriptor(source,
         Converter(f"ai-transcribe.convert.{format}", version, options),
