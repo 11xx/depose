@@ -495,9 +495,14 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
         entry = _current(directory)
         reused = entry is not None and entry["request_sha256"] == signature and not args.force
         if entry is not None and not reused and not args.force:
-            saved = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request
-            reused = (entry["request_sha256"] == _signature_value(saved)
-                      and _signature(ProvideRequest.from_dict(saved)) == signature)
+            try:
+                saved = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request
+            except ProviderFailure as exc:
+                if exc.problem.code is not ErrorCode.INVALID_REQUEST or exc.problem.message != "Unknown job identifier":
+                    raise
+            else:
+                reused = (entry["request_sha256"] == _signature_value(saved)
+                          and _signature(ProvideRequest.from_dict(saved)) == signature)
         if reused:
             bundle = _bundle_path(directory, entry)
             result = job_result(entry["job_id"], store=store)

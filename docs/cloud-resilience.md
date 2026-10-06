@@ -24,6 +24,8 @@ resolved value. Retry policy is excluded from transcript reuse identity:
 changing these settings or flags reuses an existing job. Its original policy
 stays frozen. Stored signatures that included retry settings are checked against
 the original submission before reuse; source/content changes still miss reuse.
+If that signature check names a job absent from the store, a fresh job is
+submitted and existing output bundles are retained.
 CLI overrides use `--cloud-retry-max-attempts`,
 `--cloud-retry-max-wait-seconds`, `--cloud-retry-wait-cap-seconds`, and
 `--cloud-retry-base-seconds`, and `--cloud-retry-job-max-wait-seconds`. One

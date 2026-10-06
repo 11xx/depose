@@ -591,6 +591,42 @@ def test_retry_aware_signature_from_existing_job_is_reused(command, monkeypatch,
         assert "Task cost: $0 (reused job)" in stderr
 
 
+def test_changed_request_submits_when_recorded_job_is_missing(command, tmp_path, monkeypatch, capsys):
+    from ai_transcribe.jobs import JobStore
+    argv, request, policy, store, tools, calls = command
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, first_bundle = current(output.parent)
+    retained = tree(first_bundle.parent)
+    with JobStore(tmp_path / "fresh-jobs") as fresh_store:
+        monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=fresh_store,
+            policy=policy, runner=tools, http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}')))
+        assert cli.main([*args, "--chunk-seconds", "2"]) == 0
+        output, stderr = transcript(capsys)
+        second, second_bundle = current(output.parent)
+        assert second["job_id"] != first["job_id"] and second_bundle != first_bundle
+        assert fresh_store.job_status(OpaqueId.parse(second["job_id"])).status.processing is Processing.SUCCEEDED
+    assert "reused job" not in stderr
+    assert verify_bundle(first_bundle) == verify_bundle(second_bundle) == ()
+    assert tree(first_bundle.parent) == retained
+
+
+def test_signature_lookup_preserves_other_store_failures(command, monkeypatch, capsys):
+    from ai_transcribe.domain import ErrorCode, Problem, ProviderFailure
+    argv, request, policy, store, tools, calls = command
+    args = [*argv, "--model", "openai:gpt-transcribe"]
+    assert cli.main(args) == 0
+    output, _ = transcript(capsys)
+    first, _ = current(output.parent)
+    def fail(_):
+        raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, "Example store failure"))
+    monkeypatch.setattr(store, "job_status", fail)
+    assert cli.main([*args, "--chunk-seconds", "2"]) != 0
+    assert "Example store failure" in capsys.readouterr().err
+    assert current(output.parent)[0] == first and len(calls["http"]) == 1
+
+
 def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_path, monkeypatch, capsys):
     request, policy, store = context
     calls = []
