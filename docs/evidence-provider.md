@@ -359,7 +359,7 @@ in both the job and bundle. Costs and price age are configurable per request;
 unverifiable or excessive cloud estimates produce the corresponding typed
 refusal. Cloud requests follow the resolver's candidate order. Credential refusals,
 connection setup failures and HTTP 401, 403, 404, 429, 500, 502, 503, 504 or
-OpenRouter edge status 520–524 before
+edge status 520–524 from either OpenAI or OpenRouter before
 any successful chunk can activate another eligible route. Those failures carry
 `credential-unavailable` or `cloud-unavailable`. A media rejection,
 successful-empty response, partial inference or indeterminate dispatch stops

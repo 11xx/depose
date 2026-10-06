@@ -191,6 +191,11 @@ explicit model stays on its selected route; disabling local fallback still
 allows other cloud candidates in a preset. Eligibility and runtime price
 checks both govern dispatch.
 
+Complete HTTP 520–524 errors from either OpenAI or OpenRouter can activate
+another eligible route before any chunk completes, provided they contain
+neither transcript output nor reported charges. Direct OpenAI errors remain
+unverified and are not retried on the same route.
+
 An eligible exhausted 429 or OpenRouter edge status 520–524 after completed chunks can continue the remaining
 cores on the next eligible cloud route in the resolved order. The default
 `rate_limit_chunk_fallback = true` favours completion for automatic cloud
