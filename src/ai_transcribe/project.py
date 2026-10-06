@@ -73,6 +73,18 @@ def _speaker_units(originals, aligned):
     return results if not remaining else None
 
 
+def _dedupe_flags(flags):
+    unique = {}
+    for flag in flags:
+        key = (flag.utterance_id, flag.coverage_id, flag.producer, flag.reason)
+        if key in unique:
+            previous = unique[key]
+            unique[key] = replace(previous, references=tuple(dict.fromkeys((*previous.references, *flag.references))))
+        else:
+            unique[key] = flag
+    return tuple(unique.values())
+
+
 def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(),
                  raw_source: Projection | None = None, plan: ChunkPlan | None = None,
                  language: str | None = None) -> Projection:
@@ -106,7 +118,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
             source_units[str(aligned.id)] = {**candidate_units[str(aligned.id)],
                 "source_utterance_ids": [str(u.id) for u in originals]}
     if not windows:
-        return replace(source, flags=(*source.flags, *flags),
+        return replace(source, flags=_dedupe_flags((*source.flags, *flags)),
                        header=replace(candidate.header, options=source.header.options))
     restored_windows = {original_units[str(u.id)]["window"] for u in source.utterances
                         if u.timing_origin is TimingOrigin.CHUNK_ONLY}
@@ -139,7 +151,13 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     ids = {u.id for u in utterances}
     coverage_ids = {c.id for c in source.coverage}
     prior_flags, flags = flags, []
-    for flag in (*prior_flags, *source.flags, *candidate.flags, *(raw_source.flags if raw_source else ())):
+    def retained_flags(items, mapping):
+        return tuple(f for f in items
+                     if mapping.get(str(f.utterance_id), {}).get("window") not in restored_windows
+                     or f.reason.startswith("alignment-text-mapping-unavailable:"))
+
+    for flag in (*prior_flags, *retained_flags(source.flags, original_units),
+                 *retained_flags(candidate.flags, candidate_units), *(raw_source.flags if raw_source else ())):
         if flag.reason.startswith(("marker-phrase:", "repetition-loop:")):
             continue
         if flag.utterance_id in ids or flag.coverage_id in coverage_ids:
@@ -152,7 +170,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     options = {**candidate.header.options, "source_units": units}
     if boundaries is not None:
         options["chunk_text_overlap"] = boundaries
-    return replace(candidate, utterances=utterances, coverage=source.coverage, flags=tuple(flags),
+    return replace(candidate, utterances=utterances, coverage=source.coverage, flags=_dedupe_flags(flags),
                    header=replace(candidate.header, options=options))
 
 
@@ -211,7 +229,7 @@ def _owned_text(utterances, units, plan, completed, language):
     for utterance in utterances:
         by_chunk[units[str(utterance.id)]["window"]].append(utterance)
     texts = {identifier: " ".join(u.text for u in items)
-             if identifier in completed
+             if items and identifier in completed
              and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in items)
              else None for identifier, items in by_chunk.items()}
     cuts, boundaries = own_chunk_text(plan.chunks, texts, language=language)

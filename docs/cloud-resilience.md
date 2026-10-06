@@ -349,5 +349,10 @@ Enrichment rebuilds chunk-only text from retained native rows before combining
 it with accepted word timing and recalculating boundary ownership. A mixed
 timed/untimed boundary retains uncertain context and records a declined text
 merge. Historical projections without ownership metadata replay without text
-cuts. Fully removed text segments produce no utterance or subtitle cue, and
-text review flags describe the owned text.
+cuts. If any window accepts alignment, the enriched output applies text
+ownership to its remaining chunk-only windows and records those decisions in
+its own header. If no window accepts alignment, the source text and ownership
+header pass through unchanged. Fully removed text segments produce no utterance
+or subtitle cue, and text review flags describe the owned text. Restored units
+use their regenerated native review flags; merge-level reviews retain their
+window attribution without duplicating flags for the same target and reason.

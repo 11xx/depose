@@ -234,6 +234,59 @@ def test_rejected_speaker_alignment_keeps_flags_on_restored_units():
     assert not merged.header.options["chunk_text_overlap"]["boundaries"][0]["merged"]
 
 
+@pytest.mark.parametrize("speaker_fallback", [False, True])
+def test_restored_segment_flags_keep_exact_targets_and_counts(speaker_fallback):
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture([Classification.SPEECH, Classification.SPEECH])
+    a, b = plan.chunks
+    left, right = "An example telling you what it thinks", "telling you what it thinks next example"
+    rows = [start(a), segment(a, left, start=None, end=None, speaker="A", no_speech_prob=.9, avg_logprob=-2),
+            segment(a, "", start=None, end=None, speaker="B" if speaker_fallback else "A"), end(a),
+            start(b), segment(b, right, start=None, end=None), end(b)]
+    source = projection(plan, speech_map, rows)
+    raw = projection(plan, speech_map, rows, text_ownership=False)
+    right_words = [{"word": word, "start": time, "end": time + .1}
+                   for word, time in zip(right.split(), [0, .2, .4, 1.1, 1.4, 1.6, 1.8])]
+    left_rows = rows[:4]
+    if speaker_fallback:
+        left_words = [{"word": word, "start": time, "end": time + .1}
+                      for word, time in zip(left.split(), [0, .2, .4, .6, .8, 2.1, 2.4])]
+        left_rows = [start(a), segment(a, left, words=left_words, timing_origin="aligned", word_joiner=" "), end(a)]
+    candidate = projection(plan, speech_map, [*left_rows, start(b),
+        segment(b, right, words=right_words, timing_origin="aligned", word_joiner=" "), end(b)], text_ownership=False)
+    merged = merge_timing(source, candidate, raw_source=raw, plan=plan)
+    targets = {u.text: u.id for u in merged.utterances}
+    expected = {"no-speech-low-logprob:": [targets[left]], "empty-output-in-vocal-region:": [targets[""]]}
+    for reason, identifiers in expected.items():
+        assert [f.utterance_id for f in merged.flags if f.reason.startswith(reason)] == identifiers
+    mapping_flags = [f for f in merged.flags if f.reason.startswith("alignment-text-mapping-unavailable:")]
+    assert len(mapping_flags) == (2 if speaker_fallback else 0)
+    if speaker_fallback:
+        assert {f.utterance_id for f in mapping_flags} == {targets[left], targets[""]}
+    assert len(merged.flags) == (4 if speaker_fallback else 2)
+
+
+def test_aligned_window_without_owned_utterances_has_missing_output_boundary():
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    raw_rows = [start(a), segment(a, "padding", start=None, end=None), end(a),
+                start(b), segment(b, "padding next example", start=None, end=None), end(b)]
+    aligned_rows = [start(a), segment(a, "padding", words=[{"word": "padding", "start": 2.1, "end": 2.4}],
+                                     timing_origin="aligned"), end(a), *raw_rows[3:]]
+    projected = projection(plan, speech_map, aligned_rows)
+    assert [u.text for u in projected.utterances] == ["padding next example"]
+    assert projected.header.options["chunk_text_overlap"]["boundaries"][0]["reason"] == "missing-incomplete-or-timed-output"
+    source = projection(plan, speech_map, raw_rows)
+    raw = projection(plan, speech_map, raw_rows, text_ownership=False)
+    candidate = projection(plan, speech_map, aligned_rows, text_ownership=False)
+    merged = merge_timing(source, candidate, raw_source=raw, plan=plan, aligned_windows=(a.id,))
+    assert [u.text for u in merged.utterances] == ["padding next example"]
+    assert merged.header.options["chunk_text_overlap"]["boundaries"][0]["reason"] == "missing-incomplete-or-timed-output"
+
+
 def test_legacy_projection_can_replay_without_text_ownership():
     plan, speech_map = fixture()
     a, b = plan.chunks
