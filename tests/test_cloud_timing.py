@@ -103,7 +103,7 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     (lambda r: r['words'].reverse(), 'nonmonotonic-words'),
     (lambda r: r['words'][1].update(word='wrong'), 'inconsistent-word-segment-text'),
     (lambda r: r['segments'][0].update(text='wrong'), 'inconsistent-segments-text'),
-    (lambda r: r['segments'][0].update(start=.2), 'inconsistent-word-segment-timing'),
+    (lambda r: r['segments'][0].update(start=.3), 'inconsistent-word-segment-timing'),
     (lambda r: r.update(model='example/substitute'), 'reported-model-substitution'),
     (lambda r: r.pop('provider'), 'missing-reported-provider'),
     (lambda r: r.pop('model'), 'missing-reported-model'),

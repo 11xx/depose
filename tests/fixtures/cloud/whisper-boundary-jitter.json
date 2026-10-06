@@ -1,0 +1,36 @@
+{
+  "task": "transcribe",
+  "language": "english",
+  "duration": 2.04,
+  "text": "Hello lake. Next phrase.",
+  "segments": [
+    {
+      "id": 0,
+      "seek": 0,
+      "start": 0.0,
+      "end": 1.0,
+      "text": " Hello lake.",
+      "temperature": 0.0,
+      "avg_logprob": -0.3,
+      "compression_ratio": 1.08,
+      "no_speech_prob": 0.02
+    },
+    {
+      "id": 1,
+      "seek": 0,
+      "start": 1.0,
+      "end": 2.04,
+      "text": " Next phrase.",
+      "temperature": 0.0,
+      "avg_logprob": -0.2,
+      "compression_ratio": 1.05,
+      "no_speech_prob": 0.01
+    }
+  ],
+  "words": [
+    {"word": "Hello", "start": 0.1, "end": 0.4},
+    {"word": "lake.", "start": 0.7, "end": 1.02},
+    {"word": "Next", "start": 1.04, "end": 1.4},
+    {"word": "phrase.", "start": 1.5, "end": 1.99}
+  ]
+}

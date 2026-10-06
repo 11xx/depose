@@ -72,6 +72,7 @@ class EngineContext:
     timing: str = "any"
     diarization: bool = False
     cloud_text: dict | None = None
+    cloud_text_legacy: bool = False
     window_languages: dict | None = None
     language_ref: Reference | None = None
 

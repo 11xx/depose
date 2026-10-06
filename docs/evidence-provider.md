@@ -431,8 +431,11 @@ ordered starts, and transcript consistency after Unicode, case, whitespace and
 punctuation normalization. Flat word starts and ends must be monotonic; explicit segment-owned word arrays
 are validated independently.
 Flat words attach only to disjoint segments by consuming matching text in returned
-order and checking full interval containment. Overlapping segments require explicit
-segment-owned words; ambiguous flat ownership retains segment timing with a reason.
+order and checking midpoint ownership in half-open segment intervals. Word
+endpoints can cross segment boundaries without changing their original intervals.
+Overlapping segments require explicit
+segment-owned words with full containment; ambiguous flat ownership retains
+segment timing with a reason.
 Missing or invalid word timing also retains valid segment intervals. Invalid segment
 timing or identity retains the provider text boundaries on the core interval.
 No words receive estimated times. OpenAI direct uses the same word ownership rule.

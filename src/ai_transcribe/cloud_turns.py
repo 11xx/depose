@@ -18,6 +18,8 @@ def policy(value=None, *, frozen=False):
         raise ValueError("cloud_text: unknown option or invalid table")
     configured = {} if frozen or value is not None and DEFAULTS.keys() <= value.keys() else read_settings()
     result = {key: configured.get(key, default) for key, default in DEFAULTS.items()}
+    if frozen and value is None:
+        result["mai_diarization"] = False
     result.update(value or {})
     for key, item in result.items():
         validate(key, item)

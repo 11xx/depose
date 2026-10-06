@@ -219,7 +219,9 @@ def _native(raw, chunk, request_data=None):
     except WordAssignmentError as exc:
         reason = str(exc)
     if request_data is not None:
-        request_data["word_assignment"] = {"rule": "segment-text-order-and-containment/1", "reason": reason}
+        rule = ("explicit-segment-words-and-containment/1" if any(s.get("words") for s in segments)
+                else "segment-text-order-and-midpoint/1")
+        request_data["word_assignment"] = {"rule": rule, "reason": reason}
     return output
 
 
@@ -438,6 +440,7 @@ class CloudEngine:
                 return AttemptOutcome(Status(Processing.SUCCEEDED), (response_ref,))
 
             request_data = {"requested_model": route.model,
+                            "cloud_text_legacy": context.cloud_text_legacy,
                             "provider_options": (json_object(request.body, "request").get("provider", {}).get("options", {})
                                                  if route.backend == "openrouter" else {}),
                             "estimated_cost_usd": request_estimate, "interval": chunk.to_dict(),

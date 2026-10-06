@@ -12,7 +12,7 @@ from ai_transcribe.cloud_timing import normalize, structured_request
 from ai_transcribe.cloud_turns import DEFAULTS, assemble, policy, regroup
 from ai_transcribe.domain import Classification, ErrorCode, Processing
 from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
+from ai_transcribe.provider import provide, run
 from ai_transcribe.settings import settings_path
 from ai_transcribe.surface import ProvideRequest
 from test_cloud_timing import qualified
@@ -157,7 +157,7 @@ def test_settings_and_request_override_are_frozen_and_affect_reuse(context):
     assert retained.to_dict()["cloud_text"] == frozen["cloud_text"]
     assert retained.reuse_dict() != request.reuse_dict()
     assert structured_request(OPENROUTER_MAI_2, mai_diarization=False)["provider"]["options"] == {
-        "azure": {"diarization": {"enabled": False}}}
+        "azure": {}}
     assert cli._parse_args(["/srv/media/example.wav", "--no-mai-diarization"]).mai_diarization is False
     assert cli._parse_args(["/srv/media/example.wav", "--mai-diarization"]).mai_diarization is True
 
@@ -191,7 +191,7 @@ def test_disabled_default_retains_lines_and_records_actual_forwarded_options(con
     assert result.status.processing is Processing.SUCCEEDED
     directory = Path(request.bundle_dir)
     retained = next(r for r in records(directory) if r.kind == "cloud-request")
-    assert retained.data["provider_options"] == {"azure": {"diarization": {"enabled": False}}}
+    assert retained.data["provider_options"] == {"azure": {}}
     assert retained.data["timing"]["provider_options"] == retained.data["provider_options"]
     assert retained.data["text_assembly"]["groups"] == []
     data = summary(directory)
@@ -297,3 +297,42 @@ def test_qualified_blank_segments_do_not_shift_speaker_labels(blank):
         ("First.", "chunk c0 speaker 0"), ("Second.", "chunk c0 speaker 1")]
     assert [result.header.options["source_units"][str(u.id)]["segment_index"]
             for u in result.utterances] == [0, 2]
+
+
+def test_resumed_legacy_submission_omits_diarization_and_marks_frozen_compatibility(context):
+    request, policy, store = context
+    legacy = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model).to_dict()
+    legacy.pop("cloud_text")
+    legacy.pop("cloud_text_frozen")
+    submitted = store.submit(legacy)
+    path = settings_path()
+    path.parent.mkdir(parents=True)
+    path.write_text("[cloud]\nmai_diarization = true\nregroup_max_gap_seconds = 8.0\n")
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body))
+        return HTTPResponse(200, (FIXTURES / "alternating-lines.json").read_bytes())
+    result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=20), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert calls[0]["provider"]["options"] == {"azure": {}}
+    snapshot = store.job_status(submitted.job_id)
+    assert snapshot.submission.request == legacy
+    effective = snapshot.attempts[0].request
+    assert effective["cloud_text"] == {**DEFAULTS, "mai_diarization": False}
+    assert effective["cloud_text_frozen"] and effective["cloud_text_legacy"]
+    directory = Path(request.bundle_dir)
+    retained = next(r for r in records(directory) if r.kind == "cloud-request")
+    assert retained.data["cloud_text_legacy"] is True
+    assert retained.data["timing"]["provider_options"] == {"azure": {}}
+    assert run(submitted.job_id, store=store, policy=policy,
+               http_transport=lambda r: pytest.fail("resumed completed job dispatched")) == result
+    assert verify_bundle(directory) == ()
+
+
+def test_frozen_legacy_policy_is_explicit_and_never_reloads_default_diarization(context):
+    request, _, _ = context
+    legacy = replace(request, cloud_text_frozen=True).to_dict()
+    assert legacy["cloud_text"]["mai_diarization"] is False and legacy["cloud_text_legacy"] is True
+    assert ProvideRequest.from_dict(legacy).to_dict() == legacy
+    with pytest.raises(ValueError, match="cloud_text_legacy"):
+        replace(request, cloud_text_legacy=True, cloud_text=DEFAULTS)

@@ -9,7 +9,8 @@ MAI-Transcribe-2 requests `verbose_json`, segment and word granularities, and
 `provider.options.azure.diarization.enabled = true`. Diarization supplies
 chunk-local IDs for text assembly; it does not qualify native timing or establish
 speaker identities across uploads. `--no-mai-diarization` disables the default
-request, and `--mai-diarization` enables it. An explicit `--diarize` requires the
+request by omitting the diarization key, retaining `provider.options.azure: {}`.
+`--mai-diarization` enables it. An explicit `--diarize` requires the
 speaker request and exposes labels containing both chunk and speaker IDs.
 Without `--diarize`, labels are absent from projected utterances.
 Direct OpenAI speaker labels follow the same explicit chunk-scoping rule.
@@ -27,7 +28,10 @@ regroup_max_fragment_seconds = 0.8
 `ProvideRequest.cloud_text` accepts these same keys. Effective values are frozen
 with each submission and participate in everyday request reuse. Changing the
 assembly settings requires a separate job. `ai-transcribe settings --json`
-reports `cloud_text` independently of retry policy.
+reports `cloud_text` independently of retry policy. A frozen submission without
+a `cloud_text` table disables automatic MAI diarization. Its executed request and
+cloud-request evidence carry `cloud_text_legacy: true`; its original submission
+and digest remain intact.
 
 ## Alternating fragments
 
@@ -64,10 +68,12 @@ in the projection header and in each supplying unit.
 
 ## Word ownership and chunk boundaries
 
-Both structured cloud adapters require text agreement and full interval
-containment before attaching words. Flat words are consumed in segment text
-order only across disjoint segment intervals. Overlapping segments require
-explicit segment-owned words. Ambiguous ownership keeps segment timing and
+Both structured cloud adapters require text agreement before attaching words.
+Flat words are consumed in segment text order only across disjoint segment
+intervals, with each word midpoint inside its segment
+(`segment.start <= midpoint < segment.end`). Word endpoints can cross a segment
+boundary; their original intervals remain intact. Overlapping segments require
+explicit segment-owned words with full interval containment. Ambiguous ownership keeps segment timing and
 records the reason; it never guesses which speaker supplied a flat word.
 
 Chunk overlap ownership operates on the ordered projected utterance texts,
@@ -77,3 +83,8 @@ utterances. It does not regroup speakers, merge whole chunks, or inspect raw
 word timing. Synthetic fixtures `alternating-speakers.json` and
 `alternating-lines.json` exercise the same interleaved shapes with generic text.
 They provide offline regression coverage and do not qualify a production route.
+
+`whisper-boundary-jitter.json` is a synthetic Whisper verbose-JSON-shaped
+response with a word ending at 1.02 seconds against a segment ending at 1.00.
+It verifies text-ordered midpoint ownership without clipping word intervals or
+qualifying a production route.

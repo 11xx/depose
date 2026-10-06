@@ -31,7 +31,14 @@ class WordAssignmentError(ValueError):
 
 def assign_words(segments, words):
     """Consume flat words in text order only across disjoint segment intervals."""
-    if any(s.get("words") for s in segments):
+    explicit = any(s.get("words") for s in segments)
+
+    def belongs(word, segment):
+        if explicit:
+            return segment["start"] <= word["start"] <= word["end"] <= segment["end"]
+        return segment["start"] <= (word["start"] + word["end"]) / 2 < segment["end"]
+
+    if explicit:
         if not all(isinstance(s.get("words"), list) and s["words"] for s in segments):
             raise WordAssignmentError("incomplete-segment-words")
         groups = [s["words"] for s in segments]
@@ -44,13 +51,13 @@ def assign_words(segments, words):
             while position < len(words):
                 word = words[position]
                 next_key = key + text_key(word["word"])
-                if not target.startswith(next_key) or word["end"] > segment["end"]:
+                if not target.startswith(next_key):
                     break
                 owned.append(word)
                 position += 1
                 key = next_key
                 if key == target and (position == len(words) or
-                        text_key(words[position]["word"]) or words[position]["end"] > segment["end"]):
+                        text_key(words[position]["word"]) or not belongs(words[position], segment)):
                     break
             groups.append(owned)
         if position != len(words):
@@ -58,6 +65,6 @@ def assign_words(segments, words):
     for segment, owned in zip(segments, groups):
         if not owned or text_key(" ".join(w["word"] for w in owned)) != text_key(segment["text"]):
             raise WordAssignmentError("inconsistent-word-segment-text")
-        if any(w["start"] < segment["start"] or w["end"] > segment["end"] for w in owned):
+        if any(not belongs(w, segment) for w in owned):
             raise WordAssignmentError("inconsistent-word-segment-timing")
     return groups

@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import pytest
 
 from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
@@ -52,7 +55,7 @@ def test_provider_boundaries_survive_without_word_timing(adapter, segments):
 
 
 @pytest.mark.parametrize("adapter", ["openai", "qualified"])
-def test_disjoint_segments_consume_words_by_text_and_containment(adapter):
+def test_disjoint_segments_consume_words_by_text_and_midpoints(adapter):
     plan, _ = fixture()
     raw = overlap_response()
     raw["segments"][0]["end"] = .5
@@ -94,3 +97,46 @@ def test_explicit_segment_owned_words_preserve_overlapping_turns(adapter):
     native = (_native(raw, plan.chunks[0]) if adapter == "openai" else
               normalize(qualified(), raw, plan.chunks[0])[0])
     assert [[w["word"] for w in n["words"]] for n in native] == [["Red", "green."], ["Blue", "gold."]]
+
+
+@pytest.mark.parametrize("adapter", ["openai", "qualified"])
+def test_word_boundary_jitter_preserves_text_order_and_original_word_intervals(adapter):
+    plan, speech_map = fixture()
+    interval = plan.chunks[0]
+    raw = json.loads((Path(__file__).parent / "fixtures/cloud/whisper-boundary-jitter.json").read_bytes())
+    observed = {}
+    if adapter == "openai":
+        native = _native(raw, interval, observed)
+        assert observed["word_assignment"] == {"rule": "segment-text-order-and-midpoint/1", "reason": None}
+    else:
+        raw.update(model=OPENROUTER_MAI_2.model, provider="Azure")
+        native, timing = normalize(qualified(), raw, interval)
+        assert timing.status == "accepted" and timing.basis is TimingOrigin.CLOUD_WORD
+    assert [[w["word"] for w in n["words"]] for n in native] == [["Hello", "lake."], ["Next", "phrase."]]
+    assert native[0]["words"][1]["end"] == 1.02 and native[0]["end"] == 1.0
+    result = projection(plan, speech_map, [start(interval), *[
+        {"record": "segment", "chunk": {"id": interval.id}, "native": n} for n in native], end(interval)])
+    assert [w.text for u in result.utterances for w in u.words] == ["Hello", "lake.", "Next", "phrase."]
+    assert result.utterances[0].words[1].end == pytest.approx(6.02)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_word_text_order_and_time_ownership_are_independent_guards(explicit):
+    plan, _ = fixture()
+    raw = {"text": "First. Second.", "segments": [{"text": "First.", "start": 0, "end": 1},
+                                                   {"text": "Second.", "start": 1, "end": 2}],
+           "words": [{"word": "First.", "start": .9, "end": 1.02},
+                     {"word": "Second.", "start": 1.1, "end": 1.9}]}
+    if explicit:
+        for segment, word in zip(raw["segments"], raw["words"]):
+            segment["words"] = [word]
+    observed = {}
+    native = _native(raw, plan.chunks[0], observed)
+    assert bool(native[0]["words"]) is (not explicit)
+    if explicit:
+        assert observed["word_assignment"]["reason"] == "inconsistent-word-segment-timing"
+    else:
+        raw["words"][0].update(start=1.0, end=1.1)
+        native = _native(raw, plan.chunks[0], observed)
+        assert all(not n["words"] for n in native)
+        assert observed["word_assignment"]["reason"] == "inconsistent-word-segment-timing"

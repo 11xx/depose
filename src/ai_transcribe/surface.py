@@ -79,6 +79,7 @@ class ProvideRequest(Wire):
     cloud_retry_frozen: bool = False
     cloud_text: dict | None = None
     cloud_text_frozen: bool = False
+    cloud_text_legacy: bool = False
 
     def to_dict(self):
         from .cloud_retry import policy as retry_policy
@@ -86,6 +87,9 @@ class ProvideRequest(Wire):
         value = super().to_dict()
         value["cloud_text"] = text_policy(self.cloud_text, frozen=self.cloud_text_frozen)
         value["cloud_text_frozen"] = True
+        value["cloud_text_legacy"] = self.cloud_text_legacy or self.cloud_text_frozen and self.cloud_text is None
+        if not value["cloud_text_legacy"]:
+            del value["cloud_text_legacy"]
         value["cloud_retry"] = retry_policy(self.cloud_retry, frozen=self.cloud_retry_frozen)
         value["cloud_retry_frozen"] = True
         resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
@@ -118,6 +122,10 @@ class ProvideRequest(Wire):
         from .cloud_turns import policy as text_policy
         if type(self.cloud_text_frozen) is not bool:
             raise ValueError("cloud_text_frozen: expected boolean")
+        if type(self.cloud_text_legacy) is not bool:
+            raise ValueError("cloud_text_legacy: expected boolean")
+        if self.cloud_text_legacy and text_policy(self.cloud_text, frozen=self.cloud_text_frozen)["mai_diarization"]:
+            raise ValueError("cloud_text_legacy: automatic diarization must be disabled")
         if self.cloud_text is not None:
             text_policy(self.cloud_text, frozen=self.cloud_text_frozen)
         if type(self.cloud_retry_frozen) is not bool:
@@ -559,7 +567,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                             if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
                                         recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
                                         keywords=request.keywords, timing=request.timing, diarization=request.diarization,
-                                        cloud_text=request.cloud_text,
+                                        cloud_text=request.cloud_text, cloud_text_legacy=request.cloud_text_legacy,
                                         window_languages=window_languages, language_ref=language_pass)
                 if not execution_plan.plan.chunks:
                     from .engines import EngineResult
