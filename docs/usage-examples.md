@@ -36,6 +36,11 @@ ai-transcribe /path/to/recording.webm --backend openai --preset balanced --max-c
 ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2
 ```
 
+Local media and supplier info JSON, whether selected with `--info-json` or
+discovered as a sidecar, must be regular files at their final path, not symlinks.
+This binds content identity and retained provenance to the files opened for
+acquisition.
+
 `auto` follows [routing settings](../README.md#configuration), with local-first,
 fallback enabled and a $0.20 ceiling as built-in defaults. `--prefer local|cloud`
 and `--fallback` / `--no-fallback` override preference and cross-kind fallback
