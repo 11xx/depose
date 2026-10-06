@@ -179,6 +179,12 @@ def compress_bundle(directory: Path) -> None:
             fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
             manifest = EvidenceManifest.from_bytes(read_manifest(root))
             compress_closure(parent, root, manifest)
+            try:
+                os.unlink(directory.name + ".compression.json", dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            else:
+                os.fsync(parent)
         finally:
             os.close(root)
     finally:

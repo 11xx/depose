@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 import zstandard as zstd
@@ -80,6 +81,34 @@ def test_compression_interrupt_is_valid_and_retryable(tmp_path, monkeypatch):
     archive.compress_bundle(directory)
     assert verify_bundle(directory) == ()
     assert archive.read_bytes(directory / 'manifest.json') == manifest.to_bytes()
+
+
+@pytest.mark.parametrize("failure", ["before", "after-member"])
+def test_successful_compression_retry_removes_deferral_diagnostic(tmp_path, monkeypatch, failure):
+    directory = tmp_path / "bundle"
+    report = tmp_path / "bundle.compression.json"
+    def interrupted(parent, root, manifest):
+        if failure == "after-member":
+            folder = os.open("records", disk._DIRECTORY_FLAGS, dir_fd=root)
+            try:
+                archive.compress_member(parent, folder, Path(manifest.records[0].path).name)
+            finally:
+                os.close(folder)
+        raise OSError("Example compression interruption")
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "compress_closure", interrupted)
+        manifest = bundle(directory)
+        diagnostic = report.read_bytes()
+        assert verify_bundle(directory) == ()
+        with pytest.raises(OSError, match="Example compression interruption"):
+            archive.compress_bundle(directory)
+        assert report.read_bytes() == diagnostic
+    archive.compress_bundle(directory)
+    assert not report.exists()
+    assert verify_bundle(directory) == ()
+    assert archive.read_bytes(directory / "manifest.json") == manifest.to_bytes()
+    archive.compress_bundle(directory)
+    assert not report.exists()
 
 
 def test_incompressible_media_and_useful_tracks(tmp_path):

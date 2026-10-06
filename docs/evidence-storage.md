@@ -26,9 +26,11 @@ valid mixture of literal and compressed members; compression can be retried.
 Compression errors after publication leave verified jobs successful. A warning
 records the failure, and a writable parent receives `<bundle-name>.compression.json`
 beside the bundle. The diagnostic identifies the logical manifest and describes
-that compression attempt; it is outside bundle closure. Invalid logical bytes
-still fail verification. Manifest reads accept at most 64 MiB of logical bytes,
-including frames whose decompressed length is omitted from their header.
+that compression attempt; it is outside bundle closure. A successful
+`compress_bundle` retry removes the diagnostic after verifying the compressed
+closure. Invalid logical bytes still fail verification. Manifest reads accept at
+most 64 MiB of logical bytes, including frames whose decompressed length is
+omitted from their header.
 
 Browse either representation without inference or credentials:
 
