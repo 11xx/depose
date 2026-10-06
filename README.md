@@ -141,7 +141,9 @@ Outputs live under
 with `~/.local/share` as the XDG default. V1 directories remain under
 `$XDG_DATA_HOME/ai-transcribe/<domain>/` and are left untouched.
 An explicit `--output-dir` selects the root beneath which domain directories live.
-The command prints `transcript.md` and the task cost. Extra routes share one
+The command prints `transcript.md`, routes tried, retries and waits, final
+transcription routes and task cost. Reported costs retain their available
+precision; missing cost reports are identified explicitly. Extra routes share one
 segmentation and base chunk plan; their
 readings appear in per-route files and `transcript.diff.md`. Repeated identical
 requests reuse a job. `--force` creates a separate job and keeps prior evidence

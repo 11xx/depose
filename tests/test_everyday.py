@@ -464,3 +464,78 @@ def test_source_lookup_never_reads_uncontained_record_artifacts(tmp_path, monkey
     with pytest.raises(ProviderFailure) as failure:
         everyday._artifact_bytes(tmp_path, manifest, manifest.records[0].path)
     assert failure.value.problem.code is ErrorCode.BUNDLE_INVALID
+
+
+def test_everyday_reports_retries_fallback_exact_cost_and_reuse(context, tmp_path, monkeypatch, capsys):
+    from ai_transcribe import catalog
+    request, policy, store = context
+    models = ("microsoft/mai-transcribe-2", "mistralai/voxtral-mini-transcribe")
+    rows = tuple(next(row for row in catalog.cloud_candidates() if row.model == model) for model in models)
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
+        "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", lambda _: None)
+    calls = []
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        if model == models[0]:
+            return HTTPResponse(429, b'{"error":"unavailable"}', headers={"Retry-After": "2"})
+        return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.000123456789}}')
+    def execute(args):
+        return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    monkeypatch.setattr(cli, "run_everyday", execute)
+    argv = [request.source, "--output-dir", str(tmp_path / "output"), "--prefer", "cloud", "--no-fallback"]
+    assert cli.main(argv) == 0
+    path, stderr = transcript(capsys)
+    assert calls == [models[0]] * 3 + [models[1]]
+    assert f"Routes tried: openrouter:{models[0]} -> openrouter:{models[1]}" in stderr
+    assert f"Final routes: openrouter:{models[1]}" in stderr
+    assert "Cloud retries: 2; recorded waits: 4s" in stderr and "2s (retry-after)" in stderr
+    assert "Task cost: $0.000123456789" in stderr and "3 failed requests unbilled by policy" in stderr
+    usage = json.loads((path.parent / "usage.json").read_bytes())
+    report = usage["route_report"]
+    assert report["routes_tried"] == [f"openrouter:{model}" for model in models]
+    assert report["final_routes"] == [f"openrouter:{models[1]}"]
+    assert report["retry_count"] == 2 and report["wait_seconds"] == 4
+    assert report["actual_cost_usd"] == usage["total_cost"] == .000123456789
+    assert len(report["waits"]) == 2 and report["waits"][0]["chunk"] == "chunk-1"
+    _, bundle = current(path.parent)
+    assert verify_bundle(bundle) == ()
+    assert cli.main(argv) == 0
+    _, stderr = transcript(capsys)
+    assert len(calls) == 4
+    assert "Recorded job cost: $0.000123456789" in stderr and "Task cost: $0 (reused job)" in stderr
+    assert "Cloud retries: 2; recorded waits: 4s" in stderr
+
+
+def test_everyday_reports_unknown_cost_without_presenting_estimate_as_reported(context, tmp_path, monkeypatch, capsys):
+    request, policy, store = context
+    def execute(args):
+        return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=1),
+                            http_transport=lambda _: HTTPResponse(200, b'{"text":"Example"}'))
+    monkeypatch.setattr(cli, "run_everyday", execute)
+    assert cli.main([request.source, "--output-dir", str(tmp_path / "output"), "--model", "openai:gpt-transcribe"]) == 0
+    path, stderr = transcript(capsys)
+    assert "reported cost unavailable" in stderr
+    report = json.loads((path.parent / "usage.json").read_bytes())["route_report"]
+    assert report["actual_cost_usd"] is None and report["retry_count"] == 0
+    assert report["routes_tried"] == report["final_routes"] == ["openai:gpt-transcribe"]
+
+
+
+def test_everyday_reports_known_subtotal_when_a_chunk_cost_is_missing(context, tmp_path, monkeypatch, capsys):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.000123456789}}' if len(calls) == 1 else b'{"text":"Example"}')
+    def execute(args):
+        return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
+    monkeypatch.setattr(cli, "run_everyday", execute)
+    assert cli.main([request.source, "--output-dir", str(tmp_path / "output"), "--model", "openai:gpt-transcribe"]) == 0
+    path, stderr = transcript(capsys)
+    assert len(calls) == 2
+    assert "Reported cost subtotal: $0.000123456789 (incomplete)" in stderr
+    assert "reported cost unavailable" in stderr
+    report = json.loads((path.parent / "usage.json").read_bytes())["route_report"]
+    assert report["reported_cost_subtotal_usd"] == .000123456789 and report["actual_cost_usd"] is None

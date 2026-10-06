@@ -81,3 +81,30 @@ happened after losing a response. Usage reports and the provider's activity
 ledger remain the billing evidence. A duration estimate cannot enforce an
 absolute provider-side spend cap when a provider violates its failed-request
 billing policy.
+
+## Job fallback and everyday reporting
+
+Cloud fallback selects a route for the job before any chunk completes. Each
+unavailable route exhausts eligible retries, then execution advances through
+the resolved preset/backend order within the shared cost ceiling. Local routes
+follow cloud routes only when `routing.fallback` allows that crossing. An
+explicit model stays on its selected route; disabling local fallback still
+allows other cloud candidates in a preset. Eligibility and runtime price
+checks both govern dispatch.
+
+A completed chunk commits the job to that transcription route. Subsequent
+chunks still receive safe retries, but exhausted failures preserve a partial
+transcript and stop. This prevents successful, billed chunks from being sent
+again and keeps every transcript pass attributable to one route. Separate
+`--also` passes retain their own route and projection. Supporting continuation
+with mixed cloud routes requires a projection and pass contract that carries
+route identity per chunk.
+
+The everyday CLI prints routes tried, final transcription routes, retry count,
+and each scheduled wait with its chunk, attempt, duration and reason. Cost
+output preserves every reported decimal digit represented by the response
+parser; unknown actual cost stays explicitly unavailable alongside its estimate.
+Known reported subtotals are shown as incomplete when another request has no
+cost report. Policy-based zero charges for failed requests are labelled separately. Reusing
+a job prints its recorded route/wait history and job cost with zero cost for the
+current invocation. `usage.json` contains the same `route_report` object.

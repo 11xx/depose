@@ -9,6 +9,7 @@ import stat
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 from urllib.parse import urlparse
@@ -180,6 +181,43 @@ def _names(passes):
     return names
 
 
+def _route_report(records):
+    inferences = sorted((r for r in records if r.kind == "inference"),
+                        key=lambda r: r.data.get("started_at", 0))
+    plans = [p["route"] for r in records if r.kind == "route-plan" for p in r.data["routes"]]
+    tried, requests = [], []
+    for inference in inferences:
+        data = inference.data
+        matches = [r for r in plans if r["engine"] == data.get("engine") and r["model"] == data.get("model")
+                   and (r["backend"] != "local" or r["profile"] == inference.options.get("requested_device"))]
+        route = matches[0]["id"] if matches else f"{data.get('engine')}:{data.get('model')}"
+        if route not in tried:
+            tried.append(route)
+        requests.extend({**r, "route": route} for r in data.get("requests", ()))
+    outcome = next((r for r in records if r.kind == "provider-outcome"), None)
+    for fallback in outcome.fallbacks if outcome else ():
+        if fallback.from_route not in tried:
+            position = tried.index(fallback.to_route) if fallback.to_route in tried else len(tried)
+            tried.insert(position, fallback.from_route)
+        if fallback.to_route not in tried:
+            tried.append(fallback.to_route)
+    final = list(dict.fromkeys(p["route"] for r in records if r.kind == "transcription-passes"
+        for p in r.data["passes"] if p["kind"] == "transcribe" and p["projection_id"] and p["route"]))
+    waits = [{"route": r["route"], "chunk": r["interval"]["id"], "attempt": r["attempt_number"],
+              "seconds": r["wait_seconds"], "reason": r["wait_reason"]}
+             for r in requests if r.get("retry_scheduled")]
+    reported = [r["provider_reported_cost_usd"] for r in requests if r.get("provider_reported_cost_usd") is not None]
+    cost_basis = "provider-reported" if any(r.data.get("route_kind") == "cloud" for r in inferences) else "local"
+    if requests and all(r.get("billing") == "documented-unbilled" for r in requests):
+        cost_basis = "unbilled-error policy"
+    return {"routes_tried": tried, "final_routes": final, "cost_basis": cost_basis,
+            "retry_count": sum(r.get("retried", False) for r in requests),
+            "wait_seconds": sum(w["seconds"] for w in waits), "waits": waits,
+            "unbilled_error_count": sum(r.get("billing") == "documented-unbilled" for r in requests),
+            "actual_cost_usd": outcome.data.get("actual_cost_usd") if outcome else None,
+            "reported_cost_subtotal_usd": float(sum(Decimal(str(c)) for c in reported)) if reported else None}
+
+
 def render(bundle, directory):
     manifest, records = _records(bundle)
     inventory = next((r for r in records if r.kind == "transcription-passes"), None)
@@ -236,6 +274,7 @@ def render(bundle, directory):
              "total_cost": outcome.data.get("actual_cost_usd"), "job_id": str(manifest.job_id), "bundle_id": str(manifest.id),
              "estimated_cost_usd": outcome.data.get("estimated_cost_usd"),
              "actual_cost_usd": outcome.data.get("actual_cost_usd"),
+             "route_report": _route_report(records),
              "references": [{"path": f"records/{outcome.id}.json"}],
              "passes": [{"route": p["route"], "projection_id": p["projection_id"], "inference": p["inference"],
                          "status": p["status"]} for p in passes]}
@@ -269,14 +308,31 @@ def render(bundle, directory):
 
 
 def _cost(records, *, reused):
+    report = _route_report(records)
+    print("Routes tried: " + (" -> ".join(report["routes_tried"]) or "none"), file=sys.stderr)
+    print("Final routes: " + (", ".join(report["final_routes"]) or "none"), file=sys.stderr)
+    print(f"Cloud retries: {report['retry_count']}; recorded waits: {report['wait_seconds']:g}s", file=sys.stderr)
+    for wait in report["waits"]:
+        print(f"  {wait['route']} / {wait['chunk']} / attempt {wait['attempt']}: "
+              f"{wait['seconds']:g}s ({wait['reason']})", file=sys.stderr)
+    if report["actual_cost_usd"] is None and report["reported_cost_subtotal_usd"] is not None:
+        print(f"Reported cost subtotal: ${report['reported_cost_subtotal_usd']} (incomplete)", file=sys.stderr)
     if reused:
         amount, detail = "$0", "reused job"
+        actual = report["actual_cost_usd"]
+        print(f"Recorded job cost: ${actual}" if actual is not None else "Recorded job cost: unavailable", file=sys.stderr)
     else:
         outcome = next((r for r in records if r.kind == "provider-outcome"), None)
-        actual = outcome.data.get("actual_cost_usd") if outcome else None
+        actual = report["actual_cost_usd"]
         estimate = outcome.data.get("estimated_cost_usd") if outcome else None
-        amount = f"${actual:.6f}" if actual is not None else f"${estimate:.6f}" if estimate is not None else "unavailable"
-        detail = "provider-reported" if actual is not None else "estimated"
+        if actual is not None:
+            rounded = f"{actual:.6f}"
+            amount = "$" + (rounded if float(rounded) == actual else str(actual))
+        else:
+            amount = f"${estimate:.6f}" if estimate is not None else "unavailable"
+        detail = report["cost_basis"] if actual is not None else "estimated; reported cost unavailable"
+        if report["unbilled_error_count"]:
+            detail += f"; {report['unbilled_error_count']} failed requests unbilled by policy"
     print(f"Task cost: {amount} ({detail})", file=sys.stderr)
 
 
