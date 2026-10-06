@@ -181,6 +181,55 @@ so failed and retried requests count toward the worst-case estimated spend.
 Provider activity and usage reports establish actual billing; prices or charges
 above the estimates can still exceed an estimate-based ceiling.
 
+## OpenRouter generation metadata
+
+The [generation reference](https://openrouter.ai/docs/api/api-reference/generations/get-request-&-usage-metadata-for-a-generation)
+documents authenticated `GET /api/v1/generation?id=...`. The ID must match
+`^gen-[0-9A-Za-z-]+$` and contain at most 128 characters. Its OpenAPI response
+schema includes `stt` in `data.api_type`, so transcription is represented in
+the metadata contract. The response fields include:
+
+| Field | Meaning |
+| --- | --- |
+| `data.model` | Model used for the generation |
+| `data.provider_name` | Served provider name; nullable |
+| `data.total_cost` | Total generation cost in USD |
+| `data.upstream_inference_cost` | Upstream provider charge; nullable, distinct from total cost |
+| `data.finish_reason`, `data.native_finish_reason` | Generation and provider finish reasons; nullable |
+| `data.cancelled` | Cancellation indicator; nullable |
+| `data.provider_responses` | Upstream attempts, including fallbacks; nullable |
+| `data.provider_responses[].status` | Upstream HTTP status; nullable |
+
+There is no top-level generation `status` field in this schema. An upstream
+status describes a provider attempt, not the lookup's HTTP status or the
+client's transcription outcome. The reference documents lookup errors,
+including 404 and 429; these do not establish a transcription charge.
+
+The [API overview](https://openrouter.ai/docs/api_reference/overview#querying-cost-and-stats)
+describes querying statistics after request completion, without a publication
+delay, readiness signal, or availability SLA. The
+[logs guide](https://openrouter.ai/docs/guides/features/logs)
+describes metadata access for completed generations and upstream attempts;
+its upstream-request view excludes failures before upstream dispatch. Neither
+guide describes lookup results for a failed transcription carrying
+`X-Generation-ID`, including HTTP 429, or defines missing-record
+semantics for such failures. Failed transcription record availability
+therefore requires confirmation before automatic reconciliation can rely on
+that coverage. Schema support for STT and upstream attempt statuses alone
+does not establish failed transcription lookup behavior.
+
+The [transcription tutorial](https://openrouter.ai/blog/tutorials/transcription-on-openrouter/)
+states that failed transcription is unbilled under Zero Completion Insurance.
+The [insurance reference](https://openrouter.ai/docs/guides/features/zero-completion-insurance)
+describes token-usage protection for error finish reasons or zero completion
+tokens with a blank finish reason, while auxiliary services can still incur
+charges. These statements describe billing policy, not the existence or
+publication time of a failed transcription's generation record. A missing
+record, null provider, error status, or policy statement supplies neither
+per-request zero-cost evidence nor served identity. Retained failed-request
+reservations remain unconfirmed until billing evidence establishes their cost;
+structured timing requires observed served identity and valid timing.
+
 ## Job fallback and everyday reporting
 
 Cloud fallback selects a route for the job before any chunk completes. Each
