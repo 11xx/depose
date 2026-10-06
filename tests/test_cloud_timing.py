@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe import catalog
 from ai_transcribe.catalog.presets import OPENROUTER_MAI_2, StructuredTimingQualification
 from ai_transcribe.cloud import HTTPResponse
@@ -21,7 +22,7 @@ FIXTURES = Path(__file__).parent / 'fixtures/cloud'
 
 
 def response(name):
-    return json.loads((FIXTURES / f'{name}.json').read_bytes())
+    return json.loads(read_bytes(FIXTURES / f'{name}.json'))
 
 
 def qualified(granularities=('segment', 'word')):
@@ -29,7 +30,7 @@ def qualified(granularities=('segment', 'word')):
     qualification = StructuredTimingQualification(
         OPENROUTER_MAI_2.model, 'azure', 'verbose_json', granularities,
         OPENROUTER_MAI_2.model, 'Azure', '2026-10-05', f'tests/fixtures/cloud/{name}.json',
-        str(Sha256.of((FIXTURES / f'{name}.json').read_bytes())))
+        str(Sha256.of(read_bytes(FIXTURES / f'{name}.json'))))
     return replace(OPENROUTER_MAI_2, structured_timing=qualification)
 
 
@@ -56,7 +57,7 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     request = replace(request, engine='openrouter', model=candidate.model, timing=grains[-1])
     tools = FakeTools(duration=1)
     tools.decode_offset = 4
-    body = (FIXTURES / f'{name}.json').read_bytes()
+    body = read_bytes(FIXTURES / f'{name}.json')
     calls = []
     class Transport:
         def __call__(self, payload):
@@ -82,13 +83,13 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     assert timing.reported_provider == response(name)['provider']
     assert timing.requested_model == timing.reported_model == candidate.model
     assert timing.qualification['fixture_sha256'] == candidate.structured_timing.fixture_sha256
-    assert (directory / record['response']['path']).read_bytes() == body
+    assert read_bytes(directory / record['response']['path']) == body
     data = summary(directory)
     origins = [origin.value]
     if origin is TimingOrigin.CLOUD_WORD:
         origins.append(TimingOrigin.CLOUD_WORD_DERIVED.value)
     assert data['projection']['timing_origins'] == sorted(origins)
-    rows = [json.loads(line) for line in (directory / data['projection']['file']).read_bytes().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(directory / data['projection']['file']).splitlines()]
     utterance = next(row for row in rows if row['kind'] == 'utterance')
     assert utterance['text'] == 'Hello lake.'
     assert utterance['start'] == (4 if origin is TimingOrigin.CHUNK_ONLY else 4.1)
@@ -204,7 +205,7 @@ def test_aggregator_timestamp_flag_and_unqualified_fields_are_never_timing(conte
     calls=[]
     def transport(payload):
         calls.append(json.loads(payload.body))
-        return HTTPResponse(200, (FIXTURES/'word-timing.json').read_bytes())
+        return HTTPResponse(200, read_bytes(FIXTURES/'word-timing.json'))
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED
     assert calls[0]['response_format'] == 'verbose_json'
@@ -237,7 +238,7 @@ def test_429_is_retained_typed_unavailability_after_bounded_retries(context, mon
     candidate = install_qualification(monkeypatch)
     request=replace(request, engine='openrouter', model=candidate.model, timing='word')
     calls=[]
-    body=(FIXTURES/'rate-limited.json').read_bytes()
+    body=read_bytes(FIXTURES/'rate-limited.json')
     def transport(payload):
         calls.append(payload)
         return HTTPResponse(429, body)
@@ -247,7 +248,7 @@ def test_429_is_retained_typed_unavailability_after_bounded_retries(context, mon
     record=next(row for row in records(directory) if row.kind == 'cloud-request')
     timing=TimingObservation.from_dict(record.data['timing'])
     assert timing.status == 'unavailable' and timing.reason == 'http-429'
-    assert (directory/record.data['response']['path']).read_bytes() == body
+    assert read_bytes(directory/record.data['response']['path']) == body
     assert verify_bundle(directory) == ()
 
 

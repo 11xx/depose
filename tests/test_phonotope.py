@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import Classification, CoverageState, ErrorCode, Processing, ResultKind, Selection, SpeechMap
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.convert import convert, verify_conversion
@@ -25,7 +26,7 @@ from phonotope_fixture import bundle, CPU_IDENTITY
 
 def executable(tmp_path, paths, mode):
     binary = tmp_path / "phonotope-example"
-    body = Path(__file__).with_name("phonotope_fixture.py").read_text()
+    body = read_bytes(Path(__file__).with_name("phonotope_fixture.py")).decode("utf-8")
     binary.write_text(f"#!{sys.executable}\n" + body + f"\nmain({mode!r})\n")
     binary.chmod(0o755)
     return register_executable("phonotope", binary, paths=paths)
@@ -95,9 +96,9 @@ def test_native_frame_view_rejects_changed_track_bytes(audio, tmp_path):
     directory = tmp_path / "synthetic"
     bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
                        "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, "music")
-    evidence = json.loads((directory / "evidence.json").read_bytes())
+    evidence = json.loads(read_bytes(directory / "evidence.json"))
     path = directory / "aed.track"
-    body = bytearray(path.read_bytes())
+    body = bytearray(read_bytes(path))
     import struct
     struct.pack_into("<f", body, 24, .1)
     path.write_bytes(body)
@@ -132,7 +133,7 @@ def test_live_contract_and_shared_detection(context, tmp_path, mode):
     retained = speech_map.options["bundle"]
     assert set(retained["files"]) == {"energy.track", "evidence.json", "partition.json"} | ({"aed.track"} if mode != "energy" else set())
     for source, ref in retained["files"].items():
-        artifact = next(a for a in json.loads((directory / "manifest.json").read_bytes())["files"] if a["path"] == ref["path"])
+        artifact = next(a for a in json.loads(read_bytes(directory / "manifest.json"))["files"] if a["path"] == ref["path"])
         assert artifact["sha256"] in artifact["path"]
     passes = [r for r in records(directory) if r.kind == "evidence-pass" and r.data["kind"] == "classify-regions"]
     assert len(passes) == 1 and passes[0].data["status"]["processing"] == "succeeded"
@@ -168,7 +169,7 @@ def test_gate_retains_unknown_and_records_nonvocal_coverage(context, tmp_path, m
     chunks = []
 
     def worker(path, *args, **kwargs):
-        chunks.extend(json.loads(path.read_text())["chunks"])
+        chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
     result = provide(replace(request, region_mode="gate", requires_regions=True), store=store, policy=policy,
@@ -201,7 +202,7 @@ def test_optional_cpu_identity_is_retained_with_classification_evidence(context,
     expected = CPU_IDENTITY if mode == "cpu-identity" else None
     assert speech_map.options["passes"][1]["options"]["values"]["cpu_identity"] == expected
     retained = speech_map.options["bundle"]["files"]["evidence.json"]
-    raw = json.loads((directory / retained["path"]).read_text())
+    raw = json.loads(read_bytes(directory / retained["path"]).decode("utf-8"))
     assert raw["passes"][1]["options"]["values"]["cpu_identity"] == expected
     entry = next(r for r in records(directory) if r.kind == "evidence-pass" and r.data["kind"] == "classify-regions")
     assert {"path": f"records/{speech_map.id}.json"} in entry.data["references"]
@@ -223,7 +224,7 @@ def test_published_aed_failures_retain_outcomes_and_never_gate(context, tmp_path
     chunks = []
 
     def worker(path, *args, **kwargs):
-        chunks.extend(json.loads(path.read_text())["chunks"])
+        chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
     result = provide(replace(request, region_mode="gate", requires_regions=required), store=store, policy=policy,
@@ -310,7 +311,7 @@ def test_unsupported_contract_is_unavailable_with_recovery(context, tmp_path, mo
 
     def worker(path, *args, **kwargs):
         assert not required, "ASR with incompatible required region provider"
-        chunks.extend(json.loads(path.read_text())["chunks"])
+        chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
     result = provide(replace(request, region_mode=region_mode, requires_regions=required, fallback=False),
@@ -338,7 +339,7 @@ def test_execution_failure_falls_back_or_refuses_required_regions(context, tmp_p
 
     def worker(path, *args, **kwargs):
         assert not required, "ASR without required regions"
-        chunks.extend(json.loads(path.read_text())["chunks"])
+        chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
     result = provide(replace(request, region_mode=region_mode, requires_regions=required, fallback=False),
@@ -386,7 +387,7 @@ def test_timeout_kills_process_and_preserves_typed_cause(context, tmp_path, monk
     assert timeouts == [120 + 120 * 100 / 3600] * (1 if operation == "detect" else 2)
     problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_FAILED)
     assert f"phonotope {operation} timed out" in problem.message
-    pid = int(Path(pinned.identity["path"]).with_suffix(".pid").read_text())
+    pid = int(read_bytes(Path(pinned.identity["path"]).with_suffix(".pid")).decode("utf-8"))
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
     assert verify_bundle(Path(request.bundle_dir)) == ()
@@ -437,7 +438,7 @@ def test_conflicts_retain_typed_observations_and_review_text_and_empty_coverage(
     assert all(coverage[r["coverage_id"]]["state"] == "transcribed-empty" for r in empty_reviews)
     output = tmp_path / "conflicts.md"
     convert(directory, format="md", output=output)
-    assert "review: region conflict" in output.read_text()
+    assert "review: region conflict" in read_bytes(output).decode("utf-8")
     assert verify_conversion(directory, output) == () and verify_bundle(directory) == ()
 
 
@@ -452,7 +453,7 @@ def test_reference_clock_with_negative_origin_survives_detection(context, tmp_pa
     assert result.status.processing is Processing.SUCCEEDED
     directory = Path(request.bundle_dir)
     region_bundle = detection(directory).options["bundle"]
-    evidence = json.loads((directory / region_bundle["files"]["evidence.json"]["path"]).read_bytes())
+    evidence = json.loads(read_bytes(directory / region_bundle["files"]["evidence.json"]["path"]))
     assert evidence["input"]["clock"] == {"offset": -3.25, "rate": 1 / 16000}
     assert verify_bundle(directory) == ()
 
@@ -476,7 +477,7 @@ def test_region_projections_lyrics_and_empty_vocal_reviews(context, tmp_path, mo
         output = tmp_path / ("transcript." + format)
         descriptor = convert(directory, format=format, output=output)
         assert descriptor.converter.version == "7"
-        assert ("lyrics" in output.read_text()) == (mode == "singing")
+        assert ("lyrics" in read_bytes(output).decode("utf-8")) == (mode == "singing")
         assert verify_conversion(directory, output) == ()
     assert verify_bundle(directory) == ()
 
@@ -500,7 +501,7 @@ def test_observe_empty_vocal_review_and_conversion_have_coverage_subject(context
     assert review["reason"].startswith("empty-output-in-vocal-region")
     output = tmp_path / "empty.md"
     convert(directory, format="md", output=output)
-    assert "review: empty output in vocal region" in output.read_text()
+    assert "review: empty output in vocal region" in read_bytes(output).decode("utf-8")
     assert verify_conversion(directory, output) == () and verify_bundle(directory) == ()
 
 
@@ -548,7 +549,7 @@ def test_retained_prerelease_document_is_refused_as_contract_mismatch(audio, tmp
     directory = tmp_path / "historical"
     bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
                        "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, mode)
-    body = (directory / "evidence.json").read_bytes()
+    body = read_bytes(directory / "evidence.json")
     retain_evidence_document(writer, body)
     problems = verify_bundle(writer.directory)
     assert len(problems) == 1
@@ -641,7 +642,7 @@ def test_metadata_limit_makes_regions_unavailable_without_retry(context, tmp_pat
 
     def worker(path, *args, **kwargs):
         assert not required, "ASR with required unavailable regions"
-        chunks.extend(json.loads(path.read_text())["chunks"])
+        chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
     result = provide(replace(request, region_mode=mode, requires_regions=required, fallback=False),
@@ -674,7 +675,7 @@ def test_corrupt_embedded_assets_require_intact_registration_without_retry(conte
 
     def worker(path, *args, **kwargs):
         assert not required, "ASR after required provider asset failure"
-        chunks.extend(json.loads(path.read_text())["chunks"])
+        chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
     result = provide(replace(request, region_mode="gate", requires_regions=required, fallback=False),
@@ -706,7 +707,7 @@ def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_p
     assert result.status.processing is Processing.SUCCEEDED, result.problems
     contracts = {}
     assert verify_bundle(directory, phonotope_contracts=contracts) == ()
-    evidence_paths = {a["path"] for a in json.loads((directory / "manifest.json").read_bytes())["files"]
+    evidence_paths = {a["path"] for a in json.loads(read_bytes(directory / "manifest.json"))["files"]
                       if a["role"] == "phonotope-evidence"}
     assert contracts == {path: "historical" for path in evidence_paths}
     inspected = job_result(result.job_id, store=store)
@@ -729,7 +730,7 @@ def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_p
     gate = RegionSegmenter(source, RegionPolicy(mode="gate"), {}).segment(reference)
     assert any(r.selection is Selection.NOT_SELECTED for r in gate.regions)
     evidence_path = next(path for path, state in contracts.items() if state == "historical")
-    (directory / evidence_path).write_bytes((directory / evidence_path).read_bytes() + b" ")
+    (directory / evidence_path).write_bytes(read_bytes(directory / evidence_path) + b" ")
     assert verify_bundle(directory)
     assert job_result(result.job_id, store=store).status.reference_integrity is ReferenceIntegrity.CORRUPT
 
@@ -746,7 +747,7 @@ def test_historical_bundle_verifies_identity_and_member_binding(audio, tmp_path,
     segmented = segment_audio(reference, writer, segmenter=MapSegmenter(speech_map))
     writer.finish()
     path = writer.directory / segmented.record.path
-    record = json.loads(path.read_bytes())
+    record = json.loads(read_bytes(path))
     if damage == "identity":
         record["data"]["samples"] += 1
     elif damage == "reference":
@@ -755,13 +756,13 @@ def test_historical_bundle_verifies_identity_and_member_binding(audio, tmp_path,
         record["options"]["bundle"]["files"]["evidence.json"] = record["options"]["bundle"]["files"]["partition.json"]
     else:
         prepared = writer.directory / reference.record.path
-        data = json.loads(prepared.read_bytes())
+        data = json.loads(read_bytes(prepared))
         data["data"]["clock"]["offset"] += 1
         path, record = prepared, data
     body = json.dumps(record).encode()
     path.write_bytes(body)
     manifest_path = writer.directory / "manifest.json"
-    manifest = json.loads(manifest_path.read_bytes())
+    manifest = json.loads(read_bytes(manifest_path))
     artifact = next(a for a in manifest["records"] if a["path"] == str(path.relative_to(writer.directory)))
     artifact.update(sha256=str(Sha256.of(body)), bytes=len(body))
     manifest_path.write_text(json.dumps(manifest))
@@ -789,7 +790,7 @@ def test_device_consistency_is_checked_by_the_document_reader(audio, tmp_path, s
     directory = tmp_path / "devices"
     bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
                        "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, "music")
-    evidence = json.loads((directory / "evidence.json").read_bytes())
+    evidence = json.loads(read_bytes(directory / "evidence.json"))
     learned = evidence["passes"][1]
     learned["outcome"]["status"] = status
     learned["options"]["values"]["device"] = device
@@ -829,7 +830,7 @@ def test_earlier_prerelease_shapes_are_incompatible(audio, tmp_path, field):
     directory = tmp_path / "prerelease"
     historical_bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
         "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, mode="conflict")
-    evidence = json.loads((directory / "evidence.json").read_bytes())
+    evidence = json.loads(read_bytes(directory / "evidence.json"))
     values = evidence["passes"][1]["options"]["values"]
     if field == "disagreement-kind":
         assert evidence["disagreements"]
@@ -860,7 +861,7 @@ def test_retained_device_mismatch_reports_the_settled_error(audio, tmp_path, mod
     directory = tmp_path / "invalid-device"
     bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
         "sample_rate": 16000, "format": "s16le-mono", "clock": reference.clock.to_dict()}, mode)
-    body = (directory / "evidence.json").read_bytes()
+    body = read_bytes(directory / "evidence.json")
     with pytest.raises(ValueError, match="resolved device or CPU identity") as strict:
         _json(body, EVIDENCE)
     with pytest.raises(ValueError) as retained:

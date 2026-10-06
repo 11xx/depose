@@ -16,6 +16,7 @@ from uuid import uuid4
 from urllib.parse import urlparse
 
 from . import _durability as disk
+from . import _archive as archive
 from .auth import try_resolve_api_key
 from .convert import convert, descriptor_path
 from .cloud import route_suppliers
@@ -153,7 +154,7 @@ def _artifact_bytes(bundle, manifest, path):
         raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Consumer artifact path is not contained", field=path))
     parent = disk.open_directory(bundle / Path(path).parent)
     try:
-        body = disk.read_regular(parent, Path(path).name)
+        body = archive.read_regular(parent, Path(path).name, limit=artifact.bytes)
     finally:
         os.close(parent)
     if len(body) != artifact.bytes or Sha256.of(body) != artifact.sha256:
@@ -164,13 +165,13 @@ def _artifact_bytes(bundle, manifest, path):
 def _records(bundle):
     root = disk.open_directory(bundle)
     try:
-        body = disk.read_regular(root, "manifest.json")
+        body = archive.read_regular(root, "manifest.json")
         manifest = EvidenceManifest.from_bytes(body)
         problems = _verify(root, manifest, require_manifest=True)
         if problems:
             raise ProviderFailure(problems[0])
         records = [EvidenceRecord.from_bytes(_artifact_bytes(bundle, manifest, item.path)) for item in manifest.records]
-        if disk.read_regular(root, "manifest.json") != body:
+        if archive.read_regular(root, "manifest.json") != body:
             raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Bundle changed during export", field="manifest.json"))
         return manifest, records
     finally:
@@ -449,10 +450,10 @@ def _recorded_source_id(directory, source):
     bundle = _bundle_path(directory, entry)
     root = disk.open_directory(bundle)
     try:
-        body = disk.read_regular(root, "manifest.json")
+        body = archive.read_regular(root, "manifest.json")
         manifest = EvidenceManifest.from_bytes(body)
         records = [EvidenceRecord.from_bytes(_artifact_bytes(bundle, manifest, item.path)) for item in manifest.records]
-        if disk.read_regular(root, "manifest.json") != body:
+        if archive.read_regular(root, "manifest.json") != body:
             raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Bundle changed during source lookup", field="manifest.json"))
     finally:
         os.close(root)

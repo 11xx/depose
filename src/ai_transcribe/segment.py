@@ -12,7 +12,7 @@ from .domain import (ChunkPlan, Classification, EngineLimits, EvidenceRecord, Id
                      OpaqueId, PlanInterval, Processing, Producer, Reference,
                      Selection, Sha256, SpeechMap, SpeechRegion, Status)
 from .evidence import EvidenceWriter
-from .phonotope import _regular
+from ._archive import open_reader
 from .local.worker import DECODING, WorkerRequest
 from .prepare import PreparedAudio
 from .stage_tools import invalid, observe, record
@@ -216,7 +216,7 @@ def _plan_vocal_track(plan, writer):
     artifact = next((a for a in writer.manifest.records if a.path == path), None)
     if artifact is None or path != f"records/{plan.segmentation_id}.json":
         raise invalid("segmentation", "Plan vocal cells must reference its retained region map")
-    with _regular(writer.directory / path) as handle:
+    with open_reader(writer.directory / path) as handle:
         body = handle.read()
     if len(body) != artifact.bytes or Sha256.of(body) != artifact.sha256:
         raise invalid("segmentation", "Retained region map differs from its digest")

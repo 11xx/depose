@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from . import _durability as disk
+from . import _archive as archive
 from .cloud import HTTPTransport
 from .cloud_generation import PRODUCER, _cost, cost_report, reconcile
 from .domain import (EvidenceManifest, EvidenceRecord, IdKind, OpaqueId, Processing, ProviderEnvelope,
@@ -19,7 +20,7 @@ from .stage_tools import invalid, published, record
 def _manifest_bytes(directory):
     root = disk.open_directory(directory)
     try:
-        return disk.read_regular(root, "manifest.json")
+        return archive.read_regular(root, "manifest.json")
     finally:
         os.close(root)
 

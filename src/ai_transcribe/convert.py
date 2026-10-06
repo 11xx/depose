@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import _durability as disk
+from . import _archive as archive
 from .domain import (Artifact, Coverage, CoverageState, ErrorCode, EvidenceManifest, IdKind, OpaqueId,
     EvidenceRecord, Problem, ProviderFailure, Recovery, ReviewFlag, SchemaError, Sha256, TranscriptHeader,
     TimingOrigin, Utterance, Wire, json_bytes)
@@ -104,7 +105,7 @@ def _load(directory, projection):
     try:
         root = disk.open_directory(Path(directory))
         try:
-            manifest_bytes = disk.read_regular(root, "manifest.json")
+            manifest_bytes = archive.read_regular(root, "manifest.json")
             manifest = EvidenceManifest.from_bytes(manifest_bytes)
             projections = {}
             problems = _verify(root, manifest, require_manifest=True, projections=projections)
@@ -113,7 +114,7 @@ def _load(directory, projection):
             if projection is None:
                 folder = os.open("records", disk._DIRECTORY_FLAGS, dir_fd=root)
                 try:
-                    records = [EvidenceRecord.from_bytes(disk.read_regular(folder, Path(a.path).name)) for a in manifest.records]
+                    records = [EvidenceRecord.from_bytes(archive.read_regular(folder, Path(a.path).name)) for a in manifest.records]
                 finally:
                     os.close(folder)
                 contribution = next((r for r in reversed(records) if r.kind == "contribution"), None)
@@ -133,12 +134,12 @@ def _load(directory, projection):
                 raise _request_error("projection", "Selected projection is absent from the verified bundle")
             folder = os.open("projections", disk._DIRECTORY_FLAGS, dir_fd=root)
             try:
-                body = disk.read_regular(folder, Path(artifact.path).name)
+                body = archive.read_regular(folder, Path(artifact.path).name)
             finally:
                 os.close(folder)
             if Sha256.of(body) != artifact.sha256 or len(body) != artifact.bytes:
                 raise _invalid(artifact.path, "Projection changed after closure verification")
-            if disk.read_regular(root, "manifest.json") != manifest_bytes:
+            if archive.read_regular(root, "manifest.json") != manifest_bytes:
                 raise _invalid("manifest.json", "Manifest changed during conversion")
             header, rows = projections[artifact.path]
             selection = header.options.get("layer_selection")
@@ -149,7 +150,7 @@ def _load(directory, projection):
                     raise _invalid("layer_selection", "Layer selection must be an inventoried record")
                 folder = os.open("records", disk._DIRECTORY_FLAGS, dir_fd=root)
                 try:
-                    selection_bytes = disk.read_regular(folder, Path(selected.path).name)
+                    selection_bytes = archive.read_regular(folder, Path(selected.path).name)
                 finally:
                     os.close(folder)
                 if Sha256.of(selection_bytes) != selected.sha256 or len(selection_bytes) != selected.bytes:

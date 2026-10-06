@@ -1,3 +1,4 @@
+from ai_transcribe.evidence import read_bytes
 from dataclasses import replace
 from pathlib import Path
 
@@ -77,7 +78,7 @@ def test_cloud_preferred_refusal_and_fallback_evidence(context, tmp_path, monkey
         assert transition["reason"]["code"] == code.value
         assert transition["from_route"] == "openai:gpt-transcribe"
         assert transition["to_route"].startswith("local:")
-        manifest = EvidenceManifest.from_bytes((Path(request.bundle_dir) / "manifest.json").read_bytes())
+        manifest = EvidenceManifest.from_bytes(read_bytes(Path(request.bundle_dir) / "manifest.json"))
         assert manifest.fallbacks[-1].to_dict() == transition
     else:
         assert code in {p.code for p in result.problems}

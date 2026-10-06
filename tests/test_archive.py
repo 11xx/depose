@@ -1,0 +1,150 @@
+import os
+import shutil
+import subprocess
+
+import pytest
+import zstandard as zstd
+
+from ai_transcribe import _archive as archive, _durability as disk
+from ai_transcribe.domain import EvidenceManifest, Producer, Sha256
+from ai_transcribe.evidence import EvidenceWriter, verify_bundle
+from test_evidence import bundle, writer
+
+
+def test_archival_marker_preserves_literal_zstd_frames(tmp_path):
+    raw = zstd.ZstdCompressor().compress(b'Example payload')
+    path = tmp_path / 'response.bin'
+    path.write_bytes(raw)
+    assert archive.read_bytes(path) == raw
+    path.write_bytes(archive.PREFIX + raw)
+    assert archive.read_bytes(path) == b'Example payload'
+
+
+def test_compression_roundtrip_and_standard_inspection(tmp_path):
+    directory = tmp_path / 'bundle'
+    manifest = bundle(directory)
+    original = archive.read_bytes(directory / 'manifest.json')
+    archive.compress_bundle(directory)
+    assert archive.read_bytes(directory / 'manifest.json') == original
+    assert verify_bundle(directory) == ()
+    assert EvidenceManifest.from_bytes(original) == manifest
+    assert archive.read_bytes(directory / manifest.files[0].path) == b' audio\x00\xff\n'
+    assert not list(tmp_path.glob('*.partial'))
+    archive.compress_bundle(directory)
+    if shutil.which('zstd'):
+        assert subprocess.run(['zstd', '-dc', str(directory / 'manifest.json')],
+                              capture_output=True, check=True).stdout == original
+
+
+@pytest.mark.parametrize('damage', ['truncated', 'checksum', 'trailing', 'logical'])
+def test_corrupt_compressed_members_fail_verification(tmp_path, damage):
+    directory = tmp_path / 'bundle'
+    bundle(directory)
+    archive.compress_bundle(directory)
+    path = next((directory / 'records').iterdir())
+    stored = path.read_bytes()
+    assert stored.startswith(archive.PREFIX)
+    if damage == 'truncated':
+        stored = stored[:-1]
+    elif damage == 'checksum':
+        stored = stored[:-1] + bytes([stored[-1] ^ 1])
+    elif damage == 'trailing':
+        stored += b'garbage'
+    else:
+        stored = archive.PREFIX + zstd.ZstdCompressor(write_checksum=True).compress(b'{}')
+    path.write_bytes(stored)
+    assert verify_bundle(directory)
+
+
+def test_compression_interrupt_is_valid_and_retryable(tmp_path, monkeypatch):
+    directory = tmp_path / 'bundle'
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "compress_closure", lambda *args: None)
+        manifest = bundle(directory)
+    original = archive.read_bytes(directory / 'manifest.json')
+    real_replace = os.replace
+    calls = []
+    def interrupt(*args, **kwargs):
+        if calls:
+            raise OSError('Example interrupted publication')
+        calls.append(args)
+        return real_replace(*args, **kwargs)
+    monkeypatch.setattr(archive.os, 'replace', interrupt)
+    with pytest.raises(OSError):
+        archive.compress_bundle(directory)
+    assert verify_bundle(directory) == ()
+    assert archive.read_bytes(directory / 'manifest.json') == original
+    assert len(calls) == 1
+    assert not list(tmp_path.glob('*.partial'))
+    monkeypatch.setattr(archive.os, 'replace', real_replace)
+    archive.compress_bundle(directory)
+    assert verify_bundle(directory) == ()
+    assert archive.read_bytes(directory / 'manifest.json') == manifest.to_bytes()
+
+
+def test_incompressible_media_and_useful_tracks(tmp_path):
+    with writer(tmp_path / 'bundle') as output:
+        media = output.add_bytes(b'Example media' * 1000, extension='ogg', role='retained-audio')
+        random = output.add_bytes(os.urandom(4096), extension='bin', role='http-response-body')
+        track = output.add_bytes(b'\0' * 100000, extension='bin', role='phonotope-track')
+        output.finish()
+    archive.compress_bundle(output.directory)
+    assert not (output.directory / media.path).read_bytes().startswith(archive.PREFIX)
+    assert not (output.directory / random.path).read_bytes().startswith(archive.PREFIX)
+    assert (output.directory / track.path).read_bytes().startswith(archive.PREFIX)
+    assert Sha256.of(archive.read_bytes(output.directory / track.path)) == Sha256.of(b'\0' * 100000)
+    assert verify_bundle(output.directory) == ()
+
+
+def test_archival_reader_rejects_symlink_and_logical_overrun(tmp_path):
+    path = tmp_path / 'record.json'
+    path.write_bytes(archive.PREFIX + zstd.ZstdCompressor().compress(b'x' * 10000))
+    folder = disk.open_directory(tmp_path)
+    try:
+        with pytest.raises(OSError):
+            archive.read_regular(folder, path.name, limit=100)
+    finally:
+        os.close(folder)
+    link = tmp_path / 'alias.json'
+    link.symlink_to(path)
+    with pytest.raises(OSError):
+        archive.read_bytes(link)
+
+
+def test_cli_cat_and_verify_read_both_storage_forms(tmp_path, capsys, monkeypatch):
+    from ai_transcribe.cli import main
+
+    directory = tmp_path / 'bundle'
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, 'compress_closure', lambda *args: None)
+        manifest = bundle(directory)
+    for compress in (False, True):
+        if compress:
+            archive.compress_bundle(directory)
+        assert main(['evidence', 'cat', str(directory), 'manifest.json']) == 0
+        assert capsys.readouterr().out.encode() == manifest.to_bytes()
+        path = manifest.records[0].path
+        assert main(['evidence', 'cat', str(directory), path]) == 0
+        assert capsys.readouterr().out.encode() == archive.read_bytes(directory / path)
+        assert main(['evidence', 'verify', str(directory)]) == 0
+        assert capsys.readouterr().out == 'Bundle verified\n'
+        assert main(['evidence', 'cat', str(directory), '../outside.json']) == 2
+        captured = capsys.readouterr()
+        assert not captured.out and captured.err
+    (directory / manifest.records[0].path).write_bytes(b'corrupt')
+    assert main(['evidence', 'cat', str(directory), 'manifest.json']) == 1
+    assert not capsys.readouterr().out
+
+
+def test_historical_cloud_input_artifacts_remain_valid(tmp_path, monkeypatch):
+    directory = tmp_path / 'bundle'
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, 'compress_closure', lambda *args: None)
+        with writer(directory) as output:
+            upload = output.add_bytes(b'Example historical upload', extension='ogg', role='cloud-input')
+            manifest = output.finish()
+    assert verify_bundle(directory) == ()
+    archive.compress_bundle(directory)
+    assert verify_bundle(directory) == ()
+    assert archive.read_bytes(directory / upload.path) == b'Example historical upload'
+    assert EvidenceManifest.from_bytes(archive.read_bytes(directory / 'manifest.json')) == manifest

@@ -556,7 +556,8 @@ length and SHA-256. Readers bound expansion, reject trailing data, duplicate key
 and non-finite values, and verify the digest. `read_map(path, read)` recovers
 full logical speech maps, including shared label regions; domain readers restore
 source-unit tables, layer selections and conversion byte mappings.
-Native provider and Phonotope artifacts remain verbatim.
+Native provider and Phonotope logical bytes are retained losslessly;
+[storage compression](evidence-storage.md) preserves their digests.
 
 Segmentation records keep effective settings with `options_from: data.speech_map`;
 large map options have one authoritative copy. Selected maps reference their
@@ -1059,8 +1060,12 @@ crash can leave complete members without a manifest, or a staging file outside
 the bundle. Such an unpublished directory has no valid bundle result; callers
 must retain or remove it deliberately. `finish()` checks closure and publishes
 the manifest last. A manifest publication failure leaves the bundle unpublished.
+After published closure verification, `finish()` compresses eligible members
+using atomic replacement. Logical bytes and hashes are preserved; literal and
+compressed members can coexist. See [retained evidence storage](evidence-storage.md)
+for the output-directory layout, codec measurements and inspection commands.
 
-`verify_bundle(directory)` uses only the standard library and returns a tuple of
+`verify_bundle(directory)` reads logical bytes through the zstd-aware storage layer and returns a tuple of
 `bundle-invalid` problems, each with the failing field and no retry. It checks
 schema and enum values, relative layout, regular files, all byte lengths and
 hashes, ID/name agreement, transcript record IDs, job identity, explicit evidence

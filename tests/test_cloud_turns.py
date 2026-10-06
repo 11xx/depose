@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe import cli
 from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse, OpenAIEngine, OpenRouterEngine
@@ -24,7 +25,7 @@ FIXTURES = Path(__file__).parent / "fixtures/cloud"
 
 
 def response(name="alternating-speakers"):
-    return json.loads((FIXTURES / f"{name}.json").read_bytes())
+    return json.loads(read_bytes(FIXTURES / f"{name}.json"))
 
 
 def chunk():
@@ -84,7 +85,7 @@ def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
     request, policy, store = context
     request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, diarization=diarize,
                       region_seconds=60)
-    body = (FIXTURES / "alternating-speakers.json").read_bytes()
+    body = read_bytes(FIXTURES / "alternating-speakers.json")
     calls = []
     def transport(payload):
         calls.append(json.loads(payload.body))
@@ -99,7 +100,7 @@ def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
     assert request_record.data["timing"]["status"] == "degraded"
     assert request_record.data["timing"]["reason"] == "missing-reported-provider"
     data = summary(directory)
-    rows = [json.loads(line) for line in (directory / data["projection"]["file"]).read_bytes().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(directory / data["projection"]["file"]).splitlines()]
     utterances = [r for r in rows if r["kind"] == "utterance"]
     assert [u["text"] for u in utterances[:2]] == ["欢迎来到声音工坊。", "声音工坊。"]
     assert all(u["timing_origin"] == "chunk-only" and not u["words"] for u in utterances)
@@ -177,7 +178,7 @@ def test_explicit_diarization_enables_speakers_over_disabled_default(context):
     calls = []
     def transport(payload):
         calls.append(json.loads(payload.body))
-        return HTTPResponse(200, (FIXTURES / "alternating-speakers.json").read_bytes())
+        return HTTPResponse(200, read_bytes(FIXTURES / "alternating-speakers.json"))
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED
     assert calls[0]["provider"]["options"]["azure"]["diarization"]["enabled"] is True
@@ -188,7 +189,7 @@ def test_disabled_default_retains_lines_and_records_actual_forwarded_options(con
     request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model,
                       cloud_text={"mai_diarization": False})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
-                     http_transport=lambda r: HTTPResponse(200, (FIXTURES / "alternating-lines.json").read_bytes()))
+                     http_transport=lambda r: HTTPResponse(200, read_bytes(FIXTURES / "alternating-lines.json")))
     assert result.status.processing is Processing.SUCCEEDED
     directory = Path(request.bundle_dir)
     retained = next(r for r in records(directory) if r.kind == "cloud-request")
@@ -196,7 +197,7 @@ def test_disabled_default_retains_lines_and_records_actual_forwarded_options(con
     assert retained.data["timing"]["provider_options"] == retained.data["provider_options"]
     assert retained.data["text_assembly"]["groups"] == []
     data = summary(directory)
-    rows = [json.loads(line) for line in (directory / data["projection"]["file"]).read_bytes().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(directory / data["projection"]["file"]).splitlines()]
     assert [r["text"] for r in rows if r["kind"] == "utterance"] == response("alternating-lines")["text"].splitlines()
     assert verify_bundle(directory) == ()
 
@@ -205,7 +206,7 @@ def test_requested_speakers_cannot_succeed_when_provider_omits_ids(context):
     request, policy, store = context
     request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, diarization=True)
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
-                     http_transport=lambda r: HTTPResponse(200, (FIXTURES / "alternating-lines.json").read_bytes()))
+                     http_transport=lambda r: HTTPResponse(200, read_bytes(FIXTURES / "alternating-lines.json")))
     assert result.status.processing is Processing.FAILED
     assert ErrorCode.INVALID_REQUEST in {p.code for p in result.problems}
     assert verify_bundle(Path(request.bundle_dir)) == ()
@@ -312,7 +313,7 @@ def test_resumed_legacy_submission_omits_diarization_and_marks_frozen_compatibil
     calls = []
     def transport(payload):
         calls.append(json.loads(payload.body))
-        return HTTPResponse(200, (FIXTURES / "alternating-lines.json").read_bytes())
+        return HTTPResponse(200, read_bytes(FIXTURES / "alternating-lines.json"))
     result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=20), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls[0]["provider"]["options"] == {"azure": {}}

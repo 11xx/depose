@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from ._archive import read_bytes
 from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderFailure, Status, json_bytes
 from .stage_tools import json_object, published, record
 from .settings import validate
@@ -293,7 +294,7 @@ def enrich_result(result, context, transport):
     from dataclasses import replace
     from . import catalog
     from .cloud import OpenRouterEngine, route_suppliers
-    data = EvidenceRecord.from_bytes((context.writer.directory / result.evidence.path).read_bytes()).data
+    data = EvidenceRecord.from_bytes(read_bytes(context.writer.directory / result.evidence.path)).data
     requests, refs, native = [], [result.evidence], {}
     chunks = {c.id: c for c in result.planned.plan.chunks}
     complete = {r["chunk"]["id"] for r in result.rows if r["record"] == "chunk-end" and r["status"] == "complete"}
@@ -306,7 +307,7 @@ def enrich_result(result, context, transport):
         if (identifier in complete and request.get("status") == "succeeded"
                 and request.get("identity_source") == "generation-lookup"
                 and result.chunk_routes.get(identifier, request["route"]) == request["route"]):
-            raw = json_object((context.writer.directory / request["response"]["path"]).read_bytes(), "response")
+            raw = json_object(read_bytes(context.writer.directory / request["response"]["path"]), "response")
             candidate = next(c for c in catalog.cloud_candidates() if request["route"] == f"{c.backend}:{c.model}")
             native[identifier] = OpenRouterEngine(transport).native(candidate, raw, chunks[identifier], request, context)
         requests.append(request)

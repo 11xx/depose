@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 import httpx
 
+from ._archive import read_bytes
 from . import catalog
 from .cloud_retry import TRANSIENT, attempt_limit, billing, edge_retryable, wait as retry_wait
 from .cloud_pacing import PACER
@@ -155,7 +156,7 @@ def transport_plan(route, context):
                 str(context.prepared.path), "-map", "0:a:0", "-vn", "-map_metadata", "-1",
                 "-af", filters, "-bitexact", "-flags:a", "+bitexact", *media.safe_codec_args, str(path)]
         result = run(context.runner, argv)
-        audio = path.read_bytes()
+        audio = read_bytes(path)
         log_ref = published(context.writer.add_bytes(result.stderr, extension="txt", role="transport-log"), "transport-log")
         references.append(log_ref)
         adaptation = {"interval": chunk.to_dict(), "adaptation": "reference-pcm-reencode",
@@ -361,7 +362,7 @@ class CloudEngine:
                 else:
                     problems.append(problem)
                 break
-            audio = (context.work / f"transport-{adaptation['audio_sha256']}.{adaptation['format']}").read_bytes()
+            audio = read_bytes(context.work / f"transport-{adaptation['audio_sha256']}.{adaptation['format']}")
             if str(Sha256.of(audio)) != adaptation["audio_sha256"] or len(audio) != adaptation["bytes"]:
                 raise invalid("transport", "Upload bytes differ from the transport plan")
             request = self.request(route, audio, adaptation["format"], context)
@@ -643,7 +644,7 @@ class OpenRouterEngine(CloudEngine):
 def continue_rate_limited(route, result, context, candidates, transport, on_fallback):
     """Retain completed chunks and retry only remaining cores on eligible cloud routes."""
     def inference_data(current):
-        return EvidenceRecord.from_bytes((context.writer.directory / current.evidence.path).read_bytes()).data
+        return EvidenceRecord.from_bytes(read_bytes(context.writer.directory / current.evidence.path)).data
 
     def exhausted(current):
         data = inference_data(current)

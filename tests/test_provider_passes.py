@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
 from ai_transcribe.evidence import verify_bundle
@@ -34,8 +35,8 @@ def test_local_and_cloud_passes_share_acquisition_map_and_base_plan(context, tmp
     assert passes[0]["route"] == "local:faster-whisper:cpu:large-v3"
     assert passes[1]["route"] == "openai:gpt-transcribe"
     assert len(requests) == 2
-    worker_request = next(a for a in json.loads((directory / "manifest.json").read_bytes())["files"] if a["role"] == "worker-request")
-    assert json.loads((directory / worker_request["path"]).read_bytes())["language"] == "en"
+    worker_request = next(a for a in json.loads(read_bytes(directory / "manifest.json"))["files"] if a["role"] == "worker-request")
+    assert json.loads(read_bytes(directory / worker_request["path"]))["language"] == "en"
     assert all(b'name="languages[]"\r\n\r\nen' in r.body for r in requests)
 
 
@@ -228,7 +229,7 @@ def test_mai_with_twenty_nine_placements_and_one_null_unit_is_successful_partial
     projection_id = inventory.data["projection"]["id"] if later else inventory.options["primary_projection_id"]
     selected = next(r for r in evidence if r.kind == "layer-selection" and r.data["projection_id"] == projection_id)
     assert selected.data["units"][0]["words"][-1]["timing"] == aligned["record"]
-    projected = [json.loads(line) for line in (directory / f"projections/{projection_id}.jsonl").read_bytes().splitlines()]
+    projected = [json.loads(line) for line in read_bytes(directory / f"projections/{projection_id}.jsonl").splitlines()]
     utterance = next(r for r in projected if r["kind"] == "utterance")
     assert utterance["text"] == text and utterance["words"][-1]["timing_origin"] == "untimed"
     assert utterance["words"][-1]["start"] is utterance["words"][-1]["end"] is None

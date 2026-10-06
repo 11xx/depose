@@ -1,3 +1,4 @@
+from ai_transcribe.evidence import read_bytes
 import copy
 import json
 import shlex
@@ -390,15 +391,15 @@ def test_matrix_through_media_owned_launcher_and_fake_engine(tmp_path, owned, si
         assert report["scores"]["controls"]["silence_hallucinations"] == (0 if silent else None)
     assert len(list(output.glob("synthetic/run-*/worker.jsonl"))) == 4
     assert len(list(output.glob("synthetic/run-*/report.json"))) == 4
-    assert "large-v3" in (output / "summary.md").read_text()
+    assert "large-v3" in read_bytes(output / "summary.md").decode("utf-8")
     measured = copy.deepcopy(reports)
     measured[0]["resources"]["vram"]["devices"] = {
         "0": {"peak_bytes": 9 * 1024**2, "baseline_bytes": 7 * 1024**2, "total_bytes": 16 * 1024**2}}
     bench.write_summary(output / "delta.md", measured)
-    table = (output / "delta.md").read_text()
+    table = read_bytes(output / "delta.md").decode("utf-8")
     assert "Peak VRAM above baseline MiB" in table
     assert "GPU 0: 2.0" in table and "GPU 0: 9.0" not in table
-    assert (output / "corpus.json").read_bytes() == path.read_bytes()
+    assert read_bytes(output / "corpus.json") == read_bytes(path)
     with pytest.raises(FileExistsError):
         bench.run_matrix(corpus, settings, output, paths=paths, runner=FakeMedia(), sampler_factory=no_gpu_sampler)
 
@@ -426,7 +427,7 @@ def test_invalid_worker_evidence_never_qualifies(tmp_path, owned, defect):
     corpus = load_corpus(path, repository=tmp_path / "repository")
     def altered(request_path, output_path, **kwargs):
         code = bench.launch_worker(request_path, output_path, **kwargs)
-        records = [json.loads(line) for line in output_path.read_text().splitlines()]
+        records = [json.loads(line) for line in read_bytes(output_path).decode("utf-8").splitlines()]
         if defect == "wrong-device":
             next(record for record in records if record["record"] == "loaded")["device"] = "cpu"
         else:
@@ -546,7 +547,7 @@ def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(cont
         from ai_transcribe.attribution import read_map
         from ai_transcribe.convert import read_projection
         header, _ = read_projection(source)
-        expected = read_map(f"records/{header.segmentation_id}.json", lambda path: (source / path).read_bytes())
+        expected = read_map(f"records/{header.segmentation_id}.json", lambda path: read_bytes(source / path))
         assert expected.options["label_regions"]
         original_finish = local_route.finish_attempt
         def finish(*args, **kwargs):

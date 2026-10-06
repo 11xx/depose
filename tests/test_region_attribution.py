@@ -1,3 +1,4 @@
+from ai_transcribe.evidence import read_bytes
 import json
 from dataclasses import replace
 
@@ -34,13 +35,13 @@ def attributed_bundle(tmp_path):
 
 def test_shared_label_sets_round_trip_and_export_without_utterance_copies(tmp_path):
     directory, original, manifest = attributed_bundle(tmp_path)
-    body = (directory / manifest.projections[0].path).read_bytes()
+    body = read_bytes(directory / manifest.projections[0].path)
     header, *rows = map(json.loads, body.splitlines())
     utterances = [row for row in rows if row["kind"] == "utterance"]
     assert header["schema"] == "ai-transcribe-transcript/2"
     assert len({u["label_set"] for u in utterances}) == 1
     assert all(u["labels"] == [] and u["references"] == [] and u["reference_set"] for u in utterances)
-    shared = EvidenceRecord.from_bytes((directory / header["options"]["region_attribution"]["path"]).read_bytes())
+    shared = EvidenceRecord.from_bytes(read_bytes(directory / header["options"]["region_attribution"]["path"]))
     assert len(shared.data["sets"]) == 1
     _, recovered = read_projection(directory, original.header.id)
     assert [u.labels for u in recovered if u.kind == "utterance"] == [u.labels for u in original.utterances]
@@ -54,7 +55,7 @@ def test_shared_label_sets_round_trip_and_export_without_utterance_copies(tmp_pa
         assert all("labels" not in u["region_labels"] and u["region_labels"]["label_set"]
                    for u in units.values())
         assert verify_conversion(directory, output) == ()
-    exported = [json.loads(line) for line in (tmp_path / "segments.jsonl").read_bytes().splitlines()]
+    exported = [json.loads(line) for line in read_bytes(tmp_path / "segments.jsonl").splitlines()]
     assert exported[0]["kind"] == "region-attribution"
     assert exported[0]["source"] == header["options"]["region_attribution"]
     assert all(row["labels"] == [] for row in exported[1:])
@@ -64,7 +65,7 @@ def test_attribution_tampering_is_rejected_even_with_updated_manifest_digest(tmp
     directory, original, manifest = attributed_bundle(tmp_path)
     binding = original.header.options["region_attribution"]
     path = directory / binding["path"]
-    data = json.loads(path.read_bytes())
+    data = json.loads(read_bytes(path))
     key = next(iter(data["data"]["sets"]))
     data["data"]["sets"][key]["indices"][0] = 1
     body = (json.dumps(data) + "\n").encode()
@@ -132,7 +133,7 @@ def test_retained_version_five_conversion_verifies(tmp_path, format, name):
     descriptor_path(output).write_bytes(descriptor.to_bytes())
     assert verify_conversion(directory, output) == ()
     if format == "md":
-        assert output.read_text().count("*(lyrics)*") == 2
+        assert read_bytes(output).decode("utf-8").count("*(lyrics)*") == 2
 
 
 

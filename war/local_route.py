@@ -5,6 +5,7 @@ import hashlib
 import time
 from pathlib import Path
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.attribution import read_map
 from ai_transcribe.domain import (ChunkPlan, CostEstimate, EvidenceRecord, Processing, Reference,
                                  ResultKind, Status)
@@ -75,7 +76,7 @@ def stage_report(writer, entry, stages, variant, resources):
         return {"engine": entry["route"], "status": entry["status"], "identity_matches_request": False,
                 "resources": None, "wall_seconds": {"load": None, "inference": 0}}
     ref = Reference.from_dict(entry["inference"])
-    record = EvidenceRecord.from_bytes((writer.directory / ref.path).read_bytes())
+    record = EvidenceRecord.from_bytes(read_bytes(writer.directory / ref.path))
     inventory = {artifact.path: artifact for artifact in writer.manifest.files}
     raw = next((r for r in record.references if r.path in inventory and inventory[r.path].role == "worker-output"), None)
     rows = read_worker_output(writer.directory / raw.path) if raw else ()
@@ -183,7 +184,7 @@ def run_retained(clip, variant, source, stages, reference, source_plan, director
     if manifest.status.processing is not Processing.SUCCEEDED:
         raise ValueError("retained cloud bundle must contain successful transcription")
     artifact = _selected(manifest, records, None)
-    header, _ = _projection((source / artifact.path).read_bytes())
+    header, _ = _projection(read_bytes(source / artifact.path))
     plan = PlannedAudio(ChunkPlan.from_dict(next(r.data["plan"] for r in records if r.id == header.plan_id)),
                         Reference(f"records/{header.plan_id}.json"))
     segmentation = SegmentedAudio(read_map(f"records/{header.segmentation_id}.json",
@@ -193,7 +194,7 @@ def run_retained(clip, variant, source, stages, reference, source_plan, director
     if inference.data.get("engine") not in ("openai", "openrouter"):
         raise ValueError("retained:cloud requires cloud transcription evidence")
     text_ref = Reference(f"records/{inference.id}.json")
-    origin = {"bundle_id": str(manifest.id), "manifest_sha256": hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest(),
+    origin = {"bundle_id": str(manifest.id), "manifest_sha256": hashlib.sha256(read_bytes(source / "manifest.json")).hexdigest(),
               "projection": artifact.path, "route": f"{inference.data['engine']}:{inference.data['model']}"}
     with EvidenceWriter(directory / "evidence", job_id=manifest.job_id, producer=PRODUCER) as writer:
         _copy_source(source, manifest, writer)

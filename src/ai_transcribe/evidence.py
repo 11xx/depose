@@ -1,4 +1,4 @@
-"""Verbatim, manifest-last evidence publication and stdlib closure verification."""
+"""Manifest-last publication and logical-byte evidence closure verification."""
 from __future__ import annotations
 
 import hashlib
@@ -13,6 +13,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import _durability as disk
+from . import _archive as archive
+from ._archive import compress_bundle, read_bytes
 from .domain import (
     Artifact, Coverage, ErrorCode, EvidenceManifest, EvidenceRecord, Gap, IdKind,
     OpaqueId, Problem, Producer, ProviderFailure, Reference, ReferenceIntegrity,
@@ -73,7 +75,7 @@ class EvidenceWriter:
             parent = disk.open_directory(path.parent)
             try:
                 with os.fdopen(disk.open_regular(parent, path.name), "rb") as handle:
-                    yield from iter(lambda: handle.read(1024 * 1024), b"")
+                    yield from archive.logical_chunks(handle)
             finally:
                 os.close(parent)
         return self.add_chunks(chunks(), extension=extension, role=role)
@@ -146,6 +148,7 @@ class EvidenceWriter:
             os.fsync(descriptor)
         os.fsync(self._root)
         disk.publish_chunks(self._parent, self._root, lambda digest: "manifest.json", (self.manifest.to_bytes(),))
+        archive.compress_closure(self._parent, self._root, self.manifest)
         self.close()
         return self.manifest
 
@@ -186,7 +189,7 @@ def verify_bundle(directory: Path, *, phonotope_contracts: dict | None = None) -
         return (_invalid("$", "Bundle root is missing or is not a contained directory"),)
     try:
         try:
-            manifest = EvidenceManifest.from_bytes(disk.read_regular(root, "manifest.json"))
+            manifest = EvidenceManifest.from_bytes(archive.read_regular(root, "manifest.json"))
         except SchemaError as exc:
             return (_invalid(f"manifest{exc.field}", exc.reason),)
         except OSError:
@@ -281,7 +284,7 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
                 with os.fdopen(descriptor, "rb") as source:
                     digest, length = hashlib.sha256(), 0
                     body = bytearray() if folder != "files" or artifact.role in phonotope_shapes else None
-                    for block in iter(lambda: source.read(1024 * 1024), b""):
+                    for block in archive.logical_chunks(source, limit=artifact.bytes):
                         digest.update(block)
                         length += len(block)
                         if body is not None and (folder != "files" or length <= 64 * 1024 * 1024):
@@ -423,7 +426,7 @@ def _check_contribution(root, record, entries, problems):
             raise ValueError("Source manifest must be an inventoried closure reference")
         folder = os.open("files", disk._DIRECTORY_FLAGS, dir_fd=root)
         try:
-            body = disk.read_regular(folder, Path(ref.path).name)
+            body = archive.read_regular(folder, Path(ref.path).name)
         finally:
             os.close(folder)
         if str(Sha256.of(body)) != data["source"]["manifest_sha256"]:

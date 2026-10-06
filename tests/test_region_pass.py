@@ -1,3 +1,4 @@
+from ai_transcribe.evidence import read_bytes
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -55,7 +56,7 @@ def register(policy, tmp_path):
 def projections(directory):
     results = []
     for path in (directory / "projections").glob("*.jsonl"):
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows = [json.loads(line) for line in read_bytes(path).decode("utf-8").splitlines()]
         results.append((TranscriptHeader.from_dict(rows[0]), rows[1:]))
     return results
 
@@ -91,7 +92,7 @@ def test_instrumental_control_dispatches_only_padded_edges(context, tmp_path):
     chunks = []
 
     def worker(path, *args, **kwargs):
-        chunks.extend(json.loads(path.read_text())["chunks"])
+        chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, text=None, **kwargs)
 
     result = provide(replace(request, region_mode="gate", requires_regions=True, timing="word"),
@@ -121,7 +122,7 @@ def test_missing_provider_disables_default_regions_and_uses_fixed_windows(contex
     seen = []
 
     def worker(path, *args, **kwargs):
-        seen.extend(json.loads(path.read_text())["chunks"])
+        seen.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
     result = provide(replace(request, region_mode=None), store=store, policy=policy,
@@ -206,7 +207,7 @@ def test_whisper_unskipped_modes_preserve_fixed_inputs(context, tmp_path, mode, 
     chunks = []
 
     def worker(path, *args, **kwargs):
-        chunks.extend(json.loads(path.read_text())["chunks"])
+        chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
     result = provide(replace(request, region_mode=mode, region_options={"padding_seconds": padding}), store=store, policy=policy,
@@ -232,7 +233,7 @@ def test_cohere_observation_and_unskipped_gate_match_off_windows(context, tmp_pa
     calls, chunks = [], []
     transcription = engine_worker(policy, tmp_path, monkeypatch, calls)
     def worker(path, *args, **kwargs):
-        chunks.extend(json.loads(path.read_text())["chunks"])
+        chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return transcription(path, *args, **kwargs)
     result = provide(replace(request, region_mode=mode, region_options={"padding_seconds": 3},
                              engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",)),
@@ -362,7 +363,7 @@ def test_language_identification_only_consumes_selected_windows(context, tmp_pat
     def worker(request_path, output_path, *, engine="faster-whisper", **options):
         if engine != "faster-whisper":
             return transcription(request_path, output_path, engine=engine, **options)
-        request = json.loads(request_path.read_text())
+        request = json.loads(read_bytes(request_path).decode("utf-8"))
         assert request["mode"] == "identify-language"
         rows = [{"record": "audio", "sample_rate": 16000}]
         for chunk in request["chunks"]:

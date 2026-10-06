@@ -5,6 +5,7 @@ import sys
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import (
     Coverage, CoverageState, ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer,
     ProviderFailure, Reference, ReferenceIntegrity, ReviewFlag, Sha256,
@@ -41,7 +42,7 @@ def bundle(directory):
 
 def rewrite_manifest(directory, transform):
     path = directory / "manifest.json"
-    value = json.loads(path.read_bytes())
+    value = json.loads(read_bytes(path))
     transform(value)
     path.write_text(json.dumps(value))
 
@@ -59,7 +60,7 @@ def test_verbatim_bundle_closure_and_manifest_last(tmp_path):
     directory = tmp_path / "bundle"
     manifest = bundle(directory)
     assert verify_bundle(directory) == ()
-    assert (directory / manifest.files[0].path).read_bytes() == b' audio\x00\xff\n'
+    assert read_bytes(directory / manifest.files[0].path) == b' audio\x00\xff\n'
     assert manifest.status.reference_integrity is ReferenceIntegrity.INTACT
     assert not list(tmp_path.glob("*.partial"))
     with pytest.raises(ProviderFailure) as exc:
@@ -95,7 +96,7 @@ def test_verbatim_record_bytes_and_identical_blob_reuse(tmp_path):
         stage = record(first)
         data = json.dumps(stage.to_dict(), indent=4).encode()
         ref = output.add_record_bytes(data)
-        assert (output.directory / ref.path).read_bytes() == data
+        assert read_bytes(output.directory / ref.path) == data
         assert len(output.manifest.files) == 1
         output.finish()
     assert verify_bundle(tmp_path / "bundle") == ()
@@ -147,7 +148,7 @@ def test_conflicting_existing_file_is_refused_without_replacement(tmp_path, fold
             else:
                 output.add_record(stage)
         assert exc.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
-        assert target.read_bytes() == b"conflict"
+        assert read_bytes(target) == b"conflict"
         assert not output.manifest.gaps
 
 
@@ -243,7 +244,7 @@ def test_symlinks_and_nonregular_files_are_never_followed(tmp_path, member):
     else:
         target.symlink_to(outside)
     assert_invalid(directory)
-    assert outside.read_bytes() == b"Example outside file"
+    assert read_bytes(outside) == b"Example outside file"
 
 
 def test_writer_accepts_external_symlinks_but_refuses_bundle_root_symlink(tmp_path):
@@ -259,7 +260,7 @@ def test_writer_accepts_external_symlinks_but_refuses_bundle_root_symlink(tmp_pa
     (tmp_path / "source-alias").symlink_to(source)
     with writer(tmp_path / "bundle") as output:
         ref = output.add_file(tmp_path / "source-alias", extension="bin", role="source")
-        assert (output.directory / ref.path).read_bytes() == source.read_bytes()
+        assert read_bytes(output.directory / ref.path) == read_bytes(source)
         output.finish()
     assert verify_bundle(tmp_path / "bundle") == ()
     assert verify_bundle(outside / "bundle") == ()
@@ -338,7 +339,7 @@ def test_io_failure_at_each_publication_step_leaves_gap_or_no_manifest(tmp_path,
             if (directory / "manifest.json").exists():
                 assert verify_bundle(directory) == ()
             for path in (directory / "files").iterdir():
-                assert path.read_bytes() == b"Example"
+                assert read_bytes(path) == b"Example"
         assert not list(tmp_path.glob("*.partial"))
 
 
@@ -384,11 +385,11 @@ def test_process_crash_at_every_durability_boundary(tmp_path):
         result = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(directory), str(step)], capture_output=True)
         assert result.returncode == 77
         for path in (directory / "files").glob("*"):
-            assert path.read_bytes() == b"Example bytes"
+            assert read_bytes(path) == b"Example bytes"
         for path in (directory / "records").glob("*"):
-            EvidenceRecord.from_bytes(path.read_bytes())
+            EvidenceRecord.from_bytes(read_bytes(path))
         for path in (directory / "projections").glob("*"):
-            TranscriptHeader.from_bytes(path.read_bytes())
+            TranscriptHeader.from_bytes(read_bytes(path))
         if (directory / "manifest.json").exists():
             assert verify_bundle(directory) == ()
         else:
@@ -405,7 +406,7 @@ def test_publication_refuses_an_existing_symlink(tmp_path):
             output.add_bytes(b"Example", extension="bin", role="source")
         assert exc.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
         assert target.is_symlink()
-        assert outside.read_bytes() == b"Example"
+        assert read_bytes(outside) == b"Example"
 
 
 def test_deep_projection_json_returns_a_typed_problem(tmp_path):
@@ -413,7 +414,7 @@ def test_deep_projection_json_returns_a_typed_problem(tmp_path):
     manifest = bundle(directory)
     projection = manifest.projections[0]
     target = directory / projection.path
-    data = target.read_bytes().splitlines()[0] + b'\n' + b'[' * 1100 + b'0' + b']' * 1100 + b'\n'
+    data = read_bytes(target).splitlines()[0] + b'\n' + b'[' * 1100 + b'0' + b']' * 1100 + b'\n'
     target.write_bytes(data)
     rewrite_manifest(directory, lambda value: value["projections"][0].update(bytes=len(data), sha256=str(Sha256.of(data))))
     assert_invalid(directory, "line[1]")

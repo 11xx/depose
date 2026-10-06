@@ -7,11 +7,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
+from ._archive import read_bytes
 from . import catalog
 from .acquire import SuppliedProvenance, acquire_local, acquire_url
 from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecord, Fallback,
     IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
-    ReferenceIntegrity, ResultKind, Selection, Status, Wire, json_bytes, EngineLimits)
+    ReferenceIntegrity, ResultKind, Selection, Sha256, Status, Wire, json_bytes, EngineLimits)
 from .evidence import EvidenceWriter, verify_bundle
 from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, continue_rate_limited
 from .cloud_generation import reconcile, enrich_result, cost_report
@@ -285,7 +286,7 @@ def job_result(job_id, *, store: JobStore | None = None):
                      else ReferenceIntegrity.CORRUPT)
         return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=integrity),
                        problems=(*envelope.problems, *problems))
-    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     submission = store.job_status(envelope.job_id).submission.request
     expected_job = submission.get("source_job_id", str(envelope.job_id))
     if str(manifest.job_id) != expected_job:
@@ -294,7 +295,7 @@ def job_result(job_id, *, store: JobStore | None = None):
                        problems=(*envelope.problems, problem))
     contribution = None
     if submission.get("operation") == "enrich":
-        candidates = [EvidenceRecord.from_bytes((directory / a.path).read_bytes()) for a in manifest.records if a.role == "contribution"]
+        candidates = [EvidenceRecord.from_bytes(read_bytes(directory / a.path)) for a in manifest.records if a.role == "contribution"]
         contribution = next((r for r in candidates if r.data["operation_job_id"] == str(envelope.job_id)), None)
         if (contribution is None or contribution.data["source"]["manifest_sha256"] != submission["source_manifest_sha256"]
                 or contribution.data["request_sha256"] != str(store.job_status(envelope.job_id).submission.request_sha256)):
@@ -305,22 +306,21 @@ def job_result(job_id, *, store: JobStore | None = None):
     counts = {"files": len(manifest.files), "records": len(manifest.records), "projections": len(manifest.projections),
               "gaps": len(manifest.gaps), "utterances": 0, "words": 0, "coverage": 0, "review_flags": 0}
     from .evidence import _projection
-    inventories = [EvidenceRecord.from_bytes((directory / a.path).read_bytes()) for a in manifest.records
+    inventories = [EvidenceRecord.from_bytes(read_bytes(directory / a.path)) for a in manifest.records
                    if a.role == "transcription-passes"]
     selected = {p["projection"]["path"] for p in inventories[-1].data["passes"] if p.get("projection")} if inventories else None
     for artifact in manifest.projections:
         if selected is not None and submission.get("operation") != "enrich" and artifact.path not in selected:
             continue
-        _, rows = _projection((directory / artifact.path).read_bytes())
+        _, rows = _projection(read_bytes(directory / artifact.path))
         for row in rows:
             key = {"utterance": "utterances", "coverage": "coverage", "review-flag": "review_flags"}[row.kind]
             counts[key] += 1
             if row.kind == "utterance":
                 counts["words"] += len(row.words)
-    from .stage_tools import observe
     return replace(envelope, operation="job result", status=manifest.status, counts=counts,
                    data={**envelope.data, "bundle_id": str(manifest.id),
-                         "manifest_sha256": str(observe(directory / "manifest.json").sha256),
+                         "manifest_sha256": str(Sha256.of(read_bytes(directory / "manifest.json"))),
                          "artifacts": [item.to_dict() for item in artifacts],
                          "content_job_id": str(manifest.job_id),
                          "phonotope_contracts": phonotope_contracts,
@@ -431,12 +431,12 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         else:
             provenance = None
             if request.info_json:
-                info_bytes = Path(request.info_json).read_bytes()
+                info_bytes = read_bytes(Path(request.info_json))
                 info = json_object(info_bytes, "info_json")
                 format_id = info.get("format_id")
                 provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
             acquired = acquire_local(Path(request.source), writer, provenance=provenance, retain_source=request.retain_source, runner=runner)
-        acquisition_record = EvidenceRecord.from_bytes((writer.directory / acquired.record.path).read_bytes())
+        acquisition_record = EvidenceRecord.from_bytes(read_bytes(writer.directory / acquired.record.path))
         tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()
         acquisition_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
             {}, Status(Processing.SUCCEEDED), (acquired.record,),

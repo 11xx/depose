@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 
+from ._archive import read_bytes
 from .domain import (CostEstimate, EvidenceRecord, IdKind, OpaqueId, Problem, ErrorCode,
                      Processing, Producer, Reference, ResultKind, Status, TimingOrigin)
 from .local.assets import LocalError, LocalPaths
@@ -45,7 +46,7 @@ def inputs(writer, references):
         artifact = inventory[ref.path]
         seen[ref.path] = artifact.to_dict()
         if ref.path.startswith("records/"):
-            prior = EvidenceRecord.from_bytes((writer.directory / ref.path).read_bytes())
+            prior = EvidenceRecord.from_bytes(read_bytes(writer.directory / ref.path))
             pending.extend(prior.references)
     return list(seen.values())
 

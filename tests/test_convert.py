@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.convert import (ConversionDescriptor, convert, descriptor_path,
                                   UntimedProjectionError, UnrepresentableTimingError, verify_conversion)
 from ai_transcribe.domain import ErrorCode, EvidenceManifest, ProviderFailure, Sha256, TimingOrigin, json_bytes
@@ -40,22 +41,22 @@ def test_golden_bytes_descriptors_determinism_and_immutable_bundle(bundle, tmp_p
     before = snapshot(bundle)
     output = tmp_path / OUTPUTS[format]
     descriptor = convert(bundle, projection=TIMED, format=format, output=output)
-    expected = (FIXTURE / output.name).read_bytes()
-    assert output.read_bytes() == expected
-    assert descriptor_path(output).read_bytes() == descriptor_path(FIXTURE / output.name).read_bytes()
-    assert descriptor == ConversionDescriptor.from_bytes(descriptor_path(output).read_bytes())
+    expected = read_bytes(FIXTURE / output.name)
+    assert read_bytes(output) == expected
+    assert read_bytes(descriptor_path(output)) == read_bytes(descriptor_path(FIXTURE / output.name))
+    assert descriptor == ConversionDescriptor.from_bytes(read_bytes(descriptor_path(output)))
     assert descriptor.source.manifest_sha256 == Sha256.of(before["manifest.json"])
     assert descriptor.source.projection.sha256 == Sha256.of(before[f"projections/{TIMED}.jsonl"])
     assert descriptor.output.sha256 == Sha256.of(expected)
     assert descriptor.output.bytes == len(expected)
     assert b"\r" not in expected and expected.endswith(b"\n")
     assert verify_conversion(bundle, output) == ()
-    companion = descriptor_path(output).read_bytes()
+    companion = read_bytes(descriptor_path(output))
     assert convert(bundle, projection=TIMED, format=format, output=output) == descriptor
-    assert output.read_bytes() == expected and descriptor_path(output).read_bytes() == companion
+    assert read_bytes(output) == expected and read_bytes(descriptor_path(output)) == companion
     elsewhere = tmp_path / "elsewhere" / output.name
     convert(bundle, projection=TIMED, format=format, output=elsewhere)
-    assert elsewhere.read_bytes() == expected and descriptor_path(elsewhere).read_bytes() == companion
+    assert read_bytes(elsewhere) == expected and read_bytes(descriptor_path(elsewhere)) == companion
     assert snapshot(bundle) == before
 
 
@@ -64,8 +65,8 @@ def test_golden_bytes_descriptors_determinism_and_immutable_bundle(bundle, tmp_p
 def test_retained_conversions_remain_verifiable(bundle, tmp_path, format, version):
     legacy = FIXTURE.with_name(f"conversion-v{version}")
     output = tmp_path / OUTPUTS[format]
-    output.write_bytes((legacy / output.name).read_bytes())
-    descriptor_path(output).write_bytes(descriptor_path(legacy / output.name).read_bytes())
+    output.write_bytes(read_bytes(legacy / output.name))
+    descriptor_path(output).write_bytes(read_bytes(descriptor_path(legacy / output.name)))
     assert verify_conversion(bundle, output) == ()
 
 
@@ -73,7 +74,7 @@ def test_utf8_mappings_and_actual_loss_inventory(bundle, tmp_path):
     for format, name in OUTPUTS.items():
         output = tmp_path / name
         descriptor = convert(bundle, projection=TIMED, format=format, output=output)
-        body = output.read_bytes()
+        body = read_bytes(output)
         utterance_mappings = [m for m in descriptor.mappings if m.utterance_ids]
         assert {str(m.utterance_ids[0]) for m in utterance_mappings} == {
             "record-0000000000000000000000000000000a", "record-0000000000000000000000000000000b"}
@@ -105,15 +106,15 @@ def test_untimed_non_timed_formats_preserve_null_timing(bundle, tmp_path, format
     output = tmp_path / OUTPUTS[format]
     convert(bundle, projection=UNTIMED, format=format, output=output)
     if format == "md":
-        assert "**[untimed]**" in output.read_text()
+        assert "**[untimed]**" in read_bytes(output).decode("utf-8")
     else:
         assert all(row["start"] is None and row["end"] is None and row["timing_origin"] == "untimed"
-                   for row in map(json.loads, output.read_bytes().splitlines()))
+                   for row in map(json.loads, read_bytes(output).splitlines()))
     assert verify_conversion(bundle, output) == ()
 
 
 def test_closure_is_verified_before_projection_selection_or_render(bundle, tmp_path, monkeypatch):
-    manifest = EvidenceManifest.from_bytes((bundle / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
     (bundle / manifest.files[0].path).write_bytes(b"corrupt unrelated evidence")
     monkeypatch.setattr("ai_transcribe.convert._md", lambda *args: pytest.fail("rendered invalid closure"))
     output = tmp_path / "absent" / "transcript.md"
@@ -164,7 +165,7 @@ def test_conflicting_output_pair_is_refused_before_publication(bundle, tmp_path,
     with pytest.raises(ProviderFailure) as failure:
         convert(bundle, projection=TIMED, format="md", output=output)
     assert failure.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
-    assert conflicting.read_bytes() == b"existing bytes"
+    assert read_bytes(conflicting) == b"existing bytes"
     assert not (descriptor_path(output) if member == "output" else output).exists()
     assert not list(tmp_path.glob("*.partial"))
 
@@ -175,10 +176,10 @@ def test_descriptor_verification_rejects_tampering(bundle, tmp_path, mutation):
     output = tmp_path / "transcript.md"
     convert(bundle, projection=TIMED, format="md", output=output)
     companion = descriptor_path(output)
-    value = json.loads(companion.read_bytes())
+    value = json.loads(read_bytes(companion))
     if mutation == "bytes":
         output.write_bytes(b"altered output\n")
-        value["output"].update(sha256=str(Sha256.of(output.read_bytes())), bytes=len(output.read_bytes()))
+        value["output"].update(sha256=str(Sha256.of(read_bytes(output))), bytes=len(read_bytes(output)))
     elif mutation == "source":
         value["source"]["manifest_sha256"] = "0" * 64
     elif mutation == "digest":
@@ -220,7 +221,7 @@ def test_cli_subprocess_acceptance(bundle, tmp_path, format):
                "--format", format, "--output", str(output)]
     process = subprocess.run([*command, "--json"], capture_output=True)
     assert process.returncode == 0, process.stderr.decode()
-    assert process.stdout == descriptor_path(output).read_bytes()
+    assert process.stdout == read_bytes(descriptor_path(output))
     assert json.loads(process.stdout)["schema"] == "ai-transcribe-conversion/1"
     again = subprocess.run(command, capture_output=True)
     assert again.returncode == 0 and b"Wrote" in again.stdout
@@ -241,12 +242,12 @@ def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path):
 
 def rewrite_projection(bundle, projection, transform):
     path = bundle / f"projections/{projection}.jsonl"
-    rows = list(map(json.loads, path.read_bytes().splitlines()))
+    rows = list(map(json.loads, read_bytes(path).splitlines()))
     transform(rows)
     body = b"".join(json_bytes(row) for row in rows)
     path.write_bytes(body)
     manifest_path = bundle / "manifest.json"
-    manifest = json.loads(manifest_path.read_bytes())
+    manifest = json.loads(read_bytes(manifest_path))
     artifact = next(row for row in manifest["projections"] if row["path"] == f"projections/{projection}.jsonl")
     artifact.update(sha256=str(Sha256.of(body)), bytes=len(body))
     manifest_path.write_bytes(json_bytes(manifest))
@@ -303,7 +304,7 @@ def test_millisecond_rounding_hour_boundaries_and_overlapping_cues(bundle, tmp_p
     rewrite_projection(bundle, TIMED, intervals)
     output = tmp_path / OUTPUTS[format]
     convert(bundle, projection=TIMED, format=format, output=output)
-    body = output.read_text()
+    body = read_bytes(output).decode("utf-8")
     assert f"01:00:00{separator}000 --> 01:00:01{separator}001" in body
     assert f"01:00:00{separator}501 --> 01:00:02{separator}000" in body
     assert verify_conversion(bundle, output) == ()
@@ -312,13 +313,13 @@ def test_millisecond_rounding_hour_boundaries_and_overlapping_cues(bundle, tmp_p
 def test_webvtt_notes_retain_exact_flags_and_coverage_without_block_injection(bundle, tmp_path):
     output = tmp_path / "transcript.vtt"
     convert(bundle, projection=TIMED, format="vtt", output=output)
-    body = output.read_text()
+    body = read_bytes(output).decode("utf-8")
     blocks = body.strip().split("\n\n")
     notes = [block.split("\n", 1)[1] for block in blocks if block.startswith("NOTE ")]
     notes = [note for note in notes if not note.startswith("Timing includes chunk-only")]
     assert len(notes) == 6
     assert all("-->" not in note for note in notes)
-    source = list(map(json.loads, (bundle / f"projections/{TIMED}.jsonl").read_bytes().splitlines()))
+    source = list(map(json.loads, read_bytes(bundle / f"projections/{TIMED}.jsonl").splitlines()))
     assert list(map(json.loads, notes)) == [row for row in source if row["kind"] in ("coverage", "review-flag")]
     assert len([block for block in blocks if block.startswith("record-")]) == 2
     assert "&amp; &lt;world&gt;" in body and "<v Speaker A>" in body
@@ -333,7 +334,7 @@ def test_cue_payload_markup_and_speaker_block_injection_are_escaped(bundle, tmp_
     rewrite_projection(bundle, TIMED, text)
     output = tmp_path / OUTPUTS[format]
     convert(bundle, projection=TIMED, format=format, output=output)
-    body = output.read_text()
+    body = read_bytes(output).decode("utf-8")
     assert "&lt;i&gt;Literal &amp; text&lt;/i&gt; --&gt;" in body
     assert "A &gt; B &amp; &lt;C&gt;" in body
     assert "\n\nNOTE\n" not in body
@@ -348,9 +349,9 @@ def test_successful_empty_projection_has_deterministic_conversion(bundle, tmp_pa
     assert not descriptor.mappings
     assert verify_conversion(bundle, output) == ()
     if format == "vtt":
-        assert output.read_bytes() == b"WEBVTT\n\n"
+        assert read_bytes(output) == b"WEBVTT\n\n"
     elif format != "md":
-        assert output.read_bytes() == b""
+        assert read_bytes(output) == b""
 
 
 @pytest.mark.parametrize("format", ["vtt", "srt"])
@@ -387,8 +388,8 @@ def test_timestamp_rounding_is_independent_of_callers_decimal_context(bundle, tm
         for format in ("md", "vtt", "srt"):
             output = tmp_path / OUTPUTS[format]
             convert(bundle, projection=TIMED, format=format, output=output)
-            assert output.read_bytes() == (FIXTURE / output.name).read_bytes()
-            assert descriptor_path(output).read_bytes() == descriptor_path(FIXTURE / output.name).read_bytes()
+            assert read_bytes(output) == read_bytes(FIXTURE / output.name)
+            assert read_bytes(descriptor_path(output)) == read_bytes(descriptor_path(FIXTURE / output.name))
 
 
 def test_interrupted_pair_is_detectable_and_completes_on_rerun(bundle, tmp_path, monkeypatch):
@@ -407,7 +408,7 @@ def test_interrupted_pair_is_detectable_and_completes_on_rerun(bundle, tmp_path,
         with pytest.raises(ProviderFailure) as failure:
             convert(bundle, projection=TIMED, format="md", output=output)
     assert failure.value.problem.code is ErrorCode.STORAGE_FAILURE
-    assert output.read_bytes() == (FIXTURE / output.name).read_bytes()
+    assert read_bytes(output) == read_bytes(FIXTURE / output.name)
     assert not descriptor_path(output).exists()
     assert verify_conversion(bundle, output)
     convert(bundle, projection=TIMED, format="md", output=output)
@@ -422,7 +423,7 @@ def test_human_text_trimming_is_a_recorded_normalization(bundle, tmp_path, forma
     output = tmp_path / OUTPUTS[format]
     descriptor = convert(bundle, projection=TIMED, format=format, output=output)
     mapping = descriptor.mappings[0]
-    rendered = output.read_bytes()[mapping.byte_start:mapping.byte_end].decode()
+    rendered = read_bytes(output)[mapping.byte_start:mapping.byte_end].decode()
     if format == "segments-jsonl":
         assert json.loads(rendered)["text"] == text
         assert not descriptor.normalizations
@@ -439,7 +440,7 @@ def test_human_text_trimming_is_a_recorded_normalization(bundle, tmp_path, forma
 def test_compact_markdown_preserves_plain_punctuation_and_maps_inline_notes(bundle, tmp_path):
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
-    body = output.read_text()
+    body = read_bytes(output).decode("utf-8")
     assert "**[00:00:00]** Speaker A: Hello, café & \\<world>! Second line." in body
     assert "**[00:00:02]** ≈ (chunk-only) Thanks for watching! *(review: marker phrase)*" in body
     assert "record-" not in body and "Timing origin:" not in body and "### " not in body
@@ -453,7 +454,7 @@ def test_compact_markdown_preserves_plain_punctuation_and_maps_inline_notes(bund
             assert set(mapping.timing_origins) == {str(identifier) for identifier in mapping.utterance_ids}
     review = next(mapping for mapping in descriptor.mappings
                   if str(mapping.record_ids[0]) == "record-0000000000000000000000000000001e")
-    assert output.read_bytes()[review.byte_start:review.byte_end] == b" *(review: marker phrase)*"
+    assert read_bytes(output)[review.byte_start:review.byte_end] == b" *(review: marker phrase)*"
     assert review.timing_origins == {str(review.utterance_ids[0]): TimingOrigin.CHUNK_ONLY}
 
 
@@ -470,7 +471,7 @@ def test_markdown_escapes_syntax_without_backslashes_on_plain_punctuation(bundle
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
     mapping = descriptor.mappings[0]
-    assert output.read_bytes()[mapping.byte_start:mapping.byte_end].decode() == "**[00:00:00]** " + expected
+    assert read_bytes(output)[mapping.byte_start:mapping.byte_end].decode() == "**[00:00:00]** " + expected
 
 
 @pytest.mark.parametrize("origin,marker", [("engine", ""), ("aligned", "(aligned) "),
@@ -479,7 +480,7 @@ def test_markdown_marks_only_non_engine_timing_inline(bundle, tmp_path, origin, 
     rewrite_projection(bundle, TIMED, lambda rows: rows[1].update(timing_origin=origin, speaker=None))
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
-    assert output.read_text().startswith("# Transcript\n\n**[00:00:00]** " + marker + "Hello,")
+    assert read_bytes(output).decode("utf-8").startswith("# Transcript\n\n**[00:00:00]** " + marker + "Hello,")
     assert descriptor.mappings[0].timing_origins == {"record-0000000000000000000000000000000a": TimingOrigin(origin)}
 
 
@@ -489,7 +490,7 @@ def test_markdown_coverage_notes_are_placed_at_source_intervals(bundle, tmp_path
     rewrite_projection(bundle, TIMED, gap)
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
-    body = output.read_text()
+    body = read_bytes(output).decode("utf-8")
     assert body.index("Hello,") < body.index("**[00:00:01–00:00:02]** *(coverage: failed)*") < body.index("Thanks for watching!")
     note = next(mapping for mapping in descriptor.mappings
                 if str(mapping.record_ids[0]) == "record-00000000000000000000000000000016")
@@ -507,7 +508,7 @@ def test_long_human_transcript_has_compact_trimmed_utterances(bundle, tmp_path, 
     rewrite_projection(bundle, TIMED, long_transcript)
     output = tmp_path / OUTPUTS[format]
     descriptor = convert(bundle, projection=TIMED, format=format, output=output)
-    body = output.read_text()
+    body = read_bytes(output).decode("utf-8")
     assert len(descriptor.mappings) == count
     assert body.count("I'll wait… next.") == count
     assert "  I'll" not in body and "next. " not in body
@@ -539,7 +540,7 @@ def test_markdown_notes_only_failed_detectors_across_completed_cores(tmp_path, d
     assert verify_bundle(directory) == ()
     output = tmp_path / "transcript.md"
     convert(directory, projection=str(projected.header.id), format="md", output=output)
-    body = output.read_text()
+    body = read_bytes(output).decode("utf-8")
     assert len(projected.utterances) == body.count("Example") == 152
     assert len(projected.coverage) == body.count("*(coverage: classification unknown)*") == int(detector_failed)
     assert verify_conversion(directory, output) == ()
@@ -564,13 +565,13 @@ def test_chunk_turn_header_labels_reviews_and_exact_mappings(bundle, tmp_path):
     before = snapshot(bundle)
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
-    assert output.read_bytes() == (FIXTURE / "chunk-turns.md").read_bytes()
+    assert read_bytes(output) == read_bytes(FIXTURE / "chunk-turns.md")
     assert descriptor.converter.version == "7"
     mappings = descriptor.mappings
     header = next(m for m in mappings if len(m.utterance_ids) == 2 and b"chunk-only" in
-                  output.read_bytes()[m.byte_start:m.byte_end])
+                  read_bytes(output)[m.byte_start:m.byte_end])
     assert len(header.record_ids) == 2
-    shared = next(m for m in mappings if b"region conflict" in output.read_bytes()[m.byte_start:m.byte_end])
+    shared = next(m for m in mappings if b"region conflict" in read_bytes(output)[m.byte_start:m.byte_end])
     assert len(shared.record_ids) == len(shared.utterance_ids) == 2
     assert set(shared.timing_origins.values()) == {TimingOrigin.CHUNK_ONLY}
     assert verify_conversion(bundle, output) == () and snapshot(bundle) == before
@@ -581,7 +582,7 @@ def test_chunk_turn_subtitles_share_exact_interval(bundle, tmp_path, format, sep
     rewrite_projection(bundle, TIMED, chunk_turns)
     output = tmp_path / OUTPUTS[format]
     convert(bundle, projection=TIMED, format=format, output=output)
-    body = output.read_text()
+    body = read_bytes(output).decode("utf-8")
     assert body.count(f"00:00:02{separator}000 --> 00:00:03{separator}250") == 2
     assert body.count("First turn") == body.count("Second turn") == 1
     assert verify_conversion(bundle, output) == ()
@@ -600,7 +601,7 @@ def test_chunk_turn_grouping_requires_same_window_interval_and_origin(bundle, tm
     rewrite_projection(bundle, TIMED, separate)
     output = tmp_path / "transcript.md"
     convert(bundle, projection=TIMED, format="md", output=output)
-    assert output.read_text().count("**[00:00:02]**") == 2
+    assert read_bytes(output).decode("utf-8").count("**[00:00:02]**") == 2
 
 
 @pytest.mark.parametrize("empty_indices", [(0,), (1,), (2,), (0, 1, 2)])
@@ -617,7 +618,7 @@ def test_empty_chunk_turn_keeps_header_attribution(bundle, tmp_path, empty_indic
     before = snapshot(bundle)
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
-    body = output.read_bytes()
+    body = read_bytes(output)
     assert body.count(b"**[00:00:02]**") == 1
     block = next(p for p in body.split(b"\n\n") if b"**[00:00:02]**" in p)
     assert [line.strip() for line in block.splitlines()[1:]] == [
@@ -641,7 +642,7 @@ def test_chunk_turn_without_text_retains_speaker_or_review(bundle, tmp_path, con
     rewrite_projection(bundle, TIMED, empty)
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
-    body = output.read_bytes()
+    body = read_bytes(output)
     text = b"B: " if content == "speaker" else b" *(review: marker phrase)*"
     assert b"\n" + text + b"\n" in body
     mapping = next(m for m in descriptor.mappings if body[m.byte_start:m.byte_end] == text)

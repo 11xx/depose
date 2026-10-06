@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe import cli, everyday
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.convert import verify_conversion
@@ -37,7 +38,7 @@ def command(context, tmp_path, monkeypatch):
 
 
 def current(path):
-    entry = json.loads((path / "current.json").read_bytes())
+    entry = json.loads(read_bytes(path / "current.json"))
     return entry, path / entry["bundle"]
 
 
@@ -65,10 +66,10 @@ def test_everyday_local_cli_writes_verified_familiar_exports(command, tmp_path, 
     for name in expected:
         assert (path.parent / name).exists()
         assert verify_conversion(bundle, path.parent / name) == ()
-    assert path.read_bytes() == (path.parent / "transcript-large-v3.md").read_bytes()
-    assert (path.parent / "segments.jsonl").read_bytes() == (path.parent / "segments-large-v3.jsonl").read_bytes()
-    assert json.loads((path.parent / "meta.json").read_bytes())["title"] == "Example"
-    usage = json.loads((path.parent / "usage.json").read_bytes())
+    assert read_bytes(path) == read_bytes(path.parent / "transcript-large-v3.md")
+    assert read_bytes(path.parent / "segments.jsonl") == read_bytes(path.parent / "segments-large-v3.jsonl")
+    assert json.loads(read_bytes(path.parent / "meta.json"))["title"] == "Example"
+    usage = json.loads(read_bytes(path.parent / "usage.json"))
     assert usage["actual_cost_usd"] == 0 and usage["job_id"] == entry["job_id"]
     assert not (path.parent / "transcript.diff.md").exists()
     assert not (path.parent / "transcript.bundle.json").exists()
@@ -88,7 +89,7 @@ def test_everyday_also_renders_recorded_diff_and_shared_lineage(command, tmp_pat
     assert len(calls["worker"]) == 1 and len(calls["http"]) == 2
     assert "$0.002000" in stderr
     diff = path.parent / "transcript.diff.md"
-    assert "word agreement" in diff.read_text() and "different" in diff.read_text()
+    assert "word agreement" in read_bytes(diff).decode("utf-8") and "different" in read_bytes(diff).decode("utf-8")
     assert verify_conversion(bundle, diff) == ()
     assert (path.parent / "transcript-gpt-transcribe.md").exists()
     assert (path.parent / "segments-gpt-transcribe.jsonl").exists()
@@ -106,13 +107,13 @@ def test_reuse_rerender_and_force_keep_old_jobs_and_exports(command, tmp_path, c
     path, stderr = transcript(capsys)
     assert "Task cost: $0 (reused job)" in stderr and len(calls["worker"]) == 1
     tools.argv.clear()
-    before = path.read_bytes()
+    before = read_bytes(path)
     for output in path.parent.glob("transcript*.md"):
         output.unlink()
     monkeypatch.setattr(everyday, "try_resolve_api_key", lambda *args: pytest.fail("render resolved credentials"))
     assert cli.main(["--render-only", str(path.parent)]) == 0
     assert transcript(capsys)[0] == path
-    assert path.read_bytes() == before and not tools.argv and len(calls["worker"]) == 1
+    assert read_bytes(path) == before and not tools.argv and len(calls["worker"]) == 1
     assert cli.main([*argv, "--force"]) == 0
     path, _ = transcript(capsys)
     second, second_bundle = current(path.parent)
@@ -140,7 +141,7 @@ def test_cloud_fallback_uses_mock_http_and_reports_job_cost(command, capsys, mon
     assert cli.main(argv) == 0
     path, stderr = transcript(capsys)
     _, bundle = current(path.parent)
-    manifest = EvidenceManifest.from_bytes((bundle / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
     assert len(requests) == 1 and "$0.003000" in stderr
     assert manifest.fallbacks[0].reason.code.value == "engine-not-installed"
     assert verify_conversion(bundle, path) == ()
@@ -168,7 +169,7 @@ def test_cost_refusal_keeps_evidence_without_remote_dispatch(command, capsys):
 def test_v1_directory_and_render_input_are_untouched(command, capsys):
     argv, request, _, _, tools, calls = command
     base = Path(argv[-1])
-    metadata = json.loads(Path(request.info_json).read_bytes())
+    metadata = json.loads(read_bytes(Path(request.info_json)))
     metadata["timestamp"] = Path(request.source).stat().st_mtime
     directory = output_directory(base, metadata)
     directory.mkdir(parents=True)
@@ -189,7 +190,7 @@ def test_keep_temp_media_retains_pcm_and_source(command, tmp_path, capsys):
     assert cli.main([*argv, "--keep-temp-media"]) == 0
     path, _ = transcript(capsys)
     _, bundle = current(path.parent)
-    manifest = EvidenceManifest.from_bytes((bundle / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
     assert {"reference-pcm", "acquired-media", "retained-audio"} <= {a.role for a in manifest.files}
 
 
@@ -200,11 +201,11 @@ def test_default_non_opus_input_retains_transcode_and_observed_source_digest(com
     assert cli.main(argv) == 0
     path, _ = transcript(capsys)
     _, bundle = current(path.parent)
-    manifest = EvidenceManifest.from_bytes((bundle / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
     assert "acquired-media" not in {a.role for a in manifest.files}
     assert "reference-pcm" not in {a.role for a in manifest.files}
     acquired = next(r for r in records(bundle) if r.kind == "acquisition")
-    assert acquired.data["observation"]["content"]["sha256"] == str(Sha256.of(Path(request.source).read_bytes()))
+    assert acquired.data["observation"]["content"]["sha256"] == str(Sha256.of(read_bytes(Path(request.source))))
     assert verify_bundle(bundle) == ()
 
 
@@ -247,9 +248,9 @@ def test_url_acquisition_identity_and_native_audio_are_retained(command, capsys,
     path, _ = transcript(capsys)
     assert path.parent.name == "Example channel __ 2026-01-02 __ Example recording [VIDEO_ID]"
     _, bundle = current(path.parent)
-    manifest = EvidenceManifest.from_bytes((bundle / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
     audio = next(a for a in manifest.files if a.role == "retained-audio")
-    assert (bundle / audio.path).read_bytes() == tools.download_bytes
+    assert read_bytes(bundle / audio.path) == tools.download_bytes
     assert len([args for args in tools.argv if "--write-info-json" in args]) == 1
     assert verify_bundle(bundle) == ()
 
@@ -260,7 +261,7 @@ def test_cached_corrupt_bundle_refuses_without_new_inference(command, tmp_path, 
     assert cli.main(argv) == 0
     path, _ = transcript(capsys)
     _, bundle = current(path.parent)
-    artifact = next(a for a in EvidenceManifest.from_bytes((bundle / "manifest.json").read_bytes()).files
+    artifact = next(a for a in EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json")).files
                     if a.role == "worker-output")
     (bundle / artifact.path).write_bytes(b"corrupt")
     assert cli.main(argv) == 1
@@ -279,7 +280,7 @@ def test_everyday_subprocess_runs_owned_fake_engine_and_exports_without_gpu(tmp_
     assert result.returncode == 0, result.stderr.decode()
     path = Path(result.stdout.decode().strip())
     _, bundle = current(path.parent)
-    assert "Example" in path.read_text() and b"Task cost: $0.000000" in result.stderr
+    assert "Example" in read_bytes(path).decode("utf-8") and b"Task cost: $0.000000" in result.stderr
     assert verify_bundle(bundle) == verify_conversion(bundle, path) == ()
     rerender = subprocess.run([sys.executable, "-m", "ai_transcribe", "--render-only", str(bundle / "manifest.json")],
                              env=env, capture_output=True, timeout=15)
@@ -312,7 +313,7 @@ def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command,
     install_assets(policy, tmp_path, profile="cpu")
     data = tmp_path / "xdg-data"
     monkeypatch.setenv("XDG_DATA_HOME", str(data))
-    metadata = json.loads(Path(request.info_json).read_bytes())
+    metadata = json.loads(read_bytes(Path(request.info_json)))
     metadata["timestamp"] = Path(request.source).stat().st_mtime
     old_directory = output_directory(data / "ai-transcribe", metadata)
     old_directory.mkdir(parents=True)
@@ -346,7 +347,7 @@ def test_render_only_original_local_source_is_offline(command, tmp_path, capsys,
     install_assets(policy, tmp_path, profile="cpu")
     assert cli.main(argv) == 0
     path, _ = transcript(capsys)
-    expected = path.read_bytes()
+    expected = read_bytes(path)
     source = request.source
     options = []
     if source_form == "file-uri":
@@ -367,7 +368,7 @@ def test_render_only_original_local_source_is_offline(command, tmp_path, capsys,
     monkeypatch.setattr(everyday, "JobStore", forbidden)
     assert cli.main([source, "--render-only", *argv[1:], *options]) == 0
     rendered, stderr = transcript(capsys)
-    assert rendered == path and rendered.read_bytes() == expected
+    assert rendered == path and read_bytes(rendered) == expected
     assert "Task cost: $0" in stderr
     assert not tools.argv and len(calls["worker"]) == 1 and not calls["http"]
 
@@ -407,7 +408,7 @@ def test_render_only_url_restores_files_without_network(command, capsys, monkeyp
         worker=fake_worker, http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}')))
     assert cli.main([original, *argv[1:]]) == 0
     path, _ = transcript(capsys)
-    expected = path.read_bytes()
+    expected = read_bytes(path)
     path.unlink()
     tools.argv.clear()
     def forbidden(*args, **kwargs):
@@ -418,7 +419,7 @@ def test_render_only_url_restores_files_without_network(command, capsys, monkeyp
     monkeypatch.setattr(everyday, "JobStore", forbidden)
     assert cli.main([source, "--render-only", *argv[1:]]) == 0
     rendered, stderr = transcript(capsys)
-    assert rendered == path and path.read_bytes() == expected and "Task cost: $0" in stderr
+    assert rendered == path and read_bytes(path) == expected and "Task cost: $0" in stderr
     assert not tools.argv
 
 
@@ -494,7 +495,7 @@ def test_everyday_reports_retries_fallback_exact_cost_and_reuse(context, tmp_pat
     assert f"Final routes: openrouter:{models[1]}" in stderr
     assert "Cloud retries: 2; recorded waits: 4s" in stderr and "2s (retry-after)" in stderr
     assert "Reported cost subtotal: $0.000123456789 (incomplete)" in stderr and "3 failed requests assumed unbilled; reservations retained" in stderr
-    usage = json.loads((path.parent / "usage.json").read_bytes())
+    usage = json.loads(read_bytes(path.parent / "usage.json"))
     report = usage["route_report"]
     assert report["routes_tried"] == [f"openrouter:{model}" for model in models]
     assert report["final_routes"] == [f"openrouter:{models[1]}"]
@@ -521,7 +522,7 @@ def test_everyday_reports_unknown_cost_without_presenting_estimate_as_reported(c
     assert cli.main([request.source, "--output-dir", str(tmp_path / "output"), "--model", "openai:gpt-transcribe"]) == 0
     path, stderr = transcript(capsys)
     assert "reported cost unavailable" in stderr
-    report = json.loads((path.parent / "usage.json").read_bytes())["route_report"]
+    report = json.loads(read_bytes(path.parent / "usage.json"))["route_report"]
     assert report["actual_cost_usd"] is None and report["retry_count"] == 0
     assert report["routes_tried"] == report["final_routes"] == ["openai:gpt-transcribe"]
 
@@ -541,7 +542,7 @@ def test_everyday_reports_known_subtotal_when_a_chunk_cost_is_missing(context, t
     assert len(calls) == 2
     assert "Reported cost subtotal: $0.000123456789 (incomplete)" in stderr
     assert "reported cost unavailable" in stderr
-    report = json.loads((path.parent / "usage.json").read_bytes())["route_report"]
+    report = json.loads(read_bytes(path.parent / "usage.json"))["route_report"]
     assert report["reported_cost_subtotal_usd"] == .000123456789 and report["actual_cost_usd"] is None
 
 
@@ -662,7 +663,7 @@ def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_p
     assert attempt.data["http_status"] == http_status
     assert dispatch.outcome.problems[0].recovery[0].arguments["http_status"] == http_status
     assert inference.data["requests"][0]["dispatch_failure"] == attempt.data["dispatch_failure"]
-    report = json.loads((output.parent / "usage.json").read_bytes())["route_report"]
+    report = json.loads(read_bytes(output.parent / "usage.json"))["route_report"]
     assert report["cancelled"] and report["waits"][0]["state"] == "cancelled"
     assert report["routes_tried"] == ["openrouter:microsoft/mai-transcribe-2"]
     assert report["retry_count"] == 0 and report["reserved_unconfirmed_cost_usd"] > 0

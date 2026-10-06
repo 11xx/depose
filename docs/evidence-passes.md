@@ -294,8 +294,8 @@ inputs receives `operation-key-conflict`.
 
 A contribution uses `ai-transcribe-evidence/1` as its immutable containing
 manifest. It preserves the source content job ID and inherited artifacts
-verbatim, has a distinct bundle ID, and adds a record of kind `contribution`
-with data schema `ai-transcribe-contribution/1`:
+as logical bytes, has a distinct bundle ID, and adds a record of kind
+`contribution` with data schema `ai-transcribe-contribution/1`:
 
 - `source`: original bundle ID, content job ID, manifest SHA-256, and a
   retained source-manifest artifact reference;

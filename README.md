@@ -164,6 +164,10 @@ requests reuse a job. `--force` creates a separate job and keeps prior evidence
 and exports. [Everyday usage](docs/usage-examples.md) covers selection, credentials,
 cost refusals and the directory layout.
 
+Retained evidence lives under each source's `runs/run-<id>/evidence/` beneath
+`--output-dir`. Browse logical bytes with `ai-transcribe evidence cat BUNDLE PATH`;
+see [retained evidence storage](docs/evidence-storage.md) for layout and compression.
+
 ## Use the provider
 
 ```bash

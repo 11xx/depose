@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import EngineLimits, EvidenceRecord, IdKind, OpaqueId, Producer
 from ai_transcribe.evidence import EvidenceWriter, verify_bundle
 from ai_transcribe.acquire import acquire_local
@@ -60,7 +61,7 @@ def test_slice_pcm_clock_and_planning_evidence(tmp_path):
             assert sum(c.input_end - c.input_start for c in plan.plan.chunks) == planned_seconds(10)
             from ai_transcribe.enrich import _prepared
 
-            records = [EvidenceRecord.from_bytes(p.read_bytes()) for p in (writer.directory / "records").glob("*.json")]
+            records = [EvidenceRecord.from_bytes(read_bytes(p)) for p in (writer.directory / "records").glob("*.json")]
             reused = _prepared(writer, records, plan, tmp_path, FakeMedia())
             assert reused.content == reference.content and reused.clock == reference.clock
         writer.finish()

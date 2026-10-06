@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.acquire import SuppliedProvenance, acquire_local, acquire_url
 from ai_transcribe.domain import (ChunkPlan, Classification, EngineLimits, ErrorCode,
                                  EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure,
@@ -127,7 +128,7 @@ def writer(tmp_path):
 
 
 def read_record(writer, reference):
-    return EvidenceRecord.from_bytes((writer.directory / reference.path).read_bytes())
+    return EvidenceRecord.from_bytes(read_bytes(writer.directory / reference.path))
 
 
 def test_local_observation_and_supplied_provenance_are_separate(tmp_path, writer):
@@ -141,7 +142,7 @@ def test_local_observation_and_supplied_provenance_are_separate(tmp_path, writer
     assert acquired.facts.content.bytes == len(body)
     assert acquired.facts.codec == "opus"
     assert acquired.source is None
-    assert (writer.directory / acquired.info_json.path).read_bytes() == info
+    assert read_bytes(writer.directory / acquired.info_json.path) == info
     evidence = read_record(writer, acquired.record)
     assert evidence.data["provenance"]["assertion"] == "supplier-asserted"
     assert evidence.data["provenance"]["yt_dlp_version"] == "fixture-dlp"
@@ -160,8 +161,8 @@ def test_url_download_keeps_actual_bytes_and_prefers_native_opus(tmp_path, write
     tools = FakeTools(formats)
     acquired = acquire_url(URL, writer, work_directory=tmp_path, runner=tools)
     assert acquired.format_id == ("251" if native else "140")
-    assert acquired.path.read_bytes() == tools.download_bytes
-    assert (writer.directory / acquired.info_json.path).read_bytes() == tools.actual_info
+    assert read_bytes(acquired.path) == tools.download_bytes
+    assert read_bytes(writer.directory / acquired.info_json.path) == tools.actual_info
     evidence = read_record(writer, acquired.record)
     assert evidence.data["format_id"] == acquired.format_id
     assert evidence.data["yt_dlp"]["package"] == "yt-dlp"
@@ -180,7 +181,7 @@ def test_local_source_can_be_retained_verbatim(tmp_path, writer):
     source = tmp_path / "sample.odd-extension"
     source.write_bytes(b"original source")
     acquired = acquire_local(source, writer, retain_source=True, runner=FakeTools())
-    assert acquired.path.read_bytes() == source.read_bytes()
+    assert read_bytes(acquired.path) == read_bytes(source)
     assert acquired.source.path.endswith(".bin")
     writer.finish()
     assert verify_bundle(writer.directory) == ()
@@ -248,18 +249,18 @@ def test_prepare_retained_policy_and_disposable_pcm(tmp_path, writer, native, re
         assert reference.producer.package == "ffmpeg"
         assert reference.options["argv"] in tools.argv
         assert reference.data["input"] == prepared.retained_content.to_dict()
-        assert reference.data["output"]["sha256"] == str(Sha256.of(prepared.path.read_bytes()))
+        assert reference.data["output"]["sha256"] == str(Sha256.of(read_bytes(prepared.path)))
         assert reference.data["padding_priming_reports"]
         diagnostics = next(item for item in writer.manifest.files if item.role == "ffmpeg-reference-log")
-        clock_evidence = json.loads((writer.directory / diagnostics.path).read_bytes())
+        clock_evidence = json.loads(read_bytes(writer.directory / diagnostics.path))
         assert clock_evidence["schema"] == "ai-transcribe-ffmpeg-clock/1"
         assert clock_evidence["samples"] == prepared.samples
         assert reference.data["pcm"] == (prepared.pcm.to_dict() if retain_pcm else None)
         if native:
-            assert (writer.directory / prepared.retained_audio.path).read_bytes() == source.read_bytes()
+            assert read_bytes(writer.directory / prepared.retained_audio.path) == read_bytes(source)
             assert len([argv for argv in tools.argv if argv[0] == "ffmpeg" and "-i" in argv]) == 1
         else:
-            assert retained.data["input"]["sha256"] == str(Sha256.of(source.read_bytes()))
+            assert retained.data["input"]["sha256"] == str(Sha256.of(read_bytes(source)))
             assert retained.data["output"] == prepared.retained_content.to_dict()
             assert retained.options["argv"] in tools.argv
             assert retained.options["argv"][retained.options["argv"].index("-b:a") + 1] == "64k"

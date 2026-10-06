@@ -16,6 +16,7 @@ from threading import Barrier, Lock
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import ErrorCode, EvidenceManifest, EvidenceRecord, Processing, ProviderFailure, ResultKind
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.jobs import JobStore
@@ -47,7 +48,7 @@ def context(tmp_path, monkeypatch):
 
 
 def records(directory):
-    return [EvidenceRecord.from_bytes(path.read_bytes()) for path in (directory / "records").glob("*.json")]
+    return [EvidenceRecord.from_bytes(read_bytes(path)) for path in (directory / "records").glob("*.json")]
 
 
 def summary(directory):
@@ -86,11 +87,11 @@ def test_summary_platform_token_preserves_raw_extractor_key(context, metadata, p
     assert data["source"]["extractor_key"] == extractor_key
     info_path = data["acquisition"]["info_json"]["file"]
     assert info_path in {ref["path"] for ref in data["source"]["references"]}
-    assert (directory / info_path).read_bytes() == info_bytes
+    assert read_bytes(directory / info_path) == info_bytes
 
 
 def fake_worker(request_path, output_path, *, status="complete", text=" Example", **options):
-    request = json.loads(request_path.read_bytes())
+    request = json.loads(read_bytes(request_path))
     rows = [{"record": "start"},
             {"record": "loaded", "device": "cpu", "compute_type": "int8", "versions": {"faster-whisper": "example"}},
             {"record": "audio", "sample_rate": 16000}]
@@ -117,7 +118,7 @@ def test_undeclared_language_reaches_local_and_is_retained(context, tmp_path):
     request = replace(request, languages=("es",))
 
     def worker(request_path, *args, **kwargs):
-        assert json.loads(request_path.read_bytes())["language"] == "es"
+        assert json.loads(read_bytes(request_path))["language"] == "es"
         return fake_worker(request_path, *args, **kwargs)
 
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=worker)
@@ -171,7 +172,7 @@ def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
     assert data["source"]["video_id"] == "example-video" and data["source"]["supplier_asserted"]
     assert data["retained_audio"]["derivation"] == "native"
     assert data["inference"]["model_manifest_digest"] == model["manifest_digest"]
-    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     inventory = {a.path: a for a in (*manifest.files, *manifest.records, *manifest.projections)}
     for group in ("source", "acquisition", "retained_audio", "inference", "projection", "status", "coverage"):
         assert data[group]["references"]
@@ -179,8 +180,8 @@ def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
             assert ref["path"] in inventory
     for group in (data["retained_audio"], data["projection"], data["acquisition"]["info_json"], data["acquisition"]["media"]):
         artifact = inventory[group["file"]]
-        assert group["sha256"] == str(artifact.sha256) == hashlib.sha256((directory / group["file"]).read_bytes()).hexdigest()
-    assert data["acquisition"]["info_json"]["sha256"] == hashlib.sha256(Path(request.info_json).read_bytes()).hexdigest()
+        assert group["sha256"] == str(artifact.sha256) == hashlib.sha256(read_bytes(directory / group["file"])).hexdigest()
+    assert data["acquisition"]["info_json"]["sha256"] == hashlib.sha256(read_bytes(Path(request.info_json))).hexdigest()
     assert {k: v for k, v in data["status"].items() if k != "references"} == manifest.status.to_dict()
 
 
@@ -192,7 +193,7 @@ def test_summary_digests_and_identities_have_direct_evidence(context, tmp_path, 
     assert result.status.processing is Processing.SUCCEEDED
     directory = Path(request.bundle_dir)
     data = summary(directory)
-    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     inventory = {a.path: a for a in (*manifest.files, *manifest.records, *manifest.projections)}
     for group_name in ("source", "acquisition", "retained_audio", "inference", "projection", "status", "coverage"):
         group = data[group_name]
@@ -200,17 +201,17 @@ def test_summary_digests_and_identities_have_direct_evidence(context, tmp_path, 
         for digest in copied_digests(group):
             matches = [artifact for artifact in direct.values() if str(artifact.sha256) == digest]
             assert matches, f"{group_name}: copied digest has no direct reference"
-            assert all(hashlib.sha256((directory / artifact.path).read_bytes()).hexdigest() == digest for artifact in matches)
+            assert all(hashlib.sha256(read_bytes(directory / artifact.path)).hexdigest() == digest for artifact in matches)
         for member in (group, group.get("info_json"), group.get("media")):
             if member and member.get("file"):
                 assert member["file"] in direct
     inference_files = {inventory[r["path"]].role: directory / r["path"] for r in data["inference"]["references"]
                        if r["path"].startswith("files/")}
     assert {"model-manifest", "runtime-identity", "worker-output", "worker-request"} <= inference_files.keys()
-    model = json.loads(inference_files["model-manifest"].read_bytes())
+    model = json.loads(read_bytes(inference_files["model-manifest"]))
     assert data["inference"]["model_repo"] == model["repo"]
     assert data["inference"]["model_revision"] == model["revision"]
-    acquisition = json.loads(inference_files["model-acquisition"].read_bytes())
+    acquisition = json.loads(read_bytes(inference_files["model-acquisition"]))
     assert acquisition == data["inference"]["model_acquisition"]
     assert acquisition["method"] == "supplier-asserted"
     projection_refs = {r["path"] for r in data["projection"]["references"]}
@@ -242,9 +243,9 @@ def test_remuxed_bitrate_uses_audio_only_probe_with_direct_reference(context):
     assert data["retained_audio"]["derivation"] == "remux"
     assert data["retained_audio"]["bitrate_kbps"] == 120
     assert data["acquisition"]["media"]["bitrate_kbps"] == 900
-    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     probes = {item.path for item in manifest.files if item.role == "ffprobe-observation"}
-    assert any(json.loads((directory / ref["path"]).read_bytes()).get("format", {}).get("bit_rate") == "120000"
+    assert any(json.loads(read_bytes(directory / ref["path"])).get("format", {}).get("bit_rate") == "120000"
                for ref in data["retained_audio"]["references"] if ref["path"] in probes)
     assert verify_bundle(directory) == ()
 
@@ -271,7 +272,7 @@ def test_native_opus_bitrate_uses_retained_probe_observations(context, stream_ra
     directory = Path(request.bundle_dir)
     data = summary(directory)
     assert data["retained_audio"]["bitrate_kbps"] == data["acquisition"]["media"]["bitrate_kbps"] == expected
-    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     probe_paths = {artifact.path for artifact in manifest.files if artifact.role == "ffprobe-observation"}
     for group_name in ("retained_audio", "acquisition"):
         probes = [ref for ref in data[group_name]["references"] if ref["path"] in probe_paths]
@@ -556,7 +557,7 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, l
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 candidates = list(tmp_path.glob(".provider-*/worker-*.jsonl"))
-                if candidates and '"record": "segment"' in candidates[0].read_text():
+                if candidates and '"record": "segment"' in read_bytes(candidates[0]).decode("utf-8"):
                     process.send_signal(interrupt)
                     break
                 if process.poll() is not None:
@@ -588,11 +589,11 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, l
     assert json.loads(status.stdout)["status"] == envelope["status"]
     listed = subprocess.run([sys.executable, "-m", "ai_transcribe", "provider", "list", "--json"], env=env, capture_output=True)
     assert listed.returncode == 0 and json.loads(listed.stdout)["operation"] == "provider list"
-    before = (directory / "manifest.json").read_bytes()
+    before = read_bytes(directory / "manifest.json")
     conflict = subprocess.run(command, env=env, capture_output=True)
     assert conflict.returncode == 1
     assert json.loads(conflict.stdout)["problems"][0]["code"] == "publication-conflict"
-    assert (directory / "manifest.json").read_bytes() == before
+    assert read_bytes(directory / "manifest.json") == before
 
 
 def test_cli_invalid_arguments_use_json_envelope(tmp_path):
@@ -609,7 +610,7 @@ def test_local_worker_receives_merged_tail_in_shared_plan(context, tmp_path):
     install_assets(policy, tmp_path, profile="cpu")
     cores = []
     def worker(request_path, output_path, **options):
-        cores.extend((c["core_start"], c["core_end"]) for c in json.loads(request_path.read_bytes())["chunks"])
+        cores.extend((c["core_start"], c["core_end"]) for c in json.loads(read_bytes(request_path))["chunks"])
         return fake_worker(request_path, output_path, **options)
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=120.0135), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED
@@ -627,7 +628,7 @@ def load_failure_worker(message, *, error_type="RuntimeError", error_code=None, 
         rows = [{"record": "start", "requested_device": options["profile"],
                  "requested_compute_type": options["compute_type"]}]
         if started:
-            chunk = json.loads(request_path.read_bytes())["chunks"][0]
+            chunk = json.loads(read_bytes(request_path))["chunks"][0]
             rows.extend(({"record": "audio", "sample_rate": 16000},
                 {"record": "chunk-start", "chunk": {"id": chunk["id"]}, "bounds": chunk,
                  "sample_start": round(chunk["input_start"] * 16000), "sample_end": round(chunk["input_end"] * 16000)}))
@@ -795,7 +796,7 @@ def test_native_load_error_takes_precedence_over_generic_terminal_message(contex
     raw_worker = load_failure_worker("CUDA failed with error out of memory")
     def worker(request_path, output_path, **options):
         code = raw_worker(request_path, output_path, **options)
-        rows = [json.loads(line) for line in output_path.read_bytes().splitlines()]
+        rows = [json.loads(line) for line in read_bytes(output_path).splitlines()]
         rows[-1]["error"] = {"message":"Model load failed"}
         output_path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
         return code

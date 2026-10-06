@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 
+from ._archive import read_bytes
 from .domain import EvidenceRecord, IdKind, OpaqueId, Producer, Reference
 from .project import Projection
 from .stage_tools import record
@@ -28,7 +29,7 @@ def _file(writer, reference):
 
 
 def _record(writer, reference):
-    return EvidenceRecord.from_bytes((writer.directory / reference.path).read_bytes())
+    return EvidenceRecord.from_bytes(read_bytes(writer.directory / reference.path))
 
 
 def _union(intervals):
@@ -77,7 +78,7 @@ def coverage_summary(projection: Projection | None, *, references, planned=None)
 def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, planned,
                   projection, projection_ref, inference_ref, outcome_ref):
     acquisition = _record(writer, acquisition_ref) if acquisition_ref else None
-    info = json.loads((writer.directory / acquired.info_json.path).read_bytes()) if acquired and acquired.info_json else {}
+    info = json.loads(read_bytes(writer.directory / acquired.info_json.path)) if acquired and acquired.info_json else {}
     extractor_key = info.get("extractor_key")
     extractor = extractor_key or info.get("extractor")
     source = {"platform": extractor.lower() if isinstance(extractor, str) else None,
@@ -170,7 +171,7 @@ def write_summary(writer, *, acquired, acquisition_ref, prepared, segmentation, 
 
 
 def _observed_bitrate(writer, reference):
-    probe = json.loads((writer.directory / reference.path).read_bytes())
+    probe = json.loads(read_bytes(writer.directory / reference.path))
     bitrate = _bitrate(next(stream for stream in probe["streams"] if stream["codec_type"] == "audio"))
     if bitrate is not None:
         return bitrate

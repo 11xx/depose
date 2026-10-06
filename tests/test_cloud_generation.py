@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe import catalog
 from ai_transcribe.cloud import HTTPResponse, HTTPTransport
 from ai_transcribe.cloud_generation import GenerationLookup, MAX_BYTES
@@ -76,7 +77,7 @@ def test_exact_cost_identity_usage_and_reuse(context, tmp_path, capsys):
     _cost(retained, reused=False)
     assert "Confirmed cost subtotal: $0.001694444" in capsys.readouterr().err
     render(directory, tmp_path / "exports")
-    usage = json.loads((tmp_path / "exports/usage.json").read_bytes())
+    usage = json.loads(read_bytes(tmp_path / "exports/usage.json"))
     assert usage["confirmed_cost_usd"] == usage["total_cost"] == .001694444
     assert usage["requests"][0]["reported_model"] == DATED_MODEL
     assert run(result.job_id, store=context[2], http_transport=transport).status == result.status
@@ -213,7 +214,7 @@ def test_live_mai_qualification_projects_lookup_verified_timing(context, timing)
     assert observation['reported_provider'] == retained['generation']['provider_name']
     assert enriched['requests'][0]['identity_source'] == 'generation-lookup'
     data = summary(directory)
-    rows = [json.loads(line) for line in (directory / data['projection']['file']).read_text().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(directory / data['projection']['file']).decode("utf-8").splitlines()]
     utterance = next(r for r in rows if r['kind'] == 'utterance')
     assert utterance['text'] == retained['response']['text']
     assert (utterance['start'], utterance['end']) == (.08, 7.96)
@@ -423,7 +424,7 @@ def test_usage_allowlists_metadata_and_retains_full_evidence(context, tmp_path):
     result, directory = execute(context, transport)
     assert result.status.processing is Processing.SUCCEEDED
     render(directory, tmp_path / "exports")
-    usage = (tmp_path / "exports/usage.json").read_text()
+    usage = read_bytes(tmp_path / "exports/usage.json").decode("utf-8")
     assert "example-account" not in usage and "example-hidden" not in usage and "private-referrer" not in usage
     assert "workspace_id" not in usage and "origin" not in usage and "external_user" not in usage
     assert "example-nested-account" not in usage
@@ -472,7 +473,7 @@ def test_cancel_before_reconciliation_preserves_unconfirmed_zeros(context, tmp_p
     _cost(retained, reused=False, bundle=directory)
     assert ("ai-transcribe reconcile" in capsys.readouterr().err) is bool(generation_id)
     render(directory, tmp_path / "exports")
-    usage = json.loads((tmp_path / "exports/usage.json").read_bytes())
+    usage = json.loads(read_bytes(tmp_path / "exports/usage.json"))
     assert usage["route_report"]["confirmed_cost_usd"] == 0
     assert usage["route_report"]["reserved_unconfirmed_cost_usd"] > 0
     assert verify_bundle(directory) == ()

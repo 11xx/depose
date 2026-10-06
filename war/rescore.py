@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.chunk_overlap import RULE, own_chunk_text
 from ai_transcribe.domain import ChunkPlan
 
@@ -18,7 +19,7 @@ def retained_bytes(root, relative):
     path = (root / relative).resolve()
     if not path.is_relative_to(root.resolve()):
         raise ValueError("retained artifact must belong to the evidence directory")
-    return path.read_bytes()
+    return read_bytes(path)
 
 
 def overlap_words(report, path):
@@ -39,7 +40,7 @@ def overlap_words(report, path):
         expected = next((a["sha256"] for a in transcription.get("inputs", []) if a["path"] == reference), None)
         if expected and hashlib.sha256(body).hexdigest() != expected:
             raise ValueError("retained plan digest mismatch")
-        manifest = json.loads((root / "manifest.json").read_bytes())
+        manifest = json.loads(read_bytes(root / "manifest.json"))
         inference = json.loads(retained_bytes(root, transcription["inference"]["path"]))
         refs = {r["path"] for r in inference["references"]}
         raw = next((a for a in manifest["files"] if a["path"] in refs
@@ -151,7 +152,7 @@ def rescore(source, output, *, chunk_text_overlap=False, comparison=None):
         raise ValueError("comparison requires --chunk-text-overlap")
     reports = []
     for path in sorted(source.rglob("report.json")):
-        body = path.read_bytes()
+        body = read_bytes(path)
         report = json.loads(body)
         report["rescoring"] = {"source_directory": str(source), "source_report": str(path.relative_to(source)),
                                "source_sha256": hashlib.sha256(body).hexdigest(),
@@ -163,7 +164,7 @@ def rescore(source, output, *, chunk_text_overlap=False, comparison=None):
             report["chunk_text_overlap"] = evidence
             if comparison is not None:
                 prior_path = comparison.resolve() / path.relative_to(source)
-                prior_body = prior_path.read_bytes()
+                prior_body = read_bytes(prior_path)
                 prior = json.loads(prior_body)
                 if (prior["rescoring"]["source_sha256"] != report["rescoring"]["source_sha256"]
                         or prior["qualification_eligible"] != report["qualification_eligible"]):

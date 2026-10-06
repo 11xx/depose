@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import Processing
 from ai_transcribe.evidence import verify_bundle
@@ -49,9 +50,9 @@ def test_remaining_chunks_change_route_with_exported_attribution(context, monkey
     markdown, segments = tmp_path / "transcript.md", tmp_path / "segments.jsonl"
     convert(directory, projection=text_pass["projection_id"], format="md", output=markdown)
     convert(directory, projection=text_pass["projection_id"], format="segments-jsonl", output=segments)
-    assert markdown.read_text().count("First") == 1 and markdown.read_text().count("Remaining") == 2
-    assert all(f"route: openrouter:{model}" in markdown.read_text() for model in models)
-    assert [row["route"] for row in map(json.loads, segments.read_text().splitlines()) if row["kind"] == "utterance"] == [
+    assert read_bytes(markdown).decode("utf-8").count("First") == 1 and read_bytes(markdown).decode("utf-8").count("Remaining") == 2
+    assert all(f"route: openrouter:{model}" in read_bytes(markdown).decode("utf-8") for model in models)
+    assert [row["route"] for row in map(json.loads, read_bytes(segments).decode("utf-8").splitlines()) if row["kind"] == "utterance"] == [
         f"openrouter:{models[0]}", f"openrouter:{models[1]}", f"openrouter:{models[1]}"]
     report = _route_report(retained)
     assert report["final_routes"] == [f"openrouter:{m}" for m in models]
@@ -82,7 +83,7 @@ def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context
     assert calls == [models[0]] * 4 + [models[1]]
     directory = Path(request.bundle_dir)
     projection = summary(directory)["projection"]
-    header, *rows = map(json.loads, (directory / projection["file"]).read_text().splitlines())
+    header, *rows = map(json.loads, read_bytes(directory / projection["file"]).decode("utf-8").splitlines())
     routes = {"chunk-1": f"openrouter:{models[0]}", "chunk-2": f"openrouter:{models[1]}"}
     assert header["options"]["chunk_routes"] == routes
     boundary, = header["options"]["chunk_text_overlap"]["boundaries"]
@@ -91,12 +92,12 @@ def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context
     assert boundary["removed_right_prefix"] == "telling you what it thinks "
     assert [r["text"] for r in rows if r["kind"] == "utterance"] == [left, "next example"]
     retained = records(directory)
-    response_texts = [json.loads((directory / r.data["response"]["path"]).read_bytes())["text"]
+    response_texts = [json.loads(read_bytes(directory / r.data["response"]["path"]))["text"]
                       for r in retained if r.kind == "cloud-request" and r.data.get("http_status") == 200]
     assert sorted(response_texts) == sorted([left, right])
     segments = tmp_path / "segments.jsonl"
     convert(directory, projection=header["id"], format="segments-jsonl", output=segments)
-    exported = [row for row in map(json.loads, segments.read_text().splitlines()) if row["kind"] == "utterance"]
+    exported = [row for row in map(json.loads, read_bytes(segments).decode("utf-8").splitlines()) if row["kind"] == "utterance"]
     assert [(r["text"], r["route"]) for r in exported] == [(left, routes["chunk-1"]), ("next example", routes["chunk-2"])]
     assert " ".join(r["text"] for r in exported).count("telling you what it thinks") == 1
     assert verify_bundle(directory) == ()
@@ -342,7 +343,7 @@ def test_mixed_pass_summary_and_usage_preserve_all_supplier_identities(context, 
     output = tmp_path / "exports"
     output.mkdir()
     render(Path(request.bundle_dir), output)
-    usage = json.loads((output / "usage.json").read_text())
+    usage = json.loads(read_bytes(output / "usage.json").decode("utf-8"))
     inference = summary(Path(request.bundle_dir))["inference"]
     backend = "openrouter" if same_backend else "mixed"
     assert usage["backend"] == inference["backend"] == backend

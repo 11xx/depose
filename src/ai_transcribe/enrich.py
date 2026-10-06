@@ -8,7 +8,9 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+from ._archive import read_bytes
 from . import _durability as disk
+from . import _archive as archive
 from .domain import (ChunkPlan, ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecord,
                      IdKind, OpaqueId, Problem, Processing, ProviderEnvelope, ProviderFailure,
                      Reference, ReferenceIntegrity, ResultKind, SampleClock, Sha256, SpeechMap, Status, json_bytes)
@@ -105,7 +107,7 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
     prior_language, _ = _prior_languages(header, records)
     lid = identify_language or align and language is None and not native_language and prior_language is None
     request = {"operation": "enrich", "source": str(directory), "source_job_id": str(manifest.job_id),
-        "source_bundle_id": str(manifest.id), "source_manifest_sha256": str(observe(directory / "manifest.json").sha256),
+        "source_bundle_id": str(manifest.id), "source_manifest_sha256": str(Sha256.of(read_bytes(directory / "manifest.json"))),
         "projection": selected.to_dict(), "align": align, "identify_language": lid, "language": language,
         "align_route": _route(policy, "qwen3-align", route if align else None, profile) if align else None,
         "language_route": _route(policy, "faster-whisper", route if not align else None, profile) if lid else None,
@@ -144,7 +146,7 @@ def _copy_source(directory, manifest, writer):
             digest, length = hashlib.sha256(), 0
             try:
                 with os.fdopen(disk.open_regular(parent, Path(artifact.path).name), "rb") as source:
-                    for block in iter(lambda: source.read(1024 * 1024), b""):
+                    for block in archive.logical_chunks(source, limit=artifact.bytes):
                         digest.update(block)
                         length += len(block)
                         yield block
@@ -210,25 +212,25 @@ def _native(writer, inference, *, prefer_alignment=False):
     raw = next((ref for ref in inference.references if ref.path in inventory
                 and inventory[ref.path].role in ("worker-output", "engine-output")), None)
     if raw is None and inference.data.get("asr"):
-        child = EvidenceRecord.from_bytes((writer.directory / Reference.from_dict(inference.data["asr"]).path).read_bytes())
+        child = EvidenceRecord.from_bytes(read_bytes(writer.directory / Reference.from_dict(inference.data["asr"]).path))
         rows = _native(writer, child)
         if prefer_alignment and inference.data.get("alignment"):
             from .local.composition import merge_alignment
-            aligned = EvidenceRecord.from_bytes((writer.directory / Reference.from_dict(inference.data["alignment"]).path).read_bytes())
+            aligned = EvidenceRecord.from_bytes(read_bytes(writer.directory / Reference.from_dict(inference.data["alignment"]).path))
             return merge_alignment(rows, _native(writer, aligned), preserve_native=False)
         return rows
     if raw is None:
         raise invalid("inference", "Source transcription has no retained native output")
     if inventory[raw.path].role == "worker-output":
         return read_worker_output(writer.directory / raw.path)
-    return tuple(json.loads(line) for line in (writer.directory / raw.path).read_bytes().splitlines())
+    return tuple(json.loads(line) for line in read_bytes(writer.directory / raw.path).splitlines())
 
 
 def _execute(request, attempt, policy, runner, worker):
     try:
         source = Path(request["source"])
         source_manifest, records = _records(source)
-        body = (source / "manifest.json").read_bytes()
+        body = read_bytes(source / "manifest.json")
         if (str(Sha256.of(body)) != request["source_manifest_sha256"]
                 or str(source_manifest.id) != request["source_bundle_id"]):
             raise invalid("source", "Source bundle differs from the submitted digest")
@@ -246,21 +248,21 @@ def _execute(request, attempt, policy, runner, worker):
 def _pipeline(request, attempt, policy, runner, worker, writer, records, work, manifest_ref):
     from .surface import _infer
     projection_ref = Reference(request["projection"]["path"])
-    header, source_rows = _projection((writer.directory / projection_ref.path).read_bytes())
+    header, source_rows = _projection(read_bytes(writer.directory / projection_ref.path))
     from .attribution import hydrate
-    source_rows = hydrate(header, source_rows, lambda path: (writer.directory / path).read_bytes())
+    source_rows = hydrate(header, source_rows, lambda path: read_bytes(writer.directory / path))
     original_projection = Projection(header, tuple(r for r in source_rows if r.kind == "utterance"),
         tuple(r for r in source_rows if r.kind == "coverage"), tuple(r for r in source_rows if r.kind == "review-flag"))
     prior_selection = header.options.get("layer_selection")
     prior_units = {}
     if prior_selection:
-        prior = EvidenceRecord.from_bytes((writer.directory / prior_selection["path"]).read_bytes())
+        prior = EvidenceRecord.from_bytes(read_bytes(writer.directory / prior_selection["path"]))
         prior_units = {u["utterance_id"]: u for u in prior.data["units"]}
     planned = PlannedAudio(ChunkPlan.from_dict(next(r.data["plan"] for r in records if r.id == header.plan_id)),
                            Reference(f"records/{header.plan_id}.json"))
     from .attribution import read_map
     segmentation = SegmentedAudio(read_map(f"records/{header.segmentation_id}.json",
-                                           lambda path: (writer.directory / path).read_bytes()),
+                                           lambda path: read_bytes(writer.directory / path)),
                                  Reference(f"records/{header.segmentation_id}.json"), planned.plan.reference_sha256)
     prepared = _prepared(writer, records, planned, work, runner)
     inference = next((r for r in records if r.kind == "inference" and Reference(f"records/{r.id}.json") in header.references), None)
@@ -365,7 +367,7 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
     summary_data["status"] = {**status.to_dict(), "references": [ref.to_dict() for ref in refs]}
     from .summary import coverage_summary
     summary_data["coverage"] = coverage_summary(projection, references=[merged_ref.to_dict()], planned=planned)
-    selection = EvidenceRecord.from_bytes((writer.directory / projection.header.options["layer_selection"]["path"]).read_bytes())
+    selection = EvidenceRecord.from_bytes(read_bytes(writer.directory / projection.header.options["layer_selection"]["path"]))
     suppliers = {layer: list({u[layer]["path"]: u[layer] for u in selection.data["units"] if u.get(layer)}.values())
                  for layer in ("text", "timing", "language")}
     summary_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "enrichment-summary", PRODUCER,

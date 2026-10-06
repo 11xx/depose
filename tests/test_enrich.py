@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure, ResultKind
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import enrich, job_result, provide, run
@@ -32,7 +33,7 @@ def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_
         original_project = surface.project
         def legacy_project(*args, **kwargs):
             projection = original_project(*args, **kwargs, text_ownership=False)
-            options = json.loads((Path(__file__).parent / "fixtures/enrich/legacy-header-options.json").read_text())
+            options = json.loads(read_bytes(Path(__file__).parent / "fixtures/enrich/legacy-header-options.json").decode("utf-8"))
             return replace(projection, header=replace(projection.header, options=options))
         monkeypatch.setattr(surface, "project", legacy_project)
     responses = iter([left, right])
@@ -68,7 +69,7 @@ def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     destination = Path(result.data["bundle_dir"])
     contribution = next(r for r in records(destination) if r.kind == "contribution")
-    header, *rows = map(json.loads, (destination / contribution.data["projection"]["path"]).read_text().splitlines())
+    header, *rows = map(json.loads, read_bytes(destination / contribution.data["projection"]["path"]).decode("utf-8").splitlines())
     units = [r for r in rows if r["kind"] == "utterance"]
     text = " ".join(u["text"] for u in units)
     assert "it thinks" in text
@@ -105,7 +106,7 @@ def test_later_alignment_binds_source_reuses_pcm_and_replays_job(context, tmp_pa
     assert contribution.data["source"]["job_id"] == str(original.job_id)
     assert contribution.data["operation_job_id"] == str(result.job_id)
     assert contribution.data["consumed"]
-    header, *rows = map(json.loads, (destination / contribution.data["projection"]["path"]).read_text().splitlines())
+    header, *rows = map(json.loads, read_bytes(destination / contribution.data["projection"]["path"]).decode("utf-8").splitlines())
     units = [r for r in rows if r["kind"] == "utterance"]
     assert units and units[0]["words"][0]["start"] == 2.25
     assert header["job_id"] == str(original.job_id)
@@ -162,7 +163,7 @@ def test_failed_later_alignment_publishes_transcript_and_contribution(context, t
     destination = Path(result.data["bundle_dir"])
     assert verify_bundle(destination) == ()
     contribution = next(r for r in records(destination) if r.kind == "contribution")
-    assert "Example" in (destination / contribution.data["projection"]["path"]).read_text()
+    assert "Example" in read_bytes(destination / contribution.data["projection"]["path"]).decode("utf-8")
 
 
 def test_explicit_key_conflicts_and_submitted_enrichment_runs_via_provider(context, tmp_path, monkeypatch):
@@ -198,7 +199,7 @@ def test_failed_followup_keeps_prior_aligned_units_and_supplier(context, tmp_pat
     selected = [r for r in records(destination) if r.kind == "layer-selection"][-1]
     assert selected.data["units"][0]["timing"] == old_selection.data["units"][0]["timing"]
     contribution = next(r for r in records(destination) if r.kind == "contribution")
-    rows = [json.loads(line) for line in (destination / contribution.data["projection"]["path"]).read_text().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(destination / contribution.data["projection"]["path"]).decode("utf-8").splitlines()]
     assert next(r for r in rows if r["kind"] == "utterance")["timing_origin"] == "aligned"
     assert verify_bundle(destination) == ()
 
@@ -215,12 +216,12 @@ def test_contribution_verifier_checks_consumed_digest_after_valid_closure_hashes
     destination = Path(result.data["bundle_dir"])
     contribution = next(r for r in records(destination) if r.kind == "contribution")
     member = destination / f"records/{contribution.id}.json"
-    data = json.loads(member.read_bytes())
+    data = json.loads(read_bytes(member))
     data["data"]["consumed"][0]["sha256"] = "0" * 64
     member.write_text(json.dumps(data))
-    manifest = json.loads((destination / "manifest.json").read_bytes())
+    manifest = json.loads(read_bytes(destination / "manifest.json"))
     artifact = next(a for a in manifest["records"] if a["path"] == f"records/{contribution.id}.json")
-    artifact.update(sha256=str(Sha256.of(member.read_bytes())), bytes=member.stat().st_size)
+    artifact.update(sha256=str(Sha256.of(read_bytes(member))), bytes=member.stat().st_size)
     (destination / "manifest.json").write_text(json.dumps(manifest))
     assert any("Consumed evidence differs" in p.message for p in verify_bundle(destination))
 
@@ -344,8 +345,8 @@ def test_alignment_preserves_exact_speaker_text_units(context, tmp_path, monkeyp
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     destination = Path(result.data["bundle_dir"])
     descriptor = convert(destination, format="vtt", output=tmp_path / "speakers.vtt")
-    assert "<v chunk chunk-1 speaker A>Example</v>" in (tmp_path / "speakers.vtt").read_text()
-    assert "<v chunk chunk-1 speaker B>text</v>" in (tmp_path / "speakers.vtt").read_text()
+    assert "<v chunk chunk-1 speaker A>Example</v>" in read_bytes(tmp_path / "speakers.vtt").decode("utf-8")
+    assert "<v chunk chunk-1 speaker B>text</v>" in read_bytes(tmp_path / "speakers.vtt").decode("utf-8")
     from ai_transcribe.convert import unit_provenance
     units = unit_provenance(destination, descriptor)
     assert len(units) == 2 and all(u["source"]["source_utterance_id"] for u in units.values())
@@ -371,7 +372,7 @@ def test_unavailable_later_pass_is_recorded_without_discarding_text(context, tmp
     destination = Path(result.data["bundle_dir"])
     contribution = next(r for r in records(destination) if r.kind == "contribution")
     assert contribution.data["passes"][0]["status"]["processing"] == "unavailable"
-    assert "Example" in (destination / contribution.data["projection"]["path"]).read_text()
+    assert "Example" in read_bytes(destination / contribution.data["projection"]["path"]).decode("utf-8")
     assert verify_bundle(destination) == ()
 
 
@@ -417,5 +418,5 @@ def test_cloud_window_above_aligner_limit_retains_text_with_unavailable_pass(con
     destination = Path(result.data["bundle_dir"])
     contribution = next(r for r in records(destination) if r.kind == "contribution")
     assert contribution.data["passes"][0]["status"]["processing"] == "unavailable"
-    assert "Example" in (destination / contribution.data["projection"]["path"]).read_text()
+    assert "Example" in read_bytes(destination / contribution.data["projection"]["path"]).decode("utf-8")
     assert verify_bundle(destination) == ()

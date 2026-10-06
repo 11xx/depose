@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import ProviderPolicy
@@ -65,7 +66,7 @@ def test_cloud_uses_production_payload_adapter_and_retained_projection(tmp_path,
     assert report["cloud"]["provider_reported_cost_usd"] == .001
     assert report["cloud"]["reported_usd_per_audio_minute"] == pytest.approx(.001 / 61.25 * 60)
     assert report["asr_seconds_dispatched"] == 61.25
-    dispatch, ledger = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    dispatch, ledger = [json.loads(line) for line in read_bytes(tmp_path / "spend.jsonl").decode("utf-8").splitlines()]
     assert dispatch["state"] == "dispatching" and ledger["state"] == "completed"
     assert dispatch["attempt_id"] == ledger["attempt_id"]
     assert dispatch["job_attempt_id"] == ledger["job_attempt_id"]
@@ -75,13 +76,13 @@ def test_cloud_uses_production_payload_adapter_and_retained_projection(tmp_path,
     assert ledger["recording_id"] == "synthetic" and ledger["run_id"]
     assert ledger["estimate_usd"] > 0 and ledger["audio_seconds"] == 61.25
     assert verify_bundle(tmp_path / "results/synthetic/media") == ()
-    summary = json.loads((tmp_path / "results/summary.json").read_text())["cloud"][0]
+    summary = json.loads(read_bytes(tmp_path / "results/summary.json").decode("utf-8"))["cloud"][0]
     assert summary["model"] == route
     assert summary["wer"]["rate"] == 0
     assert summary["whole_recording"]["wer"]["rate"] == 0
     assert summary["whole_recording_clips"] == 1
     assert summary["provider_reported_cost_usd"] == .001 and summary["http_failures"] == 0
-    assert "Cloud observations" in (tmp_path / "results/summary.md").read_text()
+    assert "Cloud observations" in read_bytes(tmp_path / "results/summary.md").decode("utf-8")
 
 
 def test_retained_rescoring_is_read_only_and_keeps_failed_attempts_ineligible(tmp_path, monkeypatch):
@@ -93,23 +94,23 @@ def test_retained_rescoring_is_read_only_and_keeps_failed_attempts_ineligible(tm
     failed.parent.mkdir()
     report.update(status="failed", qualification_eligible=False)
     failed.write_text(json.dumps(report))
-    original = {path: path.read_bytes() for path in source.rglob("report.json")}
+    original = {path: read_bytes(path) for path in source.rglob("report.json")}
     monkeypatch.setattr(cloud, "HTTPTransport", lambda: pytest.fail("rescore constructed transport"))
     monkeypatch.setattr(bench, "run_matrix", lambda *a, **kw: pytest.fail("rescore ran inference"))
     output = tmp_path / "rescored"
     assert rescore.main(["--input", str(source), "--output", str(output)]) == 0
-    assert all(path.read_bytes() == body for path, body in original.items())
-    reports = [json.loads(path.read_text()) for path in output.rglob("report.json")]
+    assert all(read_bytes(path) == body for path, body in original.items())
+    reports = [json.loads(read_bytes(path).decode("utf-8")) for path in output.rglob("report.json")]
     assert len(reports) == 2
     for result in reports:
         assert result["scores"]["whole_recording"]["wer"]["rate"] == 0
         assert result["rescoring"]["previous_scores"]["wer"]["rate"] == 0
         assert result["rescoring"]["source_sha256"]
     assert sum(r["qualification_eligible"] for r in reports) == 1
-    summary = json.loads((output / "summary.json").read_text())["cloud"][0]
+    summary = json.loads(read_bytes(output / "summary.json").decode("utf-8"))["cloud"][0]
     assert summary["eligible_clips"] == 1 and summary["attempted_clips"] == 2
     assert summary["whole_recording_clips"] == 1
-    assert "Whole text WER" in (output / "summary.md").read_text()
+    assert "Whole text WER" in read_bytes(output / "summary.md").decode("utf-8")
     with pytest.raises(FileExistsError):
         rescore.rescore(source, output)
     with pytest.raises(ValueError, match="outside the input"):
@@ -147,27 +148,27 @@ def test_offline_overlap_rescoring_matches_production_and_preserves_source(tmp_p
     historical["words"] = [dict(word) for word in report["words"]]
     historical["words"][1]["text"] = right
     path.write_text(json.dumps(historical))
-    original = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    original = {p: read_bytes(p) for p in source.rglob("*") if p.is_file()}
     monkeypatch.setattr(cloud, "HTTPTransport", lambda: pytest.fail("offline rescoring constructed transport"))
     output = tmp_path / "rescored-overlap"
     assert rescore.main(["--input", str(source), "--output", str(output), "--chunk-text-overlap"]) == 0
-    rescored = json.loads((output / path.relative_to(source)).read_text())
+    rescored = json.loads(read_bytes(output / path.relative_to(source)).decode("utf-8"))
     assert rescored["words"] == report["words"]
     assert rescored["rescoring"]["previous_scores"] == historical["scores"]
-    assert all(p.read_bytes() == body for p, body in original.items())
-    summary = json.loads((output / "overlap-summary.json").read_text())["arms"][0]
+    assert all(read_bytes(p) == body for p, body in original.items())
+    summary = json.loads(read_bytes(output / "overlap-summary.json").decode("utf-8"))["arms"][0]
     assert summary["eligible_reports"] == 1 and summary["merged"] == 1 and summary["declined"] == 1
     assert summary["after"]["wer"]["insertion"] < summary["before"]["wer"]["insertion"]
     repeated, = rescore.rescore(output, tmp_path / "rescored-again", chunk_text_overlap=True)
     assert repeated["words"] == rescored["words"]
     compared, = rescore.rescore(source, tmp_path / "compared", chunk_text_overlap=True, comparison=output)
     assert compared["rescoring"]["comparison_scores"] == rescored["scores"]
-    comparison = json.loads((tmp_path / "compared/overlap-summary.json").read_text())["arms"][0]
+    comparison = json.loads(read_bytes(tmp_path / "compared/overlap-summary.json").decode("utf-8"))["arms"][0]
     assert comparison["comparison"] == comparison["after"]
-    samples = json.loads((tmp_path / "compared/boundary-samples.json").read_text())
+    samples = json.loads(read_bytes(tmp_path / "compared/boundary-samples.json").decode("utf-8"))
     assert len(samples["merged"]) == len(samples["declined"]) == 1
     assert samples["merged"][0]["removed_right_prefix"] == "telling you what it thinks "
-    invalid = json.loads((output / path.relative_to(source)).read_text())
+    invalid = json.loads(read_bytes(output / path.relative_to(source)).decode("utf-8"))
     invalid["rescoring"]["source_sha256"] = "0" * 64
     (output / path.relative_to(source)).write_text(json.dumps(invalid))
     with pytest.raises(ValueError, match="same retained reports"):
@@ -178,7 +179,7 @@ def test_offline_overlap_rescoring_matches_production_and_preserves_source(tmp_p
 def test_existing_spend_is_charged_and_unknown_cost_is_reserved(tmp_path):
     run(tmp_path, transport=lambda r: HTTPResponse(200, b'{"text":"Example"}'))
     total = cloud.ledger_total(tmp_path / "spend.jsonl")
-    assert total == Decimal(str(json.loads((tmp_path / "spend.jsonl").read_text().splitlines()[0])["estimate_usd"]))
+    assert total == Decimal(str(json.loads(read_bytes(tmp_path / "spend.jsonl").decode("utf-8").splitlines()[0])["estimate_usd"]))
     with pytest.raises(ValueError, match="ledger exceeds"):
         bench.run_matrix(corpus(tmp_path), config(), tmp_path / "results-next", budget_usd=float(total) * 1.5,
             runner=FakeTools(duration=61.25), sampler_factory=no_gpu_sampler,
@@ -459,7 +460,7 @@ def test_cloud_plus_local_alignment_uses_existing_evidence_pass(tmp_path, monkey
 @pytest.mark.parametrize("reported", [None, 0, .001])
 def test_dispatch_reservation_is_durable_and_completion_supersedes_it(tmp_path, reported):
     def transport(request):
-        row, = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+        row, = [json.loads(line) for line in read_bytes(tmp_path / "spend.jsonl").decode("utf-8").splitlines()]
         assert row["state"] == "dispatching"
         assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(str(row["estimate_usd"]))
         return HTTPResponse(200, json.dumps({"text": "Example", "cost": reported}).encode())
@@ -485,7 +486,7 @@ def test_process_death_between_dispatch_and_completion_keeps_budget_charged(tmp_
         process.join()
         pytest.fail("crash fixture did not exit")
     assert process.exitcode == 23
-    row, = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    row, = [json.loads(line) for line in read_bytes(tmp_path / "spend.jsonl").decode("utf-8").splitlines()]
     assert row["state"] == "dispatching"
     total = cloud.ledger_total(tmp_path / "spend.jsonl")
     assert total == Decimal(str(row["estimate_usd"])) > 0
@@ -525,7 +526,7 @@ def test_known_connection_refusal_completes_reservation_without_spend(tmp_path, 
     report, = run(tmp_path, transport=transport)
     assert report["status"] == "failed" and not report["cloud"]["requests"]
     assert cloud.ledger_total(tmp_path / "spend.jsonl") == 0
-    rows = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(tmp_path / "spend.jsonl").decode("utf-8").splitlines()]
     assert rows and len(rows) % 2 == 0
     assert [r["state"] for r in rows] == ["dispatching", "completed"] * (len(rows) // 2)
     assert len({r["attempt_id"] for r in rows}) == len(rows) // 2

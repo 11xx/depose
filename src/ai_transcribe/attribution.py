@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from ._archive import read_bytes
 from .compact import unpack
 from .domain import EvidenceRecord, IdKind, OpaqueId, Producer, Reference, RegionLabel, Sha256, SpeechMap, Status, Utterance, json_bytes
 
@@ -101,7 +102,7 @@ def publish(writer, header, rows, *, catalogue=None):
         return header, rows
     source = f"records/{header.segmentation_id}.json"
     if catalogue is None:
-        read = lambda path: (writer.directory / path).read_bytes()
+        read = lambda path: read_bytes(writer.directory / path)
         catalogue = _stored_catalogue(source, read) if sets else ()
     indices = {label: index for index, label in enumerate(catalogue)}
     data = {"schema": SCHEMA, "segmentation_id": str(header.segmentation_id), "source": {"path": source},

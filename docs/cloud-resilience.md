@@ -329,8 +329,8 @@ three attempts per ID, `min(512, max(64, 3 * U))` dispatches, and
 not restrict later reconciliation, including when it is zero.
 
 The output is a separate, self-contained bundle containing the source's
-artifacts verbatim and new reconciliation evidence. `--bundle-dir` must be
-outside the source bundle and empty; without it, a unique output is created
+artifacts as logical bytes and additional reconciliation evidence. `--bundle-dir`
+must be outside the source bundle and empty; without it, a unique output is created
 under a sibling `reconciliations` directory. The original bundle, manifest,
 request records and projections are unchanged. The contribution records the
 source manifest digest and the previous cost outcome. Rendering the contribution

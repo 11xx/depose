@@ -7,6 +7,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ._archive import read_bytes
 from .chunk_overlap import RULE, own_chunk_text
 from .attribution import label_key
 from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
@@ -189,7 +190,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
 
 def read_worker_output(path: Path) -> tuple[dict, ...]:
     """Read flushed records; a torn final record remains only in the raw artifact."""
-    body = path.read_bytes()
+    body = read_bytes(path)
     rows = []
     for line in body.splitlines(keepends=True):
         try:

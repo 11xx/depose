@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import Classification, ErrorCode, Problem, ProviderFailure
 from ai_transcribe.local.assets import LocalError, LocalPaths
 from ai_transcribe.evidence import verify_bundle
@@ -120,15 +121,15 @@ def test_regions_shared_across_engines_and_audited_against_ungated_words(tmp_pat
     assert len(totals) == 6
     assert all(g["stratum"] == "technical" and g["eligible_clips"] == 1 for g in totals)
     assert len(bench.language_totals(reports)) == 6
-    text = (output / "summary.md").read_text()
+    text = read_bytes(output / "summary.md").decode("utf-8")
     assert "Region totals per stratum" in text and "Whisper would skip" in text
     assert "selected core time is at most the untrusted-frame floor per control" in text
     assert "Selected core s" in text and "ASR input dispatched s" in text
-    summary = json.loads((output / "summary.json").read_text())
+    summary = json.loads(read_bytes(output / "summary.json").decode("utf-8"))
     assert summary["schema"] == "ai-transcribe-local-benchmark-summary/3"
     assert len(summary["strata"]) == 6
     assert all(g["whisper_audit"]["available_clips"] == 1 for g in summary["strata"])
-    persisted = json.loads((output / "synthetic/run-003/report.json").read_text())
+    persisted = json.loads(read_bytes(output / "synthetic/run-003/report.json").decode("utf-8"))
     assert persisted["region_metrics"]["whisper_audit"]["contained_units"] == 0
 
 
@@ -233,13 +234,13 @@ def test_pure_control_reports_selected_core_tail_allowance_and_input_dispatch(tm
     assert metrics["control_core_passes"] is True
     assert metrics["asr_seconds_dispatched"] == pytest.approx(4 * padding + tail)
     assert metrics["control_inserted_characters"] is not None
-    persisted = json.loads((output / "synthetic/run-002/report.json").read_text())
+    persisted = json.loads(read_bytes(output / "synthetic/run-002/report.json").decode("utf-8"))
     assert persisted["schema"] == "ai-transcribe-local-benchmark/4"
     assert persisted["region_metrics"] == metrics
     groups = [g for g in bench.stratum_totals([gate])]
     assert all(g["selected_core_available_clips"] == 1 and
                g["selected_core_seconds"] == pytest.approx(2 * padding + tail) for g in groups)
-    text = (output / "summary.md").read_text()
+    text = read_bytes(output / "summary.md").decode("utf-8")
     assert "Untrusted-frame floor s | False-positive excess s | Uncovered detector tail s" in text
     assert "at least 95% versus ungated" in text
     assert verify_bundle(output / "synthetic/media") == ()
@@ -264,10 +265,10 @@ def test_retained_control_audit_uses_evidence_and_never_overwrites_reports(tmp_p
     bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"),
         {"models": ["large-v3"], "compute_types": ["float16"], "repeats": 1, "region_policies": ["off", "gate"]},
         output, paths=paths, runner=FakeMedia(), sampler_factory=no_gpu_sampler)
-    hashes = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in output.rglob("*") if p.is_file()}
+    hashes = {p: hashlib.sha256(read_bytes(p)).hexdigest() for p in output.rglob("*") if p.is_file()}
     destination = tmp_path / "controls.json"
     assert control_audit.main([str(output), "--output", str(destination)]) == 0
-    revised = json.loads(destination.read_bytes())
+    revised = json.loads(read_bytes(destination))
     assert revised["schema"] == "ai-transcribe-control-audit/1"
     off, gate = revised["rows"]
     assert gate["status"] == "recomputed"
@@ -277,11 +278,11 @@ def test_retained_control_audit_uses_evidence_and_never_overwrites_reports(tmp_p
     assert gate["metrics"]["control_core_passes"] is True
     assert gate["control_inserted_characters_source"]["basis"] == "report-sourced"
     assert off["metrics"]["control_core_passes"] is False
-    assert hashes == {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in hashes}
+    assert hashes == {p: hashlib.sha256(read_bytes(p)).hexdigest() for p in hashes}
     with pytest.raises(FileExistsError):
         control_audit.main([str(output), "--output", str(destination)])
     track = next((output / "synthetic/media/files").glob("*.track"))
-    track.write_bytes(track.read_bytes() + b"corrupt")
+    track.write_bytes(read_bytes(track) + b"corrupt")
     revised = control_audit.recompute_controls(output)
     assert all(row["status"] == "unavailable" for row in revised["rows"])
 
@@ -330,7 +331,7 @@ def test_skipped_phonotope_reports_distinguish_execution_failure_from_invalid_ev
     for index, report in enumerate(reports, 1):
         assert reason in report["error"] == report["regions"]["reason"]
         assert report["regions"]["pass"]["problems"][0]["code"] == code
-        persisted = json.loads((output / f"synthetic/run-{index:03}/report.json").read_text())
+        persisted = json.loads(read_bytes(output / f"synthetic/run-{index:03}/report.json").decode("utf-8"))
         assert persisted["error"] == report["error"]
     assert verify_bundle(output / "synthetic/media") == ()
 
@@ -518,7 +519,7 @@ def test_invalid_regions_prevent_preflight_and_dispatch(tmp_path, monkeypatch, m
     if mutate:
         with pytest.raises(ProviderFailure, match="Artifact length differs"):
             run()
-        reports = [json.loads((tmp_path / f"results/synthetic/run-{index:03}/report.json").read_text())
+        reports = [json.loads(read_bytes(tmp_path / f"results/synthetic/run-{index:03}/report.json").decode("utf-8"))
                    for index in range(1, 4)]
     else:
         reports = run()
@@ -555,7 +556,7 @@ def test_control_insertion_counts_use_verified_projections_instead_of_report_cou
 
     directory = tmp_path / "media"
     manifest = bundle(directory)
-    header, _ = _projection((directory / manifest.projections[0].path).read_bytes())
+    header, _ = _projection(read_bytes(directory / manifest.projections[0].path))
     report = {"plan_id": str(header.plan_id), "passes": [],
               "recording": {"language": "en", "tags": ["silence-control"],
                             "reference_segments": [{"start": 0, "end": 1, "text": ""}]},

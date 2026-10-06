@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe import cli
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.cloud_generation import GenerationLookup
@@ -44,7 +45,7 @@ def test_later_reconciliation_preserves_source_queries_unresolved_and_exports_la
     assert result.status.processing is Processing.SUCCEEDED
     assert transport.events == [("lookup", "gen-later")]
     assert snapshot(source) == before
-    assert all((destination / name).read_bytes() == data for name, data in before.items() if name != "manifest.json")
+    assert all(read_bytes(destination / name) == read_bytes(source / name) for name in before if name != "manifest.json")
     assert verify_bundle(destination) == ()
     outcome = next(r for r in records(destination) if r.kind == "cloud-cost-reconciliation")
     assert outcome.data["source"]["manifest_sha256"]
@@ -54,7 +55,7 @@ def test_later_reconciliation_preserves_source_queries_unresolved_and_exports_la
     assert report["confirmed_cost_usd"] == .003 and report["reserved_unconfirmed_cost_usd"] > 0
     assert report["requests"][1]["generation"]["cached"]
     render(destination, tmp_path / "exports")
-    usage = json.loads((tmp_path / "exports/usage.json").read_bytes())
+    usage = json.loads(read_bytes(tmp_path / "exports/usage.json"))
     assert usage["confirmed_cost_usd"] == .003 and "example-account" not in json.dumps(usage)
     assert usage["route_report"]["route_suppliers"][1]["reported_providers"] == ["Azure"]
     cached = Transport(lookup=lambda _: pytest.fail("confirmed generation was looked up again"))

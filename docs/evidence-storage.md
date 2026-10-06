@@ -1,0 +1,138 @@
+# Retained evidence storage
+
+Everyday outputs live beneath `--output-dir` (default:
+`$XDG_DATA_HOME/ai-transcribe/transcripts`, falling back to
+`~/.local/share/ai-transcribe/transcripts`). Each source directory holds readable
+exports and `runs/run-<id>/evidence/`. Provider calls use their explicit
+`--bundle-dir`. An evidence directory contains:
+
+- `manifest.json`: bundle identity, status and logical artifact inventory.
+- `records/<id>.json`: plans, clocks, encoding parameters, requests and outcomes.
+- `projections/<id>.jsonl`: attributed transcript records.
+- `files/sha256-<digest>.<ext>`: retained media, exact HTTP bodies and detector artifacts.
+
+SHA-256 names, manifest lengths and references describe logical bytes. After
+manifest publication and closure verification, text and detector artifacts use
+independent, checksummed zstd level-3 frames when storage saves at least 5%.
+Compressed members retain their logical filenames. Their storage prefix is a
+zstd skippable frame containing `ai-transcribe-zstd/1`, followed by one zstd
+frame; ordinary unmarked bytes remain literal. Media containers and codecs,
+including retained WAV used by media tools, keep their original representation.
+Each replacement is staged outside the closure, synchronized, atomically
+renamed and followed by directory synchronization. An interruption leaves a
+valid mixture of literal and compressed members; compression can be retried.
+
+Browse either representation without inference or credentials:
+
+```sh
+ai-transcribe evidence cat /srv/media/job/evidence manifest.json
+ai-transcribe evidence cat /srv/media/job/evidence records/plan-<id>.json
+ai-transcribe evidence verify /srv/media/job/evidence
+```
+
+`cat` writes logical bytes to stdout after bundle verification and accepts only
+an inventoried member or `manifest.json`. For a compressed member, the standard
+`zstd -dc /srv/media/job/evidence/manifest.json` also emits logical bytes.
+Python callers use `ai_transcribe.evidence.read_bytes(path)`.
+Conversion, enrichment, reconciliation and benchmark consumers use this read
+path; literal historical bundles require no migration.
+
+Upload audio is temporary job data. Transport adaptations retain its digest,
+length, sample interval, codec parameters and encoder identity. The preparation
+record describes decoding retained media and its reference PCM digest and
+clock. Byte reproduction requires the same encoder version and bitexact flags.
+Exact HTTP bodies retain the complete dispatched payload, including embedded
+audio. Historical bundles with separate upload audio remain valid.
+
+The binding is `zstandard==0.25.0`, locked in `uv.lock`, under BSD-3-Clause.
+It supports Python 3.12 independently of standard-library zstd availability.
+
+## Codec measurements
+
+`uv run python war/retention_measure.py COPY_A COPY_B` reads disposable bundle
+copies and emits aggregate and individual per-file measurements. It compares
+record packing and trains 8 KiB dictionaries on alternating records before
+measuring the held-out records, including a separate subset of JSON records
+at most 16 KiB. Tables report decimal MB and median in-memory throughput from
+three repetitions; filesystem I/O, fsync and dictionary training are excluded
+from throughput. Packed records include four-byte length delimiters but exclude
+the path index a production archive would require. Dictionary sizes include the
+dictionary itself. These measurements represent a 50-minute podcast and a
+4.5-minute job.
+
+| Job | Level | Logical MB | Stored MB | Ratio | Compress MB/s | Decompress MB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Podcast | 3 | 31.468 | 18.400 | 1.71 | 490.2 | 1132.0 |
+| Podcast | 9 | 31.468 | 18.108 | 1.74 | 89.2 | 735.0 |
+| Podcast | 19 | 31.468 | 17.916 | 1.76 | 7.1 | 1055.7 |
+| Short | 3 | 2.288 | 1.660 | 1.38 | 781.0 | 1080.0 |
+| Short | 9 | 2.288 | 1.658 | 1.38 | 302.2 | 1078.9 |
+| Short | 19 | 2.288 | 1.656 | 1.38 | 14.4 | 971.5 |
+
+Record comparisons:
+
+| Job | Mode | Level | Stored MB | Ratio | Compress MB/s | Decompress MB/s |
+|---|---|---:|---:|---:|---:|---:|
+| Podcast | Independent records | 3 | 1.935 | 1.57 | 624.0 | 1065.1 |
+| Podcast | Independent records | 9 | 1.921 | 1.58 | 139.3 | 953.9 |
+| Podcast | Independent records | 19 | 1.911 | 1.59 | 9.5 | 976.8 |
+| Podcast | Packed records | 3 | 1.781 | 1.71 | 1031.8 | 1328.2 |
+| Podcast | Packed records | 9 | 1.771 | 1.72 | 224.2 | 1246.6 |
+| Podcast | Packed records | 19 | 1.766 | 1.72 | 11.9 | 1124.9 |
+| Podcast | Held-out independent | 3 | 0.159 | 2.77 | 445.9 | 1096.5 |
+| Podcast | Held-out independent | 9 | 0.157 | 2.82 | 95.2 | 1083.9 |
+| Podcast | Held-out independent | 19 | 0.153 | 2.88 | 4.7 | 937.8 |
+| Podcast | Held-out dictionary | 3 | 0.129 | 3.41 | 491.0 | 1591.2 |
+| Podcast | Held-out dictionary | 9 | 0.126 | 3.49 | 55.6 | 1481.7 |
+| Podcast | Held-out dictionary | 19 | 0.124 | 3.56 | 8.3 | 1325.4 |
+| Podcast | Small JSON held-out | 3 | 0.057 | 2.32 | 240.4 | 601.4 |
+| Podcast | Small JSON held-out | 9 | 0.056 | 2.37 | 68.3 | 622.8 |
+| Podcast | Small JSON held-out | 19 | 0.055 | 2.41 | 7.6 | 534.5 |
+| Podcast | Small JSON dictionary | 3 | 0.047 | 2.85 | 348.9 | 989.0 |
+| Podcast | Small JSON dictionary | 9 | 0.044 | 3.01 | 67.0 | 628.6 |
+| Podcast | Small JSON dictionary | 19 | 0.044 | 3.04 | 10.6 | 655.6 |
+| Short | Independent records | 3 | 0.028 | 2.63 | 263.3 | 685.4 |
+| Short | Independent records | 9 | 0.027 | 2.71 | 72.7 | 767.7 |
+| Short | Independent records | 19 | 0.027 | 2.74 | 4.8 | 572.2 |
+| Short | Packed records | 3 | 0.009 | 8.36 | 899.2 | 2570.1 |
+| Short | Packed records | 9 | 0.008 | 8.82 | 194.8 | 2400.8 |
+| Short | Packed records | 19 | 0.008 | 9.26 | 2.9 | 1162.9 |
+| Short | Held-out independent | 3 | 0.011 | 2.13 | 218.2 | 536.6 |
+| Short | Held-out independent | 9 | 0.010 | 2.18 | 75.2 | 624.2 |
+| Short | Held-out independent | 19 | 0.010 | 2.19 | 8.1 | 453.9 |
+| Short | Held-out dictionary | 3 | 0.015 | 1.49 | 327.7 | 850.8 |
+| Short | Held-out dictionary | 9 | 0.015 | 1.52 | 69.2 | 609.8 |
+| Short | Held-out dictionary | 19 | 0.015 | 1.53 | 7.9 | 692.9 |
+| Short | Small JSON held-out | 3 | 0.011 | 2.13 | 220.9 | 530.4 |
+| Short | Small JSON held-out | 9 | 0.010 | 2.18 | 74.9 | 615.7 |
+| Short | Small JSON held-out | 19 | 0.010 | 2.19 | 7.8 | 428.2 |
+| Short | Small JSON dictionary | 3 | 0.015 | 1.49 | 338.6 | 872.1 |
+| Short | Small JSON dictionary | 9 | 0.015 | 1.52 | 72.0 | 784.0 |
+| Short | Small JSON dictionary | 19 | 0.015 | 1.53 | 7.8 | 640.6 |
+
+Dictionary training took 78.5 ms for the podcast and
+10.7 ms for the short job. The small-record subsets contain
+118 and 27 records; their dictionary training took
+14.3 and 4.6 ms.
+
+Level 3 preserves fast writes and reads. Level 9 saves only about 0.293 MB on
+the podcast and 0.002 MB on the short job; level 19 saves about 0.484/0.004 MB
+at substantially higher compression cost. Packing saves about 0.154/0.019 MB
+of records at level 3. Dictionaries improve the podcast holdout slightly,
+while their storage overhead outweighs savings for the short job. Independent
+frames keep member access and crash recovery simple without an index or a
+dictionary dependency.
+
+Whole-bundle storage, measured on disposable copies with upload-audio inventory
+and references removed and closure verification passing before and after
+compression:
+
+| Job | Original bytes | Without separate upload audio | Compressed bytes | Reduction |
+|---|---:|---:|---:|---:|
+| Podcast | 87,217,671 | 75,259,529 | 62,238,853 | 28.6% |
+| Short | 17,754,152 | 15,511,484 | 14,890,020 | 16.1% |
+
+The copies retain historical encoder metadata and exact HTTP payloads. Record
+serialization and reference pruning account for the small difference between
+removed file bytes (11,913,041 / 2,235,698) and the intermediate size reduction.
+The compressor stored 239 podcast members and 48 short-job members as frames.

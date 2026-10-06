@@ -15,6 +15,7 @@ from bisect import bisect_right
 from dataclasses import replace
 from pathlib import Path
 
+from ._archive import open_reader
 from .domain import (Classification, IdKind, OpaqueId, Producer, RegionLabel,
                      Selection, SpeechMap, SpeechRegion)
 from .local.assets import LocalError
@@ -214,16 +215,8 @@ def _invoke(executable, arguments, operation, duration, *, execution=None):
     return envelope["result"]
 
 
-def _regular(path):
-    handle = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
-    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-        handle.close()
-        raise ValueError("phonotope member must be regular")
-    return handle
-
-
 def _document(path, shape):
-    with _regular(path) as handle:
+    with open_reader(path) as handle:
         body = handle.read(64 * 1024 * 1024 + 1)
     if len(body) > 64 * 1024 * 1024:
         raise ValueError("phonotope document exceeds contract limit")
@@ -276,7 +269,7 @@ def _bundle(directory, summary, reference):
 
 def _native_rows(path, track):
     columns = track["columns"]
-    with _regular(path) as handle:
+    with open_reader(path) as handle:
         header = handle.read(12)
         digest, size = hashlib.sha256(header), len(header)
         if header != b"PHTRK001" + struct.pack("<I", len(columns)) or not 1 <= len(columns) <= 256:

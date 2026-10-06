@@ -6,6 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud import HTTPResponse, RESPONSE_MAX_BYTES
 from ai_transcribe.domain import EvidenceManifest, ErrorCode, Processing, Sha256, json_bytes
 from ai_transcribe.evidence import verify_bundle
@@ -52,7 +53,7 @@ def test_openai_exact_payload_grant_response_and_summary(context):
     assert calls[1][1] == calls[2][1]
     directory = Path(request.bundle_dir)
     native = next(r for r in records(directory) if r.kind == "cloud-request")
-    assert (directory / native.data["response"]["path"]).read_bytes() == body
+    assert read_bytes(directory / native.data["response"]["path"]) == body
     assert native.data["requested_model"] == "gpt-transcribe"
     assert native.data["reported_model"] == "reported-example"
     assert native.data["provider_reported_cost_usd"] == .001
@@ -76,7 +77,7 @@ def test_http_error_bodies_are_retained_verbatim(context, status, backend):
     assert result.status.processing is (Processing.UNAVAILABLE if status in (401, 404, 500, 503) else Processing.FAILED)
     directory = Path(request.bundle_dir)
     native = next(r for r in records(directory) if r.kind == "cloud-request")
-    assert (directory / native.data["response"]["path"]).read_bytes() == body
+    assert read_bytes(directory / native.data["response"]["path"]) == body
     assert store.job_status(result.job_id).attempts[-1].state is AttemptState.COMPLETED
     assert verify_bundle(directory) == ()
 
@@ -107,7 +108,7 @@ def test_bounded_or_interrupted_response_declares_gap(context, interrupted):
     assert result.status.reference_integrity.value == "missing"
     directory = Path(request.bundle_dir)
     native = next(r for r in records(directory) if r.kind == "cloud-request")
-    assert (directory / native.data["response"]["path"]).read_bytes() == body[:RESPONSE_MAX_BYTES]
+    assert read_bytes(directory / native.data["response"]["path"]) == body[:RESPONSE_MAX_BYTES]
     assert native.data["response_interrupted"] is interrupted
     assert verify_bundle(directory) == ()
 
@@ -130,7 +131,7 @@ def test_cloud_projection_preserves_available_timing(context, native, origin, wo
     directory = Path(request.bundle_dir)
     data = summary(directory)
     assert data["projection"]["timing_origins"] == ([origin] if origin else [])
-    rows = [json.loads(line) for line in (directory / data["projection"]["file"]).read_bytes().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(directory / data["projection"]["file"]).splitlines()]
     if origin:
         utterance = next(r for r in rows if r["kind"] == "utterance")
         assert utterance["start"] == (4.25 if origin == "engine" else 4)
@@ -361,7 +362,7 @@ def test_cloud_word_ownership_keeps_token_separation(context):
     result = provide(cloud_request(request, "whisper-1"), store=store, policy=policy,
                      runner=TransportTools(duration=62), http_transport=transport)
     data = summary(Path(request.bundle_dir))
-    rows = [json.loads(line) for line in (Path(request.bundle_dir) / data["projection"]["file"]).read_bytes().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(Path(request.bundle_dir) / data["projection"]["file"]).splitlines()]
     utterances = [r for r in rows if r["kind"] == "utterance"]
     assert utterances[1]["text"] == "Example Next"
     assert utterances[1]["start"] == 60.1
@@ -457,7 +458,7 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
     adaptation = plan.data["adaptations"][0]
     assert adaptation["format"] == extension
     assert "audio" not in adaptation
-    assert not any(a.role == "cloud-input" for a in EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes()).files)
+    assert not any(a.role == "cloud-input" for a in EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json")).files)
     if backend == "openrouter":
         audio = base64.b64decode(json.loads(payloads[0].body)["input_audio"]["data"])
     else:
@@ -472,18 +473,18 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
     assert float(probe["format"].get("start_time", 0)) == 0
     assert probe["streams"][0]["codec_name"] == adaptation["codec"]
     preparation = next(r for r in records(directory) if r.kind == "preparation")
-    retained = next(a for a in EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes()).files
+    retained = next(a for a in EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json")).files
                     if a.role == "retained-audio")
     reference = tmp_path / "reference.wav"
     subprocess.run(["ffmpeg", "-v", "error", "-i", str(directory / retained.path),
                     "-af", preparation.options["filters"], "-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1",
                     str(reference)], check=True)
-    assert str(Sha256.of(reference.read_bytes())) == preparation.data["output"]["sha256"]
+    assert str(Sha256.of(read_bytes(reference))) == preparation.data["output"]["sha256"]
     regenerated = tmp_path / f"regenerated.{extension}"
     subprocess.run(["ffmpeg", "-v", "error", "-i", str(reference), "-map", "0:a:0", "-vn",
                     "-map_metadata", "-1", "-af", adaptation["filters"], "-bitexact", "-flags:a", "+bitexact",
                     *adaptation["codec_args"], str(regenerated)], check=True)
-    assert regenerated.read_bytes() == audio
+    assert read_bytes(regenerated) == audio
     assert verify_bundle(directory) == ()
 
 

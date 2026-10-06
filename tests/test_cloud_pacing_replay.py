@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud_pacing import RoutePace
 from ai_transcribe.cloud_retry import DEFAULTS
 
@@ -52,7 +53,7 @@ def replay(trace, interval, *, paced):
 
 
 def test_trace_preserves_retained_statuses_and_has_no_private_identifiers():
-    trace = json.loads(TRACE.read_text())
+    trace = json.loads(read_bytes(TRACE).decode("utf-8"))
     requests = [r for job in trace["jobs"] for r in job["requests"]]
     assert len(trace["jobs"]) == 34 and len(requests) == 227
     assert sum(r["status"] == 429 for r in requests) == 104
@@ -65,7 +66,7 @@ def test_trace_preserves_retained_statuses_and_has_no_private_identifiers():
     (1, 32, 0, 31, 278.810), (2, 99, 0, 98, 541.886), (3, 120, 0, 119, 879.428),
     (4, 131, 0, 130, 1088.996), (6, 157, 0, 156, 1525.623)])
 def test_minimum_interval_server_replay(interval, unpaced_429, refused, avoided, pacing_seconds):
-    trace = json.loads(TRACE.read_text())
+    trace = json.loads(read_bytes(TRACE).decode("utf-8"))
     baseline = replay(trace, interval, paced=False)
     scheduled = replay(trace, interval, paced=True)
     assert sum(s == 429 for s in baseline["outcomes"].values()) == unpaced_429

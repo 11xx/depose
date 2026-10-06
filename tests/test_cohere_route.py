@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ai_transcribe.evidence import read_bytes
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -107,9 +108,9 @@ def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(contex
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure=failure, null=null))
     assert calls == ["cohere-transcribe", "qwen3-align"]
     assert verify_bundle(request.bundle_dir) == ()
-    manifest = json.loads((Path(request.bundle_dir) / "manifest.json").read_text())
+    manifest = json.loads(read_bytes(Path(request.bundle_dir) / "manifest.json").decode("utf-8"))
     projection = Path(request.bundle_dir) / manifest["projections"][0]["path"]
-    utterances = [json.loads(line) for line in projection.read_text().splitlines() if '"kind":"utterance"' in line]
+    utterances = [json.loads(line) for line in read_bytes(projection).decode("utf-8").splitlines() if '"kind":"utterance"' in line]
     assert utterances
     assert all("Example" in row["text"] for row in utterances)
     if failure or null:
@@ -202,7 +203,7 @@ def test_repetition_observation_survives_projection_and_alignment(context, tmp_p
     assert result.status.processing is Processing.SUCCEEDED
     assert calls == (["cohere-transcribe", "qwen3-align"] if timing == "word" else ["cohere-transcribe"])
     projection_path, = (Path(request.bundle_dir) / "projections").glob("*.jsonl")
-    rows = [json.loads(line) for line in projection_path.read_text().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(projection_path).decode("utf-8").splitlines()]
     utterance = next(row for row in rows if row["kind"] == "utterance")
     assert utterance["text"] == "你好世界" * 3
     assert any(row["kind"] == "review-flag" and row["utterance_id"] == utterance["id"]
@@ -224,9 +225,9 @@ def test_generation_truncation_is_typed_and_preserves_partial_projection(context
     problem = next(problem for problem in result.problems if problem.code is ErrorCode.GENERATION_TRUNCATED)
     assert problem.recovery[0].arguments["windows"]
     assert verify_bundle(request.bundle_dir) == ()
-    manifest = json.loads((Path(request.bundle_dir) / "manifest.json").read_text())
+    manifest = json.loads(read_bytes(Path(request.bundle_dir) / "manifest.json").decode("utf-8"))
     projection = Path(request.bundle_dir) / manifest["projections"][0]["path"]
-    rows = [json.loads(line) for line in projection.read_text().splitlines()]
+    rows = [json.loads(line) for line in read_bytes(projection).decode("utf-8").splitlines()]
     assert any(row.get("kind") == "utterance" and "Example" in row["text"] for row in rows)
     assert any(row.get("kind") == "coverage" and row["state"] == "failed" for row in rows)
 
@@ -293,7 +294,7 @@ def test_language_pass_supplies_cohere_windows_and_keeps_unsupported_outcomes(co
     transcribe = engine_worker(policy, tmp_path, monkeypatch, calls)
 
     def run(request_path, output_path, **options):
-        if json.loads(request_path.read_bytes()).get("mode") != "identify-language":
+        if json.loads(read_bytes(request_path)).get("mode") != "identify-language":
             return transcribe(request_path, output_path, **options)
         calls.append("identify-language")
         assets = verify_model(options["model_digest"], paths=policy.paths)

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.attribution import read_map
 from ai_transcribe.domain import ChunkPlan, EvidenceManifest, EvidenceRecord, Selection, ProviderFailure
 from ai_transcribe.evidence import verify_bundle, _projection
@@ -23,12 +24,12 @@ def selection_metrics(report, directory):
     issues = verify_bundle(directory, phonotope_contracts=contracts)
     if issues:
         raise ValueError("retained bundle failed verification")
-    manifest = EvidenceManifest.from_bytes((directory / "manifest.json").read_bytes())
+    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     inventory = {artifact.path: artifact for artifact in manifest.records}
     def record(path):
         if path not in inventory:
             raise ValueError("control evidence must name a retained record")
-        return EvidenceRecord.from_bytes((directory / path).read_bytes())
+        return EvidenceRecord.from_bytes(read_bytes(directory / path))
     region_pass = report["regions"]["pass"]
     if region_pass is None or region_pass["status"]["processing"] != "succeeded":
         raise ValueError("control has no successful retained region pass")
@@ -56,7 +57,7 @@ def selection_metrics(report, directory):
         raise ValueError("control has no retained native vocal evidence")
     metrics.update(selected_core_seconds=samples / plan.sample_rate,
                    uncovered_detector_tail_seconds=detector_tail_seconds(detected, reference))
-    return metrics, {"manifest_sha256": hashlib.sha256((directory / "manifest.json").read_bytes()).hexdigest(),
+    return metrics, {"manifest_sha256": hashlib.sha256(read_bytes(directory / "manifest.json")).hexdigest(),
         "records": [inventory[path].to_dict() for path in
                     (region_pass["record"]["path"], plan_path, selection_path,
                      f"records/{detected_record.id}.json")],
@@ -69,7 +70,7 @@ def inserted_characters(report, directory):
     try:
         if verify_bundle(directory):
             raise ValueError("retained bundle failed verification")
-        body = (directory / "manifest.json").read_bytes()
+        body = read_bytes(directory / "manifest.json")
         manifest = EvidenceManifest.from_bytes(body)
         expected = {p["record"]["path"] for p in report.get("passes", []) if p.get("record")}
         candidates = []
@@ -92,7 +93,7 @@ def inserted_characters(report, directory):
 def recompute_controls(run):
     reports = []
     for path in sorted(run.glob("*/run-*/report.json")):
-        body = path.read_bytes()
+        body = read_bytes(path)
         report = json.loads(body)
         if report.get("schema") not in ("ai-transcribe-local-benchmark/3", "ai-transcribe-local-benchmark/4"):
             raise ValueError("unsupported retained benchmark report")
