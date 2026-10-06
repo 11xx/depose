@@ -1,10 +1,21 @@
-"""Stdlib scoring over source-clock words and explicitly annotated windows."""
+"""Scoring over source-clock words and explicitly annotated windows."""
 from __future__ import annotations
 
 import math
 import unicodedata
+from functools import cache
 
-NORMALIZATION = "nfkc-casefold-letter-number-mark-spaces/1"
+NORMALIZATION = "nfkc-casefold-letter-number-mark-spaces-opencc-1.4.2-t2s/2"
+
+
+@cache
+def chinese_converter():
+    from importlib.metadata import version
+    from opencc import OpenCC
+
+    if version("opencc") != "1.4.2":
+        raise ValueError("benchmark normalization requires opencc==1.4.2")
+    return OpenCC("t2s.json")
 
 
 def normalize(text: str) -> str:
@@ -15,6 +26,8 @@ def normalize(text: str) -> str:
 
 def units(text, language, *, characters=False):
     normalized = normalize(text)
+    if language == "zh":
+        normalized = chinese_converter().convert(normalized)
     return list(normalized.replace(" ", "")) if characters or language == "zh" else normalized.split()
 
 

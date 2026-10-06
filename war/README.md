@@ -213,14 +213,19 @@ is null because its denominator is zero.
 
 ### Scores and timing
 
-Scoring uses only the Python standard library. Normalization
-`nfkc-casefold-letter-number-mark-spaces/1` applies Unicode NFKC and casefold,
+Normalization
+`nfkc-casefold-letter-number-mark-spaces-opencc-1.4.2-t2s/2` applies Unicode NFKC and casefold,
 keeps letters, numbers and combining marks, replaces other characters with
 spaces, then collapses whitespace. English and Brazilian Portuguese use
 whitespace words for WER and non-space characters for CER. Accents are kept;
 names and numbers receive no spelling or spoken-number expansion. Chinese
-uses non-space characters for CER; WER is unavailable. There is no Chinese
-script conversion or external word segmentation.
+uses non-space characters for CER; WER is unavailable. Chinese reference and
+hypothesis text fold to Simplified with the `t2s.json` dictionaries in
+[OpenCC 1.4.2](https://pypi.org/project/OpenCC/1.4.2/) (Apache-2.0), pinned in
+the dev dependency group and hash-locked in `uv.lock`. Folding also applies to
+lexical timing matches; it does not translate regional vocabulary or segment
+words. Every score retains this normalization version. Run `uv sync --group dev`
+to install the scoring dependencies; engine runtimes remain separate.
 
 Levenshtein distance gives substitutions, deletions (omissions) and insertions.
 Equal-cost paths prefer diagonal, deletion, then insertion. Rates are

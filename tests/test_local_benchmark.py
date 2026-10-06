@@ -63,6 +63,22 @@ def test_partial_annotations_timing_and_controls():
     assert score({"language": "en"}, [word("hello", 0, 1)])["wer"] is None
 
 
+@pytest.mark.parametrize("reference,hypothesis", [
+    ("傳統與简体中文，電腦學習", "传统与簡體中文 电脑学习"),
+    ("頭髮乾燥，發展科技", "头发干燥 发展科技"),
+    ("歡迎 ４２ café", "欢迎 42 café"),
+])
+def test_mixed_chinese_scripts_fold_before_character_and_timing_scores(reference, hypothesis):
+    clip = {"language": "zh", "reference_segments": [{"start": 0, "end": 2, "text": reference}],
+            "word_boundaries": [{"start": 0, "end": 2,
+                                 "words": [{"start": .2, "end": 1.8, "text": reference}]}]}
+    result = score(clip, [word(hypothesis, .2, 1.8)])
+    assert result["cer"]["rate"] == 0
+    assert result["timestamps"]["unmatched_units"] == 0
+    assert result["timestamps"]["p95_seconds"] == 0
+    assert result["normalization"] == "nfkc-casefold-letter-number-mark-spaces-opencc-1.4.2-t2s/2"
+
+
 def test_language_totals_pool_counts_and_exclude_failed_attempts():
     first = {"recording": {"language": "en"},
              "variant": {"model": "large-v3", "compute_type": "float16", "repeat": 1},
