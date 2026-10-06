@@ -91,6 +91,9 @@ def test_unmeasured_admission_proceeds_and_cpu_does_not_probe(monkeypatch):
 
 
 def test_compute_model_and_unknown_requirements_are_explicit():
+    cohere = catalog.gpu_memory_requirement("cohere-transcribe", "bfloat16")
+    assert (cohere.peak_mb, cohere.provenance, cohere.units) == (4919, "measured", "MiB")
+    assert "35 seconds" in cohere.basis and "RTX 3080" in cohere.basis
     assert catalog.gpu_memory_requirement("large-v3", "int8_float16").peak_mb == 2300
     assert catalog.gpu_memory_requirement("turbo", "float16").provenance == "estimated"
     assert catalog.gpu_memory_requirement("unclassified-model", "float16").peak_mb >= 4200

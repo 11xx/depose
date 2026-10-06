@@ -116,10 +116,10 @@ Avoid `--force` during benchmarking unless you intentionally want to pay again.
 
 ## Local qualification benchmark
 
-`local_benchmark.py` compares the owned faster-whisper worker over private local
-recordings. It uses acquisition, preparation, fixed 60-second segmentation and
+`local_benchmark.py` compares transcription routes and optional evidence passes
+over private local recordings. It uses acquisition, preparation, fixed 60-second segmentation and
 one-second padded planning from the media library. Every matrix entry for a
-recording consumes the same prepared samples, speech map and chunk plan. It
+recording consumes the same prepared samples and initial speech map and plan. It
 never calls a cloud backend, installs assets or downloads models.
 
 The corpus manifest and recordings must live outside the repository. Results
@@ -143,9 +143,9 @@ uv run --offline python war/local_benchmark.py \
   --output /path/to/private-results/qualification-001 --run
 ```
 
-`war/local_bench.toml` defines the matrix: faster-whisper, friendly names
-`large-v3` and `turbo`, CUDA `float16` and `int8_float16`, three repetitions,
-batch size 1. Model selectors may also be pinned manifest digests. Names are
+`war/local_bench.toml` defines arms: faster-whisper with friendly names
+`large-v3` and `turbo`, CUDA `float16` and `int8_float16`, and Cohere transcription
+with a Qwen3 alignment pass, each with three repetitions and batch size 1. Model selectors may also be pinned manifest digests. Names are
 resolved and verified before execution; each report retains the resolved model
 and runtime identity digests. `--config /path/to/local-config.toml` selects a
 private configuration. Only batch size 1 is supported by this harness.
@@ -230,7 +230,7 @@ to install the scoring dependencies; engine runtimes remain separate.
 Levenshtein distance gives substitutions, deletions (omissions) and insertions.
 Equal-cost paths prefer diagonal, deletion, then insertion. Rates are
 `(substitutions + deletions + insertions) / reference units`, represented as
-fractions. The summary pools counts per language/model/compute/repetition;
+fractions. The summary pools counts per language/arm/model/compute/repetition;
 it does not average clip percentages. Only complete runs with matching
 observed device, compute type and model identity enter those totals.
 
@@ -262,7 +262,7 @@ ineligible for qualification totals.
 ### Measurements and retained output
 
 Each `<recording-id>/run-NNN/` contains `request.json`, raw `worker.jsonl` and
-`report.json` (`ai-transcribe-local-benchmark/1`). The report retains annotations,
+`report.json` (`ai-transcribe-local-benchmark/2`). The report retains annotations,
 owned asset identities, observed engine versions/device/compute, effective
 options, lifted words, scores, terminal status and timing. Missing, interrupted
 or partial terminal output cannot qualify as a complete run. The recording's
@@ -301,22 +301,61 @@ operator-run measurements. Reports support dated catalog observations; they
 do not change defaults automatically. The cloud runner and `bench.toml` retain
 their independent paid-pass controls.
 
-### Cohere with serial Qwen alignment
+### Route and pass arms
 
-Add `routes = ["local:cohere-transcribe"]` to the local benchmark settings to
-append the composed route beside the faster-whisper matrix. Use `models = []`
-for a composition-only run. CUDA selects BF16; a CPU profile selects FP32.
-Preview mode does not import an engine, install assets or load models.
-The route requires already verified `cohere-transcribe` and `qwen3-align` aliases
-and both installed runtime families. Setup is documented in
+Each `[[settings.arms]]` table has a unique safe `id`, a transcription `route`
+and an optional `passes = ["qwen3-align"]`. Supported routes are
+`local:faster-whisper`, `local:cohere-transcribe` and `retained:cloud`.
+Faster-whisper arms use `models` and `compute_types` lists and native timing;
+they have no auxiliary passes. Cohere supports text alone (`passes = []`) or
+serial Qwen alignment. CUDA transformer stages select BF16; CPU selects FP32.
+The `models`/`compute_types` settings shorthand describes a native Whisper arm.
+`routes` is rejected; a route ID never implies an alignment pass.
+
+```toml
+[settings]
+profile = "cuda"
+repeats = 1
+
+[[settings.arms]]
+id = "cohere-align"
+route = "local:cohere-transcribe"
+passes = ["qwen3-align"]
+
+[[settings.arms]]
+id = "retained-cloud-align"
+route = "retained:cloud"
+passes = ["qwen3-align"]
+[settings.arms.bundles]
+synthetic-conversation = "/srv/private-evidence/recording/evidence"
+```
+
+Retained bundle mappings belong in a private config outside the repository.
+Each bundle must have a successful cloud transcription, verified artifact
+closure and reference PCM and clock identical to the benchmark recording.
+The harness copies that evidence into its private output and aligns the exact
+retained window hypotheses. It never submits cloud transcription. Missing
+recording mappings are skipped with a reason. A changed or mismatched source
+refuses execution. The source bundle remains immutable. Retained arms also
+support `passes = []` for scoring existing timing.
+
+Cohere requires an already verified `cohere-transcribe` alias and its installed
+runtime family; an alignment pass independently requires verified `qwen3-align`
+assets. Setup is documented in
 [local runtime management](../docs/local-runtime.md#composed-route-setup).
+The adapter retains the capped child plan, raw stage requests, hypotheses,
+alignment units, identities and projections in the recording's evidence bundle.
+Reports attribute transcription and alignment separately. Truncated transcription
+does not dispatch alignment. Failed passes preserve supplied text; null word
+intervals remain null and use their containing utterance midpoint only for text
+window scoring, never for word-boundary error. Partial attempts stay diagnostic
+and do not qualify.
 
-The adapter calls the provider's serial engine over the recording's shared PCM,
-speech map and source plan. It retains the capped child plan, raw stage requests,
-hypotheses, alignment units, model/runtime/licence identities and projections in
-the recording's evidence bundle. Reports identify both stages, their load and
-inference times, their separate admission observations, and the shared source
-plan. Stage identity mismatches, refusals, null units and incomplete alignment
-exclude the attempt from qualification totals. Memory sampling covers the full
-serial pipeline and remains total device usage rather than isolated per-stage
-allocation. No corpus or model weights belong in this workspace.
+Each local stage reports its own sampled baseline and memory peak as well as
+load/inference time and admission evidence. Total pipeline memory is sampled
+separately. Peaks are total device usage, including resident applications;
+per-stage deltas are peak minus that stage's baseline. The Cohere BF16 catalog
+requirement is measured: 4,919 MiB above baseline on an RTX 3080 with batch-one
+windows of at most 35 seconds. Admission adds its configured margin. Qwen3
+memory remains a duration-scaled estimate until stage measurements qualify it.
+No corpus or model weights belong in this workspace.

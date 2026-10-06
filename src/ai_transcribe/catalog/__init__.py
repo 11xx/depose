@@ -30,7 +30,8 @@ UNKNOWN_MEMORY = (
     GPUMemoryRequirement("float16", 6000, "estimated", "Largest catalog Whisper peak plus headroom for unclassified manifests"),
     GPUMemoryRequirement("int8_float16", 3500, "estimated", "Largest catalog Whisper peak plus headroom for unclassified manifests"),
 )
-COHERE_MEMORY = (GPUMemoryRequirement("bfloat16", 6656, "estimated", "Batch one with at most 35 seconds of PCM; unqualified"),)
+COHERE_MEMORY = (GPUMemoryRequirement("bfloat16", 4919, "measured",
+    "Sampled peak above resident baseline on RTX 3080; batch one, BF16, at most 35 seconds of PCM"),)
 ALIGNER_REFERENCE_SECONDS = 35.0
 ALIGNER_FIXED_MEMORY_MB = 2048
 ALIGNER_VARIABLE_MEMORY_MB = 1024

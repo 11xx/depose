@@ -148,7 +148,8 @@ def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context
     assert result.status.result_kind is ResultKind.PARTIAL
     rows = [row for row in records(Path(request.bundle_dir)) if row.kind == "inference"]
     admissions = {row.data["engine"]: row.data["gpu_admission"] for row in rows}
-    assert admissions["cohere-transcribe"]["required_mb"] == 7168
+    assert admissions["cohere-transcribe"]["required_mb"] == 5431
+    assert admissions["cohere-transcribe"]["requirement"]["provenance"] == "measured"
     assert admissions["qwen3-align"]["required_mb"] == 3584
     assert admissions["qwen3-align"]["status"] == "refused"
     assert admissions["qwen3-align"]["requirement"]["provenance"] == "estimated"

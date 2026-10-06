@@ -93,7 +93,10 @@ def percentile(values, probability):
 
 
 def in_span(items, span):
-    return [item for item in items if span["start"] <= (item["start"] + item["end"]) / 2 < span["end"]]
+    def midpoint(item):
+        bounds = item if item["start"] is not None else item["scoring_span"]
+        return (bounds["start"] + bounds["end"]) / 2
+    return [item for item in items if span["start"] <= midpoint(item) < span["end"]]
 
 
 def repetition_loops(tokens):

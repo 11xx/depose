@@ -300,7 +300,8 @@ def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path,
     clip["reference_segments"][0]["text"] = "Example text"
     manifest(tmp_path, [clip])
     corpus = load_corpus(path, repository=tmp_path / "repository")
-    settings = {"models": [], "routes": ["local:cohere-transcribe"], "profile": "cpu", "repeats": 1}
+    settings = {"arms": [{"id": "cohere-align", "route": "local:cohere-transcribe", "passes": ["qwen3-align"]}],
+                "profile": "cpu", "repeats": 1}
     output, calls = tmp_path / "results", []
     reports = bench.run_matrix(corpus, settings, output, paths=paths, runner=FakeTools(duration=61.25),
         launcher=engine_worker(policy, tmp_path, monkeypatch, calls), sampler_factory=no_gpu_sampler)
@@ -309,6 +310,8 @@ def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path,
     assert report["status"] == "complete" and report["qualification_eligible"]
     assert report["plan_id"] != report["source_plan_id"]
     assert [stage["engine"] for stage in report["stages"]] == ["cohere-transcribe", "qwen3-align"]
+    assert [entry["kind"] for entry in report["passes"]] == ["transcribe", "align"]
+    assert all(stage["resources"]["rss"]["peak_bytes"] == 1024 ** 2 for stage in report["stages"])
     assert all(word["timing_origin"] == "aligned" for word in report["words"])
     assert verify_bundle(output / "synthetic/media") == ()
     assert (output / "summary.md").is_file()
@@ -317,9 +320,11 @@ def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path,
 def test_matrix_appends_explicit_composition_without_reordering_baselines():
     settings = {"repeats": 1}
     before = bench.variants(settings)
-    after = bench.variants({**settings, "routes": ["local:cohere-transcribe"]})
+    after = bench.variants({**settings, "arms": [{"id": "whisper", "route": "local:faster-whisper"},
+        {"id": "cohere-align", "route": "local:cohere-transcribe", "passes": ["qwen3-align"]}]})
     assert after[:-1] == before
     assert after[-1]["compute_type"] == "bfloat16"
+    assert after[-1]["passes"] == ["qwen3-align"]
 
 
 @pytest.mark.parametrize("silent,fail", [(False, False), (True, False), (False, True)])
@@ -423,7 +428,7 @@ def test_dry_run_does_not_verify_or_load_and_cloud_preview_still_works(tmp_path,
     monkeypatch.setattr(bench, "verify_model", lambda *args, **kwargs: pytest.fail("verified on dry run"))
     assert bench.main(["--manifest", str(path), "--output", str(tmp_path / "results")]) == 0
     assert not (tmp_path / "results").exists()
-    assert json.loads(capsys.readouterr().out)["attempts"] == 12
+    assert json.loads(capsys.readouterr().out)["attempts"] == 15
     assert cloud.main([]) == 0
     assert "Dry run only" in capsys.readouterr().out
 
@@ -452,3 +457,128 @@ def test_cloud_benchmark_recognizes_successful_provider_manifest(tmp_path):
     manifest.write_text('{"status":{"processing":"succeeded"}}')
     assert cloud.existing_skip_reason(tmp_path / "run", output, False) == "successful provider bundle exists"
     assert cloud.existing_skip_reason(tmp_path / "run", output, True) is None
+
+
+@pytest.mark.parametrize("passes", [[], ["qwen3-align"]])
+def test_cohere_pass_is_optional_and_retains_text_on_alignment_failure(tmp_path, monkeypatch, passes):
+    from test_cohere_route import install, engine_worker
+    from test_media_stages import FakeTools
+    from ai_transcribe.provider import ProviderPolicy
+
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    policy = ProviderPolicy(paths=paths, credentials={})
+    install(policy, tmp_path)
+    path, clip = manifest(tmp_path)
+    clip["language"] = "pt-BR"
+    manifest(tmp_path, [clip])
+    calls = []
+    worker = engine_worker(policy, tmp_path, monkeypatch, calls, failure="inference" if passes else None)
+    settings = {"profile": "cpu", "repeats": 1,
+                "arms": [{"id": "cohere", "route": "local:cohere-transcribe", "passes": passes}]}
+    reports = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, tmp_path / "results",
+        paths=paths, runner=FakeTools(duration=61.25), launcher=worker, sampler_factory=no_gpu_sampler)
+    report, = reports
+    assert calls == ["cohere-transcribe", *passes]
+    assert report["words"] and "Example" in " ".join(w["text"] for w in report["words"])
+    assert report["qualification_eligible"] is (not passes)
+
+
+@pytest.mark.parametrize("passes", [[], ["qwen3-align"]])
+def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(context, tmp_path, monkeypatch, passes):
+    from dataclasses import replace
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.provider import provide
+    from test_cohere_route import install, engine_worker
+    from test_enrich import tree
+    from test_media_stages import FakeTools
+
+    request, policy, store = context
+    install(policy, tmp_path)
+    request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", retain_pcm=True,
+                      languages=("pt",), region_mode="off")
+    provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
+            http_transport=lambda payload: HTTPResponse(200, b'{"text":" Example text "}'))
+    source = Path(request.bundle_dir)
+    before = tree(source)
+    path, clip = manifest(tmp_path)
+    clip["language"] = "pt-BR"
+    manifest(tmp_path, [clip])
+    calls = []
+    settings = {"profile": "cpu", "repeats": 1, "arms": [{"id": "cloud-align", "route": "retained:cloud",
+                "passes": passes, "bundles": {"synthetic": str(source)}}]}
+    reports = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, tmp_path / "results",
+        paths=policy.paths, runner=FakeTools(duration=61.25), launcher=engine_worker(policy, tmp_path, monkeypatch, calls),
+        sampler_factory=no_gpu_sampler)
+    report, = reports
+    assert calls == passes
+    assert report["qualification_eligible"], report
+    assert report["retained_source"]["manifest_sha256"]
+    assert report["passes"][0]["retained"]
+    assert tree(source) == before
+    assert verify_bundle(tmp_path / "results/synthetic/run-001/evidence") == ()
+
+
+from test_provider_surface import context
+
+
+@pytest.mark.parametrize("arm", [
+    {"id": "fused", "route": "local:cohere+qwen3-align"},
+    {"id": "native", "route": "local:faster-whisper", "passes": ["qwen3-align"]},
+    {"id": "cloud", "route": "openai:gpt-transcribe"},
+])
+def test_arm_config_rejects_fused_routes_and_paid_transcription(arm):
+    with pytest.raises(ValueError):
+        bench.variants({"arms": [arm]})
+
+
+def test_stage_sampling_has_separate_baselines_and_peaks(monkeypatch):
+    import local_route
+    samplers = []
+    observations = iter([100, 300, 200, 260])
+    def factory(interval):
+        sampler = ResourceSampler(interval, rss_reader=lambda: 1,
+            gpu_reader=lambda: {"0": {"used_bytes": next(observations), "total_bytes": 1000}})
+        samplers.append(sampler)
+        return sampler
+    monkeypatch.setattr(local_route, "_infer", lambda *args, **kwargs: None)
+    measured = local_route.MeasuredInference(factory, 100)
+    measured(SimpleNamespace(engine="cohere-transcribe"))
+    measured(SimpleNamespace(engine="qwen3-align"))
+    cohere = measured.resources["cohere-transcribe"]["vram"]["devices"]["0"]
+    aligner = measured.resources["qwen3-align"]["vram"]["devices"]["0"]
+    assert (cohere["baseline_bytes"], cohere["peak_bytes"]) == (100, 300)
+    assert (aligner["baseline_bytes"], aligner["peak_bytes"]) == (200, 260)
+
+
+def test_missing_retained_mapping_is_explicitly_skipped(tmp_path):
+    path, _ = manifest(tmp_path)
+    settings = {"profile": "cpu", "repeats": 1,
+                "arms": [{"id": "cloud", "route": "retained:cloud", "passes": []}]}
+    reports = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, tmp_path / "results",
+        runner=FakeMedia(), launcher=lambda *args, **kwargs: pytest.fail("worker started"), sampler_factory=no_gpu_sampler)
+    report, = reports
+    assert report["status"] == "skipped"
+    assert report["error"] == "no retained cloud bundle for recording"
+    assert not report["qualification_eligible"]
+
+
+def test_truncated_cohere_never_dispatches_alignment(tmp_path, monkeypatch):
+    from test_cohere_route import install, engine_worker
+    from test_media_stages import FakeTools
+    from ai_transcribe.provider import ProviderPolicy
+
+    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    policy = ProviderPolicy(paths=paths, credentials={})
+    install(policy, tmp_path)
+    path, clip = manifest(tmp_path)
+    clip["language"] = "pt-BR"
+    manifest(tmp_path, [clip])
+    calls = []
+    settings = {"profile": "cpu", "repeats": 1,
+                "arms": [{"id": "cohere", "route": "local:cohere-transcribe", "passes": ["qwen3-align"]}]}
+    report, = bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), settings, tmp_path / "results",
+        paths=paths, runner=FakeTools(duration=61.25), sampler_factory=no_gpu_sampler,
+        launcher=engine_worker(policy, tmp_path, monkeypatch, calls, failure="truncation"))
+    assert calls == ["cohere-transcribe"]
+    assert report["status"] == "failed" and not report["qualification_eligible"]
+    assert report["words"]

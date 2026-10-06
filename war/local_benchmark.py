@@ -8,6 +8,7 @@ import hashlib
 import itertools
 import json
 import platform
+import re
 import sys
 import time
 import tomllib
@@ -32,7 +33,7 @@ from local_scores import percentile, rate, score
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 PRODUCER = Producer("ai-transcribe.local-benchmark", "1")
-SCHEMA = "ai-transcribe-local-benchmark/1"
+SCHEMA = "ai-transcribe-local-benchmark/2"
 
 
 def write_json(path, value):
@@ -51,10 +52,9 @@ def variants(settings):
         raise ValueError("profile must be cuda or cpu")
     models = settings.get("models", ["large-v3", "turbo"])
     computes = settings.get("compute_types", ["float16", "int8_float16"])
-    routes = settings.get("routes", [])
-    if not isinstance(routes, list) or any(route != "local:cohere-transcribe" for route in routes):
-        raise ValueError("routes accepts local:cohere-transcribe")
-    if (not isinstance(models, list) or not models and not routes or any(not isinstance(model, str) or not model for model in models)
+    if "routes" in settings:
+        raise ValueError("use arms with a transcription route and explicit passes")
+    if (not isinstance(models, list) or any(not isinstance(model, str) or not model for model in models)
             or not isinstance(computes, list) or not computes
             or any(compute not in ("float16", "int8_float16") for compute in computes)):
         raise ValueError("models must be names/digests and compute_types float16 or int8_float16")
@@ -62,14 +62,45 @@ def variants(settings):
     if type(repeats) is not int or not 1 <= repeats <= 100:
         raise ValueError("repeats must be an integer from 1 to 100")
     number(settings.get("sample_interval_seconds", .5), "sample interval", positive=True)
-    return [{"engine": "faster-whisper", "model": model, "compute_type": compute,
-             "profile": profile, "batch_size": 1, "repeat": repeat}
-            for model, compute, repeat in itertools.product(dict.fromkeys(models), dict.fromkeys(computes),
-                                                          range(1, repeats + 1))] + [
-        {"engine": "cohere-transcribe", "model": "cohere-transcribe", "route": route,
-         "compute_type": compute_types("cohere-transcribe", profile)[0], "profile": profile,
-         "batch_size": 1, "repeat": repeat}
-        for route, repeat in itertools.product(dict.fromkeys(routes), range(1, repeats + 1))]
+    arms = settings.get("arms", [{"id": "whisper", "route": "local:faster-whisper", "models": models,
+                                  "compute_types": computes}])
+    if not isinstance(arms, list) or not arms:
+        raise ValueError("arms must contain at least one arm")
+    result, seen = [], set()
+    for arm in arms:
+        if not isinstance(arm, dict) or set(arm) - {"id", "route", "models", "compute_types", "passes", "bundles"}:
+            raise ValueError("unknown arm option")
+        identifier = arm.get("id")
+        if not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", identifier) or identifier in seen:
+            raise ValueError("arm IDs must be unique safe names")
+        seen.add(identifier)
+        route = arm["route"]
+        engine = {"local:faster-whisper": "faster-whisper", "local:cohere-transcribe": "cohere-transcribe",
+                  "retained:cloud": "retained-cloud"}.get(route)
+        if engine is None:
+            raise ValueError("arm route must be local:faster-whisper, local:cohere-transcribe or retained:cloud")
+        passes = arm.get("passes", [])
+        if passes not in ([], ["qwen3-align"]) or engine == "faster-whisper" and passes:
+            raise ValueError("passes accepts qwen3-align; faster-whisper uses native timing")
+        arm_models = arm.get("models", ["large-v3", "turbo"]) if engine == "faster-whisper" else [engine]
+        arm_computes = arm.get("compute_types", computes if engine == "faster-whisper" else
+                               list(compute_types("qwen3-align" if engine == "retained-cloud" else engine, profile)))
+        allowed = ("float16", "int8_float16") if engine == "faster-whisper" else compute_types("qwen3-align" if engine == "retained-cloud" else engine, profile)
+        if (not isinstance(arm_models, list) or not arm_models or any(not isinstance(m, str) or not m for m in arm_models)
+                or not isinstance(arm_computes, list) or not arm_computes or any(c not in allowed for c in arm_computes)):
+            raise ValueError("invalid arm models or compute_types")
+        bundles = arm.get("bundles", {})
+        if not isinstance(bundles, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not v for k, v in bundles.items()):
+            raise ValueError("retained bundles must map recording IDs to bundle directories")
+        result.extend({"arm": identifier, "engine": engine, "model": model, "route": route, "passes": passes,
+                       "compute_type": compute, "profile": profile, "batch_size": 1, "repeat": repeat,
+                       **({"bundles": bundles} if engine == "retained-cloud" else {})}
+                      for model, compute, repeat in itertools.product(dict.fromkeys(arm_models), dict.fromkeys(arm_computes), range(1, repeats + 1)))
+    return result
+
+
+def asset_key(variant):
+    return variant["engine"], variant["model"], variant["profile"], tuple(variant["passes"])
 
 
 def lifted_words(records, reference):
@@ -110,13 +141,14 @@ def read_records(path):
 
 
 def run_attempt(clip, variant, assets, reference, plan, directory, settings, preparation,
-                *, paths=None, launcher=launch_worker, sampler_factory=ResourceSampler, writer=None, segmentation=None):
-    if variant["engine"] == "cohere-transcribe":
-        from local_route import run_composed
+                *, paths=None, launcher=launch_worker, sampler_factory=ResourceSampler, writer=None, segmentation=None,
+                runner=subprocess_runner):
+    if variant["engine"] in ("cohere-transcribe", "retained-cloud"):
+        from local_route import run_passes
 
-        return run_composed(clip, variant, assets, reference, plan, directory, settings, preparation,
+        return run_passes(clip, variant, assets, reference, plan, directory, settings, preparation,
                             paths=paths, launcher=launcher, sampler_factory=sampler_factory,
-                            writer=writer, segmentation=segmentation)
+                            writer=writer, segmentation=segmentation, runner=runner)
     directory.mkdir()
     request = plan.worker_request(reference, language=LANGUAGES[clip["language"]])
     request_path, output_path = directory / "request.json", directory / "worker.jsonl"
@@ -168,8 +200,22 @@ def run_attempt(clip, variant, assets, reference, plan, directory, settings, pre
                       "inference": inference / reference.duration if inference is not None else None,
                       "with_media_stages": (elapsed + preparation["wall_seconds"]) / reference.duration},
               "resources": sampler.report(), "scores": score(clip, words),
+              "passes": [{"kind": "transcribe", "route": variant["route"], "status": status}],
+              "stages": [{"engine": "faster-whisper", "resources": sampler.report()}],
               "qualification_eligible": complete and identity_matches,
               "identity_matches_request": identity_matches}
+    write_json(directory / "report.json", report)
+    return report
+
+
+def skipped_report(clip, variant, directory, preparation, reason, *, created=False):
+    if not created:
+        directory.mkdir()
+    empty = {"rss": {"peak_bytes": None}, "vram": {"devices": {}}}
+    report = {"schema": SCHEMA, "recording": clip, "variant": variant, "status": "skipped", "error": reason,
+              "qualification_eligible": False, "identity_matches_request": False, "words": [],
+              "scores": score(clip, []), "wall_seconds": {"worker": None, "load": None, "decode": None, "inference": None},
+              "rtf": {"worker": None}, "resources": empty, "preparation": preparation, "stages": [], "passes": []}
     write_json(directory / "report.json", report)
     return report
 
@@ -179,13 +225,14 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
     matrix = variants(settings)
     assets = {}
     for variant in matrix:
-        key = variant["model"]
+        key = asset_key(variant)
         if key not in assets:
-            if variant["engine"] == "cohere-transcribe":
+            if variant["engine"] in ("cohere-transcribe", "retained-cloud"):
                 assets[key] = tuple(preflight(variant["profile"], verify_model(engine, paths=paths)["manifest_digest"],
-                                             paths=paths, engine=engine) for engine in ("cohere-transcribe", "qwen3-align"))
+                                             paths=paths, engine=engine) for engine in
+                                    (["cohere-transcribe"] if variant["engine"] == "cohere-transcribe" else []) + variant["passes"])
             else:
-                model = verify_model(key, paths=paths)
+                model = verify_model(variant["model"], paths=paths)
                 assets[key] = preflight(variant["profile"], model["manifest_digest"], paths=paths)
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "settings.json", settings)
@@ -208,10 +255,10 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
                                "manifest_sha256": hashlib.sha256(corpus["manifest_bytes"]).hexdigest(),
                                "speech_map_id": str(segmentation.speech_map.id)}
                 for index, variant in enumerate(matrix, 1):
-                    report = run_attempt(clip, variant, assets[variant["model"]], reference, plan,
+                    report = run_attempt(clip, variant, assets[asset_key(variant)], reference, plan,
                                          clip_directory / f"run-{index:03}", settings, preparation,
                                          paths=paths, launcher=launcher, sampler_factory=sampler_factory,
-                                         writer=writer, segmentation=segmentation)
+                                         writer=writer, segmentation=segmentation, runner=runner)
                     reports.append(report)
                     write_summary(output / "summary.md", reports)
                     if report["status"] == "interrupted":
@@ -223,8 +270,8 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
 
 def write_summary(path, reports):
     lines = ["# Local benchmark observations", "", "These measurements do not change catalog defaults.", "",
-             "| Recording | Language | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM above baseline MiB | Peak RSS MiB |",
-             "|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
+             "| Recording | Language | Arm | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM above baseline MiB | Peak RSS MiB |",
+             "|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
     def cell(value):
         if value is None:
             return "unavailable"
@@ -241,7 +288,7 @@ def write_summary(path, reports):
         status = report["status"]
         if status == "complete" and not report["identity_matches_request"]:
             status += " (identity mismatch)"
-        values = [report["recording"]["id"], report["recording"]["language"], variant["model"],
+        values = [report["recording"]["id"], report["recording"]["language"], variant.get("arm"), variant["model"],
                   variant["compute_type"], variant["repeat"], status, wall["load"], wall["decode"],
                   wall["inference"], report["rtf"]["worker"], (scores["wer"] or {}).get("rate"),
                   (scores["cer"] or {}).get("rate"), scores["omissions"], scores["insertions"],
@@ -251,11 +298,11 @@ def write_summary(path, reports):
         lines.append("| " + " | ".join(map(cell, values)) + " |")
     lines.extend(["", "## Per-language totals", "",
                   "Only complete attempts with matching device, compute type and model identity contribute.", "",
-                  "| Language | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Timing matched/reference | Timing p50/p95 s |",
-                  "|---|---|---|---:|---|---:|---:|---|---|"])
+                  "| Language | Arm | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Timing matched/reference | Timing p50/p95 s |",
+                  "|---|---|---|---|---:|---|---:|---:|---|---|"])
     for group in language_totals(reports):
         timing = group["timestamps"]
-        values = [group["language"], group["model"], group["compute_type"], group["repeat"],
+        values = [group["language"], group["arm"], group["model"], group["compute_type"], group["repeat"],
                   f"{group['eligible_clips']}/{group['attempted_clips']}",
                   (group["wer"] or {}).get("rate"), (group["cer"] or {}).get("rate"),
                   f"{timing['matched_units']}/{timing['reference_units']}",
@@ -268,9 +315,9 @@ def language_totals(reports):
     groups = {}
     for report in reports:
         variant = report["variant"]
-        key = (report["recording"]["language"], variant["model"], variant["compute_type"], variant["repeat"])
+        key = (report["recording"]["language"], variant["model"], variant["compute_type"], variant["repeat"], variant.get("arm"))
         group = groups.setdefault(key, {"language": key[0], "model": key[1], "compute_type": key[2],
-                                        "repeat": key[3], "attempted_clips": 0, "eligible_clips": 0,
+                                        "repeat": key[3], "arm": key[4], "attempted_clips": 0, "eligible_clips": 0,
                                         "wer": None, "cer": None,
                                         "timestamps": {"matched_units": 0, "reference_units": 0,
                                                        "boundary_errors_seconds": []}})

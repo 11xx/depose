@@ -503,7 +503,9 @@ separate outcomes. The worker verifies borrowed bytes again before importing
 engine packages, executes with local files and offline flags, and uses an owned
 module cache. The launcher removes that cache after worker exit.
 
-Runtime locks and estimated memory requirements are qualification candidates.
+Runtime locks are qualification candidates. Cohere BF16 admission uses a measured
+4,919 MiB peak above resident baseline on an RTX 3080 for batch-one inputs up to
+35 seconds; Qwen memory requirements remain estimates.
 Package imports establish dependency compatibility; GPU loading, bilingual
 recognition, timing, resource peaks and accuracy require separate qualification.
 
@@ -573,9 +575,11 @@ authentication is used only during management downloads. Use CPU runtime profile
 and `float32` to choose CPU deliberately; resource refusals never change device
 or precision silently. Cohere and Qwen have no qualified INT8 recovery route.
 
-The local benchmark's optional `routes` setting appends
-`local:cohere-transcribe` to the baseline matrix. It requests a word timing pass and records both stage identities and timings against the shared source
-plan. Package import verification is separate from opt-in hardware qualification;
+The local benchmark expresses each `[[settings.arms]]` entry as a transcription
+route plus optional passes. A `local:cohere-transcribe` arm with
+`passes = ["qwen3-align"]` records separate stage identities, timings and memory
+peaks against the shared source plan. Retained cloud arms align existing evidence
+without cloud dispatch. See the [benchmark format](../war/README.md#route-and-pass-arms). Package import verification is separate from opt-in hardware qualification;
 preview and the default tests perform no model loading.
 
 Worker environments remove standard and legacy Hugging Face token variables

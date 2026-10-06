@@ -44,9 +44,13 @@ ai-transcribe local install faster-whisper --profile cuda
 ai-transcribe models fetch --engine faster-whisper --repo example/whisper-model \
   --revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --name large-v3
 ai-transcribe models verify large-v3
+ai-transcribe models fetch --engine faster-whisper --repo example/whisper-turbo \
+  --revision bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --name turbo
+ai-transcribe models verify turbo
 ```
 
-Use a real converted model repository and immutable revision, or import a model
+Use compatible converted large-v3 and large-v3-turbo repositories and immutable
+revisions in place of the placeholders, or import a model
 with its manifest. CPU runtimes are available through `--profile cpu`. See
 [local assets](docs/local-runtime.md) for installation and model contracts.
 

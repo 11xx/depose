@@ -1033,8 +1033,10 @@ and resolved-blob stat facts across processes. Forced verification hashes all
 borrowed bytes; workers check the same facts and rehash on a mismatch before
 engine import.
 
-GPU admission runs separately before each stage. The estimated batch-one peaks
-are 6656 MiB for Cohere BF16 and 3072 MiB for Qwen BF16 at 35 seconds.
+GPU admission runs separately before each stage. Cohere BF16 uses a measured
+batch-one peak of 4919 MiB above the resident baseline on an RTX 3080 for
+windows of at most 35 seconds. Qwen BF16 retains an estimated batch-one peak
+of 3072 MiB at 35 seconds.
 Qwen's variable allowance scales with the longest padded window as documented in
 [local alignment admission](local-runtime.md#qwen-forced-alignment); the configured
 margin is added once. Admission is a point-in-time check, not a reservation. The routes
