@@ -22,15 +22,19 @@ resolved value. CLI overrides use `--cloud-retry-max-attempts`,
 `--cloud-retry-base-seconds`. One attempt disables retries.
 
 HTTP 429, 500, 502, 503 and 504 are transient. A complete OpenRouter error
-response without transcript output or reported charges is eligible under its
-documented failed-transcription billing policy. A confirmed connection setup
+response without transcript output or reported charges is eligible under a
+recorded failed-request billing assumption. A 5xx response must parse to an
+object containing an `error` object; empty bodies and proxy HTML are unverified
+and are not retried. A confirmed connection setup
 failure (`ConnectError` or `ConnectTimeout`) is eligible for either backend.
 HTTP 400, 401, 403 and 404 are never retried. Direct OpenAI error responses
 have no failed-transcription billing guarantee established by this adapter,
 so they are not retried.
 
 `Retry-After` accepts integer seconds or an HTTP date, clamps past dates to
-zero and caps the individual wait. Otherwise wait is
+zero. A header asking for more than the individual cap ends retries on that
+route with `retry-after-exceeds-cap`; execution can advance through the existing
+fallback order without retrying early. Otherwise wait is
 `min(cap, base * 2 ** (attempt - 1)) * uniform(0.5, 1.0)`.
 A wait that would exceed the total allowance ends retries; the adapter does
 not shorten it to fit. Each dispatch has its own durable attempt and authority
@@ -42,11 +46,14 @@ carry `retried=true`. Authorization and cookies are excluded from headers.
 Read/write timeouts, connection resets after dispatch, interrupted or oversized
 responses, transcript output in an error response and reported charges do not
 permit retry. Ambiguous delivery retains an indeterminate attempt and stops
-fallback. Failed attempts covered by OpenRouter's policy release their reserved
-estimate. Their zero cost is a policy assumption, identified as
-`documented-unbilled`, rather than a provider usage report. Successful responses
+fallback. Every dispatched transient failure retains its reserved estimate, including
+when evidence labels it `documented-unbilled`. That label records an assumption;
+it establishes neither a refund nor a zero cost. Before another attempt,
+`exceeds()` checks the shared reservation against the job ceiling. No wait or
+retry is scheduled when another estimate would breach it. Successful responses
 use the exact reported `usage.cost` or `usage.total_cost`; absent reports leave
-the job's actual cost unknown. Observed charges remain counted even on errors.
+the job's actual cost unknown. Reserved-but-unconfirmed spend is reported
+separately from reported charges. Observed charges remain counted even on errors.
 
 ## OpenRouter transcription contract
 
@@ -72,15 +79,16 @@ backoff and honouring `Retry-After`. The
 describes that header on 429/503, plus certain transient in-flight-budget 402
 responses. This adapter's retry status set excludes 402.
 
-The [transcription tutorial](https://openrouter.ai/blog/tutorials/transcription-on-openrouter/)
-states failed transcriptions are not billed. The
+The speech-to-text guide documents request shape, provider routing and the
+sixty-second upstream timeout; it makes no statement about failed-request
+billing. The
 [reliability explanation](https://openrouter.ai/blog/insights/reliability-failover/)
-acknowledges exceptions involving 429 charges and partial output. That policy
-supports retries of complete failed responses; it does not establish what
-happened after losing a response. Usage reports and the provider's activity
-ledger remain the billing evidence. A duration estimate cannot enforce an
-absolute provider-side spend cap when a provider violates its failed-request
-billing policy.
+says “a few 429 paths and partial outputs have slipped through” billing and
+recommends hard spend limits. A failure without reported usage therefore does
+not establish a zero charge. The cost ceiling reserves each dispatched attempt
+so failed and retried requests count toward the worst-case estimated spend.
+Provider activity and usage reports establish actual billing; prices or charges
+above the estimates can still exceed an estimate-based ceiling.
 
 ## Job fallback and everyday reporting
 
@@ -105,6 +113,7 @@ and each scheduled wait with its chunk, attempt, duration and reason. Cost
 output preserves every reported decimal digit represented by the response
 parser; unknown actual cost stays explicitly unavailable alongside its estimate.
 Known reported subtotals are shown as incomplete when another request has no
-cost report. Policy-based zero charges for failed requests are labelled separately. Reusing
+cost report. Failed-request billing assumptions and reserved-but-unconfirmed spend are
+labelled separately. Reusing
 a job prints its recorded route/wait history and job cost with zero cost for the
 current invocation. `usage.json` contains the same `route_report` object.

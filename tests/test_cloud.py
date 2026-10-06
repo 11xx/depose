@@ -306,7 +306,7 @@ def test_cloud_fallback_order_and_terminal_results(context, status, expected_cal
         if status is None:
             raise httpx.ReadTimeout("example timeout")
         return HTTPResponse(status if len(calls) == 1 else 200,
-                            b'{"text":"", "usage":{"cost":0}}')
+                            b'{"error":{}, "usage":{"cost":0}}' if status == 500 and len(calls) == 1 else b'{"text":"", "usage":{"cost":0}}')
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60), http_transport=transport)
     assert result.status.processing is processing, result.to_dict()
     expected = ["microsoft/mai-transcribe-2", "microsoft/mai-transcribe-2" if status == 500
@@ -339,7 +339,7 @@ def test_cumulative_ceiling_cannot_be_reset_by_fallback(context):
     calls = []
     def transport(payload):
         calls.append(payload)
-        return HTTPResponse(404, b'{"error":"unavailable"}')
+        return HTTPResponse(404, b'{"error":{"message":"unavailable"}}')
     result = provide(replace(request, max_cost_usd=.003), store=store, policy=policy,
                      runner=TransportTools(duration=60), http_transport=transport)
     assert len(calls) == 1

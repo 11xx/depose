@@ -64,7 +64,7 @@ def test_cloud_preferred_refusal_and_fallback_evidence(context, tmp_path, monkey
             raise httpx.ConnectError("example connection failure")
         if trigger == "credential-runtime":
             raise TransportUnavailable
-        return HTTPResponse(503, b'{"error":"unavailable"}')
+        return HTTPResponse(503, b'{"error":{"message":"unavailable"}}')
     def worker(*args, **kwargs):
         calls.append("local")
         return fake_worker(*args, **kwargs)

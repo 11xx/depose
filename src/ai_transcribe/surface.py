@@ -669,6 +669,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                         *((inference_ref,) if inference_ref else ())))),
         {"status": status.to_dict(), "problems": [p.to_dict() for p in problems],
          "estimated_cost_usd": float(cloud_budget.committed_usd),
+         "reserved_unconfirmed_cost_usd": float(cloud_budget.unconfirmed_usd),
          "actual_cost_usd": cloud_budget.actual_cost_usd if cloud_budget.reported_costs else 0.0}, tuple(fallbacks)))
     write_summary(writer, acquired=acquired, acquisition_ref=acquisition_ref, prepared=prepared,
                   segmentation=segmentation, planned=planned, projection=projection, projection_ref=projection_ref,

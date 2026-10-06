@@ -366,8 +366,9 @@ indeterminate attempt because remote delivery cannot be established; only a
 confirmed connection setup failure permits network fallback. Explicit
 cloud selection executes only that route, subject to the same cost policy.
 Actual cost stays null when a potentially billed dispatched request reports
-none. Complete failed OpenRouter requests eligible under its unbilled policy
-release their estimate; each records that billing assumption.
+none. Every dispatched transient failure retains its estimate; retry eligibility
+records a billing assumption rather than establishing a zero charge.
+Reserved-but-unconfirmed spend is reported separately from provider charges.
 [Cloud resilience](cloud-resilience.md) defines retry eligibility and waits.
 
 `job_status` reads persisted attempt status, problems and fallbacks.
@@ -975,7 +976,7 @@ describes uncertainty rather than process liveness, including during execution.
 Any unresolved attempt blocks another dispatch
 for that job, including across processes. Receipt replay never starts execution.
 There is no background retry, restart redispatch or timeout reset. The cloud
-executor can register bounded retries after a terminal, unbilled failure;
+executor can register bounded retries after a terminal, retry-eligible failure;
 [cloud resilience](cloud-resilience.md) defines the limits and billing checks.
 
 An executor returns `AttemptOutcome` with terminal status, artifact handles and

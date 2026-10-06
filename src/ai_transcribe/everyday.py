@@ -208,13 +208,12 @@ def _route_report(records):
              for r in requests if r.get("retry_scheduled")]
     reported = [r["provider_reported_cost_usd"] for r in requests if r.get("provider_reported_cost_usd") is not None]
     cost_basis = "provider-reported" if any(r.data.get("route_kind") == "cloud" for r in inferences) else "local"
-    if requests and all(r.get("billing") == "documented-unbilled" for r in requests):
-        cost_basis = "unbilled-error policy"
     return {"routes_tried": tried, "final_routes": final, "cost_basis": cost_basis,
             "retry_count": sum(r.get("retried", False) for r in requests),
             "wait_seconds": sum(w["seconds"] for w in waits), "waits": waits,
             "unbilled_error_count": sum(r.get("billing") == "documented-unbilled" for r in requests),
             "actual_cost_usd": outcome.data.get("actual_cost_usd") if outcome else None,
+            "reserved_unconfirmed_cost_usd": outcome.data.get("reserved_unconfirmed_cost_usd", 0) if outcome else 0,
             "reported_cost_subtotal_usd": float(sum(Decimal(str(c)) for c in reported)) if reported else None}
 
 
@@ -274,6 +273,7 @@ def render(bundle, directory):
              "total_cost": outcome.data.get("actual_cost_usd"), "job_id": str(manifest.job_id), "bundle_id": str(manifest.id),
              "estimated_cost_usd": outcome.data.get("estimated_cost_usd"),
              "actual_cost_usd": outcome.data.get("actual_cost_usd"),
+             "reserved_unconfirmed_cost_usd": outcome.data.get("reserved_unconfirmed_cost_usd", 0),
              "route_report": _route_report(records),
              "references": [{"path": f"records/{outcome.id}.json"}],
              "passes": [{"route": p["route"], "projection_id": p["projection_id"], "inference": p["inference"],
@@ -315,6 +315,7 @@ def _cost(records, *, reused):
     for wait in report["waits"]:
         print(f"  {wait['route']} / {wait['chunk']} / attempt {wait['attempt']}: "
               f"{wait['seconds']:g}s ({wait['reason']})", file=sys.stderr)
+    print(f"Reserved but unconfirmed spend: ${report['reserved_unconfirmed_cost_usd']}", file=sys.stderr)
     if report["actual_cost_usd"] is None and report["reported_cost_subtotal_usd"] is not None:
         print(f"Reported cost subtotal: ${report['reported_cost_subtotal_usd']} (incomplete)", file=sys.stderr)
     if reused:
@@ -332,7 +333,7 @@ def _cost(records, *, reused):
             amount = f"${estimate:.6f}" if estimate is not None else "unavailable"
         detail = report["cost_basis"] if actual is not None else "estimated; reported cost unavailable"
         if report["unbilled_error_count"]:
-            detail += f"; {report['unbilled_error_count']} failed requests unbilled by policy"
+            detail += f"; {report['unbilled_error_count']} failed requests assumed unbilled; reservations retained"
     print(f"Task cost: {amount} ({detail})", file=sys.stderr)
 
 

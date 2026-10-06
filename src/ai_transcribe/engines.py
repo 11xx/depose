@@ -18,6 +18,7 @@ from .stage_tools import Runner
 @dataclass
 class CloudBudget:
     committed_usd: Decimal = Decimal(0)
+    unconfirmed_usd: Decimal = Decimal(0)
     reported_costs: list[float | None] = field(default_factory=list)
     references: list[Reference] = field(default_factory=list)
 
@@ -37,6 +38,8 @@ class CloudBudget:
         self.committed_usd -= Decimal(str(estimate))
 
     def observe(self, estimate, actual):
+        if actual is None:
+            self.unconfirmed_usd += Decimal(str(estimate))
         if actual is not None and actual > estimate:
             self.commit(Decimal(str(actual)) - Decimal(str(estimate)))
 

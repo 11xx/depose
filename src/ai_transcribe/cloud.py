@@ -321,9 +321,6 @@ class CloudEngine:
                     treatment = billing(replace(response, truncated=truncated), raw, route.backend)
                     request_data["billing"] = treatment
                     retryable = response.status in TRANSIENT and treatment == "documented-unbilled"
-                    if treatment == "documented-unbilled":
-                        context.budget.refund(request_estimate)
-                        sent = False
                     if route.backend == "openrouter":
                         request_data["timing"] = observation(candidate, raw or {}, reason=f"http-{response.status}").to_dict()
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
@@ -400,12 +397,22 @@ class CloudEngine:
                 if retryable and status not in (Processing.SUCCEEDED, Processing.CANCELLED):
                     if number >= options["retry_max_attempts"]:
                         wait_reason = "attempt-limit"
+                    elif context.budget.exceeds(request_estimate, context.policy.max_cost_usd):
+                        wait_reason = "cost-ceiling-exceeded"
+                        problem = Problem.make(ErrorCode.COST_CEILING_EXCEEDED, "Another cloud attempt exceeds --max-cost",
+                            arguments={"route": route.id, "flag": "--max-cost",
+                                       "committed_usd": float(context.budget.committed_usd),
+                                       "request_estimate_usd": request_estimate, "max_cost_usd": context.policy.max_cost_usd})
+                        if not any(row.get("status") == "complete" for row in rows):
+                            unavailable = problem
+                        attempt_problems = (problem,)
                     else:
                         chosen_wait, wait_reason = retry_wait(request_data.get("response_headers", {}), number, options)
                         if waited + chosen_wait > options["retry_max_wait_seconds"]:
                             chosen_wait, wait_reason = 0.0, "total-wait-limit"
                 again = retryable and number < options["retry_max_attempts"] and wait_reason not in (
-                    "attempt-limit", "total-wait-limit") and status is not Processing.CANCELLED
+                    "attempt-limit", "total-wait-limit", "cost-ceiling-exceeded", "retry-after-exceeds-cap") and status is not Processing.CANCELLED
+                request_data["problems"] = [p.to_dict() for p in attempt_problems]
                 request_data.update(wait_seconds=chosen_wait, wait_reason=wait_reason, retry_scheduled=again,
                                     retried=number > 1, cumulative_wait_seconds=waited + chosen_wait)
                 request_evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-request", PRODUCER,
@@ -433,6 +440,7 @@ class CloudEngine:
                 "estimated_cost_usd": route.cost.estimated_usd,
                 "actual_cost_usd": context.budget.actual_cost_usd,
                 "committed_cost_usd": float(context.budget.committed_usd),
+                "reserved_unconfirmed_cost_usd": float(context.budget.unconfirmed_usd),
                 "started_at": started_at, "finished_at": time.time(),
                 "problem": unavailable.to_dict() if unavailable else None,
                 "requested_model": route.model, "reported_models": [r.get("reported_model") for r in requests],

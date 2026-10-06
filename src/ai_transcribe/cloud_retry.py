@@ -41,11 +41,13 @@ def wait(headers, attempt, options, *, now=None, jitter=None):
         ceiling = min(options["retry_wait_cap_seconds"], options["retry_base_seconds"] * 2 ** (attempt - 1))
         delay = ceiling * (random.uniform(.5, 1) if jitter is None else jitter)
     cap = options["retry_wait_cap_seconds"]
-    return min(delay, cap), reason + ("-capped" if delay > cap else "")
+    if reason == "retry-after" and delay > cap:
+        return 0.0, "retry-after-exceeds-cap"
+    return delay, reason
 
 
 def billing(response, raw, backend):
-    """Only complete OpenRouter error responses invoke its failed-STT guarantee."""
+    """Record the failed-request assumption without establishing a zero charge."""
     if response.truncated or response.interrupted:
         return "indeterminate"
     raw = raw or {}
@@ -58,4 +60,6 @@ def billing(response, raw, backend):
         return "reported-charge"
     if any(raw.get(key) for key in ("text", "segments", "words", "choices")):
         return "output-present"
+    if response.status >= 500 and not isinstance(raw.get("error"), dict):
+        return "unverified"
     return "documented-unbilled" if backend == "openrouter" and response.status in TRANSIENT else "unverified"

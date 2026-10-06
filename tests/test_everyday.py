@@ -479,7 +479,7 @@ def test_everyday_reports_retries_fallback_exact_cost_and_reuse(context, tmp_pat
         model = json.loads(payload.body)["model"]
         calls.append(model)
         if model == models[0]:
-            return HTTPResponse(429, b'{"error":"unavailable"}', headers={"Retry-After": "2"})
+            return HTTPResponse(429, b'{"error":{"message":"unavailable"}}', headers={"Retry-After": "2"})
         return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.000123456789}}')
     def execute(args):
         return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
@@ -491,20 +491,22 @@ def test_everyday_reports_retries_fallback_exact_cost_and_reuse(context, tmp_pat
     assert f"Routes tried: openrouter:{models[0]} -> openrouter:{models[1]}" in stderr
     assert f"Final routes: openrouter:{models[1]}" in stderr
     assert "Cloud retries: 2; recorded waits: 4s" in stderr and "2s (retry-after)" in stderr
-    assert "Task cost: $0.000123456789" in stderr and "3 failed requests unbilled by policy" in stderr
+    assert "Reported cost subtotal: $0.000123456789 (incomplete)" in stderr and "3 failed requests assumed unbilled; reservations retained" in stderr
     usage = json.loads((path.parent / "usage.json").read_bytes())
     report = usage["route_report"]
     assert report["routes_tried"] == [f"openrouter:{model}" for model in models]
     assert report["final_routes"] == [f"openrouter:{models[1]}"]
     assert report["retry_count"] == 2 and report["wait_seconds"] == 4
-    assert report["actual_cost_usd"] == usage["total_cost"] == .000123456789
+    assert report["actual_cost_usd"] is usage["total_cost"] is None
+    assert report["reported_cost_subtotal_usd"] == .000123456789
+    assert report["reserved_unconfirmed_cost_usd"] > 0
     assert len(report["waits"]) == 2 and report["waits"][0]["chunk"] == "chunk-1"
     _, bundle = current(path.parent)
     assert verify_bundle(bundle) == ()
     assert cli.main(argv) == 0
     _, stderr = transcript(capsys)
     assert len(calls) == 4
-    assert "Recorded job cost: $0.000123456789" in stderr and "Task cost: $0 (reused job)" in stderr
+    assert "Recorded job cost: unavailable" in stderr and "Task cost: $0 (reused job)" in stderr
     assert "Cloud retries: 2; recorded waits: 4s" in stderr
 
 
