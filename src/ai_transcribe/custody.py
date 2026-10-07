@@ -452,17 +452,38 @@ def load_custody_evidence(directory, manifest, locations, *, warnings=None):
     return attachments
 
 
-def unregister_attachment(job_id, bundle_dir, *, store=None):
+def valid_attachment(job_id, location):
+    from dataclasses import replace
+    from .domain import EvidenceManifest, Processing
+    from .everyday import _records, _artifact_bytes
+
+    try:
+        path = Path(location.bundle_dir).expanduser().resolve()
+        thin, records = _records(path)
+        if len(records) != 1 or records[0].kind != "source-custody":
+            return False
+        source = records[0].data["source_bundle"]["manifest"]["path"]
+        manifest = EvidenceManifest.from_bytes(_artifact_bytes(path, thin, source))
+        _, evidence = _custody_attachment(manifest, replace(location, bundle_dir=str(path)), location.source_manifest_sha256)
+        return (manifest.job_id == job_id and manifest.id == location.source_bundle_id
+                and evidence.status.processing is Processing.SUCCEEDED
+                and evidence.data.get("disposition") in ("held", "retained-locally"))
+    except (ProviderFailure, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def unregister_attachment(job_id, bundle_dir, *, confirm=False, store=None):
     from .domain import OpaqueId, ProviderEnvelope, Processing, Status
     from .jobs import JobStore
 
     identifier = job_id if isinstance(job_id, OpaqueId) else OpaqueId.parse(job_id)
     if store is None:
         with JobStore() as owned:
-            return unregister_attachment(identifier, bundle_dir, store=owned)
-    removed = store.unregister_custody(identifier, str(Path(bundle_dir).expanduser().absolute()))
+            return unregister_attachment(identifier, bundle_dir, confirm=confirm, store=owned)
+    path = str(Path(bundle_dir).expanduser().resolve())
+    removed = store.unregister_custody(identifier, path, confirm=confirm)
     return ProviderEnvelope("custody unregister", identifier, status=Status(Processing.SUCCEEDED),
-                            data={"unregistered": removed, "bundle_dir": str(Path(bundle_dir).expanduser().absolute())})
+                            data={"unregistered": removed, "bundle_dir": path})
 
 
 def report_custody_warnings(warnings):
@@ -693,17 +714,19 @@ def main(argv):
     unregister = commands.add_parser("unregister", help="Remove an attachment registration without deleting evidence or holdings")
     unregister.add_argument("job")
     unregister.add_argument("attachment")
+    unregister.add_argument("--confirm", action="store_true", help="Confirm unregistering valid held or retained source evidence")
     unregister.add_argument("--json", action="store_true")
+    operation = "custody unregister" if argv and argv[0] == "unregister" else "custody deposit"
     try:
         args = parser.parse_args(argv)
-        result = (unregister_attachment(args.job, args.attachment) if args.command == "unregister" else
+        result = (unregister_attachment(args.job, args.attachment, confirm=args.confirm) if args.command == "unregister" else
                   deposit_bundle(args.bundle, bundle_dir=args.bundle_dir, source_path=args.source_path))
         if result.data and result.data.get("reused"):
             import sys
             print("Source custody already satisfied; reused verified attachment", file=sys.stderr)
     except ProviderFailure as exc:
-        result = ProviderEnvelope("custody deposit", status=Status(Processing.FAILED), problems=(exc.problem,))
-    except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
-        result = ProviderEnvelope("custody deposit", status=Status(Processing.FAILED), problems=(invalid("custody", str(exc)).problem,))
+        result = ProviderEnvelope(operation, status=Status(Processing.FAILED), problems=(exc.problem,))
+    except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        result = ProviderEnvelope(operation, status=Status(Processing.FAILED), problems=(invalid("custody", str(exc)).problem,))
     print(result.to_bytes().decode(), end="")
     return exit_code(result)

@@ -216,11 +216,15 @@ registrations through the default job store.
 Remove an attachment from discovery with:
 
 ```sh
-ai-transcribe custody unregister JOB_ID /srv/media/held-evidence --json
+ai-transcribe custody unregister JOB_ID /srv/media/held-evidence --confirm --json
 ```
 
 Unregistering removes only the job-store registration. Evidence bundles, held
-media and the original job remain intact. Repeating the command reports zero
+media and the original job remain intact. An attachment with an intact registered
+manifest and source binding and a successful `held` or `retained-locally` disposition
+requires `--confirm`. Missing, invalid or failed attachments can be unregistered
+without confirmation. Path matching resolves symlinks and `..` in both the
+requested path and registered paths. Repeating the command reports zero
 removed registrations. The original transcript remains reusable without
 `--force` when optional custody evidence is unavailable.
 

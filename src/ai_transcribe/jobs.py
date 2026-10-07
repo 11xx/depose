@@ -329,12 +329,19 @@ class JobStore:
             connection.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
                                (f"custody:{job_id}", document.to_bytes()))
 
-    def unregister_custody(self, job_id: OpaqueId, bundle_dir: str) -> int:
+    def unregister_custody(self, job_id: OpaqueId, bundle_dir: str, *, confirm: bool = False) -> int:
+        from .custody import valid_attachment
+        from .stage_tools import invalid
+
         require_kind(job_id, IdKind.JOB)
+        path = Path(bundle_dir).expanduser().resolve()
         with self._transaction() as connection:
             document = self._custody_locations(connection, job_id)
-            remaining = tuple(location for location in document.locations if location.bundle_dir != bundle_dir)
-            removed = len(document.locations) - len(remaining)
+            matches = tuple(location for location in document.locations if Path(location.bundle_dir).expanduser().resolve() == path)
+            if not confirm and any(valid_attachment(job_id, location) for location in matches):
+                raise invalid("confirm", "Unregistering valid source custody requires --confirm")
+            remaining = tuple(location for location in document.locations if location not in matches)
+            removed = len(matches)
             if removed:
                 document = replace(document, locations=remaining)
                 connection.execute("UPDATE metadata SET value=? WHERE name=?",

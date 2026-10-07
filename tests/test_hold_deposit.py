@@ -474,7 +474,7 @@ def test_deposit_replay_survives_bundle_relocation(context, tmp_path):
     cli = HoldCLI(tmp_path / "hold")
     first = deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
     from ai_transcribe.custody import unregister_attachment
-    unregister_attachment(first.job_id, first.data["bundle_dir"])
+    unregister_attachment(first.job_id, first.data["bundle_dir"], confirm=True)
     moved = tmp_path / "relocated-evidence"
     shutil.copytree(directory, moved)
     shutil.rmtree(directory)
@@ -724,23 +724,100 @@ def test_bad_current_hold_does_not_satisfy_cached_keep(context, tmp_path):
     assert result.data["source_custody"]["disposition"] == "retained-locally"
 
 
-def test_unregister_cli_removes_only_registration_and_is_idempotent(context, tmp_path, capsys):
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("alias", ["symlink", "parent"])
+def test_unregister_cli_requires_confirmation_and_preserves_evidence(context, tmp_path, capsys, held, alias):
     from ai_transcribe.cli import main
     from ai_transcribe.jobs import JobStore
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
-    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli)
+    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config if held else {}, custodian_runner=cli, only_hold=held)
     directory = Path(deposited.data["bundle_dir"])
     before = {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
-    held = cli.root / deposited.data["source_custody"]["holding"]["locator"]
-    assert main(["custody", "unregister", str(deposited.job_id), str(directory), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["data"]["unregistered"] == 1
+    held_path = cli.root / deposited.data["source_custody"]["holding"]["locator"] if held else None
+    if alias == "symlink":
+        requested = tmp_path / "attachment-alias"
+        requested.symlink_to(directory, target_is_directory=True)
+    else:
+        (directory.parent / "unused").mkdir()
+        requested = directory.parent / "unused" / ".." / directory.name
+    args = ["custody", "unregister", str(deposited.job_id), str(requested), "--json"]
+    assert main(args) != 0
+    refusal = json.loads(capsys.readouterr().out)
+    assert refusal["operation"] == "custody unregister"
+    assert "--confirm" in refusal["problems"][0]["message"]
+    with JobStore(create=False) as store:
+        assert len(store.custody_locations(deposited.job_id)) == 1
+    assert main([*args, "--confirm"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["data"] == {"unregistered": 1, "bundle_dir": str(directory.resolve())}
     assert main(["custody", "unregister", str(deposited.job_id), str(directory)]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["unregistered"] == 0
     with JobStore(create=False) as store:
         assert store.custody_locations(deposited.job_id) == ()
     assert before == {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
-    assert held.read_bytes() == Path(context[0].source).read_bytes()
+    if held_path:
+        assert held_path.read_bytes() == Path(context[0].source).read_bytes()
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_store_unregister_resolves_registered_aliases_and_requires_confirmation(context, tmp_path, held):
+    from ai_transcribe.jobs import CustodyLocation
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config if held else {},
+                              custodian_runner=cli, store=context[2], only_hold=held)
+    directory = Path(deposited.data["bundle_dir"])
+    alias = tmp_path / "attachment-alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    location = CustodyLocation.from_dict(deposited.data["custody_evidence"])
+    context[2].register_custody(deposited.job_id, replace(location, bundle_dir=str(alias)))
+    registrations = context[2].custody_locations(deposited.job_id)
+    with pytest.raises(ProviderFailure, match="requires --confirm"):
+        context[2].unregister_custody(deposited.job_id, str(alias))
+    assert context[2].custody_locations(deposited.job_id) == registrations
+    assert context[2].unregister_custody(deposited.job_id, str(directory), confirm=True) == 2
+    assert context[2].custody_locations(deposited.job_id) == ()
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("kind", ["missing", "invalid", "failed"])
+def test_unregister_cli_allows_unavailable_or_failed_attachments_without_confirmation(context, tmp_path, capsys, kind):
+    from ai_transcribe.cli import main
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    cli = HoldCLI(tmp_path / "hold")
+    if kind == "failed":
+        cli.exit = ("deposit", 5)
+    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli)
+    directory = Path(deposited.data["bundle_dir"])
+    if kind == "missing":
+        shutil.rmtree(directory)
+    elif kind == "invalid":
+        (directory / "manifest.json").write_bytes(b"invalid manifest")
+    before = {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    assert main(["custody", "unregister", str(deposited.job_id), str(directory)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["operation"] == "custody unregister" and result["data"]["unregistered"] == 1
+    assert before == {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("args", [[], ["invalid-job", "/srv/media/evidence"], ["--unknown"]])
+def test_unregister_cli_labels_parse_and_identity_errors(capsys, args):
+    from ai_transcribe.cli import main
+    assert main(["custody", "unregister", *args]) != 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["operation"] == "custody unregister" and result["status"]["processing"] == "failed"
+
+
+def test_unregister_cli_labels_path_resolution_errors(context, tmp_path, capsys):
+    from ai_transcribe.cli import main
+    original = transcribe(context)
+    assert original.status.processing is Processing.SUCCEEDED
+    path = tmp_path / "loop"
+    path.symlink_to(path)
+    assert main(["custody", "unregister", str(original.job_id), str(path)]) != 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["operation"] == "custody unregister" and result["status"]["processing"] == "failed"
 
 
 def test_enrichment_frozen_attachment_still_refuses_changes(context, tmp_path):
