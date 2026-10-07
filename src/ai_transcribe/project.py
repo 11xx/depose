@@ -15,7 +15,7 @@ from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
                      TimingOrigin, TranscriptHeader, TranscriptWord, Utterance, Wire)
 from .stage_tools import invalid, json_object
 
-PRODUCER = Producer("ai-transcribe.projector", "2")
+PRODUCER = Producer("ai-transcribe.projector", "3")
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,7 @@ class ReviewPolicy(Wire):
     repetition_min_repeats: int = 3
     repetition_max_words: int = 8
     region_conflict_min_seconds: float = 1.0
+    omission_min_seconds: float = 0.5
 
     def __post_init__(self):
         if (not math.isfinite(self.no_speech_threshold) or not 0 <= self.no_speech_threshold <= 1
@@ -33,6 +34,7 @@ class ReviewPolicy(Wire):
                 or type(self.repetition_min_repeats) is not int or self.repetition_min_repeats < 2
                 or type(self.repetition_max_words) is not int or self.repetition_max_words < 1
                 or not math.isfinite(self.region_conflict_min_seconds) or self.region_conflict_min_seconds <= 0
+                or not math.isfinite(self.omission_min_seconds) or self.omission_min_seconds <= 0
                 or any(not _tokens(phrase) for phrase in self.marker_phrases)):
             raise ValueError("invalid review thresholds")
 
@@ -47,10 +49,78 @@ class Projection:
     repeated_windows: tuple[str, ...] = ()
     empty_windows: tuple[str, ...] = ()
     label_catalogue: tuple[RegionLabel, ...] = ()
+    vocal_intervals: tuple[tuple[float, float], ...] | None = None
+    omission_min_source_seconds: float | None = None
 
     @property
     def records(self):
         return (*self.utterances, *self.coverage, *self.flags)
+
+
+class _Intervals:
+    def __init__(self, intervals):
+        self.spans = []
+        for start, end in sorted((a, b) for a, b in intervals if a is not None and b > a):
+            if self.spans and start <= self.spans[-1][1]:
+                self.spans[-1] = (self.spans[-1][0], max(end, self.spans[-1][1]))
+            else:
+                self.spans.append((start, end))
+        self.ends = [end for _, end in self.spans]
+
+    def intersections(self, start, end):
+        index = bisect_right(self.ends, start)
+        while index < len(self.spans) and self.spans[index][0] < end:
+            left, right = self.spans[index]
+            yield max(start, left), min(end, right)
+            index += 1
+
+    def gaps(self, start, end):
+        for left, right in self.intersections(start, end):
+            if left > start:
+                yield start, left
+            start = right
+        if end > start:
+            yield start, end
+
+
+def _retained_intervals(utterances):
+    return _Intervals(interval for u in utterances
+                      for interval in ((u.start, u.end), *((w.start, w.end) for w in u.words)))
+
+
+def _omission_intervals(coverage, vocals, minimum):
+    empty = _Intervals((c.start, c.end) for c in coverage if c.state is CoverageState.TRANSCRIBED_EMPTY)
+    return _Intervals((left, right) for start, end in empty.spans
+                      for left, right in vocals.intersections(start, end) if right - left >= minimum)
+
+
+def _trim_empty_coverage(coverage, flags, utterances, minimum, vocal_intervals):
+    retained, result, replacements = _retained_intervals(utterances), [], {}
+    for item in coverage:
+        spans = ((item.start, item.end),)
+        if item.state is CoverageState.TRANSCRIBED_EMPTY:
+            spans = tuple(retained.gaps(item.start, item.end))
+        fragments = tuple(item if (start, end) == (item.start, item.end) else
+                          replace(item, id=OpaqueId.mint(IdKind.RECORD), start=start, end=end) for start, end in spans)
+        result.extend(fragments)
+        replacements[item.id] = fragments
+    if vocal_intervals is not None:
+        eligible = _omission_intervals(result, _Intervals(vocal_intervals), minimum)
+    else:
+        empty = _Intervals((c.start, c.end) for c in result if c.state is CoverageState.TRANSCRIBED_EMPTY)
+        eligible = _Intervals((start, end) for start, end in empty.spans if end - start >= minimum)
+    rebound = []
+    for flag in flags:
+        if flag.coverage_id is None:
+            rebound.append(flag)
+            continue
+        for fragment in replacements.get(flag.coverage_id, ()):
+            if (flag.reason.startswith("empty-output-in-vocal-region:")
+                    and not any(eligible.intersections(fragment.start, fragment.end))):
+                continue
+            rebound.append(flag if flag.coverage_id == fragment.id else
+                           replace(flag, id=OpaqueId.mint(IdKind.RECORD), coverage_id=fragment.id))
+    return tuple(result), tuple(rebound)
 
 
 def _text_units(text):
@@ -184,7 +254,13 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                    u.get("speaker_scope") == "chunk-local" for u in units.values()) else {})}
     if boundaries is not None:
         options["chunk_text_overlap"] = boundaries
-    return replace(candidate, utterances=utterances, coverage=source.coverage, flags=_dedupe_flags(flags),
+    policy = ReviewPolicy.from_dict(candidate.header.options["review"])
+    minimum = candidate.omission_min_source_seconds or 0
+    if plan is not None:
+        minimum = policy.omission_min_seconds * plan.sample_rate * plan.clock.rate
+    coverage, flags = _trim_empty_coverage(source.coverage, _dedupe_flags(flags), utterances,
+                                           minimum, candidate.vocal_intervals)
+    return replace(candidate, utterances=utterances, coverage=coverage, flags=flags,
                    header=replace(candidate.header, options=options))
 
 
@@ -296,6 +372,11 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     def source(seconds):
         return plan.clock.offset + seconds * plan.sample_rate * plan.clock.rate
 
+    vocals = _Intervals((source(r.start), source(r.end)) for r in label_regions
+                        if r.classification is Classification.SPEECH or
+                        set(active_labels.get(str(r.id), ())) & {"speech", "singing"})
+    omission_minimum = review.omission_min_seconds * plan.sample_rate * plan.clock.rate
+
     def flag(utterance, reason):
         flags.append(ReviewFlag(OpaqueId.mint(IdKind.RECORD), utterance.id, PRODUCER, reason, references))
 
@@ -390,7 +471,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         conflict_reviews(utterance, start, end)
         if text.strip() and labelled and all(r.classification is Classification.NON_SPEECH for r in labelled):
             flag(utterance, "text-in-non-vocal-region: evaluated speech and singing are absent")
-        if not text.strip() and any(r.classification is Classification.SPEECH for r in labelled):
+        if not text.strip() and any(right - left >= omission_minimum
+                                   for left, right in vocals.intersections(start, end)):
             flag(utterance, "empty-output-in-vocal-region: observed vocals have no supplied text")
         if any(word.timing_origin is TimingOrigin.UNTIMED for word in words):
             flag(utterance, "alignment-unmatched-unit: null intervals retain supplied text without inferred timing")
@@ -416,19 +498,16 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     flags.extend(_text_reviews(utterances, source_units, review, repeated_windows))
 
     coverage = []
+    retained = _retained_intervals(utterances)
 
     def cover(start, end, state, reason, decision=None):
-        if end > start:
-            item = Coverage(OpaqueId.mint(IdKind.RECORD), start, end, state, references, reason, decision=decision)
+        spans = retained.gaps(start, end) if state is CoverageState.TRANSCRIBED_EMPTY else ((start, end),)
+        for left, right in spans:
+            if right <= left:
+                continue
+            item = Coverage(OpaqueId.mint(IdKind.RECORD), left, right, state, references, reason, decision=decision)
             coverage.append(item)
-            conflict_reviews(item, start, end)
-            if state is CoverageState.TRANSCRIBED_EMPTY and any(
-                    (r.classification is Classification.SPEECH or
-                     set(active_labels.get(str(r.id), ())) & {"speech", "singing"})
-                    and source(r.start) < end and source(r.end) > start for r in label_regions):
-                flags.append(ReviewFlag(OpaqueId.mint(IdKind.RECORD), None, PRODUCER,
-                    "empty-output-in-vocal-region: completed recognition has no text over observed vocals",
-                    references, coverage_id=item.id))
+            conflict_reviews(item, left, right)
 
     for region in speech_map.regions:
         if region.selection is not Selection.SELECTED:
@@ -484,6 +563,11 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             cover(start, end, state, reason)
         if cursor != region.end:
             raise invalid("projection", "Selected region is missing executable cores")
+    omissions = _omission_intervals(coverage, vocals, omission_minimum)
+    flags.extend(ReviewFlag(OpaqueId.mint(IdKind.RECORD), None, PRODUCER,
+        "empty-output-in-vocal-region: completed recognition has no text over observed vocals",
+        references, coverage_id=item.id) for item in coverage
+        if item.state is CoverageState.TRANSCRIBED_EMPTY and any(omissions.intersections(item.start, item.end)))
     header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), job_id, PRODUCER, references,
                               speech_map.id, plan.id,
                               {"review": review.to_dict(), "overlap_ownership": "word-midpoint-in-half-open-core",
@@ -495,4 +579,5 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                               schema="ai-transcribe-transcript/2")
     return Projection(header, tuple(utterances), tuple(coverage), tuple(flags), completed,
                       tuple(sorted(repeated_windows)), empty_windows,
-                      tuple(dict.fromkeys(label for region in label_regions for label in region.labels)))
+                      tuple(dict.fromkeys(label for region in label_regions for label in region.labels)),
+                      tuple(vocals.spans), omission_minimum)

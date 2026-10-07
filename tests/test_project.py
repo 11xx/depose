@@ -181,7 +181,7 @@ def test_all_five_coverage_states_and_full_duration():
         [Selection.NOT_SELECTED, Selection.UNKNOWN, Selection.SELECTED,
          Selection.SELECTED, Selection.SELECTED])
     a, b, _ = plan.chunks
-    result = projection(plan, speech_map, [start(a), end(a), start(b), segment(b), end(b, "partial")])
+    result = projection(plan, speech_map, [start(a), end(a), start(b), segment(b, start=1.25, end=1.75), end(b, "partial")])
     assert [r.state for r in result.coverage] == [
         CoverageState.NOT_SELECTED, CoverageState.CLASSIFICATION_UNKNOWN,
         CoverageState.TRANSCRIBED_EMPTY, CoverageState.FAILED, CoverageState.NOT_ATTEMPTED]
@@ -195,6 +195,183 @@ def test_completed_speech_gaps_and_negative_source_time():
     result = projection(plan, speech_map, [start(a), segment(a), end(a)])
     assert (result.utterances[0].start, result.utterances[0].end) == (-1.75, -1.25)
     assert [(c.start, c.end) for c in result.coverage] == [(-2, -1.75), (-1.25, 0)]
+
+
+@pytest.mark.parametrize("owner", [0, 1])
+@pytest.mark.parametrize("empty_neighbour", [False, True])
+def test_empty_coverage_excludes_neighbouring_owned_word(owner, empty_neighbour):
+    from copy import deepcopy
+
+    plan, speech_map = fixture([Classification.SPEECH] * 2, clock=SampleClock(-3, .02))
+    rows = []
+    for index, chunk in enumerate(plan.chunks):
+        rows.append(start(chunk))
+        if index == owner:
+            bounds = (1.8, 2.08) if owner == 0 else (.92, 1.2)
+            rows.append(segment(chunk, " boundary", words=[
+                {"word": " boundary", "start": bounds[0], "end": bounds[1]}],
+                no_speech_prob=.9, avg_logprob=-2))
+        elif not empty_neighbour:
+            bounds = (1.5, 1.75) if owner == 0 else (.25, .5)
+            rows.append(segment(chunk, " neighbour", start=bounds[0], end=bounds[1]))
+        rows.append(end(chunk))
+    before = deepcopy(rows), plan.to_dict(), speech_map.to_dict()
+    result = projection(plan, speech_map, rows)
+    word, = [w for u in result.utterances for w in u.words]
+    assert word.text == " boundary" and word.timing_origin is TimingOrigin.ENGINE
+    assert (word.start, word.end) == pytest.approx((.6, 1.16) if owner == 0 else (.84, 1.4))
+    assert result.header.options["source_units"][str(next(u.id for u in result.utterances if u.words))]["window"] == plan.chunks[owner].id
+    assert result.coverage
+    assert all(c.end <= word.start or c.start >= word.end for c in result.coverage
+               if c.state is CoverageState.TRANSCRIBED_EMPTY)
+    neighbour = min((c for c in result.coverage if c.start >= 1), key=lambda c: c.start) if owner == 0 else max(
+        (c for c in result.coverage if c.end <= 1), key=lambda c: c.end)
+    assert (neighbour.start if owner == 0 else neighbour.end) == pytest.approx(word.end if owner == 0 else word.start)
+    assert any(f.reason.startswith("no-speech-low-logprob:") for f in result.flags)
+    assert all(u.labels == speech_map.regions[0].labels for u in result.utterances)
+    assert (rows, plan.to_dict(), speech_map.to_dict()) == before
+
+
+@pytest.mark.parametrize("duration,expected", [(.49, False), (.5, True), (.51, True)])
+@pytest.mark.parametrize("empty_segment", [False, True])
+def test_omission_review_minimum_keeps_short_coverage_and_reference_clock(duration, expected, empty_segment):
+    plan, speech_map = fixture([Classification.SPEECH], clock=SampleClock(-3, .02))
+    chunk = plan.chunks[0]
+    rows = [start(chunk)]
+    if empty_segment:
+        rows.append(segment(chunk, "", start=0, end=duration))
+    rows.extend([segment(chunk, " retained", start=duration, end=2), end(chunk)])
+    result = projection(plan, speech_map, rows)
+    reviews = [f for f in result.flags if f.reason.startswith("empty-output-in-vocal-region:")]
+    assert bool(reviews) is expected
+    assert result.header.options["review"]["omission_min_seconds"] == .5
+    if not empty_segment:
+        gap, = result.coverage
+        assert (gap.start, gap.end) == pytest.approx((-3, -3 + duration * 2))
+        if expected:
+            assert reviews[0].coverage_id == gap.id
+    assert [u.text for u in result.utterances] == (["", " retained"] if empty_segment else [" retained"])
+
+
+@pytest.mark.parametrize("duration,expected", [(.49, False), (.5, True), (.51, True)])
+def test_omission_threshold_uses_vocal_intersection_instead_of_whole_gap(duration, expected):
+    plan, speech_map = fixture([Classification.SPEECH])
+    region, = speech_map.regions
+    labelled = (replace(region, end=duration), replace(region, id=OpaqueId.mint(IdKind.RECORD),
+                start=duration, classification=Classification.NON_SPEECH))
+    speech_map = replace(speech_map, options={"label_regions": [r.to_dict() for r in labelled]})
+    chunk = plan.chunks[0]
+    result = projection(plan, speech_map, [start(chunk), end(chunk)])
+    assert [(c.start, c.end) for c in result.coverage] == [(5, 7)]
+    assert bool([f for f in result.flags if f.reason.startswith("empty-output-in-vocal-region:")]) is expected
+
+
+def test_separate_short_vocal_intersections_do_not_add_up_to_a_material_omission():
+    plan, speech_map = fixture([Classification.SPEECH])
+    region, = speech_map.regions
+    labelled = tuple(replace(region, id=OpaqueId.mint(IdKind.RECORD), start=start, end=end,
+                            classification=classification) for start, end, classification in (
+        (0, .3, Classification.SPEECH), (.3, .7, Classification.NON_SPEECH),
+        (.7, 1, Classification.SPEECH), (1, 2, Classification.NON_SPEECH)))
+    speech_map = replace(speech_map, options={"label_regions": [r.to_dict() for r in labelled]})
+    chunk = plan.chunks[0]
+    result = projection(plan, speech_map, [start(chunk), end(chunk)])
+    assert len(result.coverage) == 1
+    assert not any(f.reason.startswith("empty-output-in-vocal-region:") for f in result.flags)
+
+
+@pytest.mark.parametrize("threshold", [0, -1, float("inf"), float("nan")])
+def test_omission_duration_threshold_must_be_positive_and_finite(threshold):
+    with pytest.raises(ValueError, match="invalid review thresholds"):
+        ReviewPolicy(omission_min_seconds=threshold)
+
+
+def test_legacy_review_policy_defaults_the_omission_threshold():
+    value = ReviewPolicy().to_dict()
+    value.pop("omission_min_seconds", None)
+    assert ReviewPolicy.from_dict(value).omission_min_seconds == .5
+
+
+@pytest.mark.parametrize("duration,threshold,expected", [(.49, .4, True), (.51, .6, False)])
+def test_omission_threshold_is_configurable_without_removing_coverage(duration, threshold, expected):
+    plan, speech_map = fixture([Classification.SPEECH])
+    chunk = plan.chunks[0]
+    result = projection(plan, speech_map, [start(chunk), segment(chunk, start=duration, end=2), end(chunk)],
+                        review=ReviewPolicy(omission_min_seconds=threshold))
+    assert len(result.coverage) == 1
+    assert bool([f for f in result.flags if f.reason.startswith("empty-output-in-vocal-region:")]) is expected
+    assert result.header.options["review"]["omission_min_seconds"] == threshold
+
+
+@pytest.mark.parametrize("duration,expected", [(.49, False), (.5, True), (.51, True)])
+def test_material_omission_across_chunk_boundary_reviews_both_fragments(duration, expected):
+    plan, speech_map = fixture([Classification.SPEECH] * 2)
+    a, b = plan.chunks
+    half = duration / 2
+    result = projection(plan, speech_map, [start(a), segment(a, " before", start=0, end=2 - half), end(a),
+        start(b), segment(b, " after", start=1 + half, end=3), end(b)])
+    assert len(result.coverage) == 2
+    assert sum(c.end - c.start for c in result.coverage) == pytest.approx(duration)
+    reviewed = {f.coverage_id for f in result.flags if f.reason.startswith("empty-output-in-vocal-region:")}
+    assert reviewed == ({c.id for c in result.coverage} if expected else set())
+
+
+def test_timing_merge_clips_empty_coverage_and_rebinds_its_review():
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture([Classification.SPEECH] * 2)
+    a, b = plan.chunks
+    rows = [start(a), end(a), start(b), segment(b, " boundary", start=None, end=None), end(b)]
+    source = projection(plan, speech_map, rows)
+    before = tuple(r.to_dict() for r in source.records)
+    candidate = projection(plan, speech_map, [start(a), end(a), start(b), segment(b, " boundary",
+        words=[{"word": " boundary", "start": .92, "end": 1.2}], timing_origin="aligned"), end(b)])
+    merged = merge_timing(source, candidate, raw_source=source, plan=plan)
+    word, = merged.utterances[0].words
+    gap, = merged.coverage
+    assert gap.start == 5 and gap.end == word.start == pytest.approx(6.92)
+    flag, = [f for f in merged.flags if f.reason.startswith("empty-output-in-vocal-region:")]
+    original_flag, = [f for f in source.flags if f.coverage_id is not None]
+    assert flag.coverage_id == gap.id
+    assert (flag.producer, flag.references) == (original_flag.producer, original_flag.references)
+    assert tuple(r.to_dict() for r in source.records) == before
+
+
+def test_timing_merge_retains_a_subthreshold_gap_without_an_omission_alarm():
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture([Classification.SPEECH] * 2)
+    a, b = plan.chunks
+    left = [start(a), segment(a, " before", start=0, end=1.4), end(a)]
+    source = projection(plan, speech_map, [*left, start(b), segment(b, " boundary", start=None, end=None), end(b)])
+    candidate = projection(plan, speech_map, [*left, start(b), segment(b, " boundary",
+        words=[{"word": " boundary", "start": .51, "end": 1.5}], timing_origin="aligned"), end(b)])
+    assert any(f.reason.startswith("empty-output-in-vocal-region:") for f in source.flags)
+    merged = merge_timing(source, candidate, raw_source=source, plan=plan)
+    gap, = merged.coverage
+    assert (gap.start, gap.end) == pytest.approx((6.4, 6.51))
+    assert not any(f.reason.startswith("empty-output-in-vocal-region:") for f in merged.flags)
+
+
+def test_timing_merge_drops_omission_review_when_retained_words_cover_the_vocals():
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture([Classification.SPEECH] * 2)
+    template = speech_map.regions[0]
+    labelled = tuple(replace(template, id=OpaqueId.mint(IdKind.RECORD), start=start, end=end,
+                            classification=classification) for start, end, classification in (
+        (0, 1.4, Classification.NON_SPEECH), (1.4, 2, Classification.SPEECH),
+        (2, 4, Classification.NON_SPEECH)))
+    speech_map = replace(speech_map, options={"label_regions": [r.to_dict() for r in labelled]})
+    a, b = plan.chunks
+    source = projection(plan, speech_map, [start(a), end(a), start(b),
+        segment(b, " boundary", start=None, end=None), end(b)])
+    candidate = projection(plan, speech_map, [start(a), end(a), start(b), segment(b, " boundary",
+        words=[{"word": " boundary", "start": 0, "end": 2}], timing_origin="aligned"), end(b)])
+    assert any(f.reason.startswith("empty-output-in-vocal-region:") for f in source.flags)
+    merged = merge_timing(source, candidate, raw_source=source, plan=plan)
+    assert [(c.start, c.end) for c in merged.coverage] == [(5, 6)]
+    assert not any(f.reason.startswith("empty-output-in-vocal-region:") for f in merged.flags)
 
 
 def test_flags_are_attributed_and_do_not_delete_text():

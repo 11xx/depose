@@ -563,6 +563,9 @@ verified layer-selection artifact instead of copying every supplying unit.
 `unit_provenance(bundle, descriptor)` recovers those units by utterance ID.
 Versions `6` and `7` record chunk-turn Markdown layout and retain compact mappings.
 Version `7` omits empty chunk-turn lines while preserving their header mappings.
+Markdown converter version `8` retains that layout and uses fractional coverage
+endpoints when whole seconds would collapse a nonzero interval. Segments JSONL,
+SRT and WebVTT use converter version `7`.
 Legacy converter versions retain their formats and verification behavior.
 
 Derived metadata uses the `ai-transcribe-json/1` envelope when large: canonical
@@ -684,8 +687,12 @@ appear once in the header; other reviews remain beside their utterance. Descript
 mappings retain all supplying utterances and review records. A turn without text,
 a speaker or a turn-specific review emits no line and remains mapped to its
 chunk header. Other utterances write one paragraph each, led by a bold start timestamp such
-as `**[00:00:05]**`, followed by the speaker and text. Display timestamps truncate
-to whole seconds; exact intervals remain in the source projection. Utterance IDs
+as `**[00:00:05]**`, followed by the speaker and text. Start timestamps truncate
+to whole seconds. Coverage ranges use whole seconds when their endpoints are
+distinct at that precision; otherwise both endpoints use at least three decimal
+places, rounded half away from zero. Precision increases until the endpoints
+are distinct, including intervals shorter than one millisecond. Exact intervals
+remain in the source projection. Utterance IDs
 and full timing origins belong to descriptor mappings. Engine timing has no
 inline marker, chunk-only timing carries `≈ (chunk-only)`, interpolated timing
 carries `≈`, aligned timing
@@ -695,8 +702,10 @@ indentation fold to spaces, recorded as a presentation normalization.
 Review flags appear beside their utterance as short notes using the reason's
 prefix before its first colon. Failed and not-attempted coverage intervals and
 classification uncertainty appear as short interval notes near their source
-starts, in stable source-time order. Completed empty and unselected non-speech
-observations are omitted from the body and listed in its loss inventory. Notes
+starts, in stable source-time order. Reviewed completed-empty observations
+include their coverage state and review prefix. Other completed-empty and
+unselected non-speech observations are omitted from the body and listed in its
+loss inventory. Notes
 link to the full source records through descriptor mappings. Source Markdown
 syntax such as heading and list markers, code and emphasis delimiters, links and
 HTML is escaped without decorating ordinary punctuation. Word structure, word
@@ -968,7 +977,8 @@ Coverage records describe selection, inference outcomes and detector failures.
 Unselected classified non-speech is `not-selected`; other unselected regions are
 `not-attempted` unless their classification is `unknown`. Selected cores that
 never start are `not-attempted`; started incomplete cores are `failed`, alongside
-any yielded text. Complete cores without owned text are `transcribed-empty`.
+any yielded text. Complete cores without owned text are `transcribed-empty`
+where retained utterance and word intervals from any chunk do not overlap.
 `classification-unknown` describes regions whose label states or detector
 failure establish an unknown classification. Missing scores keep uncovered
 spans selected independently of their classification. Unknown coverage records
@@ -976,7 +986,15 @@ unselected regions and completed cores with text. A complete
 `unclassified` core with text and no classified source cells emits no coverage
 record; the map and its segmentation reference establish that no classification
 was made. Classified
-cores record intervals without emitted text as `transcribed-empty`. Coverage
+cores record intervals without emitted text as `transcribed-empty` after final
+cross-chunk ownership. Neighbouring words can extend beyond their owning core;
+their retained intervals are subtracted from completed-empty claims without
+clipping or moving the words. Timing merges also subtract retained intervals
+from source empty coverage and rebind its reviews to the surviving fragments,
+preserving their producers and evidence references. Clipped omission reviews
+use the candidate's vocal intervals and reference-duration cutoff. Source projections remain
+immutable. Failed, not-attempted, selection and classification observations keep
+their inference and detector meanings even where text overlaps. Coverage
 describes observations, not a guarantee of silence or transcript accuracy.
 
 Policy exclusions have reason `not-transcribed-non-vocal` with an optional
@@ -999,9 +1017,17 @@ normalization. Defaults are “thank you for watching”, “thanks for watching
 flag at least three repetitions of a phrase of up to eight words. Flags name
 the projector and their subject; they never delete suspected text. Text wholly
 inside evaluated non-vocal cells receives `text-in-non-vocal-region`. Completed
-empty coverage overlapping observed speech or singing receives
-`empty-output-in-vocal-region` with a coverage subject. Failed recognition and
-unknown vocal capability do not establish empty vocal output.
+empty coverage receives `empty-output-in-vocal-region` when its continuous
+intersection with observed speech or singing lasts at least
+`omission_min_seconds` (default 0.5, positive and finite). Adjacent empty coverage
+and adjacent vocal cells are joined before measuring that intersection, so a
+material omission split across cores reviews every intersecting coverage
+fragment. Empty utterances use the same minimum on their vocal intersection.
+Duration is measured in reference-audio seconds, before applying the source
+clock's rate or offset. Half a second is a review triage threshold for brief
+pauses and boundary jitter, not a calibrated accuracy threshold. Shorter gaps
+remain explicit coverage observations; the cutoff changes review flags only.
+Failed recognition and unknown vocal capability do not establish empty vocal output.
 `region-conflict` reviews name a presence disagreement or a silence/learned
 conflict and its subject label. Presence disagreements receive reviews at any
 duration: opposing evaluated detector states can change vocal selection or
@@ -1044,7 +1070,7 @@ do not suppress `text-in-non-vocal-region` when text lies wholly inside evaluate
 non-vocal cells, or `empty-output-in-vocal-region` for observed vocals without
 text. These diagnostics remain independent of conflict duration.
 
-The projector producer version is `2`. A retained projection's flags are
+The projector producer version is `3`. A retained projection's flags are
 evidence; converters render them without reclassifying detector disagreements.
 Converter versions describe output for a given projection, independently of
 the projector's review policy.

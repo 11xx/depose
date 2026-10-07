@@ -49,7 +49,7 @@ def test_shared_label_sets_round_trip_and_export_without_utterance_copies(tmp_pa
     for format, name in (("md", "transcript.md"), ("segments-jsonl", "segments.jsonl")):
         output = tmp_path / name
         descriptor = convert(directory, projection=original.header.id, format=format, output=output)
-        assert descriptor.converter.version == "7"
+        assert descriptor.converter.version == ("8" if format == "md" else "7")
         assert "unit_provenance" not in descriptor.converter.options
         units = unit_provenance(directory, descriptor)
         assert all("labels" not in u["region_labels"] and u["region_labels"]["label_set"]

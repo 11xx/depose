@@ -60,8 +60,7 @@ def test_golden_bytes_descriptors_determinism_and_immutable_bundle(bundle, tmp_p
     assert snapshot(bundle) == before
 
 
-@pytest.mark.parametrize("format", OUTPUTS)
-@pytest.mark.parametrize("version", [2, 3, 4])
+@pytest.mark.parametrize("format,version", [(format, version) for format in OUTPUTS for version in (2, 3, 4)] + [("md", 7)])
 def test_retained_conversions_remain_verifiable(bundle, tmp_path, format, version):
     legacy = FIXTURE.with_name(f"conversion-v{version}")
     output = tmp_path / OUTPUTS[format]
@@ -497,6 +496,44 @@ def test_markdown_coverage_notes_are_placed_at_source_intervals(bundle, tmp_path
     assert not note.utterance_ids and not note.timing_origins
 
 
+@pytest.mark.parametrize("start,end,interval", [
+    (60.125, 60.25, "00:01:00.125–00:01:00.250"),
+    (60.0001, 60.0002, "00:01:00.0001–00:01:00.0002"),
+    (59.9998, 59.9999, "00:00:59.9998–00:00:59.9999"),
+    (-1.75, -1.25, "-00:00:01.750–-00:00:01.250"),
+    (-.25, .25, "-00:00:00.250–00:00:00.250"),
+])
+def test_markdown_nonzero_coverage_range_has_distinct_endpoints(bundle, tmp_path, start, end, interval):
+    def gap(rows):
+        next(r for r in rows if r.get("state") == "failed").update(start=start, end=end)
+    rewrite_projection(bundle, TIMED, gap)
+    before = snapshot(bundle)
+    output = tmp_path / "transcript.md"
+    descriptor = convert(bundle, projection=TIMED, format="md", output=output)
+    body = read_bytes(output)
+    assert f"**[{interval}]** *(coverage: failed)*".encode() in body
+    assert descriptor.converter.version == "8"
+    assert descriptor.converter.options["coverage_timestamp_precision"] == "adaptive-fractional-seconds"
+    assert any(body[m.byte_start:m.byte_end].startswith(f"**[{interval}]**".encode())
+               and not m.utterance_ids for m in descriptor.mappings)
+    assert verify_conversion(bundle, output) == () and snapshot(bundle) == before
+
+
+def test_retained_whole_second_coverage_range_remains_verifiable(bundle, tmp_path):
+    from ai_transcribe.convert import _load, _render
+
+    def gap(rows):
+        next(r for r in rows if r.get("state") == "failed").update(start=60.125, end=60.25)
+    rewrite_projection(bundle, TIMED, gap)
+    source, header, rows = _load(bundle, TIMED)
+    output = tmp_path / "transcript.md"
+    body, descriptor = _render(source, header, rows, "md", output.name, version="7")
+    assert b"**[00:01:00\xe2\x80\x9300:01:00]**" in body
+    output.write_bytes(body)
+    descriptor_path(output).write_bytes(descriptor.to_bytes())
+    assert verify_conversion(bundle, output) == ()
+
+
 @pytest.mark.parametrize("format", ["md", "vtt", "srt"])
 def test_long_human_transcript_has_compact_trimmed_utterances(bundle, tmp_path, format):
     count = 1579
@@ -566,7 +603,7 @@ def test_chunk_turn_header_labels_reviews_and_exact_mappings(bundle, tmp_path):
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
     assert read_bytes(output) == read_bytes(FIXTURE / "chunk-turns.md")
-    assert descriptor.converter.version == "7"
+    assert descriptor.converter.version == "8"
     mappings = descriptor.mappings
     header = next(m for m in mappings if len(m.utterance_ids) == 2 and b"chunk-only" in
                   read_bytes(output)[m.byte_start:m.byte_end])
