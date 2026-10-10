@@ -496,6 +496,13 @@ OPENROUTER_SCRIBE_V2 = replace(
     ),
     price_observed_on="2026-10-10",
     price_sources=(OPENROUTER_PRICE_SOURCE, SCRIBE_SOURCE),
+    use_case_note=(
+        "2026-10-10, 17 EN/PT/ZH speech/song/control recordings with subtitle references: "
+        "English song text was more accurate than MAI-2 and Voxtral Mini; Portuguese "
+        "lyrics favored MAI. Speech did not show a general Scribe advantage. "
+        "OpenRouter short-chunk HTTP speed was 23.1x median, separate from AA's "
+        "10-minute direct-provider measurement. See docs/stt-presets-2026-10-10.md."
+    ),
     structured_timing=StructuredTimingQualification(
         requested_model="elevenlabs/scribe-v2", requested_provider="elevenlabs",
         response_format="verbose_json", granularities=("segment", "word"),
@@ -507,9 +514,12 @@ OPENROUTER_SCRIBE_V2 = replace(
 OPENROUTER_SCRIBE_V2_MEDICAL = replace(
     _openrouter_candidate(
         "elevenlabs/scribe-v2-medical", "ElevenLabs Scribe v2 Medical", 11 / 3, True,
-        "No independent AA-WER or speed result. Vendor MedDictate WER: 4.9% versus "
+        "No independent AA-WER or speed result. Local OpenRouter speed: 29.4x median "
+        "over 78 short-chunk requests, 17 EN/PT/ZH speech/song/control recordings, "
+        "zero HTTP failures (2026-10-10). This speed is not comparable to AA's "
+        "10-minute direct-provider measurement. Vendor MedDictate WER: 4.9% versus "
         "base Scribe's 7.6%; Common Voice WER: both 5.3% (2026-10-06). " + SCRIBE_NOTE,
-        price=SCRIBE_PRICE,
+        price=SCRIBE_PRICE, speed_factor=29.4,
     ),
     price_observed_on="2026-10-10",
     price_sources=(OPENROUTER_PRICE_SOURCE, SCRIBE_SOURCE),
@@ -526,7 +536,6 @@ OPENROUTER_SCRIBE_V2_MEDICAL = replace(
 # the preset routes this lists every OpenRouter transcription model at the
 # snapshot date.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
-    OPENROUTER_SCRIBE_V2,
     OPENROUTER_SCRIBE_V2_MEDICAL,
     OPENROUTER_GEMINI_35,
     OPENROUTER_VOXTRAL_SMALL,
@@ -630,6 +639,7 @@ PRESETS: dict[str, Preset] = {
         candidates=(
             OPENROUTER_MAI_2,
             OPENROUTER_VOXTRAL,
+            OPENROUTER_SCRIBE_V2,
             OPENAI_GPT_TRANSCRIBE,
             OPENAI_GPT4O_MINI,
             OPENAI_GPT4O,
@@ -640,6 +650,7 @@ PRESETS: dict[str, Preset] = {
         summary="Best plain transcript quality available to configured providers.",
         candidates=(
             OPENROUTER_MAI_2,
+            OPENROUTER_SCRIBE_V2,
             OPENROUTER_MAI,
             OPENAI_GPT_TRANSCRIBE,
             OPENAI_GPT4O,
@@ -812,6 +823,7 @@ def format_presets() -> str:
         )
     lines.append("MODELS (preset models by WER, then catalog models by comparable price; WER=word error rate, speed=xRT, price=USD/1000min unless stated)")
     lines.extend(_render_table(headers, rows))
+    lines.append("  Scribe Medical speed: local short-chunk median; AA figures use different provider/duration conditions.")
     lines.append("")
 
     observed = [c for c in _unique_preset_candidates() if c.use_case_note]
@@ -824,7 +836,7 @@ def format_presets() -> str:
         lines.append("")
 
     lines.append("SPECIAL MODES")
-    lines.append(f"  --timestamps segment|word   requires native timing; local engines or openai:{SPECIAL_CANDIDATES['timestamps'].model}")
+    lines.append("  --timestamps segment|word   requires native timing; filters eligible local and cloud routes")
     lines.append(f"  --diarize                   selects openai:{SPECIAL_CANDIDATES['diarized'].model}, subject to verified price")
     lines.append("")
 

@@ -52,6 +52,83 @@ The roughly 35% relative improvement concerns clinical dictation. It is not
 an across-the-board reduction in errors. Medical's AA-WER stays unavailable;
 the base model's score cannot be assigned to its fine-tune.
 
+## Matched OpenRouter corpus comparison
+
+The local comparison contains 17 recordings: three English speech clips,
+three Brazilian Portuguese speech clips, four Mandarin speech clips, five
+songs and two non-speech controls. Speech uses the first 300 seconds; songs
+and controls use the full recording. Each route consumes the same reference
+PCM and initial 60-second cores with one-second padding. There is one
+repetition per route/recording and 78 HTTP requests per route, including
+padding. All 68 route/recording runs completed with zero HTTP failures.
+
+Whole-text scores below aggregate edit counts over reference units within
+each language/category. English and Portuguese use WER; Mandarin uses CER
+after traditional-to-simplified folding. References are subtitle-derived and
+can omit speech or clean disfluencies. These figures measure agreement with
+those references; they are not interchangeable with AA-WER or a clinical
+evaluation. Higher insertion counts do not alone establish hallucination.
+
+| Route | EN speech WER | PT speech WER | ZH speech CER | EN song WER | PT song WER | ZH song CER |
+|---|---:|---:|---:|---:|---:|---:|
+| Scribe v2 | 22.9% | 10.6% | 21.7% | 7.0% | 23.0% | 13.7% |
+| Scribe v2 Medical | 20.5% | 10.3% | 21.1% | 8.1% | 25.8% | 19.1% |
+| MAI-Transcribe-2 | 13.7% | 10.5% | 23.5% | 13.1% | 16.4% | 12.1% |
+| Voxtral Mini Transcribe 2 | 12.6% | 8.3% | 20.9% | 27.8% | 52.8% | 25.8% |
+
+The matched text matrix requests Scribe's default plain output, including sound
+tags, and does not perform generation reconciliation. It cannot qualify timing
+availability. HTTP speed is dispatched audio duration divided by POST response
+latency, excluding encoding, lookup and scheduled waits. Job speed includes
+adapter work and waits. Requests are short chunks, rather than AA's ten-minute
+files; the provider path is OpenRouter rather than the direct API.
+
+| Route | Median HTTP speed | Aggregate job speed | Normal USD/1,000 min |
+|---|---:|---:|---:|
+| Scribe v2 | 23.1x | 18.3x | 3.666667 |
+| Scribe v2 Medical | 29.4x | 23.8x | 3.666667 |
+| MAI-Transcribe-2 | 14.1x | 9.0x | 1.666667 |
+| Voxtral Mini Transcribe 2 | 33.5x | 21.6x | 3 |
+
+Medical's catalog speed factor uses this short-chunk measurement because no
+independent speed figure is available. Base Scribe's factor uses AA. Their
+catalog speed values have different measurement bases; the matched table is
+the comparison between them.
+
+Fourteen additional song/control runs use the production structured requests,
+sound tags disabled, and generation reconciliation. English song WER is 4.9%
+for base Scribe and 3.1% for Medical; Portuguese song WER is 21.1% and 25.8%;
+Mandarin song CER is 10.8% and 12.1%. These runs combine different request
+settings and timing-based overlap ownership, so they do not isolate one
+option's effect. Both variants produce zero inserted speech characters on
+silence and instrumental controls. Default tag-enabled output contributes 44
+characters on the instrumental control; those are sound annotations, not
+established speech hallucinations.
+
+Structured timing is accepted for 34 of 56 requests in these production checks.
+Twenty-one degrade because supplier identity is unavailable within the bounded
+lookup; one degrades because a segment exceeds its input interval. This count
+includes successful empty control outputs. There are no independently annotated
+word boundaries, so no timestamp-error or speaker-attribution score is claimed.
+
+## Preset placement and situational discount
+
+Base Scribe is second in `best`, after MAI-Transcribe-2, and third in `balanced`,
+after MAI-Transcribe-2 and Voxtral Mini. Independent accuracy, English lyric
+results and qualified timing support its fallback role. It does not displace
+MAI as the general default; the local speech scores do not justify that.
+`cheap` and `fast` exclude it at normal pricing and independent speed.
+Medical remains explicitly selectable: its clinical advantage is vendor-reported
+and its general results do not dominate base Scribe across categories.
+
+For English lyrics, the temporary 0.11 USD/hour rate is attractive alongside
+the observed quality advantage; it is close to MAI's observed 0.10 USD/hour
+and below Voxtral's 0.18 USD/hour. MAI remains the better Portuguese lyric
+result here and cheaper even during Scribe's discount. For ordinary speech,
+the discount supplies no general accuracy reason to switch away from MAI or
+Voxtral. Clinical material is a separate reason to evaluate Medical at the same
+Scribe price. Cost rankings and presets use the normal Scribe rate throughout.
+
 ## Request and evidence contract
 
 Short live English probes accepted WAV, Ogg, MP3, FLAC, M4A and WebM on both

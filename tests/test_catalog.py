@@ -87,9 +87,20 @@ def test_scribe_routes_resolve_without_promising_unqualified_features():
     for model in ('elevenlabs/scribe-v2', 'elevenlabs/scribe-v2-medical'):
         candidate = presets.builtin_candidate(model)
         assert candidate in catalog.cloud_candidates()
-        assert all(candidate not in preset.candidates for preset in presets.PRESETS.values())
+        if model == 'elevenlabs/scribe-v2':
+            assert presets.PRESETS['best'].candidates[1] is candidate
+            assert presets.PRESETS['balanced'].candidates[2] is candidate
+        else:
+            assert all(candidate not in preset.candidates for preset in presets.PRESETS.values())
+        assert candidate not in presets.PRESETS['cheap'].candidates
+        assert candidate not in presets.PRESETS['fast'].candidates
         assert candidate.price_observed_on == '2026-10-10' and candidate.price_sources
         assert candidate.usd_per_1000min == 11 / 3 and candidate.zdr
+        if model == 'elevenlabs/scribe-v2-medical':
+            assert candidate.aa_wer == 'unranked' and candidate.speed_factor == 29.4
+            assert 'Local OpenRouter speed' in candidate.note
+        else:
+            assert candidate.aa_wer == '2.2%' and candidate.speed_factor == 67.3
         assert '2026-10-19' in candidate.price and 'discount' in candidate.price
         assert candidate.media_policy.safe_extension == 'ogg'
         assert candidate.supports_timing('word') and candidate.supports_timing('segment')

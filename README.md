@@ -20,13 +20,16 @@ OpenRouter timing requires a per-model qualification with the requested and
 reported provider, format, granularities, date and response fixture. MAI-Transcribe-2
 qualifies for word and segment timing when its generation lookup identifies
 `microsoft/mai-transcribe-2-20260903` from Azure. Unqualified routes remain
-chunk-only. Qualified responses with
+chunk-only. Scribe v2 and Scribe v2 Medical qualify with their `20260929`
+revisions from ElevenLabs. Qualified responses with
 missing or inconsistent word timing retain valid segment timing with a recorded
 reason; invalid segment timing retains chunk-only text. MAI uses chunk-local
 speakers for [text regrouping](docs/cloud-text.md) and exposes labels only with
 `--diarize`. See [cloud timing](docs/evidence-provider.md#cloud-execution).
 The [dated cloud roster](docs/stt-presets-2026-10-05.md) records prices and
-qualification observations. Whisper-1 carries an announced OpenAI API shutdown
+qualification observations; [Scribe comparisons](docs/stt-presets-2026-10-10.md)
+cover its normal pricing, measured results and preset placement.
+Whisper-1 carries an announced OpenAI API shutdown
 date of 2027-02-26 in route-resolution warnings.
 
 ## Install

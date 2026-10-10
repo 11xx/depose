@@ -23,9 +23,11 @@ def test_wer_value_parses_leading_percentage() -> None:
 def test_model_preset_roles_records_rank_per_preset() -> None:
     roles = _model_preset_roles()
     assert "best·1" in roles["microsoft/mai-transcribe-2"]
-    assert "best·2" in roles["microsoft/mai-transcribe-1.5"]
-    assert "best·3" in roles["gpt-transcribe"]
-    assert "balanced·3" in roles["gpt-transcribe"]
+    assert "best·2" in roles["elevenlabs/scribe-v2"]
+    assert "balanced·3" in roles["elevenlabs/scribe-v2"]
+    assert "best·3" in roles["microsoft/mai-transcribe-1.5"]
+    assert "best·4" in roles["gpt-transcribe"]
+    assert "balanced·4" in roles["gpt-transcribe"]
     assert "balanced·2" in roles["mistralai/voxtral-mini-transcribe"]
 
 
@@ -44,6 +46,7 @@ def test_format_presets_shows_scannable_table_and_force_provider_usage() -> None
     assert "MODELS" in text and "PRESETS" in text and "FEATURES" in text and "USAGE" in text
     # The models table exposes a comparable price and every preset model.
     assert "$6.00" in text and "$0.20" in text
+    assert "Scribe Medical speed: local short-chunk median" in text
     for candidate in _unique_preset_candidates():
         assert candidate.model in text
     # The two-flag "force a provider at a tier" affordance is surfaced.
