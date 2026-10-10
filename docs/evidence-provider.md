@@ -103,6 +103,39 @@ include announcement, shutdown and observation dates, service and source.
 Listing and resolution retain these as route metadata and warnings, including
 skipped routes. A shutdown warning does not itself change route eligibility.
 
+**Scribe catalog routes.** `openrouter:elevenlabs/scribe-v2` and
+`openrouter:elevenlabs/scribe-v2-medical` are explicit `--model`/`--also`
+candidates outside the automatic presets. Their media acceptance and transcript
+quality are unprobed; the adapter uses conservative 16 kHz mono WAV chunks.
+Both have ZDR-listed ElevenLabs endpoints. The 2026-10-10 catalog observation
+is approximately $1.833333 per 1,000 audio minutes during OpenRouter's 50%
+launch discount, ending 2026-10-19 at 08:00 PT; the undiscounted rate is about
+$3.666667. The listing and budget estimates use the undiscounted rate so a job
+ceiling does not depend on the promotion remaining active. Price observations
+are snapshots, not live quotes.
+
+[OpenRouter's Scribe guide](https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/)
+documents `verbose_json`, word timestamps and `provider.options.elevenlabs`
+options for diarization, speaker count, audio-event tags, verbatim policy and
+seed. These catalog routes expose plain text with chunk timing until qualified
+response fixtures establish the structured-output contract. Requesting native
+word timing, diarization or keywords does not silently enable unverified features.
+
+Word times, chunk-local speaker labels, confidence observations and timed sound
+events are useful candidates for attributed evidence. Sound events need a
+separate observation track so laughter and footsteps do not become spoken words;
+speaker IDs need chunk scope until a separate pass links them across a recording.
+Provider confidence values require retained provenance rather than comparison
+across models. These outputs do not establish exhaustive sound-event coverage
+or reliable absence of an event.
+
+[ElevenLabs' direct API](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
+also offers entity detection and keyterm prompting. OpenRouter's accepted Scribe
+option list excludes both and ignores unlisted keys. Entity spans could support
+indexing and a derived redacted view while preserving original evidence, but
+require a supported transport and their own attribution contract. The medical
+variant targets clinical terminology; general-purpose benefit is unmeasured.
+
 Eligibility is independent of qualification. Each route reports separate checks
 for offline mode, engine installation, model verification, credential presence,
 input support, data policy and price. Cloud is allowed by default; offline mode,

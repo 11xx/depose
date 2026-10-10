@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 from ..domain import Sha256
 
 
-PRESET_SNAPSHOT_DATE = "2026-10-05"
+PRESET_SNAPSHOT_DATE = "2026-10-10"
 OPENROUTER_PRICE_SOURCE = "https://openrouter.ai/api/v1/models?output_modalities=transcription"
 OPENAI_PRICE_SOURCE = "https://developers.openai.com/api/docs/pricing"
 
@@ -474,10 +474,43 @@ OPENROUTER_GEMINI_35 = _openrouter_candidate(
     speed_factor=88.9,
 )
 
+SCRIBE_PRICE = (
+    "2026-10-10: promotional $0.00003055555555555/second; ~$1.833333/1000 min; "
+    "50% discount through 2026-10-19 08:00 PT; "
+    "catalog budget estimate uses undiscounted ~$3.666667/1000 min"
+)
+SCRIBE_SOURCE = "https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/"
+SCRIBE_NOTE = (
+    "Explicit candidate; media acceptance and transcript quality are unprobed. "
+    "Uses conservative WAV uploads. OpenRouter documents word timestamps, diarization "
+    "and audio-event tags, but this adapter has no Scribe qualification for structured "
+    "outputs. Entity detection and keyterms are not accepted OpenRouter options. "
+    "ZDR-eligible (ElevenLabs)."
+)
+OPENROUTER_SCRIBE_V2 = replace(
+    _openrouter_candidate(
+        "elevenlabs/scribe-v2", "ElevenLabs Scribe v2", 11 / 3, True,
+        SCRIBE_NOTE, price=SCRIBE_PRICE, media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+    ),
+    price_observed_on="2026-10-10",
+    price_sources=(OPENROUTER_PRICE_SOURCE, SCRIBE_SOURCE),
+)
+OPENROUTER_SCRIBE_V2_MEDICAL = replace(
+    _openrouter_candidate(
+        "elevenlabs/scribe-v2-medical", "ElevenLabs Scribe v2 Medical", 11 / 3, True,
+        "Tuned for clinical terminology; general-purpose benefit is unmeasured. " + SCRIBE_NOTE,
+        price=SCRIBE_PRICE, media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+    ),
+    price_observed_on="2026-10-10",
+    price_sources=(OPENROUTER_PRICE_SOURCE, SCRIBE_SOURCE),
+)
+
 # Reachable through --model and --also, but outside every preset. Together with
 # the preset routes this lists every OpenRouter transcription model at the
 # snapshot date.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
+    OPENROUTER_SCRIBE_V2,
+    OPENROUTER_SCRIBE_V2_MEDICAL,
     OPENROUTER_GEMINI_35,
     OPENROUTER_VOXTRAL_SMALL,
     OPENROUTER_VOXTRAL_MINI_3B,

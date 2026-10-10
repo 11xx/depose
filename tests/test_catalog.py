@@ -46,7 +46,8 @@ def test_dated_primary_price_evidence_and_failed_timing_attempt():
     assert mai.usd_per_1000min == 5 / 3
     assert 'promotional' in mai.price
     assert all(row.price_observed_on == '2026-10-05' and row.price_sources
-               for row in rows.values() if row.backend == 'openrouter')
+               for row in rows.values() if row.backend == 'openrouter'
+               and not row.model.startswith('elevenlabs/'))
     for model in ('qwen/qwen3-asr-0.6b', 'openai/whisper-large-v3-turbo',
                   'nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b'):
         assert rows['openrouter', model].usd_per_1000min == .1998
@@ -75,5 +76,21 @@ def test_dated_primary_price_evidence_and_failed_timing_attempt():
     assert all(row.structured_timing is None for row in rows.values()
                if row.backend == 'openrouter' and row.model != mai.model)
     snapshot = catalog.catalog_snapshot()
-    assert snapshot['date'] == '2026-10-05'
+    assert snapshot['date'] == '2026-10-10'
     assert next(row for row in snapshot['cloud'] if row['model'] == mai.model)['timing_qualification_attempt']['fixture_sha256'] == attempt['fixture_sha256']
+
+
+def test_scribe_routes_resolve_without_promising_unqualified_features():
+    from ai_transcribe.cloud_timing import structured_request
+
+    for model in ('elevenlabs/scribe-v2', 'elevenlabs/scribe-v2-medical'):
+        candidate = presets.builtin_candidate(model)
+        assert candidate in catalog.cloud_candidates()
+        assert all(candidate not in preset.candidates for preset in presets.PRESETS.values())
+        assert candidate.price_observed_on == '2026-10-10' and candidate.price_sources
+        assert candidate.usd_per_1000min == 11 / 3 and candidate.zdr
+        assert '2026-10-19' in candidate.price and 'discount' in candidate.price
+        assert candidate.media_policy.safe_extension == 'wav'
+        assert not candidate.supports_timing('word') and not candidate.supports_timing('segment')
+        assert not candidate.capabilities.diarization and not candidate.capabilities.keywords
+        assert structured_request(candidate) == {}
