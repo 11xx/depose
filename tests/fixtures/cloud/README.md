@@ -1,5 +1,9 @@
 # Cloud timing fixtures
 
+`openrouter-roster-2026-10-10.json` records the 25 model IDs returned by the
+public transcription catalog, with its source URL and response digest.
+It tests dated roster completeness without a network request.
+
 The JSON examples describe synthetic adapter responses for offline contract
 tests. They do not qualify any production model or provider. `word-timing.json`
 and `segments-only.json` provide complete timing; the other examples exercise

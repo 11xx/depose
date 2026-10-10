@@ -595,11 +595,6 @@ CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
         speed_factor=29.2,
     ),
     _openrouter_candidate(
-        "qwen/qwen3-asr-flash-2026-02-10", "Qwen3 ASR Flash 2026-02-10", 2.1, False,
-        "Behind cheaper routes on AA-WER. Not ZDR-eligible (Alibaba).",
-        aa_wer="5.8%",
-    ),
-    _openrouter_candidate(
         "meta/muse-voice-transcribe-1.0", "Meta Muse Voice Transcribe 1.0", 3.0, False,
         "Not benchmarked by AA; sole Meta endpoint is moderated and not ZDR-eligible. Accepts WAV only.",
         media_policy=OPENROUTER_WAV_MEDIA_POLICY,

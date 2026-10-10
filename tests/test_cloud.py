@@ -213,7 +213,6 @@ class TransportTools(FakeTools):
 @pytest.mark.parametrize("model,extension,cap", [
     ("microsoft/mai-transcribe-2", "ogg", 10 * 1024 * 1024),
     ("mistralai/voxtral-small-24b-2507-stt", "ogg", 10 * 1024 * 1024),
-    ("qwen/qwen3-asr-flash-2026-02-10", "ogg", 10 * 1024 * 1024),
     ("assemblyai/universal-3-5-pro", "wav", 7 * 1024 * 1024 // 2),
     ("meta/muse-voice-transcribe-1.0", "wav", 10 * 1024 * 1024),
 ])

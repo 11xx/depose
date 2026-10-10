@@ -115,6 +115,8 @@ launch discount, ending 2026-10-19 at 08:00 PT; the undiscounted rate is about
 $3.666667. The listing and budget estimates use the undiscounted rate so a job
 ceiling does not depend on the promotion remaining active. Price observations
 are snapshots, not live quotes.
+The [Scribe benchmark observations](stt-presets-2026-10-10.md) separate
+independent accuracy, vendor clinical results and measured route behavior.
 
 [OpenRouter's Scribe guide](https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/)
 documents `verbose_json`, word timestamps and `provider.options.elevenlabs`

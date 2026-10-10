@@ -1,0 +1,32 @@
+{
+  "observed_on": "2026-10-10",
+  "source": "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+  "source_sha256": "7c917acf01f960529777d2ec6df49c5df5bd94af6743fc7b374b2cd5bb63ab95",
+  "models": [
+    "assemblyai/universal-3-5-pro",
+    "deepgram/nova-3",
+    "elevenlabs/scribe-v2",
+    "elevenlabs/scribe-v2-medical",
+    "fish-audio/transcribe-1",
+    "fish-audio/transcribe-1-pro",
+    "google/chirp-3",
+    "google/gemini-3.5-transcribe",
+    "meta/muse-voice-transcribe-1.0",
+    "microsoft/mai-transcribe-1.5",
+    "microsoft/mai-transcribe-2",
+    "mistralai/voxtral-mini-3b-2507",
+    "mistralai/voxtral-mini-transcribe",
+    "mistralai/voxtral-small-24b-2507-stt",
+    "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
+    "nvidia/parakeet-tdt-0.6b-v3",
+    "openai/gpt-4o-mini-transcribe",
+    "openai/gpt-4o-transcribe",
+    "openai/gpt-transcribe",
+    "openai/whisper-1",
+    "openai/whisper-large-v3",
+    "openai/whisper-large-v3-turbo",
+    "qwen/qwen3-asr-0.6b",
+    "qwen/qwen3-asr-1.7b",
+    "x-ai/grok-stt-1.0"
+  ]
+}

@@ -98,3 +98,13 @@ def test_scribe_routes_resolve_without_promising_unqualified_features():
             'response_format': 'verbose_json', 'timestamp_granularities': ['segment', 'word'],
             'provider': {'options': {'elevenlabs': {'tag_audio_events': False}}},
         }
+
+
+def test_catalog_covers_the_dated_openrouter_transcription_roster():
+    import json
+    from pathlib import Path
+
+    snapshot = json.loads((Path(__file__).parent / 'fixtures/cloud/openrouter-roster-2026-10-10.json').read_text())
+    assert snapshot['observed_on'] == '2026-10-10' and len(snapshot['models']) == 25
+    assert {c.model for c in catalog.cloud_candidates() if c.backend == 'openrouter'} == set(snapshot['models'])
+    assert presets.builtin_candidate('qwen/qwen3-asr-flash-2026-02-10') is None
