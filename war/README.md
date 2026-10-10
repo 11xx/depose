@@ -275,7 +275,11 @@ Per-attempt cloud observations and the cloud summary expose reported and catalog
 USD per dispatched audio minute, request latency, failures and eligible quality.
 The raw response's carried timing structure is `none`, `segment` or `word`;
 OpenRouter's accepted basis and degradation reason come from the production
-structured-timing contract. Unqualified timing fields remain observations, while
+structured-timing contract. Generation metadata is retrieved through the wrapped
+transport and the production reconciliation pass before projecting or scoring
+native timing. Per-attempt reports retain the resulting supplier identities and
+timing observations; the spend ledger preserves the dispatch-time billing observation.
+Unqualified timing fields remain observations, while
 scoring uses the production projection. HTTP histories include each retry when
 the production adapter retries. `Retry-After` is retained when the transport
 exposes response headers. Cloud alignment failures retain the transcript and

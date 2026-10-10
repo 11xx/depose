@@ -15,6 +15,8 @@ import httpx
 from ai_transcribe import catalog
 from ai_transcribe.cloud import _response_headers, HTTPTransport, OpenAIEngine, OpenRouterEngine, TransportUnavailable, _reported_cost
 from ai_transcribe.cloud_timing import normalize, observation
+from ai_transcribe.cloud_generation import enrich_result, reconcile
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import (EngineLimits, ErrorCode, EvidenceRecord, IdKind, OpaqueId, PlanInterval,
                                  Problem, Processing, Producer, ProviderFailure, ResultKind, Selection, Status)
 from ai_transcribe.engines import CloudBudget, EngineContext, EngineResult
@@ -205,6 +207,8 @@ class SpendRun:
         def finish():
             self.remaining = other
 
+        if callable(getattr(self.transport, "generation", None)):
+            transport.generation = self.transport.generation
         return transport, requests, finish
 
 
@@ -307,6 +311,17 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
                         (route_ref, plan.record), {"engine": route.engine, "model": route.model,
                                                  "problem": exc.problem.to_dict()}))
                     result = EngineResult(plan, evidence, (), Processing.FAILED, exc.problem, (exc.problem,))
+                if route.backend == "openrouter":
+                    reconcile(writer, budget, transport,
+                              max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
+                    result = enrich_result(result, context, transport)
+                    finalized = EvidenceRecord.from_bytes(read_bytes(writer.directory / result.evidence.path)).data
+                    by_attempt = {r["attempt_id"]: r for r in finalized.get("requests", ())}
+                    for request in requests:
+                        observed = by_attempt.get(request["job_attempt_id"], {})
+                        for key in ("reported_model", "reported_provider"):
+                            request[key] = observed.get(key, request[key])
+                        request["timing_observation"] = observed.get("timing", request["timing_observation"])
                 return AttemptOutcome(Status(result.status), (result.evidence,), result.problems)
             finally:
                 finish()

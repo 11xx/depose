@@ -335,6 +335,33 @@ def test_openrouter_carried_timing_cannot_bypass_generation_identity(tmp_path, m
     assert report["scores"]["timestamps"]["matched_units"] == 0
 
 
+def test_benchmark_uses_generation_identity_to_project_qualified_scribe_words(tmp_path):
+    from ai_transcribe.catalog.presets import OPENROUTER_SCRIBE_V2
+
+    qualification = OPENROUTER_SCRIBE_V2.structured_timing
+
+    class Transport:
+        def __call__(self, request):
+            payload = json.loads(request.body)
+            assert payload['provider']['options']['elevenlabs']['tag_audio_events'] is False
+            return HTTPResponse(200, json.dumps({'text': 'Example', 'usage': {'cost': .001},
+                'segments': [{'text': 'Example', 'start': 0, 'end': 61.25}],
+                'words': [{'word': 'Example', 'start': .25, 'end': .75}]}).encode(),
+                headers={'x-generation-id': 'gen-example'})
+
+        def generation(self, identifier, *, timeout):
+            return HTTPResponse(200, json.dumps({'data': {'id': identifier, 'api_type': 'stt',
+                'model': qualification.reported_model, 'provider_name': qualification.reported_provider,
+                'total_cost': .001}}).encode())
+
+    report, = run(tmp_path, config('openrouter:elevenlabs/scribe-v2'), transport=Transport())
+    observed, = report['cloud']['requests']
+    assert observed['reported_model'] == qualification.reported_model
+    assert observed['reported_provider'] == qualification.reported_provider
+    assert observed['timing_observation']['status'] == 'accepted'
+    assert report['words'] and all(word['timing'] == 'word' for word in report['words'])
+
+
 @pytest.mark.parametrize("overrun", [False, True])
 def test_each_retry_obeys_shared_spend_guard(tmp_path, monkeypatch, overrun):
     original = cloud.OpenAIEngine
