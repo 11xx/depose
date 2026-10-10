@@ -43,6 +43,30 @@ def install_qualification(monkeypatch, granularities=('segment', 'word')):
     return candidate
 
 
+@pytest.mark.parametrize('model', ['elevenlabs/scribe-v2', 'elevenlabs/scribe-v2-medical'])
+def test_live_scribe_fixtures_qualify_native_words_and_reject_supplier_substitution(model):
+    from ai_transcribe.catalog.presets import builtin_candidate
+
+    candidate = builtin_candidate(model)
+    qualification = candidate.structured_timing
+    path = Path(__file__).parents[1] / qualification.fixture
+    retained = path.read_bytes()
+    assert str(Sha256.of(retained)) == qualification.fixture_sha256
+    live = json.loads(retained)
+    assert live['provenance'] == 'live-synthetic-speech' and live['http_status'] == 200
+    assert live['generation']['model'] == qualification.reported_model
+    assert live['generation']['provider_name'] == qualification.reported_provider
+    plan, _ = fixture()
+    chunk = replace(plan.chunks[0], input_end=live['audio_seconds'], core_end=live['audio_seconds'])
+    identity = {'model': qualification.reported_model, 'provider': qualification.reported_provider}
+    native, timing = normalize(candidate, live['response'], chunk, identity=identity)
+    assert timing.status == 'accepted' and timing.basis is TimingOrigin.CLOUD_WORD
+    assert len(native[0]['words']) == 18 and native[0]['words'][0]['confidence'] > 0
+    _, timing = normalize(candidate, live['response'], chunk,
+                          identity={**identity, 'provider': 'Another provider'})
+    assert timing.status == 'degraded' and timing.reason == 'reported-provider-substitution'
+
+
 @pytest.mark.parametrize('name,grains,origin,reason', [
     ('word-timing', ('segment', 'word'), TimingOrigin.CLOUD_WORD, None),
     ('segments-only', ('segment',), TimingOrigin.CLOUD_SEGMENT, None),

@@ -481,28 +481,45 @@ SCRIBE_PRICE = (
 )
 SCRIBE_SOURCE = "https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/"
 SCRIBE_NOTE = (
-    "Explicit candidate; media acceptance and transcript quality are unprobed. "
-    "Uses conservative WAV uploads. OpenRouter documents word timestamps, diarization "
-    "and audio-event tags, but this adapter has no Scribe qualification for structured "
-    "outputs. Entity detection and keyterms are not accepted OpenRouter options. "
+    "2026-10-10: short live probes accepted WAV, Ogg, MP3, FLAC, M4A and WebM; "
+    "Portuguese without a hint remained Portuguese. Native segment/word timing is "
+    "qualified with ElevenLabs generation identity. Audio-event tags are disabled "
+    "for speech-only projections; diarization and event tracks are not exposed. "
+    "Entity detection and keyterms are not accepted OpenRouter options. "
     "ZDR-eligible (ElevenLabs)."
 )
 OPENROUTER_SCRIBE_V2 = replace(
     _openrouter_candidate(
         "elevenlabs/scribe-v2", "ElevenLabs Scribe v2", 11 / 3, True,
-        SCRIBE_NOTE, price=SCRIBE_PRICE, media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+        "AA measured ElevenLabs' direct API: 2.2% WER, 67.3x on 2026-10-10. " + SCRIBE_NOTE,
+        price=SCRIBE_PRICE, aa_wer="2.2%", speed_factor=67.3,
     ),
     price_observed_on="2026-10-10",
     price_sources=(OPENROUTER_PRICE_SOURCE, SCRIBE_SOURCE),
+    structured_timing=StructuredTimingQualification(
+        requested_model="elevenlabs/scribe-v2", requested_provider="elevenlabs",
+        response_format="verbose_json", granularities=("segment", "word"),
+        reported_model="elevenlabs/scribe-v2-20260929", reported_provider="ElevenLabs",
+        observed_on="2026-10-10", fixture="tests/fixtures/cloud/scribe-v2-qualification-2026-10-10.json",
+        fixture_sha256="f7b87c463b6f109ed3fec42d09b54b00adfc5c75ed0e1942cfc7d5df6d3a6854",
+    ),
 )
 OPENROUTER_SCRIBE_V2_MEDICAL = replace(
     _openrouter_candidate(
         "elevenlabs/scribe-v2-medical", "ElevenLabs Scribe v2 Medical", 11 / 3, True,
-        "Tuned for clinical terminology; general-purpose benefit is unmeasured. " + SCRIBE_NOTE,
-        price=SCRIBE_PRICE, media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+        "No independent AA-WER or speed result. Vendor MedDictate WER: 4.9% versus "
+        "base Scribe's 7.6%; Common Voice WER: both 5.3% (2026-10-06). " + SCRIBE_NOTE,
+        price=SCRIBE_PRICE,
     ),
     price_observed_on="2026-10-10",
     price_sources=(OPENROUTER_PRICE_SOURCE, SCRIBE_SOURCE),
+    structured_timing=StructuredTimingQualification(
+        requested_model="elevenlabs/scribe-v2-medical", requested_provider="elevenlabs",
+        response_format="verbose_json", granularities=("segment", "word"),
+        reported_model="elevenlabs/scribe-v2-medical-20260929", reported_provider="ElevenLabs",
+        observed_on="2026-10-10", fixture="tests/fixtures/cloud/scribe-v2-medical-qualification-2026-10-10.json",
+        fixture_sha256="7c2de9c7d08c8b88a9e0cd50a148a03fd9cb39f26a15956bc0bffa421873bc04",
+    ),
 )
 
 # Reachable through --model and --also, but outside every preset. Together with

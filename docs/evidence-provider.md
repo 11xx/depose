@@ -105,8 +105,10 @@ skipped routes. A shutdown warning does not itself change route eligibility.
 
 **Scribe catalog routes.** `openrouter:elevenlabs/scribe-v2` and
 `openrouter:elevenlabs/scribe-v2-medical` are explicit `--model`/`--also`
-candidates outside the automatic presets. Their media acceptance and transcript
-quality are unprobed; the adapter uses conservative 16 kHz mono WAV chunks.
+candidates. Short live probes on 2026-10-10 accepted WAV, Ogg, MP3, FLAC, M4A
+and WebM; Portuguese without a language hint remained Portuguese. Uploads use
+the common OpenRouter Ogg/Opus policy. Short format acceptance does not establish
+long-file limits or accuracy across languages.
 Both have ZDR-listed ElevenLabs endpoints. The 2026-10-10 catalog observation
 is approximately $1.833333 per 1,000 audio minutes during OpenRouter's 50%
 launch discount, ending 2026-10-19 at 08:00 PT; the undiscounted rate is about
@@ -117,9 +119,11 @@ are snapshots, not live quotes.
 [OpenRouter's Scribe guide](https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/)
 documents `verbose_json`, word timestamps and `provider.options.elevenlabs`
 options for diarization, speaker count, audio-event tags, verbatim policy and
-seed. These catalog routes expose plain text with chunk timing until qualified
-response fixtures establish the structured-output contract. Requesting native
-word timing, diarization or keywords does not silently enable unverified features.
+seed. Both routes have qualified native segment and word timing. Speech requests
+set `tag_audio_events: false` so sound tags cannot contaminate spoken-word timing
+or text. Missing generation identity or inconsistent timing still degrades the
+observation explicitly. Diarization and keyword hints remain unsupported by this
+adapter; a provider feature does not silently enable an unverified output.
 
 Word times, chunk-local speaker labels, confidence observations and timed sound
 events are useful candidates for attributed evidence. Sound events need a
@@ -472,6 +476,10 @@ also degrades timing. MAI-Transcribe-2 qualifies for segment and word timing wit
 `microsoft/mai-transcribe-2-20260903` from Azure, observed on 2026-10-06.
 [Timing qualification observations](stt-presets-2026-10-05.md#timing-qualification-observations)
 records the fixture and retained-response validation counts.
+Scribe v2 and Scribe v2 Medical qualify with their `20260929` model revisions
+from ElevenLabs, observed on 2026-10-10. Their synthetic fixtures retain native
+word confidence values as provider observations; no cross-model calibration or
+timing-error benchmark is implied.
 
 Provider segments supply text in returned order. Without segments, each nonempty
 line of top-level text is a separate utterance. Flat words never supply chunk-only

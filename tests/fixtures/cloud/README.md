@@ -11,6 +11,15 @@ declared granularity. Its catalog record names the sanitized fixture and SHA-256
 Sanitization retains transcript, timing, model/provider and billing observations
 while excluding request identifiers, headers, credentials and account data.
 
+`scribe-v2-qualification-2026-10-10.json` and
+`scribe-v2-medical-qualification-2026-10-10.json` retain successful live
+responses to the same locally synthesized English sentence. Both requested
+`verbose_json`, segment and word timing, and `tag_audio_events: false`.
+Each contains one segment and 18 words plus an independently retrieved
+ElevenLabs generation identity. Confidence values are provider-native
+observations. The fixtures establish response normalization and supplier
+identity, not general accuracy, diarization or word-boundary error rates.
+
 `mai-qualification-429.json` is a sanitized live observation dated 2026-10-05.
 One 5.319875-second locally synthesized clip requested MAI-Transcribe-2
 `verbose_json` with segment and word granularities and intended provider `azure`.

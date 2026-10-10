@@ -41,6 +41,8 @@ def structured_request(candidate, *, mai_diarization=True):
                    "provider": {"options": {"azure": {}}}}
     else:
         return {}
+    if qualification and qualification.requested_provider == "elevenlabs":
+        payload["provider"]["options"]["elevenlabs"]["tag_audio_events"] = False
     if candidate.model == "microsoft/mai-transcribe-2" and mai_diarization:
         payload["provider"]["options"].setdefault("azure", {})["diarization"] = {"enabled": True}
     return payload
