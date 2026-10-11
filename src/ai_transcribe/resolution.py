@@ -39,6 +39,7 @@ class PlanRequest(Wire):
     region_policies: dict | None = None
 
     def __post_init__(self):
+        object.__setattr__(self, "use_case", catalog.presets.canonical_use_case(self.use_case))
         if self.region_policies is not None:
             effective_region_policies(sources=self.region_policies)
         for key in ("prefer", "fallback"):
@@ -115,7 +116,9 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
             return _invalid("Explicit route is absent from provider observations", route=request.route)
         selected = (request.route,)
     else:
-        candidates = catalog.PRESETS[request.preset].candidates
+        pool = (*catalog.USE_CASE_CANDIDATES.get(request.use_case, ()),
+                *catalog.PRESETS[request.preset].candidates)
+        candidates = tuple({(row.backend, row.model): row for row in pool}.values())
         if request.query.diarization:
             candidates = (catalog.SPECIAL_CANDIDATES["diarized"],)
         elif request.query.timing != "any":

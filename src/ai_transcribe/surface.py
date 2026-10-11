@@ -135,6 +135,7 @@ class ProvideRequest(Wire):
         return value
 
     def __post_init__(self):
+        object.__setattr__(self, "use_case", catalog.presets.canonical_use_case(self.use_case))
         from .custody import validate_settings
         if self.custody is not None:
             validate_settings(self.custody)

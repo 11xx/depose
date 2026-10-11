@@ -154,6 +154,45 @@ def test_plan_has_no_http_or_worker_dispatch(policy, monkeypatch):
     assert response.data and resolved.routes
 
 
+@pytest.mark.parametrize('use_case,model', [
+    ('evidence', 'elevenlabs/scribe-v2'),
+    ('medical', 'elevenlabs/scribe-v2-medical'),
+])
+def test_specialist_use_cases_prefer_scribe_without_bypassing_selection_policy(policy, tmp_path, use_case, model):
+    policy = replace(policy, as_of='2026-10-10')
+    for preset in catalog.PRESETS:
+        result = resolve_plan(PlanRequest(ProviderQuery(60), preset=preset,
+                              backend='openrouter', use_case=use_case), policy)
+        resolved = RoutePlan.from_dict(result.data)
+        ids = [entry.route.id for entry in resolved.routes]
+        assert ids[0] == 'openrouter:' + model
+        assert len(ids) == len(set(ids)) and all(entry.route.backend == 'openrouter' for entry in resolved.routes)
+    install_assets(policy, tmp_path)
+    result = resolve_plan(PlanRequest(ProviderQuery(60), use_case=use_case), policy)
+    routes = RoutePlan.from_dict(result.data).routes
+    assert routes[0].route.backend == 'local'
+    assert next(r.route.id for r in routes if r.route.backend == 'openrouter') == 'openrouter:' + model
+    result = resolve_plan(PlanRequest(ProviderQuery(60), backend='openrouter', use_case=use_case),
+                          replace(policy, max_cost_usd=.002))
+    assert RoutePlan.from_dict(result.data).routes[0].route.id == 'openrouter:microsoft/mai-transcribe-2'
+    result = resolve_plan(PlanRequest(ProviderQuery(60), backend='openai', use_case=use_case), policy)
+    routes = RoutePlan.from_dict(result.data).routes
+    assert routes[0].route.id == 'openai:gpt-transcribe'
+    assert all(r.route.backend == 'openai' for r in routes)
+    result = resolve_plan(PlanRequest(ProviderQuery(60), route='openai:gpt-transcribe', use_case=use_case), policy)
+    assert [r.route.id for r in RoutePlan.from_dict(result.data).routes] == ['openai:gpt-transcribe']
+
+
+def test_tech_alias_retains_the_canonical_request_and_plan(policy):
+    from ai_transcribe.surface import ProvideRequest
+
+    canonical = PlanRequest(ProviderQuery(60), use_case='technical')
+    alias = PlanRequest(ProviderQuery(60), use_case='tech')
+    assert alias == canonical and alias.to_dict()['use_case'] == 'technical'
+    assert resolve_plan(alias, policy).to_bytes() == resolve_plan(canonical, policy).to_bytes()
+    assert ProvideRequest('example.wav', 'example-bundle', use_case='tech').use_case == 'technical'
+
+
 def test_unknown_selections_and_conflicting_request_are_refused(policy):
     for request in (PlanRequest(ProviderQuery(600), preset="absent"),
                     PlanRequest(ProviderQuery(600), route="openai:absent")):

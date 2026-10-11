@@ -27,18 +27,14 @@ class ModelCapabilities:
     diarization: bool = False
 
 
-# Use cases a model can be observed to favor. These are transcription-quality
-# axes that no capability flag and no benchmark WER captures, because a single
-# error rate averages away exactly the words that carry the meaning.
-#
-#   technical  proper nouns, product and model names, acronym casing, code terms
-#   verbatim   hesitations and false starts kept rather than tidied away
-#   readable   clean sentence segmentation and normalized disfluencies
-#
-# Chunk granularity is deliberately absent: it follows the route's MediaPolicy
-# upload budget and the engine-independent chunk plan, not the model, so attributing it to a model
-# would be wrong.
-USE_CASES = ("technical", "verbatim", "readable")
+# Use-case preferences rank eligible cloud routes without changing kind preference.
+USE_CASES = ("technical", "verbatim", "readable", "evidence", "medical")
+USE_CASE_ALIASES = {"tech": "technical"}
+USE_CASE_CHOICES = (*USE_CASES, *USE_CASE_ALIASES)
+
+
+def canonical_use_case(value: str | None) -> str | None:
+    return USE_CASE_ALIASES.get(value, value)
 
 
 @dataclass(frozen=True)
@@ -158,8 +154,8 @@ class ModelCandidate:
     media_policy: MediaPolicy
     # Observed use-case leanings, keyed by USE_CASES. Positive favors the model
     # for that use case, negative counts against it, absent means unobserved.
-    # These are field observations with a dated source in `use_case_note`, not
-    # benchmark results, so they only reorder candidates and never exclude one.
+    # Dated quality observations and evidence capabilities justify these
+    # preferences; eligibility still filters every candidate independently.
     use_cases: Mapping[str, int] = field(default_factory=dict)
     use_case_note: str = ""
     # Comparable price in USD per 1000 audio minutes, for the --list-presets
@@ -496,7 +492,10 @@ OPENROUTER_SCRIBE_V2 = replace(
     ),
     price_observed_on="2026-10-10",
     price_sources=(OPENROUTER_PRICE_SOURCE, SCRIBE_SOURCE),
+    use_cases={"evidence": 2},
     use_case_note=(
+        "Native word confidence and qualified word/segment timing favor attributed "
+        "transcription evidence; speaker and event tracks remain unsupported. "
         "2026-10-10, 17 EN/PT/ZH speech/song/control recordings with subtitle references: "
         "English song text was more accurate than MAI-2 and Voxtral Mini; Portuguese "
         "lyrics favored MAI. Speech did not show a general Scribe advantage. "
@@ -523,6 +522,13 @@ OPENROUTER_SCRIBE_V2_MEDICAL = replace(
     ),
     price_observed_on="2026-10-10",
     price_sources=(OPENROUTER_PRICE_SOURCE, SCRIBE_SOURCE),
+    use_cases={"medical": 2},
+    use_case_note=(
+        "2026-10-06, ElevenLabs MedDictate evaluation: Medical WER 4.9% versus "
+        "base Scribe's 7.6% on EN/FR/DE clinical dictation. This is vendor evidence; "
+        "no independent clinical qualification is implied. "
+        "https://elevenlabs.io/blog/scribe-v2-medical-generally-available"
+    ),
     structured_timing=StructuredTimingQualification(
         requested_model="elevenlabs/scribe-v2-medical", requested_provider="elevenlabs",
         response_format="verbose_json", granularities=("segment", "word"),
@@ -532,9 +538,14 @@ OPENROUTER_SCRIBE_V2_MEDICAL = replace(
     ),
 )
 
-# Reachable through --model and --also, but outside every preset. Together with
-# the preset routes this lists every OpenRouter transcription model at the
-# snapshot date.
+# Specialist routes join the preset pool only when their use case is requested.
+USE_CASE_CANDIDATES = {
+    "evidence": (OPENROUTER_SCRIBE_V2,),
+    "medical": (OPENROUTER_SCRIBE_V2_MEDICAL,),
+}
+
+# Explicit models and specialist use cases can select catalog-only routes.
+# Together with preset routes these cover the dated OpenRouter roster.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     OPENROUTER_SCRIBE_V2_MEDICAL,
     OPENROUTER_GEMINI_35,
@@ -826,9 +837,9 @@ def format_presets() -> str:
     lines.append("  Scribe Medical speed: local short-chunk median; AA figures use different provider/duration conditions.")
     lines.append("")
 
-    observed = [c for c in _unique_preset_candidates() if c.use_case_note]
+    observed = [c for c in _listed_candidates() if c.use_case_note]
     if observed:
-        lines.append("SUITS (dated field observations; --for reorders candidates, never excludes)")
+        lines.append("SUITS (dated preferences; --for admits specialists and reorders eligible cloud candidates)")
         for candidate in observed:
             lines.append(f"  {candidate.model}")
             for line in _wrap(candidate.use_case_note, 74):
@@ -847,5 +858,7 @@ def format_presets() -> str:
     lines.append("  Context-aware transcript          ai-transcribe --prompt '…' --keyword TERM URL")
     lines.append("  Fastest reachable in a preset     ai-transcribe --preset best --sort speed URL")
     lines.append("  Favor jargon and proper nouns     ai-transcribe --preset best --for technical URL")
+    lines.append("  Favor transcription evidence      ai-transcribe --backend openrouter --for evidence URL")
+    lines.append("  Favor clinical terminology        ai-transcribe --backend openrouter --for medical URL")
     lines.append("  Compare two models in one run     ai-transcribe --preset best --also openai:gpt-transcribe URL")
     return "\n".join(lines)

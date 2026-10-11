@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .auth import AuthError, try_resolve_api_key
-from .catalog.presets import USE_CASES, format_presets, preset_names
+from .catalog.presets import USE_CASE_CHOICES, canonical_use_case, format_presets, preset_names
 from .domain import ErrorCode, ProviderFailure
 from .everyday import run as run_everyday
 from .settings import add_policy_arguments
@@ -25,7 +25,8 @@ def _parse_args(argv):
     parser.add_argument("--also", action="append", default=[], help="Additional explicit route over the same map and base plan")
     parser.add_argument("--preset", choices=preset_names(), default="balanced")
     parser.add_argument("--sort", choices=("preset", "speed"), default=os.environ.get("AI_TRANSCRIBE_SORT") or "preset")
-    parser.add_argument("--for", dest="for_use_case", choices=USE_CASES, help="Reorder cloud candidates by observed material fitness")
+    parser.add_argument("--for", dest="for_use_case", choices=USE_CASE_CHOICES, type=canonical_use_case,
+                        help="Favor eligible cloud routes for the material or evidence purpose")
     parser.add_argument("--timestamps", choices=("chunk", "segment", "word"), default="chunk",
                         help="Request timing evidence; word timing can use an explicit align pass")
     parser.add_argument("--diarize", action="store_true", help="Require verified speaker diarization and verifiable price")

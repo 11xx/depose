@@ -6,7 +6,8 @@ import math
 from typing import Any
 
 from ..domain import Sha256, json_bytes
-from .presets import CATALOG_CANDIDATES, PRESETS, PRESET_SNAPSHOT_DATE, SPECIAL_CANDIDATES, ModelCandidate
+from .presets import (CATALOG_CANDIDATES, PRESETS, PRESET_SNAPSHOT_DATE, SPECIAL_CANDIDATES,
+                     USE_CASE_CANDIDATES, USE_CASE_ALIASES, ModelCandidate)
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,7 @@ def gpu_memory_requirement(model: str, compute_type: str, *, input_seconds=None)
 
 def cloud_candidates() -> tuple[ModelCandidate, ...]:
     candidates = (*CATALOG_CANDIDATES, *SPECIAL_CANDIDATES.values(),
+                  *(candidate for rows in USE_CASE_CANDIDATES.values() for candidate in rows),
                   *(candidate for preset in PRESETS.values() for candidate in preset.candidates))
     unique = {(candidate.backend, candidate.model): candidate for candidate in candidates}
     return tuple(unique[key] for key in sorted(unique))
@@ -119,6 +121,9 @@ def catalog_snapshot() -> dict[str, Any]:
         "unclassified_local_gpu_memory": [_json(asdict(row)) for row in UNKNOWN_MEMORY],
         "presets": {name: [f"{candidate.backend}:{candidate.model}" for candidate in preset.candidates]
                     for name, preset in PRESETS.items()},
+        "use_case_candidates": {name: [f"{candidate.backend}:{candidate.model}" for candidate in rows]
+                                for name, rows in USE_CASE_CANDIDATES.items()},
+        "use_case_aliases": dict(USE_CASE_ALIASES),
     }
 
 

@@ -420,13 +420,19 @@ def test_wait_false_and_indeterminate_attempt_do_not_dispatch(context):
 
 
 @pytest.mark.parametrize("age,eligible", [(90, True), (91, False)])
-def test_default_price_freshness_boundary(context, age, eligible):
+def test_default_price_freshness_boundary(context, monkeypatch, age, eligible):
     from datetime import date, timedelta
     from ai_transcribe import catalog
+    from ai_transcribe.cloud import HTTPResponse
 
     request, policy, store = context
-    as_of = (date.fromisoformat(catalog.catalog_snapshot()["date"]) + timedelta(days=age)).isoformat()
-    result = provide(request, store=store, policy=replace(policy, as_of=as_of), runner=FakeTools(duration=1))
+    candidate = catalog.presets.OPENAI_GPT_TRANSCRIBE
+    monkeypatch.setattr(catalog, 'PRESETS', {
+        'balanced': replace(catalog.PRESETS['balanced'], candidates=(candidate,)),
+    })
+    as_of = (date.fromisoformat(candidate.price_observed_on) + timedelta(days=age)).isoformat()
+    result = provide(request, store=store, policy=replace(policy, as_of=as_of), runner=FakeTools(duration=1),
+                     http_transport=lambda _: HTTPResponse(401, b'{}'))
     assert result.status.processing is Processing.UNAVAILABLE
     assert bool(result.data["fallbacks"]) is eligible
     assert (ErrorCode.COST_UNVERIFIABLE in {p.code for p in result.problems}) is not eligible
@@ -761,6 +767,25 @@ def test_provider_cli_accepts_local_resource_recovery_options(monkeypatch, capsy
                               "--model", "large-v3", "--profile", "cuda", "--compute-type", "int8_float16", "--json"]) == 0
     assert calls[0].profile == "cuda" and calls[0].compute_type == "int8_float16"
     assert json.loads(capsys.readouterr().out)["operation"] == "provide"
+
+
+@pytest.mark.parametrize('value,canonical', [('evidence', 'evidence'), ('medical', 'medical'), ('tech', 'technical')])
+def test_use_case_cli_entry_points_share_choices_and_canonical_values(monkeypatch, capsys, value, canonical):
+    from ai_transcribe import cli, provider_cli
+    from ai_transcribe.domain import ProviderEnvelope, Status
+
+    assert cli._parse_args(['example.wav', '--for', value]).for_use_case == canonical
+    calls = []
+
+    def fake_provide(request, **options):
+        calls.append(request)
+        return ProviderEnvelope('provide', status=Status(Processing.SUCCEEDED))
+
+    monkeypatch.setattr(provider_cli, 'provide', fake_provide)
+    assert provider_cli.main(['provide', 'example.wav', '--bundle-dir', 'example-bundle',
+                              '--for', value, '--json']) == 0
+    assert calls[0].use_case == canonical
+    capsys.readouterr()
 
 
 @pytest.mark.parametrize("offline,allow_cloud", [(True, True), (False, False)])

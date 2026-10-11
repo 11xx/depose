@@ -32,6 +32,16 @@ cover its normal pricing, measured results and preset placement.
 Whisper-1 carries an announced OpenAI API shutdown
 date of 2027-02-26 in route-resolution warnings.
 
+Use `--for evidence` to favor Scribe v2, or `--for medical` to favor Scribe v2
+Medical. Both admit their specialist to the chosen cloud candidate pool while
+retaining backend, budget and capability checks. `--for tech` aliases
+`--for technical`. Local/cloud preference remains part of route selection:
+
+```bash
+ai-transcribe --backend openrouter --for evidence /path/to/recording.wav
+ai-transcribe --backend openrouter --for medical /path/to/clinical-dictation.wav
+```
+
 ## Install
 
 Python 3.11 or later, `yt-dlp`, `ffmpeg` and `ffprobe` are required. From a checkout:

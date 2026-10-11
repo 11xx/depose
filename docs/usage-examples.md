@@ -31,6 +31,8 @@ ai-transcribe /path/to/recording.webm
 ai-transcribe /path/to/recording.info.json
 ai-transcribe /path/to/recording.webm --info-json /path/to/source.info.json
 ai-transcribe /path/to/recording.webm --preset best --for technical
+ai-transcribe /path/to/recording.webm --backend openrouter --for evidence
+ai-transcribe /path/to/clinical-dictation.wav --backend openrouter --for medical
 ai-transcribe /path/to/recording.webm --model faster-whisper:large-v3 --profile cpu --offline
 ai-transcribe /path/to/recording.webm --backend openai --preset balanced --max-cost 0.20
 ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2
@@ -60,8 +62,18 @@ Full local route IDs such as `local:faster-whisper:cpu:large-v3` select a profil
 Unknown cloud models are refused because their capabilities and prices are not
 verified. `--sort speed` reorders cloud candidates by catalog speed observations;
 `AI_TRANSCRIBE_SORT` supplies its default. `--for technical|verbatim|readable`
-reorders them by dated material-fitness observations and excludes none. Neither
-ordering option changes explicit model selection or kind preference.
+reorders them by dated material-fitness observations; `tech` aliases `technical`
+and is stored as that canonical value. `--for evidence` admits and favors Scribe
+v2 for attributed transcription evidence. `--for medical` admits and favors
+Scribe v2 Medical for clinical terminology. These specialist pools supplement
+the selected preset, including `cheap` or `fast`, only for that explicit use case.
+Ordinary preset membership is independent of these pools.
+
+Every candidate still passes backend, credentials, capability, data-policy and
+price checks. Use `--backend openrouter` or `--prefer cloud` to prefer a cloud
+route; use-case ordering preserves local/cloud preference and explicit model
+selection. Evidence preference uses the existing timing/confidence retention;
+it does not request unsupported speaker or event tracks.
 
 ## Cloud cost and credentials
 

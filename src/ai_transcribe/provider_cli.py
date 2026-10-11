@@ -14,6 +14,7 @@ from .settings import retry_arguments, read_settings
 from .region_policy import add_region_arguments, region_arguments, effective_region_policies
 from .stage_tools import invalid
 from .surface import ProvideRequest
+from .catalog.presets import USE_CASE_CHOICES, canonical_use_case
 
 
 class Parser(argparse.ArgumentParser):
@@ -78,7 +79,7 @@ def main(argv):
     execution.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto")
     execution.add_argument("--also", action="append", default=[])
     execution.add_argument("--sort", choices=("preset", "speed"), default="preset")
-    execution.add_argument("--for", dest="use_case", choices=("technical", "verbatim", "readable"))
+    execution.add_argument("--for", dest="use_case", choices=USE_CASE_CHOICES, type=canonical_use_case)
     execution.add_argument("--timestamps", choices=("chunk", "segment", "word"), default="chunk")
     execution.add_argument("--language", action="append", default=[])
     execution.add_argument("--prompt")

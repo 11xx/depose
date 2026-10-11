@@ -226,7 +226,13 @@ produces `route-exhausted` with the deterministic operations that remain.
 
 `PlanRequest` also accepts `backend`, `sort`, and `use_case`. Backend selection
 restricts routes and disables cross-kind fallback; cloud speed/material ordering
-preserves kind preference. Optional `prefer` and `fallback` request fields
+preserves kind preference. `use_case="evidence"` supplements the preset with
+Scribe v2 and favors it among eligible cloud candidates; `use_case="medical"`
+does the same for Scribe v2 Medical. `technical`, `verbatim` and `readable` reorder
+the existing pool; `tech` is normalized to `technical` before request retention.
+The catalog snapshot binds the specialist pools and aliases as well as preset
+membership. Explicit route selection keeps its single route.
+Optional `prefer` and `fallback` request fields
 override policy defaults. With fallback disabled, only the preferred kind is
 planned; its typed refusal offers allowing fallback or using the other kind.
 Capability requirements select the declared native timestamp or speaker route
