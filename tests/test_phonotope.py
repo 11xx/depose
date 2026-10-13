@@ -476,7 +476,7 @@ def test_region_projections_lyrics_and_empty_vocal_reviews(context, tmp_path, mo
     for format in ("md", "srt", "vtt"):
         output = tmp_path / ("transcript." + format)
         descriptor = convert(directory, format=format, output=output)
-        assert descriptor.converter.version == ("8" if format == "md" else "7")
+        assert descriptor.converter.version == "9"
         assert ("lyrics" in read_bytes(output).decode("utf-8")) == (mode == "singing")
         assert verify_conversion(directory, output) == ()
     assert verify_bundle(directory) == ()
