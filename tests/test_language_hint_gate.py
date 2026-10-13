@@ -48,3 +48,20 @@ def test_explicit_warnings_are_retained_and_printed(policy, capsys):
     assert report["route_warnings"][0]["warning"].startswith("language-hint-required")
     everyday._cost(records, reused=False)
     assert "language-hint-required" in capsys.readouterr().err
+
+
+def test_hint_acceptance_is_independent_of_other_capability_failures(policy):
+    result = provider_list(ProviderQuery(60, languages=("fr",), timing="segment"), policy, bounds=ProviderBounds(100))
+    row = next(row for row in result.data["routes"] if row["id"] == "openrouter:mistralai/voxtral-mini-3b-2507")
+    assert row["selection_constraints"]["hint_accepted"]
+    assert any(check["reason"] == "input-unsupported" for check in row["checks"])
+
+
+def test_provider_cli_warns_explicit_also_before_dispatch(capsys):
+    from ai_transcribe.provider_cli import warn_explicit_language_hints
+    from ai_transcribe.surface import ProvideRequest
+    request = ProvideRequest("example.wav", "example-bundle", also=("openrouter:mistralai/voxtral-mini-3b-2507",))
+    warn_explicit_language_hints(request)
+    assert "language-hint-required" in capsys.readouterr().err
+    warn_explicit_language_hints(replace(request, languages=("fr",)))
+    assert capsys.readouterr().err == ""

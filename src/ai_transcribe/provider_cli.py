@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import signal
+import sys
 from pathlib import Path
 
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status
@@ -39,6 +40,18 @@ def exit_code(envelope):
 
 def _interrupt(signum, frame):
     raise KeyboardInterrupt
+
+
+def warn_explicit_language_hints(request):
+    from .catalog import presets
+    from .surface import route_selector
+    selectors = [(request.engine, request.model)] if request.engine else []
+    selectors.extend(route_selector(spec)[:2] for spec in request.also)
+    for engine, model in dict.fromkeys(selectors):
+        candidate = presets.builtin_candidate(model)
+        if (candidate and candidate.backend == engine and candidate.auto_requires_language_hint
+                and not any(hint.strip() for hint in request.languages)):
+            print(f"{engine}:{model}: language-hint-required: unhinted output may translate the speech", file=sys.stderr)
 
 
 def main(argv):
@@ -125,7 +138,7 @@ def main(argv):
             else:
                 result = job_status(args.job)
         else:
-            result = provide(ProvideRequest(args.source, args.bundle_dir, args.info_json, args.engine,
+            request = ProvideRequest(args.source, args.bundle_dir, args.info_json, args.engine,
                 args.model, args.preset, args.max_cost, args.price_max_age_days, args.offline,
                 profile=args.profile, compute_type=args.compute_type, backend=args.backend,
                 prefer=args.prefer, fallback=args.fallback, gpu_memory_margin_mb=args.gpu_memory_margin_mb,
@@ -135,8 +148,9 @@ def main(argv):
                 prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize,
                 region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media, retain_source=args.keep_source,
                 keep_source_in_hold=args.keep_source_in_hold,
-                cookies_from_browser=args.cookies_from_browser, **region_arguments(args)),
-                operation_key=args.operation_key)
+                cookies_from_browser=args.cookies_from_browser, **region_arguments(args))
+            warn_explicit_language_hints(request)
+            result = provide(request, operation_key=args.operation_key)
     except ProviderFailure as exc:
         result = ProviderEnvelope(argv[0], status=Status(Processing.FAILED), problems=(exc.problem,))
     except (ValueError, TypeError) as exc:

@@ -234,7 +234,8 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
         warnings = (f"{row.shutdown.service} shutdown announced for {row.shutdown.shutdown_on}",) if row.shutdown else ()
         constraint = None
         if row.auto_requires_language_hint:
-            accepted = bool(query.languages) and all(hint.strip() for hint in query.languages) and supported
+            accepted = (bool(query.languages) and all(hint.strip() for hint in query.languages)
+                        and (capabilities.language_hints is None or len(query.languages) <= capabilities.language_hints))
             constraint = {"auto_requires_language_hint": True, "hint_accepted": bool(accepted),
                           "observation": dict(row.language_hint_observation)}
             if not accepted:
