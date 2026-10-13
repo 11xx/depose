@@ -1447,3 +1447,15 @@ their complete original text in order. Units cannot be divided across a word
 without an explicit boundary; a mapping failure retains original text and
 speakers with a typed alignment problem and a review flag. Existing successful
 layers remain selected when a later producer fails.
+
+Automatic route selection honors dated quality constraints in the catalog. A route
+marked `auto_requires_language_hint` is skipped with `language-hint-required` until
+an explicit, nonempty hint fits its accepted hint count. Discovery retains the
+observation's date, tested languages and provider. This conditional eligibility
+also applies to fallback and continuation pools. A hint establishes eligibility,
+not reliability for untested languages.
+
+Explicit `--model` and `--also` selection permits an unhinted request and retains a
+warning in the route plan and everyday route report, printed on stderr. Backend,
+data policy, price, credentials and timing checks still apply. Preset membership
+and ordering are independent catalog choices.

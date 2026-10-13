@@ -104,6 +104,12 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
                                                        include_local=policy.prefer == "local" or policy.fallback)
     except ProviderFailure as exc:
         return ProviderEnvelope("plan resolve", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
+    if request.route is None:
+        from .provider import EligibilityCheck
+        observations = [replace(route, checks=(*route.checks,
+                            EligibilityCheck("automatic-selection", False, "language-hint-required")))
+                        if route.selection_constraints and not route.selection_constraints["hint_accepted"]
+                        else route for route in observations]
     by_id = {route.id: route for route in observations}
     if request.route is not None:
         if request.route == "local:cohere-transcribe":

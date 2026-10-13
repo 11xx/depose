@@ -240,6 +240,8 @@ def _route_report(records):
     reported = [r["provider_reported_cost_usd"] for r in requests if r.get("provider_reported_cost_usd") is not None]
     cost_basis = "provider-reported" if any(r.data.get("route_kind") == "cloud" for r in inferences) else "local"
     return {"routes_tried": tried, "final_routes": final, "chunk_routes": chunks, "route_suppliers": route_suppliers(requests, final), "cost_basis": cost_basis,
+            "route_warnings": [{"route": p["id"], "warning": warning} for p in plans for warning in p.get("warnings", ())],
+            "selection_constraints": {p["id"]: p["selection_constraints"] for p in plans if p.get("selection_constraints")},
             "retry_count": sum(r.get("retried", False) for r in requests),
             "wait_seconds": sum(w["seconds"] for w in waits), "waits": waits,
             "retry_wait_seconds": sum(w["seconds"] for w in waits if w["reason"] != "route-pacing"),
@@ -365,6 +367,8 @@ def _cost(records, *, reused, bundle=None):
     outcome = _cost_outcome(records)
     from .custody import report_custody
     report_custody(records)
+    for warning in report["route_warnings"]:
+        print(f"{warning['route']}: {warning['warning']}", file=sys.stderr)
     print("Routes tried: " + (" -> ".join(report["routes_tried"]) or "none"), file=sys.stderr)
     print("Final routes: " + (", ".join(report["final_routes"]) or "none"), file=sys.stderr)
     for chunk in report["chunk_routes"]:

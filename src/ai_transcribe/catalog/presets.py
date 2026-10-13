@@ -172,9 +172,15 @@ class ModelCandidate:
     price_sources: tuple[str, ...] = ()
     shutdown: ShutdownAnnouncement | None = None
     timing_qualification_attempt: Mapping[str, object] = field(default_factory=dict)
+    auto_requires_language_hint: bool = False
+    language_hint_observation: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self):
         date.fromisoformat(self.price_observed_on)
+        if self.auto_requires_language_hint:
+            date.fromisoformat(self.language_hint_observation["observed_on"])
+            if not self.language_hint_observation.get("languages_tested") or not self.language_hint_observation.get("provider"):
+                raise ValueError("a language-hint constraint needs an attributed observation")
         if self.structured_timing is not None and (
                 self.backend != "openrouter" or self.structured_timing.requested_model != self.model):
             raise ValueError("structured timing qualification must name its OpenRouter model")
@@ -354,6 +360,9 @@ OPENROUTER_VOXTRAL_SMALL = ModelCandidate(
     usd_per_1000min=3.0,
     price_observed_on="2026-10-05",
     price_sources=(OPENROUTER_PRICE_SOURCE,),
+    auto_requires_language_hint=True,
+    language_hint_observation={"observed_on": "2026-10-02", "languages_tested": ["fr"],
+                               "provider": "DeepInfra", "outcome": "Unhinted French speech returned in English"},
 )
 
 OPENROUTER_VOXTRAL = ModelCandidate(
@@ -429,6 +438,7 @@ def _openrouter_candidate(
     speed_factor: float | None = None,
     media_policy: MediaPolicy = OPENROUTER_MEDIA_POLICY,
     shutdown: ShutdownAnnouncement | None = None,
+    auto_requires_language_hint: bool = False,
 ) -> ModelCandidate:
     """A plain OpenRouter route: one language hint, the only field every route accepts."""
     return ModelCandidate(
@@ -447,6 +457,10 @@ def _openrouter_candidate(
         price_observed_on="2026-10-05",
         price_sources=(OPENROUTER_PRICE_SOURCE,),
         shutdown=shutdown,
+        auto_requires_language_hint=auto_requires_language_hint,
+        language_hint_observation=({"observed_on": "2026-10-02", "languages_tested": ["fr"],
+                                   "provider": "DeepInfra", "outcome": "Unhinted French speech returned in English"}
+                                  if auto_requires_language_hint else {}),
     )
 
 
@@ -457,6 +471,7 @@ OPENROUTER_VOXTRAL_MINI_3B = _openrouter_candidate(
     "(DeepInfra).",
     aa_wer="3.84%",
     speed_factor=48.0,
+    auto_requires_language_hint=True,
 )
 
 OPENROUTER_GEMINI_35 = _openrouter_candidate(
@@ -778,6 +793,8 @@ def _capability_tags(candidate: ModelCandidate) -> str:
         tags.append("timestamps")
     if capabilities.diarization:
         tags.append("diarize")
+    if candidate.auto_requires_language_hint:
+        tags.append("auto:language-required")
     return ",".join(tags) or "plain"
 
 

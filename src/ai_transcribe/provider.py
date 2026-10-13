@@ -128,6 +128,7 @@ class RouteObservation(Wire):
     warnings: tuple[str, ...] = ()
     shutdown: dict | None = None
     stages: tuple[dict, ...] = ()
+    selection_constraints: dict | None = None
 
     @property
     def eligible(self) -> bool:
@@ -231,9 +232,17 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
         )
         shutdown = asdict(row.shutdown) if row.shutdown else None
         warnings = (f"{row.shutdown.service} shutdown announced for {row.shutdown.shutdown_on}",) if row.shutdown else ()
+        constraint = None
+        if row.auto_requires_language_hint:
+            accepted = bool(query.languages) and all(hint.strip() for hint in query.languages) and supported
+            constraint = {"auto_requires_language_hint": True, "hint_accepted": bool(accepted),
+                          "observation": dict(row.language_hint_observation)}
+            if not accepted:
+                warnings += ("language-hint-required: automatic selection needs an explicit accepted language hint; "
+                             "unhinted output may translate the speech",)
         routes.append(RouteObservation(f"{row.backend}:{row.model}", row.backend, row.backend, row.model,
                                        None, None, None, None, None, segment, word, None, "unqualified", evidence, cost, checks,
-                                       warnings, shutdown))
+                                       warnings, shutdown, selection_constraints=constraint))
     return routes
 
 
