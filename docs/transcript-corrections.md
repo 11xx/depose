@@ -6,7 +6,7 @@ utterance. It is a pure library: no provider, credential, filesystem or network
 access. Rules are never discovered by converters or everyday render replay.
 
 The document pins tokenizer `ascii-letter-token/1` and Unicode policy
-`identity-codepoints-ascii-case/1`. This slice accepts ASCII letter tokens only;
+`identity-codepoints-ascii-case/1`. The tokenizer accepts ASCII letter tokens only;
 all other code points remain identical. Each rule needs a unique id, `languages`
 (empty means unrestricted), `match`, `case_policy` (`exact` or
 `ascii-insensitive`), `replacement`, `reason`, and `action` (`apply` or

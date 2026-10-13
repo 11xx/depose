@@ -30,7 +30,7 @@ def test_edits_use_original_codepoint_spans_and_replay():
 
 
 @pytest.mark.parametrize('text', ['https://example.org/whispr', '/var/whispr', './whispr', 'C:\\whispr',
-    'whispr.py', 'whispr_name', 'aWhispr', 'whispr2', 'whispr@example.org', '`whispr`',
+    'whispr.py', 'whispr_name', '$whispr', '--whispr', 'whispr()', 'whispr::', 'whispr-like', 'aWhispr', 'whispr2', 'whispr@example.org', '`whispr`',
     '```\nwhispr\n```', '~~~\nwhispr\n~~~', '`whispr', 'éwhispr', 'whispré'])
 def test_protected_text_remains_byte_identical(text):
     result = apply(text, [rule()])

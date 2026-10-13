@@ -12,7 +12,7 @@ TOKENIZER = "ascii-letter-token/1"
 UNICODE_POLICY = "identity-codepoints-ascii-case/1"
 TOKEN = re.compile(r"[A-Za-z]+")
 CODE = re.compile(r"(`+|~{3,})[\s\S]*?\1|(`+|~{3,})[\s\S]*$")
-CHUNK = re.compile(r"\S+")
+CHUNK = re.compile(r"[^ \t\r\n\f\v]+")
 
 
 @dataclass(frozen=True)
@@ -61,9 +61,9 @@ def protected_spans(text):
     protected = [match.span() for match in CODE.finditer(text)]
     for chunk in CHUNK.finditer(text):
         value = chunk.group().strip('.,;:!?()[]{}<>"\'')
-        identifier = (any(char in value for char in ("/", "\\", "_", "@", "=", "#"))
+        identifier = (any(char in value for char in ("/", "\\", "_", "@", "=", "#", "$", "-"))
                       or any(char.isdigit() for char in value)
-                      or "." in value or "::" in value
+                      or "." in value or "::" in chunk.group() or "()" in chunk.group()
                       or any(ord(char) > 127 for char in value)
                       or bool(re.search(r"[a-z][A-Z]", value)))
         if identifier:
