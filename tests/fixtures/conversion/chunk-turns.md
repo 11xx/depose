@@ -2,7 +2,7 @@
 
 **[00:00:00]** Speaker A: Hello, café & \<world>! Second line.
 
-**[00:00:02]** ≈ (chunk-only) *(lyrics)* *(review: region conflict)*  
+**[00:00:02]** ≈ (chunk-only) *(review: region conflict)*  
 A: First turn  
 B: Second turn *(review: marker phrase)*
 

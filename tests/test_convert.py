@@ -60,7 +60,7 @@ def test_golden_bytes_descriptors_determinism_and_immutable_bundle(bundle, tmp_p
     assert snapshot(bundle) == before
 
 
-@pytest.mark.parametrize("format,version", [(format, version) for format in OUTPUTS for version in (2, 3, 4)] + [("md", 7)])
+@pytest.mark.parametrize("format,version", [(format, version) for format in OUTPUTS for version in (2, 3, 4)] + [("md", 7), ("md", 8)])
 def test_retained_conversions_remain_verifiable(bundle, tmp_path, format, version):
     legacy = FIXTURE.with_name(f"conversion-v{version}")
     output = tmp_path / OUTPUTS[format]
@@ -512,7 +512,7 @@ def test_markdown_nonzero_coverage_range_has_distinct_endpoints(bundle, tmp_path
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
     body = read_bytes(output)
     assert f"**[{interval}]** *(coverage: failed)*".encode() in body
-    assert descriptor.converter.version == "8"
+    assert descriptor.converter.version == "9"
     assert descriptor.converter.options["coverage_timestamp_precision"] == "adaptive-fractional-seconds"
     assert any(body[m.byte_start:m.byte_end].startswith(f"**[{interval}]**".encode())
                and not m.utterance_ids for m in descriptor.mappings)
@@ -603,7 +603,7 @@ def test_chunk_turn_header_labels_reviews_and_exact_mappings(bundle, tmp_path):
     output = tmp_path / "transcript.md"
     descriptor = convert(bundle, projection=TIMED, format="md", output=output)
     assert read_bytes(output) == read_bytes(FIXTURE / "chunk-turns.md")
-    assert descriptor.converter.version == "8"
+    assert descriptor.converter.version == "9"
     mappings = descriptor.mappings
     header = next(m for m in mappings if len(m.utterance_ids) == 2 and b"chunk-only" in
                   read_bytes(output)[m.byte_start:m.byte_end])

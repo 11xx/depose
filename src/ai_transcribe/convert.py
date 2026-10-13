@@ -13,13 +13,32 @@ from typing import Any, Literal
 
 from . import _durability as disk
 from . import _archive as archive
-from .domain import (Artifact, Coverage, CoverageState, ErrorCode, EvidenceManifest, IdKind, OpaqueId,
+from .domain import (Artifact, ChunkPlan, Coverage, CoverageState, ErrorCode, EvidenceManifest, IdKind, OpaqueId,
     EvidenceRecord, Problem, ProviderFailure, Recovery, ReviewFlag, SchemaError, Sha256, TranscriptHeader,
     TimingOrigin, Utterance, Wire, json_bytes)
 from .evidence import _projection, _verify
 
 FORMATS = ("md", "vtt", "srt", "segments-jsonl", "diff-md")
 CONVERSION_SCHEMA = "ai-transcribe-conversion/1"
+
+
+def _singing_intervals(header, read):
+    from .attribution import read_map
+    from .domain import SpeechRegion
+    from .project import _Intervals
+
+    segmentation = EvidenceRecord.from_bytes(read(f"records/{header.segmentation_id}.json"))
+    planned = EvidenceRecord.from_bytes(read(f"records/{header.plan_id}.json"))
+    if not segmentation.data or "speech_map" not in segmentation.data or not planned.data or "plan" not in planned.data:
+        return ()
+    speech_map = read_map(f"records/{header.segmentation_id}.json", read)
+    plan = ChunkPlan.from_dict(planned.data["plan"])
+    regions = tuple(SpeechRegion.from_dict(r) for r in speech_map.options.get("label_regions", ())) or speech_map.regions
+    active = speech_map.options.get("active_labels", {})
+    return tuple(_Intervals((plan.clock.offset + r.start * plan.sample_rate * plan.clock.rate,
+                             plan.clock.offset + r.end * plan.sample_rate * plan.clock.rate)
+        for r in regions if any(label.label == "singing" for label in r.labels)
+        and (str(r.id) not in active or "singing" in active[str(r.id)])).spans)
 
 
 @dataclass(frozen=True)
@@ -142,6 +161,21 @@ def _load(directory, projection):
             if archive.read_manifest(root) != manifest_bytes:
                 raise _invalid("manifest.json", "Manifest changed during conversion")
             header, rows = projections[artifact.path]
+            from dataclasses import replace
+            folder = os.open("records", disk._DIRECTORY_FLAGS, dir_fd=root)
+            try:
+                def read_record(path):
+                    held = next((a for a in manifest.records if a.path == path), None)
+                    if held is None:
+                        raise _invalid(path, "Region evidence is absent from the verified bundle")
+                    body = archive.read_regular(folder, Path(path).name)
+                    if Sha256.of(body) != held.sha256 or len(body) != held.bytes:
+                        raise _invalid(path, "Region evidence changed after closure verification")
+                    return body
+                intervals = _singing_intervals(header, read_record)
+            finally:
+                os.close(folder)
+            header = replace(header, options={**header.options, "_conversion_singing_intervals": intervals})
             selection = header.options.get("layer_selection")
             if selection:
                 from dataclasses import replace
@@ -241,8 +275,13 @@ def _md_range(start, end):
     return f"{left}–{right}"
 
 
-def _lyrics(row):
-    return any(label.label == "singing" for label in row.labels)
+def _lyrics(row, intervals=None):
+    if intervals is None:
+        return any(label.label == "singing" for label in row.labels)
+    if row.start is None or row.end <= row.start:
+        return False
+    covered = sum(end - start for start, end in intervals.intersections(row.start, row.end))
+    return covered >= (row.end - row.start) * .5
 
 
 def _chunk_route(header, row):
@@ -260,7 +299,7 @@ def _chunk_groups(header, rows):
 
 
 def _md(header, rows, *, annotate_chunk=True, annotate_regions=False, group_chunks=False, skip_empty_turns=False,
-        precise_ranges=False):
+        precise_ranges=False, lyrics_intervals=None):
     output = _Output(rows)
     output.add("# Transcript\n")
     flags = {}
@@ -300,7 +339,7 @@ def _md(header, rows, *, annotate_chunk=True, annotate_regions=False, group_chun
             subjects = tuple(u.id for u in group)
             output.add("\n")
             marker = "≈ (chunk-only) " if annotate_chunk else "≈ "
-            lyrics = "*(lyrics)* " if annotate_regions and any(_lyrics(u) for u in group) else ""
+            lyrics = "*(lyrics)* " if annotate_regions and any(_lyrics(u, lyrics_intervals) for u in group) else ""
             route = _chunk_route(header, row)
             attribution = f"*(route: {_md_text(route)})* " if route else ""
             output.add(f"**[{_md_stamp(row.start)}]** {marker}{lyrics}{attribution}".rstrip(),
@@ -336,7 +375,7 @@ def _md(header, rows, *, annotate_chunk=True, annotate_regions=False, group_chun
                   "(aligned) " if row.timing_origin is TimingOrigin.ALIGNED else "")
         speaker = f"{_md_text(row.speaker)}: " if row.speaker is not None else ""
         output.add("\n")
-        lyrics = "*(lyrics)* " if annotate_regions and _lyrics(row) else ""
+        lyrics = "*(lyrics)* " if annotate_regions and _lyrics(row, lyrics_intervals) else ""
         route = _chunk_route(header, row)
         attribution = f"*(route: {_md_text(route)})* " if route else ""
         output.add(f"**[{stamp}]** {marker}{speaker}{lyrics}{attribution}{_md_text(row.text)}", row)
@@ -397,7 +436,7 @@ def _speaker(speaker):
     return escape(" ".join(_lf(speaker).split()), quote=False)
 
 
-def _vtt(header, rows, *, annotate_chunk=True, annotate_regions=False):
+def _vtt(header, rows, *, annotate_chunk=True, annotate_regions=False, lyrics_intervals=None):
     utterances = _timed(rows)
     output = _Output(rows)
     output.add("WEBVTT\n\n")
@@ -405,7 +444,7 @@ def _vtt(header, rows, *, annotate_chunk=True, annotate_regions=False):
         output.add("NOTE timing-quality\nTiming includes chunk-only inference-window intervals.\n\n")
     for row in utterances:
         text = _cue_text(row.text)
-        if annotate_regions and _lyrics(row):
+        if annotate_regions and _lyrics(row, lyrics_intervals):
             text = "[lyrics] " + text
         if row.speaker is not None:
             text = f"<v {_speaker(row.speaker)}>{text}</v>"
@@ -417,11 +456,11 @@ def _vtt(header, rows, *, annotate_chunk=True, annotate_regions=False):
     return output
 
 
-def _srt(header, rows, *, annotate_regions=False):
+def _srt(header, rows, *, annotate_regions=False, lyrics_intervals=None):
     output = _Output(rows)
     for index, row in enumerate(_timed(rows), 1):
         text = _cue_text(row.text)
-        if annotate_regions and _lyrics(row):
+        if annotate_regions and _lyrics(row, lyrics_intervals):
             text = "[lyrics] " + text
         if row.speaker is not None:
             text = f"{_speaker(row.speaker)}: {text}"
@@ -457,20 +496,22 @@ def _losses(format):
 
 
 def _render(source, header, rows, format, name, *, version=None):
-    version = version or ("8" if format == "md" else "7")
+    version = version or ("7" if format == "segments-jsonl" else "9")
     if version == "4" and header.schema == "ai-transcribe-transcript/2":
         version = "5"
     if format not in FORMATS:
         raise _request_error("format", "Unsupported conversion format")
-    if version not in ("2", "3", "4", "5", "6", "7", "8"):
+    if version not in ("2", "3", "4", "5", "6", "7", "8", "9"):
         raise _invalid("converter.version", "Unsupported converter version")
     renderer = {"md": _md, "vtt": _vtt, "srt": _srt, "segments-jsonl": _segments}[format]
+    from .project import _Intervals
+    lyrics_options = {"lyrics_intervals": _Intervals(header.options.get("_conversion_singing_intervals", ()))} if version == "9" else {}
     if format in ("md", "vtt"):
-        output = renderer(header, rows, annotate_chunk=version != "2", annotate_regions=version in ("4", "5", "6", "7", "8"),
-                          **({"group_chunks": version in ("6", "7", "8"), "skip_empty_turns": version in ("7", "8"),
-                              "precise_ranges": version == "8"} if format == "md" else {}))
+        output = renderer(header, rows, annotate_chunk=version != "2", annotate_regions=version in ("4", "5", "6", "7", "8", "9"), **lyrics_options,
+                          **({"group_chunks": version in ("6", "7", "8", "9"), "skip_empty_turns": version in ("7", "8", "9"),
+                              "precise_ranges": version in ("8", "9")} if format == "md" else {}))
     elif format == "srt":
-        output = renderer(header, rows, annotate_regions=version in ("4", "5", "6", "7", "8"))
+        output = renderer(header, rows, annotate_regions=version in ("4", "5", "6", "7", "8", "9"), **lyrics_options)
     else:
         output = renderer(header, rows)
     body = bytes(output.body)
@@ -484,36 +525,39 @@ def _render(source, header, rows, format, name, *, version=None):
         options.update(layout="timestamp-paragraphs", timestamp_precision="seconds", rounding="toward-zero",
                        review_notes="reason-prefix", coverage_notes=["failed", "not-attempted", "classification-unknown"],
                        markup="syntax-escaped", utterance_line_breaks="spaces")
-    if version in ("6", "7", "8") and format == "md":
+    if version in ("6", "7", "8", "9") and format == "md":
         options.update(layout="chunk-turn-lines", chunk_reviews=["region-conflict", "text-in-non-vocal-region"],
                        turn_line_breaks="markdown-hard-breaks")
-        if version in ("7", "8"):
+        if version in ("7", "8", "9"):
             options.update(empty_chunk_turns="omit-lines")
-    if version == "8" and format == "md":
+    if version in ("8", "9") and format == "md":
         options.update(coverage_timestamp_precision="adaptive-fractional-seconds",
                        coverage_timestamp_rounding="half-away-from-zero-when-seconds-collapse")
     if format in ("vtt", "srt"):
         options.update(timestamp_precision="milliseconds", rounding="half-away-from-zero",
                        blank_payload_lines="remove", markup="entity-escaped",
                        speaker="voice-annotation" if format == "vtt" else "text-prefix")
-    if version in ("3", "4", "5", "6", "7", "8"):
+    if version in ("3", "4", "5", "6", "7", "8", "9"):
         options.update(timing_quality=sorted({r.timing_origin.value for r in rows if isinstance(r, Utterance)}),
                        chunk_only=any(isinstance(r, Utterance) and r.timing_origin is TimingOrigin.CHUNK_ONLY for r in rows))
         if "_conversion_layer_selection" in header.options:
             options.update(layer_selection=header.options["_conversion_layer_selection"])
-            if version in ("5", "6", "7", "8"):
+            if version in ("5", "6", "7", "8", "9"):
                 options.update(unit_provenance_reference=header.options["_conversion_layer_selection"],
                                unit_provenance_index="utterance_id")
             else:
                 options["unit_provenance"] = header.options["_conversion_unit_provenance"]
-    if version in ("4", "5", "6", "7", "8") and format in ("md", "srt", "vtt"):
+    if version in ("4", "5", "6", "7", "8", "9") and format in ("md", "srt", "vtt"):
         options.update(region_labels="singing-as-lyrics")
         if format == "md":
             options.update(coverage_reviews="reason-prefix")
+    if version == "9":
+        options.update(lyrics_min_coverage_share=.5, lyrics_coverage="union-of-active-singing-intervals",
+                       lyrics_unknown_coverage="omit")
     losses = _losses(format)
-    if version == "8" and format == "md":
+    if version in ("8", "9") and format == "md":
         losses["timing"] = ("Utterance end times omitted; start timestamps truncated to whole seconds; coverage endpoints use fractional seconds when whole seconds collapse.",)
-    if version in ("4", "5", "6", "7", "8") and format == "segments-jsonl" and any(isinstance(r, ReviewFlag) and r.coverage_id is not None for r in rows):
+    if version in ("4", "5", "6", "7", "8", "9") and format == "segments-jsonl" and any(isinstance(r, ReviewFlag) and r.coverage_id is not None for r in rows):
         losses["review_flags"] = ("Coverage-subject review flags.",)
     descriptor = ConversionDescriptor(source,
         Converter(f"ai-transcribe.convert.{format}", version, options),

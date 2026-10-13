@@ -817,8 +817,13 @@ fragment executable windows.
 Detector maps retain native interval scores for selection and their
 `options.active_labels` for projection. Projected core labels describe active
 classes; inactive vocal scores stay in the retained detector evidence and
-namespaced labels. A positive singing label marks text as lyrics in Markdown,
-SRT and WebVTT conversion.
+namespaced labels. Markdown, SRT and WebVTT mark a passage as lyrics when active singing
+evidence covers at least 50% of its interval. Coverage uses the union of
+intersecting detector intervals in source time; overlapping observations are
+counted once. Chunk-only turns sharing an interval use that whole interval.
+Untimed, zero-duration and unsupported evidence intervals receive no lyrics
+annotation. Converter version 9 records this policy; versions 2 through 8
+retain their rendering and verification rules.
 
 ## Acquisition
 
