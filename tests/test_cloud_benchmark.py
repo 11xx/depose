@@ -236,6 +236,15 @@ def test_indeterminate_transport_is_charged_conservatively(tmp_path):
     assert cloud.ledger_total(tmp_path / "spend.jsonl") > 0
 
 
+@pytest.mark.parametrize("status", [200, 400, 429, 503])
+def test_zero_http_charge_keeps_catalog_estimate(tmp_path, status):
+    path = tmp_path / "spend.jsonl"
+    path.write_text(json.dumps({"schema": cloud.LEDGER_SCHEMA, "state": "completed",
+        "attempt_id": "example", "route": "openrouter:microsoft/mai-transcribe-2",
+        "http_status": status, "provider_reported_cost_usd": 0, "estimate_usd": .01}) + "\n")
+    assert cloud.ledger_total(path) == Decimal(".01")
+
+
 def test_preview_shows_cost_and_ledger_without_transport_or_assets(tmp_path, monkeypatch, capsys):
     corpus(tmp_path)
     path = tmp_path / "config.toml"

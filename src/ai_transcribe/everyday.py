@@ -212,7 +212,7 @@ def _route_report(records):
             tried.append(route)
         requests.extend({**r, "route": route} for r in data.get("requests", ()))
     reconciled = {r.data.get("attempt_id"): r.data for r in records if r.kind == "cloud-generation-request"}
-    requests = [reconciled.get(r.get("attempt_id"), r) for r in requests]
+    requests = [export_request(reconciled.get(r.get("attempt_id"), r)) for r in requests]
     outcome = _cost_outcome(records)
     for fallback in outcome.fallbacks if outcome else ():
         if fallback.from_route not in tried:
@@ -255,7 +255,7 @@ def _route_report(records):
             "conservative_cost_usd": outcome.data.get("conservative_cost_usd") if outcome else None,
             "no_generation_created_unconfirmed_cost_usd": outcome.data.get("no_generation_created_unconfirmed_cost_usd", 0) if outcome else 0,
             "no_generation_created_unconfirmed_count": outcome.data.get("no_generation_created_unconfirmed_count", 0) if outcome else 0,
-            "requests": [export_request(r) for r in requests],
+            "requests": requests,
             "reserved_unconfirmed_cost_usd": outcome.data.get("reserved_unconfirmed_cost_usd", 0) if outcome else 0,
             "reported_cost_subtotal_usd": float(sum(Decimal(str(c)) for c in reported)) if reported else None}
 

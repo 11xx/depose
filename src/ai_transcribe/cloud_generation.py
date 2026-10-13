@@ -31,6 +31,14 @@ _next_query = 0.0
 
 def export_request(request):
     result = dict(request)
+    actual = result.get("provider_reported_cost_usd")
+    if (result.get("route", "").startswith("openrouter:") and actual == 0
+            and result.get("cost_source") != "generation-total-cost"):
+        actual = None
+        result["cost_source"] = "estimate"
+    result.update(provider_reported_cost_usd=actual,
+                  cost_confirmation="confirmed" if actual is not None else "unconfirmed")
+    result.setdefault("cost_source", "response-usage" if actual is not None else "estimate")
     if "generation" in result:
         generation = result["generation"]
         exported = {key: generation[key] for key in (

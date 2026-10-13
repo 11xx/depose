@@ -258,9 +258,10 @@ Completed calls, including error responses, append rows with
 run and request attempt IDs, route, recording and slice IDs, audio seconds,
 catalog estimate, reported cost, latency, HTTP status, `Retry-After`, reported
 provider/model and timing observations. Missing charges and indeterminate
-transport failures consume their catalog estimate. Successful responses reporting
-zero cost also consume the estimate: a zero provider charge does not establish
-that upstream billing was free. Observations retain the reported zero cost.
+transport failures consume their catalog estimate. Responses reporting
+zero cost, including HTTP errors, also consume the estimate: a zero provider
+charge does not establish that upstream billing was free. Observations retain
+the reported zero cost.
 Known setup and connection refusals do not consume spend. Budget checks and
 appends share a ledger lock. Malformed ledgers refuse execution; the ledger is
 the cumulative accounting source.
@@ -279,6 +280,9 @@ structured-timing contract. Generation metadata is retrieved through the wrapped
 transport and the production reconciliation pass before projecting or scoring
 native timing. Per-attempt reports retain the resulting supplier identities and
 timing observations; the spend ledger preserves the dispatch-time billing observation.
+Ledger timing observations have no generation-lookup identity. Qualified routes
+therefore record degraded `missing-reported-provider` timing in those dispatch rows;
+reconciled per-attempt reports can accept timing after confirming the supplier.
 Unqualified timing fields remain observations, while
 scoring uses the production projection. HTTP histories include each retry when
 the production adapter retries. `Retry-After` is retained when the transport

@@ -169,8 +169,11 @@ with `~/.local/share` as the XDG default. V1 directories remain under
 `$XDG_DATA_HOME/ai-transcribe/<domain>/` and are left untouched.
 An explicit `--output-dir` selects the root beneath which domain directories live.
 The command prints `transcript.md`, routes tried, retries and waits, final
-transcription routes and task cost. Reported costs retain their available
-precision; missing cost reports are identified explicitly. Extra routes share one
+transcription routes and task cost. OpenRouter response costs of zero stay
+unconfirmed until generation metadata confirms the charge. Requests whose
+lookups are interrupted retain an unconfirmed label and their catalog reservation.
+Reported costs retain their available precision; missing cost reports are
+identified explicitly. Extra routes share one
 segmentation and base chunk plan; their
 readings appear in per-route files and `transcript.diff.md`. Repeated identical
 requests reuse a job. `--force` creates a separate job and keeps prior evidence

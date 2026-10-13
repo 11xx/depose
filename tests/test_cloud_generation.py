@@ -8,7 +8,7 @@ import pytest
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe import catalog
 from ai_transcribe.cloud import HTTPResponse, HTTPTransport
-from ai_transcribe.cloud_generation import GenerationLookup, MAX_BYTES
+from ai_transcribe.cloud_generation import export_request, GenerationLookup, MAX_BYTES
 from ai_transcribe.domain import Processing, IdKind, OpaqueId
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.everyday import _cost, _route_report, render
@@ -490,3 +490,36 @@ def test_local_cancel_does_not_record_cloud_generation_error(context, monkeypatc
     directory = Path(request.bundle_dir)
     assert not any(r.kind == "cloud-generation-error" for r in records(directory))
     assert verify_bundle(directory) == ()
+
+
+def test_interrupted_lookup_labels_every_unreconciled_request(context, tmp_path):
+    def interrupt(_):
+        raise KeyboardInterrupt
+    transport = Transport([
+        HTTPResponse(200, b'{"text":"Example","usage":{"cost":0}}',
+                     headers={"x-generation-id": "gen-first"}),
+        HTTPResponse(200, b'{"text":"Other","usage":{"cost":0}}',
+                     headers={"x-generation-id": "gen-second"})], interrupt)
+    result, directory = execute(context, transport, also=("openai/whisper-large-v3-turbo",))
+    assert result.status.processing is Processing.CANCELLED
+    retained = records(directory)
+    report = _route_report(retained)
+    assert len(report["requests"]) == 2
+    assert report["reported_cost_subtotal_usd"] is None
+    for request in report["requests"]:
+        assert request["provider_reported_cost_usd"] is None
+        assert request["cost_confirmation"] == "unconfirmed"
+        assert request["cost_source"] == "estimate"
+    raw = [r.data for r in retained if r.kind == "cloud-request"]
+    assert len(raw) == 2 and all(r["provider_reported_cost_usd"] == 0 for r in raw)
+    render(directory, tmp_path / "exports")
+    usage = json.loads(read_bytes(tmp_path / "exports/usage.json"))
+    assert all(r["cost_confirmation"] == "unconfirmed" for r in usage["requests"])
+    assert verify_bundle(directory) == ()
+
+
+def test_export_keeps_generation_confirmed_zero():
+    request = export_request({"route": "openrouter:example", "provider_reported_cost_usd": 0,
+                              "cost_source": "generation-total-cost"})
+    assert request["provider_reported_cost_usd"] == 0
+    assert request["cost_confirmation"] == "confirmed"

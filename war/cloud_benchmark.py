@@ -69,7 +69,7 @@ def ledger_total(path):
                 raise ValueError("unrecognized spend ledger schema")
             reported = row["provider_reported_cost_usd"]
             cost = dollars(reported if reported is not None else row["estimate_usd"])
-            if reported == 0 and row.get("http_status") is not None and 200 <= row["http_status"] < 300:
+            if reported == 0 and row.get("http_status") is not None:
                 cost = dollars(row["estimate_usd"])
             state = row.get("state")
             if state is None:
