@@ -131,6 +131,35 @@ def run(job):
                              device="cpu", compute_type="int8")
 
 
+@pytest.mark.parametrize("free,completed", [([1024, 511], 1), ([511], 0), ([512, 512], 2), ([None, None], 2)])
+def test_cuda_yields_between_chunks_without_discarding_completed_output(job, monkeypatch, free, completed):
+    from ai_transcribe.local import gpu
+    observations = iter(free)
+    monkeypatch.setattr(gpu, "measure_gpu", lambda: {"free_mb": next(observations), "total_mb": 8192,
+        "device_index": 0, "device_uuid": "GPU-example", "device_selector": "GPU-example", "reason": None})
+    engine = FakeEngine([(Segment(),), (Segment(),)])
+    monkeypatch.setattr(worker, "load_engine", lambda: engine)
+    code = worker.run_worker(job.request_path, job.output, model_path=job.root,
+        model_manifest_digest=job.manifest_digest, hub_cache=job.hub, device="cuda", compute_type="float16")
+    assert len(engine.calls) == len(records(job, "segment")) == completed
+    assert records(job, "terminal")[0]["completed_chunks"] == completed
+    if completed < 2:
+        assert code == 3
+        assert records(job, "terminal")[0]["stage"] == "between-chunks"
+        assert records(job, "terminal")[0]["error"]["code"] == "local-resources-unavailable"
+        assert records(job, "gpu-memory")[-1]["observation"]["status"] == "yielded"
+        assert len(records(job, "chunk-start")) == completed
+    else:
+        assert code == 0
+
+
+def test_cpu_boundary_does_not_query_gpu(job, monkeypatch):
+    from ai_transcribe.local import gpu
+    monkeypatch.setattr(gpu, "measure_gpu", lambda: pytest.fail("CPU queried CUDA"))
+    monkeypatch.setattr(worker, "load_engine", lambda: FakeEngine([(Segment(),), (Segment(),)]))
+    assert run(job) == 0
+
+
 def test_language_only_mode_uses_detection_api_without_transcription(job, monkeypatch):
     job.request.update(mode="identify-language", decoding=dict(worker.LID_DECODING))
     write_json(job.request_path, job.request)

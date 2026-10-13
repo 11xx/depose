@@ -83,6 +83,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                 duration = {"input_seconds": window_seconds(request.chunks)} if engine == "qwen3-align" else {}
                 admission = admit_gpu(profile, memory_model, compute_type, margin,
                                       observer=admission_observer, **duration)
+                command[command.index("--device"):command.index("--device")] = ["--gpu-memory-margin-mb", str(margin)]
                 process = subprocess.Popen(command, env=worker_environment(assets.runtime, hub_cache,
                                            gpu_uuid=admission.get("device_uuid")),
                                            start_new_session=True, pass_fds=(lease,), **streams)

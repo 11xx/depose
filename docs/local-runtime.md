@@ -220,7 +220,18 @@ retains requirements by model and compute type:
 The configured `local.gpu_memory_margin_mb` (512 by default) is added to the
 model peak. `--gpu-memory-margin-mb` or `gpu_memory_margin_mb` overrides it for a
 request. Admission is a point-in-time observation, not a reservation against
-concurrent allocations. The load-error mapping remains the backstop.
+concurrent allocations. CUDA workers also measure free memory before each
+chunk while the model is resident. They compare that observation with the
+configured margin, without adding the resident model peak again. A reading
+below the margin ends the worker with `local-resources-unavailable` at the
+`between-chunks` stage and releases its GPU allocation when the process exits.
+Completed chunks remain in the partial evidence bundle; later chunks are not
+attempted. This yield ends the local attempt and requires a fresh job after
+freeing memory or selecting CPU/cloud. It does not automatically resubmit
+completed audio. CPU workers do not probe CUDA; an unavailable boundary probe
+is retained as `unmeasured` and permits the chunk. A boundary observation cannot
+interrupt a chunk already running or reserve memory against concurrent
+allocations. The load-error mapping remains the startup backstop.
 
 Insufficient free memory refuses before starting the worker with
 `local-resources-unavailable`, naming the device, required and free memory.
@@ -342,6 +353,8 @@ Every JSONL record carries `schema: ai-transcribe-worker-output/1` and a
   Unavailable versions are null. `load-failed` retains load timing and error.
 - `audio`: `reader: wav-pcm-s16le-mono`, sampling rate, sample count and
   `decode_wall_seconds` for reading and converting the prepared PCM.
+- `gpu-memory`: CUDA chunk-boundary free/total memory, device identity, margin,
+  observation time and admitted, unmeasured or yielded outcome.
 - `chunk-start`: chunk ID/index, core and input bounds, sample bounds and
   `timing_origin: padded-input-relative`.
 - `chunk-info`: the serialized native `TranscriptionInfo` in `native`.

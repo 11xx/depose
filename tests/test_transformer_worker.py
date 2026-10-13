@@ -68,6 +68,28 @@ def records(job):
     return [json.loads(line) for line in job["output_path"].read_text().splitlines()]
 
 
+def test_transformer_yields_under_cuda_pressure_after_completed_chunk(job, monkeypatch):
+    from ai_transcribe.local import gpu
+    request = json.loads(job["request_path"].read_text())
+    first = request["chunks"][0]
+    request["chunks"].append({**first, "id": "second-window", "core_start": 2., "core_end": 2.5})
+    write_json(job["request_path"], request)
+    observed = iter([1024, 127])
+    monkeypatch.setattr(gpu, "measure_gpu", lambda: {"free_mb": next(observed), "total_mb": 8192})
+    calls = []
+    class Backend:
+        def infer(self, audio, language):
+            calls.append(language)
+            return {"text": "Example", "raw": ["Example"]}
+    monkeypatch.setattr(worker, "load_backend", lambda *args: Backend())
+    assert worker.run_worker(**{**job, "device": "cuda", "compute_type": "bfloat16", "gpu_memory_margin_mb": 128}) == 3
+    rows = records(job)
+    assert calls == ["pt"]
+    assert rows[-1]["completed_chunks"] == 1 and rows[-1]["stage"] == "between-chunks"
+    assert rows[-1]["error"]["code"] == "local-resources-unavailable"
+    assert len([r for r in rows if r["record"] == "segment"]) == 1
+
+
 def test_cohere_retains_pcm_hypothesis_and_sample_clock(job, monkeypatch):
     calls = []
     class Backend:

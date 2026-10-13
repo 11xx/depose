@@ -1,6 +1,8 @@
 """Bounded offline transformer inference over prepared reference samples."""
 from __future__ import annotations
 
+from .gpu import check_chunk_margin
+
 import argparse
 import dataclasses
 import importlib
@@ -170,7 +172,7 @@ def read_window(path: Path, first: int, last: int):
 def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model_manifest_digest: str,
                hub_cache: Path, device: str, compute_type: str, engine: str = "cohere-transcribe",
                manifest_path: Path | None = None, approved_hub: Path | None = None,
-               verification_dir: Path | None = None) -> int:
+               verification_dir: Path | None = None, gpu_memory_margin_mb: int = 512) -> int:
     with output_path.open("x", encoding="utf-8") as stream:
         writer = RecordWriter(stream)
         decoding = COHERE_DECODING if engine == "cohere-transcribe" else ALIGN_DECODING
@@ -218,6 +220,8 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
                         versions={name: _version(name) for name in ("torch", "transformers")})
             load_started = None
             for index, chunk in enumerate(request.chunks):
+                stage = "between-chunks"
+                check_chunk_margin(device, gpu_memory_margin_mb, writer, {"id": chunk.id, "index": index})
                 stage, current, infer_started = "infer", {"id": chunk.id, "index": index}, time.perf_counter()
                 first, last = round(chunk.input_start * 16000), round(chunk.input_end * 16000)
                 writer.emit("chunk-start", chunk=current, bounds=dataclasses.asdict(chunk),
@@ -286,6 +290,7 @@ def main(argv=None):
     parser.add_argument("--verification-dir", type=Path)
     parser.add_argument("--engine", default="cohere-transcribe")
     parser.add_argument("--model-manifest-digest", required=True)
+    parser.add_argument("--gpu-memory-margin-mb", type=int, default=512)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--compute-type", required=True)
     args = parser.parse_args(argv)
@@ -294,7 +299,7 @@ def main(argv=None):
         return run_worker(args.request, args.output, model_path=args.model, model_manifest_digest=args.model_manifest_digest,
                           hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type,
                           engine=args.engine, manifest_path=args.manifest, approved_hub=args.approved_hub,
-                          verification_dir=args.verification_dir)
+                          verification_dir=args.verification_dir, gpu_memory_margin_mb=args.gpu_memory_margin_mb)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)

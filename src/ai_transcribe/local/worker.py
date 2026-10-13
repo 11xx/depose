@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .gpu import check_chunk_margin
+
 import argparse
 import ctypes
 import dataclasses
@@ -194,7 +196,7 @@ class RecordWriter:
 
 def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
                model_manifest_digest: str, hub_cache: Path, device: str, compute_type: str,
-               verification_dir: Path | None = None) -> int:
+               verification_dir: Path | None = None, gpu_memory_margin_mb: int = 512) -> int:
     """Stream native objects and explicit outcomes; never overwrite an attempt."""
     with output_path.open("x", encoding="utf-8") as stream:
         writer = RecordWriter(stream)
@@ -246,6 +248,8 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
             writer.emit("audio", reader="wav-pcm-s16le-mono", sample_rate=sample_rate, samples=len(audio),
                         decode_wall_seconds=time.perf_counter() - decode_started)
             for index, chunk in enumerate(request.chunks):
+                stage = "between-chunks"
+                check_chunk_margin(device, gpu_memory_margin_mb, writer, {"id": chunk.id, "index": index})
                 current = {"index": index, "id": chunk.id}
                 segment_count = 0
                 stage = "infer"
@@ -302,6 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-manifest-digest", required=True)
     parser.add_argument("--hub-cache", type=Path, required=True)
     parser.add_argument("--verification-dir", type=Path)
+    parser.add_argument("--gpu-memory-margin-mb", type=int, default=512)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--compute-type", required=True)
     args = parser.parse_args(argv)
@@ -310,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_worker(args.request, args.output, model_path=args.model,
                           model_manifest_digest=args.model_manifest_digest,
                           hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type,
-                          verification_dir=args.verification_dir)
+                          verification_dir=args.verification_dir, gpu_memory_margin_mb=args.gpu_memory_margin_mb)
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)

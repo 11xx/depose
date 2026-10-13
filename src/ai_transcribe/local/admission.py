@@ -1,45 +1,13 @@
 """Parent-side CUDA admission without importing an engine or allocating GPU memory."""
 from __future__ import annotations
 
-import csv
-import os
-import subprocess
 import time
 from dataclasses import asdict
 
 from ..catalog import gpu_memory_requirement, aligner_memory_scaling
 from .assets import LocalError
+from .gpu import measure_gpu, selected_device
 
-
-def selected_device(environ=None):
-    environ = os.environ if environ is None else environ
-    visible = environ.get("CUDA_VISIBLE_DEVICES")
-    return "0" if visible is None else visible.split(",", 1)[0].strip()
-
-
-def measure_gpu(*, runner=None, environ=None):
-    device = selected_device(environ)
-    unknown = {"device_selector": device, "free_mb": None, "total_mb": None,
-               "device_index": None, "device_uuid": None}
-    if not device or device == "-1":
-        return {**unknown, "reason": "no visible CUDA device"}
-    if device.startswith("MIG-"):
-        return {**unknown, "reason": "MIG partition memory query unavailable"}
-    try:
-        result = (runner or subprocess.run)(
-            ["nvidia-smi", f"--id={device}", "--query-gpu=index,uuid,memory.free,memory.total",
-             "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5, check=True)
-        rows = list(csv.reader(result.stdout.splitlines(), skipinitialspace=True))
-        if len(rows) != 1 or len(rows[0]) != 4:
-            raise ValueError("expected one GPU observation")
-        index, uuid, free, total = (item.strip() for item in rows[0])
-        index, free, total = int(index), int(free), int(total)
-        if index < 0 or not uuid.startswith("GPU-") or not 0 <= free <= total or total <= 0:
-            raise ValueError("invalid GPU observation")
-        return {"device_selector": device, "device_index": index, "device_uuid": uuid,
-                "free_mb": free, "total_mb": total, "reason": None}
-    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError) as exc:
-        return {**unknown, "reason": f"GPU memory query unavailable ({type(exc).__name__})"}
 
 
 def admit_gpu(profile, model, compute_type, margin_mb, *, observer=None, input_seconds=None):

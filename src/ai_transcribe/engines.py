@@ -107,4 +107,13 @@ class LocalEngine:
             context.planned, context.prepared, context.route_ref, context.price_ref, fallback_reason,
             compute_type=context.local_compute_type, available_local_profiles=context.available_local_profiles,
             recovery_preset=context.recovery_preset, languages=context.languages)
-        return EngineResult(context.planned, evidence, rows, status, failure)
+        terminal = next((row for row in reversed(rows) if row["record"] == "terminal"), {})
+        error = terminal.get("error") or {}
+        problems = ()
+        if terminal.get("stage") == "between-chunks" and error.get("code") == "local-resources-unavailable":
+            from .local.failures import load_problem
+            loaded = next((row for row in rows if row["record"] == "loaded"), {})
+            problems = (load_problem(error, route, context.local_compute_type or loaded.get("compute_type"),
+                context.policy, cpu_available="cpu" in context.available_local_profiles,
+                preset=context.recovery_preset),)
+        return EngineResult(context.planned, evidence, rows, status, failure, problems)
