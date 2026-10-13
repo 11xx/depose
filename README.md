@@ -25,7 +25,9 @@ revisions from ElevenLabs. Qualified responses with
 missing or inconsistent word timing retain valid segment timing with a recorded
 reason; invalid segment timing retains chunk-only text. MAI uses chunk-local
 speakers for [text regrouping](docs/cloud-text.md) and exposes labels only with
-`--diarize`. See [cloud timing](docs/evidence-provider.md#cloud-execution).
+`--diarize`. The flag selects eligible diarization routes under the cost ceiling,
+in preset order. Route reports identify speaker labels as chunk-local.
+See [cloud timing](docs/evidence-provider.md#cloud-execution).
 The [dated cloud roster](docs/stt-presets-2026-10-05.md) records prices and
 qualification observations; [Scribe comparisons](docs/stt-presets-2026-10-10.md)
 cover its normal pricing, measured results and preset placement.

@@ -126,7 +126,9 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
                 *catalog.PRESETS[request.preset].candidates)
         candidates = tuple({(row.backend, row.model): row for row in pool}.values())
         if request.query.diarization:
-            candidates = (catalog.SPECIAL_CANDIDATES["diarized"],)
+            pool = (*candidates, *catalog.cloud_candidates())
+            candidates = tuple({(row.backend, row.model): row for row in pool
+                                if row.capabilities.diarization}.values())
         elif request.query.timing != "any":
             candidates = (*candidates, catalog.SPECIAL_CANDIDATES["timestamps"])
         if request.sort == "speed":

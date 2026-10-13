@@ -876,7 +876,7 @@ def format_presets() -> str:
 
     lines.append("SPECIAL MODES")
     lines.append("  --timestamps segment|word   requires native timing; filters eligible local and cloud routes")
-    lines.append(f"  --diarize                   selects openai:{SPECIAL_CANDIDATES['diarized'].model}, subject to verified price")
+    lines.append("  --diarize                   selects eligible speaker routes under the cost ceiling; labels are chunk-local")
     lines.append("")
 
     lines.append("USAGE")

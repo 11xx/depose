@@ -593,6 +593,7 @@ class CloudEngine:
             extension="jsonl", role="engine-output"), "engine-output")
         refs.append(native_ref)
         data = {"engine": route.engine, "backend": route.backend, "model": route.model, "route_kind": "cloud",
+                "speaker_scope": "chunk-local" if context.diarization else None,
                 "route_suppliers": route_suppliers(requests, (route.id,)),
                 "fallback_reason": fallback_reason.code.value if fallback_reason else None,
                 "estimated_cost_usd": route.cost.estimated_usd,

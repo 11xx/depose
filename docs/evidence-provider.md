@@ -235,8 +235,12 @@ membership. Explicit route selection keeps its single route.
 Optional `prefer` and `fallback` request fields
 override policy defaults. With fallback disabled, only the preferred kind is
 planned; its typed refusal offers allowing fallback or using the other kind.
-Capability requirements select the declared native timestamp or speaker route
-when the ordinary preset has none. Local routes incompatible with the requested
+Native timestamp requirements append the special timestamp route to the preset.
+Diarization filters the preset and purpose pool to speaker-capable candidates,
+then appends other catalog candidates declaring diarization. Eligibility checks
+apply the backend, credentials, data policy and verified cost ceiling to every
+candidate. Route reports expose `speaker_scope: "chunk-local"` for diarized inference.
+Local routes incompatible with the requested
 capabilities are skipped, rather than receiving unsupported hints.
 
 `initial` activates the first eligible preferred route or an explicit route.

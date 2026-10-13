@@ -243,9 +243,14 @@ def _route_report(records):
               "elapsed_seconds": w.get("elapsed_seconds", w.get("wait_elapsed_seconds"))} for w in waits]
     reported = [r["provider_reported_cost_usd"] for r in requests if r.get("provider_reported_cost_usd") is not None]
     cost_basis = "provider-reported" if any(r.data.get("route_kind") == "cloud" for r in inferences) else "local"
+    diarized = any(r.data.get("request", {}).get("query", {}).get("diarization")
+                   for r in records if r.kind == "route-plan")
+    speaker_scope = "chunk-local" if (diarized and inferences or any(
+        r.data.get("speaker_scope") == "chunk-local" for r in inferences)) else None
     return {"routes_tried": tried, "final_routes": final, "chunk_routes": chunks, "route_suppliers": route_suppliers(requests, final), "cost_basis": cost_basis,
             "route_warnings": [{"route": p["id"], "warning": warning} for p in plans for warning in p.get("warnings", ())],
             "selection_constraints": {p["id"]: p["selection_constraints"] for p in plans if p.get("selection_constraints")},
+            "speaker_scope": speaker_scope,
             "retry_count": sum(r.get("retried", False) for r in requests),
             "wait_seconds": sum(w["seconds"] for w in waits), "waits": waits,
             "retry_wait_seconds": sum(w["seconds"] for w in waits if w["reason"] != "route-pacing"),
@@ -406,6 +411,8 @@ def _cost(records, *, reused, bundle=None):
         print(f"{warning['route']}: {warning['warning']}", file=sys.stderr)
     print("Routes tried: " + (" -> ".join(report["routes_tried"]) or "none"), file=sys.stderr)
     print("Final routes: " + (", ".join(report["final_routes"]) or "none"), file=sys.stderr)
+    if report["speaker_scope"]:
+        print("Speaker labels: chunk-local", file=sys.stderr)
     for chunk in report["chunk_routes"]:
         print(f"  {chunk['chunk']}: {chunk['route']}", file=sys.stderr)
     print(f"Cloud retries: {report['retry_count']}; recorded waits: {report['wait_seconds']:g}s", file=sys.stderr)

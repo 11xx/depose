@@ -117,6 +117,35 @@ def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
     assert verify_bundle(directory) == ()
 
 
+def test_automatic_diarization_reports_chunk_local_speakers(context, tmp_path, capsys):
+    from ai_transcribe.everyday import _cost, _route_report, render
+
+    request, policy, store = context
+    request = replace(request, backend="openrouter", diarization=True)
+    body = read_bytes(FIXTURES / "alternating-speakers.json")
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body))
+        return HTTPResponse(200, body)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert len(calls) == 1 and calls[0]["model"] == OPENROUTER_MAI_2.model
+    directory = Path(request.bundle_dir)
+    retained = records(directory)
+    report = _route_report(retained)
+    assert report["final_routes"] == ["openrouter:microsoft/mai-transcribe-2"]
+    assert report["speaker_scope"] == "chunk-local"
+    legacy = [replace(r, data={k: v for k, v in r.data.items() if k != "speaker_scope"})
+              if r.kind == "inference" else r for r in retained]
+    assert _route_report(legacy)["speaker_scope"] == "chunk-local"
+    _cost(retained, reused=False)
+    assert "Speaker labels: chunk-local" in capsys.readouterr().err
+    render(directory, tmp_path / "exports")
+    usage = json.loads(read_bytes(tmp_path / "exports/usage.json"))
+    assert usage["route_report"]["speaker_scope"] == "chunk-local"
+    assert verify_bundle(directory) == ()
+
+
 def test_identical_provider_ids_in_two_chunks_have_distinct_labels():
     plan, speech_map = fixture()
     rows = []

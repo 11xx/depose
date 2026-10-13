@@ -88,6 +88,50 @@ def test_explicit_unavailable_or_unverifiable_route_has_no_substitution(policy):
     assert not resolved.routes and response.problems[0].recovery[0].operation == "provider list"
 
 
+@pytest.mark.parametrize("preset", catalog.PRESETS)
+def test_diarization_selects_priced_openrouter_routes_for_every_preset(policy, preset):
+    response = resolve_plan(PlanRequest(ProviderQuery(600, diarization=True),
+                            preset=preset, backend="openrouter"), policy)
+    resolved = RoutePlan.from_dict(response.data)
+    assert not response.problems
+    assert [p.route.id for p in resolved.routes] == ["openrouter:microsoft/mai-transcribe-2"]
+    assert resolved.routes[0].activation == "initial"
+
+
+def test_diarization_preserves_preset_order_and_appends_other_catalog_routes(policy, monkeypatch):
+    from ai_transcribe.catalog.presets import OPENAI_GPT4O_DIARIZE, OPENROUTER_MAI_2
+    priced = replace(OPENAI_GPT4O_DIARIZE, usd_per_1000min=2.0)
+    monkeypatch.setattr(catalog, "SPECIAL_CANDIDATES", {**catalog.SPECIAL_CANDIDATES, "diarized": priced})
+    preset = catalog.PRESETS["balanced"]
+    policy = policy.with_overrides(prefer="cloud")
+    for rows in ((priced, OPENROUTER_MAI_2), (OPENROUTER_MAI_2, priced), (OPENROUTER_MAI_2,)):
+        monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
+                           "balanced": replace(preset, candidates=rows)})
+        _, resolved = plan(policy, query=ProviderQuery(60, diarization=True))
+        expected = [f"{r.backend}:{r.model}" for r in rows]
+        if len(rows) == 1:
+            expected.append(f"{priced.backend}:{priced.model}")
+        assert [p.route.id for p in resolved.routes] == expected
+
+
+@pytest.mark.parametrize("restrictions", [
+    {"max_cost_usd": .000001}, {"credentials": {}}, {"offline": True},
+    {"prefer": "local", "fallback": False}])
+def test_diarization_does_not_bypass_policy_restrictions(policy, restrictions):
+    _, resolved = plan(replace(policy, **restrictions), query=ProviderQuery(600, diarization=True))
+    assert not resolved.routes
+
+
+def test_diarization_keeps_explicit_model_and_backend_exclusive(policy):
+    _, explicit = plan(policy, query=ProviderQuery(600, diarization=True),
+                       route="openrouter:microsoft/mai-transcribe-2")
+    assert [p.route.id for p in explicit.routes] == ["openrouter:microsoft/mai-transcribe-2"]
+    result = resolve_plan(PlanRequest(ProviderQuery(600, diarization=True), backend="openai"), policy)
+    resolved = RoutePlan.from_dict(result.data)
+    assert not resolved.routes
+    assert next(r for r in resolved.skipped if r.route.id == "openai:gpt-4o-transcribe-diarize").reason == "ineligible"
+
+
 def test_offline_policy_keeps_eligible_local_only(policy, tmp_path):
     install_assets(policy, tmp_path)
     _, resolved = plan(replace(policy, offline=True))
