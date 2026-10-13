@@ -51,6 +51,7 @@ def _request(args, source, info, bundle):
         languages=tuple(args.language), prompt=args.prompt, keywords=tuple(args.keyword),
         diarization=args.diarize, region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,
         retain_source=args.keep_source,
+        request_retention=args.request_retention,
         keep_source_in_hold=args.keep_source_in_hold,
         cookies_from_browser=args.cookies_from_browser, **region_arguments(args)))
 
@@ -61,6 +62,8 @@ def _signature(request):
 
 def _signature_value(value, *, include_custody=False):
     value = dict(value)
+    if value.get("request_retention") == "digest":
+        del value["request_retention"]
     if not include_custody:
         for key in ("retain_source", "retain_pcm", "keep_source_in_hold", "custody"):
             value.pop(key, None)

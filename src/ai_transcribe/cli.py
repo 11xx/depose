@@ -49,6 +49,8 @@ def _parse_args(argv):
     from .custody import add_keep_arguments
     add_keep_arguments(parser)
     parser.add_argument("--keep-temp-media", action="store_true", help="Retain reference PCM alongside the evidence")
+    parser.add_argument("--request-retention", choices=("digest", "full"), default="digest",
+                        help="Retain cloud request digests and recipes, or full bodies including upload audio")
     parser.add_argument("--render-only", action="store_true", help="Export an existing source, directory or bundle without network or inference")
     parser.add_argument("--check-auth", action="store_true")
     parser.add_argument("--list-presets", action="store_true")

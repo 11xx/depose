@@ -100,6 +100,8 @@ def main(argv):
     execution.add_argument("--diarize", action="store_true")
     execution.add_argument("--chunk-seconds", type=float, default=60)
     execution.add_argument("--keep-temp-media", action="store_true")
+    execution.add_argument("--request-retention", choices=("digest", "full"), default="digest",
+                           help="Retain cloud request digests and recipes, or full bodies including upload audio")
     from .custody import add_keep_arguments
     add_keep_arguments(execution)
     execution.add_argument("--cookies-from-browser")
@@ -147,6 +149,7 @@ def main(argv):
                 timing="any" if args.timestamps == "chunk" else args.timestamps, languages=tuple(args.language),
                 prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize,
                 region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media, retain_source=args.keep_source,
+                request_retention=args.request_retention,
                 keep_source_in_hold=args.keep_source_in_hold,
                 cookies_from_browser=args.cookies_from_browser, **region_arguments(args))
             warn_explicit_language_hints(request)

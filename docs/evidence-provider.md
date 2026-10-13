@@ -310,7 +310,8 @@ Each operation returns `ai-transcribe-provider/1`. A request accepts `source`,
 Requests also accept `backend` (`auto`, `local`, `openai`, `openrouter`),
 `also` (explicit catalog routes), `sort` (`preset` or `speed`), `use_case`,
 `timing` (`any`, `segment`, `word`), `languages`, `prompt`, `keywords`,
-`diarization`, `region_seconds` (60), `retain_pcm` (false), `retain_source` (keep policy, default from `[custody]`, otherwise false),
+`diarization`, `region_seconds` (60), `request_retention` (`digest` or `full`, default `digest`),
+`retain_pcm` (false), `retain_source` (keep policy, default from `[custody]`, otherwise false),
 `keep_source_in_hold` (false), `custody` (frozen hold settings), and
 `cookies_from_browser`. Presets filter candidates by the requested capabilities;
 explicit models and extra routes refuse unsupported flags with `invalid-request`

@@ -84,6 +84,7 @@ class ProvideRequest(Wire):
     cloud_text: dict | None = None
     cloud_text_frozen: bool = False
     cloud_text_legacy: bool = False
+    request_retention: str = "digest"
 
     def to_dict(self):
         from .cloud_retry import policy as retry_policy
@@ -128,6 +129,8 @@ class ProvideRequest(Wire):
 
     def reuse_dict(self):
         value = self.to_dict()
+        if value["request_retention"] == "digest":
+            del value["request_retention"]
         value.pop("cloud_retry", None)
         value.pop("cloud_retry_frozen", None)
         for key in ("retain_source", "retain_pcm", "keep_source_in_hold", "custody"):
@@ -135,6 +138,8 @@ class ProvideRequest(Wire):
         return value
 
     def __post_init__(self):
+        if self.request_retention not in ("digest", "full"):
+            raise ValueError("request_retention: expected digest or full")
         object.__setattr__(self, "use_case", catalog.presets.canonical_use_case(self.use_case))
         from .custody import validate_settings
         if self.custody is not None:
@@ -462,6 +467,11 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
     references = []
+    references.append(record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "request-retention",
+        PRODUCER, {}, Status(Processing.SUCCEEDED), (),
+        {"mode": request.request_retention, "payload_storage": "bundle",
+         "representation": "body" if request.request_retention == "full" else "audio-free-recipe",
+         "job_store_payload_storage": "artifact-reference"})))
     cloud_budget = CloudBudget()
     lookup_transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
     cloud_outputs = []
@@ -640,6 +650,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                         recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
                                         keywords=request.keywords, timing=request.timing, diarization=request.diarization,
                                         cloud_text=request.cloud_text, cloud_text_legacy=request.cloud_text_legacy,
+                                        request_retention=request.request_retention,
                                         window_languages=window_languages, language_ref=language_pass)
                 if not execution_plan.plan.chunks:
                     from .engines import EngineResult

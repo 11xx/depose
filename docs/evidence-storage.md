@@ -52,11 +52,23 @@ storage reader treat compressed bundles as corrupt. Versions without store-versi
 Upload audio is temporary job data. Transport adaptations retain its digest,
 length, sample interval, codec parameters and encoder identity. The preparation
 record describes decoding prepared media and its reference PCM digest and
-clock. Media is retained only by explicit source or PCM retention policy. Byte reproduction requires the same encoder version and bitexact flags.
-HTTP responses retain their logical bytes. Requests retain audio-free skeletons,
+clock. Media is retained by explicit source, PCM or full request retention policy.
+Byte reproduction requires the same encoder version and bitexact flags.
+HTTP responses retain their logical bytes. With `--request-retention digest`
+(Python `request_retention="digest"`, the default), requests retain audio-free skeletons,
 wire templates, payload digests and transport-plan recipes. Reconstruction resolves the source when needed and checks
 the reference PCM, upload audio and final payload digests. Retained or locally
 resolved sources require no network access.
+`--request-retention full` (Python `request_retention="full"`) retains each exact
+HTTP body, including its upload audio, as an inventoried `http-request-body`
+artifact. Retries reference the same artifact. The job store keeps artifact
+references and digests rather than another embedded payload copy. The job
+submission, bundle's `request-retention` record and each cloud request record
+carry the selected policy. Full bodies can be reconstructed without source media
+or an encoder. Their paths, logical lengths and digests in the manifest account
+for the retained copies when removing a bundle. Copies made outside the bundle
+require separate accounting. A change of policy starts a separate
+job rather than reusing evidence retained under another policy.
 Historical full request bodies are byte-preserving reconstruction sources. Historical bundles with separate upload audio remain valid.
 
 The binding is `zstandard==0.25.0`, locked in `uv.lock`, under BSD-3-Clause.

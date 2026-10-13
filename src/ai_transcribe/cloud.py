@@ -366,11 +366,15 @@ class CloudEngine:
             if str(Sha256.of(audio)) != adaptation["audio_sha256"] or len(audio) != adaptation["bytes"]:
                 raise invalid("transport", "Upload bytes differ from the transport plan")
             request = self.request(route, audio, adaptation["format"], context)
-            from .request_payload import recipe
-            request_recipe = recipe(request.body, request.content_type, plan=planned.record.path,
-                                    chunk_id=chunk.id, audio=audio)
-            request_ref = published(context.writer.add_bytes(json_bytes(request_recipe), extension="json",
-                                                            role="http-request-recipe"), "http-request")
+            if context.request_retention == "full":
+                request_ref = published(context.writer.add_bytes(request.body, extension="bin",
+                                                                role="http-request-body"), "http-request")
+            else:
+                from .request_payload import recipe
+                request_recipe = recipe(request.body, request.content_type, plan=planned.record.path,
+                                        chunk_id=chunk.id, audio=audio)
+                request_ref = published(context.writer.add_bytes(json_bytes(request_recipe), extension="json",
+                                                                role="http-request-recipe"), "http-request")
             refs.append(request_ref)
             raw, response_ref, child, sent = None, None, None, False
             retryable = False
@@ -471,7 +475,8 @@ class CloudEngine:
                             "provider_options": (json_object(request.body, "request").get("provider", {}).get("options", {})
                                                  if route.backend == "openrouter" else {}),
                             "estimated_cost_usd": request_estimate, "interval": chunk.to_dict(),
-                            "payload_sha256": str(Sha256.of(request.body)), "request": request_ref.to_dict()}
+                            "payload_sha256": str(Sha256.of(request.body)), "request": request_ref.to_dict(),
+                            "request_retention": context.request_retention}
             rows.append({"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
                 "sample_start": round(chunk.input_start * planned.plan.sample_rate),
                 "sample_end": round(chunk.input_end * planned.plan.sample_rate)})

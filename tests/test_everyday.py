@@ -695,6 +695,25 @@ def test_source_retention_setting_and_flags_are_recorded(command, tmp_path, caps
     assert next(r for r in evidence if r.kind == "preparation").options["retain_source"] is expected
 
 
+def test_request_retention_policy_changes_start_distinct_cloud_jobs(command, capsys):
+    argv, _, _, store, _, calls = command
+    selected = [*argv, "--model", "openai:gpt-transcribe"]
+    assert cli.main(selected) == 0
+    path, _ = transcript(capsys)
+    digest, _ = current(path.parent)
+    assert cli.main([*selected, "--request-retention", "full"]) == 0
+    path, _ = transcript(capsys)
+    full, bundle = current(path.parent)
+    assert full["job_id"] != digest["job_id"]
+    assert len(calls["http"]) == 2
+    assert store.job_status(OpaqueId.parse(full["job_id"])).submission.request["request_retention"] == "full"
+    assert cli.main([*selected, "--request-retention", "full"]) == 0
+    transcript(capsys)
+    assert current(path.parent)[0]["job_id"] == full["job_id"]
+    assert len(calls["http"]) == 2
+    assert verify_bundle(bundle) == ()
+
+
 @pytest.mark.parametrize("legacy", ["none", "retention", "missing-retention"])
 def test_keep_flag_changes_reuse_the_job_without_another_paid_request(command, capsys, monkeypatch, legacy):
     argv, request, policy, store, tools, calls = command

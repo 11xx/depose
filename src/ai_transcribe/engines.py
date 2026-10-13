@@ -77,6 +77,7 @@ class EngineContext:
     cloud_text_legacy: bool = False
     window_languages: dict | None = None
     language_ref: Reference | None = None
+    request_retention: str = "digest"
 
 
 @dataclass(frozen=True)
