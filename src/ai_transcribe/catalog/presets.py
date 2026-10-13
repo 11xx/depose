@@ -8,6 +8,7 @@ from datetime import date
 from pathlib import PurePosixPath
 
 from ..domain import Sha256
+from .features import FeatureSupport, cloud_support
 
 
 PRESET_SNAPSHOT_DATE = "2026-10-10"
@@ -104,6 +105,7 @@ class StructuredTimingQualification:
     observed_on: str
     fixture: str
     fixture_sha256: str
+    provider_options: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self):
         date.fromisoformat(self.observed_on)
@@ -174,6 +176,7 @@ class ModelCandidate:
     timing_qualification_attempt: Mapping[str, object] = field(default_factory=dict)
     auto_requires_language_hint: bool = False
     language_hint_observation: Mapping[str, object] = field(default_factory=dict)
+    features: Mapping[str, FeatureSupport] = field(init=False, repr=False)
 
     def __post_init__(self):
         date.fromisoformat(self.price_observed_on)
@@ -181,6 +184,9 @@ class ModelCandidate:
             date.fromisoformat(self.language_hint_observation["observed_on"])
             if not self.language_hint_observation.get("languages_tested") or not self.language_hint_observation.get("provider"):
                 raise ValueError("a language-hint constraint needs an attributed observation")
+        object.__setattr__(self, "features", cloud_support(self))
+        if any(key != value.feature or value.transport != self.backend for key, value in self.features.items()):
+            raise ValueError("feature descriptors must match the route transport and key")
         if self.structured_timing is not None and (
                 self.backend != "openrouter" or self.structured_timing.requested_model != self.model):
             raise ValueError("structured timing qualification must name its OpenRouter model")
@@ -303,6 +309,7 @@ OPENROUTER_MAI_2 = ModelCandidate(
         reported_model="microsoft/mai-transcribe-2-20260903", reported_provider="Azure",
         observed_on="2026-10-06", fixture="tests/fixtures/cloud/mai-qualification-2026-10-06.json",
         fixture_sha256="46e40a632f98934a47722141b31a89433eb9f03def75267ae171d3af8af80a66",
+        provider_options={"azure": {"diarization": {"enabled": True}}},
     ),
     timing_qualification_attempt={
         "status": "unavailable", "reason": "http-429", "observed_on": "2026-10-05",
@@ -522,6 +529,7 @@ OPENROUTER_SCRIBE_V2 = replace(
         response_format="verbose_json", granularities=("segment", "word"),
         reported_model="elevenlabs/scribe-v2-20260929", reported_provider="ElevenLabs",
         observed_on="2026-10-10", fixture="tests/fixtures/cloud/scribe-v2-qualification-2026-10-10.json",
+        provider_options={"elevenlabs": {"tag_audio_events": False}},
         fixture_sha256="f7b87c463b6f109ed3fec42d09b54b00adfc5c75ed0e1942cfc7d5df6d3a6854",
     ),
 )
@@ -549,6 +557,7 @@ OPENROUTER_SCRIBE_V2_MEDICAL = replace(
         response_format="verbose_json", granularities=("segment", "word"),
         reported_model="elevenlabs/scribe-v2-medical-20260929", reported_provider="ElevenLabs",
         observed_on="2026-10-10", fixture="tests/fixtures/cloud/scribe-v2-medical-qualification-2026-10-10.json",
+        provider_options={"elevenlabs": {"tag_audio_events": False}},
         fixture_sha256="7c2de9c7d08c8b88a9e0cd50a148a03fd9cb39f26a15956bc0bffa421873bc04",
     ),
 )
@@ -795,6 +804,8 @@ def _capability_tags(candidate: ModelCandidate) -> str:
         tags.append("diarize")
     if candidate.auto_requires_language_hint:
         tags.append("auto:language-required")
+    tags.extend(name for name, support in candidate.features.items()
+                if support.status == "qualified" and name not in ("timing",))
     return ",".join(tags) or "plain"
 
 

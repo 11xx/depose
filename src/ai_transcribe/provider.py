@@ -129,6 +129,7 @@ class RouteObservation(Wire):
     shutdown: dict | None = None
     stages: tuple[dict, ...] = ()
     selection_constraints: dict | None = None
+    features: dict | None = None
 
     @property
     def eligible(self) -> bool:
@@ -243,7 +244,8 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
                              "unhinted output may translate the speech",)
         routes.append(RouteObservation(f"{row.backend}:{row.model}", row.backend, row.backend, row.model,
                                        None, None, None, None, None, segment, word, None, "unqualified", evidence, cost, checks,
-                                       warnings, shutdown, selection_constraints=constraint))
+                                       warnings, shutdown, selection_constraints=constraint,
+                                       features={k: v.to_dict() for k, v in row.features.items()}))
     return routes
 
 
@@ -314,7 +316,8 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
                                            candidate.model, profile, first["model_digest"], first["model_repo"],
                                            first["model_revision"], first["runtime_digest"], candidate.segment_timing,
                                            candidate.word_timing, candidate.languages, "unqualified", evidence, cost, checks,
-                                           stages=tuple(stages) if explicit else ()))
+                                           stages=tuple(stages) if explicit else (),
+                                           features={k: v.to_dict() for k, v in candidate.features.items()}))
     return routes
 
 

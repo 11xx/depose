@@ -1,0 +1,172 @@
+"""Transport-specific feature claims and exact retained request qualifications."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import date
+from pathlib import PurePosixPath
+from typing import Literal, Mapping
+
+from ..domain import Sha256, json_bytes
+
+FEATURES = ("speakers", "sound_events", "text_policy", "seed", "word_confidence",
+            "timing", "language", "vocabulary", "prompt")
+MODES = ("require", "prefer", "optional")
+MAPPINGS = ("openrouter-structured/1", "openai-multipart/1", "local-native/1")
+SCRIBE_DOC = "https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/"
+
+
+@dataclass(frozen=True)
+class Documented:
+    transport: str
+    statement: str
+    sources: tuple[str, ...]
+    observed_on: str
+
+    def __post_init__(self):
+        date.fromisoformat(self.observed_on)
+        if self.transport not in ("openrouter", "openai", "local") or not self.statement or not self.sources:
+            raise ValueError("documentation needs a transport, statement and sources")
+
+
+@dataclass(frozen=True)
+class Parameter:
+    kind: Literal["int", "enum", "terms", "text"]
+    minimum: int | None = None
+    maximum: int | None = None
+    values: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.kind not in ("int", "enum", "terms", "text"):
+            raise ValueError("unknown parameter kind")
+        if any(type(v) is not int for v in (self.minimum, self.maximum) if v is not None):
+            raise ValueError("parameter bounds must be integers")
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("parameter bounds are inverted")
+        if self.kind == "enum" and not self.values:
+            raise ValueError("enum parameters need values")
+
+
+@dataclass(frozen=True)
+class Qualified:
+    transport: str
+    requested_model: str
+    requested_provider: str
+    reported_model: str
+    reported_provider: str
+    provider_options: Mapping[str, object]
+    response_format: str
+    granularities: tuple[str, ...]
+    establishes: tuple[str, ...]
+    observed_on: str
+    fixture: str
+    fixture_sha256: str
+
+    def __post_init__(self):
+        date.fromisoformat(self.observed_on)
+        Sha256.parse(self.fixture_sha256)
+        path = PurePosixPath(self.fixture)
+        if (self.transport != "openrouter" or not all((self.requested_model, self.requested_provider,
+                self.reported_model, self.reported_provider, self.establishes, self.response_format))
+                or not self.fixture or path.is_absolute() or ".." in path.parts):
+            raise ValueError("qualification needs an exact transport, supplier identity and retained fixture")
+        json_bytes(dict(self.provider_options))
+
+    def matches(self, *, transport, model, provider, options, response_format, granularities):
+        return (transport == self.transport and model == self.reported_model and provider == self.reported_provider
+                and json_bytes(options) == json_bytes(dict(self.provider_options))
+                and response_format == self.response_format and tuple(granularities) == self.granularities)
+
+
+@dataclass(frozen=True)
+class FeatureSupport:
+    feature: str
+    transport: str
+    status: Literal["qualified", "documented", "unsupported", "unknown"] = "unknown"
+    documented: Documented | None = None
+    qualifications: tuple[Qualified, ...] = ()
+    parameters: Mapping[str, Parameter] = field(default_factory=dict)
+    mapping: str | None = None
+    output_scope: str | None = None
+    affects: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    note: str = ""
+
+    def __post_init__(self):
+        if self.feature not in FEATURES or self.status not in ("qualified", "documented", "unsupported", "unknown"):
+            raise ValueError("unknown feature or support status")
+        if self.transport not in ("openrouter", "openai", "local"):
+            raise ValueError("unknown transport")
+        if self.documented and self.documented.transport != self.transport:
+            raise ValueError("documentation cannot cross transports")
+        if self.status == "documented" and self.documented is None:
+            raise ValueError("documented support needs its source")
+        if self.status == "qualified" and (not self.qualifications or self.mapping not in MAPPINGS):
+            raise ValueError("qualified support needs a registered mapping and fixture")
+        if any(q.transport != self.transport for q in self.qualifications):
+            raise ValueError("qualification cannot cross transports")
+        if self.qualifications and self.status != "qualified":
+            raise ValueError("qualified observations need qualified status")
+
+    def to_dict(self):
+        return {**asdict(self), "available": self.status == "qualified"}
+
+
+def cloud_support(candidate):
+    backend, model = candidate.backend, candidate.model
+    result = {name: FeatureSupport(name, backend) for name in FEATURES}
+    caps = candidate.capabilities
+    for name, supported in (("prompt", caps.prompt), ("vocabulary", caps.keywords),
+                            ("language", caps.language_hints != 0), ("timing", caps.timestamps or caps.diarization)):
+        result[name] = FeatureSupport(name, backend, "documented" if supported else "unsupported",
+            Documented(backend, "Existing catalog request contract", ("ai-transcribe catalog",),
+                       candidate.price_observed_on) if supported else None,
+            note="Legacy capability checks govern requests; this descriptor does not enable a new control.")
+    timing = candidate.structured_timing
+    if timing:
+        q = Qualified(backend, model, timing.requested_provider, timing.reported_model, timing.reported_provider,
+            timing.provider_options, timing.response_format, timing.granularities, ("native-timing",),
+            timing.observed_on, timing.fixture, timing.fixture_sha256)
+        result["timing"] = FeatureSupport("timing", backend, "qualified", qualifications=(q,),
+            mapping="openrouter-structured/1", output_scope="word", affects=("words", "segments"))
+        if model == "microsoft/mai-transcribe-2":
+            result["speakers"] = FeatureSupport("speakers", backend, "qualified", qualifications=(
+                Qualified(**{**asdict(q), "establishes": ("labels-present", "chunk-scope")}),),
+                mapping="openrouter-structured/1", output_scope="chunk", affects=("segments", "words"))
+        elif model.startswith("elevenlabs/"):
+            result["word_confidence"] = FeatureSupport("word_confidence", backend, "qualified", qualifications=(
+                Qualified(**{**asdict(q), "establishes": ("native-confidence-shape",)}),),
+                mapping="openrouter-structured/1", output_scope="word", note="Native uncalibrated field; sidecar extraction is separate.")
+    if model.startswith("elevenlabs/"):
+        for name, params, statement in (
+            ("speakers", {"max_speakers": Parameter("int", 1, 32)}, "diarize and num_speakers are listed for this transport"),
+            ("sound_events", {}, "tag_audio_events is listed; a reliable event discriminator is unqualified"),
+            ("seed", {"value": Parameter("int", 0, 2147483647)}, "seed is a best-effort request control"),
+        ):
+            result[name] = FeatureSupport(name, backend, "documented",
+                Documented(backend, statement, (SCRIBE_DOC,), "2026-10-13"), parameters=params,
+                output_scope="chunk" if name == "speakers" else None,
+                affects=("text", "words", "segments"), note="Combined request shape and tariff need qualification.")
+        result["vocabulary"] = FeatureSupport("vocabulary", backend, "unsupported", note="Direct-only keyterms is not an OpenRouter control.")
+        result["text_policy"] = FeatureSupport("text_policy", backend,
+            note="Medical clean policy is unverified on this transport." if model.endswith("medical") else
+                 "Clean policy requires an effect fixture.",
+            parameters={"value": Parameter("enum", values=("verbatim", "clean"))}, conflicts=("sound_events",))
+        if not model.endswith("medical"):
+            result["text_policy"] = FeatureSupport("text_policy", backend, "documented",
+                Documented(backend, "no_verbatim is listed for this transport", (SCRIBE_DOC,), "2026-10-13"),
+                parameters={"value": Parameter("enum", values=("clean",))},
+                affects=("text", "words", "segments"), conflicts=("sound_events",),
+                note="Effect and combined tariff are unqualified.")
+    return result
+
+
+def local_support(engine):
+    return {name: FeatureSupport(name, "local", note=(
+        "Native engine probability is uncalibrated; confidence extraction requires word ownership."
+        if name == "word_confidence" and engine == "faster-whisper" else "")) for name in FEATURES}
+
+
+def support_matrix():
+    from . import cloud_candidates, LOCAL_CANDIDATES
+    return {**{f"{r.backend}:{r.model}": {k: v.to_dict() for k, v in r.features.items()} for r in cloud_candidates()},
+            **{f"local:{r.engine}:{r.model}": {k: v.to_dict() for k, v in r.features.items()} for r in LOCAL_CANDIDATES}}

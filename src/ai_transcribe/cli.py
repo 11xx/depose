@@ -60,6 +60,9 @@ def _parse_args(argv):
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "features":
+        from .features_cli import main as features_main
+        return features_main(argv[1:])
     if argv and argv[0] == "custody":
         from .custody import main as custody_main
         return custody_main(argv[1:])

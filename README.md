@@ -246,3 +246,14 @@ Without `--language`, verified faster-whisper assets supply language evidence
 per window before Cohere recognition. Cohere ASR uses 35-second inputs; its
 alignment pass follows the aligner's own limit. Missing assets and unsupported
 identified languages have explicit outcomes.
+
+Inspect dated route feature evidence without credentials or inference:
+
+```sh
+ai-transcribe features --model openrouter:elevenlabs/scribe-v2
+ai-transcribe features --json
+```
+
+Qualified descriptors bind exact retained request shapes. Documented options
+remain unavailable until qualified; legacy transcription flags keep their existing
+request contracts. See [feature discovery](docs/evidence-provider.md#feature-discovery).

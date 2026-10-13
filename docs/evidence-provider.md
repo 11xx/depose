@@ -1459,3 +1459,24 @@ Explicit `--model` and `--also` selection permits an unhinted request and retain
 warning in the route plan and everyday route report, printed on stderr. Backend,
 data policy, price, credentials and timing checks still apply. Preset membership
 and ordering are independent catalog choices.
+
+## Feature discovery
+
+`ai-transcribe features --json` reports a closed feature vocabulary per catalog
+route; `--model openrouter:elevenlabs/scribe-v2` selects one route. Discovery reads
+only the catalog and never accesses credentials, models, audio or a provider.
+`provider list --json` includes the same descriptors alongside eligibility.
+
+A `qualified` descriptor binds a retained fixture hash to the exact transport,
+requested and reported model, supplier, options, response format and timestamp
+granularities. `Qualified.matches` requires that whole combination. Availability
+means this native shape was observed; it does not qualify other option combinations,
+price effects, or an extracted sidecar. `documented` and `unknown` are unavailable.
+Legacy prompt, vocabulary, language and diarization flags retain their capability
+checks. Feature modes and independent speaker, event and confidence layers have
+separate request and extraction interfaces.
+
+MAI speaker claims have chunk scope. Scribe confidence has word scope and is
+uncalibrated. Scribe speaker/event/seed controls and base clean policy need retained
+combination qualification; Medical clean policy remains unknown. Source documents
+are specific to each transport, including the [OpenRouter Scribe guide](https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/).

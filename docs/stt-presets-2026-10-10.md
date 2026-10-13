@@ -153,3 +153,9 @@ speaker attribution or event tracks. Direct ElevenLabs entity detection and
 keyterms are absent from OpenRouter's allowlist; unlisted keys are ignored.
 See the [evidence contract](evidence-provider.md) for qualification and
 degradation rules.
+
+The catalog exposes native feature observations through `ai-transcribe features`.
+Qualified timing and confidence refer only to their retained response shapes;
+documented speaker and event options require separate combination qualification.
+MAI speaker labels are scoped to an upload chunk. No descriptor establishes a
+recording-wide speaker identity or comparable confidence across producers.

@@ -1,13 +1,14 @@
 """Local and cloud transcription routes with deterministic catalog identity."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import math
 from typing import Any
 
 from ..domain import Sha256, json_bytes
 from .presets import (CATALOG_CANDIDATES, PRESETS, PRESET_SNAPSHOT_DATE, SPECIAL_CANDIDATES,
                      USE_CASE_CANDIDATES, USE_CASE_ALIASES, ModelCandidate)
+from .features import FeatureSupport, local_support
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,13 @@ class LocalCandidate:
     gpu_memory: tuple[GPUMemoryRequirement, ...] = LARGE_V3_MEMORY
     stages: tuple[LocalStageCandidate, ...] = ()
     auto_select: bool = True
+    features: dict[str, FeatureSupport] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not self.features:
+            object.__setattr__(self, "features", local_support(self.engine))
+        if any(key != value.feature or value.transport != "local" for key, value in self.features.items()):
+            raise ValueError("local feature descriptors must match their key and transport")
 
 
 LOCAL_CANDIDATES = (
