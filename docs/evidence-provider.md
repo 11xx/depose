@@ -1473,8 +1473,8 @@ granularities. `Qualified.matches` requires that whole combination. Availability
 means this native shape was observed; it does not qualify other option combinations,
 price effects, or an extracted sidecar. `documented` and `unknown` are unavailable.
 Legacy prompt, vocabulary, language and diarization flags retain their capability
-checks. Feature modes and independent speaker, event and confidence layers have
-separate request and extraction interfaces.
+checks. Descriptors are read-only native evidence observations. Requests use the legacy
+flags; descriptor discovery does not extract speaker, event or confidence sidecars.
 
 MAI speaker claims have chunk scope. Scribe confidence has word scope and is
 uncalibrated. Scribe speaker/event/seed controls and base clean policy need retained
