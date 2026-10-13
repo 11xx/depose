@@ -126,7 +126,7 @@ def test_regions_shared_across_engines_and_audited_against_ungated_words(tmp_pat
     assert "selected core time is at most the untrusted-frame floor per control" in text
     assert "Selected core s" in text and "ASR input dispatched s" in text
     summary = json.loads(read_bytes(output / "summary.json").decode("utf-8"))
-    assert summary["schema"] == "ai-transcribe-local-benchmark-summary/3"
+    assert summary["schema"] == "ai-transcribe-local-benchmark-summary/4"
     assert len(summary["strata"]) == 6
     assert all(g["whisper_audit"]["available_clips"] == 1 for g in summary["strata"])
     persisted = json.loads(read_bytes(output / "synthetic/run-003/report.json").decode("utf-8"))
@@ -235,7 +235,7 @@ def test_pure_control_reports_selected_core_tail_allowance_and_input_dispatch(tm
     assert metrics["asr_seconds_dispatched"] == pytest.approx(4 * padding + tail)
     assert metrics["control_inserted_characters"] is not None
     persisted = json.loads(read_bytes(output / "synthetic/run-002/report.json").decode("utf-8"))
-    assert persisted["schema"] == "ai-transcribe-local-benchmark/4"
+    assert persisted["schema"] == "ai-transcribe-local-benchmark/5"
     assert persisted["region_metrics"] == metrics
     groups = [g for g in bench.stratum_totals([gate])]
     assert all(g["selected_core_available_clips"] == 1 and

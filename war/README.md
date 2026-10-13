@@ -468,7 +468,7 @@ ineligible for qualification totals.
 ### Measurements and retained output
 
 Each `<recording-id>/run-NNN/` contains
-`report.json` (`ai-transcribe-local-benchmark/4`). Local worker attempts retain
+`report.json` (`ai-transcribe-local-benchmark/5`). Local worker attempts retain
 `request.json` and raw `worker.jsonl`; cloud attempts retain their registered
 jobs under `jobs/` and wire requests/responses in the recording's `media/`
 bundle. The report retains annotations,
@@ -668,7 +668,7 @@ Each report and `summary.md` includes:
   and an ungated large-v3 word audit over those runs. Null/non-word timing cannot
   supply the Whisper audit. Missing or failed auditors remain unavailable.
 
-`summary.json` (`ai-transcribe-local-benchmark-summary/3`) retains language
+`summary.json` (`ai-transcribe-local-benchmark-summary/4`) retains language
 accuracy totals and region metrics per stratum
 (language × each category tag, or `untagged`). The Markdown summary presents
 both recording and stratum rows. Policy options are part of group identity.
@@ -717,3 +717,30 @@ It preserves the original worker status and qualification eligibility;
 diagnostic control passes do not certify failed workers or other gate audits.
 Unavailable evidence stays explicit. The output path must not exist and source
 reports are never overwritten.
+
+Word-boundary annotations accept `reference` provenance per word or inherited from
+the window: `confidence` (`provisional` or `hand-checked`), a `producer` object
+with `engine`, `model`, `revision`, and a `text_source` object with `sha256`,
+`kind`, `divergent: false`. Hand-checked boundaries also need `checked_by`.
+Known divergent subtitle text cannot supply an alignment reference. Legacy labels
+without provenance remain `unverified-reference-difference`.
+
+Timing reports label provisional references as agreement with their producer.
+Matching aligner self-comparisons and comparisons with an unattributed hypothesis
+producer are excluded. Only hand-checked references support boundary-error claims.
+Slicing retains provenance. Mixed quality appears as `mixed-reference-differences`
+with separate comparison groups; it must not be presented as aggregate accuracy.
+
+`retention_inventory.py --root PRIVATE_BENCH --references PROJECT_JOURNAL
+--output PRIVATE_INVENTORY.json` creates an exclusive, read-only inventory of
+recognized bundles, logical manifest identities, sizes and textual reference
+sources. Links are retained and never followed. Cited bundles and bundles with
+unproven ownership or reference closures are kept. The inventory explicitly
+marks its reference scan incomplete and never authorizes deletion.
+
+Pruning requires a closed series, excluded writers, complete qualification,
+config, job, contribution and source-manifest references, and a frozen inventory
+rechecked before deleting proven-unreferenced closures. Corpus, source notes,
+configs, spend ledgers, summaries, audit JSON and qualification originals are
+retained. Kept bundles use the archive API with logical-digest verification;
+no bundle removed by a later pruning operation is described as replayable.

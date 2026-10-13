@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import math
 import re
+
+from local_boundaries import validate_reference
 from pathlib import Path
 
 SCHEMA = "ai-transcribe-benchmark-corpus/1"
@@ -62,6 +64,10 @@ def load_corpus(path: Path, *, repository: Path) -> dict:
             raise ValueError("unsupported recording category tag")
         spans(clip.get("reference_segments", []), origin + duration, start_limit=origin)
         spans(clip.get("word_boundaries", []), origin + duration, start_limit=origin, words=True)
+        for span in clip.get("word_boundaries", []):
+            validate_reference(span.get("reference"))
+            for word in span["words"]:
+                validate_reference(word.get("reference", span.get("reference")))
         if not isinstance(clip["path"], str) or "://" in clip["path"]:
             raise ValueError("recording paths must name local files")
         source = Path(clip["path"]).expanduser()

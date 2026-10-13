@@ -36,7 +36,7 @@ from local_slices import recording_windows, slice_reference
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 PRODUCER = Producer("ai-transcribe.local-benchmark", "1")
-SCHEMA = "ai-transcribe-local-benchmark/4"
+SCHEMA = "ai-transcribe-local-benchmark/5"
 
 
 def write_json(path, value):
@@ -246,7 +246,7 @@ def run_attempt(clip, variant, assets, reference, plan, directory, settings, pre
               "rtf": {"worker": elapsed / reference.duration,
                       "inference": inference / reference.duration if inference is not None else None,
                       "with_media_stages": (elapsed + preparation["wall_seconds"]) / reference.duration},
-              "resources": sampler.report(), "scores": score(clip, words),
+              "resources": sampler.report(), "scores": score(clip, words, timing_producer=variant["engine"]),
               "asr_seconds_dispatched": sum(r["sample_end"] - r["sample_start"] for r in records
                                             if r["record"] == "chunk-start") / reference.sample_rate,
               "passes": [{"kind": "transcribe", "route": variant["route"], "status": status}],
@@ -365,8 +365,9 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
 
 def write_summary(path, reports):
     lines = ["# Local benchmark observations", "", "These measurements do not change catalog defaults.", "",
-             "| Recording | Language | Arm | Policy | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Whole text WER | Whole text CER | Omit | Insert | Loops | Silence | Timing p50/p95 s | Peak VRAM above baseline MiB | Peak RSS MiB |",
-             "|---|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
+             "Timing basis is reported per attempt. Provisional comparisons measure agreement, not accuracy; self-reference is excluded.", "",
+             "| Recording | Language | Arm | Policy | Model | Compute | Repeat | Status | Load s | Decode s | Infer s | Worker RTF | WER | CER | Whole text WER | Whole text CER | Omit | Insert | Loops | Silence | Timing basis | Timing p50/p95 s | Peak VRAM above baseline MiB | Peak RSS MiB |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     def cell(value):
         if value is None:
             return "unavailable"
@@ -390,7 +391,7 @@ def write_summary(path, reports):
                   wall["inference"], report["rtf"]["worker"], (scores["wer"] or {}).get("rate"),
                   (scores["cer"] or {}).get("rate"), (whole.get("wer") or {}).get("rate"),
                   (whole.get("cer") or {}).get("rate"), scores["omissions"], scores["insertions"],
-                  controls["repetition_loops"], controls["silence_hallucinations"],
+                  controls["repetition_loops"], controls["silence_hallucinations"], timing.get("basis", "unverified-reference-difference"),
                   f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}", vram,
                   rss / 1024**2 if rss is not None else None]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
@@ -400,8 +401,8 @@ def write_summary(path, reports):
             lines.append(f"\nSkipped {cell(report['recording']['id'])}/{cell(v['arm'])}/{cell(v['region_policy']['mode'])}: {cell(report['error'])}")
     lines.extend(["", "## Per-language totals", "",
                   "Complete worker attempts with matching identities and attributed gate abstentions contribute.", "",
-                  "| Language | Arm | Policy | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Whole text clips | Whole text WER | Whole text CER | Timing matched/reference | Timing p50/p95 s |",
-                  "|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---|---|"])
+                  "| Language | Arm | Policy | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Whole text clips | Whole text WER | Whole text CER | Timing basis | Timing matched/reference | Timing p50/p95 s |",
+                  "|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---|---|---|"])
     for group in language_totals(reports):
         timing = group["timestamps"]
         values = [group["language"], group["arm"], group["region_policy"].get("mode", "off"), group["model"], group["compute_type"], group["repeat"],
@@ -409,7 +410,7 @@ def write_summary(path, reports):
                   (group["wer"] or {}).get("rate"), (group["cer"] or {}).get("rate"),
                   group["whole_recording_clips"], (group["whole_recording"]["wer"] or {}).get("rate"),
                   (group["whole_recording"]["cer"] or {}).get("rate"),
-                  f"{timing['matched_units']}/{timing['reference_units']}",
+                  group["timing_basis"], f"{timing['matched_units']}/{timing['reference_units']}",
                   f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}"]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
     lines.extend(["", "## Region audits per recording", "",
@@ -464,7 +465,7 @@ def write_summary(path, reports):
                 group["http_failures"], f"{group['failed_arms']}/{group['skipped_arms']}"]
             lines.append("| " + " | ".join(map(cell, values)) + " |")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    path.with_suffix(".json").write_text(json.dumps({"schema": "ai-transcribe-local-benchmark-summary/3",
+    path.with_suffix(".json").write_text(json.dumps({"schema": "ai-transcribe-local-benchmark-summary/4",
         "normalizations": sorted({r["scores"]["normalization"] for r in reports}),
         "languages": language_totals(reports), "strata": stratum_totals(reports), "cloud": clouds},
         ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -550,9 +551,9 @@ def language_totals(reports):
         variant = report["variant"]
         policy = variant.get("region_policy", {})
         key = (report["recording"]["language"], reported_model(report), variant["compute_type"], variant["repeat"], variant.get("arm"),
-               json.dumps(policy, sort_keys=True), report["scores"]["normalization"])
+               json.dumps(policy, sort_keys=True), report["scores"]["normalization"], report["scores"]["timestamps"].get("basis", "unverified-reference-difference"))
         group = groups.setdefault(key, {"language": key[0], "model": key[1], "compute_type": key[2],
-                                        "repeat": key[3], "arm": key[4], "region_policy": policy, "normalization": key[-1],
+                                        "repeat": key[3], "arm": key[4], "region_policy": policy, "normalization": key[-2], "timing_basis": key[-1],
                                         "attempted_clips": 0, "eligible_clips": 0,
                                         "wer": None, "cer": None,
                                         "whole_recording": {"wer": None, "cer": None}, "whole_recording_clips": 0,

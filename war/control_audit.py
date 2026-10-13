@@ -95,7 +95,7 @@ def recompute_controls(run):
     for path in sorted(run.glob("*/run-*/report.json")):
         body = read_bytes(path)
         report = json.loads(body)
-        if report.get("schema") not in ("ai-transcribe-local-benchmark/3", "ai-transcribe-local-benchmark/4"):
+        if report.get("schema") not in ("ai-transcribe-local-benchmark/3", "ai-transcribe-local-benchmark/4", "ai-transcribe-local-benchmark/5"):
             raise ValueError("unsupported retained benchmark report")
         if score(report["recording"], [])["controls"]["inserted_characters"] is not None:
             reports.append((path, body, report))

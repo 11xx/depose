@@ -59,7 +59,7 @@ def clip_annotations(clip, start, end):
     omitted, references, boundaries = [], [], []
     for span in clip.get("word_boundaries", []):
         if span["start"] < end and span["end"] > start:
-            boundaries.append({"start": max(start, span["start"]), "end": min(end, span["end"]),
+            boundaries.append({**span, "start": max(start, span["start"]), "end": min(end, span["end"]),
                 "words": [{**w, "start": max(start, w["start"]), "end": min(end, w["end"])}
                           for w in span["words"] if start <= (w["start"] + w["end"]) / 2 < end]})
     for span in clip.get("reference_segments", []):

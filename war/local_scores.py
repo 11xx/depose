@@ -6,6 +6,7 @@ import unicodedata
 from functools import cache
 
 from local_edit import align, error_counts
+from local_boundaries import comparison_basis
 
 NORMALIZATION = "nfkc-casefold-letter-number-mark-spaces-opencc-1.4.2-t2s/2"
 
@@ -157,24 +158,40 @@ def interval_audit(items, skipped, language, *, word_timing=False):
             "reference_units": total, "contained_units": contained, "overlapping_units": overlapping, "findings": findings}
 
 
-def score(clip, words):
+def score(clip, words, *, timing_producer=None):
     language = clip["language"]
     metrics = text_metrics(text_windows(clip, words), language)
     whole = [(" ".join(span["text"] for span in clip["reference_segments"]),
               " ".join(word["text"] for word in words))] if clip.get("reference_segments") else []
     errors, matched, expected = [], 0, 0
+    comparisons = {}
+    excluded = {}
     for span in clip.get("word_boundaries", []):
         reference, hypothesis = [], []
         for word in span["words"]:
-            reference.extend((token, word) for token in units(word["text"], language))
+            basis = comparison_basis(word, span, timing_producer)
+            count = len(units(word["text"], language))
+            reference.extend((token, word, basis) for token in units(word["text"], language))
+            if basis.endswith("excluded"):
+                excluded[basis] = excluded.get(basis, 0) + count
+                continue
+            comparisons.setdefault(basis, {"reference_units": 0, "matched_units": 0, "boundary_errors_seconds": []})["reference_units"] += count
+            expected += count
         for word in in_span(words, span):
             if word["timing"] == "word":
                 hypothesis.extend((token, word) for token in units(word["text"], language))
-        expected += len(reference)
-        for kind, i, j in align([token for token, _ in reference], [token for token, _ in hypothesis]):
-            if kind == "match":
+        for kind, i, j in align([item[0] for item in reference], [token for token, _ in hypothesis]):
+            if kind == "match" and not reference[i][2].endswith("excluded"):
                 matched += 1
-                errors.extend(abs(reference[i][1][bound] - hypothesis[j][1][bound]) for bound in ("start", "end"))
+                difference = [abs(reference[i][1][bound] - hypothesis[j][1][bound]) for bound in ("start", "end")]
+                errors.extend(difference)
+                group = comparisons[reference[i][2]]
+                group["matched_units"] += 1
+                group["boundary_errors_seconds"].extend(difference)
+    for group in comparisons.values():
+        differences = group["boundary_errors_seconds"]
+        group["p50_seconds"], group["p95_seconds"] = percentile(differences, .5), percentile(differences, .95)
+    basis = next(iter(comparisons)) if len(comparisons) == 1 else "mixed-reference-differences" if comparisons else "none"
     tokens = units(" ".join(word["text"] for word in words), language)
     controls = "silence-control" in clip.get("tags", []) or "music" in clip.get("tags", [])
     empty_control = controls and bool(clip.get("reference_segments")) and all(
@@ -184,7 +201,7 @@ def score(clip, words):
             "primary_metric": "cer" if language == "zh" else "wer",
             "omissions": (metrics["cer" if language == "zh" else "wer"] or {}).get("deletion"),
             "insertions": (metrics["cer" if language == "zh" else "wer"] or {}).get("insertion"),
-            "timestamps": {"matched_units": matched, "reference_units": expected,
+            "timestamps": {"basis": basis, "comparisons": comparisons, "excluded_reference_units": excluded, "matched_units": matched, "reference_units": expected,
                            "unmatched_units": expected - matched, "boundary_errors_seconds": errors,
                            "p50_seconds": percentile(errors, .5), "p95_seconds": percentile(errors, .95)},
             "controls": {"repetition_loops": repetition_loops(tokens) if controls else None,
