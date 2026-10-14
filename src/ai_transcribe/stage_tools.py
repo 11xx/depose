@@ -32,12 +32,21 @@ def run(runner: Runner, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
     try:
         result = runner(argv)
         if result.returncode:
-            raise subprocess.CalledProcessError(result.returncode, argv)
+            raise subprocess.CalledProcessError(result.returncode, argv, stderr=result.stderr)
         if not isinstance(result.stdout, bytes) or not isinstance(result.stderr, bytes):
             raise ValueError("runner must capture bytes")
         return result
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        raise invalid("tools", f"{argv[0]} could not complete the media operation") from exc
+        raise invalid("tools", f"{argv[0]} could not complete the media operation{_reason(exc)}") from exc
+
+
+def _reason(exc: Exception) -> str:
+    stderr = getattr(exc, "stderr", None)
+    if not isinstance(stderr, bytes):
+        return ""
+    lines = [line.strip() for line in stderr.decode("utf-8", errors="replace").splitlines() if line.strip()]
+    errors = [line for line in lines if line.startswith("ERROR:")]
+    return f": {(errors or lines)[-1]}" if lines else ""
 
 
 def identity(runner: Runner, tool: str) -> Producer:
