@@ -177,7 +177,8 @@ identified explicitly. Extra routes share one
 segmentation and base chunk plan; their
 readings appear in per-route files and `transcript.diff.md`. Repeated identical
 requests reuse a job. `--force` creates a separate job and keeps prior evidence
-and exports. [Everyday usage](docs/usage-examples.md) covers selection, credentials,
+and exports. Later runs add per-model files beside the first run's
+`transcript.md`; `--primary` makes a run's transcript the main one. [Everyday usage](docs/usage-examples.md) covers selection, credentials,
 cost refusals and the directory layout.
 
 Retained evidence lives under each source's `runs/run-<id>/evidence/` beneath

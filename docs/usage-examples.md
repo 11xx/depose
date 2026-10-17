@@ -183,8 +183,8 @@ not compared automatically.
 $XDG_DATA_HOME/ai-transcribe/transcripts/<domain>/<uploader> __ <date> __ <title> [<id>]/
   current.json
   exports.json
-  transcript.md                    # primary projection
-  transcript-<model>.md             # per-route projection
+  transcript.md                    # primary projection of the primary run
+  transcript-<model>.md             # per-route projection, one per pass of every run
   transcript.diff.md               # two or more projections
   segments.jsonl
   segments-<model>.jsonl
@@ -204,7 +204,17 @@ $XDG_DATA_HOME/ai-transcribe/transcripts/<domain>/<uploader> __ <date> __ <title
 `XDG_DATA_HOME` defaults to `~/.local/share`; `--output-dir` changes the output
 root. V1 directories remain under `$XDG_DATA_HOME/ai-transcribe/<domain>/` and
 are left untouched. `current.json` names the latest submitted job, while `exports.json` names
-the bundle behind the visible exports. A job that fails before projection can
+the bundle behind each visible export and the primary run.
+
+The first run that renders into a directory becomes its primary run: it owns
+`transcript.md`, `segments.jsonl`, `transcript.diff.md`, `meta.json` and
+`usage.json`. Later runs add their own `transcript-<model>.md` and
+`segments-<model>.jsonl` and leave the primary files and other runs' files in
+place. A per-pass name already owned by another run gets the run ID prefix as
+a suffix, as in `transcript-<model>-<run>.md`. A later run with extra routes
+writes its comparison to `transcript-<model>.diff.md`. `--primary` makes the
+run's primary pass the directory's primary. Every run's evidence and render
+outputs remain under `runs/`. A job that fails before projection can
 leave earlier visible exports in place. Evidence manifests publish last and
 are verified before rendering. The job store lives under
 `$XDG_STATE_HOME/ai-transcribe/jobs/`, with `~/.local/state` as the state default.
@@ -248,7 +258,8 @@ jobs are observed, never automatically resent; `--force` submits a separate job.
 If the output directory names a job absent from the store, the request submits
 a separate job regardless of whether its options match the recorded request.
 Changing request options also creates a separate job. Prior bundles and exports
-are retained. Concurrent identical commands serialize at the output directory.
+are retained, and the primary run keeps `transcript.md` unless `--primary` is given.
+`--render-only` on a directory re-renders every run named in `exports.json`. Concurrent identical commands serialize at the output directory.
 URL identity lookup can contact yt-dlp even when a job is reused.
 
 `--render-only` selects no route, resolves no credential and contacts no provider.

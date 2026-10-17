@@ -36,6 +36,7 @@ from .settings import retry_arguments
 from .region_policy import region_arguments
 
 CURRENT = "current.json"
+EXPORTS = "exports.json"
 
 
 def _request(args, source, info, bundle):
@@ -263,50 +264,31 @@ def _route_report(records):
             "reported_cost_subtotal_usd": float(sum(Decimal(str(c)) for c in reported)) if reported else None}
 
 
-def render(bundle, directory):
-    manifest, records = _records(bundle)
-    inventory = next((r for r in records if r.kind == "transcription-passes"), None)
-    summary = next((r for r in records if r.kind == "transcription-summary"), None)
-    if summary is None:
-        raise invalid("bundle", "Everyday rendering requires a provider transcription summary")
-    if inventory is None:
-        primary = summary.data["projection"]["id"]
-        inference = summary.data["inference"]
-        route = f"{inference['engine']}:{inference['model']}" if inference["engine"] else None
-        passes = [{"projection_id": primary, "route": route, "inference": None,
-                   "status": manifest.status.to_dict()}] if primary else []
-    else:
-        passes = [p for p in inventory.data["passes"] if p["projection_id"]]
-        primary = inventory.options["primary_projection_id"]
-    contribution = next((r for r in reversed(records) if r.kind == "contribution"), None)
-    if contribution:
-        primary = contribution.data["projection"]["id"]
-        summary = next(r for r in records if f"records/{r.id}.json" == contribution.data["summary"]["path"])
-        from .evidence import _projection
-        header, _ = _projection(_artifact_bytes(bundle, manifest, contribution.data["projection"]["path"]))
-        route = header.options.get("route")
-        source_pass = next((p for p in passes if p["route"] == route), None)
-        merged = {"route": route, "projection_id": primary,
-                  "inference": source_pass["inference"] if source_pass else None, "status": manifest.status.to_dict()}
-        passes = [merged, *(p for p in passes if p["route"] != route)]
-    if primary is None:
-        return None
-    export = bundle.parent / "exports" / f"render-{uuid4().hex}"
-    names = _names(passes)
-    outputs = []
-    for p in passes:
-        for format, name in (("md", f"transcript-{names[p['projection_id']]}.md"),
-                             ("segments-jsonl", f"segments-{names[p['projection_id']]}.jsonl")):
-            convert(bundle, projection=p["projection_id"], format=format, output=export / name)
-            outputs.extend((export / name, descriptor_path(export / name)))
-    for format, name in (("md", "transcript.md"), ("segments-jsonl", "segments.jsonl")):
-        convert(bundle, projection=primary, format=format, output=export / name)
-        outputs.extend((export / name, descriptor_path(export / name)))
-    others = tuple(p["projection_id"] for p in passes if p["projection_id"] != primary)
-    if others:
-        output = export / "transcript.diff.md"
-        convert(bundle, projection=primary, comparisons=others, format="diff-md", output=output)
-        outputs.extend((output, descriptor_path(output)))
+def _handle(bundle, directory):
+    return str(bundle.relative_to(directory)) if bundle.is_relative_to(directory) else str(bundle)
+
+
+def _exports(directory):
+    """Read the export index: which bundle owns each visible file, and which pass is primary."""
+    try:
+        root = disk.open_directory(directory)
+        try:
+            prior = json.loads(disk.read_regular(root, EXPORTS))
+        finally:
+            os.close(root)
+    except FileNotFoundError:
+        prior = {}
+    sources = prior.get("sources") or dict.fromkeys(prior.get("files", ()), prior.get("bundle"))
+    for name in sources:
+        if Path(name).name != name or not name.startswith(("transcript", "segments", "meta.", "usage.")):
+            raise invalid(EXPORTS, "Export index must contain derived file basenames")
+    primary = prior.get("primary")
+    if primary is None and "transcript.md" in sources:
+        primary = {"bundle": sources["transcript.md"], "projection_id": None}
+    return {"sources": sources, "primary": primary}
+
+
+def _reports(bundle, manifest, records, summary, passes, primary, export):
     info = summary.data["acquisition"]["info_json"]
     metadata = json.loads(_artifact_bytes(bundle, manifest, info["file"])) if info else summary.data["source"]
     outcome = _cost_outcome(records)
@@ -338,31 +320,81 @@ def render(bundle, directory):
                          "status": p["status"]} for p in passes]}
     for name, value in (("meta.json", metadata), ("usage.json", usage)):
         _replace(export / name, json_bytes(value))
-        outputs.append(export / name)
+    return [export / "meta.json", export / "usage.json"]
+
+
+def render(bundle, directory, *, promote=False):
+    manifest, records = _records(bundle)
+    inventory = next((r for r in records if r.kind == "transcription-passes"), None)
+    summary = next((r for r in records if r.kind == "transcription-summary"), None)
+    if summary is None:
+        raise invalid("bundle", "Everyday rendering requires a provider transcription summary")
+    if inventory is None:
+        primary = summary.data["projection"]["id"]
+        inference = summary.data["inference"]
+        route = f"{inference['engine']}:{inference['model']}" if inference["engine"] else None
+        passes = [{"projection_id": primary, "route": route, "inference": None,
+                   "status": manifest.status.to_dict()}] if primary else []
+    else:
+        passes = [p for p in inventory.data["passes"] if p["projection_id"]]
+        primary = inventory.options["primary_projection_id"]
+    contribution = next((r for r in reversed(records) if r.kind == "contribution"), None)
+    if contribution:
+        primary = contribution.data["projection"]["id"]
+        summary = next(r for r in records if f"records/{r.id}.json" == contribution.data["summary"]["path"])
+        from .evidence import _projection
+        header, _ = _projection(_artifact_bytes(bundle, manifest, contribution.data["projection"]["path"]))
+        route = header.options.get("route")
+        source_pass = next((p for p in passes if p["route"] == route), None)
+        merged = {"route": route, "projection_id": primary,
+                  "inference": source_pass["inference"] if source_pass else None, "status": manifest.status.to_dict()}
+        passes = [merged, *(p for p in passes if p["route"] != route)]
+    if primary is None:
+        return None
     _v1_guard(directory)
-    old_exports = directory / "exports.json"
-    parent = disk.open_directory(directory)
-    try:
-        try:
-            prior = json.loads(disk.read_regular(parent, old_exports.name))
-        except FileNotFoundError:
-            prior = {}
-    finally:
-        os.close(parent)
-    names = {output.name for output in outputs}
-    for name in prior.get("files", ()):
-        if Path(name).name != name or not name.startswith(("transcript", "segments", "meta.", "usage.")):
-            raise invalid("exports.json", "Export index must contain derived file basenames")
+    index = _exports(directory)
+    handle = _handle(bundle, directory)
+    owns_primary = promote or index["primary"] is None or index["primary"]["bundle"] == handle
+    export = bundle.parent / "exports" / f"render-{uuid4().hex}"
+    names = _names(passes)
+    run_suffix = bundle.parent.name.removeprefix("run-")[:8]
+    for identifier, name in names.items():
+        if any(index["sources"].get(f"{stem}-{name}.{extension}", handle) != handle
+               for stem, extension in (("transcript", "md"), ("segments", "jsonl"))):
+            names[identifier] = f"{name}-{run_suffix}"
+    outputs = []
+    for p in passes:
+        for format, name in (("md", f"transcript-{names[p['projection_id']]}.md"),
+                             ("segments-jsonl", f"segments-{names[p['projection_id']]}.jsonl")):
+            convert(bundle, projection=p["projection_id"], format=format, output=export / name)
+            outputs.extend((export / name, descriptor_path(export / name)))
+    if owns_primary:
+        for format, name in (("md", "transcript.md"), ("segments-jsonl", "segments.jsonl")):
+            convert(bundle, projection=primary, format=format, output=export / name)
+            outputs.extend((export / name, descriptor_path(export / name)))
+    others = tuple(p["projection_id"] for p in passes if p["projection_id"] != primary)
+    diff_name = "transcript.diff.md" if owns_primary else f"transcript-{names[primary]}.diff.md"
+    if others:
+        output = export / diff_name
+        convert(bundle, projection=primary, comparisons=others, format="diff-md", output=output)
+        outputs.extend((output, descriptor_path(output)))
+    if owns_primary:
+        outputs.extend(_reports(bundle, manifest, records, summary, passes, primary, export))
+    written = {output.name for output in outputs}
     for output in outputs:
         _replace(directory / output.name, output.read_bytes())
-    for name in set(prior.get("files", ())) - names:
+    stale = {name for name, source in index["sources"].items() if source == handle} - written
+    if owns_primary and not others:
+        stale |= {"transcript.diff.md", "transcript.diff.md.conversion.json"}
+    for name in stale:
         (directory / name).unlink(missing_ok=True)
-    _replace(old_exports, json_bytes({"bundle": str(bundle.relative_to(directory)) if bundle.is_relative_to(directory)
-                                     else str(bundle), "files": sorted(names)}))
-    if not others:
-        for name in ("transcript.diff.md", "transcript.diff.md.conversion.json"):
-            (directory / name).unlink(missing_ok=True)
-    return directory / "transcript.md"
+    sources = {name: source for name, source in index["sources"].items() if name not in stale}
+    sources.update(dict.fromkeys(written, handle))
+    if owns_primary:
+        index["primary"] = {"bundle": handle, "projection_id": primary}
+    _replace(directory / EXPORTS, json_bytes({"bundle": handle, "primary": index["primary"],
+                                              "files": sorted(sources), "sources": sources}))
+    return directory / ("transcript.md" if owns_primary else f"transcript-{names[primary]}.md")
 
 
 def _cost(records, *, reused, bundle=None):
@@ -515,7 +547,7 @@ def _resolve_render_source(source, output_dir, info_json):
                                   "candidates": candidates, "available": available}),)))
 
 
-def render_only(source, *, output_dir, info_json=None):
+def render_only(source, *, output_dir, info_json=None, promote=False):
     if not source:
         raise invalid("source", "--render-only requires a source, output directory or evidence bundle")
     is_url = urlparse(source).scheme in ("http", "https")
@@ -541,7 +573,13 @@ def render_only(source, *, output_dir, info_json=None):
             if entry is None:
                 raise invalid("bundle", "Output directory has no provider job")
             bundle = _bundle_path(directory, entry)
-        path = render(bundle, directory)
+            index = _exports(directory)
+            handles = dict.fromkeys(h for h in index["sources"].values() if h and h != entry["bundle"])
+            for handle in handles:
+                prior = _bundle_path(directory, {"bundle": handle})
+                if (prior / "manifest.json").is_file():
+                    render(prior, directory)
+        path = render(bundle, directory, promote=promote)
     if path is None:
         raise invalid("bundle", "Bundle has no transcript projection to render")
     print(path, flush=True)
@@ -552,7 +590,7 @@ def render_only(source, *, output_dir, info_json=None):
 def run(args, *, store=None, policy=None, runner=None, worker=None, http_transport=None):
     runner, worker = runner or subprocess_runner, worker or launch_worker
     if args.render_only:
-        return render_only(args.source, output_dir=args.output_dir, info_json=args.info_json)
+        return render_only(args.source, output_dir=args.output_dir, info_json=args.info_json, promote=args.primary)
     if not args.source:
         raise invalid("source", "URL or local media is required")
     initial = _request(args, args.source, str(args.info_json) if args.info_json else None, "unused")
@@ -627,7 +665,7 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
         for problem in result.problems:
             print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
         if (bundle / "manifest.json").exists():
-            path = render(bundle, directory)
+            path = render(bundle, directory, promote=args.primary)
             manifest, evidence = _records(bundle)
             from .custody import load_custody_evidence, report_custody_warnings
             custody_warnings = []

@@ -123,6 +123,36 @@ def test_reuse_rerender_and_force_keep_old_jobs_and_exports(command, tmp_path, c
     assert len(calls["worker"]) == 2
 
 
+def test_later_runs_add_exports_without_clobbering_the_primary(command, tmp_path, capsys):
+    """A later run adds its own per-pass files; transcript.md stays the first run's until --primary."""
+    argv, request, policy, store, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    assert cli.main(argv) == 0
+    path, _ = transcript(capsys)
+    directory = path.parent
+    primary, usage = read_bytes(path), read_bytes(directory / "usage.json")
+    local = read_bytes(directory / "transcript-large-v3.md")
+    assert cli.main([*argv, "--model", "openai:gpt-transcribe"]) == 0
+    added, _ = transcript(capsys)
+    assert added == directory / "transcript-gpt-transcribe.md" and b"different" in read_bytes(added)
+    assert read_bytes(path) == primary and read_bytes(directory / "usage.json") == usage
+    assert read_bytes(directory / "transcript-large-v3.md") == local
+    assert cli.main([*argv, "--force"]) == 0
+    repeated, _ = transcript(capsys)
+    _, bundle = current(directory)
+    assert repeated.name == f"transcript-large-v3-{bundle.parent.name[4:12]}.md"
+    assert read_bytes(directory / "transcript-large-v3.md") == local and read_bytes(path) == primary
+    assert cli.main([*argv, "--model", "openai:gpt-transcribe", "--primary"]) == 0
+    assert transcript(capsys)[0] == path and b"different" in read_bytes(path)
+    index = json.loads(read_bytes(directory / "exports.json"))
+    for name in index["files"]:
+        (directory / name).unlink()
+    assert cli.main(["--render-only", str(directory)]) == 0
+    assert transcript(capsys)[0] == path and b"different" in read_bytes(path)
+    assert all((directory / name).exists() for name in index["files"])
+    assert read_bytes(directory / "transcript-large-v3.md") == local
+
+
 def test_cloud_fallback_uses_mock_http_and_reports_job_cost(command, capsys, monkeypatch):
     argv, request, policy, store, tools, calls = command
     requests = []
