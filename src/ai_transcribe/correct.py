@@ -266,7 +266,8 @@ def _publish(request, attempt, writer, records, manifest_ref):
         Status(Processing.SUCCEEDED), tuple(dict.fromkeys((*prior.references, transformation_ref))),
         {**prior.data, "projection_id": str(corrected_id), "units": units}))
     swap = lambda refs: tuple(dict.fromkeys(selection_ref if r == prior_ref else r for r in refs))
-    options = {key: value for key, value in header.options.items() if key != "reference_sets"}
+    # Word observations describe the source projection's words; a correction carries none.
+    options = {key: value for key, value in header.options.items() if key not in ("reference_sets", "word_observations")}
     corrected_header = replace(header, id=corrected_id,
         references=swap((*header.references, projection_ref, transformation_ref)),
         options={**options, "layer_selection": selection_ref.to_dict(), "source_projection": projection_ref.to_dict(),

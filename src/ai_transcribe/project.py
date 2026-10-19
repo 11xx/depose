@@ -14,6 +14,7 @@ from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
                      OpaqueId, Producer, ProviderFailure, Reference, ReviewFlag, Selection, SpeechMap, SpeechRegion, RegionLabel,
                      TimingOrigin, TranscriptHeader, TranscriptWord, Utterance, Wire)
 from .stage_tools import invalid, json_object
+from .word_observations import native_confidence
 
 PRODUCER = Producer("ai-transcribe.projector", "3")
 
@@ -52,6 +53,9 @@ class Projection:
     vocal_intervals: tuple[tuple[float, float], ...] | None = None
     omission_min_source_seconds: float | None = None
     conflict_intervals: tuple[tuple[str, tuple[tuple[float, float], ...]], ...] | None = None
+    # (utterance ID, word index, window, native field, native value) for each word whose
+    # producer timed it and supplied a native confidence; see word_observations.
+    word_confidence: tuple[tuple[str, int, str, str, float], ...] = ()
 
     @property
     def records(self):
@@ -365,7 +369,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             raise invalid("projection", "Executable cores must belong to selected map regions")
     starts, ends = {}, {}
     sample_rate = None
-    utterances, flags, source_units = [], [], {}
+    utterances, flags, source_units, confidence = [], [], {}, []
     by_chunk = {key: [] for key in chunks}
     attribution_cache = {}
     repeated_windows = {r["chunk"]["id"] for r in rows if r["record"] == "repetition-loop"}
@@ -426,7 +430,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         native = row["native"]
         offset = starts[identifier]
         native_words = native.get("words") or []
-        words = []
+        words, observed = [], []
         word_origin = TimingOrigin(native.get("word_timing_origin",
             "aligned" if native.get("timing_origin") == "aligned" else "engine"))
         for word in native_words:
@@ -436,6 +440,9 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             start, end = offset + word["start"], offset + word["end"]
             midpoint = (start + end) / 2
             if chunk.core_start <= midpoint < chunk.core_end:
+                value = native_confidence(word, word_origin)
+                if value:
+                    observed.append((len(words), *value))
                 words.append(TranscriptWord(word["word"], source(start), source(end), word_origin))
         if native_words and not words:
             continue
@@ -470,6 +477,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         utterance = Utterance(OpaqueId.mint(IdKind.RECORD), text, start, end, origin,
                               references, tuple(r.id for r in regions), tuple(words), labels, speaker=native.get("speaker"), label_set=label_set)
         utterances.append(utterance)
+        confidence.extend((str(utterance.id), index, identifier, *value) for index, *value in observed)
         source_units[str(utterance.id)] = {"window": identifier,
             "segment_index": row.get("segment_index", native.get("_source_index")),
             **{key: native[key] for key in ("fragment_indices", "provider_span_input_seconds", "text_timing_basis",
@@ -585,9 +593,11 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                                **({"speaker_scope": "chunk-local"} if any(
                                    u.get("speaker_scope") == "chunk-local" for u in source_units.values()) else {})},
                               schema="ai-transcribe-transcript/2")
+    owned_ids = {str(u.id) for u in utterances}
     return Projection(header, tuple(utterances), tuple(coverage), tuple(flags), completed,
                       tuple(sorted(repeated_windows)), empty_windows,
                       tuple(dict.fromkeys(label for region in label_regions for label in region.labels)),
                       tuple(vocals.spans), omission_minimum,
                       tuple((_conflict_reason(kind, label), tuple(zip(starts, ends)))
-                            for (kind, label), (starts, ends) in sorted(conflicts.items())))
+                            for (kind, label), (starts, ends) in sorted(conflicts.items())),
+                      tuple(item for item in confidence if item[0] in owned_ids))

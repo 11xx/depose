@@ -346,8 +346,10 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
         projection = Projection(replace(header, id=OpaqueId.mint(IdKind.PROJECTION)),
             tuple(r for r in source_rows if r.kind == "utterance"), tuple(r for r in source_rows if r.kind == "coverage"),
             tuple(r for r in source_rows if r.kind == "review-flag"))
+    # Word observations describe the source projection's words; the merged projection carries none.
+    options = {key: value for key, value in projection.header.options.items() if key != "word_observations"}
     projection = replace(projection, header=replace(projection.header,
-        options={**projection.header.options, "source_plan_id": header.options.get("source_plan_id", str(header.plan_id)),
+        options={**options, "source_plan_id": header.options.get("source_plan_id", str(header.plan_id)),
                  "route": header.options.get("route"), "source_projection": projection_ref.to_dict()}))
     projection = select_layers(writer, projection, text_ref=text_ref, timing_ref=timing_ref, language_ref=language_ref,
                                language_basis="supplier-hint" if request["language"] else "identified" if language_ref and language_ref != text_ref else "native",

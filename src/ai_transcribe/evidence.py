@@ -240,11 +240,17 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
     def projection(path):
         if path not in decoded:
             from .attribution import hydrate
+            from .word_observations import verify as verify_observations
             header, rows = _projection(contents[path])
             try:
-                decoded[path] = header, hydrate(header, rows, contents.__getitem__)
+                rows = hydrate(header, rows, contents.__getitem__)
             except (ValueError, KeyError, TypeError) as exc:
                 raise SchemaError("header.region_attribution", str(exc)) from exc
+            try:
+                verify_observations(header, rows, contents.__getitem__)
+            except (ValueError, KeyError, TypeError) as exc:
+                raise SchemaError("header.word_observations", str(exc)) from exc
+            decoded[path] = header, rows
         return decoded[path]
 
     folders = {}
