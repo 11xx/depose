@@ -24,6 +24,21 @@ from test_provider_surface import context, records, summary
 FIXTURES = Path(__file__).parent / "fixtures/cloud"
 
 
+class ConfirmedMai:
+    """Serves one recorded MAI body and confirms each generation as the qualified Azure supplier."""
+
+    def __init__(self, body):
+        self.body, self.calls = body, []
+
+    def __call__(self, payload):
+        self.calls.append(json.loads(payload.body))
+        return HTTPResponse(200, self.body, headers={"x-generation-id": "gen-example"})
+
+    def generation(self, identifier, *, timeout):
+        return HTTPResponse(200, json.dumps({"data": {"id": identifier, "api_type": "stt",
+            "model": "microsoft/mai-transcribe-2-20260903", "provider_name": "Azure"}}).encode())
+
+
 def response(name="alternating-speakers"):
     return json.loads(read_bytes(FIXTURES / f"{name}.json"))
 
@@ -105,12 +120,15 @@ def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
     assert [u["text"] for u in utterances[:2]] == ["欢迎来到声音工坊。", "声音工坊。"]
     assert all(u["timing_origin"] == "chunk-only" and not u["words"] for u in utterances)
     assert all((u["start"], u["end"]) == (0, 20) for u in utterances)
-    assert all((u["speaker"] is not None) == diarize for u in utterances)
+    assert all(u["speaker"] is None for u in utterances) and "speaker_scope" not in rows[0]["options"]
+    speakers = request_record.data.get("speakers")
+    assert speakers["forwarded"] == {"wire": {"azure": {"diarization": {"enabled": True}}},
+                                     "purpose": "speakers" if diarize else "text-assembly", "identity": "unconfirmed"}
+    assert speakers["requested"] == ("require" if diarize else False) and not speakers["exposed"]
+    layer = next(r for r in records(directory) if r.kind == "evidence-layers").data["layers"]["speakers"]
+    assert layer["state"] == ("unavailable" if diarize else "not-requested")
     if diarize:
-        assert rows[0]["options"]["speaker_scope"] == "chunk-local"
-        assert all(u["speaker"].startswith("chunk ") for u in utterances)
-    else:
-        assert "speaker_scope" not in rows[0]["options"]
+        assert layer["reason"] == "unconfirmed-supplier-identity" and result.status.result_kind.value == "partial"
     units = rows[0]["options"]["source_units"]
     assert units[utterances[0]["id"]]["text_timing_basis"] == "chunk-core"
     assert units[utterances[0]["id"]]["provider_span_input_seconds"] == {"start": .2, "end": 6.539}
@@ -122,14 +140,10 @@ def test_automatic_diarization_reports_chunk_local_speakers(context, tmp_path, c
 
     request, policy, store = context
     request = replace(request, backend="openrouter", diarization=True)
-    body = read_bytes(FIXTURES / "alternating-speakers.json")
-    calls = []
-    def transport(payload):
-        calls.append(json.loads(payload.body))
-        return HTTPResponse(200, body)
+    transport = ConfirmedMai(read_bytes(FIXTURES / "alternating-speakers.json"))
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    assert len(calls) == 1 and calls[0]["model"] == OPENROUTER_MAI_2.model
+    assert len(transport.calls) == 1 and transport.calls[0]["model"] == OPENROUTER_MAI_2.model
     directory = Path(request.bundle_dir)
     retained = records(directory)
     report = _route_report(retained)
@@ -163,7 +177,7 @@ def test_identical_provider_ids_in_two_chunks_have_distinct_labels():
 def test_direct_openai_speaker_ids_obey_explicit_chunk_scope(diarize):
     plan, speech_map = fixture()
     rows = []
-    context = SimpleNamespace(diarization=diarize, speakers=diarize)
+    context = SimpleNamespace(speakers="require" if diarize else None)
     for interval in plan.chunks:
         raw = {"segments": [{"text": "Example.", "speaker": "A", "start": .1, "end": .5}]}
         native = OpenAIEngine(None).native(None, raw, interval, {}, context)
@@ -231,14 +245,42 @@ def test_disabled_default_retains_lines_and_records_actual_forwarded_options(con
     assert verify_bundle(directory) == ()
 
 
-def test_requested_speakers_cannot_succeed_when_provider_omits_ids(context):
+@pytest.mark.parametrize("features,partial", [(None, True), ({"speakers": "optional"}, False)])
+def test_missing_requested_speakers_keep_the_text_and_fail_only_their_layer(context, features, partial):
+    # Rejects an attempt failure for an omitted speaker layer, or a partial job when speakers were optional.
+    request, policy, store = context
+    request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, diarization=features is None,
+                      features=features)
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
+                     http_transport=ConfirmedMai(read_bytes(FIXTURES / "alternating-lines.json")))
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert result.status.result_kind.value == ("partial" if partial else "nonempty")
+    directory = Path(request.bundle_dir)
+    rows = [json.loads(line) for line in read_bytes(directory / summary(directory)["projection"]["file"]).splitlines()]
+    assert [r["text"] for r in rows if r["kind"] == "utterance"] == response("alternating-lines")["text"].splitlines()
+    layer = next(r for r in records(directory) if r.kind == "evidence-layers").data["layers"]["speakers"]
+    assert layer == {"state": "failed", "requested": "require" if partial else "optional", "scope": "chunk",
+                     "reason": "provider-omitted-requested-speakers", "chunks": {"omitted": [layer["chunks"]["omitted"][0]]}}
+    assert verify_bundle(directory) == ()
+
+
+def test_confirmed_supplier_exposes_requested_speakers(context):
+    # Rejects requested labels withheld after the generation lookup confirms the qualified supplier.
     request, policy, store = context
     request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, diarization=True)
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
-                     http_transport=lambda r: HTTPResponse(200, read_bytes(FIXTURES / "alternating-lines.json")))
-    assert result.status.processing is Processing.FAILED
-    assert ErrorCode.INVALID_REQUEST in {p.code for p in result.problems}
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+                     http_transport=ConfirmedMai(read_bytes(FIXTURES / "alternating-speakers.json")))
+    assert result.status.processing is Processing.SUCCEEDED and result.status.result_kind.value == "nonempty"
+    directory = Path(request.bundle_dir)
+    rows = [json.loads(line) for line in read_bytes(directory / summary(directory)["projection"]["file"]).splitlines()]
+    utterances = [r for r in rows if r["kind"] == "utterance"]
+    assert utterances and all(u["speaker"].startswith("chunk ") for u in utterances)
+    assert rows[0]["options"]["speaker_scope"] == "chunk-local"
+    enriched = next(r for r in records(directory) if r.kind == "cloud-generation-inference").data["requests"][0]
+    assert enriched["speakers"]["forwarded"]["identity"] == "confirmed" and enriched["speakers"]["exposed"]
+    layer = next(r for r in records(directory) if r.kind == "evidence-layers").data["layers"]["speakers"]
+    assert layer["state"] == "available" and layer["requested"] == "require"
+    assert verify_bundle(directory) == ()
 
 
 def test_chunk_overlap_ownership_uses_regrouped_text_and_preserves_other_speaker():

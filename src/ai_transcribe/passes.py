@@ -266,7 +266,41 @@ def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref
                          for u in projection.utterances))
 
 
-def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=False):
+SPEAKER_REASONS = {"omitted": "provider-omitted-requested-speakers",
+                   "unconfirmed": "unconfirmed-supplier-identity", "unsupported": "route-unsupported"}
+
+
+def speaker_layer(requested, requests, *, text_available):
+    """Speakers layer from each chunk's final successful cloud request; `requested` is a mode or None."""
+    if not requested:
+        return {"state": "not-requested", "requested": False}
+    final = {request["interval"]["id"]: request for request in requests if request.get("status") == "succeeded"}
+    if not final:
+        return {"state": "unavailable", "requested": requested, "scope": "chunk",
+                "reason": "route-unsupported" if text_available else "text-unavailable"}
+    chunks = {kind: [] for kind in ("supplied", "empty", *SPEAKER_REASONS)}
+    for identifier, request in final.items():
+        observed = request.get("speakers") or {}
+        counts = observed.get("observed", {})
+        chunks["unsupported" if not observed.get("forwarded") or not observed.get("requested")
+               else "empty" if not counts.get("labelled_segments") and not counts.get("unlabelled_segments")
+               else "unconfirmed" if not observed.get("exposed")
+               else "omitted" if counts.get("unlabelled_segments")
+               else "supplied"].append(identifier)
+    missing = next((kind for kind in SPEAKER_REASONS if chunks[kind]), None)
+    state = ("available" if chunks["supplied"] and not missing else "successful-empty" if not missing
+             else "partial" if chunks["supplied"] else "failed" if missing == "omitted" else "unavailable")
+    return {"state": state, "requested": requested, "scope": "chunk",
+            "reason": SPEAKER_REASONS[missing] if missing else None,
+            "chunks": {kind: identifiers for kind, identifiers in chunks.items() if identifiers}}
+
+
+def speakers_incomplete(layer):
+    """Whether a required speakers layer leaves the job partial."""
+    return layer["requested"] == "require" and layer["state"] not in ("available", "successful-empty")
+
+
+def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=None):
     suppliers = [Reference.from_dict(p["record"]) for p in passes]
     align_passes = [p for p in passes if p["kind"] == "align"]
     origins = {w.timing_origin for u in projection.utterances for w in u.words} if projection else set()
@@ -305,7 +339,6 @@ def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=Fa
               "language": {"state": language_state, "requested": bool(languages or language_passes)},
               "regions": {"state": region_state, "requested": bool(region_passes),
                           "suppliers": [p["record"] for p in region_passes]},
-              "speakers": {"state": "available" if projection and any(u.speaker for u in projection.utterances)
-                           else "unavailable" if speakers else "not-requested", "requested": speakers}}
+              "speakers": speakers or {"state": "not-requested", "requested": False}}
     return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,
-        {}, Status(Processing.SUCCEEDED), tuple(suppliers), {"schema": "ai-transcribe-evidence-layers/1", "layers": layers}))
+        {}, Status(Processing.SUCCEEDED), tuple(suppliers), {"schema": "ai-transcribe-evidence-layers/2", "layers": layers}))

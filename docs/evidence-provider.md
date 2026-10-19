@@ -567,6 +567,18 @@ forwarded `provider_options` and reported model/provider identities. OpenAI requ
 record `word_assignment` with its rule and any omission reason. Timing degradation
 completes the transcription without activating route fallback.
 
+A request that asked for speakers, or forwarded a speaker option, records
+`speakers`: the `requested` mode (or false), what was `forwarded` (the wire
+fragment, its purpose `speakers` or hidden `text-assembly`, and supplier
+`identity`), what was `observed` (nonempty segments with and without a label), and
+whether labels were `exposed`. Forwarding and observation are separate facts. An
+OpenRouter supplier is `confirmed` only when the route's speakers qualification
+matches the reported model and provider, forwarded options, response format and
+granularities; until then labels stay hidden. A generation lookup inside the job
+re-projects them once confirmed; `reconcile` records metadata and cost only.
+Direct OpenAI diarization has `direct` identity. A response without labels never
+fails its attempt: the speakers layer records the omission instead.
+
 OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
 for native timestamps; an explicit segment request asks for segment timing.
 Diarization-capable routes ask for diarized JSON. Plain routes ask for JSON.

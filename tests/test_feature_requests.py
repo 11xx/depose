@@ -6,7 +6,6 @@ import pytest
 
 from ai_transcribe import catalog, cli
 from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
-from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.feature_requests import arguments
@@ -16,6 +15,7 @@ from ai_transcribe.surface import ProvideRequest, _request
 from test_everyday import command
 from test_media_stages import FakeTools
 from test_provider_list import install_assets, policy
+from test_cloud_turns import ConfirmedMai
 from test_provider_surface import context, records, summary
 
 FIXTURES = Path(__file__).parent / "fixtures/cloud"
@@ -157,9 +157,8 @@ def test_requested_speakers_are_exposed_and_their_absence_keeps_the_text(context
     # Rejects requested speakers left hidden on a capable route, or a missing label failing the transcript.
     request, policy, store = context
     request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, features={"speakers": mode})
-    body = read_bytes(FIXTURES / f"{fixture}.json")
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
-                     http_transport=lambda payload: HTTPResponse(200, body))
+                     http_transport=ConfirmedMai(read_bytes(FIXTURES / f"{fixture}.json")))
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     directory = Path(request.bundle_dir)
     data = summary(directory)
@@ -168,4 +167,5 @@ def test_requested_speakers_are_exposed_and_their_absence_keeps_the_text(context
     assert utterances and all((u["speaker"] is not None) == labelled for u in utterances)
     assert (rows[0]["options"].get("speaker_scope") == "chunk-local") is labelled
     layers = next(r for r in records(directory) if r.kind == "evidence-layers").data["layers"]
-    assert layers["speakers"] == {"state": "available" if labelled else "unavailable", "requested": True}
+    assert layers["speakers"]["state"] == ("available" if labelled else "failed")
+    assert layers["speakers"]["requested"] == mode and result.status.result_kind.value == "nonempty"

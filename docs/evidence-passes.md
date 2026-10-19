@@ -207,9 +207,21 @@ result `none`; no ASR, language or alignment worker runs. The empty projection
 contains attributed exclusion coverage. It does not assert that recognition
 completed with empty text.
 
-The `evidence-layers` record uses `ai-transcribe-evidence-layers/1`. Each layer
-records its requested detail, state, reason and supplier references. States are
-`available`, `not-requested`, `deferred`, `unavailable` and `failed`.
+The `evidence-layers` record uses `ai-transcribe-evidence-layers/2`; bundles
+written with `/1` keep it and still verify. Each layer records its requested
+detail, state, reason and supplier references. States are `available`,
+`not-requested`, `deferred`, `unavailable` and `failed`.
+The speakers layer records the requested mode (`require`, `prefer`, `optional` or
+false), `scope: chunk`, and per-chunk lists from each chunk's final successful
+cloud request: `supplied`, `empty` (no nonempty text), `omitted` (labels missing
+on nonempty text, reason `provider-omitted-requested-speakers`), `unconfirmed`
+(supplier identity not confirmed, `unconfirmed-supplier-identity`) and
+`unsupported` (the route did not apply speakers, `route-unsupported`). It is
+`available` when supplied chunks leave none missing, `successful-empty` when
+every chunk is empty, `partial` when some are supplied and others missing, and
+otherwise `failed` for omissions or `unavailable`. Required speakers that are not
+`available` or `successful-empty` make a successful transcription partial;
+preferred and optional speakers never change completeness.
 `available_detail` records the richest timing actually present independently
 of request state; a native pass can supply finer timing incidentally.
 `not-requested` means an optional layer has no request; `deferred` means its

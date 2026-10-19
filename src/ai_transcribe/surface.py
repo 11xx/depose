@@ -40,7 +40,8 @@ from .region_policy import effective_region_policies, region_overrides, policy_v
 from .regions import RegionSegmenter
 from .region_pass import classify_regions
 from .summary import PRODUCER, write_summary
-from .passes import align, identify_language, pass_record, select_layers, layer_outcomes, partial_windows, controlled_partial, job_outcome
+from .passes import (align, identify_language, pass_record, select_layers, layer_outcomes, partial_windows,
+                     controlled_partial, job_outcome, speaker_layer, speakers_incomplete)
 
 
 @dataclass(frozen=True)
@@ -465,6 +466,14 @@ def _selection(request, query, policy):
     return PlanRequest(query, route=route.id, **region_options)
 
 
+def _speaker_mode(request, selected):
+    """Speaker mode a planned route applies: required diarization, or a mode its decision applies."""
+    if request.diarization:
+        return "require"
+    decision = (selected.features or {}).get("speakers", {})
+    return decision.get("mode") if decision.get("decision") == "apply" else None
+
+
 def _unavailable(code, detail, route=None):
     return Problem.make(ErrorCode(code), detail, arguments={"route": route, "operation": "local status"})
 
@@ -683,9 +692,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                             (*[s.route for s in route_plan.routes], *[s.route for s in route_plan.skipped])
                                             if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
                                         recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
-                                        keywords=request.keywords, timing=request.timing, diarization=request.diarization,
-                                        speakers=request.diarization or (selected.features or {}).get(
-                                            "speakers", {}).get("decision") == "apply",
+                                        keywords=request.keywords, timing=request.timing,
+                                        speakers=_speaker_mode(request, selected),
                                         cloud_text=request.cloud_text, cloud_text_legacy=request.cloud_text_legacy,
                                         request_retention=request.request_retention,
                                         window_languages=window_languages, language_ref=language_pass,
@@ -874,8 +882,14 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 primary = (enriched.planned, segments, updated, updated_ref, inference, primary[5])
         if primary:
             planned, segmentation, projection, projection_ref, inference_ref, status = primary
+            speaker_requests = EvidenceRecord.from_bytes(read_bytes(writer.directory / inference_ref.path)).data.get(
+                "requests", ()) if inference_ref else ()
+            speakers = speaker_layer("require" if request.diarization else (request.features or {}).get(
+                "speakers", {}).get("mode"), speaker_requests, text_available=any(
+                p["kind"] == "transcribe" and p["status"]["processing"] == "succeeded" for p in passes))
             processing, result_kind = job_outcome(passes, nonempty=any(p["status"]["result_kind"] == "nonempty"
-                                                for p in passes if p["kind"] == "transcribe") or bool(projection.utterances))
+                                                for p in passes if p["kind"] == "transcribe") or bool(projection.utterances),
+                                                partial=speakers_incomplete(speakers))
             status = replace(status, processing=processing, result_kind=result_kind)
             passes_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
                 {"primary_projection_id": str(projection.header.id) if projection else None}, status,
@@ -883,7 +897,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))
             references.append(passes_ref)
             references.append(layer_outcomes(writer, projection, timing=request.timing, languages=request.languages, passes=passes,
-                                              speakers=request.diarization or "speakers" in (request.features or {})))
+                                              speakers=speakers))
     except KeyboardInterrupt as exc:
         if not reconciliation_started:
             _reconcile_safely(writer, cloud_budget, lookup_transport, max_seconds=0)

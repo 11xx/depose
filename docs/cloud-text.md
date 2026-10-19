@@ -18,10 +18,12 @@ request by omitting the diarization key, retaining `provider.options.azure: {}`.
 `--mai-diarization` enables it. Native timing is accepted only for the
 qualified request shape, so a request without diarization keeps chunk-only text
 (`unqualified-option-combination`). `--diarize` (or `--speakers`) requires the
-speaker request and exposes labels containing both chunk and speaker IDs;
-`--speakers prefer|optional` sends the same request and exposes the labels without
-failing an attempt that returns none. Without a speaker request, labels are absent
-from projected utterances. Direct OpenAI speaker labels follow the same explicit
+speaker request; `--speakers prefer|optional` sends the same request. Labels
+containing both chunk and speaker IDs are exposed once the generation lookup
+confirms the qualified Azure supplier, and a response without labels keeps its
+text while the speakers layer records the omission. Without a speaker request,
+labels are absent from projected utterances, and the request records the hidden
+`text-assembly` purpose. Direct OpenAI speaker labels follow the same explicit
 chunk-scoping rule.
 Alignment preserves the labels and their scope in supplying unit metadata.
 

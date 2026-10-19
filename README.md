@@ -25,7 +25,9 @@ revisions from ElevenLabs. Qualified responses with
 missing or inconsistent word timing retain valid segment timing with a recorded
 reason; invalid segment timing retains chunk-only text. MAI uses chunk-local
 speakers for [text regrouping](docs/cloud-text.md) and exposes labels only when
-speakers are requested. `--diarize`, or its alias `--speakers`, requires them and
+speakers are requested and the generation lookup confirms the qualified supplier; a
+response without labels keeps its text, and the speakers layer records the
+omission. `--diarize`, or its alias `--speakers`, requires them and
 selects eligible diarization routes under the cost ceiling, in preset order;
 `--speakers prefer` moves speaker routes ahead within each kind and `--speakers
 optional` exposes labels wherever the selected route supplies them. Route reports

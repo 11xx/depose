@@ -16,6 +16,7 @@ from .cloud_retry import TRANSIENT, attempt_limit, billing, edge_retryable, wait
 from .cloud_pacing import PACER
 from .cloud_turns import assemble, policy as text_policy, speaker_label
 from .cloud_text import WordAssignmentError, assign_words, text_key, text_segments
+from .cloud_features import speakers
 from .cloud_timing import normalize, observation, structured_request
 from .auth import AuthError, resolve_api_key
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
@@ -319,8 +320,12 @@ class CloudEngine:
 
     def native(self, candidate, raw, chunk, request_data, context=None):
         native = _native(raw, chunk, request_data)
+        mode = context.speakers if context else None
+        observed = speakers(candidate, raw, request_data, mode=mode, identity={})
+        if observed:
+            request_data["speakers"] = observed
         for item in native:
-            speaker_label(item, item.get("speaker"), chunk, enabled=context.speakers if context else False)
+            speaker_label(item, item.get("speaker"), chunk, enabled=observed["exposed"] if observed else bool(mode))
         return native
 
     def infer(self, route, context, fallback_reason):
@@ -633,13 +638,14 @@ class OpenRouterEngine(CloudEngine):
         identity = ({"model": request_data.get("reported_model"), "provider": request_data.get("reported_provider")}
                     if request_data.get("identity_source") == "generation-lookup" else {})
         native, timing = normalize(candidate, raw, chunk, identity=identity, options=request_data.get("provider_options"))
+        observed = speakers(candidate, raw, request_data, mode=context.speakers if context else None, identity=identity)
         options = text_policy(context.cloud_text if context else None)
         native, assembly = assemble(raw, chunk, native, timing, options,
-                                    diarization=context.speakers if context else False)
+                                    diarization=bool(observed and observed["exposed"]))
         request_data["text_assembly"] = assembly
         request_data["timing"] = timing.to_dict()
-        if context and context.diarization and any(n["text"].strip() and not n.get("speaker") for n in native):
-            raise invalid("response", "Provider response omits requested chunk-local speakers")
+        if observed:
+            request_data["speakers"] = observed
         return native
 
     def request(self, route, audio, extension, context):
@@ -648,7 +654,7 @@ class OpenRouterEngine(CloudEngine):
         if context.languages:
             payload["language"] = context.languages[0]
         payload.update(structured_request(_candidate(route),
-                       mai_diarization=context.speakers or text_policy(context.cloud_text)["mai_diarization"]))
+                       mai_diarization=bool(context.speakers) or text_policy(context.cloud_text)["mai_diarization"]))
         return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))
 
 
