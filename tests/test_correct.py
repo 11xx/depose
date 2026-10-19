@@ -258,3 +258,26 @@ def test_normalized_exports_replay_and_transcript_keeps_the_untransformed_select
     explicit = tmp_path / "explicit" / "transcript.md"
     convert(destination, projection=selected.data["correction"]["projection"]["id"], format="md", output=explicit)
     assert explicit.read_bytes() == (output / "transcript.normalized.md").read_bytes()
+
+
+def test_cli_correct_prints_handles_offline_and_refuses_invalid_rules(context, tmp_path, monkeypatch, capsys):
+    """The command publishes through the provider envelope; render-only adds normalized exports."""
+    from ai_transcribe.cli import main
+    source = transcribe(context, tmp_path)
+    document = tmp_path / "rules.json"
+    document.write_bytes(rules(RULE))
+    invalid = tmp_path / "invalid.json"
+    invalid.write_bytes(rules({**RULE, "match": "two words"}))
+    calls = offline(monkeypatch)
+    assert main(["correct", str(source), "--rules", str(document), "--json"]) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["operation"] == "correct" and envelope["data"]["corrected_projection_id"] and not calls
+    destination = Path(envelope["data"]["bundle_dir"])
+    assert main(["--render-only", str(destination)]) == 0
+    rendered = Path(capsys.readouterr().out.strip()).parent
+    assert "Whisper then" in (rendered / "transcript.normalized.md").read_text()
+    assert "whispr then" in (rendered / "transcript.md").read_text()
+    for path in (invalid, tmp_path / "absent.json"):
+        assert main(["correct", str(source), "--rules", str(path)]) == 2
+        problem = json.loads(capsys.readouterr().out)["problems"][0]
+        assert (problem["code"], problem["field"]) == ("invalid-request", "rules")

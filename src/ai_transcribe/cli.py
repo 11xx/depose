@@ -17,7 +17,7 @@ from .provider_cli import Parser, _interrupt
 
 def _parse_args(argv):
     parser = Parser(prog="ai-transcribe", description="Transcribe a URL or local media into retained evidence and readable exports.",
-        epilog="Commands: provide, enrich, reconcile, evidence cat, evidence verify, jobs status, provider list, convert, local, models.")
+        epilog="Commands: provide, enrich, correct, reconcile, evidence cat, evidence verify, jobs status, provider list, convert, local, models.")
     parser.add_argument("source", nargs="?", help="yt-dlp URL, local media, or local .info.json")
     parser.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto",
                         help="auto follows routing settings; an explicit backend restricts selection")
@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] in ("local", "models"):
         from .local.cli import main as local_main
         return local_main(argv)
-    if argv and argv[0] in ("provide", "provider", "jobs", "enrich"):
+    if argv and argv[0] in ("provide", "provider", "jobs", "enrich", "correct"):
         from .provider_cli import main as provider_main
         return provider_main(argv)
     previous = signal.signal(signal.SIGTERM, _interrupt)

@@ -821,9 +821,10 @@ typed code, field and recovery operation where recovery is possible.
 projection and publishes a contribution with a separately identified corrected
 projection. It uses no provider, credential or network, and it refuses a
 selected window that failed, was truncated or never ran.
+`ai-transcribe correct JOB_ID --rules RULES.json` is the command form.
 [Transcript corrections](transcript-corrections.md) defines the rules, the
-completeness check, the transformation record and the guarantees about timed
-words and confidence.
+completeness check, the transformation record, the normalized exports and the
+guarantees about timed words and confidence.
 
 ## Speech maps
 

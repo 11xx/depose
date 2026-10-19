@@ -199,6 +199,8 @@ $XDG_DATA_HOME/ai-transcribe/transcripts/<domain>/<uploader> __ <date> __ <title
       records/<id>.json
       projections/<id>.jsonl
     exports/render-<id>/            # retained conversion outputs and descriptors
+    corrections/<digest>/           # ai-transcribe correct contributions
+    corrections/rendered/           # --render-only of a correction, with *.normalized.* exports
 ```
 
 `XDG_DATA_HOME` defaults to `~/.local/share`; `--output-dir` changes the output

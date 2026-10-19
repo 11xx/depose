@@ -119,6 +119,13 @@ def main(argv):
     enrichment.add_argument("--bundle-dir")
     enrichment.add_argument("--operation-key")
     enrichment.add_argument("--json", action="store_true")
+    correction = commands.add_parser("correct", help="Publish a literal-rule correction of a complete projection")
+    correction.add_argument("source", help="Job handle or evidence bundle")
+    correction.add_argument("--rules", type=Path, required=True, help="ai-transcribe-correction-rules/1 JSON document")
+    correction.add_argument("--projection", help="Projection ID; defaults to the primary or latest contribution")
+    correction.add_argument("--bundle-dir")
+    correction.add_argument("--operation-key")
+    correction.add_argument("--json", action="store_true")
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
         args = parser.parse_args(argv)
@@ -131,6 +138,10 @@ def main(argv):
             result = enrich(args.source, align=args.align, identify_language=args.identify_language,
                             language=args.language, route=args.route, profile=args.profile,
                             projection=args.projection, bundle_dir=args.bundle_dir, operation_key=args.operation_key, source_path=args.source_path)
+        elif args.command == "correct":
+            from .correct import correct
+            result = correct(args.source, args.rules, projection=args.projection, bundle_dir=args.bundle_dir,
+                             operation_key=args.operation_key)
         elif args.command == "jobs":
             if args.operation == "compact":
                 from .jobs import JobStore

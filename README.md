@@ -214,6 +214,22 @@ results. [Provider documentation](docs/evidence-provider.md) describes evidence,
 receipts, status axes and conversion descriptors. Command options are available
 through `--help`; `--list-presets` prints the cloud catalog and selection order.
 
+## Correct spellings
+
+```bash
+ai-transcribe correct JOB_ID --rules /path/to/rules.json
+ai-transcribe --render-only /path/to/correction
+```
+
+`correct` applies a literal one-token rule document to a complete, verified
+projection without network, credentials or inference. It publishes a separate
+contribution with a corrected projection, and its JSON envelope names the
+contribution directory and the `corrected_projection_id`. A failed, truncated
+or unattempted window refuses the correction. Rendering the contribution adds
+`transcript.normalized.md` and `segments.normalized.jsonl`; `transcript.md`
+keeps the recognized text. See [transcript corrections](docs/transcript-corrections.md)
+for the rule format and guarantees.
+
 ## Cloud word timing
 
 MAI-Transcribe-2 supplies qualified native word timing:

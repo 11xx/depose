@@ -52,6 +52,20 @@ result = correct("/path/to/bundle", "/path/to/rules.json")
 corrected = result.data["corrected_projection_id"]
 ```
 
+```bash
+ai-transcribe correct JOB_ID --rules /path/to/rules.json
+ai-transcribe correct /path/to/bundle --rules /path/to/rules.json \
+  --projection PROJECTION_ID --bundle-dir /path/to/correction
+ai-transcribe --render-only /path/to/correction
+ai-transcribe convert /path/to/correction --projection CORRECTED_PROJECTION_ID \
+  --format vtt --output /path/to/exports/transcript.normalized.vtt
+```
+
+The command prints one `ai-transcribe-provider/1` envelope and uses the
+provider command exit codes: 0 for a published correction and 2 for an invalid
+request, including an incomplete projection or invalid rules. `--operation-key`
+names the submission explicitly.
+
 `ai_transcribe.correct.correct(source, rules, projection=None, bundle_dir=None,
 operation_key=None)` applies one rule document to one verified projection and
 publishes a [contribution](evidence-passes.md#contributions-over-retained-evidence).
@@ -130,7 +144,8 @@ corrected projection with the same rules changes nothing.
 
 Conversion stays a reader: no converter discovers or applies rules, and a
 render replays only what a contribution recorded. Rendering a correction
-bundle with `ai_transcribe.everyday.render` converts its corrected projection
+bundle (`ai-transcribe --render-only BUNDLE`, or `ai_transcribe.everyday.render`)
+converts its corrected projection
 through the ordinary Markdown and segment JSONL converters into
 `transcript.normalized.md` and `segments.normalized.jsonl`, each with an
 ordinary `.conversion.json` descriptor that `verify_conversion` replays byte
