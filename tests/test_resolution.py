@@ -261,6 +261,18 @@ def test_explicit_model_plans_mai_transcribe_1_5(policy):
     assert [entry.route.id for entry in resolved.routes] == ['openrouter:microsoft/mai-transcribe-1.5']
 
 
+def test_verbatim_use_case_ranks_mai_transcribe_2_first(policy):
+    # Rejects MAI-Transcribe 1.5, or a route with no verbatim leaning, leading `--for verbatim`.
+    for preset in catalog.PRESETS:
+        result = resolve_plan(PlanRequest(ProviderQuery(60), preset=preset, backend='openrouter',
+                                          use_case='verbatim'), policy)
+        assert RoutePlan.from_dict(result.data).routes[0].route.id == 'openrouter:microsoft/mai-transcribe-2', preset
+    leanings = {f'{row.backend}:{row.model}': row.use_cases.get('verbatim', 0) for row in catalog.cloud_candidates()}
+    top = max(leanings.values())
+    assert top > 0
+    assert [route for route, leaning in leanings.items() if leaning == top] == ['openrouter:microsoft/mai-transcribe-2']
+
+
 def test_tech_alias_retains_the_canonical_request_and_plan(policy):
     from ai_transcribe.surface import ProvideRequest
 

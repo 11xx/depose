@@ -154,10 +154,11 @@ class ModelCandidate:
     note: str
     capabilities: ModelCapabilities
     media_policy: MediaPolicy
-    # Observed use-case leanings, keyed by USE_CASES. Positive favors the model
-    # for that use case, negative counts against it, absent means unobserved.
-    # Dated quality observations and evidence capabilities justify these
-    # preferences; eligibility still filters every candidate independently.
+    # Use-case leanings, keyed by USE_CASES. Positive favors the model for that
+    # use case, negative counts against it, absent means unobserved. Dated
+    # quality observations, evidence capabilities or a dated routing choice
+    # justify each, as use_case_note states; eligibility still filters every
+    # candidate independently.
     use_cases: Mapping[str, int] = field(default_factory=dict)
     use_case_note: str = ""
     # Comparable price in USD per 1000 audio minutes, for the --list-presets
@@ -299,6 +300,13 @@ OPENROUTER_MAI_2 = ModelCandidate(
     note="Lowest AA-WER, fastest, and cheapest MAI route; ZDR-eligible (Azure).",
     capabilities=ModelCapabilities(language_hints=1, diarization=True),
     media_policy=OPENROUTER_MEDIA_POLICY,
+    use_cases={"verbatim": 2},
+    use_case_note=(
+        "2026-10-19 routing choice, not a verbatim observation of this model: preferred "
+        "over MAI-Transcribe 1.5 as cheaper (~$1.67 promotional vs $6/1000 min), faster "
+        "(~374x vs ~195x) and lower in AA-WER (2.04% vs 2.38%), catalog figures observed "
+        "2026-10-05."
+    ),
     zdr=True,
     usd_per_1000min=5 / 3,
     price_observed_on="2026-10-05",
@@ -335,7 +343,7 @@ OPENROUTER_MAI = ModelCandidate(
     ),
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
-    use_cases={"technical": -1, "verbatim": 2},
+    use_cases={"technical": -1},
     use_case_note=(
         "2026-08-07, one tech interview against GPT Transcribe: kept hesitations and "
         "parsed a sentence boundary the other route mis-split, but homophoned product "
@@ -776,7 +784,7 @@ def _wrap(text: str, width: int) -> list[str]:
 
 
 def _use_case_tags(candidate: ModelCandidate) -> str:
-    """Render observed use-case leanings, strongest first, counted-against ones as -tag."""
+    """Render use-case leanings, strongest first, counted-against ones as -tag."""
     ranked = sorted(
         (use_case for use_case in USE_CASES if candidate.use_cases.get(use_case, 0) > 0),
         key=lambda use_case: candidate.use_cases[use_case],

@@ -62,11 +62,13 @@ Full local route IDs such as `local:faster-whisper:cpu:large-v3` select a profil
 Unknown cloud models are refused because their capabilities and prices are not
 verified. `--sort speed` reorders cloud candidates by catalog speed observations;
 `AI_TRANSCRIBE_SORT` supplies its default. `--for technical|verbatim|readable`
-reorders them by dated material-fitness observations; `tech` aliases `technical`
-and is stored as that canonical value. `--for evidence` admits and favors Scribe
-v2 for attributed transcription evidence. `--for medical` admits and favors
-Scribe v2 Medical for clinical terminology. These specialist pools supplement
-the selected preset, including `cheap` or `fast`, only for that explicit use case.
+reorders them by dated use-case leanings, each resting on a material-fitness
+observation or a routing choice that `--list-presets` names under SUITS; `tech`
+aliases `technical` and is stored as that canonical value. `--for evidence`
+admits and favors Scribe v2 for attributed transcription evidence. `--for
+medical` admits and favors Scribe v2 Medical for clinical terminology. These
+specialist pools supplement the selected preset, including `cheap` or `fast`,
+only for that explicit use case.
 Ordinary preset membership is independent of these pools.
 
 Every candidate still passes backend, credentials, capability, data-policy and
