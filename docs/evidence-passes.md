@@ -309,7 +309,11 @@ as logical bytes, has a distinct bundle ID, and adds a record of kind
 - `passes`: contributed pass references and outcomes;
 - `projection`: merged projection reference and ID;
 - `summary`: an `enrichment-summary` record using the consumer summary data
-  schema and explicit supplier options.
+  schema and explicit supplier options;
+- `correction`, on a [transcript correction](transcript-corrections.md) only:
+  the transformation record and the corrected projection artifact and ID.
+  Its `projection` is the untransformed selected projection, `passes` is
+  empty and `summary` is the source summary.
 
 Inherited summaries describe their original projections. The contribution
 record selects its merged projection and enrichment summary. Consumers verify

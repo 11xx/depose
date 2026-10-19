@@ -328,7 +328,7 @@ def job_result(job_id, *, store: JobStore | None = None):
     custody_warnings = []
     attachments = load_custody_evidence(directory, manifest, store.custody_locations(manifest.job_id), warnings=custody_warnings)
     contribution = None
-    if submission.get("operation") == "enrich":
+    if submission.get("operation") in ("enrich", "correct"):
         candidates = [EvidenceRecord.from_bytes(read_bytes(directory / a.path)) for a in manifest.records if a.role == "contribution"]
         contribution = next((r for r in candidates if r.data["operation_job_id"] == str(envelope.job_id)), None)
         if (contribution is None or contribution.data["source"]["manifest_sha256"] != submission["source_manifest_sha256"]
@@ -344,7 +344,7 @@ def job_result(job_id, *, store: JobStore | None = None):
                    if a.role == "transcription-passes"]
     selected = {p["projection"]["path"] for p in inventories[-1].data["passes"] if p.get("projection")} if inventories else None
     for artifact in manifest.projections:
-        if selected is not None and submission.get("operation") != "enrich" and artifact.path not in selected:
+        if selected is not None and submission.get("operation") not in ("enrich", "correct") and artifact.path not in selected:
             continue
         _, rows = _projection(read_bytes(directory / artifact.path))
         for row in rows:
@@ -364,7 +364,9 @@ def job_result(job_id, *, store: JobStore | None = None):
                          "custody_evidence": [location.to_dict() for location, _, _ in attachments],
                          "source_custody": attachments[-1][2].data if attachments else next((EvidenceRecord.from_bytes(read_bytes(directory / a.path)).data
                              for a in reversed(manifest.records) if a.role == "source-custody"), None),
-                         **({"projection_id": contribution.data["projection"]["id"]} if contribution else {})})
+                         **({"projection_id": contribution.data["projection"]["id"]} if contribution else {}),
+                         **({"corrected_projection_id": contribution.data["correction"]["projection"]["id"]}
+                            if contribution and "correction" in contribution.data else {})})
 
 
 def run(job_id, *, store: JobStore | None = None, authority=None, policy: ProviderPolicy | None = None,
@@ -383,6 +385,9 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
         from .enrich import run_enrichment
         return run_enrichment(identifier, snapshot, store=store, policy=policy, runner=runner,
                               worker=worker, authority=authority)
+    if snapshot.submission.request.get("operation") == "correct":
+        from .correct import run_correction
+        return run_correction(identifier, snapshot, store=store, authority=authority)
     request = _request({**snapshot.submission.request, "cloud_retry_frozen": True, "cloud_text_frozen": True})
     policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline,
                                       prefer=request.prefer, fallback=request.fallback,

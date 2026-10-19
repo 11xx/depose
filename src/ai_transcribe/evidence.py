@@ -459,6 +459,14 @@ def _check_contribution(root, record, entries, problems):
         summary = Reference.from_dict(data["summary"])
         if merged not in record.references or summary not in record.references:
             raise ValueError("Contribution outputs must be closure references")
+        if "correction" in data:
+            transformation = Reference.from_dict(data["correction"]["transformation"])
+            corrected = data["correction"]["projection"]
+            artifact = entries.get(corrected["path"], (None,))[0]
+            if (transformation not in record.references or Reference(corrected["path"]) not in record.references
+                    or artifact is None or corrected["path"] != f"projections/{corrected['id']}.jsonl"
+                    or Artifact.from_dict({k: corrected[k] for k in ("path", "sha256", "bytes", "role")}) != artifact):
+                raise ValueError("Corrected projection must be a bound closure reference")
         OpaqueId.parse(data["operation_job_id"])
         Sha256.parse(data["request_sha256"])
     except (KeyError, ValueError, TypeError, OSError) as exc:

@@ -814,6 +814,17 @@ means a published conversion, 2 an invalid request, and 1 a closure, storage or
 publication failure. Library failures expose a `ProviderFailure.problem` with a
 typed code, field and recovery operation where recovery is possible.
 
+## Transcript corrections
+
+`ai_transcribe.correct.correct(source, rules)` applies an explicit
+`ai-transcribe-correction-rules/1` document to one complete, verified
+projection and publishes a contribution with a separately identified corrected
+projection. It uses no provider, credential or network, and it refuses a
+selected window that failed, was truncated or never ran.
+[Transcript corrections](transcript-corrections.md) defines the rules, the
+completeness check, the transformation record and the guarantees about timed
+words and confidence.
+
 ## Speech maps
 
 `SpeechMap` covers its full duration with adjacent, non-overlapping regions.
