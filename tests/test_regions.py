@@ -1,6 +1,8 @@
 from dataclasses import replace
 from math import gcd
+from pathlib import Path
 import struct
+import sys
 
 import pytest
 
@@ -14,6 +16,8 @@ from ai_transcribe.region_policy import RegionPolicy, effective_region_policies
 from ai_transcribe.regions import RegionSegmenter
 from ai_transcribe.segment import FixedSegmenter, bound_plan, plan_chunks, segment_audio
 from test_media_stages import FakeTools
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "war"))
 
 DETECTOR = Producer("example-detector", "1")
 
