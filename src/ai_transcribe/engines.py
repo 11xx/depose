@@ -1,6 +1,7 @@
 """Engine inputs and native output shared by local and cloud execution."""
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, field
 from decimal import Decimal
 import time
@@ -14,6 +15,20 @@ from .prepare import PreparedAudio
 from .provider import ProviderPolicy, RouteObservation
 from .segment import PlannedAudio
 from .stage_tools import Runner
+
+
+def quiet(phase: str, **detail) -> None:
+    """Progress callback that reports nothing."""
+
+
+def reporting(progress: Callable[..., None] | None) -> Callable[..., None]:
+    """Wrap a progress callback so its failures never reach the pipeline."""
+    if progress is None:
+        return quiet
+    def report(phase: str, **detail) -> None:
+        with suppress(Exception):
+            progress(phase, **detail)
+    return report
 
 
 @dataclass
@@ -78,6 +93,7 @@ class EngineContext:
     window_languages: dict | None = None
     language_ref: Reference | None = None
     request_retention: str = "digest"
+    progress: Callable[..., None] = quiet
 
 
 @dataclass(frozen=True)

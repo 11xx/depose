@@ -334,6 +334,7 @@ class CloudEngine:
         status, unavailable, problems = Processing.SUCCEEDED, None, []
         started_at = time.time()
         for index, (chunk, adaptation) in enumerate(zip(planned.plan.chunks, adaptations)):
+            context.progress("chunk", route=route.id, chunk=index + 1, chunks=len(planned.plan.chunks))
             snapshot = catalog.catalog_snapshot()
             candidate = _candidate(route)
             rate = float(Decimal(str(candidate.usd_per_1000min)) / 1000) if candidate.usd_per_1000min is not None else None
