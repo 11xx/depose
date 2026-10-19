@@ -552,6 +552,11 @@ def subprocess_assets(tmp_path, pause, *, fail=False, load_fail=False):
     return env, source, info
 
 
+def default_sigint():
+    """Reset SIGINT in the child: a background-launched suite passes it down ignored, and Python keeps that."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 @pytest.mark.parametrize("interrupt,fail,load_fail,expected", [(None, False, False, 0), (None, True, False, 3),
     (None, False, True, 4), (signal.SIGINT, False, False, 130), (signal.SIGTERM, False, False, 130)])
 def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, interrupt, fail, load_fail, expected):
@@ -559,7 +564,8 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, i
     directory = tmp_path / "bundle"
     command = [sys.executable, "-m", "ai_transcribe", "provide", str(source), "--bundle-dir", str(directory),
                "--engine", "faster-whisper", "--model", "large-v3", "--info-json", str(info), "--offline", "--json"]
-    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               preexec_fn=default_sigint)
     try:
         if interrupt:
             deadline = time.monotonic() + command_timeout
