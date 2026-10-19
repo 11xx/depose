@@ -1560,11 +1560,23 @@ A `qualified` descriptor binds a retained fixture hash to the exact transport,
 requested and reported model, supplier, options, response format and timestamp
 granularities. `Qualified.matches` requires that whole combination. Availability
 means this native shape was observed; it does not qualify other option combinations,
-price effects, or an extracted sidecar. `documented` and `unknown` are unavailable.
-Legacy prompt, vocabulary, language and diarization flags retain their capability
-checks, and requested speakers follow the diarization capability. Other requested
-features need a qualified descriptor and an implemented application. Descriptor
-discovery does not extract speaker, event or confidence sidecars.
+price effects, or an extracted sidecar.
+
+A `contract` descriptor reports what an existing request field already applies on
+the route: prompt, vocabulary (keywords), language hints and speakers
+(diarization) follow the route's request capabilities, and timing lists its native
+`segment` and `word` details. Local engines accept one language hint and no
+prompt, vocabulary or speakers. Aligned word timing is a separate pass, not route
+timing. A contract descriptor cites no document or fixture, and is available
+exactly where the provider listing admits its legacy field.
+`qualified` and `contract` are available; `documented`, `unsupported` and
+`unknown` are not. A `documented` descriptor cites the public document read and the
+reading date.
+
+The legacy flags keep their capability checks, and requested speakers follow the
+diarization capability. Other requested features need a qualified descriptor and
+an implemented application. Descriptor discovery does not extract speaker, event
+or confidence sidecars.
 
 MAI speaker claims have chunk scope. Scribe confidence has word scope and is
 uncalibrated. Scribe speaker/event/seed controls and base clean policy need retained

@@ -27,5 +27,5 @@ def main(argv=None):
             for name, value in features.items():
                 print(f"  {name:16} {value['status']:12} {value['output_scope'] or ''}")
         print("Qualified describes only the retained request shape; documented options are unavailable.")
-        print("Requests use legacy flags; descriptor discovery does not extract sidecars.")
+        print("Contract features follow the request contract of the existing flags.")
     return 0

@@ -308,6 +308,7 @@ ai-transcribe features --model openrouter:elevenlabs/scribe-v2
 ai-transcribe features --json
 ```
 
-Qualified descriptors bind exact retained request shapes. Documented options
-remain unavailable until qualified; legacy transcription flags keep their existing
-request contracts. See [feature discovery](docs/evidence-provider.md#feature-discovery).
+Qualified descriptors bind exact retained request shapes. Contract descriptors
+report what the existing transcription flags already apply on a route. Documented
+options remain unavailable until qualified. See
+[feature discovery](docs/evidence-provider.md#feature-discovery).

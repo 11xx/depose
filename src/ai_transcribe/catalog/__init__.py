@@ -69,7 +69,7 @@ class LocalCandidate:
 
     def __post_init__(self):
         if not self.features:
-            object.__setattr__(self, "features", local_support(self.engine))
+            object.__setattr__(self, "features", local_support(self))
         if any(key != value.feature or value.transport != "local" for key, value in self.features.items()):
             raise ValueError("local feature descriptors must match their key and transport")
 

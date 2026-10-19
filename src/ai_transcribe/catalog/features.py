@@ -26,6 +26,8 @@ class Documented:
         date.fromisoformat(self.observed_on)
         if self.transport not in ("openrouter", "openai", "local") or not self.statement or not self.sources:
             raise ValueError("documentation needs a transport, statement and sources")
+        if not all(source.startswith("https://") for source in self.sources):
+            raise ValueError("documentation cites the documents read")
 
 
 @dataclass(frozen=True)
@@ -77,11 +79,18 @@ class Qualified:
                 and response_format == self.response_format and tuple(granularities) == self.granularities)
 
 
+# `contract` support is declared by ai-transcribe's own request contract with the route
+# (ModelCapabilities and native timing for cloud routes, the engine contract for local
+# ones) and applied by existing request fields; it rests on no document or fixture.
+STATUSES = ("qualified", "contract", "documented", "unsupported", "unknown")
+AVAILABLE = ("qualified", "contract")
+
+
 @dataclass(frozen=True)
 class FeatureSupport:
     feature: str
     transport: str
-    status: Literal["qualified", "documented", "unsupported", "unknown"] = "unknown"
+    status: Literal["qualified", "contract", "documented", "unsupported", "unknown"] = "unknown"
     documented: Documented | None = None
     qualifications: tuple[Qualified, ...] = ()
     parameters: Mapping[str, Parameter] = field(default_factory=dict)
@@ -92,7 +101,7 @@ class FeatureSupport:
     note: str = ""
 
     def __post_init__(self):
-        if self.feature not in FEATURES or self.status not in ("qualified", "documented", "unsupported", "unknown"):
+        if self.feature not in FEATURES or self.status not in STATUSES:
             raise ValueError("unknown feature or support status")
         if self.transport not in ("openrouter", "openai", "local"):
             raise ValueError("unknown transport")
@@ -106,9 +115,21 @@ class FeatureSupport:
             raise ValueError("qualification cannot cross transports")
         if self.qualifications and self.status != "qualified":
             raise ValueError("qualified observations need qualified status")
+        if self.status == "contract" and self.documented:
+            raise ValueError("contract support rests on the request contract, not a document")
 
     def to_dict(self):
-        return {**asdict(self), "available": self.status == "qualified"}
+        return {**asdict(self), "available": self.status in AVAILABLE}
+
+
+def _contract(name, transport, supported, **fields):
+    return FeatureSupport(name, transport, "contract" if supported else "unsupported", **fields)
+
+
+def _timing(transport, details):
+    """Timing with its native details; the finest is its output scope."""
+    return _contract("timing", transport, details, output_scope=details[-1] if details else None,
+                     parameters={"detail": Parameter("enum", values=details)} if details else {})
 
 
 def cloud_support(candidate):
@@ -116,17 +137,19 @@ def cloud_support(candidate):
     result = {name: FeatureSupport(name, backend) for name in FEATURES}
     caps = candidate.capabilities
     for name, supported in (("prompt", caps.prompt), ("vocabulary", caps.keywords),
-                            ("language", caps.language_hints != 0), ("timing", caps.timestamps or caps.diarization)):
-        result[name] = FeatureSupport(name, backend, "documented" if supported else "unsupported",
-            Documented(backend, "Existing catalog request contract", ("ai-transcribe catalog",),
-                       candidate.price_observed_on) if supported else None,
-            note="Legacy capability checks govern requests; this descriptor does not enable a new control.")
+                            ("language", caps.language_hints != 0)):
+        result[name] = _contract(name, backend, supported)
+    if caps.diarization:
+        result["speakers"] = _contract("speakers", backend, True, output_scope="chunk")
+    details = tuple(detail for detail in ("segment", "word") if candidate.supports_timing(detail))
+    result["timing"] = _timing(backend, details)
     timing = candidate.structured_timing
     if timing:
         q = Qualified(backend, model, timing.requested_provider, timing.reported_model, timing.reported_provider,
             timing.provider_options, timing.response_format, timing.granularities, ("native-timing",),
             timing.observed_on, timing.fixture, timing.fixture_sha256)
         result["timing"] = FeatureSupport("timing", backend, "qualified", qualifications=(q,),
+            parameters={"detail": Parameter("enum", values=timing.granularities)},
             mapping="openrouter-structured/1", output_scope="word", affects=("words", "segments"))
         if model == "microsoft/mai-transcribe-2":
             result["speakers"] = FeatureSupport("speakers", backend, "qualified", qualifications=(
@@ -160,10 +183,18 @@ def cloud_support(candidate):
     return result
 
 
-def local_support(engine):
-    return {name: FeatureSupport(name, "local", note=(
-        "Native engine probability is uncalibrated; confidence extraction requires word ownership."
-        if name == "word_confidence" and engine == "faster-whisper" else "")) for name in FEATURES}
+def local_support(candidate):
+    """Local engines take one language and neither prompt, vocabulary nor speakers; timing is native or absent."""
+    result = {name: FeatureSupport(name, "local") for name in FEATURES}
+    details = tuple(detail for detail in ("segment", "word") if getattr(candidate, detail + "_timing") == "native")
+    result["timing"] = _timing("local", details)
+    result["language"] = _contract("language", "local", True)
+    for name in ("prompt", "vocabulary", "speakers"):
+        result[name] = _contract(name, "local", False)
+    if candidate.engine == "faster-whisper":
+        result["word_confidence"] = FeatureSupport("word_confidence", "local",
+            note="Native engine probability is uncalibrated; confidence extraction requires word ownership.")
+    return result
 
 
 def support_matrix():
