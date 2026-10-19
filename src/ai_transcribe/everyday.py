@@ -313,7 +313,7 @@ def _reports(bundle, manifest, records, summary, passes, primary, export):
                       and f"records/{r.id}.json" == primary_pass["inference"]["path"]), None)
     report = _route_report(records)
     suppliers = report["route_suppliers"]
-    if not suppliers and inference:
+    if not suppliers and inference and primary_pass["route"]:
         suppliers = inference.data.get("route_suppliers") or route_suppliers(inference.data.get("requests", ()),
             primary_pass.get("chunk_routes", {}).values() or (primary_pass["route"],))
     backends = list(dict.fromkeys(s["backend"] for s in suppliers))

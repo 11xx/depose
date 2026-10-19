@@ -78,6 +78,16 @@ def test_everyday_local_cli_writes_verified_familiar_exports(command, tmp_path, 
     assert not (path.parent / "transcript.bundle.json").exists()
 
 
+def test_local_worker_that_exits_without_output_reports_its_typed_problem(context, tmp_path, monkeypatch, capsys):
+    # Rejects a render that derives suppliers from the failed pass's missing route and ends in a traceback.
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(
+        args, store=store, policy=policy, runner=FakeTools(duration=1), worker=lambda *args, **options: 1))
+    assert cli.main([request.source, "--output-dir", str(tmp_path / "output"), "--backend", "local"]) == 4
+    assert "ai-transcribe: worker-start-failed: Local worker produced no start evidence" in capsys.readouterr().err
+
+
 def test_everyday_also_renders_recorded_diff_and_shared_lineage(command, tmp_path, capsys):
     argv, request, policy, store, tools, calls = command
     tools.duration = 121
