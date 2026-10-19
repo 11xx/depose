@@ -195,8 +195,7 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
     )
     if not ordered and not policy.fallback and request.route is None:
         refusal = first_refusal(plan)
-        if refusal:
-            problems = (with_routing_recovery(refusal[1], policy.prefer),)
+        problems = (with_routing_recovery(refusal[1] if refusal else problems[0], policy.prefer),)
     return ProviderEnvelope(
         "plan resolve", status=Status(Processing.SUCCEEDED if ordered else Processing.UNAVAILABLE,
                                       ResultKind.NONEMPTY if ordered else ResultKind.NONE,

@@ -122,6 +122,17 @@ def test_diarization_does_not_bypass_policy_restrictions(policy, restrictions):
     assert not resolved.routes
 
 
+def test_required_speakers_with_local_preference_and_no_fallback_offers_both_recoveries(policy, tmp_path):
+    # Rejects a route-exhausted refusal that leaves the caller no fallback or cloud submission.
+    install_assets(policy, tmp_path)
+    response = resolve_plan(PlanRequest(ProviderQuery(600, diarization=True), prefer="local", fallback=False), policy)
+    assert not RoutePlan.from_dict(response.data).routes
+    [problem] = response.problems
+    assert problem.code is ErrorCode.ROUTE_EXHAUSTED
+    changes = [recovery.arguments["request_changes"] for recovery in problem.recovery if recovery.operation == "submit"]
+    assert [(change["fallback"], change.get("prefer")) for change in changes] == [(True, None), (False, "cloud")]
+
+
 def test_diarization_keeps_explicit_model_and_backend_exclusive(policy):
     _, explicit = plan(policy, query=ProviderQuery(600, diarization=True),
                        route="openrouter:microsoft/mai-transcribe-2")
