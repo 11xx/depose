@@ -1389,8 +1389,9 @@ engine import.
 
 GPU admission runs separately before each stage. Cohere BF16 uses a measured
 batch-one peak of 4919 MiB above the resident baseline on an RTX 3080 for
-windows of at most 35 seconds. Qwen BF16 retains an estimated batch-one peak
-of 3072 MiB at 35 seconds.
+windows of at most 35 seconds. Qwen BF16 uses a measured batch-one bound of
+2560 MiB for windows of at most 35 seconds, rounded up from a sampled peak of
+2394 MiB; requirements for longer windows are estimates.
 Qwen's variable allowance scales with the longest padded window as documented in
 [local alignment admission](local-runtime.md#qwen-forced-alignment); the configured
 margin is added once. Admission is a point-in-time check, not a reservation. The routes

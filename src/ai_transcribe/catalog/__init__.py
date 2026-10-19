@@ -35,9 +35,13 @@ UNKNOWN_MEMORY = (
 COHERE_MEMORY = (GPUMemoryRequirement("bfloat16", 4919, "measured",
     "Sampled peak above resident baseline on RTX 3080; batch one, BF16, at most 35 seconds of PCM"),)
 ALIGNER_REFERENCE_SECONDS = 35.0
-ALIGNER_FIXED_MEMORY_MB = 2048
+ALIGNER_MEASURED_MEMORY_MB = 2560
 ALIGNER_VARIABLE_MEMORY_MB = 1024
-ALIGNER_MEMORY = (GPUMemoryRequirement("bfloat16", 3072, "estimated", "Batch one at 35 seconds of PCM; unqualified"),)
+ALIGNER_FIXED_MEMORY_MB = ALIGNER_MEASURED_MEMORY_MB - ALIGNER_VARIABLE_MEMORY_MB
+ALIGNER_MEMORY = (GPUMemoryRequirement("bfloat16", ALIGNER_MEASURED_MEMORY_MB, "measured",
+    "2394 MiB peak above stage-start device baseline on RTX 3080, rounded up; two stages sampled "
+    "2026-10-13 every 0.2 seconds across worker load and inference; batch one, BF16, eager attention, "
+    "at most 35 seconds of PCM; sampled, not a guaranteed peak"),)
 
 
 @dataclass(frozen=True)
@@ -94,9 +98,12 @@ def aligner_memory_scaling(input_seconds):
 def gpu_memory_requirement(model: str, compute_type: str, *, input_seconds=None) -> GPUMemoryRequirement:
     if model == "qwen3-align" and compute_type == "bfloat16":
         scaling = aligner_memory_scaling(input_seconds)
+        if scaling["input_seconds"] <= ALIGNER_REFERENCE_SECONDS:
+            return ALIGNER_MEMORY[0]
         return GPUMemoryRequirement(compute_type, scaling["fixed_mb"] + scaling["variable_mb"], "estimated",
             f"Batch one, eager attention, {scaling['input_seconds']:g} second input; "
-            "2048 MiB fixed plus 1024 MiB at 35 seconds scaled quadratically; unqualified")
+            f"{ALIGNER_MEASURED_MEMORY_MB} MiB measured at {ALIGNER_REFERENCE_SECONDS:g} seconds with its "
+            f"{ALIGNER_VARIABLE_MEMORY_MB} MiB variable allowance scaled quadratically; unqualified")
     if model == "cohere-transcribe" and compute_type == "bfloat16":
         return COHERE_MEMORY[0]
     requirements = next((row.gpu_memory for row in LOCAL_CANDIDATES if row.model == model), UNKNOWN_MEMORY)

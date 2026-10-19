@@ -567,7 +567,8 @@ module cache. The launcher removes that cache after worker exit.
 
 Runtime locks are qualification candidates. Cohere BF16 admission uses a measured
 4,919 MiB peak above resident baseline on an RTX 3080 for batch-one inputs up to
-35 seconds; Qwen memory requirements remain estimates.
+35 seconds; Qwen admission is measured up to 35 seconds and estimated beyond, as
+described under [Qwen forced alignment](#qwen-forced-alignment).
 Package imports establish dependency compatibility; GPU loading, bilingual
 recognition, timing, resource peaks and accuracy require separate qualification.
 
@@ -579,13 +580,21 @@ reference samples at 16000 Hz, independently of Cohere's 35-second ASR cap.
 Windows exceeding that bound are refused before model loading. Cloud text from
 MAI-Transcribe-2 can consume its original default 60-second plan for alignment.
 
-CUDA BF16 admission uses an estimated fixed allowance of 2048 MiB and a variable
-allowance of 1024 MiB at 35 seconds. For the longest actual padded input, the
-variable allowance is `ceil(1024 * max(1, seconds / 35)^2)` MiB. The configured
-margin is added once. This is a conservative eager-attention planning estimate,
-not a measured long-window peak; runtime resource failures remain the backstop.
-The admission record retains input duration, fixed and variable allowances,
-reference duration, scaling method, estimated peak, margin and observed memory.
+CUDA BF16 admission requires a measured 2,560 MiB for padded inputs of at most
+35 seconds. On 2026-10-13 two batch-one, eager-attention stages at 35 seconds on
+an RTX 3080 each peaked at 2,394 MiB of device memory above the stage-start
+baseline, sampled every 0.2 seconds across worker load and inference; the bound
+rounds that up. Two samples at that resolution bound what was observed, not
+every possible transient peak.
+
+Longer inputs use an estimate anchored to the measured bound: a fixed allowance
+of 1,536 MiB plus a variable allowance of
+`ceil(1024 * max(1, seconds / 35)^2)` MiB for the longest actual padded input.
+The quadratic growth is an eager-attention planning estimate, not a measured
+long-window peak; runtime resource failures remain the backstop. The configured
+margin is added once. The admission record retains input duration, fixed and
+variable allowances, reference duration, scaling method, peak requirement with
+its provenance and basis, margin and observed memory.
 CPU records retain input duration with GPU admission marked not applicable.
 
 

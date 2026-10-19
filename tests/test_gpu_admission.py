@@ -105,7 +105,7 @@ def test_alignment_memory_admission_scales_with_padded_window_and_records_estima
     monkeypatch.setattr(admission, "measure_gpu", lambda: measured(8192))
     short = admission.admit_gpu("cuda", "qwen3-align", "bfloat16", 512, input_seconds=35)
     cloud = admission.admit_gpu("cuda", "qwen3-align", "bfloat16", 512, input_seconds=62)
-    assert short["model_peak_mb"] == 3072 and short["required_mb"] == 3584
+    assert short["model_peak_mb"] == 2560 and short["required_mb"] == 3072
     assert cloud["model_peak_mb"] > short["model_peak_mb"]
     assert cloud["required_mb"] == cloud["model_peak_mb"] + 512
     assert cloud["input_seconds"] == cloud["window_scaling"]["input_seconds"] == 62
@@ -117,6 +117,18 @@ def test_alignment_memory_admission_scales_with_padded_window_and_records_estima
     assert refused.value.code == "local-resources-unavailable"
     assert observed[0]["window_scaling"]["input_seconds"] == 300
     assert observed[0]["required_mb"] > 8192
+
+
+def test_alignment_memory_is_measured_only_within_the_sampled_window_and_estimated_beyond():
+    for seconds in (None, 0, 12.5, 35):
+        sampled = catalog.gpu_memory_requirement("qwen3-align", "bfloat16", input_seconds=seconds)
+        assert (sampled.peak_mb, sampled.provenance) == (2560, "measured")
+        assert all(term in sampled.basis for term in
+                   ("2394 MiB", "2026-10-13", "two stages", "0.2 seconds", "load and inference", "35 seconds"))
+        assert "not a guaranteed peak" in sampled.basis
+    beyond = catalog.gpu_memory_requirement("qwen3-align", "bfloat16", input_seconds=35.5)
+    assert beyond.provenance == "estimated" and beyond.peak_mb > 2560
+    assert catalog.aligner_memory_scaling(35.5)["fixed_mb"] + 1024 == 2560
 
 
 @pytest.mark.parametrize("fallback", [True, False])

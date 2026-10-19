@@ -157,9 +157,9 @@ def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context
     admissions = {row.data["engine"]: row.data["gpu_admission"] for row in rows}
     assert admissions["cohere-transcribe"]["required_mb"] == 5431
     assert admissions["cohere-transcribe"]["requirement"]["provenance"] == "measured"
-    assert admissions["qwen3-align"]["required_mb"] == 3584
+    assert admissions["qwen3-align"]["required_mb"] == 3072
     assert admissions["qwen3-align"]["status"] == "refused"
-    assert admissions["qwen3-align"]["requirement"]["provenance"] == "estimated"
+    assert admissions["qwen3-align"]["requirement"]["provenance"] == "measured"
 
 
 def test_fractional_source_windows_at_exact_sample_cap_are_alignable(context, tmp_path, monkeypatch):
