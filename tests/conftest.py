@@ -1,4 +1,22 @@
+import math
+import os
+
 import pytest
+
+COMMAND_TIMEOUT = "AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT"
+
+
+@pytest.fixture(scope="session")
+def command_timeout():
+    """Seconds a test waits for each child command it starts; always finite, so a hung child fails the test."""
+    value = os.environ.get(COMMAND_TIMEOUT, "120")
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = math.nan
+    if not 0 < seconds < math.inf:
+        raise pytest.UsageError(f"{COMMAND_TIMEOUT} must be a positive finite number of seconds, not {value!r}")
+    return seconds
 
 
 @pytest.fixture(autouse=True)

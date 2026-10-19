@@ -52,8 +52,11 @@ ai-transcribe --help
 ```
 
 `make install` uses uv, pipx or pip; `INSTALLER=uv|pipx|pip` selects one explicitly.
-For checkout development, use `uv sync` and `uv run ai-transcribe`. Owned local
-runtimes target Linux x86_64 and include their pinned Python and engine libraries.
+For checkout development, use `uv sync` and `uv run ai-transcribe`; `uv run pytest`
+runs the offline test suite. Tests that start `ai-transcribe` as a child process
+wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT` seconds (default 120) for each
+command. Owned local runtimes target Linux x86_64 and include their pinned Python
+and engine libraries.
 Model installation is explicit:
 
 ```bash

@@ -554,7 +554,7 @@ def subprocess_assets(tmp_path, pause, *, fail=False, load_fail=False):
 
 @pytest.mark.parametrize("interrupt,fail,load_fail,expected", [(None, False, False, 0), (None, True, False, 3),
     (None, False, True, 4), (signal.SIGINT, False, False, 130), (signal.SIGTERM, False, False, 130)])
-def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, load_fail, expected):
+def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, interrupt, fail, load_fail, expected):
     env, source, info = subprocess_assets(tmp_path, interrupt is not None, fail=fail, load_fail=load_fail)
     directory = tmp_path / "bundle"
     command = [sys.executable, "-m", "ai_transcribe", "provide", str(source), "--bundle-dir", str(directory),
@@ -562,7 +562,7 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, l
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         if interrupt:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + command_timeout
             while time.monotonic() < deadline:
                 candidates = list(tmp_path.glob(".provider-*/worker-*.jsonl"))
                 if candidates and '"record": "segment"' in read_bytes(candidates[0]).decode("utf-8"):
@@ -573,7 +573,7 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, l
                 time.sleep(.02)
             else:
                 pytest.fail("provider never reached inference")
-        stdout, stderr = process.communicate(timeout=15)
+        stdout, stderr = process.communicate(timeout=command_timeout)
     finally:
         if process.poll() is None:
             process.kill()
@@ -593,12 +593,13 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, interrupt, fail, l
     assert any(artifact["role"] == "worker-log" for artifact in envelope["data"]["artifacts"])
     assert envelope["status"]["processing"] == {0: "succeeded", 3: "failed", 4: "unavailable", 130: "cancelled"}[expected]
     status = subprocess.run([sys.executable, "-m", "ai_transcribe", "jobs", "status", envelope["job_id"], "--json"],
-                            env=env, capture_output=True)
+                            env=env, capture_output=True, timeout=command_timeout)
     assert json.loads(status.stdout)["status"] == envelope["status"]
-    listed = subprocess.run([sys.executable, "-m", "ai_transcribe", "provider", "list", "--json"], env=env, capture_output=True)
+    listed = subprocess.run([sys.executable, "-m", "ai_transcribe", "provider", "list", "--json"], env=env,
+                            capture_output=True, timeout=command_timeout)
     assert listed.returncode == 0 and json.loads(listed.stdout)["operation"] == "provider list"
     before = read_bytes(directory / "manifest.json")
-    conflict = subprocess.run(command, env=env, capture_output=True)
+    conflict = subprocess.run(command, env=env, capture_output=True, timeout=command_timeout)
     assert conflict.returncode == 1
     assert json.loads(conflict.stdout)["problems"][0]["code"] == "publication-conflict"
     assert read_bytes(directory / "manifest.json") == before

@@ -302,21 +302,21 @@ def test_cached_corrupt_bundle_refuses_without_new_inference(command, tmp_path, 
     assert len(calls["worker"]) == 1 and not calls["http"]
 
 
-def test_everyday_subprocess_runs_owned_fake_engine_and_exports_without_gpu(tmp_path):
+def test_everyday_subprocess_runs_owned_fake_engine_and_exports_without_gpu(tmp_path, command_timeout):
     import subprocess
     import sys
     from test_provider_surface import subprocess_assets
     env, source, info = subprocess_assets(tmp_path, False)
     command = [sys.executable, "-m", "ai_transcribe", str(source), "--info-json", str(info),
                "--model", "faster-whisper:large-v3", "--profile", "cpu", "--offline"]
-    result = subprocess.run(command, env=env, capture_output=True, timeout=15)
+    result = subprocess.run(command, env=env, capture_output=True, timeout=command_timeout)
     assert result.returncode == 0, result.stderr.decode()
     path = Path(result.stdout.decode().strip())
     _, bundle = current(path.parent)
     assert "Example" in read_bytes(path).decode("utf-8") and b"Task cost: $0.000000" in result.stderr
     assert verify_bundle(bundle) == verify_conversion(bundle, path) == ()
     rerender = subprocess.run([sys.executable, "-m", "ai_transcribe", "--render-only", str(bundle / "manifest.json")],
-                             env=env, capture_output=True, timeout=15)
+                             env=env, capture_output=True, timeout=command_timeout)
     assert rerender.returncode == 0 and rerender.stdout == result.stdout
 
 
