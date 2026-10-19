@@ -1,8 +1,6 @@
 """Bounded offline transformer inference over prepared reference samples."""
 from __future__ import annotations
 
-from .gpu import check_chunk_margin
-
 import argparse
 import dataclasses
 import importlib
@@ -16,6 +14,7 @@ from pathlib import Path
 from .assets import MODEL_MANIFEST, LocalError, read_json
 from .families import (COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS,
                        COHERE_TOKENS_PER_SECOND, ALIGNER_MAX_INPUT_SECONDS, compute_types)
+from .gpu import check_chunk_margin
 from .hypotheses import repetition_observation
 from .models import verify_manifest
 from .snapshot import verify_snapshot

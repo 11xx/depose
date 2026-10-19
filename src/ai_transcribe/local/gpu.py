@@ -40,7 +40,6 @@ def measure_gpu(*, runner=None, environ=None):
         return {**unknown, "reason": f"GPU memory query unavailable ({type(exc).__name__})"}
 
 
-
 def check_chunk_margin(device, margin_mb, writer, chunk):
     if type(margin_mb) is not int or margin_mb < 0:
         raise ValueError("GPU memory margin must be a nonnegative integer")

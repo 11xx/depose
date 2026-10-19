@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from .gpu import check_chunk_margin
-
 import argparse
 import ctypes
 import dataclasses
@@ -17,6 +15,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .assets import HEX_DIGEST, MODEL_MANIFEST, LocalError, read_json
+from .gpu import check_chunk_margin
 from .models import verify_manifest
 
 
