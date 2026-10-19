@@ -68,10 +68,11 @@ ai-transcribe --help
 
 `make install` uses uv, pipx or pip; `INSTALLER=uv|pipx|pip` selects one explicitly.
 For checkout development, use `uv sync` and `uv run ai-transcribe`; `uv run pytest`
-runs the offline test suite. Tests that start `ai-transcribe` as a child process
-wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT` seconds (default 120) for each
-command. Owned local runtimes target Linux x86_64 and include their pinned Python
-and engine libraries.
+runs the offline test suite. Tests wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT`
+seconds (default 120) for each child process they start, such as `ai-transcribe`,
+a helper script, FFmpeg or phonotope; a test that checks a child's own documented
+deadline waits that deadline instead. Owned local runtimes target Linux x86_64
+and include their pinned Python and engine libraries.
 Model installation is explicit:
 
 ```bash
