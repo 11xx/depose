@@ -41,7 +41,8 @@ from .regions import RegionSegmenter
 from .region_pass import classify_regions
 from .summary import PRODUCER, write_summary
 from .passes import (align, identify_language, pass_record, select_layers, layer_outcomes, partial_windows,
-                     controlled_partial, job_outcome, speaker_layer, speakers_incomplete)
+                     controlled_partial, job_outcome, speaker_layer, word_confidence_layer, layer_incomplete)
+from .word_observations import publish as publish_word_observations
 
 
 @dataclass(frozen=True)
@@ -281,6 +282,7 @@ def _requested_features(features, diarization):
 def _validate_hints(request, engine, model):
     candidate = next((row for row in catalog.cloud_candidates() if row.backend == engine and row.model == model), None)
     capabilities = candidate.capabilities if candidate else None
+    local = next((row for row in catalog.LOCAL_CANDIDATES if row.engine == engine and row.model == model), None)
     unsupported = [flag for flag, enabled, supported in (
         ("--prompt", bool(request.prompt), capabilities is not None and capabilities.prompt),
         ("--keyword", bool(request.keywords), capabilities is not None and capabilities.keywords),
@@ -293,7 +295,7 @@ def _validate_hints(request, engine, model):
     ) if enabled and not supported]
     unsupported += ["--max-speakers" if name == "speakers" else FEATURE_FLAGS[name]
                     for name, spec in required_features(request.features).items()
-                    if not feature_supported(candidate, name, spec, timing=request.timing)]
+                    if not feature_supported(candidate or local, name, spec, timing=request.timing)]
     if unsupported:
         raise ValueError(f"{engine}:{model} cannot honor {', '.join(unsupported)}")
 
@@ -606,6 +608,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         passes = []
         region_results, region_maps, region_plans = {}, {}, {}
         primary = None
+        confidence_mode = (request.features or {}).get("word_confidence", {}).get("mode")
+        confidence_chunks = {}
         completed_routes = set()
         for selection in selections:
             if selection.route in completed_routes:
@@ -798,6 +802,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
                     "route": route.id, "source_plan_id": str(shared_planned.plan.id),
                     **({"chunk_routes": result.chunk_routes} if result.chunk_routes else {})}))
+                if confidence_mode:
+                    projection, confidence_chunks[projection.header.id] = publish_word_observations(
+                        writer, projection, inference=inference_ref, local_route=route if route.backend == "local" else None)
                 projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
                 processing, result_kind = job_outcome(route_passes, nonempty=bool(projection.utterances))
                 status = Status(processing, result_kind, context_currency=ContextCurrency.CURRENT)
@@ -898,6 +905,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 updated = replace(updated, header=replace(updated.header, options={**updated.header.options,
                     **{key: prior_projection.header.options[key] for key in
                        ("route", "source_plan_id", "chunk_routes") if key in prior_projection.header.options}}))
+                if confidence_mode:
+                    updated, confidence_chunks[updated.header.id] = publish_word_observations(
+                        writer, updated, inference=inference)
                 updated_ref = published(writer.add_projection(updated.header, updated.records), "projection")
                 entry.update(text_entry)
                 entry.update(projection=updated_ref.to_dict(), projection_id=str(updated.header.id))
@@ -915,9 +925,11 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             speakers = speaker_layer("require" if request.diarization else (request.features or {}).get(
                 "speakers", {}).get("mode"), speaker_requests, text_available=any(
                 p["kind"] == "transcribe" and p["status"]["processing"] == "succeeded" for p in passes))
+            confidence = word_confidence_layer(confidence_mode, confidence_chunks.get(projection.header.id),
+                                               binding=projection.header.options.get("word_observations"))
             processing, result_kind = job_outcome(passes, nonempty=any(p["status"]["result_kind"] == "nonempty"
                                                 for p in passes if p["kind"] == "transcribe") or bool(projection.utterances),
-                                                partial=speakers_incomplete(speakers))
+                                                partial=layer_incomplete(speakers) or layer_incomplete(confidence))
             status = replace(status, processing=processing, result_kind=result_kind)
             passes_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
                 {"primary_projection_id": str(projection.header.id) if projection else None}, status,
@@ -925,7 +937,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))
             references.append(passes_ref)
             references.append(layer_outcomes(writer, projection, timing=request.timing, languages=request.languages, passes=passes,
-                                              speakers=speakers))
+                                              speakers=speakers, word_confidence=confidence))
     except KeyboardInterrupt as exc:
         if not reconciliation_started:
             _reconcile_safely(writer, cloud_budget, lookup_transport, max_seconds=0)

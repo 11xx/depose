@@ -31,9 +31,11 @@ omission. `--diarize`, or its alias `--speakers`, requires them and
 selects eligible diarization routes under the cost ceiling, in preset order;
 `--speakers prefer` moves speaker routes ahead within each kind and `--speakers
 optional` exposes labels wherever the selected route supplies them. Route reports
-identify speaker labels as chunk-local. Other feature requests (`--sound-events`,
-`--text-policy`, `--seed`, `--word-confidence`, `--max-speakers`) take the same
-modes and are refused when required, since no route qualifies them yet; see
+identify speaker labels as chunk-local. `--word-confidence` selects Scribe or local
+faster-whisper and binds each producer-timed word's native, uncalibrated confidence
+to the transcript as an attributed sidecar. Other feature requests (`--sound-events`,
+`--text-policy`, `--seed`, `--max-speakers`) take the same modes and are refused
+when required, since no route qualifies them yet; see
 [feature requests](docs/usage-examples.md#feature-requests).
 See [cloud timing](docs/evidence-provider.md#cloud-execution).
 The [dated cloud roster](docs/stt-presets-2026-10-05.md) records prices and

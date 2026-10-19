@@ -192,8 +192,8 @@ def local_support(candidate):
     for name in ("prompt", "vocabulary", "speakers"):
         result[name] = _contract(name, "local", False)
     if candidate.engine == "faster-whisper":
-        result["word_confidence"] = FeatureSupport("word_confidence", "local",
-            note="Native engine probability is uncalibrated; confidence extraction requires word ownership.")
+        result["word_confidence"] = FeatureSupport("word_confidence", "local", "contract", output_scope="word",
+            note="The packaged worker retains each engine-timed word's native probability; uncalibrated.")
     return result
 
 

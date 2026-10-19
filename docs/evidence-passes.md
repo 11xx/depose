@@ -222,6 +222,16 @@ every chunk is empty, `partial` when some are supplied and others missing, and
 otherwise `failed` for omissions or `unavailable`. Required speakers that are not
 `available` or `successful-empty` make a successful transcription partial;
 preferred and optional speakers never change completeness.
+The word_confidence layer records the requested mode, `scope: word`, the
+word-observation sidecar in `suppliers`, and per-chunk lists: `supplied`, `empty`
+(no text), `omitted` (producer-timed words without a native value, reason
+`producer-omitted-word-confidence`), `untimed` (text without producer-timed words,
+such as degraded or aligned timing, `native-word-timing-unavailable`) and
+`unsupported` (the producing route does not apply word confidence,
+`route-unsupported`). Its state follows the speakers rules, and a required layer
+that is not `available` or `successful-empty` makes a successful transcription
+partial. Without a projection from any route it is `unavailable` with
+`text-unavailable`.
 `available_detail` records the richest timing actually present independently
 of request state; a native pass can supply finer timing incidentally.
 `not-requested` means an optional layer has no request; `deferred` means its

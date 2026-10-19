@@ -262,10 +262,11 @@ digest. Each planned route records every requested feature's `mode` and
 
 Speakers follow the diarization request contract: a route applies them when it
 declares diarization, outside word timing, and only while no `max_speakers` is
-requested, since no route qualifies that parameter. Every other feature needs a
-qualified descriptor admitting its parameters and an implemented application;
-none has both yet, so `sound_events`, `text_policy`, `seed` and `word_confidence`
-are unsupported on every route.
+requested, since no route qualifies that parameter. Every other feature needs an
+available (`qualified` or `contract`) descriptor admitting its parameters and an
+implemented application. `word_confidence` has both on the Scribe routes and
+local faster-whisper; `sound_events`, `text_policy` and `seed` are unsupported on
+every route.
 
 `initial` activates the first eligible preferred route or an explicit route.
 `local-unavailable` activates subsequent local routes and the first cloud
@@ -652,6 +653,13 @@ review flag. Responses without accepted native timing use `chunk-only`; regroupe
 retain provider spans as metadata on core-timed units. Empty output is a
 successful-empty result and cannot activate fallback.
 
+With `word_confidence` requested, a Scribe word accepted under the qualified
+timing keeps the response's `confidence` in the
+[word-observation sidecar](#word-observations), attributed to the route and the
+model the generation lookup reported. Degraded, unqualified or unconfirmed timing
+projects no native words, so it yields no observations; text and timing outcomes
+are unchanged.
+
 Closure verification decodes each projection once per operation and shares that
 result with layer-selection checks. Conversion reuses that decoding after checking
 the selected artifact's current length and digest and confirming the manifest is
@@ -700,6 +708,38 @@ source map's label regions, active labels and disagreements through a digest-bou
 checks identities and digests, and restores the full map for enrichment and
 benchmark readers. Detector options are inspected after map decoding. Per-region
 observations and detector states remain exact within the lossless map encoding.
+
+## Word observations
+
+A projection made for a `word_confidence` request binds its producers' native word
+confidence through the header option `word_observations`, the way
+`region_attribution` is bound: the artifact path, length and SHA-256, the decoded
+data digest, and a header closure reference. The `word-observations` record uses
+`ai-transcribe-word-observations/1`:
+
+```json
+{"schema": "ai-transcribe-word-observations/1", "projection_id": "prj_…",
+ "producers": {"openrouter:elevenlabs/scribe-v2@elevenlabs/scribe-v2-20260929":
+   {"route": "openrouter:elevenlabs/scribe-v2", "model": "elevenlabs/scribe-v2-20260929",
+    "inference": {"path": "records/rec_….json"}}},
+ "words": [{"utterance_id": "rec_…", "index": 0, "confidence": {"native_field": "confidence",
+   "value": 0.9999, "scale": "provider-0-1", "calibration": "uncalibrated",
+   "comparable_within": "openrouter:elevenlabs/scribe-v2@elevenlabs/scribe-v2-20260929"}}]}
+```
+
+`index` addresses the utterance's projected words. Only a word whose timing its
+producer supplied, on a route that applies word confidence, carries an
+observation: an accepted OpenRouter word
+(`native-cloud-word`) keeps the provider's `confidence` on scale `provider-0-1`,
+and a local faster-whisper word (`engine`) keeps the engine's `probability` on
+scale `engine-probability`. A local producer's model is its model digest. Aligned,
+untimed and derived words carry none, and a value outside 0..1 is not observed.
+Values are retained as supplied, never compared across producers, merged between
+passes or used to rank routes. Transcript wire, converters and raw provider bytes
+are unchanged. Verification refuses a binding whose artifact or data digest
+differs, that names another projection, or that addresses a missing, repeated or
+non-producer word. Corrected and enriched projections carry no binding; the source
+projection keeps its observations.
 
 ## Transcription summary
 
@@ -1467,6 +1507,11 @@ projection and an independent `alignment-failed` problem. Refusals retain
 `alignment-unavailable`. The [completion rules](evidence-passes.md#completion-and-partial-evidence)
 keep processing and result completeness independent for jobs and contributions. It never triggers another ASR or a cloud pass.
 
+A faster-whisper worker serializes each native word with its `probability`; with
+`word_confidence` requested, engine-timed words keep it in the
+[word-observation sidecar](#word-observations), attributed to the local route and
+model digest. Words placed by the aligner never inherit it.
+
 Each stage retains its request, raw output, log, runtime identity, model manifest,
 model acquisition, licence text reference, storage kind and verification
 observation. Pass evidence links both stage records and the executed and shared plans. Rechecking a different runtime identity refuses the attempt rather
@@ -1582,8 +1627,10 @@ the route: prompt, vocabulary (keywords), language hints and speakers
 (diarization) follow the route's request capabilities, and timing lists its native
 `segment` and `word` details. Local engines accept one language hint and no
 prompt, vocabulary or speakers. Aligned word timing is a separate pass, not route
-timing. A contract descriptor cites no document or fixture, and is available
-exactly where the provider listing admits its legacy field.
+timing. Local faster-whisper's `word_confidence` is also `contract`: its worker
+retains each engine-timed word's native probability. A contract descriptor cites
+no document or fixture, and a legacy one is available exactly where the provider
+listing admits its legacy field.
 `qualified` and `contract` are available; `documented`, `unsupported` and
 `unknown` are not. A `documented` descriptor cites the public document read and the
 reading date.

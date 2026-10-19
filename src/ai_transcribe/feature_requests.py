@@ -1,7 +1,7 @@
 """Requested transcription features: canonical modes, route support and the CLI grammar."""
 from __future__ import annotations
 
-from .catalog.features import MODES
+from .catalog.features import AVAILABLE, MODES
 
 # Request features beside the legacy fields (timing, languages, keywords, prompt), with
 # their typed parameters: int with a minimum, or an enumerated value.
@@ -17,7 +17,7 @@ FLAGS = {"speakers": "--speakers", "sound_events": "--sound-events", "text_polic
          "seed": "--seed", "word_confidence": "--word-confidence"}
 # Features ai-transcribe applies on a supporting route. A qualified descriptor without an
 # applier leaves its feature unavailable to requests.
-APPLIED = frozenset({"speakers"})
+APPLIED = frozenset({"speakers", "word_confidence"})
 
 
 def canonical(features, *, diarization=False):
@@ -71,7 +71,7 @@ def preferred(features):
 
 def supports(candidate, name, spec, *, timing="any"):
     """Whether ai-transcribe applies the requested feature on a catalog route."""
-    if candidate is None or candidate.backend == "local" or name not in APPLIED:
+    if candidate is None or name not in APPLIED:
         return False
     parameters = {key: value for key, value in spec.items() if key != "mode"}
     descriptor = candidate.features[name]
@@ -79,8 +79,8 @@ def supports(candidate, name, spec, *, timing="any"):
         _admits(descriptor.parameters.get(key), value) for key, value in parameters.items())
     if name == "speakers":
         # The diarization request contract governs speakers, which are segment labels.
-        return candidate.capabilities.diarization and timing != "word" and admitted
-    return descriptor.status == "qualified" and admitted
+        return candidate.backend != "local" and candidate.capabilities.diarization and timing != "word" and admitted
+    return descriptor.status in AVAILABLE and admitted
 
 
 def _admits(parameter, value):

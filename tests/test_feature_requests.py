@@ -100,7 +100,9 @@ def test_optional_keeps_route_order_and_changes_the_scope_digest(policy, tmp_pat
     ({"engine": "openrouter", "model": "elevenlabs/scribe-v2-medical", "features": {"text_policy": {"value": "clean"}}},
      "--text-policy"),
     ({"also": ["openrouter:elevenlabs/scribe-v2"], "features": {"sound_events": "require"}}, "--sound-events"),
-    ({"use_case": "evidence", "features": {"word_confidence": "require"}}, "--word-confidence"),
+    ({"use_case": "evidence", "features": {"seed": {"value": 7}}}, "--seed"),
+    ({"engine": "openrouter", "model": OPENROUTER_MAI_2.model, "features": {"word_confidence": "require"}},
+     "--word-confidence"),
     ({"engine": "openrouter", "model": OPENROUTER_MAI_2.model, "diarization": True,
       "features": {"speakers": {"max_speakers": 2}}}, "--max-speakers"),
 ])
@@ -119,12 +121,27 @@ def test_unsupported_required_feature_is_typed_before_acquisition(command, capsy
 
 
 def test_required_feature_without_an_applying_route_exhausts_presets(policy):
-    response = resolve_plan(PlanRequest(ProviderQuery(60, features={"word_confidence": "require"}), prefer="cloud"),
+    response = resolve_plan(PlanRequest(ProviderQuery(60, features={"sound_events": "require"}), prefer="cloud"),
                             policy)
     resolved = RoutePlan.from_dict(response.data)
     assert not resolved.routes and response.problems[0].code is ErrorCode.ROUTE_EXHAUSTED
     scribe = next(e.route for e in resolved.skipped if e.route.id == "openrouter:elevenlabs/scribe-v2")
-    assert "feature-unsupported" in scribe.reasons and scribe.unsupported_features == ("word_confidence",)
+    assert "feature-unsupported" in scribe.reasons and scribe.unsupported_features == ("sound_events",)
+
+
+@pytest.mark.parametrize("prefer", ["local", "cloud"])
+def test_word_confidence_selects_scribe_or_local_faster_whisper(policy, tmp_path, prefer):
+    # Rejects a word-confidence request that refuses every route, or that plans a route without native confidence.
+    install_assets(policy, tmp_path)
+    policy = replace(policy, as_of="2026-10-12")
+    planned = routes(resolve_plan(PlanRequest(ProviderQuery(60, features={"word_confidence": "require"}),
+                                              prefer=prefer), policy))
+    assert planned[0].startswith("local:faster-whisper:" if prefer == "local" else "openrouter:elevenlabs/scribe-v2")
+    assert all(route.startswith(("local:faster-whisper:", "openrouter:elevenlabs/scribe-v2")) for route in planned)
+    assert any(route.startswith("openrouter:") for route in planned) and any(r.startswith("local:") for r in planned)
+    explicit = _request({"source": BASE[0], "bundle_dir": BASE[1], "engine": "faster-whisper", "model": "large-v3",
+                         "features": {"word_confidence": "require"}})
+    assert explicit.features == {"word_confidence": {"mode": "require"}}
 
 
 @pytest.mark.parametrize("restriction", [

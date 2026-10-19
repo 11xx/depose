@@ -287,21 +287,42 @@ def speaker_layer(requested, requests, *, text_available):
                else "unconfirmed" if not observed.get("exposed")
                else "omitted" if counts.get("unlabelled_segments")
                else "supplied"].append(identifier)
-    missing = next((kind for kind in SPEAKER_REASONS if chunks[kind]), None)
-    state = ("available" if chunks["supplied"] and not missing else "successful-empty" if not missing
-             else "partial" if chunks["supplied"] else "failed" if missing == "omitted" else "unavailable")
-    return {"state": state, "requested": requested, "scope": "chunk",
-            "reason": SPEAKER_REASONS[missing] if missing else None,
+    return _chunk_layer(requested, "chunk", chunks, SPEAKER_REASONS)
+
+
+def _chunk_layer(requested, scope, chunks, reasons):
+    """A feature layer from its chunks by kind: supplied, empty, then each missing kind in `reasons`."""
+    missing = next((kind for kind in reasons if chunks.get(kind)), None)
+    state = ("available" if chunks.get("supplied") and not missing else "successful-empty" if not missing
+             else "partial" if chunks.get("supplied") else "failed" if missing == "omitted" else "unavailable")
+    return {"state": state, "requested": requested, "scope": scope,
+            "reason": reasons[missing] if missing else None,
             "chunks": {kind: identifiers for kind, identifiers in chunks.items() if identifiers}}
 
 
-def speakers_incomplete(layer):
-    """Whether a required speakers layer leaves the job partial."""
+CONFIDENCE_REASONS = {"omitted": "producer-omitted-word-confidence", "untimed": "native-word-timing-unavailable",
+                      "unsupported": "route-unsupported"}
+
+
+def word_confidence_layer(requested, chunks, *, binding=None):
+    """Word-confidence layer from each window's supply; `chunks` is None when no route supplied text."""
+    if not requested:
+        return {"state": "not-requested", "requested": False}
+    if chunks is None:
+        return {"state": "unavailable", "requested": requested, "scope": "word", "reason": "text-unavailable"}
+    layer = _chunk_layer(requested, "word", chunks, CONFIDENCE_REASONS)
+    return {**layer, "suppliers": [{"path": binding["path"]}] if binding else []}
+
+
+def layer_incomplete(layer):
+    """Whether a required feature layer leaves the job partial."""
     return layer["requested"] == "require" and layer["state"] not in ("available", "successful-empty")
 
 
-def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=None):
+def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=None, word_confidence=None):
+    word_confidence = word_confidence or {"state": "not-requested", "requested": False}
     suppliers = [Reference.from_dict(p["record"]) for p in passes]
+    suppliers.extend(Reference.from_dict(ref) for ref in word_confidence.get("suppliers", ()))
     align_passes = [p for p in passes if p["kind"] == "align"]
     origins = {w.timing_origin for u in projection.utterances for w in u.words} if projection else set()
     available_detail = "word" if origins - {TimingOrigin.UNTIMED} else (
@@ -339,6 +360,7 @@ def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=No
               "language": {"state": language_state, "requested": bool(languages or language_passes)},
               "regions": {"state": region_state, "requested": bool(region_passes),
                           "suppliers": [p["record"] for p in region_passes]},
-              "speakers": speakers or {"state": "not-requested", "requested": False}}
+              "speakers": speakers or {"state": "not-requested", "requested": False},
+              "word_confidence": word_confidence}
     return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,
         {}, Status(Processing.SUCCEEDED), tuple(suppliers), {"schema": "ai-transcribe-evidence-layers/2", "layers": layers}))

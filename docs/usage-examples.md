@@ -186,12 +186,15 @@ filters presets and refuses an explicit, `--also` or `--for` route that lacks it
 with `invalid-request` before acquisition.
 
 `--speakers prefer|optional` exposes chunk-local labels on a speaker-capable route;
-a response without labels keeps its transcript. `--max-speakers N` bounds a speaker
-request and needs `--speakers` or `--diarize`. `--sound-events [MODE]`,
-`--text-policy verbatim|clean[@MODE]`, `--seed N[@MODE]` and
-`--word-confidence [MODE]` complete the vocabulary. No route qualifies them or a
-speaker bound yet, so requiring one refuses, while preferring or allowing one
-changes nothing. `--feature NAME[=VALUE][@MODE]` and `--feature NAME.PARAM=VALUE`
+a response without labels keeps its transcript. `--word-confidence [MODE]` applies
+on Scribe v2, Scribe v2 Medical and local faster-whisper: each word whose timing
+its producer supplied keeps that producer's native confidence in a
+[word-observation sidecar](evidence-provider.md#word-observations); values are
+uncalibrated and never comparable across producers. `--max-speakers N` bounds a
+speaker request and needs `--speakers` or `--diarize`. `--sound-events [MODE]`,
+`--text-policy verbatim|clean[@MODE]` and `--seed N[@MODE]` complete the
+vocabulary. No route qualifies them or a speaker bound yet, so requiring one
+refuses, while preferring or allowing one changes nothing. `--feature NAME[=VALUE][@MODE]` and `--feature NAME.PARAM=VALUE`
 spell any of these, and conflicting settings are refused.
 
 The `[features]` [settings table](../README.md#configuration) defaults
