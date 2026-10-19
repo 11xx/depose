@@ -529,7 +529,10 @@ slug under `provider.options`. OpenRouter transcription does not enforce provide
 `order` or `only`, so the reported provider must match the qualification.
 Runtime identity comes from the generation lookup, rather than the transcription
 body. Both the dated model and provider must match; a missing lookup or identity
-also degrades timing. MAI-Transcribe-2 qualifies for segment and word timing with
+also degrades timing. The provider options the request forwarded must equal the
+qualification's: another shape, such as MAI without diarization, is `unqualified`
+with reason `unqualified-option-combination` and keeps chunk-only text.
+MAI-Transcribe-2 qualifies for segment and word timing with
 `microsoft/mai-transcribe-2-20260903` from Azure, observed on 2026-10-06.
 [Timing qualification observations](stt-presets-2026-10-05.md#timing-qualification-observations)
 records the fixture and retained-response validation counts.

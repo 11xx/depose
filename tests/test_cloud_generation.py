@@ -222,6 +222,42 @@ def test_live_mai_qualification_projects_lookup_verified_timing(context, timing)
     assert verify_bundle(directory) == ()
 
 
+def test_live_mai_fixture_replayed_without_diarization_is_not_qualified_timing(context):
+    # Rejects native timing accepted for a request shape the retained qualification never observed.
+    from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
+    from ai_transcribe.cloud_timing import normalize
+    from test_project import fixture
+
+    retained = response('mai-qualification-2026-10-06')
+    request, policy, store = context
+    transport = Transport([HTTPResponse(200, json.dumps(retained['response']).encode(),
+                                        headers={'x-generation-id': 'gen-example'})],
+                          lambda identifier: metadata(identifier, **retained['generation']))
+    result = provide(replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model, timing='segment',
+                             languages=('en',), cloud_text={'mai_diarization': False}),
+                     store=store, policy=policy, runner=TransportTools(duration=retained['audio_seconds']),
+                     http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    directory = Path(request.bundle_dir)
+    enriched = next(r.data for r in records(directory) if r.kind == 'cloud-generation-inference')['requests'][0]
+    assert enriched['provider_options'] == {'azure': {}} and 'speakers' not in enriched
+    assert enriched['identity_source'] == 'generation-lookup'
+    assert (enriched['timing']['status'], enriched['timing']['reason']) == ('unqualified', 'unqualified-option-combination')
+    rows = [json.loads(line) for line in read_bytes(directory / summary(directory)['projection']['file']).splitlines()]
+    assert all(r['timing_origin'] == 'chunk-only' for r in rows if r['kind'] == 'utterance')
+    assert verify_bundle(directory) == ()
+    identity = {'model': retained['generation']['model'], 'provider': retained['generation']['provider_name']}
+    plan, _ = fixture()
+    chunk = replace(plan.chunks[0], input_end=retained['audio_seconds'], core_end=retained['audio_seconds'])
+    _, timing = normalize(OPENROUTER_MAI_2, retained['response'], chunk, identity=identity,
+                          options=retained['request']['provider']['options'])
+    assert timing.status == 'accepted'
+    native, timing = normalize(OPENROUTER_MAI_2, retained['response'], chunk, identity=identity, options={'azure': {}})
+    assert (timing.status, timing.reason, timing.provider_options) == (
+        'unqualified', 'unqualified-option-combination', {'azure': {}})
+    assert all(not item['words'] and 'start' not in item for item in native)
+
+
 @pytest.mark.parametrize('failure,reason', [
     ('new-version', 'reported-model-substitution'),
     ('failed-lookup', 'missing-reported-provider'),

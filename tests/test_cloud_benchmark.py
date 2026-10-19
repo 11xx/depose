@@ -409,7 +409,8 @@ def test_openrouter_carried_timing_cannot_bypass_generation_identity(tmp_path, m
         requested_model=original.model,
         requested_provider="example", reported_provider="example", reported_model="example-model",
         response_format="verbose_json", granularities=("segment", "word"),
-        observed_on="2026-10-05", fixture="tests/fixtures/example.json", fixture_sha256="a" * 64))
+        observed_on="2026-10-05", fixture="tests/fixtures/example.json", fixture_sha256="a" * 64,
+        provider_options={"example": {}, "azure": {"diarization": {"enabled": True}}}))
     candidates = catalog.cloud_candidates()
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: [row if c == original else c for c in candidates])
     raw = {"text": "Example", "provider": provider, "model": "example-model",

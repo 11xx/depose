@@ -30,7 +30,7 @@ def qualified(granularities=('segment', 'word')):
     qualification = StructuredTimingQualification(
         OPENROUTER_MAI_2.model, 'azure', 'verbose_json', granularities,
         OPENROUTER_MAI_2.model, 'Azure', '2026-10-05', f'tests/fixtures/cloud/{name}.json',
-        str(Sha256.of(read_bytes(FIXTURES / f'{name}.json'))))
+        str(Sha256.of(read_bytes(FIXTURES / f'{name}.json'))), {'azure': {'diarization': {'enabled': True}}})
     return replace(OPENROUTER_MAI_2, structured_timing=qualification)
 
 
@@ -41,6 +41,16 @@ def install_qualification(monkeypatch, granularities=('segment', 'word')):
         candidate if row.model == candidate.model and row.backend == candidate.backend else row
         for row in original()))
     return candidate
+
+
+def test_every_timing_qualification_matches_the_options_its_route_forwards():
+    # Rejects a catalog qualification whose route forwards another shape, which could never accept timing.
+    from ai_transcribe.cloud_timing import provider_options
+
+    qualified_rows = [row for row in catalog.cloud_candidates() if row.structured_timing]
+    assert qualified_rows
+    for row in qualified_rows:
+        assert provider_options(row) == dict(row.structured_timing.provider_options), row.model
 
 
 @pytest.mark.parametrize('model', ['elevenlabs/scribe-v2', 'elevenlabs/scribe-v2-medical'])

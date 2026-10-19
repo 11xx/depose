@@ -446,8 +446,8 @@ class CloudEngine:
                     retryable = (response.status in TRANSIENT and treatment == "documented-unbilled"
                                  or edge_retryable(response.status, treatment, route.backend))
                     if route.backend == "openrouter":
-                        request_data["timing"] = {**observation(candidate, raw or {}, identity={}, reason=f"http-{response.status}").to_dict(),
-                                                  "provider_options": request_data["provider_options"]}
+                        request_data["timing"] = observation(candidate, raw or {}, identity={}, reason=f"http-{response.status}",
+                                                             options=request_data["provider_options"]).to_dict()
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
                     if (response.status in (401, 403, 404) or response.status in TRANSIENT) and treatment not in (
@@ -632,13 +632,12 @@ class OpenRouterEngine(CloudEngine):
     def native(self, candidate, raw, chunk, request_data, context=None):
         identity = ({"model": request_data.get("reported_model"), "provider": request_data.get("reported_provider")}
                     if request_data.get("identity_source") == "generation-lookup" else {})
-        native, timing = normalize(candidate, raw, chunk, identity=identity)
+        native, timing = normalize(candidate, raw, chunk, identity=identity, options=request_data.get("provider_options"))
         options = text_policy(context.cloud_text if context else None)
         native, assembly = assemble(raw, chunk, native, timing, options,
                                     diarization=context.speakers if context else False)
         request_data["text_assembly"] = assembly
-        request_data["timing"] = {**timing.to_dict(), "provider_options": request_data.get(
-            "provider_options", timing.provider_options)}
+        request_data["timing"] = timing.to_dict()
         if context and context.diarization and any(n["text"].strip() and not n.get("speaker") for n in native):
             raise invalid("response", "Provider response omits requested chunk-local speakers")
         return native

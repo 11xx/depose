@@ -154,7 +154,9 @@ Qualified responses retain text boundaries and
 independently valid segment timing when word timing fails, with the reason in
 the evidence.
 MAI requests chunk-local speaker IDs for [text regrouping](cloud-text.md);
-`--no-mai-diarization` preserves provider fragments without requesting IDs.
+`--no-mai-diarization` preserves provider fragments without requesting IDs, and
+since native MAI timing is qualified only with diarization, it keeps chunk-only
+text.
 `--diarize` exposes MAI labels with their chunk identity, without qualifying
 native timing. Rich projections retain the timing actually accepted. `--diarize`
 plans the preset's speaker-capable candidates, then other catalog routes that

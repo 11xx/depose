@@ -15,7 +15,9 @@ Missing identity or invalid timing retains the text; word timing requests use
 the local alignment fallback when native words cannot be accepted.
 `--no-mai-diarization` disables the default
 request by omitting the diarization key, retaining `provider.options.azure: {}`.
-`--mai-diarization` enables it. `--diarize` (or `--speakers`) requires the
+`--mai-diarization` enables it. Native timing is accepted only for the
+qualified request shape, so a request without diarization keeps chunk-only text
+(`unqualified-option-combination`). `--diarize` (or `--speakers`) requires the
 speaker request and exposes labels containing both chunk and speaker IDs;
 `--speakers prefer|optional` sends the same request and exposes the labels without
 failing an attempt that returns none. Without a speaker request, labels are absent

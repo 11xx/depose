@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
 from .cloud_text import WordAssignmentError, assign_words, chunk_text, text_key
-from .domain import TimingOrigin, Wire
+from .domain import TimingOrigin, Wire, json_bytes
 
 
 @dataclass(frozen=True)
@@ -52,10 +52,10 @@ def provider_options(candidate):
     return structured_request(candidate).get("provider", {}).get("options", {})
 
 
-def observation(candidate, raw, *, status="unavailable", reason=None, identity):
+def observation(candidate, raw, *, status="unavailable", reason=None, identity, options=None):
     qualification = candidate.structured_timing
     return TimingObservation(status, TimingOrigin.CHUNK_ONLY, reason, candidate.model,
-        provider_options(candidate),
+        provider_options(candidate) if options is None else options,
         identity.get("model") if isinstance(identity.get("model"), str) else None,
         identity.get("provider") if isinstance(identity.get("provider"), str) else None,
         asdict(qualification) if qualification else None)
@@ -96,13 +96,18 @@ def _units(raw, field, text_field, duration, required, *, consistent=True):
     return values
 
 
-def normalize(candidate, raw, chunk, *, identity):
-    """Accept consistent timing only with the qualified generation-lookup identity."""
+def normalize(candidate, raw, chunk, *, identity, options=None):
+    """Accept consistent timing only for the qualified request options and generation-lookup identity.
+
+    `options` are the provider options the request forwarded, defaulting to the route's own.
+    """
     fallback = chunk_text(raw)
     qualification = candidate.structured_timing
-    observed = observation(candidate, raw, identity=identity)
+    observed = observation(candidate, raw, identity=identity, options=options)
     if qualification is None:
         return fallback, replace(observed, status="unqualified", reason="route-not-qualified")
+    if json_bytes(observed.provider_options) != json_bytes(dict(qualification.provider_options)):
+        return fallback, replace(observed, status="unqualified", reason="unqualified-option-combination")
     output = []
     try:
         for field, expected in (("provider", qualification.reported_provider), ("model", qualification.reported_model)):
