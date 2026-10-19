@@ -33,6 +33,7 @@ from local_route import MeasuredInference, finish_attempt, local_route, stage_id
 from local_slices import planned_seconds
 
 LEDGER_SCHEMA = "ai-transcribe-benchmark-spend/1"
+ATTEMPT_STATES = ("dispatching", "completed", "reconciled")
 
 
 def candidate(route):
@@ -58,33 +59,52 @@ def catalog_rate(route):
 
 
 def ledger_total(path):
+    return ledger(path)[0]
+
+
+def ledger(path):
+    """Return the charged total and the generation IDs whose confirmed costs it includes."""
     if not path.exists():
-        return Decimal(0)
+        return Decimal(0), set()
     total = Decimal(0)
-    attempts = {}
+    attempts, generations = {}, set()
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             row = json.loads(line)
             if row.get("schema") != LEDGER_SCHEMA:
                 raise ValueError("unrecognized spend ledger schema")
-            reported = row["provider_reported_cost_usd"]
-            cost = dollars(reported if reported is not None else row["estimate_usd"])
-            if reported == 0 and row.get("http_status") is not None:
-                cost = dollars(row["estimate_usd"])
             state = row.get("state")
+            if state == "reconciled":
+                cost = dollars(row["provider_reported_cost_usd"])
+                generation = row.get("generation_id")
+                if not isinstance(generation, str) or not generation or generation in generations:
+                    raise ValueError("invalid or duplicate generation confirmation")
+                generations.add(generation)
+            else:
+                cost = charged(row)
             if state is None:
                 total += cost
-            elif state in ("dispatching", "completed"):
+            elif state in ATTEMPT_STATES:
                 identifier = row["attempt_id"]
                 if not isinstance(identifier, str) or not identifier:
                     raise ValueError("invalid spend attempt identifier")
                 previous = attempts.get(identifier)
-                if previous is not None and (previous[0] == state or state == "dispatching"):
+                if (previous is not None and ATTEMPT_STATES.index(previous[0]) >= ATTEMPT_STATES.index(state)
+                        or state == "reconciled" and (previous is None or previous[0] != "completed")):
                     raise ValueError("duplicate or out-of-order spend attempt")
                 attempts[identifier] = (state, dollars(row["estimate_usd"]) if state == "dispatching" else cost)
             else:
                 raise ValueError("unrecognized spend attempt state")
-    return total + sum((cost for _, cost in attempts.values()), Decimal(0))
+    return total + sum((cost for _, cost in attempts.values()), Decimal(0)), generations
+
+
+def charged(row):
+    """A dispatch's charge: its reported cost, or its catalog estimate when that cost is missing or an unconfirmed zero."""
+    reported = row["provider_reported_cost_usd"]
+    if reported is None or (reported == 0 and row.get("http_status") is not None
+                            and row.get("cost_source") != "generation-total-cost"):
+        return dollars(row["estimate_usd"])
+    return dollars(reported)
 
 
 def estimates(matrix, windows):
@@ -135,6 +155,29 @@ class SpendRun:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+
+    def confirm(self, requests, reconciled):
+        """Charge dispatches at their confirmed generation costs; return attempts whose generation was already charged."""
+        reused = set()
+        with self.locked():
+            _, generations = ledger(self.path)
+            for request in requests:
+                data = reconciled.get(request["job_attempt_id"], ({},))[0]
+                if data.get("cost_source") != "generation-total-cost":
+                    continue
+                generation = data["generation"]["generation_id"]
+                if generation in generations:
+                    reused.add(request["attempt_id"])
+                    continue
+                self.append({**{key: request[key] for key in ("schema", "run_id", "route", "recording_id", "slice_id",
+                    "attempt_id", "job_attempt_id", "audio_seconds", "estimate_usd", "dispatch_job_offset_seconds",
+                    "dispatched_at_utc")}, "state": "reconciled",
+                    "generation_id": generation, "provider_reported_cost_usd": data["provider_reported_cost_usd"],
+                    "cost_source": "generation-total-cost"})
+                generations.add(generation)
+            if ledger_total(self.path) + self.remaining > self.budget:
+                self.stopped = True
+        return reused
 
     def arm_transport(self, clip, variant, plan, store, parent, *, job_started_monotonic=None):
         job_started_monotonic = time.monotonic() if job_started_monotonic is None else job_started_monotonic
@@ -314,6 +357,7 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
                 if route.backend == "openrouter":
                     reconcile(writer, budget, transport,
                               max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
+                    reused = spend.confirm(requests, budget.reconciled)
                     result = enrich_result(result, context, transport)
                     finalized = EvidenceRecord.from_bytes(read_bytes(writer.directory / result.evidence.path)).data
                     by_attempt = {r["attempt_id"]: r for r in finalized.get("requests", ())}
@@ -322,6 +366,7 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
                         for key in ("reported_model", "reported_provider"):
                             request[key] = observed.get(key, request[key])
                         request["timing_observation"] = observed.get("timing", request["timing_observation"])
+                        request.update(reconciled_cost(request, budget.reconciled, reused))
                 return AttemptOutcome(Status(result.status), (result.evidence,), result.problems)
             finally:
                 finish()
@@ -353,11 +398,25 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
         elapsed, error=errors, cloud=cloud)
 
 
+def reconciled_cost(request, reconciled, reused):
+    """Report fields for one dispatch's cost after production reconciliation."""
+    data = reconciled.get(request["job_attempt_id"], ({},))[0]
+    if request["attempt_id"] in reused:
+        posted = request["provider_reported_cost_usd"] or None  # a zero response charge is unconfirmed
+        return {"provider_reported_cost_usd": posted, "cost_source": "response-usage" if posted else "estimate",
+                "cost_confirmation": "confirmed" if posted else "unconfirmed",
+                "cost_unconfirmed_reason": "generation-id-reused"}
+    if "cost_source" not in data:
+        return {}
+    return {key: data[key] for key in ("provider_reported_cost_usd", "cost_source", "cost_confirmation")}
+
+
 def cloud_observations(requests, seconds, estimate):
     costs = [r["provider_reported_cost_usd"] for r in requests]
     reported = sum(costs) if costs and all(c is not None for c in costs) else None
     audio = sum(r["audio_seconds"] for r in requests)
     return {"requests": requests, "estimated_cost_usd": estimate, "provider_reported_cost_usd": reported,
+            "conservative_cost_usd": float(sum((charged(r) for r in requests), Decimal(0))),
             "planned_audio_seconds": seconds, "dispatched_audio_seconds": audio,
             "catalog_usd_per_audio_minute": estimate / seconds * 60 if seconds else None,
             "reported_usd_per_audio_minute": reported / audio * 60 if reported is not None and audio else None,

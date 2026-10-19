@@ -200,6 +200,87 @@ def test_reported_overrun_stops_remaining_arms_and_is_persisted(tmp_path):
     assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".1")
 
 
+class GenerationTransport:
+    """Scribe responses whose generation lookups confirm a different charge than the POST usage."""
+
+    def __init__(self, posted=b'{"cost":0.001}', confirmed=.2, *, generation_ids=None):
+        self.posted, self.confirmed, self.generation_ids = posted, confirmed, generation_ids
+        self.calls, self.lookups = [], []
+
+    def __call__(self, request):
+        self.calls.append(request)
+        identifier = (self.generation_ids or {}).get(len(self.calls), f"gen-example-{len(self.calls)}")
+        body = {"text": "Example", "usage": json.loads(self.posted)} if self.posted else {"text": "Example"}
+        return HTTPResponse(200, json.dumps(body).encode(), headers={"x-generation-id": identifier})
+
+    def generation(self, identifier, *, timeout):
+        self.lookups.append(identifier)
+        if self.confirmed is None:
+            return HTTPResponse(404, b'{"error":{}}')
+        return HTTPResponse(200, json.dumps({"data": {"id": identifier, "api_type": "stt", "model": "example-model",
+            "provider_name": "example", "total_cost": self.confirmed}}).encode())
+
+
+def test_confirmed_generation_overrun_stops_the_next_repetition_before_its_post(tmp_path):
+    """Benchmark spend charges confirmed generation costs, not the lower POST usage, before the next POST."""
+    transport = GenerationTransport()
+    reports = run(tmp_path, config("openrouter:elevenlabs/scribe-v2", repeats=2), transport)
+    assert len(transport.calls) == 1
+    assert reports[1]["status"] == "skipped" and "budget exhausted" in reports[1]["error"]
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".2")
+    observed, = reports[0]["cloud"]["requests"]
+    assert observed["provider_reported_cost_usd"] == .2 and observed["cost_source"] == "generation-total-cost"
+    assert reports[0]["cloud"]["provider_reported_cost_usd"] == reports[0]["cloud"]["conservative_cost_usd"] == .2
+
+
+def spend_rows(tmp_path):
+    return [json.loads(line) for line in read_bytes(tmp_path / "spend.jsonl").decode("utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("posted,confirmed", [(b'{"cost":0.05}', .001), (None, .002), (b'{"cost":0}', 0)])
+def test_confirmed_generation_cost_replaces_the_posted_charge(tmp_path, posted, confirmed):
+    report, = run(tmp_path, config("openrouter:elevenlabs/scribe-v2"), GenerationTransport(posted, confirmed))
+    dispatch, completion, correction = spend_rows(tmp_path)
+    assert completion["provider_reported_cost_usd"] == (json.loads(posted)["cost"] if posted else None)
+    assert correction["state"] == "reconciled" and correction["attempt_id"] == dispatch["attempt_id"]
+    assert correction["generation_id"] == "gen-example-1" and correction["provider_reported_cost_usd"] == confirmed
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(str(confirmed))
+    observed, = report["cloud"]["requests"]
+    assert observed["provider_reported_cost_usd"] == confirmed and observed["cost_confirmation"] == "confirmed"
+    assert report["cloud"]["provider_reported_cost_usd"] == report["cloud"]["conservative_cost_usd"] == confirmed
+
+
+def test_unconfirmed_lookup_keeps_the_conservative_estimate(tmp_path, monkeypatch):
+    monkeypatch.setattr("ai_transcribe.cloud_generation.time.sleep", lambda _: None)
+    report, = run(tmp_path, config("openrouter:elevenlabs/scribe-v2"), GenerationTransport(b'{"cost":0}', None))
+    assert [r["state"] for r in spend_rows(tmp_path)] == ["dispatching", "completed"]
+    observed, = report["cloud"]["requests"]
+    assert observed["provider_reported_cost_usd"] is None and observed["cost_source"] == "estimate"
+    assert observed["cost_confirmation"] == "unconfirmed" and report["cloud"]["provider_reported_cost_usd"] is None
+    assert report["cloud"]["conservative_cost_usd"] == observed["estimate_usd"]
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(str(observed["estimate_usd"]))
+
+
+def test_reused_generation_id_is_charged_once_across_repetitions(tmp_path):
+    transport = GenerationTransport(confirmed=.002, generation_ids={1: "gen-example", 2: "gen-example"})
+    reports = run(tmp_path, config("openrouter:elevenlabs/scribe-v2", repeats=2), transport)
+    assert len(transport.calls) == 2
+    assert [r["state"] for r in spend_rows(tmp_path)].count("reconciled") == 1
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".003")
+    second, = reports[1]["cloud"]["requests"]
+    assert second["provider_reported_cost_usd"] == .001 and second["cost_source"] == "response-usage"
+    assert second["cost_unconfirmed_reason"] == "generation-id-reused"
+
+
+def test_restart_charges_confirmed_corrections_before_dispatch(tmp_path):
+    run(tmp_path, config("openrouter:elevenlabs/scribe-v2"), GenerationTransport(confirmed=.05))
+    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".05")
+    with pytest.raises(ValueError, match="ledger exceeds"):
+        bench.run_matrix(corpus(tmp_path), config("openrouter:elevenlabs/scribe-v2"), tmp_path / "results-next",
+            budget_usd=.05, runner=FakeTools(duration=61.25), sampler_factory=no_gpu_sampler,
+            http_transport=lambda request: pytest.fail("dispatch beyond the confirmed ledger"))
+
+
 def test_chunk_overrun_stops_before_next_request(tmp_path):
     recordings = corpus(tmp_path, duration=121.25)
     calls = []
@@ -582,5 +663,27 @@ def test_invalid_or_duplicate_attempt_rows_fail_closed(tmp_path, state):
     row = {"schema": cloud.LEDGER_SCHEMA, "state": state, "attempt_id": "example",
            "estimate_usd": .01, "provider_reported_cost_usd": 0}
     path.write_text((json.dumps(row) + "\n") * 2)
+    with pytest.raises(ValueError):
+        cloud.ledger_total(path)
+
+
+def ledger_row(state, attempt="example", **fields):
+    return {"schema": cloud.LEDGER_SCHEMA, "state": state, "attempt_id": attempt, "estimate_usd": .01,
+            "http_status": 200, "provider_reported_cost_usd": .001, **fields}
+
+
+@pytest.mark.parametrize("rows", [
+    [ledger_row("reconciled", generation_id="gen-example")],
+    [ledger_row("dispatching"), ledger_row("reconciled", generation_id="gen-example")],
+    [ledger_row("completed"), ledger_row("reconciled", generation_id="gen-example"), ledger_row("completed")],
+    [ledger_row("completed"), *[ledger_row("reconciled", generation_id="gen-example")] * 2],
+    [ledger_row("completed"), ledger_row("completed", "other"), ledger_row("reconciled", generation_id="gen-example"),
+     ledger_row("reconciled", "other", generation_id="gen-example")],
+    [ledger_row("completed"), ledger_row("reconciled")],
+    [ledger_row("completed"), ledger_row("reconciled", generation_id="gen-example", provider_reported_cost_usd=None)],
+])
+def test_invalid_generation_confirmations_fail_closed(tmp_path, rows):
+    path = tmp_path / "spend.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with pytest.raises(ValueError):
         cloud.ledger_total(path)

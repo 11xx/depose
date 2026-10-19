@@ -450,16 +450,16 @@ def write_summary(path, reports):
     clouds = cloud_totals(reports)
     if clouds:
         lines.extend(["", "## Cloud observations", "",
-            "Reported costs are unavailable if any dispatched request lacks a provider charge. Catalog costs include chunk context; latency measures each transport call. Quality includes eligible attempts only.", "",
-            "| Language | Arm | Route | Compute | Repeat | Policy | Eligible/attempted | WER | CER | Whole text clips | Whole text WER | Whole text CER | Reported USD | Catalog USD dispatched | Reported/catalog USD per audio min | Request latency p50/p95 s | HTTP failures | Failed/skipped arms |",
-            "|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---|"])
+            "Reported costs take confirmed generation charges over response usage and are unavailable if any dispatched request lacks a confirmed charge. Conservative costs charge such a request its catalog estimate, as the spend ledger does. Catalog costs include chunk context; latency measures each transport call. Quality includes eligible attempts only.", "",
+            "| Language | Arm | Route | Compute | Repeat | Policy | Eligible/attempted | WER | CER | Whole text clips | Whole text WER | Whole text CER | Reported USD | Conservative USD | Catalog USD dispatched | Reported/catalog USD per audio min | Request latency p50/p95 s | HTTP failures | Failed/skipped arms |",
+            "|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---|"])
         for group in clouds:
             values = [group["language"], group["arm"], group["model"], group["compute_type"], group["repeat"],
                 group["region_policy"].get("mode", "off"), f"{group['eligible_clips']}/{group['attempted_clips']}",
                 (group["wer"] or {}).get("rate"), (group["cer"] or {}).get("rate"),
                 group["whole_recording_clips"], (group["whole_recording"]["wer"] or {}).get("rate"),
                 (group["whole_recording"]["cer"] or {}).get("rate"),
-                group["provider_reported_cost_usd"], group["catalog_cost_usd"],
+                group["provider_reported_cost_usd"], group["conservative_cost_usd"], group["catalog_cost_usd"],
                 f"{cell(group['reported_usd_per_audio_minute'])}/{cell(group['catalog_usd_per_audio_minute'])}",
                 f"{cell(group['latency_p50_seconds'])}/{cell(group['latency_p95_seconds'])}",
                 group["http_failures"], f"{group['failed_arms']}/{group['skipped_arms']}"]
@@ -480,6 +480,9 @@ def cloud_totals(reports):
         key = (report["recording"]["language"], v["route"], v["arm"], v["compute_type"], v["repeat"],
                json.dumps(v["region_policy"], sort_keys=True), report["scores"]["normalization"])
         groups.setdefault(key, []).append(report)
+    if not groups:
+        return []
+    from cloud_benchmark import charged
     result = []
     for selected in groups.values():
         group, = language_totals(selected)
@@ -490,6 +493,7 @@ def cloud_totals(reports):
         catalog = sum(r["estimate_usd"] for r in requests)
         latencies = [r["wall_seconds"] for r in requests]
         group.update(provider_reported_cost_usd=reported, catalog_cost_usd=catalog,
+            conservative_cost_usd=float(sum(charged(r) for r in requests)),
             dispatched_audio_seconds=seconds, requests=len(requests),
             reported_usd_per_audio_minute=reported / seconds * 60 if reported is not None and seconds else None,
             catalog_usd_per_audio_minute=catalog / seconds * 60 if seconds else None,

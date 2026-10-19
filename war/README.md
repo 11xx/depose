@@ -260,7 +260,7 @@ catalog estimate, reported cost, latency, HTTP status, `Retry-After`, reported
 provider/model and timing observations. Missing charges and indeterminate
 transport failures consume their catalog estimate. Responses reporting
 zero cost, including HTTP errors, also consume the estimate: a zero provider
-charge does not establish that upstream billing was free. Observations retain
+charge does not establish that upstream billing was free. Completion rows retain
 the reported zero cost.
 Known setup and connection refusals do not consume spend. Budget checks and
 appends share a ledger lock. Malformed ledgers refuse execution; the ledger is
@@ -272,14 +272,29 @@ exclude scheduled pacing and retry waits. Production request evidence records
 the same clock origin and its waits separately; `job_attempt_id` joins to that
 evidence, while `attempt_id` identifies each transport dispatch in the ledger.
 
+OpenRouter arms run the production reconciliation pass after their last
+dispatch. A generation lookup that confirms a `total_cost` appends a
+`reconciled` row with the same `attempt_id`, its `generation_id` and the
+confirmed cost. That cost replaces the completed row's charge, higher or lower,
+and the dispatch and completion rows stay as recorded. A generation ID is
+charged once per ledger: a later dispatch returning the same ID keeps its own
+completed charge and reports `cost_unconfirmed_reason: generation-id-reused`.
+Lookups themselves are not charged. The corrected total is checked against the
+budget before the next arm or repetition dispatches, so a confirmed overrun
+stops the run. A request whose lookup does not confirm a charge keeps its
+completed row's charge.
+
 Per-attempt cloud observations and the cloud summary expose reported and catalog
 USD per dispatched audio minute, request latency, failures and eligible quality.
 The raw response's carried timing structure is `none`, `segment` or `word`;
 OpenRouter's accepted basis and degradation reason come from the production
 structured-timing contract. Generation metadata is retrieved through the wrapped
 transport and the production reconciliation pass before projecting or scoring
-native timing. Per-attempt reports retain the resulting supplier identities and
-timing observations; the spend ledger preserves the dispatch-time billing observation.
+native timing. Per-attempt reports retain the resulting supplier identities,
+timing observations and reconciled `provider_reported_cost_usd`, `cost_source`
+and `cost_confirmation`. Arm and summary totals add `conservative_cost_usd`,
+which charges a request without a confirmed charge its catalog estimate, as the
+ledger does. Ledger completion rows preserve the dispatch-time billing observation.
 Ledger timing observations have no generation-lookup identity. Qualified routes
 therefore record degraded `missing-reported-provider` timing in those dispatch rows;
 reconciled per-attempt reports can accept timing after confirming the supplier.
