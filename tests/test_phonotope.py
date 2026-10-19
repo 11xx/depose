@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
@@ -361,18 +362,31 @@ def test_execution_failure_falls_back_or_refuses_required_regions(context, tmp_p
 
 @pytest.mark.parametrize("operation", ["detect", "verify"])
 @pytest.mark.parametrize("required", [False, True])
-def test_timeout_kills_process_and_preserves_typed_cause(context, tmp_path, monkeypatch, operation, required):
+def test_timeout_kills_process_and_preserves_typed_cause(context, tmp_path, monkeypatch, command_timeout, operation,
+                                                        required):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     pinned = executable(tmp_path, policy.paths, "hang" if operation == "detect" else "verify-hang")
+    hung = [pinned.identity["path"], operation]
+    started = Path(pinned.identity["path"]).with_suffix(".pid")
     run = PinnedExecutable.run
+    communicate = subprocess.Popen.communicate
     timeouts = []
 
     def limited(self, arguments, *, timeout):
         timeouts.append(timeout)
         return run(self, arguments, timeout=.25 if arguments[0] == operation else timeout)
 
+    def after_startup(self, *args, **kwargs):
+        # The short timeout must measure the hang, not how long a loaded machine takes to start the stub.
+        if self.args[:2] == hung:
+            deadline = time.monotonic() + command_timeout
+            while not started.exists() and self.poll() is None and time.monotonic() < deadline:
+                time.sleep(.01)
+        return communicate(self, *args, **kwargs)
+
     monkeypatch.setattr(PinnedExecutable, "run", limited)
+    monkeypatch.setattr(subprocess.Popen, "communicate", after_startup)
     calls = []
 
     def worker(*args, **kwargs):
@@ -387,7 +401,7 @@ def test_timeout_kills_process_and_preserves_typed_cause(context, tmp_path, monk
     assert timeouts == [120 + 120 * 100 / 3600] * (1 if operation == "detect" else 2)
     problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_FAILED)
     assert f"phonotope {operation} timed out" in problem.message
-    pid = int(read_bytes(Path(pinned.identity["path"]).with_suffix(".pid")).decode("utf-8"))
+    pid = int(read_bytes(started).decode("utf-8"))
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
     assert verify_bundle(Path(request.bundle_dir)) == ()

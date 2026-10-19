@@ -312,7 +312,10 @@ def main(mode):
     if mode in ("hang", "verify-hang") and operation == ("verify" if mode == "verify-hang" else "detect"):
         import os
         import time
-        Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
+        started = Path(__file__).with_suffix(".pid")
+        partial = started.with_name(started.name + ".partial")
+        partial.write_text(str(os.getpid()))
+        os.replace(partial, started)
         time.sleep(60)
     if mode in ("metadata-limit", "asset-integrity") or mode == "verify-asset-integrity" and operation == "verify":
         code = "asset-integrity" if "asset-integrity" in mode else "metadata-limit"
