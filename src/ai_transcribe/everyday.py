@@ -378,6 +378,12 @@ def render(bundle, directory, *, promote=False):
         for format, name in (("md", "transcript.md"), ("segments-jsonl", "segments.jsonl")):
             convert(bundle, projection=primary, format=format, output=export / name)
             outputs.extend((export / name, descriptor_path(export / name)))
+    correction = contribution.data.get("correction") if contribution else None
+    if correction:
+        suffix = "" if owns_primary else f"-{names[primary]}"
+        for format, name in (("md", f"transcript{suffix}.normalized.md"), ("segments-jsonl", f"segments{suffix}.normalized.jsonl")):
+            convert(bundle, projection=correction["projection"]["id"], format=format, output=export / name)
+            outputs.extend((export / name, descriptor_path(export / name)))
     others = tuple(p["projection_id"] for p in passes if p["projection_id"] != primary)
     diff_name = "transcript.diff.md" if owns_primary else f"transcript-{names[primary]}.diff.md"
     if others:

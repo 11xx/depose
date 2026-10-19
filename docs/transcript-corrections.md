@@ -125,3 +125,19 @@ An empty or candidate-only rule set, or one whose rules match nothing, still
 publishes a contribution: its transformation record has `no_op: true` and no
 edits, and the corrected projection's text equals its source. Correcting a
 corrected projection with the same rules changes nothing.
+
+### Normalized exports
+
+Conversion stays a reader: no converter discovers or applies rules, and a
+render replays only what a contribution recorded. Rendering a correction
+bundle with `ai_transcribe.everyday.render` converts its corrected projection
+through the ordinary Markdown and segment JSONL converters into
+`transcript.normalized.md` and `segments.normalized.jsonl`, each with an
+ordinary `.conversion.json` descriptor that `verify_conversion` replays byte
+for byte. `transcript.md` and `segments.jsonl` keep describing the
+untransformed selected projection. When another bundle owns the directory's
+primary transcript, the names carry the route, as in
+`transcript-<route>.normalized.md`. Any other export of the corrected
+projection selects it by ID, for example
+`convert(bundle, projection=corrected, format="vtt", output=...)`. Applying
+newer rules is a new correction, never a render option.

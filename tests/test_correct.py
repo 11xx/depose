@@ -9,6 +9,7 @@ from ai_transcribe.correct import correct
 from ai_transcribe.corrections import SCHEMA, TOKENIZER, UNICODE_POLICY
 from ai_transcribe.domain import ErrorCode, EvidenceRecord, Processing, ProviderFailure, ResultKind, Utterance
 from ai_transcribe.evidence import read_bytes, verify_bundle
+from ai_transcribe.everyday import render
 from ai_transcribe.provider import job_result, provide
 from test_cohere_route import engine_worker, install
 from test_media_stages import FakeTools
@@ -233,3 +234,27 @@ def test_incomplete_selected_window_refuses_and_source_stays_readable(context, t
     output = tmp_path / "exports" / "transcript.md"
     convert(source, format="md", output=output)
     assert verify_conversion(source, output) == ()
+
+
+def test_normalized_exports_replay_and_transcript_keeps_the_untransformed_selection(context, tmp_path):
+    """Renders add normalized exports through ordinary converters; transcript.md stays untransformed."""
+    source = transcribe(context, tmp_path)
+    destination = Path(correct(source, rules(RULE), store=context[2]).data["bundle_dir"])
+    selected = contribution(destination)
+    output = tmp_path / "out"
+    render(destination, output)
+    assert "whispr then" in (output / "transcript.md").read_text()
+    assert "Whisper then" in (output / "transcript.normalized.md").read_text()
+    assert "Whisper then" in (output / "segments.normalized.jsonl").read_text()
+    for name in ("transcript.md", "transcript.normalized.md", "segments.normalized.jsonl"):
+        assert verify_conversion(destination, output / name) == ()
+    descriptor = json.loads((output / "transcript.normalized.md.conversion.json").read_text())
+    assert descriptor["source"]["projection_id"] == selected.data["correction"]["projection"]["id"]
+    rendered = tree(output)
+    replay = tmp_path / "replay"
+    render(destination, replay)
+    assert {name: body for name, body in tree(replay).items() if "normalized" in name} == {
+        name: body for name, body in rendered.items() if "normalized" in name}
+    explicit = tmp_path / "explicit" / "transcript.md"
+    convert(destination, projection=selected.data["correction"]["projection"]["id"], format="md", output=explicit)
+    assert explicit.read_bytes() == (output / "transcript.normalized.md").read_bytes()
