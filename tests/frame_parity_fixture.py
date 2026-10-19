@@ -186,14 +186,23 @@ print(json.dumps(result, allow_nan=False))
 """
 
 
+def seconds(value):
+    if not 0 < float(value) < math.inf:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a positive finite number of seconds")
+    return float(value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phonotope", required=True, type=Path)
     parser.add_argument("--qualification-directory", required=True, type=Path)
     parser.add_argument("--scratch", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--command-timeout", type=seconds, default=600.,
+                        help="seconds each phonotope or oracle command may run (default 600)")
     args = parser.parse_args()
     binary, qualification = args.phonotope.resolve(), args.qualification_directory.resolve()
+    timeout = args.command_timeout
     args.scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.scratch) as temporary:
         root = Path(temporary)
@@ -212,7 +221,7 @@ def main():
         subprocess.run([str(binary), "detect", "--pcm", str(pcm), "--samples", str(samples),
             "--sha256", digest(pcm.read_bytes()), "--clock", '{"offset":0.0,"rate":0.0000625}',
             "--threads", "1", "--device", "cpu", "--out", str(directory), "--json"],
-            check=True, capture_output=True)
+            check=True, capture_output=True, timeout=timeout)
         evidence = json.loads((directory / "evidence.json").read_bytes())
         for p in evidence["passes"]:
             if p["options"]["kind"] == "detector":
@@ -223,7 +232,8 @@ def main():
                              for p in sorted(directory.iterdir())}})
         for case in cases:
             directory = root / case["id"]
-            checked = subprocess.run([str(binary), "verify", str(directory), "--json"], capture_output=True, text=True)
+            checked = subprocess.run([str(binary), "verify", str(directory), "--json"], capture_output=True, text=True,
+                                     timeout=timeout)
             if checked.returncode:
                 raise ValueError(f"{case['id']}: {checked.stdout} {checked.stderr}")
             (directory / "verified.json").write_text(json.dumps(json.loads(checked.stdout)["result"]))
@@ -232,11 +242,13 @@ def main():
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "UV_CACHE_DIR": str(root / "uv-cache")}
         result = subprocess.run(["uv", "run", "--frozen", "--no-sync", "--offline", "python", "-c", ORACLE,
                                  str(root), str(input_path)], cwd=qualification, env=env,
-                                check=True, capture_output=True, text=True)
+                                check=True, capture_output=True, text=True, timeout=timeout)
         fixture = {"schema": "ai-transcribe-frame-parity/1",
-                   "phonotope_version": subprocess.check_output([str(binary), "--version"], text=True).strip(),
+                   "phonotope_version": subprocess.check_output([str(binary), "--version"], text=True,
+                                                                timeout=timeout).strip(),
                    "phonotope_sha256": digest(binary.read_bytes()),
-                   "bundle_phonotope_version": subprocess.check_output([str(binary), "--version"], text=True).strip(),
+                   "bundle_phonotope_version": subprocess.check_output([str(binary), "--version"], text=True,
+                                                                       timeout=timeout).strip(),
                    "bundle_phonotope_sha256": digest(binary.read_bytes()),
                    "oracle_sha256": {name: digest((qualification / name).read_bytes())
                                      for name in ("policy.py", "detect.py", "prepare.py")},

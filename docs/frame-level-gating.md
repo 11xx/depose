@@ -102,6 +102,8 @@ uv run python tests/frame_parity_fixture.py \
 ```
 
 The oracle subprocess uses `uv run --frozen --no-sync --offline` and disables
-Python bytecode writes. Bundle construction and CPU inference stay in the supplied
+Python bytecode writes. Each phonotope and oracle command may run for
+`--command-timeout` seconds (default 600); one that runs longer is killed and
+stops generation. Bundle construction and CPU inference stay in the supplied
 scratch directory; the qualification checkout is read-only. Model downloads,
 GPU inference and recognizer calls are unnecessary for parity verification.

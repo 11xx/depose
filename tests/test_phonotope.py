@@ -33,9 +33,10 @@ def executable(tmp_path, paths, mode):
     return register_executable("phonotope", binary, paths=paths)
 
 
-def native_executable():
+def native_executable(version_timeout):
     binary = Path(os.environ["PHONOTOPE_BIN"]).absolute()
-    version = subprocess.run([str(binary), "--version"], check=True, capture_output=True).stdout.decode().strip()
+    version = subprocess.run([str(binary), "--version"], check=True, capture_output=True,
+                             timeout=version_timeout).stdout.decode().strip()
 
     def run(arguments, *, timeout):
         return subprocess.run([str(binary), *arguments], check=True, capture_output=True, timeout=timeout)
@@ -248,7 +249,7 @@ def test_published_aed_failures_retain_outcomes_and_never_gate(context, tmp_path
 
 @pytest.mark.parametrize("real", [False, pytest.param(True, marks=pytest.mark.skipif(
     not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into native CUDA-unavailable evidence"))])
-def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, real):
+def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, command_timeout, real):
     from ai_transcribe.local.assets import LocalPaths
     from ai_transcribe.region_pass import ReturnedRegionMap
     from ai_transcribe.region_policy import RegionPolicy
@@ -257,7 +258,7 @@ def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, r
 
     reference, writer = audio
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    pinned = (native_executable() if real else
+    pinned = (native_executable(command_timeout) if real else
               executable(tmp_path, paths, "cuda-unavailable"))
     speech_map = PhonotopeRegionsAdapter().classify(reference, pinned, work_directory=tmp_path,
         options={"device": "cuda", "threads": 1}, writer=writer)
@@ -520,13 +521,13 @@ def test_observe_empty_vocal_review_and_conversion_have_coverage_subject(context
 
 
 @pytest.mark.skipif(not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into real CPU detection")
-def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
+def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path, command_timeout):
     from ai_transcribe.local.assets import LocalPaths
 
     prepared, writer = audio
     paths = LocalPaths(data=tmp_path / "local", cache=tmp_path / "cache", config=tmp_path / "config", hub=tmp_path / "hub")
     binary = Path(os.environ["PHONOTOPE_BIN"]).absolute()
-    pinned = native_executable()
+    pinned = native_executable(command_timeout)
     result = PhonotopeRegionsAdapter().classify(prepared, pinned, work_directory=tmp_path,
                                                options={"device": "cpu", "threads": 1}, writer=writer)
     assert result.duration == prepared.duration and prepared.record in result.references
@@ -546,14 +547,15 @@ def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path):
     replay.mkdir()
     for name, ref in {**result.options["bundle"]["files"], "manifest.json": result.options["bundle"]["manifest"]}.items():
         shutil.copyfile(writer.directory / ref["path"], replay / name)
-    checked = subprocess.run([str(binary), "verify", str(replay), "--json"], capture_output=True)
+    checked = subprocess.run([str(binary), "verify", str(replay), "--json"], capture_output=True, timeout=command_timeout)
     assert checked.returncode == 0, checked.stdout.decode()
     for mode in ("energy", "aed-only", "three-class", "singing", "music", "tail", "partial", "smoothing",
                  "conflict", "conflict-singing", "conflict-music", "presence", "sparse-spikes"):
         destination = tmp_path / ("synthetic-" + mode)
         bundle(destination, {"pcm_sha256": str(prepared.content.sha256), "samples": prepared.samples,
                             "sample_rate": 16000, "format": "s16le-mono", "clock": prepared.clock.to_dict()}, mode)
-        checked = subprocess.run([str(binary), "verify", str(destination), "--json"], capture_output=True)
+        checked = subprocess.run([str(binary), "verify", str(destination), "--json"], capture_output=True,
+                                 timeout=command_timeout)
         assert checked.returncode == 0, checked.stdout.decode()
 
 
@@ -573,11 +575,11 @@ def test_retained_prerelease_document_is_refused_as_contract_mismatch(audio, tmp
 
 @pytest.mark.skipif(not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into native energy-only evidence")
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_real_unrequested_aed_resolved_device(audio, tmp_path, device):
+def test_real_unrequested_aed_resolved_device(audio, tmp_path, command_timeout, device):
     from ai_transcribe.phonotope import _bundle, _invoke
 
     reference, _ = audio
-    pinned = native_executable()
+    pinned = native_executable(command_timeout)
     directory = tmp_path / "energy-only"
     detected = _invoke(pinned, ["detect", "--pcm", str(reference.path), "--clock",
         json.dumps(reference.clock.to_dict()), "--sha256", str(reference.content.sha256),

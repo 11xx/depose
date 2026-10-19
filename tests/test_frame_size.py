@@ -22,7 +22,7 @@ from test_regions import MapSegmenter, audio, low, selected
 PRODUCER = Producer("example", "1")
 
 
-def test_synthetic_hour_keeps_region_and_plan_records_compact(tmp_path):
+def test_synthetic_hour_keeps_region_and_plan_records_compact(tmp_path, command_timeout):
     source = tmp_path / "example.webm"
     source.write_bytes(b"synthetic audio")
     tools = FakeTools(duration=3600)
@@ -45,7 +45,7 @@ def test_synthetic_hour_keeps_region_and_plan_records_compact(tmp_path):
             write_documents(directory, evidence)
             if os.environ.get("PHONOTOPE_BIN"):
                 checked = subprocess.run([os.environ["PHONOTOPE_BIN"], "verify", str(directory), "--json"],
-                                         capture_output=True, text=True)
+                                         capture_output=True, text=True, timeout=command_timeout)
                 assert checked.returncode == 0, checked.stdout + checked.stderr
             verified, _, members = _bundle(directory, summary(directory), reference)
             retained = {member["path"]: writer.add_file(directory / member["path"], extension="track"
