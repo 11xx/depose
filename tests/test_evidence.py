@@ -116,7 +116,7 @@ def test_writer_claim_refuses_concurrency_and_unpublished_remnants(tmp_path):
     assert before == sorted(directory.rglob("*"))
 
 
-def test_writer_claim_is_shared_across_processes(tmp_path):
+def test_writer_claim_is_shared_across_processes(tmp_path, command_timeout):
     directory = tmp_path / "bundle"
     with writer(directory) as output:
         script = '''
@@ -129,7 +129,8 @@ try:
 except ProviderFailure as error:
     print(error.problem.code.value)
 '''
-        result = subprocess.run([sys.executable, "-c", script, str(directory)], capture_output=True, text=True, check=True)
+        result = subprocess.run([sys.executable, "-c", script, str(directory)], capture_output=True, text=True, check=True,
+                                timeout=command_timeout)
         assert result.stdout.strip() == "publication-conflict"
         output.finish()
     assert verify_bundle(directory) == ()
@@ -375,14 +376,15 @@ print(count)
 '''
 
 
-def test_process_crash_at_every_durability_boundary(tmp_path):
+def test_process_crash_at_every_durability_boundary(tmp_path, command_timeout):
     completed = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(tmp_path / "complete"), "0"],
-                               capture_output=True, text=True, check=True)
+                               capture_output=True, text=True, check=True, timeout=command_timeout)
     boundaries = int(completed.stdout)
     assert boundaries > 10
     for step in range(1, boundaries + 1):
         directory = tmp_path / f"crash-{step}"
-        result = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(directory), str(step)], capture_output=True)
+        result = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(directory), str(step)], capture_output=True,
+                                timeout=command_timeout)
         assert result.returncode == 77
         for path in (directory / "files").glob("*"):
             assert read_bytes(path) == b"Example bytes"

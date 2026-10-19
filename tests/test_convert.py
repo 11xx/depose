@@ -214,27 +214,27 @@ def test_conversion_requires_no_inference_credentials_network_or_subprocess(bund
 
 
 @pytest.mark.parametrize("format", OUTPUTS)
-def test_cli_subprocess_acceptance(bundle, tmp_path, format):
+def test_cli_subprocess_acceptance(bundle, tmp_path, command_timeout, format):
     output = tmp_path / OUTPUTS[format]
     command = [sys.executable, "-m", "ai_transcribe", "convert", str(bundle), "--projection", TIMED,
                "--format", format, "--output", str(output)]
-    process = subprocess.run([*command, "--json"], capture_output=True)
+    process = subprocess.run([*command, "--json"], capture_output=True, timeout=command_timeout)
     assert process.returncode == 0, process.stderr.decode()
     assert process.stdout == read_bytes(descriptor_path(output))
     assert json.loads(process.stdout)["schema"] == "ai-transcribe-conversion/1"
-    again = subprocess.run(command, capture_output=True)
+    again = subprocess.run(command, capture_output=True, timeout=command_timeout)
     assert again.returncode == 0 and b"Wrote" in again.stdout
     assert verify_conversion(bundle, output) == ()
 
 
-def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path):
+def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path, command_timeout):
     command = [sys.executable, "-m", "ai_transcribe", "convert", str(bundle), "--json"]
-    invalid = subprocess.run(command, capture_output=True)
+    invalid = subprocess.run(command, capture_output=True, timeout=command_timeout)
     assert invalid.returncode == 2
     assert json.loads(invalid.stdout)["problems"][0]["code"] == "invalid-request"
     (bundle / "manifest.json").unlink()
     corrupt = subprocess.run([*command, "--projection", TIMED, "--format", "md",
-                              "--output", str(tmp_path / "result.md")], capture_output=True)
+                              "--output", str(tmp_path / "result.md")], capture_output=True, timeout=command_timeout)
     assert corrupt.returncode == 1
     assert json.loads(corrupt.stdout)["problems"][0]["code"] == "bundle-invalid"
 

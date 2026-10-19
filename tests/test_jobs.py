@@ -281,8 +281,9 @@ with JobStore(Path(sys.argv[1])) as store:
 
 
 @pytest.mark.parametrize("boundary", ["submission", "registration", "dispatch"])
-def test_process_crash_retains_submission_and_never_resends(tmp_path, boundary):
-    result = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(tmp_path), boundary], capture_output=True)
+def test_process_crash_retains_submission_and_never_resends(tmp_path, command_timeout, boundary):
+    result = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(tmp_path), boundary], capture_output=True,
+                            timeout=command_timeout)
     assert result.returncode == 77, result.stderr
     with JobStore(tmp_path) as store:
         receipt = store.submit({"source": "example.wav"}, operation_key="example-crash-key")
