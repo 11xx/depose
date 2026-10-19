@@ -49,8 +49,10 @@ class PlanRequest(Wire):
             raise ValueError("select a preset or an explicit route")
         if self.backend not in ("auto", "local", "openai", "openrouter"):
             raise ValueError("unknown backend")
-        if self.sort not in ("preset", "speed") or self.use_case not in (None, *catalog.presets.USE_CASES):
+        if self.sort not in ("preset", "speed"):
             raise ValueError("unknown candidate ordering")
+        if self.use_case not in (None, *catalog.presets.USE_CASES):
+            raise ValueError("unknown use case")
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,18 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
     """Resolve a request without dispatch; cloud routes retain explicit activation conditions."""
     policy = policy.with_overrides(prefer=request.prefer, fallback=request.fallback)
     request = replace(request, region_policies=effective_region_policies(sources=request.region_policies))
+    if request.use_case is not None:
+        try:
+            designated = catalog.use_case_route(request.use_case)
+        except ValueError as exc:
+            return _invalid(str(exc), use_case=request.use_case)
+        if request.route not in (None, designated):
+            return _invalid("The use case designates another model than the explicit route",
+                            use_case=request.use_case, route=request.route, designated=designated)
+        if request.backend not in ("auto", designated.split(":", 1)[0]):
+            return _invalid("The use case designates a model outside the requested backend",
+                            use_case=request.use_case, backend=request.backend, designated=designated)
+        request = replace(request, route=designated, preset=None)
     if request.backend != "auto" or request.route is not None:
         kind = ("local" if request.route.startswith("local:") else "cloud") if request.route else (
             "local" if request.backend == "local" else "cloud")
@@ -122,9 +136,7 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
             return _invalid("Explicit route is absent from provider observations", route=request.route)
         selected = (request.route,)
     else:
-        pool = (*catalog.USE_CASE_CANDIDATES.get(request.use_case, ()),
-                *catalog.PRESETS[request.preset].candidates)
-        candidates = tuple({(row.backend, row.model): row for row in pool}.values())
+        candidates = catalog.PRESETS[request.preset].candidates
         if request.query.diarization:
             pool = (*candidates, *catalog.cloud_candidates())
             candidates = tuple({(row.backend, row.model): row for row in pool
@@ -133,8 +145,6 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
             candidates = (*candidates, catalog.SPECIAL_CANDIDATES["timestamps"])
         if request.sort == "speed":
             candidates = tuple(sorted(candidates, key=lambda row: row.speed_factor or 0, reverse=True))
-        if request.use_case:
-            candidates = tuple(sorted(candidates, key=lambda row: row.use_cases.get(request.use_case, 0), reverse=True))
         local = tuple(route.id for route in observations if route.backend == "local"
                       and request.backend in ("auto", "local")
                       and next((row.auto_select for row in catalog.LOCAL_CANDIDATES if row.engine == route.engine
@@ -159,6 +169,8 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
             activation = "local-unavailable" if policy.prefer == "local" else "cloud-route-unavailable"
         rationale = (f"Eligible {kind} candidate; prefer={policy.prefer}, fallback={policy.fallback}; "
                      f"sort={request.sort}, use_case={request.use_case}")
+        if request.use_case:
+            rationale = f"Designated {request.use_case} model; prefer={policy.prefer}, fallback={policy.fallback}"
         if route.warnings:
             rationale += "; " + "; ".join(route.warnings)
         counts[kind] += 1

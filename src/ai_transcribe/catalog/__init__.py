@@ -7,7 +7,7 @@ from typing import Any
 
 from ..domain import Sha256, json_bytes
 from .presets import (CATALOG_CANDIDATES, PRESETS, PRESET_SNAPSHOT_DATE, SPECIAL_CANDIDATES,
-                     USE_CASE_CANDIDATES, USE_CASE_ALIASES, ModelCandidate)
+                     USE_CASES, USE_CASE_ALIASES, ModelCandidate)
 from .features import FeatureSupport, local_support
 
 
@@ -112,10 +112,24 @@ def gpu_memory_requirement(model: str, compute_type: str, *, input_seconds=None)
 
 def cloud_candidates() -> tuple[ModelCandidate, ...]:
     candidates = (*CATALOG_CANDIDATES, *SPECIAL_CANDIDATES.values(),
-                  *(candidate for rows in USE_CASE_CANDIDATES.values() for candidate in rows),
                   *(candidate for preset in PRESETS.values() for candidate in preset.candidates))
     unique = {(candidate.backend, candidate.model): candidate for candidate in candidates}
     return tuple(unique[key] for key in sorted(unique))
+
+
+def use_case_route(use_case: str) -> str:
+    """Route ID of the one candidate with the use case's highest positive leaning."""
+    leanings = {f"{row.backend}:{row.model}": row.use_cases.get(use_case, 0) for row in cloud_candidates()}
+    top = max(leanings.values())
+    routes = sorted(route for route, leaning in leanings.items() if leaning == top)
+    if top <= 0 or len(routes) != 1:
+        raise ValueError(f"use case {use_case} needs one catalog model with its highest positive leaning; "
+                         f"found {', '.join(routes) if top > 0 else 'none'}")
+    return routes[0]
+
+
+def use_case_routes() -> dict[str, str]:
+    return {use_case: use_case_route(use_case) for use_case in USE_CASES}
 
 
 def _json(value: Any) -> Any:
@@ -136,11 +150,13 @@ def catalog_snapshot() -> dict[str, Any]:
         "unclassified_local_gpu_memory": [_json(asdict(row)) for row in UNKNOWN_MEMORY],
         "presets": {name: [f"{candidate.backend}:{candidate.model}" for candidate in preset.candidates]
                     for name, preset in PRESETS.items()},
-        "use_case_candidates": {name: [f"{candidate.backend}:{candidate.model}" for candidate in rows]
-                                for name, rows in USE_CASE_CANDIDATES.items()},
         "use_case_aliases": dict(USE_CASE_ALIASES),
     }
 
 
 def catalog_digest() -> Sha256:
     return Sha256.of(json_bytes(catalog_snapshot()))
+
+
+# A catalog without one designated model per use case fails at import.
+use_case_routes()

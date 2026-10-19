@@ -26,7 +26,8 @@ def _parse_args(argv):
     parser.add_argument("--preset", choices=preset_names(), default="balanced")
     parser.add_argument("--sort", choices=("preset", "speed"), default=os.environ.get("AI_TRANSCRIBE_SORT") or "preset")
     parser.add_argument("--for", dest="for_use_case", choices=USE_CASE_CHOICES, type=canonical_use_case,
-                        help="Favor eligible cloud routes for the material or evidence purpose")
+                        help="Select the catalog model designated for the use case, as --model does; "
+                             "--list-presets names each one")
     parser.add_argument("--timestamps", choices=("chunk", "segment", "word"), default="chunk",
                         help="Request timing evidence; word timing can use an explicit align pass")
     parser.add_argument("--diarize", action="store_true", help="Require verified speaker diarization and verifiable price")

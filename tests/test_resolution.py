@@ -5,7 +5,7 @@ import pytest
 from ai_transcribe import catalog
 from ai_transcribe.domain import ErrorCode, ProviderEnvelope, Sha256, json_bytes
 from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
-from ai_transcribe.resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan
+from ai_transcribe.resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, first_refusal, resolve_plan
 from test_provider_list import install_assets, policy
 
 
@@ -198,33 +198,78 @@ def test_plan_has_no_http_or_worker_dispatch(policy, monkeypatch):
     assert response.data and resolved.routes
 
 
-@pytest.mark.parametrize('use_case,model', [
-    ('evidence', 'elevenlabs/scribe-v2'),
-    ('medical', 'elevenlabs/scribe-v2-medical'),
-])
-def test_specialist_use_cases_prefer_scribe_without_bypassing_selection_policy(policy, tmp_path, use_case, model):
-    policy = replace(policy, as_of='2026-10-10')
-    for preset in catalog.PRESETS:
-        result = resolve_plan(PlanRequest(ProviderQuery(60), preset=preset,
-                              backend='openrouter', use_case=use_case), policy)
-        resolved = RoutePlan.from_dict(result.data)
-        ids = [entry.route.id for entry in resolved.routes]
-        assert ids[0] == 'openrouter:' + model
-        assert len(ids) == len(set(ids)) and all(entry.route.backend == 'openrouter' for entry in resolved.routes)
+def test_use_case_plans_its_designated_model_ahead_of_an_eligible_local_route(policy, tmp_path):
+    # Rejects `--for` as a ranking hint that keeps an eligible local route or preset fallbacks first.
     install_assets(policy, tmp_path)
-    result = resolve_plan(PlanRequest(ProviderQuery(60), use_case=use_case), policy)
-    routes = RoutePlan.from_dict(result.data).routes
-    assert routes[0].route.backend == 'local'
-    assert next(r.route.id for r in routes if r.route.backend == 'openrouter') == 'openrouter:' + model
-    result = resolve_plan(PlanRequest(ProviderQuery(60), backend='openrouter', use_case=use_case),
-                          replace(policy, max_cost_usd=.002))
-    assert RoutePlan.from_dict(result.data).routes[0].route.id == 'openrouter:microsoft/mai-transcribe-2'
-    result = resolve_plan(PlanRequest(ProviderQuery(60), backend='openai', use_case=use_case), policy)
-    routes = RoutePlan.from_dict(result.data).routes
-    assert routes[0].route.id == 'openai:gpt-transcribe'
-    assert all(r.route.backend == 'openai' for r in routes)
-    result = resolve_plan(PlanRequest(ProviderQuery(60), route='openai:gpt-transcribe', use_case=use_case), policy)
-    assert [r.route.id for r in RoutePlan.from_dict(result.data).routes] == ['openai:gpt-transcribe']
+    for use_case in ('tech', 'technical'):
+        response = resolve_plan(PlanRequest(ProviderQuery(60), use_case=use_case), policy)
+        resolved = RoutePlan.from_dict(response.data)
+        assert not response.problems
+        assert [entry.route.id for entry in resolved.routes] == ['openai:gpt-transcribe']
+        assert resolved.routes[0].activation == 'initial'
+        assert (resolved.request.route, resolved.request.use_case, resolved.request.preset) == (
+            'openai:gpt-transcribe', 'technical', None)
+        assert all(entry.reason == 'not-requested' for entry in resolved.skipped)
+
+
+@pytest.mark.parametrize('preset', ['cheap', 'fast'])
+def test_evidence_use_case_plans_scribe_outside_a_preset_that_lacks_it(policy, preset):
+    # Rejects `--for evidence` that only joins or reorders the preset pool.
+    assert 'elevenlabs/scribe-v2' not in {row.model for row in catalog.PRESETS[preset].candidates}
+    response = resolve_plan(PlanRequest(ProviderQuery(60), preset=preset, use_case='evidence'),
+                            replace(policy, as_of='2026-10-10'))
+    resolved = RoutePlan.from_dict(response.data)
+    assert [entry.route.id for entry in resolved.routes] == ['openrouter:elevenlabs/scribe-v2']
+    assert resolved.request.preset is None
+
+
+@pytest.mark.parametrize('restriction,reason,code', [
+    ({'offline': True}, 'offline-mode', ErrorCode.ROUTE_EXHAUSTED),
+    ({'credentials': {'openrouter': True}}, 'credential-absent', ErrorCode.CREDENTIAL_UNAVAILABLE),
+    ({'max_cost_usd': .001}, 'cost-ceiling-exceeded', ErrorCode.COST_CEILING_EXCEEDED),
+])
+def test_ineligible_designated_model_refuses_with_its_reason_and_no_substitute(policy, tmp_path, restriction,
+                                                                               reason, code):
+    # Rejects a designated model replaced by a local, cheaper or credentialed route.
+    install_assets(policy, tmp_path)
+    response = resolve_plan(PlanRequest(ProviderQuery(600), use_case='technical'), replace(policy, **restriction))
+    resolved = RoutePlan.from_dict(response.data)
+    assert not resolved.routes
+    skipped = {entry.route.id: entry for entry in resolved.skipped}
+    designated = skipped.pop('openai:gpt-transcribe')
+    assert designated.reason == 'ineligible' and reason in designated.eligibility_reasons
+    assert {entry.reason for entry in skipped.values()} == {'not-requested'}
+    route, problem = first_refusal(resolved)
+    assert route == 'openai:gpt-transcribe' and problem.code is code
+
+
+def test_use_case_refuses_another_explicit_route_or_backend(policy):
+    # Rejects a `--for` request that silently plans a model other than its designated one.
+    for request in (PlanRequest(ProviderQuery(60), route='openrouter:microsoft/mai-transcribe-2', use_case='technical'),
+                    PlanRequest(ProviderQuery(60), backend='openrouter', use_case='technical')):
+        response = resolve_plan(request, policy)
+        assert [problem.code for problem in response.problems] == [ErrorCode.INVALID_REQUEST] and not response.data
+    response = resolve_plan(PlanRequest(ProviderQuery(60), route='openai:gpt-transcribe', use_case='technical'), policy)
+    assert [entry.route.id for entry in RoutePlan.from_dict(response.data).routes] == ['openai:gpt-transcribe']
+
+
+@pytest.mark.parametrize('use_case,model,leanings', [
+    ('technical', 'openai/gpt-transcribe', {'technical': 2}),
+    ('medical', 'elevenlabs/scribe-v2-medical', {}),
+])
+def test_catalog_without_one_top_positive_leaning_fails_use_case_validation(policy, monkeypatch, use_case, model,
+                                                                             leanings):
+    # Rejects a catalog where `--for` would choose between tied models or designate an unfavored one.
+    from ai_transcribe.surface import ProvideRequest
+
+    monkeypatch.setattr(catalog, 'CATALOG_CANDIDATES', tuple(
+        replace(row, use_cases=leanings) if row.model == model else row for row in catalog.CATALOG_CANDIDATES))
+    response = resolve_plan(PlanRequest(ProviderQuery(60), use_case=use_case), policy)
+    assert [problem.code for problem in response.problems] == [ErrorCode.INVALID_REQUEST] and not response.data
+    with pytest.raises(ValueError, match=use_case):
+        catalog.use_case_routes()
+    with pytest.raises(ValueError, match=use_case):
+        ProvideRequest('example.wav', 'example-bundle', use_case=use_case)
 
 
 def test_best_never_plans_mai_transcribe_1_5_even_when_mai_2_is_ineligible(policy, monkeypatch):
@@ -261,16 +306,16 @@ def test_explicit_model_plans_mai_transcribe_1_5(policy):
     assert [entry.route.id for entry in resolved.routes] == ['openrouter:microsoft/mai-transcribe-1.5']
 
 
-def test_verbatim_use_case_ranks_mai_transcribe_2_first(policy):
-    # Rejects MAI-Transcribe 1.5, or a route with no verbatim leaning, leading `--for verbatim`.
+def test_use_case_designations_follow_the_unique_top_positive_leaning(policy):
+    # Rejects MAI-Transcribe 1.5, or a route with no verbatim leaning, as the `--for verbatim` model.
+    assert catalog.use_case_routes() == {
+        'technical': 'openai:gpt-transcribe', 'verbatim': 'openrouter:microsoft/mai-transcribe-2',
+        'readable': 'openai:gpt-transcribe', 'evidence': 'openrouter:elevenlabs/scribe-v2',
+        'medical': 'openrouter:elevenlabs/scribe-v2-medical'}
     for preset in catalog.PRESETS:
-        result = resolve_plan(PlanRequest(ProviderQuery(60), preset=preset, backend='openrouter',
-                                          use_case='verbatim'), policy)
-        assert RoutePlan.from_dict(result.data).routes[0].route.id == 'openrouter:microsoft/mai-transcribe-2', preset
-    leanings = {f'{row.backend}:{row.model}': row.use_cases.get('verbatim', 0) for row in catalog.cloud_candidates()}
-    top = max(leanings.values())
-    assert top > 0
-    assert [route for route, leaning in leanings.items() if leaning == top] == ['openrouter:microsoft/mai-transcribe-2']
+        result = resolve_plan(PlanRequest(ProviderQuery(60), preset=preset, use_case='verbatim'), policy)
+        assert [entry.route.id for entry in RoutePlan.from_dict(result.data).routes] == [
+            'openrouter:microsoft/mai-transcribe-2'], preset
 
 
 def test_tech_alias_retains_the_canonical_request_and_plan(policy):

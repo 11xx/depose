@@ -30,9 +30,9 @@ ai-transcribe 'https://example.invalid/watch/VIDEO_ID'
 ai-transcribe /path/to/recording.webm
 ai-transcribe /path/to/recording.info.json
 ai-transcribe /path/to/recording.webm --info-json /path/to/source.info.json
-ai-transcribe /path/to/recording.webm --preset best --for technical
-ai-transcribe /path/to/recording.webm --backend openrouter --for evidence
-ai-transcribe /path/to/clinical-dictation.wav --backend openrouter --for medical
+ai-transcribe /path/to/recording.webm --for technical
+ai-transcribe /path/to/recording.webm --for evidence
+ai-transcribe /path/to/clinical-dictation.wav --for medical
 ai-transcribe /path/to/recording.webm --model faster-whisper:large-v3 --profile cpu --offline
 ai-transcribe /path/to/recording.webm --backend openai --preset balanced --max-cost 0.20
 ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2
@@ -61,21 +61,26 @@ fallback. A bare cloud model infers its backend; `--also` uses the same syntax.
 Full local route IDs such as `local:faster-whisper:cpu:large-v3` select a profile.
 Unknown cloud models are refused because their capabilities and prices are not
 verified. `--sort speed` reorders cloud candidates by catalog speed observations;
-`AI_TRANSCRIBE_SORT` supplies its default. `--for technical|verbatim|readable`
-reorders them by dated use-case leanings, each resting on a material-fitness
-observation or a routing choice that `--list-presets` names under SUITS; `tech`
-aliases `technical` and is stored as that canonical value. `--for evidence`
-admits and favors Scribe v2 for attributed transcription evidence. `--for
-medical` admits and favors Scribe v2 Medical for clinical terminology. These
-specialist pools supplement the selected preset, including `cheap` or `fast`,
-only for that explicit use case.
-Ordinary preset membership is independent of these pools.
+`AI_TRANSCRIBE_SORT` supplies its default.
 
-Every candidate still passes backend, credentials, capability, data-policy and
-price checks. Use `--backend openrouter` or `--prefer cloud` to prefer a cloud
-route; use-case ordering preserves local/cloud preference and explicit model
-selection. Evidence preference uses the existing timing/confidence retention;
-it does not request unsupported speaker or event tracks.
+`--for technical|verbatim|readable|evidence|medical` selects the one catalog
+model its use case designates, the way `--model` selects one. Each use case
+designates the model with its highest positive leaning, a dated material-fitness
+observation or routing choice that `--list-presets` names under SUITS; its USE
+CASES section lists the designations. `tech` aliases `technical` and is stored
+as that canonical value. `--for evidence` selects Scribe v2 for attributed
+transcription evidence and `--for medical` selects Scribe v2 Medical for
+clinical terminology, whatever the preset. The use case replaces preset, sort
+and local/cloud preference; `--also` routes still run beside it, and `--model`
+may only name the same model.
+
+Every candidate, a designated one included, still passes backend, credentials,
+capability, data-policy and price checks. A designated model that fails one is
+refused with its reason and never replaced by another route; flags it cannot
+honor, such as `--timestamps` or `--diarize`, are `invalid-request` before
+acquisition. Use `--backend openrouter` or `--prefer cloud` to prefer a cloud
+route within a preset. Evidence selection uses the existing timing/confidence
+retention; it does not request unsupported speaker or event tracks.
 
 ## Cloud cost and credentials
 

@@ -34,14 +34,17 @@ cover its normal pricing, measured results and preset placement.
 Whisper-1 carries an announced OpenAI API shutdown
 date of 2027-02-26 in route-resolution warnings.
 
-Use `--for evidence` to favor Scribe v2, or `--for medical` to favor Scribe v2
-Medical. Both admit their specialist to the chosen cloud candidate pool while
-retaining backend, budget and capability checks. `--for tech` aliases
-`--for technical`. Local/cloud preference remains part of route selection:
+`--for <use case>` selects the one catalog model that use case designates, the
+way `--model` selects one: `--for evidence` selects Scribe v2, `--for medical`
+Scribe v2 Medical, `--for verbatim` MAI-Transcribe 2, and `--for technical`
+(alias `tech`) or `--for readable` GPT Transcribe. `--list-presets` names each
+designation. Presets, `--sort` and local/cloud preference do not apply to it.
+Backend, credential, data-policy, budget and capability checks still do, and an
+ineligible designated model is refused with its reason, never replaced:
 
 ```bash
-ai-transcribe --backend openrouter --for evidence /path/to/recording.wav
-ai-transcribe --backend openrouter --for medical /path/to/clinical-dictation.wav
+ai-transcribe --for evidence /path/to/recording.wav
+ai-transcribe --for medical /path/to/clinical-dictation.wav
 ```
 
 ## Install

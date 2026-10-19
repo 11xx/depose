@@ -795,6 +795,28 @@ def test_use_case_cli_entry_points_share_choices_and_canonical_values(monkeypatc
     capsys.readouterr()
 
 
+@pytest.mark.parametrize('options,detail', [
+    ({'engine': 'openrouter', 'model': 'microsoft/mai-transcribe-2'}, '--model names another model'),
+    ({'engine': 'faster-whisper', 'model': 'large-v3'}, '--model names another model'),
+    ({'backend': 'openrouter'}, '--backend conflicts'), ({'backend': 'local'}, '--backend conflicts'),
+    ({'timing': 'segment'}, 'cannot honor --timestamps'), ({'diarization': True}, 'cannot honor --diarize'),
+    ({'languages': ['en', 'pt'], 'use_case': 'evidence'}, 'scribe-v2 cannot honor --language'),
+    ({'keywords': ['TERM'], 'use_case': 'verbatim'}, 'mai-transcribe-2 cannot honor --keyword'),
+])
+def test_use_case_refuses_requests_its_designated_model_cannot_serve(options, detail):
+    # Rejects a `--for` request that names another model, or reaches acquisition with flags its model cannot honor.
+    from ai_transcribe.surface import _request
+
+    with pytest.raises(ProviderFailure) as refused:
+        _request({'source': 'example.wav', 'bundle_dir': 'example-bundle', 'use_case': 'tech', **options})
+    assert refused.value.problem.code is ErrorCode.INVALID_REQUEST and detail in refused.value.problem.message
+
+
+def test_use_case_accepts_its_own_model_and_any_preset():
+    for options in ({'engine': 'openai', 'model': 'gpt-transcribe'}, {'preset': 'cheap'}, {'keywords': ('TERM',)}):
+        assert ProvideRequest('example.wav', 'example-bundle', use_case='tech', **options).use_case == 'technical'
+
+
 @pytest.mark.parametrize("offline,allow_cloud", [(True, True), (False, False)])
 def test_resource_failure_respects_cloud_recovery_policy(context, tmp_path, offline, allow_cloud):
     request, policy, store = context

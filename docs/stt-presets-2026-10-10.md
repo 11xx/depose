@@ -121,9 +121,10 @@ MAI as the general default; the local speech scores do not justify that.
 Medical remains explicitly selectable: its clinical advantage is vendor-reported
 and its general results do not dominate base Scribe across categories.
 
-`--for evidence` favors base Scribe and `--for medical` favors Medical. Each
-admits its specialist to the requested preset pool, with ordinary eligibility
-and kind preference intact. `--for tech` aliases `--for technical`.
+`--for evidence` selects base Scribe and `--for medical` selects Medical, each
+the way an explicit `--model` does: outside any preset pool and ahead of kind
+preference, with ordinary eligibility intact and no substitute when the model is
+ineligible. `--for tech` aliases `--for technical`.
 
 For English lyrics, the temporary 0.11 USD/hour rate is attractive alongside
 the observed quality advantage; it is close to MAI's observed 0.10 USD/hour

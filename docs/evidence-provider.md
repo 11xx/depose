@@ -225,13 +225,17 @@ a preset. Unknown selections produce `invalid-request`; an empty eligible plan
 produces `route-exhausted` with the deterministic operations that remain.
 
 `PlanRequest` also accepts `backend`, `sort`, and `use_case`. Backend selection
-restricts routes and disables cross-kind fallback; cloud speed/material ordering
-preserves kind preference. `use_case="evidence"` supplements the preset with
-Scribe v2 and favors it among eligible cloud candidates; `use_case="medical"`
-does the same for Scribe v2 Medical. `technical`, `verbatim` and `readable` reorder
-the existing pool; `tech` is normalized to `technical` before request retention.
-The catalog snapshot binds the specialist pools and aliases as well as preset
-membership. Explicit route selection keeps its single route.
+restricts routes and disables cross-kind fallback; cloud speed ordering
+preserves kind preference. A `use_case` selects the catalog model it designates,
+the unique cloud candidate with its highest positive use-case leaning, and plans
+it as an explicit route: the plan holds that one route, retains it as
+`request.route` beside `use_case`, and drops the preset. An explicit route naming
+another model, or a backend excluding the designated one, is `invalid-request`;
+an ineligible designated route is skipped with its reasons and nothing replaces
+it. `tech` is normalized to `technical` before request retention. The catalog
+snapshot binds the leanings that designate each model and the aliases as well as
+preset membership, and a catalog with no unique top positive leaning for a use
+case fails validation. Explicit route selection keeps its single route.
 Optional `prefer` and `fallback` request fields
 override policy defaults. With fallback disabled, only the preferred kind is
 planned; its typed refusal offers allowing fallback or using the other kind.
@@ -318,8 +322,10 @@ Requests also accept `backend` (`auto`, `local`, `openai`, `openrouter`),
 `retain_pcm` (false), `retain_source` (keep policy, default from `[custody]`, otherwise false),
 `keep_source_in_hold` (false), `custody` (frozen hold settings), and
 `cookies_from_browser`. Presets filter candidates by the requested capabilities;
-explicit models and extra routes refuse unsupported flags with `invalid-request`
-before submission. Language, prompt and keyword values reach the engine request.
+explicit models, a use case's designated model and extra routes refuse
+unsupported flags with `invalid-request` before submission. A `use_case` with a
+different `engine` and `model`, or a backend excluding its designated model, is
+also `invalid-request`; a `preset` beside it does not apply. Language, prompt and keyword values reach the engine request.
 The local worker accepts one language hint. Cohere without a hint plans a
 separate faster-whisper language-identification pass and consumes its per-window
 observations; unsupported languages retain typed window outcomes. OpenRouter accepts one language hint;

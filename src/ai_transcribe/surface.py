@@ -204,6 +204,14 @@ class ProvideRequest(Wire):
             if self.backend not in ("auto", "local" if self.engine in {row.engine for row in catalog.LOCAL_CANDIDATES} else self.engine):
                 raise ValueError("--backend conflicts with the explicit model")
             _validate_hints(self, self.engine, self.model)
+        if self.use_case:
+            designated = catalog.use_case_route(self.use_case)
+            engine, model = designated.split(":", 1)
+            if self.engine and (self.engine, self.model) != (engine, model):
+                raise ValueError(f"--for {self.use_case} selects {designated}; --model names another model")
+            if self.backend not in ("auto", engine):
+                raise ValueError(f"--backend conflicts with {designated}, the --for {self.use_case} model")
+            _validate_hints(self, engine, model)
         for spec in self.also:
             engine, model, _ = route_selector(spec)
             _validate_hints(self, engine, model)
@@ -420,9 +428,12 @@ def provide(request: ProvideRequest | dict, *, wait=True, operation_key=None, st
 
 def _selection(request, query, policy):
     region_options = {"region_policies": request.region_policy_sources}
+    if request.use_case:
+        return PlanRequest(query, route=catalog.use_case_route(request.use_case), use_case=request.use_case,
+                           **region_options)
     if not request.engine:
         return PlanRequest(query, preset=request.preset, backend=request.backend, sort=request.sort,
-                           use_case=request.use_case, **region_options)
+                           **region_options)
     if request.engine not in {row.engine for row in catalog.LOCAL_CANDIDATES}:
         return PlanRequest(query, route=f"{request.engine}:{request.model}", **region_options)
     routes, _, _ = _observe(query, policy)
@@ -541,7 +552,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         for spec in dict.fromkeys(request.also):
             engine, model, profile = route_selector(spec)
             extra = replace(request, engine=engine, model=model, profile=profile, compute_type=None,
-                            preset=None, backend="auto", also=())
+                            preset=None, backend="auto", also=(), use_case=None)
             selection = _selection(extra, query, policy)
             if selection not in selections:
                 selections.append(selection)

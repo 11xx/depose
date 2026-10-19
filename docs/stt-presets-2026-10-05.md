@@ -18,10 +18,10 @@ job ceiling. Local qualification and cloud catalog observations are separate.
 | `fast` | `openrouter:nvidia/parakeet-tdt-0.6b-v3` → `openrouter:microsoft/mai-transcribe-2` → `openai:gpt-4o-mini-transcribe-2025-12-15` |
 
 `balanced` is the default cloud preset. `--backend` filters membership;
-`--sort speed` and `--for` reorder candidates while preserving local-first
-priority. Capability requirements filter presets. Explicit routes refuse
-unsupported options and have no substitution. A successful empty result
-does not activate fallback.
+`--sort speed` reorders candidates while preserving local-first priority, and
+`--for` selects one designated model as an explicit route. Capability
+requirements filter presets. Explicit routes refuse unsupported options and have
+no substitution. A successful empty result does not activate fallback.
 
 ## Route contracts and prices
 

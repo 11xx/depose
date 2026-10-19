@@ -28,7 +28,8 @@ class ModelCapabilities:
     diarization: bool = False
 
 
-# Use-case preferences rank eligible cloud routes without changing kind preference.
+# Each use case designates one catalog model, the candidate with its unique highest
+# positive leaning; --for selects that model the way an explicit --model does.
 USE_CASES = ("technical", "verbatim", "readable", "evidence", "medical")
 USE_CASE_ALIASES = {"tech": "technical"}
 USE_CASE_CHOICES = (*USE_CASES, *USE_CASE_ALIASES)
@@ -157,8 +158,8 @@ class ModelCandidate:
     # Use-case leanings, keyed by USE_CASES. Positive favors the model for that
     # use case, negative counts against it, absent means unobserved. Dated
     # quality observations, evidence capabilities or a dated routing choice
-    # justify each, as use_case_note states; eligibility still filters every
-    # candidate independently.
+    # justify each, as use_case_note states. The highest positive leaning
+    # designates the model --for selects; eligibility still applies to it.
     use_cases: Mapping[str, int] = field(default_factory=dict)
     use_case_note: str = ""
     # Comparable price in USD per 1000 audio minutes, for the --list-presets
@@ -573,13 +574,7 @@ OPENROUTER_SCRIBE_V2_MEDICAL = replace(
     ),
 )
 
-# Specialist routes join the preset pool only when their use case is requested.
-USE_CASE_CANDIDATES = {
-    "evidence": (OPENROUTER_SCRIBE_V2,),
-    "medical": (OPENROUTER_SCRIBE_V2_MEDICAL,),
-}
-
-# Explicit models and specialist use cases can select catalog-only routes.
+# Explicit models and designated use-case models can select catalog-only routes.
 # Together with preset routes these cover the dated OpenRouter roster.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     OPENROUTER_SCRIBE_V2_MEDICAL,
@@ -876,9 +871,17 @@ def format_presets() -> str:
     lines.append("  Scribe Medical speed: local short-chunk median; AA figures use different provider/duration conditions.")
     lines.append("")
 
+    from . import use_case_routes
+    aliases = {use_case: alias for alias, use_case in USE_CASE_ALIASES.items()}
+    lines.append("USE CASES (--for selects the designated model as --model does; eligibility still applies)")
+    for use_case, route in use_case_routes().items():
+        name = f"{use_case} ({aliases[use_case]})" if use_case in aliases else use_case
+        lines.append(f"  {name:<17} {route}")
+    lines.append("")
+
     observed = [c for c in _listed_candidates() if c.use_case_note]
     if observed:
-        lines.append("SUITS (dated preferences; --for admits specialists and reorders eligible cloud candidates)")
+        lines.append("SUITS (dated leanings; the highest positive leaning designates each use case's model)")
         for candidate in observed:
             lines.append(f"  {candidate.model}")
             for line in _wrap(candidate.use_case_note, 74):
@@ -896,8 +899,8 @@ def format_presets() -> str:
     lines.append("  Pick one exact model              ai-transcribe --model gpt-transcribe URL")
     lines.append("  Context-aware transcript          ai-transcribe --prompt '…' --keyword TERM URL")
     lines.append("  Fastest reachable in a preset     ai-transcribe --preset best --sort speed URL")
-    lines.append("  Favor jargon and proper nouns     ai-transcribe --preset best --for technical URL")
-    lines.append("  Favor transcription evidence      ai-transcribe --backend openrouter --for evidence URL")
-    lines.append("  Favor clinical terminology        ai-transcribe --backend openrouter --for medical URL")
+    lines.append("  Jargon and proper nouns           ai-transcribe --for technical URL")
+    lines.append("  Transcription evidence            ai-transcribe --for evidence URL")
+    lines.append("  Clinical terminology              ai-transcribe --for medical URL")
     lines.append("  Compare two models in one run     ai-transcribe --preset best --also openai:gpt-transcribe URL")
     return "\n".join(lines)
