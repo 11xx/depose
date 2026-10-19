@@ -611,10 +611,10 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, i
     assert read_bytes(directory / "manifest.json") == before
 
 
-def test_cli_invalid_arguments_use_json_envelope(tmp_path):
+def test_cli_invalid_arguments_use_json_envelope(tmp_path, command_timeout):
     command = [sys.executable, "-m", "ai_transcribe", "provide", "example.wav", "--bundle-dir", str(tmp_path / "bundle"),
                "--engine", "faster-whisper", "--json"]
-    process = subprocess.run(command, capture_output=True)
+    process = subprocess.run(command, capture_output=True, timeout=command_timeout)
     assert process.returncode == 2
     assert json.loads(process.stdout)["problems"][0]["code"] == "invalid-request"
     assert not (tmp_path / "bundle").exists()

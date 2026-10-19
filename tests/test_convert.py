@@ -354,10 +354,11 @@ def test_successful_empty_projection_has_deterministic_conversion(bundle, tmp_pa
 
 
 @pytest.mark.parametrize("format", ["vtt", "srt"])
-def test_cli_untimed_refusal_is_a_typed_problem(bundle, tmp_path, format):
+def test_cli_untimed_refusal_is_a_typed_problem(bundle, tmp_path, command_timeout, format):
     output = tmp_path / OUTPUTS[format]
     process = subprocess.run([sys.executable, "-m", "ai_transcribe", "convert", str(bundle),
-        "--projection", UNTIMED, "--format", format, "--output", str(output), "--json"], capture_output=True)
+        "--projection", UNTIMED, "--format", format, "--output", str(output), "--json"], capture_output=True,
+        timeout=command_timeout)
     assert process.returncode == 2
     problem = json.loads(process.stdout)["problems"][0]
     assert problem["code"] == "invalid-request" and problem["field"] == "projection"
@@ -373,9 +374,10 @@ def test_invalid_output_paths_are_typed_requests(bundle, output):
     assert failure.value.problem.field == "output"
 
 
-def test_cli_invalid_output_path_is_a_typed_problem(bundle):
+def test_cli_invalid_output_path_is_a_typed_problem(bundle, command_timeout):
     process = subprocess.run([sys.executable, "-m", "ai_transcribe", "convert", str(bundle),
-        "--projection", TIMED, "--format", "md", "--output", ".", "--json"], capture_output=True)
+        "--projection", TIMED, "--format", "md", "--output", ".", "--json"], capture_output=True,
+        timeout=command_timeout)
     assert process.returncode == 2
     assert json.loads(process.stdout)["problems"][0]["field"] == "output"
 
