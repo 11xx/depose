@@ -51,6 +51,7 @@ class Projection:
     label_catalogue: tuple[RegionLabel, ...] = ()
     vocal_intervals: tuple[tuple[float, float], ...] | None = None
     omission_min_source_seconds: float | None = None
+    conflict_intervals: tuple[tuple[str, tuple[tuple[float, float], ...]], ...] | None = None
 
     @property
     def records(self):
@@ -94,7 +95,11 @@ def _omission_intervals(coverage, vocals, minimum):
                       for left, right in vocals.intersections(start, end) if right - left >= minimum)
 
 
-def _trim_empty_coverage(coverage, flags, utterances, minimum, vocal_intervals):
+def _conflict_reason(kind, label):
+    return f"region-conflict: {kind} for {label}; attributed detector observations disagree"
+
+
+def _trim_empty_coverage(coverage, flags, utterances, minimum, vocal_intervals, conflict_intervals):
     retained, result, replacements = _retained_intervals(utterances), [], {}
     for item in coverage:
         spans = ((item.start, item.end),)
@@ -109,6 +114,7 @@ def _trim_empty_coverage(coverage, flags, utterances, minimum, vocal_intervals):
     else:
         empty = _Intervals((c.start, c.end) for c in result if c.state is CoverageState.TRANSCRIBED_EMPTY)
         eligible = _Intervals((start, end) for start, end in empty.spans if end - start >= minimum)
+    conflicts = None if conflict_intervals is None else {reason: _Intervals(spans) for reason, spans in conflict_intervals}
     rebound = []
     for flag in flags:
         if flag.coverage_id is None:
@@ -117,6 +123,9 @@ def _trim_empty_coverage(coverage, flags, utterances, minimum, vocal_intervals):
         for fragment in replacements.get(flag.coverage_id, ()):
             if (flag.reason.startswith("empty-output-in-vocal-region:")
                     and not any(eligible.intersections(fragment.start, fragment.end))):
+                continue
+            if (conflicts is not None and flag.reason.startswith("region-conflict:")
+                    and not any(conflicts.get(flag.reason, _Intervals(())).intersections(fragment.start, fragment.end))):
                 continue
             rebound.append(flag if flag.coverage_id == fragment.id else
                            replace(flag, id=OpaqueId.mint(IdKind.RECORD), coverage_id=fragment.id))
@@ -259,7 +268,7 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
     if plan is not None:
         minimum = policy.omission_min_seconds * plan.sample_rate * plan.clock.rate
     coverage, flags = _trim_empty_coverage(source.coverage, _dedupe_flags(flags), utterances,
-                                           minimum, candidate.vocal_intervals)
+                                           minimum, candidate.vocal_intervals, candidate.conflict_intervals)
     return replace(candidate, utterances=utterances, coverage=coverage, flags=flags,
                    header=replace(candidate.header, options=options))
 
@@ -386,9 +395,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
             if ends[index] <= start:
                 index += 1
             if index < len(starts) and (starts[index] <= start if start == end else starts[index] < end):
-                reason = f"region-conflict: {kind} for {label}; attributed detector observations disagree"
                 flags.append(ReviewFlag(OpaqueId.mint(IdKind.RECORD), subject.id if isinstance(subject, Utterance) else None,
-                                       PRODUCER, reason, references,
+                                       PRODUCER, _conflict_reason(kind, label), references,
                                        coverage_id=subject.id if isinstance(subject, Coverage) else None))
 
     for row in rows:
@@ -580,4 +588,6 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
     return Projection(header, tuple(utterances), tuple(coverage), tuple(flags), completed,
                       tuple(sorted(repeated_windows)), empty_windows,
                       tuple(dict.fromkeys(label for region in label_regions for label in region.labels)),
-                      tuple(vocals.spans), omission_minimum)
+                      tuple(vocals.spans), omission_minimum,
+                      tuple((_conflict_reason(kind, label), tuple(zip(starts, ends)))
+                            for (kind, label), (starts, ends) in sorted(conflicts.items())))

@@ -1049,7 +1049,9 @@ their retained intervals are subtracted from completed-empty claims without
 clipping or moving the words. Timing merges also subtract retained intervals
 from source empty coverage and rebind its reviews to the surviving fragments,
 preserving their producers and evidence references. Clipped omission reviews
-use the candidate's vocal intervals and reference-duration cutoff. Source projections remain
+use the candidate's vocal intervals and reference-duration cutoff. A clipped
+`region-conflict` review stays only on fragments its own disagreement span
+intersects, using the candidate's reviewed conflicts. Source projections remain
 immutable. Failed, not-attempted, selection and classification observations keep
 their inference and detector meanings even where text overlaps. Coverage
 describes observations, not a guarantee of silence or transcript accuracy.

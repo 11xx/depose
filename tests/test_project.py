@@ -374,6 +374,49 @@ def test_timing_merge_drops_omission_review_when_retained_words_cover_the_vocals
     assert not any(f.reason.startswith("empty-output-in-vocal-region:") for f in merged.flags)
 
 
+def test_timing_merge_drops_conflict_review_when_retained_words_remove_the_conflict():
+    """A clipped empty span keeps no detector-conflict review once the conflict lies outside it."""
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture([Classification.SPEECH] * 2)
+    speech_map = replace(speech_map, options={"disagreements": [conflict("presence", "speech", 150, 200)]})
+    a, b = plan.chunks
+    source = projection(plan, speech_map, [start(a), end(a), start(b),
+        segment(b, " boundary", start=None, end=None), end(b)])
+    candidate = projection(plan, speech_map, [start(a), end(a), start(b), segment(b, " boundary",
+        words=[{"word": " boundary", "start": 0, "end": 2}], timing_origin="aligned"), end(b)])
+    assert any(f.coverage_id and f.reason.startswith("region-conflict:") for f in source.flags)
+    merged = merge_timing(source, candidate, raw_source=source, plan=plan)
+    assert [(c.start, c.end) for c in merged.coverage] == [(5, 6)]
+    assert not any(f.coverage_id and f.reason.startswith("region-conflict:") for f in merged.flags)
+
+
+def test_timing_merge_rebinds_each_conflict_review_only_to_fragments_within_its_span():
+    """Each conflict review follows only the fragments its own disagreement span intersects."""
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture([Classification.SPEECH] * 2)
+    speech_map = replace(speech_map, options={"disagreements": [
+        conflict("presence", "singing", 80, 90), conflict("presence", "speech", 150, 200)]})
+    a, b = plan.chunks
+    source = projection(plan, speech_map, [start(a), segment(a, " boundary"), end(a), start(b), end(b)])
+    before = tuple(r.to_dict() for r in source.records)
+    candidate = projection(plan, speech_map, [start(a), segment(a, " boundary",
+        words=[{"word": " boundary", "start": 1, "end": 1.2}], timing_origin="aligned"), end(a), start(b), end(b)])
+    original = {f.reason: f for f in source.flags if f.coverage_id and f.reason.startswith("region-conflict:")}
+    assert len(original) == 2 and len({f.coverage_id for f in original.values()}) == 1
+    merged = merge_timing(source, candidate, raw_source=source, plan=plan)
+    spans = {c.id: (c.start, c.end) for c in merged.coverage}
+    reviews = [f for f in merged.flags if f.coverage_id and f.reason.startswith("region-conflict:")]
+    assert sorted((spans[f.coverage_id], f.reason.split(";")[0]) for f in reviews) == [
+        (pytest.approx((5.75, 6)), "region-conflict: presence for singing"),
+        (pytest.approx((6.2, 7)), "region-conflict: presence for speech")]
+    for review in reviews:
+        assert (review.producer, review.references) == (original[review.reason].producer,
+                                                        original[review.reason].references)
+    assert tuple(r.to_dict() for r in source.records) == before
+
+
 def test_flags_are_attributed_and_do_not_delete_text():
     plan, speech_map = fixture()
     a = plan.chunks[0]
