@@ -87,7 +87,9 @@ class EngineContext:
     prompt: str | None = None
     keywords: tuple[str, ...] = ()
     timing: str = "any"
+    # Required speakers fail an attempt that omits them; requested speakers are exposed.
     diarization: bool = False
+    speakers: bool = False
     cloud_text: dict | None = None
     cloud_text_legacy: bool = False
     window_languages: dict | None = None

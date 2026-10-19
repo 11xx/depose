@@ -266,7 +266,7 @@ def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref
                          for u in projection.utterances))
 
 
-def layer_outcomes(writer, projection, *, timing, languages, passes, diarization=False):
+def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=False):
     suppliers = [Reference.from_dict(p["record"]) for p in passes]
     align_passes = [p for p in passes if p["kind"] == "align"]
     origins = {w.timing_origin for u in projection.utterances for w in u.words} if projection else set()
@@ -306,6 +306,6 @@ def layer_outcomes(writer, projection, *, timing, languages, passes, diarization
               "regions": {"state": region_state, "requested": bool(region_passes),
                           "suppliers": [p["record"] for p in region_passes]},
               "speakers": {"state": "available" if projection and any(u.speaker for u in projection.utterances)
-                           else "unavailable" if diarization else "not-requested", "requested": diarization}}
+                           else "unavailable" if speakers else "not-requested", "requested": speakers}}
     return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,
         {}, Status(Processing.SUCCEEDED), tuple(suppliers), {"schema": "ai-transcribe-evidence-layers/1", "layers": layers}))

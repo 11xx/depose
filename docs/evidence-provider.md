@@ -247,6 +247,26 @@ candidate. Route reports expose `speaker_scope: "chunk-local"` for diarized infe
 Local routes incompatible with the requested
 capabilities are skipped, rather than receiving unsupported hints.
 
+`ProviderQuery.features` carries the requested features, canonicalized as on
+`ProvideRequest` and omitted when empty, so a query without features keeps its
+encoding and scope digest. A required feature adds a `features` eligibility check
+whose failure reason is `feature-unsupported`, with the route's
+`unsupported_features`; like `input-unsupported`, it skips a route rather than
+refusing with it, and a preferred kind left without routes still offers allowing
+fallback or using the other kind. A preferred feature stable-sorts each
+kind's routes by the number of preferred features they apply, after `sort`; local
+and cloud keep their order, and an explicit or designated route has nothing to
+reorder. An optional feature changes no order or eligibility, only the scope
+digest. Each planned route records every requested feature's `mode` and
+`decision`, `apply` or `unsupported`.
+
+Speakers follow the diarization request contract: a route applies them when it
+declares diarization, outside word timing, and only while no `max_speakers` is
+requested, since no route qualifies that parameter. Every other feature needs a
+qualified descriptor admitting its parameters and an implemented application;
+none has both yet, so `sound_events`, `text_policy`, `seed` and `word_confidence`
+are unsupported on every route.
+
 `initial` activates the first eligible preferred route or an explicit route.
 `local-unavailable` activates subsequent local routes and the first cloud
 candidate only when local execution is unavailable. Unavailability is absence
@@ -318,12 +338,21 @@ Each operation returns `ai-transcribe-provider/1`. A request accepts `source`,
 Requests also accept `backend` (`auto`, `local`, `openai`, `openrouter`),
 `also` (explicit catalog routes), `sort` (`preset` or `speed`), `use_case`,
 `timing` (`any`, `segment`, `word`), `languages`, `prompt`, `keywords`,
-`diarization`, `region_seconds` (60), `request_retention` (`digest` or `full`, default `digest`),
+`diarization`, `features`, `region_seconds` (60), `request_retention` (`digest` or `full`, default `digest`),
 `retain_pcm` (false), `retain_source` (keep policy, default from `[custody]`, otherwise false),
 `keep_source_in_hold` (false), `custody` (frozen hold settings), and
 `cookies_from_browser`. Presets filter candidates by the requested capabilities;
 explicit models, a use case's designated model and extra routes refuse
-unsupported flags with `invalid-request` before submission. A `use_case` with a
+unsupported flags and required features with `invalid-request` before submission.
+`features` maps `speakers`, `sound_events`, `text_policy`, `seed` and
+`word_confidence` to a mode (`require`, `prefer` or `optional`; a bare feature
+requires it) and typed parameters: `speakers.max_speakers` (at least 1),
+`text_policy.value` (`verbatim` or `clean`, required) and `seed.value` (at least
+0, required). The retained form is sorted and expanded; a required `speakers` is
+`diarization: true`, keeping only its parameters, so `--speakers` and `--diarize`
+retain the same request. A mode beside `diarization`, unknown names or parameters,
+and a clean text policy with sound events are invalid. An empty `features` is
+omitted, so requests without features keep their digests. A `use_case` with a
 different `engine` and `model`, or a backend excluding its designated model, is
 also `invalid-request`; a `preset` beside it does not apply. Language, prompt and keyword values reach the engine request.
 The local worker accepts one language hint. Cohere without a hint plans a
@@ -1515,8 +1544,9 @@ granularities. `Qualified.matches` requires that whole combination. Availability
 means this native shape was observed; it does not qualify other option combinations,
 price effects, or an extracted sidecar. `documented` and `unknown` are unavailable.
 Legacy prompt, vocabulary, language and diarization flags retain their capability
-checks. Descriptors are read-only native evidence observations. Requests use the legacy
-flags; descriptor discovery does not extract speaker, event or confidence sidecars.
+checks, and requested speakers follow the diarization capability. Other requested
+features need a qualified descriptor and an implemented application. Descriptor
+discovery does not extract speaker, event or confidence sidecars.
 
 MAI speaker claims have chunk scope. Scribe confidence has word scope and is
 uncalibrated. Scribe speaker/event/seed controls and base clean policy need retained

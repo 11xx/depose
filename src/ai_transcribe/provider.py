@@ -15,8 +15,9 @@ from . import catalog
 from .auth import AuthError, PROVIDERS, _default_authinfo_paths, _find_password, _read_authinfo
 from .domain import (
     ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope,
-    ProviderFailure, Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, json_bytes,
+    ProviderFailure, Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none, json_bytes,
 )
+from .feature_requests import canonical as canonical_features, required as required_features, supports
 from .settings import effective_policy
 from .local.assets import LocalError, LocalPaths
 from .local.models import model_status, resolve_model
@@ -33,8 +34,12 @@ class ProviderQuery(Wire):
     prompt: bool = False
     keywords: bool = False
     diarization: bool = False
+    features: dict | None = absent_when_none()
 
     def __post_init__(self):
+        features, diarization = canonical_features(self.features, diarization=self.diarization)
+        object.__setattr__(self, "features", features)
+        object.__setattr__(self, "diarization", diarization)
         if not math.isfinite(self.duration_seconds) or self.duration_seconds < 0:
             raise ValueError("duration must be finite and nonnegative")
         if self.timing not in ("any", "segment", "word"):
@@ -130,6 +135,7 @@ class RouteObservation(Wire):
     stages: tuple[dict, ...] = ()
     selection_constraints: dict | None = None
     features: dict | None = None
+    unsupported_features: tuple[str, ...] | None = absent_when_none()
 
     @property
     def eligible(self) -> bool:
@@ -221,6 +227,7 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
         rate = float(Decimal(str(row.usd_per_1000min)) / 1000) if row.usd_per_1000min is not None else None
         evidence, cost, price = _price(rate, row.price, False, query, policy, snapshot, snapshot_digest,
                                        observed_on=row.price_observed_on, sources=row.price_sources)
+        unsupported = _unsupported_features(row, query)
         checks = (
             _check("offline", not policy.offline, "offline-mode"),
             _check("installation", True, "engine-not-installed"),
@@ -228,6 +235,7 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
             _check("credentials", credentials[row.backend] == "present",
                    "credential-unchecked" if credentials[row.backend] == "unchecked" else "credential-absent"),
             _check("input", supported, "input-unsupported"),
+            *((_check("features", not unsupported, "feature-unsupported"),) if unsupported is not None else ()),
             _check("data-policy", policy.allow_cloud and (not policy.require_zdr or row.zdr is True), "data-policy-denied"),
             price,
         )
@@ -245,8 +253,16 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
         routes.append(RouteObservation(f"{row.backend}:{row.model}", row.backend, row.backend, row.model,
                                        None, None, None, None, None, segment, word, None, "unqualified", evidence, cost, checks,
                                        warnings, shutdown, selection_constraints=constraint,
-                                       features={k: v.to_dict() for k, v in row.features.items()}))
+                                       features={k: v.to_dict() for k, v in row.features.items()},
+                                       unsupported_features=unsupported or None))
     return routes
+
+
+def _unsupported_features(row, query):
+    """Required features the route cannot honor; None when the query requires none."""
+    required = required_features(query.features)
+    return tuple(name for name, spec in required.items()
+                 if not supports(row, name, spec, timing=query.timing)) if required else None
 
 
 def _local_routes(query, policy, snapshot, snapshot_digest):
@@ -302,12 +318,14 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
             explicit = candidate.engine != "faster-whisper"
             language_ok = not explicit or not normalized or all(code in candidate.languages for code in normalized)
             undeclared = any(code not in ("auto", *(candidate.languages or ())) for code in query.languages)
+            unsupported = _unsupported_features(candidate, query)
             checks = (
                 _check("offline", True, "offline-mode"),
                 _check("installation", all(stage["runtime_digest"] for stage in stages), "engine-not-installed"),
                 _check("verification", all(stage["verified"] for stage in stages), "model-not-verified"),
                 _check("credentials", True, "credential-absent"),
                 _check("input", supported, "input-unsupported"),
+                *((_check("features", not unsupported, "feature-unsupported"),) if unsupported is not None else ()),
                 _check("language", language_ok, "language-required") if explicit else
                     EligibilityCheck("language", True, "undeclared-language" if undeclared else None),
                 _check("data-policy", True, "data-policy-denied"), price,
@@ -317,7 +335,8 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
                                            first["model_revision"], first["runtime_digest"], candidate.segment_timing,
                                            candidate.word_timing, candidate.languages, "unqualified", evidence, cost, checks,
                                            stages=tuple(stages) if explicit else (),
-                                           features={k: v.to_dict() for k, v in candidate.features.items()}))
+                                           features={k: v.to_dict() for k, v in candidate.features.items()},
+                                           unsupported_features=unsupported or None))
     return routes
 
 

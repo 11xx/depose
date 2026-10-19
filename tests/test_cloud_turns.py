@@ -163,7 +163,7 @@ def test_identical_provider_ids_in_two_chunks_have_distinct_labels():
 def test_direct_openai_speaker_ids_obey_explicit_chunk_scope(diarize):
     plan, speech_map = fixture()
     rows = []
-    context = SimpleNamespace(diarization=diarize)
+    context = SimpleNamespace(diarization=diarize, speakers=diarize)
     for interval in plan.chunks:
         raw = {"segments": [{"text": "Example.", "speaker": "A", "start": .1, "end": .5}]}
         native = OpenAIEngine(None).native(None, raw, interval, {}, context)

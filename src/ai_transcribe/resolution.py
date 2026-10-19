@@ -7,8 +7,9 @@ from typing import Literal
 from . import catalog
 from .domain import (
     ContextCurrency, ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Recovery,
-    ReferenceIntegrity, ResultKind, Sha256, Status, Wire,
+    ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none,
 )
+from .feature_requests import preferred as preferred_features, supports
 from .settings import validate
 from .region_policy import effective_region_policies, route_region_policy
 from .provider import ProviderPolicy, ProviderQuery, RouteObservation, _observe
@@ -61,6 +62,7 @@ class PlannedRoute(Wire):
     activation: Literal["initial", "local-unavailable", "cloud-route-unavailable"]
     rationale: str
     region_policy: dict | None = None
+    features: dict | None = absent_when_none()
 
 
 @dataclass(frozen=True)
@@ -151,6 +153,13 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
                                 and row.model == route.model), route.engine == "faster-whisper"))
         cloud = tuple(f"{row.backend}:{row.model}" for row in candidates
                       if request.backend in ("auto", row.backend))
+        prefer = preferred_features(request.query.features)
+        if prefer:
+            # Routes honoring more preferred features lead their kind; kinds keep their order.
+            def honored(identifier):
+                row = _candidate(by_id[identifier])
+                return -sum(supports(row, name, spec, timing=request.query.timing) for name, spec in prefer.items())
+            local, cloud = tuple(sorted(local, key=honored)), tuple(sorted(cloud, key=honored))
         preferred, alternative = (local, cloud) if policy.prefer == "local" else (cloud, local)
         selected = preferred + (alternative if policy.fallback else ())
         disabled = set(alternative) if not policy.fallback else set()
@@ -175,7 +184,8 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
             rationale += "; " + "; ".join(route.warnings)
         counts[kind] += 1
         ordered.append(PlannedRoute(route, activation, rationale,
-                                   route_region_policy(request.region_policies, route.engine, paths=policy.paths)))
+                                   route_region_policy(request.region_policies, route.engine, paths=policy.paths),
+                                   _feature_decisions(route, request.query)))
     included = {entry.route.id for entry in ordered}
     skipped = []
     for route in observations:
@@ -204,6 +214,24 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
     )
 
 
+def _candidate(route):
+    if route.backend == "local":
+        return next((row for row in catalog.LOCAL_CANDIDATES if row.engine == route.engine and row.model == route.model),
+                    None)
+    return next((row for row in catalog.cloud_candidates() if row.backend == route.backend and row.model == route.model),
+                None)
+
+
+def _feature_decisions(route, query):
+    """Each requested feature's mode and whether the route applies it; None without requested features."""
+    if not query.features:
+        return None
+    row = _candidate(route)
+    return {name: {"mode": spec.get("mode", "require"),
+                   "decision": "apply" if supports(row, name, spec, timing=query.timing) else "unsupported"}
+            for name, spec in query.features.items()}
+
+
 def route_refusal(route):
     if "language-required" in route.reasons:
         return Problem.make(ErrorCode.LANGUAGE_REQUIRED, "The local stage requires an explicit supported language",
@@ -225,7 +253,7 @@ def first_refusal(plan):
     preferred = plan.policy["prefer"]
     skipped = [entry.route for entry in plan.skipped if entry.reason == "ineligible"
                and (entry.route.backend == "local") == (preferred == "local")
-               and "input-unsupported" not in entry.eligibility_reasons]
+               and not {"input-unsupported", "feature-unsupported"} & set(entry.eligibility_reasons)]
     return (skipped[0].id, route_refusal(skipped[0])) if skipped else None
 
 

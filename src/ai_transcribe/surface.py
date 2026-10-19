@@ -30,6 +30,8 @@ from .local.preflight import preflight
 from .prepare import prepare_audio
 from .project import project, read_worker_output
 from .provider import ProviderPolicy, ProviderQuery, _observe
+from .feature_requests import (FLAGS as FEATURE_FLAGS, canonical as canonical_features, required as required_features,
+                               supports as feature_supported)
 from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan, first_refusal, with_routing_recovery
 from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
@@ -63,6 +65,7 @@ class ProvideRequest(Wire):
     prompt: str | None = None
     keywords: tuple[str, ...] = ()
     diarization: bool = False
+    features: dict | None = None
     region_seconds: float = 60.0
     retain_pcm: bool = False
     retain_source: bool | None = None
@@ -118,7 +121,7 @@ class ProvideRequest(Wire):
             region_provider=self.region_provider, region_options=self.region_options)
         defaults = {"profile": None, "compute_type": None, "backend": "auto", "also": [],
                     "sort": "preset", "use_case": None, "timing": "any", "languages": [],
-                    "prompt": None, "keywords": [], "diarization": False, "region_seconds": 60.0,
+                    "prompt": None, "keywords": [], "diarization": False, "features": None, "region_seconds": 60.0,
                     "prefer": None, "fallback": None, "gpu_memory_margin_mb": None, "policy_sources": None,
                     "retain_pcm": False, "cookies_from_browser": None}
         defaults.update(region_mode=None, requires_regions=None, region_provider=None, region_options=None)
@@ -141,6 +144,9 @@ class ProvideRequest(Wire):
         if self.request_retention not in ("digest", "full"):
             raise ValueError("request_retention: expected digest or full")
         object.__setattr__(self, "use_case", catalog.presets.canonical_use_case(self.use_case))
+        features, diarization = canonical_features(self.features, diarization=self.diarization)
+        object.__setattr__(self, "features", features)
+        object.__setattr__(self, "diarization", diarization)
         from .custody import validate_settings
         if self.custody is not None:
             validate_settings(self.custody)
@@ -257,6 +263,9 @@ def _validate_hints(request, engine, model):
          and candidate.supports_timing(request.timing)
          and (engine == "openrouter" or capabilities.timestamps or request.diarization)),
     ) if enabled and not supported]
+    unsupported += ["--max-speakers" if name == "speakers" else FEATURE_FLAGS[name]
+                    for name, spec in required_features(request.features).items()
+                    if not feature_supported(candidate, name, spec, timing=request.timing)]
     if unsupported:
         raise ValueError(f"{engine}:{model} cannot honor {', '.join(unsupported)}")
 
@@ -547,7 +556,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         shared_planned = planned
         shared_segmentation = segmentation
         query = ProviderQuery(acquired.facts.duration, timing=request.timing, languages=request.languages,
-                              prompt=bool(request.prompt), keywords=bool(request.keywords), diarization=request.diarization)
+                              prompt=bool(request.prompt), keywords=bool(request.keywords), diarization=request.diarization,
+                              features=request.features)
         selections = [_selection(request, query, policy)]
         for spec in dict.fromkeys(request.also):
             engine, model, profile = route_selector(spec)
@@ -674,6 +684,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                                             if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
                                         recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
                                         keywords=request.keywords, timing=request.timing, diarization=request.diarization,
+                                        speakers=request.diarization or (selected.features or {}).get(
+                                            "speakers", {}).get("decision") == "apply",
                                         cloud_text=request.cloud_text, cloud_text_legacy=request.cloud_text_legacy,
                                         request_retention=request.request_retention,
                                         window_languages=window_languages, language_ref=language_pass,
@@ -871,7 +883,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))
             references.append(passes_ref)
             references.append(layer_outcomes(writer, projection, timing=request.timing, languages=request.languages, passes=passes,
-                                              diarization=request.diarization))
+                                              speakers=request.diarization or "speakers" in (request.features or {})))
     except KeyboardInterrupt as exc:
         if not reconciliation_started:
             _reconcile_safely(writer, cloud_budget, lookup_transport, max_seconds=0)

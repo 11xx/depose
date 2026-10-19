@@ -82,6 +82,11 @@ class SchemaError(ValueError):
         super().__init__(f"{field}: {reason}")
 
 
+def absent_when_none():
+    """A Wire field omitted from encodings while None, so records without it keep their bytes."""
+    return field(default=None, metadata={"absent_when_none": True})
+
+
 class Wire:
     def to_dict(self) -> dict[str, Any]:
         return _encode(self)
@@ -141,7 +146,8 @@ def _encode(value):
     if isinstance(value, Enum):
         return value.value
     if is_dataclass(value):
-        return {f.name: _encode(getattr(value, f.name)) for f in _wire_fields(type(value))}
+        return {f.name: _encode(getattr(value, f.name)) for f in _wire_fields(type(value))
+                if getattr(value, f.name) is not None or not f.metadata.get("absent_when_none")}
     if isinstance(value, dict):
         return {key: _encode(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):

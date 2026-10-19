@@ -11,6 +11,7 @@ from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status,
 from .settings import add_policy_arguments, effective_policy, settings_path
 from .cloud_retry import policy as retry_policy
 from .cloud_turns import arguments as text_arguments, policy as text_policy
+from .feature_requests import add_arguments as add_feature_arguments, arguments as feature_arguments
 from .settings import retry_arguments, read_settings
 from .region_policy import add_region_arguments, region_arguments, effective_region_policies
 from .stage_tools import invalid
@@ -98,7 +99,8 @@ def main(argv):
     execution.add_argument("--language", action="append", default=[])
     execution.add_argument("--prompt")
     execution.add_argument("--keyword", action="append", default=[])
-    execution.add_argument("--diarize", action="store_true")
+    execution.add_argument("--diarize", action="store_true", help="Require chunk-local speakers; alias for --speakers")
+    add_feature_arguments(execution)
     execution.add_argument("--chunk-seconds", type=float, default=60)
     execution.add_argument("--keep-temp-media", action="store_true")
     execution.add_argument("--request-retention", choices=("digest", "full"), default="digest",
@@ -159,7 +161,7 @@ def main(argv):
                 **retry_arguments(args), **text_arguments(args),
                 also=tuple(args.also), sort=args.sort, use_case=args.use_case,
                 timing="any" if args.timestamps == "chunk" else args.timestamps, languages=tuple(args.language),
-                prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize,
+                prompt=args.prompt, keywords=tuple(args.keyword), diarization=args.diarize, **feature_arguments(args),
                 region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media, retain_source=args.keep_source,
                 request_retention=args.request_retention,
                 keep_source_in_hold=args.keep_source_in_hold,

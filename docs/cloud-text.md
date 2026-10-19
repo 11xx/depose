@@ -15,10 +15,12 @@ Missing identity or invalid timing retains the text; word timing requests use
 the local alignment fallback when native words cannot be accepted.
 `--no-mai-diarization` disables the default
 request by omitting the diarization key, retaining `provider.options.azure: {}`.
-`--mai-diarization` enables it. An explicit `--diarize` requires the
-speaker request and exposes labels containing both chunk and speaker IDs.
-Without `--diarize`, labels are absent from projected utterances.
-Direct OpenAI speaker labels follow the same explicit chunk-scoping rule.
+`--mai-diarization` enables it. `--diarize` (or `--speakers`) requires the
+speaker request and exposes labels containing both chunk and speaker IDs;
+`--speakers prefer|optional` sends the same request and exposes the labels without
+failing an attempt that returns none. Without a speaker request, labels are absent
+from projected utterances. Direct OpenAI speaker labels follow the same explicit
+chunk-scoping rule.
 Alignment preserves the labels and their scope in supplying unit metadata.
 
 Defaults can be configured in `settings.toml`:

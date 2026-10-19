@@ -33,6 +33,7 @@ from .provider_cli import exit_code
 from .stage_tools import invalid, observe, subprocess_runner
 from .surface import ProvideRequest, route_selector, _request as normalize_request
 from .cloud_turns import arguments as text_arguments
+from .feature_requests import arguments as feature_arguments
 from .settings import retry_arguments
 from .region_policy import region_arguments
 
@@ -52,7 +53,7 @@ def _request(args, source, info, bundle):
         **retry_arguments(args), **text_arguments(args),
         use_case=args.for_use_case, timing="any" if args.timestamps == "chunk" else args.timestamps,
         languages=tuple(args.language), prompt=args.prompt, keywords=tuple(args.keyword),
-        diarization=args.diarize, region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,
+        diarization=args.diarize, **feature_arguments(args), region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,
         retain_source=args.keep_source,
         request_retention=args.request_retention,
         keep_source_in_hold=args.keep_source_in_hold,

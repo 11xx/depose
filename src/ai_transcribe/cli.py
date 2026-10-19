@@ -10,6 +10,7 @@ from .auth import AuthError, try_resolve_api_key
 from .catalog.presets import USE_CASE_CHOICES, canonical_use_case, format_presets, preset_names
 from .domain import ErrorCode, ProviderFailure
 from .everyday import run as run_everyday
+from .feature_requests import add_arguments as add_feature_arguments
 from .settings import add_policy_arguments
 from .region_policy import add_region_arguments
 from .provider_cli import Parser, _interrupt
@@ -30,7 +31,8 @@ def _parse_args(argv):
                              "--list-presets names each one")
     parser.add_argument("--timestamps", choices=("chunk", "segment", "word"), default="chunk",
                         help="Request timing evidence; word timing can use an explicit align pass")
-    parser.add_argument("--diarize", action="store_true", help="Require verified speaker diarization and verifiable price")
+    parser.add_argument("--diarize", action="store_true",
+                        help="Require verified speaker diarization and verifiable price; alias for --speakers")
     parser.add_argument("--language", action="append", default=[])
     parser.add_argument("--keyword", action="append", default=[])
     parser.add_argument("--prompt")
@@ -40,6 +42,7 @@ def _parse_args(argv):
     parser.add_argument("--info-json", type=Path)
     parser.add_argument("--chunk-seconds", type=float, default=60, help="Fixed segmentation region width, at least 2 seconds")
     parser.add_argument("--cookies-from-browser")
+    add_feature_arguments(parser)
     add_policy_arguments(parser)
     add_region_arguments(parser)
     parser.add_argument("--price-max-age-days", type=int, default=90)

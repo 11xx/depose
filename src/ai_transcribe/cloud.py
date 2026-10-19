@@ -320,7 +320,7 @@ class CloudEngine:
     def native(self, candidate, raw, chunk, request_data, context=None):
         native = _native(raw, chunk, request_data)
         for item in native:
-            speaker_label(item, item.get("speaker"), chunk, enabled=context.diarization if context else False)
+            speaker_label(item, item.get("speaker"), chunk, enabled=context.speakers if context else False)
         return native
 
     def infer(self, route, context, fallback_reason):
@@ -594,7 +594,7 @@ class CloudEngine:
             extension="jsonl", role="engine-output"), "engine-output")
         refs.append(native_ref)
         data = {"engine": route.engine, "backend": route.backend, "model": route.model, "route_kind": "cloud",
-                "speaker_scope": "chunk-local" if context.diarization else None,
+                "speaker_scope": "chunk-local" if context.speakers else None,
                 "route_suppliers": route_suppliers(requests, (route.id,)),
                 "fallback_reason": fallback_reason.code.value if fallback_reason else None,
                 "estimated_cost_usd": route.cost.estimated_usd,
@@ -620,9 +620,10 @@ class CloudEngine:
 
 class OpenAIEngine(CloudEngine):
     def request(self, route, audio, extension, context):
-        kind = "diarized" if context.diarization else (
+        capabilities = _candidate(route).capabilities
+        kind = "diarized" if context.speakers and capabilities.diarization else (
             "verbose_segment" if context.timing == "segment" else "verbose_word"
-        ) if _candidate(route).capabilities.timestamps else "json"
+        ) if capabilities.timestamps else "json"
         return _multipart(route.model, kind, audio, extension, languages=context.languages,
                           prompt=context.prompt, keywords=context.keywords)
 
@@ -634,7 +635,7 @@ class OpenRouterEngine(CloudEngine):
         native, timing = normalize(candidate, raw, chunk, identity=identity)
         options = text_policy(context.cloud_text if context else None)
         native, assembly = assemble(raw, chunk, native, timing, options,
-                                    diarization=context.diarization if context else False)
+                                    diarization=context.speakers if context else False)
         request_data["text_assembly"] = assembly
         request_data["timing"] = {**timing.to_dict(), "provider_options": request_data.get(
             "provider_options", timing.provider_options)}
@@ -648,7 +649,7 @@ class OpenRouterEngine(CloudEngine):
         if context.languages:
             payload["language"] = context.languages[0]
         payload.update(structured_request(_candidate(route),
-                       mai_diarization=context.diarization or text_policy(context.cloud_text)["mai_diarization"]))
+                       mai_diarization=context.speakers or text_policy(context.cloud_text)["mai_diarization"]))
         return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))
 
 

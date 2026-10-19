@@ -160,6 +160,32 @@ native timing. Rich projections retain the timing actually accepted. `--diarize`
 selects a declared speaker-capable route, subject to price verification; an unverifiable price is
 a refusal. It cannot be combined with word timing.
 
+## Feature requests
+
+```bash
+ai-transcribe /path/to/recording.webm --speakers prefer
+ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2 --speakers optional
+ai-transcribe /path/to/recording.webm --feature speakers@optional --feature seed=7@optional
+```
+
+Feature flags request `speakers`, `sound_events`, `text_policy`, `seed` and
+`word_confidence` in one of three modes. A bare flag requires the feature:
+`--speakers` is `--diarize`, and both retain the same request. `prefer` moves
+routes that apply the feature ahead within each kind, without crossing from local
+to cloud or past an explicit or `--for` model. `optional` applies the feature
+where the selected route supports it and changes no selection. A required feature
+filters presets and refuses an explicit, `--also` or `--for` route that lacks it
+with `invalid-request` before acquisition.
+
+`--speakers prefer|optional` exposes chunk-local labels on a speaker-capable route;
+a response without labels keeps its transcript. `--max-speakers N` bounds a speaker
+request and needs `--speakers` or `--diarize`. `--sound-events [MODE]`,
+`--text-policy verbatim|clean[@MODE]`, `--seed N[@MODE]` and
+`--word-confidence [MODE]` complete the vocabulary. No route qualifies them or a
+speaker bound yet, so requiring one refuses, while preferring or allowing one
+changes nothing. `--feature NAME[=VALUE][@MODE]` and `--feature NAME.PARAM=VALUE`
+spell any of these, and conflicting settings are refused.
+
 The fixed segmenter selects the full recording in 60-second regions, marking
 them `unclassified` because it makes no speech claim. `--chunk-seconds` sets
 that region width, with a two-second minimum. Short tails merge with the previous
