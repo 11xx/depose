@@ -246,8 +246,11 @@ The first run that renders into a directory becomes its primary run: it owns
 `usage.json`. Later runs add their own `transcript-<model>.md` and
 `segments-<model>.jsonl` and leave the primary files and other runs' files in
 place. A per-pass name already owned by another run gets the run ID prefix as
-a suffix, as in `transcript-<model>-<run>.md`. A later run with extra routes
-writes its comparison to `transcript-<model>.diff.md`. `--primary` makes the
+a suffix, as in `transcript-<model>-<run>.md`. A contribution or correction
+bundle takes that suffix from the start of its own directory name, by default
+its digest, so siblings rendered into one `rendered/` directory keep distinct
+files. A later run with extra routes writes its comparison to
+`transcript-<model>.diff.md`. `--primary` makes the
 run's primary pass the directory's primary. Every run's evidence and render
 outputs remain under `runs/`. A job that fails before projection can
 leave earlier visible exports in place. Evidence manifests publish last and

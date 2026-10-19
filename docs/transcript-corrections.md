@@ -152,7 +152,9 @@ ordinary `.conversion.json` descriptor that `verify_conversion` replays byte
 for byte. `transcript.md` and `segments.jsonl` keep describing the
 untransformed selected projection. When another bundle owns the directory's
 primary transcript, the names carry the route, as in
-`transcript-<route>.normalized.md`. Any other export of the corrected
-projection selects it by ID, for example
+`transcript-<route>.normalized.md`. When a sibling correction already owns
+that name, the start of the bundle's directory name, by default its digest,
+follows the route, as in `transcript-<route>-<digest>.normalized.md`. Any
+other export of the corrected projection selects it by ID, for example
 `convert(bundle, projection=corrected, format="vtt", output=...)`. Applying
 newer rules is a new correction, never a render option.

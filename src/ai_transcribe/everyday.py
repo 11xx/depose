@@ -373,11 +373,12 @@ def render(bundle, directory, *, promote=False):
     owns_primary = promote or index["primary"] is None or index["primary"]["bundle"] == handle
     export = bundle.parent / "exports" / f"render-{uuid4().hex}"
     names = _names(passes)
-    run_suffix = bundle.parent.name.removeprefix("run-")[:8]
+    parent = bundle.parent.name
+    suffix = (parent.removeprefix("run-") if parent.startswith("run-") else bundle.name)[:8]
     for identifier, name in names.items():
         if any(index["sources"].get(f"{stem}-{name}.{extension}", handle) != handle
                for stem, extension in (("transcript", "md"), ("segments", "jsonl"))):
-            names[identifier] = f"{name}-{run_suffix}"
+            names[identifier] = f"{name}-{suffix}"
     outputs = []
     for p in passes:
         for format, name in (("md", f"transcript-{names[p['projection_id']]}.md"),

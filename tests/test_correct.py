@@ -266,6 +266,31 @@ def test_normalized_exports_replay_and_transcript_keeps_the_untransformed_select
     assert explicit.read_bytes() == (output / "transcript.normalized.md").read_bytes()
 
 
+def test_sibling_corrections_keep_their_own_exports_in_one_render_directory(context, tmp_path):
+    """Sibling corrections rendered into the shared `corrections/rendered/` each keep distinct per-route and
+    normalized exports and their index ownership; a suffix shared by siblings lets the last overwrite the rest."""
+    from ai_transcribe.everyday import render_only
+    source = transcribe(context, tmp_path)
+    words = ("Whisper", "Whispers", "Whisperer")
+    bundles = [Path(correct(source, rules({**RULE, "replacement": word}), store=context[2]).data["bundle_dir"])
+               for word in words]
+    for bundle in bundles:
+        assert render_only(str(bundle), output_dir=None) == 0
+    directory = bundles[0].parent / "rendered"
+    sources = json.loads((directory / "exports.json").read_text())["sources"]
+    owned = [{name for name, handle in sources.items() if handle == str(bundle)} for bundle in bundles]
+    assert {"transcript.md", "transcript.normalized.md"} <= owned[0]
+    for word, bundle, names in zip(words, bundles, owned):
+        normalized = [name for name in names if name.startswith("transcript") and name.endswith(".normalized.md")]
+        per_route = [name for name in names if name.startswith("transcript-") and name.endswith(".md")
+                     and not name.endswith(".normalized.md")]
+        assert len(normalized) == len(per_route) == 1
+        assert f"{word} then" in (directory / normalized[0]).read_text()
+        for name in (*normalized, *per_route):
+            assert verify_conversion(bundle, directory / name) == ()
+    assert len({name for names in owned for name in names}) == sum(map(len, owned))
+
+
 def test_cli_correct_prints_handles_offline_and_refuses_invalid_rules(context, tmp_path, monkeypatch, capsys):
     """The command publishes through the provider envelope; render-only adds normalized exports."""
     from ai_transcribe.cli import main
