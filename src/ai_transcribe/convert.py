@@ -178,7 +178,6 @@ def _load(directory, projection):
             header = replace(header, options={**header.options, "_conversion_singing_intervals": intervals})
             selection = header.options.get("layer_selection")
             if selection:
-                from dataclasses import replace
                 selected = next((a for a in manifest.records if a.path == selection["path"]), None)
                 if selected is None:
                     raise _invalid("layer_selection", "Layer selection must be an inventoried record")
