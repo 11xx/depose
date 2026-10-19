@@ -7,14 +7,14 @@ import pytest
 from ai_transcribe.convert import convert, read_projection, verify_conversion
 from ai_transcribe.correct import correct
 from ai_transcribe.corrections import SCHEMA, TOKENIZER, UNICODE_POLICY
-from ai_transcribe.domain import ErrorCode, EvidenceRecord, Processing, ProviderFailure, ResultKind, Utterance
+from ai_transcribe.domain import ErrorCode, EvidenceManifest, EvidenceRecord, Processing, ProviderFailure, ResultKind, Utterance
 from ai_transcribe.evidence import read_bytes, verify_bundle
 from ai_transcribe.everyday import render
 from ai_transcribe.provider import job_result, provide
 from test_cohere_route import engine_worker, install
 from test_media_stages import FakeTools
 from test_provider_list import install_assets
-from test_provider_surface import context, fake_worker, records
+from test_provider_surface import context, fake_worker
 from test_region_pass import FakeAdapter, register
 from test_regions import low, vocal
 
@@ -62,11 +62,15 @@ def offline(monkeypatch):
 
 
 def contribution(directory):
-    return next(r for r in records(directory) if r.kind == "contribution")
+    """The bundle's own contribution: the latest in manifest order, as consumers select it."""
+    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
+    return [r for r in (EvidenceRecord.from_bytes(read_bytes(directory / a.path)) for a in manifest.records)
+            if r.kind == "contribution"][-1]
 
 
 def transformation(directory):
-    return next(r for r in records(directory) if r.kind == "transcript-correction")
+    """The transformation record named by the bundle's own contribution, never an inherited one."""
+    return EvidenceRecord.from_bytes(read_bytes(directory / contribution(directory).data["correction"]["transformation"]["path"]))
 
 
 def utterances(directory, projection):
@@ -132,7 +136,7 @@ def test_protected_spans_are_left_alone(context, tmp_path):
 
 
 def test_second_application_changes_nothing(context, tmp_path):
-    """Replaying the request reuses the job, and correcting the corrected projection makes no edit."""
+    """Replaying the request reuses the job; the explicitly selected corrected projection is the one corrected, with no edit."""
     source = transcribe(context, tmp_path)
     store = context[2]
     first = correct(source, rules(RULE), store=store)
@@ -143,6 +147,8 @@ def test_second_application_changes_nothing(context, tmp_path):
     corrected = contribution(destination).data["correction"]["projection"]["id"]
     second = correct(destination, rules(RULE), projection=corrected, store=store)
     replayed = Path(second.data["bundle_dir"])
+    assert second.data["projection_id"] == contribution(replayed).data["projection"]["id"] == corrected
+    assert transformation(replayed).data["projection"]["id"] == corrected
     assert transformation(replayed).data["edits"] == [] and transformation(replayed).data["no_op"]
     assert ([u.text for u in utterances(replayed, second.data["corrected_projection_id"])]
             == [u.text for u in utterances(destination, corrected)])
