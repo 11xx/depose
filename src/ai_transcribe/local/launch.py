@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
 import tempfile
-from contextlib import ExitStack
+import threading
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from ..settings import effective_policy
@@ -31,6 +33,35 @@ def worker_environment(runtime: dict, hub_cache: Path, *, gpu_uuid: str | None =
     libraries = sorted((site_packages / "nvidia").glob("*/lib"))
     env["LD_LIBRARY_PATH"] = os.pathsep.join(str(path) for path in libraries if path.is_dir())
     return env
+
+
+@contextmanager
+def following(output_path: Path, observe, *, interval: float = 0.1):
+    """Pass each complete row the worker flushes to `observe` until the block exits, reading only."""
+    stop = threading.Event()
+
+    def follow():
+        offset, pending = 0, b""
+        while not stop.wait(interval):
+            try:
+                with output_path.open("rb") as stream:
+                    stream.seek(offset)
+                    data = stream.read()
+            except OSError:
+                continue
+            offset += len(data)
+            *lines, pending = (pending + data).split(b"\n")
+            for line in lines:
+                with suppress(Exception):
+                    observe(json.loads(line))
+
+    thread = threading.Thread(target=follow, name="worker-output-follower", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
 
 
 def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_digest: str,

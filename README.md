@@ -186,8 +186,9 @@ The command prints `transcript.md`, routes tried, retries and waits, final
 transcription routes and task cost. While a job runs and stderr is a terminal,
 stderr also names each phase as it starts (`acquire`, `prepare`, `regions`,
 `identify-language`, `transcribe`, `align`, `reconcile`, `publish`, `export`)
-and each cloud chunk as `Chunk n/N: route`. Redirected stderr carries no
-progress, and stdout and retained files never do. OpenRouter response costs of
+and each chunk as `Chunk n/N: route`, when its cloud request is sent or when the
+local worker starts it. Redirected stderr carries no progress, and stdout and
+retained files never do. OpenRouter response costs of
 zero stay unconfirmed until generation metadata confirms the charge. Requests whose
 lookups are interrupted retain an unconfirmed label and their catalog reservation.
 Reported costs retain their available precision; missing cost reports are

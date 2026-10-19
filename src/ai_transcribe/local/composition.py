@@ -49,7 +49,7 @@ class TransformerEngine:
             context.route_ref, context.price_ref, fallback_reason, compute_type=context.local_compute_type,
             available_local_profiles=context.available_local_profiles, recovery_preset=context.recovery_preset,
             languages=context.languages, recovery_route=route, window_languages=context.window_languages,
-            language_ref=context.language_ref)
+            language_ref=context.language_ref, progress=context.progress)
         truncations = [row for row in asr_rows if row["record"] == "truncation"]
         problems = yield_problems(asr_rows, route, context)
         if truncations:

@@ -395,10 +395,13 @@ full-duration map and chunk plan, resolves routes, runs the selected engine,
 projects its output, writes a summary, and publishes the manifest last.
 `run(..., progress=callable)` calls `progress(phase, **detail)` as each phase
 starts: `acquire`, `prepare`, `regions` (`provider`), `identify-language`,
-`transcribe` (`route`), `chunk` before each cloud request (`route`, `chunk`,
-`chunks`), `align`, `reconcile` when cloud requests were made, and `publish`.
-Progress is presentation only: nothing records it, and an exception the
-callback raises is ignored. Enrichment jobs report no progress.
+`transcribe` (`route`), `chunk` (`route`, `chunk`, `chunks`) before each cloud
+request and as the local worker starts each chunk, `align`, `reconcile` when
+cloud requests were made, and `publish`. Local `chunk` calls come from a thread
+that reads the worker's output file while the worker runs; it only reads, and
+it stops before `run` continues. Progress is presentation only: nothing
+records it, and an exception the callback raises is ignored. Enrichment jobs
+report no progress.
 Disposable media and stage scratch files are removed after publication or failure.
 `retain_pcm=True` keeps the reference PCM as an inventoried evidence artifact.
 `retain_source=True` requests source keeping through the configured hold, with

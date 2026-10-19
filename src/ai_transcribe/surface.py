@@ -959,7 +959,7 @@ def _generation_error(writer, exc):
 
 def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason, *,
            compute_type=None, available_local_profiles=(), recovery_preset="balanced", languages=(), transcripts=None,
-           recovery_route=None, window_languages=None, mode=None, language_ref=None):
+           recovery_route=None, window_languages=None, mode=None, language_ref=None, progress=None):
     compute_type = compute_type or compute_types(route.engine, route.profile)[0]
     worker_output = work / f"worker-{OpaqueId.mint(IdKind.RECORD)}.jsonl"
     request_path = work / "request.json"
@@ -1026,8 +1026,17 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
             options = {}
         if route.engine != "faster-whisper":
             options["engine"] = route.engine
-        code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
-                      compute_type=compute_type, paths=policy.paths, **options)
+        from contextlib import nullcontext
+        from .engines import quiet
+        from .local.launch import following
+        positions = {chunk.id: index for index, chunk in enumerate(planned.plan.chunks, 1)}
+
+        def started(row):
+            if row["record"] == "chunk-start" and row["chunk"]["id"] in positions:
+                progress("chunk", route=route.id, chunk=positions[row["chunk"]["id"]], chunks=len(positions))
+        with nullcontext() if progress in (None, quiet) else following(worker_output, started):
+            code = worker(request_path, worker_output, profile=route.profile, model_digest=route.model_digest,
+                          compute_type=compute_type, paths=policy.paths, **options)
     except LocalError as exc:
         reason = exc.code if cloud_fallback_allowed(exc.code) else "worker-start-failed"
         if exc.detail.startswith("worker cannot start"):
