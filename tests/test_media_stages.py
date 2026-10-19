@@ -304,7 +304,7 @@ def test_lower_opus_bitrate_is_recorded(tmp_path, writer):
         assert retained.data["source_format_id"] == "140"
 
 
-def test_video_opus_remux_preserves_packets_and_source_clock(tmp_path, writer):
+def test_video_opus_remux_preserves_packets_and_source_clock(tmp_path, writer, command_timeout):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("synthetic media check requires ffmpeg and ffprobe")
     source = tmp_path / "video.webm"
@@ -312,10 +312,11 @@ def test_video_opus_remux_preserves_packets_and_source_clock(tmp_path, writer):
                     "-f", "lavfi", "-i", "color=size=32x32:rate=5:duration=1",
                     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
                     "-af", "asetpts=PTS+2/TB", "-c:v", "libvpx-vp9", "-c:a", "libopus", str(source)],
-                   check=True, capture_output=True)
+                   check=True, capture_output=True, timeout=command_timeout)
     acquired = acquire_local(source, writer)
     def probe(path, *args):
-        return json.loads(subprocess.check_output(["ffprobe", "-v", "error", *args, "-of", "json", str(path)]))
+        return json.loads(subprocess.check_output(["ffprobe", "-v", "error", *args, "-of", "json", str(path)],
+                                                  timeout=command_timeout))
     with prepare_audio(acquired, writer, retain_audio=True, work_directory=tmp_path) as prepared:
         retained = writer.directory / prepared.retained_audio.path
         streams = probe(retained, "-show_streams")["streams"]
@@ -337,14 +338,14 @@ def test_video_opus_remux_preserves_packets_and_source_clock(tmp_path, writer):
 
 
 @pytest.mark.parametrize("codec,extension", [("libopus", "webm"), ("aac", "m4a")])
-def test_synthetic_ffmpeg_preparation_preserves_nonzero_clock(tmp_path, writer, codec, extension):
+def test_synthetic_ffmpeg_preparation_preserves_nonzero_clock(tmp_path, writer, command_timeout, codec, extension):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("synthetic media check requires ffmpeg and ffprobe")
     source = tmp_path / f"source.{extension}"
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
                     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
                     "-af", "asetpts=PTS+2/TB", "-c:a", codec, str(source)],
-                   check=True, capture_output=True)
+                   check=True, capture_output=True, timeout=command_timeout)
     acquired = acquire_local(source, writer)
     with prepare_audio(acquired, writer, retain_audio=True, work_directory=tmp_path) as prepared:
         assert 1.97 < prepared.clock.offset < 2.01

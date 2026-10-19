@@ -119,7 +119,7 @@ def test_reacquisition_pins_recorded_format_and_refuses_url_revision(tmp_path, c
 
 
 @pytest.mark.parametrize("codec", ["opus", "aac", "opus-video"])
-def test_real_reference_reproduction_without_retained_media(tmp_path, codec):
+def test_real_reference_reproduction_without_retained_media(tmp_path, command_timeout, codec):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("FFmpeg required")
     source = tmp_path / ("source.wav" if codec == "aac" else "source.mkv")
@@ -127,7 +127,7 @@ def test_real_reference_reproduction_without_retained_media(tmp_path, codec):
     if codec == "opus-video":
         argv += ["-f", "lavfi", "-i", "color=size=16x16:rate=10:duration=0.25", "-c:v", "ffv1"]
     argv += ["-c:a", "pcm_s16le" if codec == "aac" else "libopus", str(source)]
-    subprocess.run(argv, capture_output=True, check=True)
+    subprocess.run(argv, capture_output=True, check=True, timeout=command_timeout)
     with writer(tmp_path / "bundle") as output:
         acquired = acquire_local(source, output)
         with prepare_audio(acquired, output, work_directory=tmp_path, retain_audio=False) as prepared:

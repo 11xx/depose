@@ -437,7 +437,8 @@ def test_fallback_crosses_backends_using_the_same_shared_plan(context):
 @pytest.mark.parametrize("backend,model,extension", [("openai", "whisper-1", "m4a"),
     ("openrouter", "microsoft/mai-transcribe-2", "ogg"),
     ("openrouter", "assemblyai/universal-3-5-pro", "wav")])
-def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_path, backend, model, extension):
+def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_path, command_timeout, backend, model,
+                                                                    extension):
     import shutil
     import subprocess
     import wave
@@ -472,7 +473,7 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
     encoded = tmp_path / f"uploaded.{extension}"
     encoded.write_bytes(audio)
     probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(encoded)],
-                                     capture_output=True, check=True).stdout)
+                                     capture_output=True, check=True, timeout=command_timeout).stdout)
     assert abs(float(probe["format"]["duration"]) - 2) < .1
     assert float(probe["format"].get("start_time", 0)) == 0
     assert probe["streams"][0]["codec_name"] == adaptation["codec"]
@@ -486,7 +487,7 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
     regenerated = tmp_path / f"regenerated.{extension}"
     subprocess.run(["ffmpeg", "-v", "error", "-i", str(reference), "-map", "0:a:0", "-vn",
                     "-map_metadata", "-1", "-af", adaptation["filters"], "-bitexact", "-flags:a", "+bitexact",
-                    *adaptation["codec_args"], str(regenerated)], check=True)
+                    *adaptation["codec_args"], str(regenerated)], check=True, timeout=command_timeout)
     assert read_bytes(regenerated) == audio
     from ai_transcribe.request_payload import reconstruct_request, reconstruct_snapshot
     manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))

@@ -21,7 +21,7 @@ def test_archival_marker_preserves_literal_zstd_frames(tmp_path):
     assert archive.read_bytes(path) == b'Example payload'
 
 
-def test_compression_roundtrip_and_standard_inspection(tmp_path):
+def test_compression_roundtrip_and_standard_inspection(tmp_path, command_timeout):
     directory = tmp_path / 'bundle'
     manifest = bundle(directory)
     original = archive.read_bytes(directory / 'manifest.json')
@@ -34,7 +34,7 @@ def test_compression_roundtrip_and_standard_inspection(tmp_path):
     archive.compress_bundle(directory)
     if shutil.which('zstd'):
         assert subprocess.run(['zstd', '-dc', str(directory / 'manifest.json')],
-                              capture_output=True, check=True).stdout == original
+                              capture_output=True, check=True, timeout=command_timeout).stdout == original
 
 
 def test_level_three_members_remain_readable_with_level_eleven_writer(tmp_path, monkeypatch):
