@@ -240,8 +240,9 @@ Optional `prefer` and `fallback` request fields
 override policy defaults. With fallback disabled, only the preferred kind is
 planned; its typed refusal offers allowing fallback or using the other kind.
 Native timestamp requirements append the special timestamp route to the preset.
-Diarization filters the preset and purpose pool to speaker-capable candidates,
-then appends other catalog candidates declaring diarization. Eligibility checks
+Diarization filters the preset to speaker-capable candidates, then appends
+other catalog candidates declaring diarization; an explicit or designated route
+plans only itself and is eligible only when it declares diarization. Eligibility checks
 apply the backend, credentials, data policy and verified cost ceiling to every
 candidate. Route reports expose `speaker_scope: "chunk-local"` for diarized inference.
 Local routes incompatible with the requested
