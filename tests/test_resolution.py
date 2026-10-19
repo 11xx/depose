@@ -227,6 +227,40 @@ def test_specialist_use_cases_prefer_scribe_without_bypassing_selection_policy(p
     assert [r.route.id for r in RoutePlan.from_dict(result.data).routes] == ['openai:gpt-transcribe']
 
 
+def test_best_never_plans_mai_transcribe_1_5_even_when_mai_2_is_ineligible(policy, monkeypatch):
+    # Rejects a `best` preset that falls back from MAI-Transcribe 2 to 1.5.
+    from ai_transcribe import resolution
+    from ai_transcribe.provider import EligibilityCheck
+
+    observe = resolution._observe
+
+    def mai_2_ineligible(*args, **kwargs):
+        observations, digest, scope = observe(*args, **kwargs)
+        return [replace(route, checks=(*route.checks, EligibilityCheck('input', False, 'input-unsupported')))
+                if route.id == 'openrouter:microsoft/mai-transcribe-2' else route
+                for route in observations], digest, scope
+
+    monkeypatch.setattr(resolution, '_observe', mai_2_ineligible)
+    for backend in ('auto', 'openrouter'):
+        result = resolve_plan(PlanRequest(ProviderQuery(600), preset='best', backend=backend), policy)
+        resolved = RoutePlan.from_dict(result.data)
+        ids = [entry.route.id for entry in resolved.routes]
+        assert ids and 'openrouter:microsoft/mai-transcribe-2' not in ids
+        assert 'openrouter:microsoft/mai-transcribe-1.5' not in ids
+        skipped = {entry.route.id: entry.reason for entry in resolved.skipped}
+        assert skipped['openrouter:microsoft/mai-transcribe-1.5'] == 'outside-preset'
+
+
+def test_explicit_model_plans_mai_transcribe_1_5(policy):
+    # Rejects dropping MAI-Transcribe 1.5 from the catalog along with its preset role.
+    from ai_transcribe.surface import route_selector
+
+    engine, model, _ = route_selector('openrouter:microsoft/mai-transcribe-1.5')
+    response, resolved = plan(policy, route=f'{engine}:{model}')
+    assert not response.problems
+    assert [entry.route.id for entry in resolved.routes] == ['openrouter:microsoft/mai-transcribe-1.5']
+
+
 def test_tech_alias_retains_the_canonical_request_and_plan(policy):
     from ai_transcribe.surface import ProvideRequest
 

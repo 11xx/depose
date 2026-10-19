@@ -329,7 +329,10 @@ OPENROUTER_MAI = ModelCandidate(
     aa_wer="2.38%",
     speed="~195x",
     speed_factor=194.6,
-    note="MAI fallback when MAI-Transcribe 2 is unreachable; ZDR-eligible (Azure).",
+    note=(
+        "Older MAI generation; MAI-Transcribe 2 is cheaper, faster and lower in AA-WER. "
+        "ZDR-eligible (Azure)."
+    ),
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
     use_cases={"technical": -1, "verbatim": 2},
@@ -572,6 +575,7 @@ USE_CASE_CANDIDATES = {
 # Together with preset routes these cover the dated OpenRouter roster.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     OPENROUTER_SCRIBE_V2_MEDICAL,
+    OPENROUTER_MAI,
     OPENROUTER_GEMINI_35,
     OPENROUTER_VOXTRAL_SMALL,
     OPENROUTER_VOXTRAL_MINI_3B,
@@ -686,7 +690,6 @@ PRESETS: dict[str, Preset] = {
         candidates=(
             OPENROUTER_MAI_2,
             OPENROUTER_SCRIBE_V2,
-            OPENROUTER_MAI,
             OPENAI_GPT_TRANSCRIBE,
             OPENAI_GPT4O,
             OPENROUTER_VOXTRAL,

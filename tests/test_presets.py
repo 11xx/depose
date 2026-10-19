@@ -25,8 +25,8 @@ def test_model_preset_roles_records_rank_per_preset() -> None:
     assert "best·1" in roles["microsoft/mai-transcribe-2"]
     assert "best·2" in roles["elevenlabs/scribe-v2"]
     assert "balanced·3" in roles["elevenlabs/scribe-v2"]
-    assert "best·3" in roles["microsoft/mai-transcribe-1.5"]
-    assert "best·4" in roles["gpt-transcribe"]
+    assert "microsoft/mai-transcribe-1.5" not in roles
+    assert "best·3" in roles["gpt-transcribe"]
     assert "balanced·4" in roles["gpt-transcribe"]
     assert "balanced·2" in roles["mistralai/voxtral-mini-transcribe"]
 
