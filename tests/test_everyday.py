@@ -262,6 +262,58 @@ def test_cost_refusal_keeps_evidence_without_remote_dispatch(command, capsys):
     assert verify_bundle(bundle) == ()
 
 
+def test_use_case_runs_its_designated_cloud_model_instead_of_the_local_route(command, tmp_path, capsys):
+    # Rejects `--for tech` that still transcribes with the eligible local route first.
+    argv, _, policy, store, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    assert cli.main([*argv, "--preset", "cheap", "--for", "tech"]) == 0
+    path, _ = transcript(capsys)
+    assert calls["http"] and not calls["worker"]
+    entry, bundle = current(path.parent)
+    request = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request
+    assert request["use_case"] == "technical" and request["preset"] is None
+    plan = next(r for r in records(bundle) if r.kind == "route-plan").data
+    assert [route["route"]["id"] for route in plan["routes"]] == ["openai:gpt-transcribe"]
+
+
+def test_use_case_refusals_are_typed_and_never_substitute(command, tmp_path, capsys):
+    # Rejects a `--for` request served by another model when its designated model is refused.
+    argv, _, policy, _, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    assert cli.main([*argv, "--for", "tech", "--model", "openrouter:microsoft/mai-transcribe-2"]) == 2
+    assert "invalid-request" in capsys.readouterr().err and not tools.argv
+    tools.duration = 600
+    assert cli.main([*argv, "--for", "tech", "--max-cost", "0.01"]) == 4
+    _, stderr = transcript(capsys)
+    assert "cost-ceiling-exceeded" in stderr and not calls["http"] and not calls["worker"]
+
+
+def test_use_case_job_stored_with_a_preset_is_not_reused(command, monkeypatch, capsys):
+    # Rejects reusing a job whose stored request ranked the use case inside the default preset.
+    argv, _, _, _, _, calls = command
+    original = everyday._request
+    with monkeypatch.context() as legacy:
+        legacy.setattr(everyday, "_request", lambda args, *rest: replace(original(args, *rest), preset=args.preset))
+        assert cli.main([*argv, "--for", "tech"]) == 0
+    first, _ = current(transcript(capsys)[0].parent)
+    assert cli.main([*argv, "--for", "tech"]) == 0
+    path, stderr = transcript(capsys)
+    assert current(path.parent)[0]["job_id"] != first["job_id"] and "reused job" not in stderr
+    assert len(calls["http"]) == 2
+
+
+def test_saved_request_that_no_longer_validates_is_not_reusable(command, monkeypatch, capsys):
+    # Rejects a rerun that fails because the directory's prior job no longer validates.
+    argv, _, _, _, _, calls = command
+    assert cli.main([*argv, "--for", "tech", "--keyword", "TERM"]) == 0
+    first, _ = current(transcript(capsys)[0].parent)
+    from ai_transcribe import catalog
+    monkeypatch.setattr(catalog, "use_case_route", lambda use_case: "openrouter:microsoft/mai-transcribe-2")
+    assert cli.main([*argv, "--model", "openai:gpt-transcribe", "--keyword", "TERM"]) == 0
+    path, stderr = transcript(capsys)
+    assert current(path.parent)[0]["job_id"] != first["job_id"] and len(calls["http"]) == 2
+
+
 def test_v1_directory_and_render_input_are_untouched(command, capsys):
     argv, request, _, _, tools, calls = command
     base = Path(argv[-1])

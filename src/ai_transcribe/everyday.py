@@ -44,7 +44,8 @@ def _request(args, source, info, bundle):
     engine, model, profile = route_selector(args.model) if args.model else (None, None, None)
     if profile and args.profile and profile != args.profile:
         raise invalid("--profile", "Profile conflicts with the explicit local route")
-    return normalize_request(ProvideRequest(source, str(bundle), info, engine, model, None if engine else args.preset,
+    return normalize_request(ProvideRequest(source, str(bundle), info, engine, model,
+        None if engine or args.for_use_case else args.preset,
         args.max_cost, args.price_max_age_days, args.offline, profile=profile or args.profile,
         compute_type=args.compute_type, backend=args.backend, also=tuple(args.also), sort=args.sort,
         prefer=args.prefer, fallback=args.fallback, gpu_memory_margin_mb=args.gpu_memory_margin_mb,
@@ -60,6 +61,14 @@ def _request(args, source, info, bundle):
 
 def _signature(request):
     return _signature_value(request.reuse_dict())
+
+
+def _saved_signature(saved):
+    """Signature of a stored request under current validation; None when it no longer validates."""
+    try:
+        return _signature(ProvideRequest.from_dict({**saved, "cloud_retry_frozen": True}))
+    except (ValueError, TypeError):
+        return None
 
 
 def _signature_value(value, *, include_custody=False):
@@ -644,8 +653,7 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
                             for value in (saved, without_retry))
             prior_signatures = {_signature_value(value, include_custody=include)
                                 for value in variants for include in (False, True)}
-            reused = (entry["request_sha256"] in prior_signatures
-                      and _signature(ProvideRequest.from_dict({**saved, "cloud_retry_frozen": True})) == signature)
+            reused = entry["request_sha256"] in prior_signatures and _saved_signature(saved) == signature
         if reused:
             bundle = _bundle_path(directory, entry)
             result = job_result(entry["job_id"], store=store)
