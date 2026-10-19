@@ -257,8 +257,11 @@ accepted only for chunks whose lookup confirmed the served identity, so a job
 requesting segment or word timestamps scales its in-job phase with its `U`
 unique generation IDs as `reconcile` does: `min(512, max(64, 3 * U))`
 dispatches and `min(300, max(15, 4 * U))` scheduling seconds, never fewer
-seconds than the configured allowance. A configured zero disables that phase as
-well. Remaining confirmations can be retrieved with
+seconds than the configured allowance. Such a job keeps retrying a succeeded
+request's ID that returns 404 until that allowance runs out, oldest dispatch
+first, so metadata published seconds after the transcription still confirms the
+identity; failed requests' IDs keep three attempts. A configured zero disables
+that phase as well. Remaining confirmations can be retrieved with
 `ai-transcribe reconcile` after the transcript is available. Network operations have a timeout of at
 most two seconds, clipped to the remaining scheduling allowance; an operation
 already in progress can finish beyond that allowance. Responses are capped at

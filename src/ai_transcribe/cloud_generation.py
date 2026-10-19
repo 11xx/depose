@@ -1,6 +1,7 @@
 """Bounded metadata lookups and evidence-backed cloud cost reconciliation."""
 from __future__ import annotations
 
+import itertools
 import math
 import re
 import threading
@@ -96,7 +97,8 @@ class GenerationLookup:
         self.deadline = self.clock() + self.job_seconds
         self.queries, self.cache, self.cancelled = 0, {}, False
 
-    def get(self, generation_id):
+    def get(self, generation_id, *, await_missing=False):
+        """Look up one ID; `await_missing` keeps retrying a 404 past three attempts until the allowance ends."""
         global _next_query
         if generation_id in self.cache:
             return self.cache[generation_id]
@@ -113,7 +115,9 @@ class GenerationLookup:
             state = "lookup-transport-unavailable"
         else:
             delay = 0.0
-            for number in range(1, ATTEMPTS + 1):
+            for number in itertools.count(1):
+                if number > ATTEMPTS and not (await_missing and attempts[-1].get("http_status") == 404):
+                    break
                 if self.cancelled:
                     state = "lookup-cancelled"
                     break
@@ -191,7 +195,7 @@ class GenerationLookup:
                 "first_observed_available_at_utc": attempts[-1].get("observed_at_utc") if metadata else None,
                 "metadata": metadata}
         ref = record(self.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-lookup",
-            PRODUCER, {"max_attempts": ATTEMPTS, "job_seconds": self.job_seconds,
+            PRODUCER, {"max_attempts": ATTEMPTS, "await_missing": await_missing, "job_seconds": self.job_seconds,
                        "max_queries": self.max_queries, "min_interval_seconds": INTERVAL},
             Status(Processing.CANCELLED if self.cancelled else Processing.SUCCEEDED if metadata else Processing.UNAVAILABLE), tuple(refs), data))
         self.cache[generation_id] = data, ref
@@ -232,7 +236,7 @@ def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds, 
             generation_id = data.get("response_headers", {}).get("x-generation-id")
             if generation_id:
                 was_cached = generation_id in lookup.cache
-                evidence, ref = lookup.get(generation_id)
+                evidence, ref = lookup.get(generation_id, await_missing=scaled and data.get("status") == "succeeded")
                 refs.append(ref)
                 data["generation"] = {**{k: v for k, v in evidence.items() if k != "metadata"},
                                       "lookup": ref.to_dict(), "cached": was_cached}

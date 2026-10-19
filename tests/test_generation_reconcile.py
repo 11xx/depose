@@ -204,6 +204,39 @@ def test_oldest_dispatch_is_queried_first_without_reassigning_reservations(tmp_p
         assert budget.reconciled["gen-new"][0]["generation"]["state"] == "lookup-budget-exhausted"
 
 
+def test_timed_phase_awaits_missing_records_only_for_succeeded_requests(tmp_path, monkeypatch):
+    # Rejects spending a timed job's allowance on a failed request's record, which carries no timing to confirm.
+    from ai_transcribe.cloud_generation import reconcile
+    from ai_transcribe.domain import EvidenceRecord, Status
+    from ai_transcribe.engines import CloudBudget
+    from ai_transcribe.stage_tools import record
+    clock, calls = [0.0], []
+    def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr("ai_transcribe.cloud_generation._next_query", 0.0)
+    monkeypatch.setattr("ai_transcribe.cloud_generation.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("ai_transcribe.cloud_generation.time.sleep", sleep)
+    def lookup(identifier):
+        calls.append(identifier)
+        late = identifier == "gen-succeeded" and calls.count(identifier) <= 4
+        return HTTPResponse(404, b'{"error":{}}') if identifier == "gen-failed" or late else metadata(identifier, .02)
+    with EvidenceWriter(tmp_path / "evidence", job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
+        budget = CloudBudget()
+        for index, (identifier, timestamp) in enumerate([
+                ("gen-failed", "2026-10-06T10:01:00+00:00"), ("gen-succeeded", "2026-10-06T10:02:00+00:00")]):
+            data = {"attempt_id": identifier, "route": "openrouter:example/model", "estimated_cost_usd": .1,
+                    "status": identifier.removeprefix("gen-"), "dispatched_at_utc": timestamp,
+                    "response_headers": {"x-generation-id": identifier}}
+            ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "example-request", Producer("example", "1"),
+                                               {}, Status(Processing.SUCCEEDED), (), data))
+            budget.requests.append((index, data, ref))
+            budget.reported_costs.append(None)
+        reconcile(writer, budget, Transport(lookup=lookup), max_seconds=20, scaled=True)
+        assert calls == ["gen-failed"] * 3 + ["gen-succeeded"] * 5
+        assert budget.reconciled["gen-failed"][0]["generation"]["state"] == "unavailable"
+        assert budget.reconciled["gen-succeeded"][0]["generation"]["state"] == "available"
+
+
 def test_large_in_job_phase_stops_at_twenty_seconds(tmp_path):
     clock, calls = [0.0], []
     class SlowTransport:

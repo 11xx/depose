@@ -159,6 +159,57 @@ def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(co
     assert len(set(lookups)) == 65
 
 
+def late_metadata_job(context, monkeypatch, timing, missing):
+    """Run a one-chunk job whose generation lookup returns 404 `missing` times, on a fake clock."""
+    from ai_transcribe import cloud_generation
+    now = [0.0]
+    def sleep(seconds):
+        now[0] += seconds
+    class Lookup(cloud_generation.GenerationLookup):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, sleep=sleep, clock=lambda: now[0], **kwargs)
+    monkeypatch.setattr(cloud_generation, 'GenerationLookup', Lookup)
+    monkeypatch.setattr(cloud_generation, '_next_query', 0.0)
+    request, policy, store = context
+    candidate = install_qualification(monkeypatch)
+    request = replace(request, engine='openrouter', model=candidate.model, timing=timing)
+    tools = FakeTools(duration=1)
+    tools.decode_offset = 4
+    body, served, lookups = read_bytes(FIXTURES / 'word-timing.json'), response('word-timing'), []
+    class Transport:
+        def __call__(self, payload):
+            return HTTPResponse(200, body, headers={'x-generation-id': 'gen-example'})
+        def generation(self, identifier, *, timeout):
+            lookups.append(now[0])
+            if len(lookups) <= missing:
+                return HTTPResponse(404, b'{"error": {"code": 404}}')
+            return HTTPResponse(200, json.dumps({'data': {'id': identifier, 'api_type': 'stt',
+                'model': served['model'], 'provider_name': served['provider']}}).encode())
+    result = provide(request, store=store, policy=policy, runner=tools, http_transport=Transport())
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    requests = next(row for row in records(Path(request.bundle_dir))
+                    if row.kind == 'cloud-generation-inference').data['requests']
+    return requests[0], lookups
+
+
+def test_word_timed_job_keeps_native_words_when_generation_metadata_arrives_late(context, monkeypatch):
+    """A word-timed chunk keeps native words when its generation record appears after five 404 lookups."""
+    # Rejects stopping that ID at three lookups, which leaves its identity unconfirmed and the chunk chunk-only.
+    record, lookups = late_metadata_job(context, monkeypatch, 'word', missing=5)
+    timing = TimingObservation.from_dict(record['timing'])
+    assert timing.status == 'accepted' and timing.basis is TimingOrigin.CLOUD_WORD, timing
+    assert record['generation']['state'] == 'available'
+    assert len(lookups) == 6 and lookups[-1] < 20
+
+
+def test_untimed_job_stops_a_missing_generation_lookup_after_three_attempts(context, monkeypatch):
+    """An untimed job does not wait on late generation metadata beyond three lookups per ID."""
+    # Rejects extending the missing-record window to jobs whose transcript does not depend on it.
+    record, lookups = late_metadata_job(context, monkeypatch, 'any', missing=5)
+    assert record['generation']['state'] == 'unavailable'
+    assert len(lookups) == 3
+
+
 @pytest.mark.parametrize('change,reason', [
     (lambda r: r['words'][0].update(start=-.1), 'out-of-range-words'),
     (lambda r: r['words'][0].update(start=True), 'out-of-range-words'),
