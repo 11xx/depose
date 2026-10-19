@@ -614,8 +614,10 @@ verified layer-selection artifact instead of copying every supplying unit.
 Versions `6` and `7` record chunk-turn Markdown layout and retain compact mappings.
 Version `7` omits empty chunk-turn lines while preserving their header mappings.
 Markdown converter version `8` retains that layout and uses fractional coverage
-endpoints when whole seconds would collapse a nonzero interval. Segments JSONL,
-SRT and WebVTT use converter version `7`.
+endpoints when whole seconds would collapse a nonzero interval. Version `9`
+keeps the version `8` Markdown layout and the version `7` SRT and WebVTT
+layouts, and adds the singing-coverage rule for lyrics annotations; Markdown,
+SRT and WebVTT use it. Segments JSONL uses converter version `7`.
 Legacy converter versions retain their formats and verification behavior.
 
 Derived metadata uses the `ai-transcribe-json/1` envelope when large: canonical
