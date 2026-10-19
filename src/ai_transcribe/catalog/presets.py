@@ -889,7 +889,9 @@ def format_presets() -> str:
         lines.append("")
 
     lines.append("SPECIAL MODES")
-    lines.append("  --timestamps segment|word   requires native timing; filters eligible local and cloud routes")
+    lines.append("  --timestamps segment        filters to routes with native segment timing")
+    lines.append("  --timestamps word           filters to routes with native words or local alignment; "
+                 "cloud routes need a verified local:qwen3-align")
     lines.append("  --diarize, --speakers       selects eligible speaker routes under the cost ceiling; labels are chunk-local")
     lines.append("  --speakers prefer|optional  orders speaker routes first within a kind, or exposes labels where supplied")
     lines.append("")
