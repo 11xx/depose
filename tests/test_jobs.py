@@ -239,19 +239,31 @@ with JobStore(Path(sys.argv[1])) as store:
 '''
 
 
+def gated_results(processes, timeout):
+    """Open each child's start gate and return its JSON result; a failed wait or check kills the children still running."""
+    try:
+        for process in processes:
+            process.stdin.write("x")
+            process.stdin.flush()
+        results = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=timeout)
+            assert process.returncode == 0, stderr
+            results.append(json.loads(stdout))
+        return results
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
 @pytest.mark.parametrize("same_request", [True, False])
 def test_two_process_submissions_are_serialized(tmp_path, command_timeout, same_request):
     processes = [subprocess.Popen([sys.executable, "-c", SUBMIT_SCRIPT, str(tmp_path), source],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                  for source in ("example.wav", "example.wav" if same_request else "different.wav")]
-    for process in processes:
-        process.stdin.write("x")
-        process.stdin.flush()
-    results = []
-    for process in processes:
-        stdout, stderr = process.communicate(timeout=command_timeout)
-        assert process.returncode == 0, stderr
-        results.append(json.loads(stdout))
+    results = gated_results(processes, command_timeout)
     if same_request:
         assert results[0] == results[1]
     else:
@@ -356,14 +368,7 @@ def test_two_process_attempt_registration_blocks_duplicate_dispatch(tmp_path, co
     processes = [subprocess.Popen([sys.executable, "-c", REGISTER_SCRIPT, str(tmp_path), str(receipt.job_id)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                  for _ in range(2)]
-    for process in processes:
-        process.stdin.write("x")
-        process.stdin.flush()
-    results = []
-    for process in processes:
-        stdout, stderr = process.communicate(timeout=command_timeout)
-        assert process.returncode == 0, stderr
-        results.append(json.loads(stdout))
+    results = gated_results(processes, command_timeout)
     assert sum(result.get("code") == "dispatch-indeterminate" for result in results) == 1
     with JobStore(tmp_path) as store:
         assert len(store.job_status(receipt.job_id).attempts) == 1
