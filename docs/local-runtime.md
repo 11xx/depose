@@ -227,8 +227,9 @@ below the margin ends the worker with `local-resources-unavailable` at the
 `between-chunks` stage and releases its GPU allocation when the process exits.
 Completed chunks remain in the partial evidence bundle; later chunks are not
 attempted. This yield ends the local attempt and requires a fresh job after
-freeing memory or selecting CPU/cloud. It does not automatically resubmit
-completed audio. CPU workers do not probe CUDA; an unavailable boundary probe
+freeing memory or selecting CPU/cloud. Every local transcription engine
+reports it as a `local-resources-unavailable` problem whose recovery names
+those options. It does not automatically resubmit completed audio. CPU workers do not probe CUDA; an unavailable boundary probe
 is retained as `unmeasured` and permits the chunk. A boundary observation cannot
 interrupt a chunk already running or reserve memory against concurrent
 allocations. The load-error mapping remains the startup backstop.

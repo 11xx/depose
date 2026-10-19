@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from ..domain import ErrorCode, Problem
-from ..engines import EngineResult
+from ..engines import EngineResult, yield_problems
 from ..segment import bound_plan
 from .families import COHERE_MAX_INPUT_SECONDS
 
@@ -51,9 +51,9 @@ class TransformerEngine:
             languages=context.languages, recovery_route=route, window_languages=context.window_languages,
             language_ref=context.language_ref)
         truncations = [row for row in asr_rows if row["record"] == "truncation"]
-        problems = ()
+        problems = yield_problems(asr_rows, route, context)
         if truncations:
-            problems = (Problem.make(ErrorCode.GENERATION_TRUNCATED,
+            problems += (Problem.make(ErrorCode.GENERATION_TRUNCATED,
                 "ASR reached its generation bound; partial hypotheses are retained",
                 arguments={"route": route.id, "windows": [{"chunk": row["chunk"], **row["observation"]}
                            for row in truncations], "operation": "submit a fresh job with shorter input windows"}),)

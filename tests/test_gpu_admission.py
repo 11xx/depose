@@ -250,6 +250,34 @@ def test_boundary_yield_retains_partial_bundle_and_never_resubmits_audio(context
     assert len(utterances) == completed
 
 
+def test_transformer_boundary_yield_offers_typed_cpu_and_cloud_recovery(context, tmp_path, monkeypatch):
+    """A Cohere worker that yields between chunks ends with typed recovery, never a bare FAILED job."""
+    from ai_transcribe.local import gpu
+    from ai_transcribe.local.runtime import install_runtime
+    from test_cohere_route import engine_worker, install
+    from test_local_assets import fake_installer
+    request, policy, store = context
+    install(policy, tmp_path, profile="cuda")
+    install_runtime("cpu", paths=policy.paths, engine="cohere-transcribe", installer=fake_installer)
+    monkeypatch.setattr(admission, "measure_gpu", lambda: measured(8192))
+    boundary = iter([1024, 127])
+    monkeypatch.setattr(gpu, "measure_gpu", lambda: measured(next(boundary)))
+    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cuda",
+                      languages=("pt-BR",), prefer="local", fallback=True)
+    calls = []
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
+                     worker=engine_worker(policy, tmp_path, monkeypatch, calls),
+                     http_transport=lambda *a, **k: pytest.fail("yielded audio was resubmitted"))
+    assert calls == ["cohere-transcribe"]
+    assert result.status.processing is Processing.FAILED and result.data["fallbacks"] == []
+    problem = next(p for p in result.problems if p.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE)
+    changes = [r.arguments["request_changes"] for r in problem.recovery if r.operation == "submit"]
+    assert any(c.get("profile") == "cpu" and c.get("engine") == "cohere-transcribe" for c in changes)
+    assert any(c.get("prefer") == "cloud" for c in changes)
+    assert all(r.arguments["requested_device"] == "cuda" for r in problem.recovery)
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
 def test_admission_uses_settings_margin(context, tmp_path, monkeypatch):
     from ai_transcribe.settings import settings_path
     request, policy, store = context
