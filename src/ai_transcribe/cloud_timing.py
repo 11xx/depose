@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
 from .cloud_text import WordAssignmentError, assign_words, chunk_text, text_key
-from .domain import TimingOrigin, Wire, json_bytes
+from .domain import TimingOrigin, Wire
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,8 @@ class TimingObservation(Wire):
         return super().from_dict(value)
 
 
-def structured_request(candidate, *, mai_diarization=True):
+def structured_request(candidate, *, mai_diarization=True, speakers=None):
+    """Structured fields a request forwards; MAI asks for diarization when speakers apply or text policy asks."""
     qualification = candidate.structured_timing
     if qualification:
         payload = {"response_format": qualification.response_format,
@@ -43,13 +44,14 @@ def structured_request(candidate, *, mai_diarization=True):
         return {}
     if qualification and qualification.requested_provider == "elevenlabs":
         payload["provider"]["options"]["elevenlabs"]["tag_audio_events"] = False
-    if candidate.model == "microsoft/mai-transcribe-2" and mai_diarization:
+    if candidate.model == "microsoft/mai-transcribe-2" and (mai_diarization or speakers):
         payload["provider"]["options"].setdefault("azure", {})["diarization"] = {"enabled": True}
     return payload
 
 
-def provider_options(candidate):
-    return structured_request(candidate).get("provider", {}).get("options", {})
+def provider_options(candidate, *, mai_diarization=True, speakers=None):
+    return structured_request(candidate, mai_diarization=mai_diarization, speakers=speakers).get(
+        "provider", {}).get("options", {})
 
 
 def observation(candidate, raw, *, status="unavailable", reason=None, identity, options=None):
@@ -106,7 +108,7 @@ def normalize(candidate, raw, chunk, *, identity, options=None):
     observed = observation(candidate, raw, identity=identity, options=options)
     if qualification is None:
         return fallback, replace(observed, status="unqualified", reason="route-not-qualified")
-    if json_bytes(observed.provider_options) != json_bytes(dict(qualification.provider_options)):
+    if not qualification.admits(observed.provider_options):
         return fallback, replace(observed, status="unqualified", reason="unqualified-option-combination")
     output = []
     try:

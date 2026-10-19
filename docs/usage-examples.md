@@ -155,9 +155,12 @@ independently valid segment timing when word timing fails, with the reason in
 the evidence.
 MAI requests chunk-local speaker IDs for [text regrouping](cloud-text.md);
 `--no-mai-diarization` preserves provider fragments without requesting IDs, and
-since native MAI timing is qualified only with diarization, it keeps chunk-only
-text. `--diarize` exposes MAI labels with their chunk identity once the generation
-lookup confirms the qualified supplier, without qualifying native timing; required
+since native MAI timing is qualified only with diarization, MAI then returns
+chunk-only text: `--timestamps segment` plans another route and refuses an
+explicit MAI model, and `--timestamps word` uses MAI only with local alignment.
+A speaker request that applies on MAI still sends diarization. `--diarize`
+exposes MAI labels with their chunk identity once the generation lookup confirms
+the qualified supplier, without qualifying native timing; required
 speakers that are missing or unconfirmed leave the transcript partial. Rich
 projections retain the timing actually accepted. `--diarize` plans the preset's
 speaker-capable candidates, then other catalog routes that declare diarization,

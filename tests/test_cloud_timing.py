@@ -343,6 +343,51 @@ def test_direct_diarized_segment_request_requires_diarization(context):
     assert replace(request, engine='openai', model='gpt-4o-transcribe-diarize', timing='segment', diarization=True)
 
 
+def planned_routes(context, **options):
+    """Run a job without a usable transport and return its planned route IDs and plan query."""
+    from ai_transcribe.cloud import TransportUnavailable
+    request, policy, store = context
+    request = replace(request, **options)
+    def unavailable(payload):
+        raise TransportUnavailable
+    provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=unavailable)
+    plan = next(row for row in records(Path(request.bundle_dir)) if row.kind == 'route-plan').data
+    return [entry['route']['id'] for entry in plan['routes']], plan['request']['query']
+
+
+@pytest.mark.parametrize('timing', ['segment', 'word'])
+def test_timed_plan_skips_mai_when_its_forwarded_shape_has_no_timing_qualification(context, timing):
+    """A timed job that withholds MAI diarization plans routes whose forwarded shape qualifies native timing."""
+    # Rejects planning MAI first, whose azure: {} request the qualification never accepts, leaving chunk-only text.
+    routes, query = planned_routes(context, timing=timing, cloud_text={'mai_diarization': False})
+    assert routes == ['openai:whisper-1']
+    assert query['mai_diarization'] is False
+
+
+@pytest.mark.parametrize('options', [{}, {'features': {'speakers': 'optional'}, 'cloud_text': {'mai_diarization': False}}])
+def test_timed_plan_keeps_mai_when_its_forwarded_shape_qualifies(context, options):
+    """MAI stays first while it forwards diarization, by default or because a speaker request applies on it."""
+    # Rejects dropping MAI for a shape that qualifies, or a plan query whose bytes change without the setting.
+    routes, query = planned_routes(context, timing='segment', **options)
+    assert routes == ['openrouter:microsoft/mai-transcribe-2', 'openai:whisper-1']
+    assert query.get('mai_diarization', 'absent') == ('absent' if not options else False)
+
+
+def test_explicit_mai_segment_request_without_diarization_is_invalid():
+    """An explicit MAI route cannot honor segment timestamps when its request withholds diarization."""
+    # Rejects reaching acquisition with a route whose timing would be unqualified for the shape it forwards.
+    from ai_transcribe.domain import ErrorCode, ProviderFailure
+    from ai_transcribe.surface import _request
+    explicit = {'source': 'example.wav', 'bundle_dir': 'example-bundle', 'engine': 'openrouter',
+                'model': OPENROUTER_MAI_2.model, 'cloud_text': {'mai_diarization': False}}
+    with pytest.raises(ProviderFailure) as refused:
+        _request({**explicit, 'timing': 'segment'})
+    assert refused.value.problem.code is ErrorCode.INVALID_REQUEST
+    assert 'mai-transcribe-2 cannot honor --timestamps' in refused.value.problem.message
+    assert _request({**explicit, 'timing': 'word'}).timing == 'word'
+    assert _request({**explicit, 'timing': 'segment', 'diarization': True}).timing == 'segment'
+
+
 def test_429_is_retained_typed_unavailability_after_bounded_retries(context, monkeypatch):
     request, policy, store = context
     candidate = install_qualification(monkeypatch)

@@ -229,23 +229,10 @@ def test_live_mai_fixture_replayed_without_diarization_is_not_qualified_timing(c
     from test_project import fixture
 
     retained = response('mai-qualification-2026-10-06')
-    request, policy, store = context
-    transport = Transport([HTTPResponse(200, json.dumps(retained['response']).encode(),
-                                        headers={'x-generation-id': 'gen-example'})],
-                          lambda identifier: metadata(identifier, **retained['generation']))
-    result = provide(replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model, timing='segment',
-                             languages=('en',), cloud_text={'mai_diarization': False}),
-                     store=store, policy=policy, runner=TransportTools(duration=retained['audio_seconds']),
-                     http_transport=transport)
-    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    directory = Path(request.bundle_dir)
-    enriched = next(r.data for r in records(directory) if r.kind == 'cloud-generation-inference')['requests'][0]
-    assert enriched['provider_options'] == {'azure': {}} and 'speakers' not in enriched
-    assert enriched['identity_source'] == 'generation-lookup'
-    assert (enriched['timing']['status'], enriched['timing']['reason']) == ('unqualified', 'unqualified-option-combination')
-    rows = [json.loads(line) for line in read_bytes(directory / summary(directory)['projection']['file']).splitlines()]
-    assert all(r['timing_origin'] == 'chunk-only' for r in rows if r['kind'] == 'utterance')
-    assert verify_bundle(directory) == ()
+    request, _, _ = context
+    with pytest.raises(ValueError, match='mai-transcribe-2 cannot honor --timestamps'):
+        replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model, timing='segment',
+                languages=('en',), cloud_text={'mai_diarization': False})
     identity = {'model': retained['generation']['model'], 'provider': retained['generation']['provider_name']}
     plan, _ = fixture()
     chunk = replace(plan.chunks[0], input_end=retained['audio_seconds'], core_end=retained['audio_seconds'])

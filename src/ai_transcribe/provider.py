@@ -17,6 +17,7 @@ from .domain import (
     ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope,
     ProviderFailure, Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none, json_bytes,
 )
+from .cloud_timing import provider_options
 from .feature_requests import canonical as canonical_features, required as required_features, supports
 from .settings import effective_policy
 from .local.assets import LocalError, LocalPaths
@@ -35,11 +36,17 @@ class ProviderQuery(Wire):
     keywords: bool = False
     diarization: bool = False
     features: dict | None = absent_when_none()
+    # False when the request's text policy withholds MAI diarization; absent while MAI asks for it.
+    mai_diarization: bool | None = absent_when_none()
 
     def __post_init__(self):
         features, diarization = canonical_features(self.features, diarization=self.diarization)
         object.__setattr__(self, "features", features)
         object.__setattr__(self, "diarization", diarization)
+        if self.mai_diarization is not None and type(self.mai_diarization) is not bool:
+            raise ValueError("mai_diarization: expected boolean")
+        if self.mai_diarization:
+            object.__setattr__(self, "mai_diarization", None)
         if not math.isfinite(self.duration_seconds) or self.duration_seconds < 0:
             raise ValueError("duration must be finite and nonnegative")
         if self.timing not in ("any", "segment", "word"):
@@ -215,8 +222,8 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
     routes = []
     for row in catalog.cloud_candidates():
         capabilities = row.capabilities
-        segment = "native" if row.supports_timing("segment") else "chunk-only"
-        word = "native" if row.supports_timing("word") else "unavailable"
+        segment = "native" if native_timing(row, "segment", query) else "chunk-only"
+        word = "native" if native_timing(row, "word", query) else "unavailable"
         supported = (query.capability == "transcribe" and query.input_kind == "audio"
                      and (query.timing != "segment" or segment == "native")
                      and (query.timing != "word" or word == "native" or _aligner_available(policy))
@@ -256,6 +263,14 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
                                        features={k: v.to_dict() for k, v in row.features.items()},
                                        unsupported_features=unsupported or None))
     return routes
+
+
+def native_timing(row, detail, query):
+    """Whether a cloud route returns native `detail` timing for the provider options the query forwards on it."""
+    spec = (query.features or {}).get("speakers")
+    speakers = query.diarization or spec is not None and supports(row, "speakers", spec, timing=query.timing)
+    return row.supports_timing(detail, provider_options(row, speakers=speakers,
+                                                        mai_diarization=query.mai_diarization is not False))
 
 
 def _unsupported_features(row, query):

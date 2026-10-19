@@ -17,8 +17,12 @@ the local alignment fallback when native words cannot be accepted.
 request by omitting the diarization key, retaining `provider.options.azure: {}`.
 `--mai-diarization` enables it. Native timing is accepted only for the
 qualified request shape, so a request without diarization keeps chunk-only text
-(`unqualified-option-combination`). `--diarize` (or `--speakers`) requires the
-speaker request; `--speakers prefer|optional` sends the same request. Labels
+(`unqualified-option-combination`). Selection follows the same shape: without
+diarization or an applied speaker request, a segment-timed job plans another
+route, a word-timed job uses MAI only with local alignment, and an explicit MAI
+route with `--timestamps segment` is an invalid request. `--diarize` (or
+`--speakers`) requires the speaker request; `--speakers prefer|optional` sends
+the same request. Labels
 containing both chunk and speaker IDs are exposed once the generation lookup
 confirms the qualified Azure supplier, and a response without labels keeps its
 text while the speakers layer records the omission. Without a speaker request,

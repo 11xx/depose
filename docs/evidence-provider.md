@@ -260,6 +260,12 @@ reorder. An optional feature changes no order or eligibility, only the scope
 digest. Each planned route records every requested feature's `mode` and
 `decision`, `apply` or `unsupported`.
 
+`ProviderQuery.mai_diarization` is `false` when the request's text policy
+withholds MAI diarization, and omitted otherwise, so other queries keep their
+encoding and scope digest. A route's native segment and word timing is judged
+for the provider options the request forwards on it, built as execution builds
+them: MAI asks for diarization when speakers apply on it or the text policy asks.
+
 Speakers follow the diarization request contract: a route applies them when it
 declares diarization, outside word timing, and only while no `max_speakers` is
 requested, since no route qualifies that parameter. Every other feature needs an
@@ -534,6 +540,9 @@ body. Both the dated model and provider must match; a missing lookup or identity
 also degrades timing. The provider options the request forwarded must equal the
 qualification's: another shape, such as MAI without diarization, is `unqualified`
 with reason `unqualified-option-combination` and keeps chunk-only text.
+Selection applies the same comparison, so a timed request does not plan a route
+for native timing whose forwarded shape is unqualified, and names it explicitly
+only as an `invalid-request` for segment timestamps.
 MAI-Transcribe-2 qualifies for segment and word timing with
 `microsoft/mai-transcribe-2-20260903` from Azure, observed on 2026-10-06.
 [Timing qualification observations](stt-presets-2026-10-05.md#timing-qualification-observations)

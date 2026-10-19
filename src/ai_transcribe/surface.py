@@ -29,7 +29,7 @@ from .local.models import resolve_model
 from .local.preflight import preflight
 from .prepare import prepare_audio
 from .project import project, read_worker_output
-from .provider import ProviderPolicy, ProviderQuery, _observe
+from .provider import ProviderPolicy, ProviderQuery, _observe, native_timing
 from .feature_requests import (FLAGS as FEATURE_FLAGS, PARAMETERS as FEATURE_PARAMETERS, canonical as canonical_features,
                                required as required_features, supports as feature_supported)
 from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan, first_refusal, with_routing_recovery
@@ -289,8 +289,8 @@ def _validate_hints(request, engine, model):
         ("--language", bool(request.languages), (capabilities.language_hints is None or len(request.languages) <= capabilities.language_hints)
          if capabilities is not None else len(request.languages) <= 1),
         ("--diarize", request.diarization, capabilities is not None and capabilities.diarization),
-        ("--timestamps", request.timing != "any", request.timing == "word" or engine == "faster-whisper" or candidate is not None
-         and candidate.supports_timing(request.timing)
+        ("--timestamps", request.timing != "any", request.timing != "segment" or engine == "faster-whisper" or candidate is not None
+         and native_timing(candidate, request.timing, _timing_query(request))
          and (engine == "openrouter" or capabilities.timestamps or request.diarization)),
     ) if enabled and not supported]
     unsupported += ["--max-speakers" if name == "speakers" else FEATURE_FLAGS[name]
@@ -298,6 +298,20 @@ def _validate_hints(request, engine, model):
                     if not feature_supported(candidate or local, name, spec, timing=request.timing)]
     if unsupported:
         raise ValueError(f"{engine}:{model} cannot honor {', '.join(unsupported)}")
+
+
+def _mai_diarization(request):
+    from .cloud_turns import policy as text_policy
+    return text_policy(request.cloud_text, frozen=request.cloud_text_frozen)["mai_diarization"]
+
+
+def _timing_query(request):
+    """The query fields that decide native timing, with features resolved as submission resolves them."""
+    features, _ = effective_features(request.features, request.diarization, sources=request.feature_sources,
+                                     frozen=request.features_frozen)
+    return ProviderQuery(0, timing=request.timing, diarization=request.diarization, features=features,
+                         mai_diarization=_mai_diarization(request))
+
 
 def _request(request):
     try:
@@ -596,7 +610,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         shared_segmentation = segmentation
         query = ProviderQuery(acquired.facts.duration, timing=request.timing, languages=request.languages,
                               prompt=bool(request.prompt), keywords=bool(request.keywords), diarization=request.diarization,
-                              features=request.features)
+                              features=request.features, mai_diarization=_mai_diarization(request))
         selections = [_selection(request, query, policy)]
         for spec in dict.fromkeys(request.also):
             engine, model, profile = route_selector(spec)

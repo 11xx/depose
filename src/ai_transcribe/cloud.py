@@ -653,8 +653,8 @@ class OpenRouterEngine(CloudEngine):
             "data": base64.b64encode(audio).decode("ascii"), "format": extension}, "temperature": 0}
         if context.languages:
             payload["language"] = context.languages[0]
-        payload.update(structured_request(_candidate(route),
-                       mai_diarization=bool(context.speakers) or text_policy(context.cloud_text)["mai_diarization"]))
+        payload.update(structured_request(_candidate(route), speakers=context.speakers,
+                                          mai_diarization=text_policy(context.cloud_text)["mai_diarization"]))
         return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))
 
 

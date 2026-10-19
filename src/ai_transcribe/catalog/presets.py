@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import PurePosixPath
 
-from ..domain import Sha256
+from ..domain import Sha256, json_bytes
 from .features import FeatureSupport, cloud_support
 
 
@@ -120,6 +120,10 @@ class StructuredTimingQualification:
                 or not self.fixture or path.is_absolute() or ".." in path.parts):
             raise ValueError("invalid structured timing qualification")
 
+    def admits(self, options: Mapping[str, object]) -> bool:
+        """Whether a request forwarding these provider options has the qualified shape."""
+        return json_bytes(dict(options)) == json_bytes(dict(self.provider_options))
+
 
 @dataclass(frozen=True)
 class ShutdownAnnouncement:
@@ -193,9 +197,12 @@ class ModelCandidate:
                 self.backend != "openrouter" or self.structured_timing.requested_model != self.model):
             raise ValueError("structured timing qualification must name its OpenRouter model")
 
-    def supports_timing(self, detail: str) -> bool:
+    def supports_timing(self, detail: str, options: Mapping[str, object] | None = None) -> bool:
+        """Whether the route returns native `detail` timing; `options` are the provider options a request forwards."""
         if self.backend == "openrouter":
-            return self.structured_timing is not None and detail in self.structured_timing.granularities
+            qualification = self.structured_timing
+            return (qualification is not None and detail in qualification.granularities
+                    and (options is None or qualification.admits(options)))
         return self.capabilities.timestamps or detail == "segment" and self.capabilities.diarization
 
 
