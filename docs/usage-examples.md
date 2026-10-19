@@ -157,8 +157,13 @@ MAI requests chunk-local speaker IDs for [text regrouping](cloud-text.md);
 `--no-mai-diarization` preserves provider fragments without requesting IDs.
 `--diarize` exposes MAI labels with their chunk identity, without qualifying
 native timing. Rich projections retain the timing actually accepted. `--diarize`
-selects a declared speaker-capable route, subject to price verification; an unverifiable price is
-a refusal. It cannot be combined with word timing.
+plans the preset's speaker-capable candidates, then other catalog routes that
+declare diarization, and applies the backend, credential, data-policy and
+verified cost-ceiling checks to each. A route without a verifiable price, such
+as the token-priced OpenAI diarize model, is skipped in favor of priced ones;
+the request refuses only when no candidate stays eligible. An explicit
+`--model` or `--for` plans only its own route, which must declare diarization.
+`--diarize` cannot be combined with word timing.
 
 ## Feature requests
 
