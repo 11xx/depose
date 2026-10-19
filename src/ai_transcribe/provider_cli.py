@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status
 from .provider import ProviderBounds, ProviderPolicy, ProviderQuery, job_status, provide, provider_list, enrich
-from .settings import add_policy_arguments, effective_policy, settings_path
+from .settings import add_policy_arguments, effective_policy, feature_defaults, settings_path
 from .cloud_retry import policy as retry_policy
 from .cloud_turns import arguments as text_arguments, policy as text_policy
 from .feature_requests import add_arguments as add_feature_arguments, arguments as feature_arguments
@@ -193,6 +193,7 @@ def settings_view(argv):
         result = ProviderEnvelope("settings", status=Status(Processing.SUCCEEDED),
                                   data={"file": str(settings_path()), "policy": policy.evidence(),
                                         "custody": {"retain_source": False, **read_settings().get("custody", {})},
+                                        "features": feature_defaults(),
                                         "regions": effective_region_policies(**region_arguments(args)),
                                         "cloud_text": text_policy(
                                             text_arguments(args).get("cloud_text")),

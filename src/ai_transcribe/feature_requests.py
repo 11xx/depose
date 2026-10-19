@@ -94,11 +94,12 @@ def _admits(parameter, value):
 
 def add_arguments(parser):
     group = parser.add_argument_group("features", "A bare flag requires the feature; prefer reorders "
-                                      "routes within a kind and optional changes no selection")
+                                      "routes within a kind, optional changes no selection and off "
+                                      "withdraws a settings default")
     for name, purpose in (("speakers", "Chunk-local speaker labels; --speakers alone equals --diarize"),
                           ("sound_events", "Provider-tagged non-speech events"),
                           ("word_confidence", "Producer-native, uncalibrated word confidence")):
-        group.add_argument(FLAGS[name], dest="feature_" + name, nargs="?", const="require", choices=MODES,
+        group.add_argument(FLAGS[name], dest="feature_" + name, nargs="?", const="require", choices=(*MODES, "off"),
                            metavar="MODE", help=purpose)
     group.add_argument("--max-speakers", dest="feature_max_speakers", type=int, metavar="N",
                        help="Upper bound on speakers per chunk; needs --speakers or --diarize")

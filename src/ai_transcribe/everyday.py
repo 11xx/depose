@@ -67,7 +67,7 @@ def _signature(request):
 def _saved_signature(saved):
     """Signature of a stored request under current validation; None when it no longer validates."""
     try:
-        return _signature(ProvideRequest.from_dict({**saved, "cloud_retry_frozen": True}))
+        return _signature(ProvideRequest.from_dict({**saved, "cloud_retry_frozen": True, "features_frozen": True}))
     except (ValueError, TypeError):
         return None
 

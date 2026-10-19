@@ -30,12 +30,12 @@ from .local.preflight import preflight
 from .prepare import prepare_audio
 from .project import project, read_worker_output
 from .provider import ProviderPolicy, ProviderQuery, _observe
-from .feature_requests import (FLAGS as FEATURE_FLAGS, canonical as canonical_features, required as required_features,
-                               supports as feature_supported)
+from .feature_requests import (FLAGS as FEATURE_FLAGS, PARAMETERS as FEATURE_PARAMETERS, canonical as canonical_features,
+                               required as required_features, supports as feature_supported)
 from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan, first_refusal, with_routing_recovery
 from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
-from .settings import effective_policy, validate
+from .settings import effective_features, effective_policy, validate
 from .region_policy import effective_region_policies, region_overrides, policy_values
 from .regions import RegionSegmenter
 from .region_pass import classify_regions
@@ -67,6 +67,8 @@ class ProvideRequest(Wire):
     keywords: tuple[str, ...] = ()
     diarization: bool = False
     features: dict | None = None
+    feature_sources: dict | None = None
+    features_frozen: bool = False
     region_seconds: float = 60.0
     retain_pcm: bool = False
     retain_source: bool | None = None
@@ -114,6 +116,9 @@ class ProvideRequest(Wire):
             del value["cloud_text_legacy"]
         value["cloud_retry"] = retry_policy(self.cloud_retry, frozen=self.cloud_retry_frozen)
         value["cloud_retry_frozen"] = True
+        value["features"], value["feature_sources"] = effective_features(
+            self.features, self.diarization, sources=self.feature_sources, frozen=self.features_frozen)
+        del value["features_frozen"]
         resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
                                     max_cost_usd=self.max_cost_usd, gpu_memory_margin_mb=self.gpu_memory_margin_mb)
         value.update(resolved.values, policy_sources=resolved.evidence())
@@ -137,6 +142,7 @@ class ProvideRequest(Wire):
             del value["request_retention"]
         value.pop("cloud_retry", None)
         value.pop("cloud_retry_frozen", None)
+        value.pop("feature_sources", None)
         for key in ("retain_source", "retain_pcm", "keep_source_in_hold", "custody"):
             value.pop(key, None)
         return value
@@ -145,9 +151,13 @@ class ProvideRequest(Wire):
         if self.request_retention not in ("digest", "full"):
             raise ValueError("request_retention: expected digest or full")
         object.__setattr__(self, "use_case", catalog.presets.canonical_use_case(self.use_case))
-        features, diarization = canonical_features(self.features, diarization=self.diarization)
+        features, diarization = _requested_features(self.features, self.diarization)
         object.__setattr__(self, "features", features)
         object.__setattr__(self, "diarization", diarization)
+        if type(self.features_frozen) is not bool:
+            raise ValueError("features_frozen: expected boolean")
+        if self.feature_sources is not None:
+            effective_features(features, diarization, sources=self.feature_sources)
         from .custody import validate_settings
         if self.custody is not None:
             validate_settings(self.custody)
@@ -249,6 +259,23 @@ def route_selector(spec):
     if not any(row.backend == engine and row.model == model for row in catalog.cloud_candidates()):
         raise ValueError(f"Unknown catalog route: {spec}")
     return engine, model, None
+
+
+def _requested_features(features, diarization):
+    """Canonical request features, keeping each mode `off` until settings resolve."""
+    off = {name for name, spec in features.items() if spec == "off" or isinstance(spec, dict)
+           and spec.get("mode") == "off"} if isinstance(features, dict) else set()
+    for name in off:
+        if name not in FEATURE_PARAMETERS:
+            raise ValueError(f"features.{name}: unknown feature")
+        if features[name] not in ("off", {"mode": "off"}):
+            raise ValueError(f"features.{name}: off takes no parameters")
+        if name == "speakers" and diarization:
+            raise ValueError("features.speakers: --diarize already requires speakers")
+    requested, diarization = canonical_features({name: spec for name, spec in features.items() if name not in off}
+                                                if off else features, diarization=diarization)
+    requested = {**(requested or {}), **{name: {"mode": "off"} for name in off}}
+    return dict(sorted(requested.items())) or None, diarization
 
 
 def _validate_hints(request, engine, model):
@@ -406,7 +433,8 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
     if snapshot.submission.request.get("operation") == "correct":
         from .correct import run_correction
         return run_correction(identifier, snapshot, store=store, authority=authority)
-    request = _request({**snapshot.submission.request, "cloud_retry_frozen": True, "cloud_text_frozen": True})
+    request = _request({**snapshot.submission.request, "cloud_retry_frozen": True, "cloud_text_frozen": True,
+                        "features_frozen": True})
     policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline,
                                       prefer=request.prefer, fallback=request.fallback,
                                       gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources,

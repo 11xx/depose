@@ -12,6 +12,9 @@ SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd", "retry_
                       "retry_wait_cap_seconds", "retry_base_seconds", "retry_job_max_wait_seconds",
                       "retry_rate_limit_max_attempts", "pacing_max_interval_seconds", "pacing_wait_seconds_per_chunk", "rate_limit_chunk_fallback", "generation_lookup_max_seconds", "mai_diarization", "regroup_max_gap_seconds", "regroup_max_fragment_seconds"),
             "local": ("gpu_memory_margin_mb",)}
+# Settings may default a feature but never require it, so no settings file makes every job refuse.
+FEATURE_MODES = ("off", "optional", "prefer")
+FEATURE_SOURCES = ("default", "settings", "request")
 
 
 def settings_path() -> Path:
@@ -65,6 +68,12 @@ def read_settings(path: Path | None = None) -> dict:
             except ValueError as exc:
                 raise ValueError(f"{path}: {exc}") from exc
             continue
+        if section == "features":
+            try:
+                result[section] = validate_feature_settings(fields)
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+            continue
         if section not in SECTIONS or not isinstance(fields, dict):
             raise ValueError(f"{path}: {section}: unknown section or invalid table")
         for key, item in fields.items():
@@ -114,6 +123,68 @@ def effective_policy(*, sources=None, **overrides) -> EffectivePolicy:
             origin = "settings" if key in configured else "default"
         values[key], origins[key] = value, origin
     return EffectivePolicy(values, origins)
+
+
+def validate_feature_settings(fields):
+    from .feature_requests import NEEDS_VALUE, PARAMETERS
+    if not isinstance(fields, dict):
+        raise ValueError("features: unknown section or invalid table")
+    for name, mode in fields.items():
+        if name not in PARAMETERS:
+            raise ValueError(f"features.{name}: unknown key")
+        if name in NEEDS_VALUE:
+            raise ValueError(f"features.{name}: needs a value, which only a request sets")
+        if mode not in FEATURE_MODES:
+            raise ValueError(f"features.{name}: expected off, optional or prefer")
+    return dict(fields)
+
+
+def feature_defaults():
+    """The mode and provenance of every feature the settings file can default."""
+    from .feature_requests import NEEDS_VALUE, PARAMETERS
+    configured = read_settings().get("features", {})
+    return {name: {"mode": configured.get(name, "off"), "source": "settings" if name in configured else "default"}
+            for name in sorted(PARAMETERS) if name not in NEEDS_VALUE}
+
+
+def effective_features(features, diarization, *, sources=None, frozen=False):
+    """Resolve each feature as request > settings > off; retained sources freeze a job's features.
+
+    `features` is a canonical request, where mode `off` withdraws a settings default. A frozen
+    request without sources resolves to no defaults.
+    """
+    from .feature_requests import PARAMETERS, canonical
+    requested = {name: spec.get("mode", "require") for name, spec in (features or {}).items()}
+    if diarization:
+        requested["speakers"] = "require"
+    resolved = {name: spec for name, spec in (features or {}).items() if requested[name] != "off"}
+    if sources is not None:
+        if not isinstance(sources, dict) or set(sources) - PARAMETERS.keys():
+            raise ValueError("feature_sources: unknown feature or invalid table")
+        for name in sources.keys() | requested.keys():
+            entry = sources.get(name, {"mode": "off", "source": "default"})
+            if (not isinstance(entry, dict) or set(entry) != {"mode", "source"}
+                    or entry["mode"] != requested.get(name, "off") or entry["source"] not in FEATURE_SOURCES
+                    or entry["source"] == "default" and entry["mode"] != "off"
+                    or entry["source"] == "settings" and entry["mode"] not in FEATURE_MODES):
+                raise ValueError(f"feature_sources.{name}: invalid provenance")
+        return resolved or None, sources
+    configured = {} if frozen else read_settings().get("features", {})
+    origins = {}
+    for name in sorted(PARAMETERS):
+        mode, source = requested.get(name), "request"
+        if mode is None:
+            mode, source = configured.get(name, "off"), "settings" if name in configured else "default"
+        if source == "settings" and mode != "off":
+            try:
+                canonical({**resolved, name: mode}, diarization=diarization)
+            except ValueError:
+                # A default the request's own features exclude, such as sound events under a clean text policy.
+                mode, source = "off", "request"
+            else:
+                resolved[name] = {"mode": mode}
+        origins[name] = {"mode": mode, "source": source}
+    return canonical(resolved or None, diarization=diarization)[0], origins
 
 
 def add_policy_arguments(parser):

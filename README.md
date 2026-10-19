@@ -120,6 +120,21 @@ Submissions retain the effective values and sources, so pending jobs keep their
 policy even if the settings file changes. Request reuse includes routing
 policy and excludes retry settings.
 
+A `[features]` table defaults [feature requests](docs/usage-examples.md#feature-requests).
+`speakers`, `sound_events` and `word_confidence` take `off`, `optional` or `prefer`:
+
+```toml
+[features]
+speakers = "prefer"
+word_confidence = "optional"
+```
+
+`require` is refused, so no settings file makes every job refuse; `text_policy`
+and `seed` need a value and are set per request. A request mode wins over the
+table, and `off` (`--speakers off`, `--feature NAME@off`) withdraws a default.
+Submissions retain the resolved features with each one's source in
+`feature_sources`. Request reuse compares the resolved features, not their sources.
+
 Region selection defaults to `observe` for every engine family. Without a
 registered provider, inherited modes resolve to `off`; ordinary transcription stays complete and regions are
 `not-requested`. `--regions off|observe|gate` overrides the mode. An explicit

@@ -194,6 +194,11 @@ speaker bound yet, so requiring one refuses, while preferring or allowing one
 changes nothing. `--feature NAME[=VALUE][@MODE]` and `--feature NAME.PARAM=VALUE`
 spell any of these, and conflicting settings are refused.
 
+The `[features]` [settings table](../README.md#configuration) defaults
+`speakers`, `sound_events` and `word_confidence` to `optional` or `prefer`. A flag
+on the command line wins over the table, and `off` withdraws its default for one
+job: `--speakers off` or `--feature word_confidence@off`.
+
 The fixed segmenter selects the full recording in 60-second regions, marking
 them `unclassified` because it makes no speech claim. `--chunk-seconds` sets
 that region width, with a two-second minimum. Short tails merge with the previous

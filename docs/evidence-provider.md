@@ -351,8 +351,9 @@ requires it) and typed parameters: `speakers.max_speakers` (at least 1),
 0, required). The retained form is sorted and expanded; a required `speakers` is
 `diarization: true`, keeping only its parameters, so `--speakers` and `--diarize`
 retain the same request. A mode beside `diarization`, unknown names or parameters,
-and a clean text policy with sound events are invalid. An empty `features` is
-omitted, so requests without features keep their digests. A `use_case` with a
+and a clean text policy with sound events are invalid. Mode `off` takes no
+parameters and withdraws a `[features]` settings default; it changes nothing else.
+An empty `features` is omitted. A `use_case` with a
 different `engine` and `model`, or a backend excluding its designated model, is
 also `invalid-request`; a `preset` beside it does not apply. Language, prompt and keyword values reach the engine request.
 The local worker accepts one language hint. Cohere without a hint plans a
@@ -1349,8 +1350,22 @@ frozen separately in `cloud_retry` and is excluded from reuse identity.
 [Cloud resilience](cloud-resilience.md) defines its chunk/job wait limits and
 per-job overrides.
 
+Submission resolves each feature as request mode, then `[features]` setting, then
+`off`. `features` retains the resolved modes, and `feature_sources` gives every
+feature's `mode` and `source` (`default`, `settings` or `request`). Settings
+accept only `off`, `optional` and `prefer`, for features that take no value, so a
+settings default never filters routes or refuses a job; `prefer` reorders as a
+request `prefer` does. A default that the request's own features exclude, such as
+sound events under a clean text policy, yields to the request and is recorded as
+`off` from `request`. A stored request without `feature_sources` runs with no
+settings defaults; its submission and digest stay as stored, and the executed
+request records request and default sources only. Everyday reuse compares the
+resolved features and excludes `feature_sources`, so a stored request without
+them keeps its reuse identity.
+
 `ai-transcribe settings --json` observes the effective defaults without reading
-credentials or local assets. `--prefer`, `--fallback` / `--no-fallback`, `--max-cost` and
+credentials or local assets, including each `[features]` default's mode and
+source. `--prefer`, `--fallback` / `--no-fallback`, `--max-cost` and
 `--gpu-memory-margin-mb` show the same precedence used for a request.
 
 Region policy is resolved per engine family and frozen in
