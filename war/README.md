@@ -749,6 +749,9 @@ Matching aligner self-comparisons and comparisons with an unattributed hypothesi
 producer are excluded. Only hand-checked references support boundary-error claims.
 Slicing retains provenance. Mixed quality appears as `mixed-reference-differences`
 with separate comparison groups; it must not be presented as aggregate accuracy.
+Per-language totals pool text accuracy across bases, while their timing keeps
+one comparison group per basis; `summary.md` lists those groups side by side
+in one row.
 
 `retention_inventory.py --root PRIVATE_BENCH --references PROJECT_JOURNAL
 --output PRIVATE_INVENTORY.json` creates an exclusive, read-only inventory of

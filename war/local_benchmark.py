@@ -400,18 +400,19 @@ def write_summary(path, reports):
             v = report["variant"]
             lines.append(f"\nSkipped {cell(report['recording']['id'])}/{cell(v['arm'])}/{cell(v['region_policy']['mode'])}: {cell(report['error'])}")
     lines.extend(["", "## Per-language totals", "",
-                  "Complete worker attempts with matching identities and attributed gate abstentions contribute.", "",
+                  "Complete worker attempts with matching identities and attributed gate abstentions contribute. "
+                  "Timing columns list one entry per reference basis, in the same order; bases are never pooled.", "",
                   "| Language | Arm | Policy | Model | Compute | Repeat | Eligible/attempted clips | WER | CER | Whole text clips | Whole text WER | Whole text CER | Timing basis | Timing matched/reference | Timing p50/p95 s |",
                   "|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---|---|---|"])
     for group in language_totals(reports):
-        timing = group["timestamps"]
+        timing = group["timestamps"]["comparisons"] or {"none": group["timestamps"]}
         values = [group["language"], group["arm"], group["region_policy"].get("mode", "off"), group["model"], group["compute_type"], group["repeat"],
                   f"{group['eligible_clips']}/{group['attempted_clips']}",
                   (group["wer"] or {}).get("rate"), (group["cer"] or {}).get("rate"),
                   group["whole_recording_clips"], (group["whole_recording"]["wer"] or {}).get("rate"),
                   (group["whole_recording"]["cer"] or {}).get("rate"),
-                  group["timing_basis"], f"{timing['matched_units']}/{timing['reference_units']}",
-                  f"{cell(timing['p50_seconds'])}/{cell(timing['p95_seconds'])}"]
+                  "; ".join(timing), "; ".join(f"{t['matched_units']}/{t['reference_units']}" for t in timing.values()),
+                  "; ".join(f"{cell(t['p50_seconds'])}/{cell(t['p95_seconds'])}" for t in timing.values())]
         lines.append("| " + " | ".join(map(cell, values)) + " |")
     lines.extend(["", "## Region audits per recording", "",
         "Pure non-vocal control acceptance: selected core time is at most the untrusted-frame floor per control, and inserted characters drop by at least 95% versus ungated transcription.", "",
@@ -555,14 +556,14 @@ def language_totals(reports):
         variant = report["variant"]
         policy = variant.get("region_policy", {})
         key = (report["recording"]["language"], reported_model(report), variant["compute_type"], variant["repeat"], variant.get("arm"),
-               json.dumps(policy, sort_keys=True), report["scores"]["normalization"], report["scores"]["timestamps"].get("basis", "unverified-reference-difference"))
+               json.dumps(policy, sort_keys=True), report["scores"]["normalization"])
         group = groups.setdefault(key, {"language": key[0], "model": key[1], "compute_type": key[2],
-                                        "repeat": key[3], "arm": key[4], "region_policy": policy, "normalization": key[-2], "timing_basis": key[-1],
+                                        "repeat": key[3], "arm": key[4], "region_policy": policy, "normalization": key[-1],
                                         "attempted_clips": 0, "eligible_clips": 0,
                                         "wer": None, "cer": None,
                                         "whole_recording": {"wer": None, "cer": None}, "whole_recording_clips": 0,
                                         "timestamps": {"matched_units": 0, "reference_units": 0,
-                                                       "boundary_errors_seconds": []}})
+                                                       "boundary_errors_seconds": [], "comparisons": {}}})
         group["attempted_clips"] += 1
         if not report["qualification_eligible"]:
             continue
@@ -579,18 +580,33 @@ def language_totals(reports):
                 for name in target[metric]:
                     target[metric][name] += counts[name]
         timing = report["scores"]["timestamps"]
-        for name in ("matched_units", "reference_units"):
-            group["timestamps"][name] += timing[name]
-        group["timestamps"]["boundary_errors_seconds"].extend(timing["boundary_errors_seconds"])
+        for basis, comparison in timing_comparisons(timing).items():
+            for target in (group["timestamps"], group["timestamps"]["comparisons"].setdefault(
+                    basis, {"matched_units": 0, "reference_units": 0, "boundary_errors_seconds": []})):
+                for name in ("matched_units", "reference_units"):
+                    target[name] += comparison[name]
+                target["boundary_errors_seconds"].extend(comparison["boundary_errors_seconds"])
     for group in groups.values():
         for target in (group, group["whole_recording"]):
             for metric in ("wer", "cer"):
                 if target[metric] is not None:
                     target[metric]["rate"] = rate(target[metric])
         timing = group["timestamps"]
-        timing["p50_seconds"] = percentile(timing["boundary_errors_seconds"], .5)
-        timing["p95_seconds"] = percentile(timing["boundary_errors_seconds"], .95)
+        timing["comparisons"] = dict(sorted(timing["comparisons"].items()))
+        for target in (timing, *timing["comparisons"].values()):
+            target["p50_seconds"] = percentile(target["boundary_errors_seconds"], .5)
+            target["p95_seconds"] = percentile(target["boundary_errors_seconds"], .95)
+        comparisons = timing["comparisons"]
+        group["timing_basis"] = timing["basis"] = (next(iter(comparisons)) if len(comparisons) == 1
+            else "mixed-reference-differences" if comparisons else "none")
     return list(groups.values())
+
+
+def timing_comparisons(timing):
+    """One attempt's timing per reference basis; scores that predate bases hold one legacy comparison."""
+    if "comparisons" in timing:
+        return timing["comparisons"]
+    return {timing.get("basis", "unverified-reference-difference"): timing} if timing["reference_units"] else {}
 
 
 def main(argv=None):

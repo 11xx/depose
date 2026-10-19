@@ -647,6 +647,40 @@ def test_language_totals_keep_normalization_versions_separate():
     assert len(bench.language_totals([report, older])) == 2
 
 
+def test_summary_keeps_language_text_totals_whole_and_timing_per_basis(tmp_path):
+    """Clips of one arm with different word-boundary labelling form one per-language row with the combined WER,
+    and timing stays in one group per reference basis instead of splitting the text totals by basis."""
+    provisional = {"confidence": "provisional", "producer": {"engine": "qwen3-align", "model": "Qwen", "revision": "pinned"},
+                   "text_source": {"sha256": "a" * 64, "kind": "creator-subtitles", "divergent": False}}
+
+    def attempt(name, text, boundaries):
+        clip = {"language": "en", "reference_segments": [{"start": 0, "end": 2, "text": text}], "word_boundaries": boundaries}
+        return {"recording": {"id": name, "language": "en"}, "status": "complete", "identity_matches_request": True,
+                "variant": {"arm": "faster-whisper", "model": "large-v3", "compute_type": "float16", "repeat": 1},
+                "qualification_eligible": True, "wall_seconds": {"load": 0., "decode": 0., "inference": 0.},
+                "rtf": {"worker": None}, "resources": {"vram": {"devices": {}}, "rss": {"peak_bytes": None}},
+                "scores": score(clip, [word("one", .1, .9)], timing_producer="faster-whisper")}
+    reports = [attempt("legacy", "one two", [{"start": 0, "end": 1, "words": [word("one", 0, 1)]}]),
+               attempt("aligned", "one", [{"start": 0, "end": 1, "reference": provisional, "words": [word("one", .3, .7)]}]),
+               attempt("unlabelled", "one", [])]
+    group, = bench.language_totals(reports)
+    assert group["eligible_clips"] == 3 and group["wer"]["rate"] == pytest.approx(1 / 4)
+    assert group["timing_basis"] == group["timestamps"]["basis"] == "mixed-reference-differences"
+    assert {basis: (c["matched_units"], c["reference_units"], c["p50_seconds"])
+            for basis, c in group["timestamps"]["comparisons"].items()} == {
+        "provisional-agreement-with-qwen3-align": (1, 1, pytest.approx(.2)),
+        "unverified-reference-difference": (1, 1, pytest.approx(.1))}
+    bench.write_summary(tmp_path / "summary.md", reports)
+    totals = read_bytes(tmp_path / "summary.md").decode("utf-8").split("## Per-language totals")[1].split("\n## ")[0]
+    row, = [line for line in totals.splitlines() if line.startswith("| en |")]
+    assert "| 0.2500 |" in row
+    assert "| provisional-agreement-with-qwen3-align; unverified-reference-difference | 1/1; 1/1 | 0.2000/0.2000; 0.1000/0.1000 |" in row
+    summary = json.loads(read_bytes(tmp_path / "summary.json").decode("utf-8"))
+    assert [g["wer"]["rate"] for g in summary["languages"]] == [pytest.approx(1 / 4)]
+    assert list(summary["languages"][0]["timestamps"]["comparisons"]) == [
+        "provisional-agreement-with-qwen3-align", "unverified-reference-difference"]
+
+
 def test_retained_suppliers_do_not_pool_accuracy_under_one_model():
     report = {"recording": {"language": "en"},
               "variant": {"arm": "cloud-align", "model": "retained-cloud", "compute_type": "float32", "repeat": 1},
