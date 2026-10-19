@@ -146,8 +146,10 @@ retain the announcement and source; listing and resolution include a warning.
 OpenRouter availability follows its upstream providers, so an OpenAI service
 announcement does not establish an aggregator shutdown date.
 
-Native timing requirements can select verified local engines or OpenAI
-`whisper-1`. They do not create an accuracy-plus-alignment pipeline.
+Segment timing requirements select routes with native segment timing. Word
+timing requirements select routes with native word timing, including qualified
+OpenRouter routes such as MAI-Transcribe-2, and also admit cloud routes without
+it when verified Qwen3 assets can supply a separate alignment pass.
 Diarization requires a declared speaker-capable route and a verifiable price.
 
 ## Media and evidence

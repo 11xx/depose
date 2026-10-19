@@ -1444,9 +1444,10 @@ Qwen3 alignment accepts inputs up to the pinned model card's 300-second limit.
 Cohere's independent ASR limit is 35 seconds. Default cloud windows, including
 padding, can be aligned in the same job or enriched later without changing
 their plan. Oversized windows retain unavailable alignment outcomes and text.
-The primary cloud composition is `openrouter:microsoft/mai-transcribe-2` for
-text and `local:qwen3-align` for words; either `--timestamps word` or a later
-`enrich JOB_ID --align --language pt` requests the separate timing pass.
+`openrouter:microsoft/mai-transcribe-2` supplies text and, after a confirming
+generation lookup, native words. `local:qwen3-align` supplies words for windows
+without accepted native words under `--timestamps word`, and for every window
+under a later `enrich JOB_ID --align --language pt`.
 Retained PCM is reused; disposable PCM is decoded from retained audio with
 exact digest, sample and clock equality required before a worker starts.
 

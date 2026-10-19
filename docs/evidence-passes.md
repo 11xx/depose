@@ -21,7 +21,10 @@ pass plan; missing capabilities never authorize an unrecorded model invocation.
 `--timestamps chunk` requests text with the available timing; finer timing is
 deferred. `segment` and `word` request those timing layers explicitly. Native
 timing satisfies the request directly. An untimed or chunk-only text route plans
-an explicit Qwen3 `align` pass for a word request. Segment requests retain the
+an explicit Qwen3 `align` pass for a word request. A qualified cloud route keeps
+native words for each window whose generation lookup confirms the qualified
+identity. When any window lacks accepted native words, the `align` pass runs and
+supplies timing only for those windows. Segment requests retain the
 route's native eligibility contract. A supplied `--language` is a supplier hint,
 not model identification. With no hint, Cohere plans an `identify-language` pass
 using verified faster-whisper assets. No runtime installs or model downloads
@@ -344,7 +347,8 @@ unavailable outcomes; text is never divided by guessed character timestamps.
 
 ## Everyday workflows
 
-MAI-Transcribe-2 text and Qwen3 word timing are complementary evidence layers:
+MAI-Transcribe-2 supplies text and qualified native word timing; Qwen3 alignment
+is a separate local timing layer:
 
 ```bash
 ai-transcribe /srv/media/recording.webm \
@@ -355,10 +359,13 @@ ai-transcribe enrich JOB_ID --align --language pt
 ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
 ```
 
-The first request plans transcription followed by local alignment; each retains
-its producer and exact inputs. The second defers word timing. Enrichment accepts
-the existing cloud job's default windows and prints contribution and selected
-projection handles for conversion. The source closure remains immutable.
+The first request keeps native MAI-Transcribe-2 words where the generation lookup
+confirms the qualified identity and uses local alignment timing only for windows
+without accepted native words; each pass retains its producer and exact inputs.
+The second defers word timing. Enrichment aligns every window of the existing
+cloud job's default plan, including windows with native words, and prints
+contribution and selected projection handles for conversion. The source closure
+remains immutable.
 Cohere without a hint requires installed faster-whisper assets and records
 per-window language probabilities before recognition. Unsupported identified
 languages are typed window outcomes alongside any successful windows.

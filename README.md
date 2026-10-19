@@ -214,18 +214,26 @@ results. [Provider documentation](docs/evidence-provider.md) describes evidence,
 receipts, status axes and conversion descriptors. Command options are available
 through `--help`; `--list-presets` prints the cloud catalog and selection order.
 
-## Cloud text with local word timing
+## Cloud word timing
 
-MAI-Transcribe-2 supplies transcript text; the local Qwen3 forced aligner
-contributes word timing in a separate, attributed [evidence pass](docs/evidence-passes.md).
-With verified Qwen assets, request both layers in one job:
+MAI-Transcribe-2 supplies qualified native word timing:
 
 ```bash
 ai-transcribe /srv/media/recording.webm \
   --model openrouter:microsoft/mai-transcribe-2 --language pt --timestamps word
 ```
 
-To retain cloud text immediately and add word timing later:
+A chunk keeps its native words when the generation lookup confirms
+`microsoft/mai-transcribe-2-20260903` from Azure and the returned intervals pass
+validation. When every chunk does, no local engine runs. Otherwise the local
+Qwen3 forced aligner runs in a separate, attributed
+[evidence pass](docs/evidence-passes.md) and supplies word timing for the chunks
+without accepted native words; every chunk keeps its cloud text. That fallback
+needs verified Qwen3 assets and, without `--language`, verified faster-whisper
+assets for language identification. Without them, the align pass is recorded as
+unavailable and the text and any accepted native words are retained.
+
+To add local alignment to an existing cloud job:
 
 ```bash
 ai-transcribe /srv/media/recording.webm \
@@ -233,8 +241,9 @@ ai-transcribe /srv/media/recording.webm \
 ai-transcribe enrich JOB_ID --align --language pt
 ```
 
-The job handle is printed during transcription. Enrichment verifies the retained
-source and publishes a contribution bundle and merged projection. Default
+The job handle is printed during transcription. Enrichment aligns every window,
+including windows with native cloud words, verifies the retained source and
+publishes a contribution bundle and merged projection. Default
 60-second cloud chunks fit the aligner's 300-second input limit, including
 padding. GPU admission scales its memory estimate to the longest input window.
 Unmatched alignment units retain null boundaries and review flags. A completed
