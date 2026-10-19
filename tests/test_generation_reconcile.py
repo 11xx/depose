@@ -219,6 +219,18 @@ def test_large_in_job_phase_stops_at_twenty_seconds(tmp_path):
         assert lookup.job_seconds == 20 and lookup.max_queries == 64
 
 
+def test_timed_in_job_phase_scales_with_the_job_unless_disabled(tmp_path):
+    with EvidenceWriter(tmp_path / "evidence", job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
+        timed = GenerationLookup(writer, Transport(), request_count=65, scaled=True)
+        assert timed.job_seconds == 260 and timed.max_queries == 195
+        short = GenerationLookup(writer, Transport(), request_count=2, max_seconds=20, scaled=True)
+        assert short.job_seconds == 20 and short.max_queries == 64
+        transport = Transport()
+        disabled = GenerationLookup(writer, transport, request_count=65, max_seconds=0, scaled=True)
+        assert disabled.job_seconds == 0 and disabled.get("gen-example")[0]["state"] == "lookup-disabled"
+        assert transport.events == []
+
+
 def test_cli_reconcile_hint_is_last_even_when_the_job_reports_errors(context, tmp_path, monkeypatch, capsys):
     from ai_transcribe import everyday
     request, policy, store = context

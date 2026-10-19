@@ -786,7 +786,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         if cloud_budget.requests:
             progress("reconcile")
         _reconcile_safely(writer, cloud_budget, lookup_transport,
-                          max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
+                          max_seconds=policy.cloud_retry["generation_lookup_max_seconds"], scaled=request.timing != "any")
         for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in cloud_outputs:
             try:
                 enriched = enrich_result(result, context, lookup_transport)
@@ -913,9 +913,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     return AttemptOutcome(manifest.status, tuple(r for r in (Reference("manifest.json"), custody_ref) if r), tuple(problems))
 
 
-def _reconcile_safely(writer, budget, transport, *, max_seconds):
+def _reconcile_safely(writer, budget, transport, *, max_seconds, scaled=False):
     try:
-        reconcile(writer, budget, transport, max_seconds=max_seconds)
+        reconcile(writer, budget, transport, max_seconds=max_seconds, scaled=scaled)
     except Exception as exc:
         _generation_error(writer, exc)
 

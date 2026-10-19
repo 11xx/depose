@@ -124,6 +124,31 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     assert verify_bundle(directory) == ()
 
 
+def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(context, monkeypatch):
+    """Each confirmed chunk of a word-timed job keeps native words, not only the first 64 lookups."""
+    monkeypatch.setattr('ai_transcribe.cloud_generation._next_query', 0.0)
+    monkeypatch.setattr('ai_transcribe.cloud_generation.time.sleep', lambda _: None)
+    request, policy, store = context
+    candidate = install_qualification(monkeypatch)
+    request = replace(request, engine='openrouter', model=candidate.model, timing='word', region_seconds=2)
+    body, served, dispatches, lookups = read_bytes(FIXTURES / 'word-timing.json'), response('word-timing'), [], []
+    class Transport:
+        def __call__(self, payload):
+            dispatches.append(payload)
+            return HTTPResponse(200, body, headers={'x-generation-id': f'gen-example-{len(dispatches)}'})
+        def generation(self, identifier, *, timeout):
+            lookups.append(identifier)
+            return HTTPResponse(200, json.dumps({'data': {'id': identifier, 'api_type': 'stt',
+                'model': served['model'], 'provider_name': served['provider']}}).encode())
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=65 * 2), http_transport=Transport())
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    requests = next(row for row in records(Path(request.bundle_dir))
+                    if row.kind == 'cloud-generation-inference').data['requests']
+    reasons = [TimingObservation.from_dict(r['timing']).reason for r in requests]
+    assert reasons == [None] * 65
+    assert len(set(lookups)) == 65
+
+
 @pytest.mark.parametrize('change,reason', [
     (lambda r: r['words'][0].update(start=-.1), 'out-of-range-words'),
     (lambda r: r['words'][0].update(start=True), 'out-of-range-words'),

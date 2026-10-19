@@ -252,7 +252,13 @@ of job size. `[cloud].generation_lookup_max_seconds` defaults to twenty
 seconds and accepts finite values from zero to twenty. Zero disables in-job
 metadata requests; billing evidence and unconfirmed reservations are still
 recorded. This setting is frozen with the job's cloud policy and is excluded
-from transcript reuse identity. Remaining confirmations can be retrieved with
+from transcript reuse identity. Native cloud segment and word timing is
+accepted only for chunks whose lookup confirmed the served identity, so a job
+requesting segment or word timestamps scales its in-job phase with its `U`
+unique generation IDs as `reconcile` does: `min(512, max(64, 3 * U))`
+dispatches and `min(300, max(15, 4 * U))` scheduling seconds, never fewer
+seconds than the configured allowance. A configured zero disables that phase as
+well. Remaining confirmations can be retrieved with
 `ai-transcribe reconcile` after the transcript is available. Network operations have a timeout of at
 most two seconds, clipped to the remaining scheduling allowance; an operation
 already in progress can finish beyond that allowance. Responses are capped at
