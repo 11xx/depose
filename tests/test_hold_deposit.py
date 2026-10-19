@@ -781,6 +781,30 @@ def test_store_unregister_resolves_registered_aliases_and_requires_confirmation(
     assert verify_bundle(directory) == ()
 
 
+def test_unregister_isolates_an_alias_that_stops_resolving(context, tmp_path):
+    """A registration whose alias turns cyclic must not block unregistering others, and is removable by spelling."""
+    from ai_transcribe.custody import unregister_attachment
+    from ai_transcribe.jobs import CustodyLocation
+    assert transcribe(context).status.processing is Processing.SUCCEEDED
+    deposited = deposit_bundle(context[0].bundle_dir, custody={}, custodian_runner=HoldCLI(tmp_path / "hold"),
+                               store=context[2], only_hold=False)
+    directory = Path(deposited.data["bundle_dir"])
+    looped = tmp_path / "looped-alias"
+    looped.symlink_to(directory, target_is_directory=True)
+    cyclic = replace(CustodyLocation.from_dict(deposited.data["custody_evidence"]), bundle_dir=str(looped))
+    context[2].register_custody(deposited.job_id, cyclic)
+    looped.unlink()
+    looped.symlink_to(looped)
+    with pytest.raises(ProviderFailure, match="requires --confirm"):
+        context[2].unregister_custody(deposited.job_id, str(directory))
+    assert context[2].unregister_custody(deposited.job_id, str(directory), confirm=True) == 1
+    assert context[2].custody_locations(deposited.job_id) == (cyclic,)
+    removed = unregister_attachment(deposited.job_id, str(looped), store=context[2])
+    assert removed.data == {"unregistered": 1, "bundle_dir": str(looped)}
+    assert context[2].custody_locations(deposited.job_id) == ()
+    assert verify_bundle(directory) == ()
+
+
 @pytest.mark.parametrize("kind", ["missing", "invalid", "failed"])
 def test_unregister_cli_allows_unavailable_or_failed_attachments_without_confirmation(context, tmp_path, capsys, kind):
     from ai_transcribe.cli import main
@@ -809,13 +833,17 @@ def test_unregister_cli_labels_parse_and_identity_errors(capsys, args):
     assert result["operation"] == "custody unregister" and result["status"]["processing"] == "failed"
 
 
-def test_unregister_cli_labels_path_resolution_errors(context, tmp_path, capsys):
+def test_unregister_cli_matches_unresolvable_paths_by_spelling_and_labels_errors(context, tmp_path, capsys):
     from ai_transcribe.cli import main
     original = transcribe(context)
     assert original.status.processing is Processing.SUCCEEDED
     path = tmp_path / "loop"
     path.symlink_to(path)
-    assert main(["custody", "unregister", str(original.job_id), str(path)]) != 0
+    assert main(["custody", "unregister", str(original.job_id), str(path)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["operation"] == "custody unregister"
+    assert result["data"] == {"unregistered": 0, "bundle_dir": str(path)}
+    assert main(["custody", "unregister", "job-invalid", str(path)]) != 0
     result = json.loads(capsys.readouterr().out)
     assert result["operation"] == "custody unregister" and result["status"]["processing"] == "failed"
 

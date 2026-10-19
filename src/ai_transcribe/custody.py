@@ -468,22 +468,22 @@ def valid_attachment(job_id, location):
         return (manifest.job_id == job_id and manifest.id == location.source_bundle_id
                 and evidence.status.processing is Processing.SUCCEEDED
                 and evidence.data.get("disposition") in ("held", "retained-locally"))
-    except (ProviderFailure, OSError, ValueError, KeyError, TypeError):
+    except (ProviderFailure, OSError, RuntimeError, ValueError, KeyError, TypeError):
         return False
 
 
 def unregister_attachment(job_id, bundle_dir, *, confirm=False, store=None):
     from .domain import OpaqueId, ProviderEnvelope, Processing, Status
-    from .jobs import JobStore
+    from .jobs import JobStore, custody_path
 
     identifier = job_id if isinstance(job_id, OpaqueId) else OpaqueId.parse(job_id)
     if store is None:
         with JobStore() as owned:
             return unregister_attachment(identifier, bundle_dir, confirm=confirm, store=owned)
-    path = str(Path(bundle_dir).expanduser().resolve())
-    removed = store.unregister_custody(identifier, path, confirm=confirm)
+    removed = store.unregister_custody(identifier, bundle_dir, confirm=confirm)
+    spelled, resolved = custody_path(bundle_dir)
     return ProviderEnvelope("custody unregister", identifier, status=Status(Processing.SUCCEEDED),
-                            data={"unregistered": removed, "bundle_dir": path})
+                            data={"unregistered": removed, "bundle_dir": str(resolved or spelled)})
 
 
 def report_custody_warnings(warnings):

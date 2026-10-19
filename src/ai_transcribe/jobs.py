@@ -143,6 +143,21 @@ class CustodyLocations(Wire):
         require_kind(self.job_id, IdKind.JOB)
 
 
+def custody_path(bundle_dir: str) -> tuple[Path, Path | None]:
+    """A custody path as spelled and as resolved; the resolved form is None when the path cannot resolve."""
+    spelled = Path(bundle_dir).expanduser().absolute()
+    try:
+        return spelled, spelled.resolve()
+    except (OSError, RuntimeError):
+        return spelled, None
+
+
+def _same_custody_path(left: str, right: str) -> bool:
+    """Paths match when they resolve to one place; a path that cannot resolve matches only its own spelling."""
+    (left_spelled, left_resolved), (right_spelled, right_resolved) = custody_path(left), custody_path(right)
+    return left_spelled == right_spelled or (left_resolved is not None and left_resolved == right_resolved)
+
+
 class DispatchAuthority(Protocol):
     def authorize(self, attempt: AttemptRecord) -> DispatchGrant:
         """Grant this registered attempt or raise a typed refusal."""
@@ -334,10 +349,9 @@ class JobStore:
         from .stage_tools import invalid
 
         require_kind(job_id, IdKind.JOB)
-        path = Path(bundle_dir).expanduser().resolve()
         with self._transaction() as connection:
             document = self._custody_locations(connection, job_id)
-            matches = tuple(location for location in document.locations if Path(location.bundle_dir).expanduser().resolve() == path)
+            matches = tuple(location for location in document.locations if _same_custody_path(location.bundle_dir, bundle_dir))
             if not confirm and any(valid_attachment(job_id, location) for location in matches):
                 raise invalid("confirm", "Unregistering valid source custody requires --confirm")
             remaining = tuple(location for location in document.locations if location not in matches)

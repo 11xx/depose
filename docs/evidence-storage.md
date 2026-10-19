@@ -236,9 +236,12 @@ media and the original job remain intact. An attachment with an intact registere
 manifest and source binding and a successful `held` or `retained-locally` disposition
 requires `--confirm`. Missing, invalid or failed attachments can be unregistered
 without confirmation. Path matching resolves symlinks and `..` in both the
-requested path and registered paths. Repeating the command reports zero
-removed registrations. The original transcript remains reusable without
-`--force` when optional custody evidence is unavailable.
+requested path and registered paths. A path that cannot resolve, such as a
+symlink loop, matches only a registration with the same spelling and leaves
+matching of every other registration unaffected; such an attachment is
+unavailable, so removing it needs no confirmation. Repeating the command
+reports zero removed registrations. The original transcript remains reusable
+without `--force` when optional custody evidence is unavailable.
 
 Everyday reuse excludes custody settings, source retention and PCM retention
 from the transcription signature. Changing these choices reuses the original
