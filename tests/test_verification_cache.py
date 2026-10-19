@@ -29,8 +29,8 @@ def child(code, *args):
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
-def completed(process):
-    stdout, stderr = process.communicate(timeout=20)
+def completed(process, timeout):
+    stdout, stderr = process.communicate(timeout=timeout)
     assert process.returncode == 0, stderr
     return json.loads(stdout)
 
@@ -105,7 +105,7 @@ def test_every_resolved_blob_stat_field_invalidates_record(snapshot, monkeypatch
 
 
 @pytest.mark.parametrize("asset", ["runtime", "owned-model", "borrowed-hf-snapshot"])
-def test_fresh_process_reuses_record_without_hashing_asset_bytes(paths, snapshot, asset):
+def test_fresh_process_reuses_record_without_hashing_asset_bytes(paths, snapshot, command_timeout, asset):
     if asset == "borrowed-hf-snapshot":
         paths, *_ = snapshot
         model = register(snapshot)
@@ -129,7 +129,7 @@ value = verify_runtime('cpu', paths=paths) if kind == 'runtime' else verify_mode
 print(json.dumps(value['verification']))
 """
     observation = completed(child(code, asset, paths.data, paths.cache, paths.config, paths.hub,
-                                  "" if asset == "runtime" else model["manifest_digest"]))
+                                  "" if asset == "runtime" else model["manifest_digest"]), command_timeout)
     assert observation["kind"] == "stat-matched-record"
     assert observation["hashed_at"] == record["hashed_at"] <= observation["observed_at"]
 
@@ -235,7 +235,7 @@ def test_unusable_records_rehash_and_repair(paths, snapshot, monkeypatch, damage
 
 
 @pytest.mark.parametrize("force", [False, True])
-def test_concurrent_process_writers_publish_complete_records(tmp_path, force):
+def test_concurrent_process_writers_publish_complete_records(tmp_path, command_timeout, force):
     root, verification_dir = tmp_path / "asset", tmp_path / "data/local/verification"
     root.mkdir()
     (root / "weights.bin").write_bytes(b"example weights")
@@ -246,9 +246,9 @@ def test_concurrent_process_writers_publish_complete_records(tmp_path, force):
 import json, sys, time
 from pathlib import Path
 from ai_transcribe.local.assets import verify_files, read_json
-root, directory, request, ready, gate, force = map(Path, sys.argv[1:])
+root, directory, request, ready, gate, force = map(Path, sys.argv[1:7])
 ready.touch()
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + float(sys.argv[7])
 while not gate.exists():
     assert time.monotonic() < deadline
     time.sleep(.01)
@@ -256,10 +256,10 @@ value = verify_files(root, read_json(request)['files'], use_cache=str(force) != 
 print(json.dumps(value))
 """
     gate = tmp_path / "go"
-    processes = [child(code, root, verification_dir, request, tmp_path / f"ready-{i}", gate, force)
+    processes = [child(code, root, verification_dir, request, tmp_path / f"ready-{i}", gate, force, command_timeout)
                  for i in range(6)]
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + command_timeout
         while len(list(tmp_path.glob("ready-*"))) < len(processes):
             assert time.monotonic() < deadline
             time.sleep(.01)
@@ -274,7 +274,7 @@ print(json.dumps(value))
                 assert checksum == digest(record)
             assert time.monotonic() < deadline
             time.sleep(.001)
-        observations = [completed(process) for process in processes]
+        observations = [completed(process, command_timeout) for process in processes]
     finally:
         for process in processes:
             if process.poll() is None:

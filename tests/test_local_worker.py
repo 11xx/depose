@@ -458,7 +458,7 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
         assert asset_identity(verify_runtime("cpu", paths=paths)) == asset_identity(runtime)
 
 
-def test_launcher_child_keeps_lease_after_launcher_failure(job, monkeypatch):
+def test_launcher_child_keeps_lease_after_launcher_failure(job, monkeypatch, command_timeout):
     paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
     model = import_model(job.root, paths=paths)
 
@@ -503,7 +503,7 @@ def test_launcher_child_keeps_lease_after_launcher_failure(job, monkeypatch):
         for child in children:
             child.stdin.close()
             try:
-                child.wait(timeout=5)
+                child.wait(timeout=command_timeout)
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -572,7 +572,7 @@ class WhisperModel:
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
-def test_owned_worker_subprocess_with_fake_engine(job, interrupt):
+def test_owned_worker_subprocess_with_fake_engine(job, command_timeout, interrupt):
     paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
     model = import_model(job.root, paths=paths)
 
@@ -604,7 +604,7 @@ def test_owned_worker_subprocess_with_fake_engine(job, interrupt):
                    "--device", "cpu", "--compute-type", "int8"]
         process = subprocess.Popen(command)
         try:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + command_timeout
             while time.monotonic() < deadline:
                 if job.output.exists() and '"record": "segment"' in job.output.read_text():
                     break

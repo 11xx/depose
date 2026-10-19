@@ -588,7 +588,7 @@ def test_dispatch_reservation_is_durable_and_completion_supersedes_it(tmp_path, 
     assert report["cloud"]["provider_reported_cost_usd"] == reported
 
 
-def test_process_death_between_dispatch_and_completion_keeps_budget_charged(tmp_path):
+def test_process_death_between_dispatch_and_completion_keeps_budget_charged(tmp_path, command_timeout):
     import multiprocessing
     import os
 
@@ -597,7 +597,7 @@ def test_process_death_between_dispatch_and_completion_keeps_budget_charged(tmp_
 
     process = multiprocessing.get_context("fork").Process(target=child)
     process.start()
-    process.join(timeout=20)
+    process.join(timeout=command_timeout)
     if process.is_alive():
         process.kill()
         process.join()

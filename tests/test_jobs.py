@@ -240,7 +240,7 @@ with JobStore(Path(sys.argv[1])) as store:
 
 
 @pytest.mark.parametrize("same_request", [True, False])
-def test_two_process_submissions_are_serialized(tmp_path, same_request):
+def test_two_process_submissions_are_serialized(tmp_path, command_timeout, same_request):
     processes = [subprocess.Popen([sys.executable, "-c", SUBMIT_SCRIPT, str(tmp_path), source],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                  for source in ("example.wav", "example.wav" if same_request else "different.wav")]
@@ -249,7 +249,7 @@ def test_two_process_submissions_are_serialized(tmp_path, same_request):
         process.stdin.flush()
     results = []
     for process in processes:
-        stdout, stderr = process.communicate(timeout=30)
+        stdout, stderr = process.communicate(timeout=command_timeout)
         assert process.returncode == 0, stderr
         results.append(json.loads(stdout))
     if same_request:
@@ -349,7 +349,7 @@ with JobStore(Path(sys.argv[1])) as store:
 '''
 
 
-def test_two_process_attempt_registration_blocks_duplicate_dispatch(tmp_path):
+def test_two_process_attempt_registration_blocks_duplicate_dispatch(tmp_path, command_timeout):
     with JobStore(tmp_path) as store:
         receipt = store.submit(REQUEST)
     processes = [subprocess.Popen([sys.executable, "-c", REGISTER_SCRIPT, str(tmp_path), str(receipt.job_id)],
@@ -360,7 +360,7 @@ def test_two_process_attempt_registration_blocks_duplicate_dispatch(tmp_path):
         process.stdin.flush()
     results = []
     for process in processes:
-        stdout, stderr = process.communicate(timeout=30)
+        stdout, stderr = process.communicate(timeout=command_timeout)
         assert process.returncode == 0, stderr
         results.append(json.loads(stdout))
     assert sum(result.get("code") == "dispatch-indeterminate" for result in results) == 1
