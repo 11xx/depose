@@ -22,6 +22,10 @@ FORMATS = ("md", "vtt", "srt", "segments-jsonl", "diff-md")
 CONVERSION_SCHEMA = "ai-transcribe-conversion/1"
 
 
+class _RegionGap(Exception):
+    """Region evidence the manifest declares as a gap, which leaves singing coverage unknown."""
+
+
 def _singing_intervals(header, read):
     from .attribution import read_map
     from .domain import SpeechRegion
@@ -162,9 +166,12 @@ def _load(directory, projection):
                 raise _invalid("manifest.json", "Manifest changed during conversion")
             header, rows = projections[artifact.path]
             from dataclasses import replace
+            gaps = {gap.path for gap in manifest.gaps}
             folder = os.open("records", disk._DIRECTORY_FLAGS, dir_fd=root)
             try:
                 def read_record(path):
+                    if path in gaps:
+                        raise _RegionGap(path)
                     held = next((a for a in manifest.records if a.path == path), None)
                     if held is None:
                         raise _invalid(path, "Region evidence is absent from the verified bundle")
@@ -172,7 +179,10 @@ def _load(directory, projection):
                     if Sha256.of(body) != held.sha256 or len(body) != held.bytes:
                         raise _invalid(path, "Region evidence changed after closure verification")
                     return body
-                intervals = _singing_intervals(header, read_record)
+                try:
+                    intervals = _singing_intervals(header, read_record)
+                except _RegionGap:
+                    intervals = ()
             finally:
                 os.close(folder)
             header = replace(header, options={**header.options, "_conversion_singing_intervals": intervals})

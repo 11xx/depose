@@ -846,7 +846,9 @@ evidence covers at least 50% of its interval. Coverage uses the union of
 intersecting detector intervals in source time; overlapping observations are
 counted once. Chunk-only turns sharing an interval use that whole interval.
 Untimed, zero-duration and unsupported evidence intervals receive no lyrics
-annotation. Converter version 9 records this policy; versions 2 through 8
+annotation. A segmentation or plan record that the manifest declares as a gap
+leaves singing coverage unknown, so no passage receives one; the conversion
+still proceeds. Converter version 9 records this policy; versions 2 through 8
 retain their rendering and verification rules.
 
 ## Acquisition
