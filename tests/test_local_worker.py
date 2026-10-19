@@ -614,7 +614,8 @@ def test_owned_worker_subprocess_with_fake_engine(job, command_timeout, interrup
             else:
                 pytest.fail("worker did not reach inference")
             process.send_signal(signal.SIGTERM)
-            assert process.wait(timeout=5) == 130
+            # The launcher's documented interrupt grace: a worker still running after ten seconds is killed.
+            assert process.wait(timeout=10) == 130
             assert records(job)[-1]["status"] == "interrupted"
             assert records(job)[-1]["error"]["signal"] == signal.SIGTERM
         finally:
