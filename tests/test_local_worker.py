@@ -572,7 +572,7 @@ class WhisperModel:
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
-def test_owned_worker_subprocess_with_fake_engine(job, command_timeout, interrupt):
+def test_owned_worker_subprocess_with_fake_engine(job, monkeypatch, command_timeout, interrupt):
     paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
     model = import_model(job.root, paths=paths)
 
@@ -591,8 +591,26 @@ def test_owned_worker_subprocess_with_fake_engine(job, command_timeout, interrup
 
     runtime = install_runtime("cpu", paths=paths, installer=installer)
     if not interrupt:
-        assert launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
-                             compute_type="int8", paths=paths) == 0
+        launched = []
+
+        # The launcher waits on its worker without a limit; the test gives that wait the command budget.
+        class Launched(subprocess.Popen):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                launched.append(self)
+
+            def wait(self, timeout=None):
+                return super().wait(command_timeout if timeout is None else timeout)
+
+        monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", Launched)
+        try:
+            assert launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
+                                 compute_type="int8", paths=paths) == 0
+        finally:
+            for process in launched:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
         assert records(job)[-1]["status"] == "complete"
         assert len(records(job, "segment")) == 2
         assert records(job, "model-verified")[0]["verification"]["kind"] == "stat-matched-record"
