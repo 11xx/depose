@@ -23,6 +23,7 @@ from .cloud import route_suppliers
 from .cloud_generation import export_request
 from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Problem, Processing,
                      ProviderFailure, Recovery, Sha256, json_bytes)
+from .engines import reporting
 from .evidence import _artifact_path, _verify
 from .inputs import _safe_name, inspect_source, offline_source_id, output_directory
 from .jobs import JobStore
@@ -458,6 +459,14 @@ def _cost(records, *, reused, bundle=None):
         print(f"Unconfirmed cost remains; run: ai-transcribe reconcile {target}", file=sys.stderr)
 
 
+def _progress(phase, **detail):
+    if phase == "chunk":
+        line = f"Chunk {detail['chunk']}/{detail['chunks']}: {detail['route']}"
+    else:
+        line = " ".join(("Phase:", phase, *map(str, detail.values())))
+    print(line, file=sys.stderr, flush=True)
+
+
 def _cost_outcome(records):
     return next((r for r in reversed(records) if r.kind == "cloud-cost-reconciliation"), None) or next(
         (r for r in records if r.kind == "provider-outcome"), None)
@@ -616,6 +625,7 @@ def run(args, *, store=None, policy=None, runner=None, worker=None, http_transpo
 
 
 def _run(request, signature, directory, args, store, policy, runner, worker, http_transport):
+    progress = reporting(_progress if sys.stderr.isatty() else None)
     with _lock(directory):
         entry = _current(directory)
         available = entry is not None and not args.force and store.has_job(OpaqueId.parse(entry["job_id"]))
@@ -668,10 +678,11 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
                                for backend in backends if backend in ("openai", "openrouter")}
                 policy = ProviderPolicy(credentials=credentials, authinfo_path=args.authinfo)
             result = run_job(entry["job_id"], store=store, policy=policy, runner=runner,
-                             worker=worker, http_transport=http_transport)
+                             worker=worker, http_transport=http_transport, progress=progress)
         for problem in result.problems:
             print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
         if (bundle / "manifest.json").exists():
+            progress("export")
             path = render(bundle, directory, promote=args.primary)
             manifest, evidence = _records(bundle)
             from .custody import load_custody_evidence, report_custody_warnings

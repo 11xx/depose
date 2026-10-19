@@ -1,7 +1,10 @@
 from dataclasses import replace
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
+import re
+import sys
 
 import httpx
 import pytest
@@ -175,6 +178,69 @@ def test_cloud_fallback_uses_mock_http_and_reports_job_cost(command, capsys, mon
     assert len(requests) == 1 and "$0.003000" in stderr
     assert manifest.fallbacks[0].reason.code.value == "engine-not-installed"
     assert verify_conversion(bundle, path) == ()
+
+
+class TerminalStream(io.StringIO):
+    def isatty(self):
+        return True
+
+
+PROGRESS = ("Phase:", "Chunk ")
+CHUNKED_CLOUD = ["--model", "openai:gpt-transcribe", "--chunk-seconds", "2"]
+
+
+def test_terminal_stderr_shows_each_phase_and_cloud_chunk_as_it_starts(command, capsys, monkeypatch):
+    """A terminal sees phases and chunk n/N with its route live, not silence until the summary."""
+    argv, _, policy, store, tools, _ = command
+    tools.duration = 5
+    stream, at_request = TerminalStream(), []
+    def transport(payload):
+        at_request.append(stream.getvalue().splitlines()[-1])
+        return HTTPResponse(200, b'{"text":"A different example","usage":{"cost":0.001}}')
+    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=store, policy=policy, runner=tools,
+                                                                    worker=fake_worker, http_transport=transport))
+    monkeypatch.setattr(sys, "stderr", stream)
+    assert cli.main([*argv, *CHUNKED_CLOUD]) == 0
+    route = "openai:gpt-transcribe"
+    assert at_request == [f"Chunk 1/2: {route}", f"Chunk 2/2: {route}"]
+    lines = stream.getvalue().splitlines()
+    assert [line for line in lines if line.startswith(PROGRESS)] == ["Phase: acquire", "Phase: prepare",
+        f"Phase: transcribe {route}", *at_request, "Phase: reconcile", "Phase: publish", "Phase: export"]
+    assert lines.index("Phase: export") < next(i for i, line in enumerate(lines) if line.startswith("Routes tried:"))
+
+
+def test_redirected_stderr_adds_nothing_and_stdout_matches_a_terminal_run(command, tmp_path, capsys, monkeypatch):
+    """Progress is terminal-only stderr: redirected stderr and stdout never carry it."""
+    argv, _, _, _, tools, _ = command
+    tools.duration = 5
+    runs = []
+    for name, stream in (("terminal", TerminalStream()), ("redirected", io.StringIO())):
+        root = tmp_path / name
+        with monkeypatch.context() as patched:
+            patched.setattr(sys, "stderr", stream)
+            assert cli.main([argv[0], "--output-dir", str(root), *CHUNKED_CLOUD]) == 0
+        out = capsys.readouterr().out
+        runs.append((out.replace(str(root), "ROOT"), re.sub(r"job-[0-9a-f]+", "JOB", stream.getvalue()).splitlines(),
+                     read_bytes(Path(out.splitlines()[-1]))))
+    (terminal_out, terminal_err, terminal_md), (redirected_out, redirected_err, redirected_md) = runs
+    assert redirected_out == terminal_out and redirected_md == terminal_md
+    assert any(line.startswith(PROGRESS) for line in terminal_err)
+    assert redirected_err == [line for line in terminal_err if not line.startswith(PROGRESS)]
+
+
+def test_failing_progress_output_leaves_the_job_outcome_unchanged(command, capsys, monkeypatch):
+    """A progress write that raises must not fail the job or the export."""
+    argv, _, _, _, tools, _ = command
+    tools.duration = 5
+    def broken(phase, **detail):
+        raise OSError("terminal closed")
+    monkeypatch.setattr(everyday, "_progress", broken)
+    monkeypatch.setattr(sys, "stderr", TerminalStream())
+    assert cli.main([*argv, *CHUNKED_CLOUD]) == 0
+    path, _ = transcript(capsys)
+    _, bundle = current(path.parent)
+    manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
+    assert manifest.status.processing is Processing.SUCCEEDED and verify_bundle(bundle) == ()
 
 
 @pytest.mark.parametrize("flags", [["--prompt", "Example"], ["--keyword", "TERM"],

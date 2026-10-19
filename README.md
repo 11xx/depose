@@ -174,8 +174,12 @@ with `~/.local/share` as the XDG default. V1 directories remain under
 `$XDG_DATA_HOME/ai-transcribe/<domain>/` and are left untouched.
 An explicit `--output-dir` selects the root beneath which domain directories live.
 The command prints `transcript.md`, routes tried, retries and waits, final
-transcription routes and task cost. OpenRouter response costs of zero stay
-unconfirmed until generation metadata confirms the charge. Requests whose
+transcription routes and task cost. While a job runs and stderr is a terminal,
+stderr also names each phase as it starts (`acquire`, `prepare`, `regions`,
+`identify-language`, `transcribe`, `align`, `reconcile`, `publish`, `export`)
+and each cloud chunk as `Chunk n/N: route`. Redirected stderr carries no
+progress, and stdout and retained files never do. OpenRouter response costs of
+zero stay unconfirmed until generation metadata confirms the charge. Requests whose
 lookups are interrupted retain an unconfirmed label and their catalog reservation.
 Reported costs retain their available precision; missing cost reports are
 identified explicitly. Extra routes share one
