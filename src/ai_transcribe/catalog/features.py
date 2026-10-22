@@ -180,6 +180,16 @@ def cloud_support(candidate):
                 parameters={"value": Parameter("enum", values=("clean",))},
                 affects=("text", "words", "segments"), conflicts=("sound_events",),
                 note="Effect and combined tariff are unqualified.")
+    if backend == "openrouter" and model in {
+            "mistralai/voxtral-mini-transcribe-3-0", "mistralai/voxtral-small-transcribe-3-0",
+            "assemblyai/universal-3-6-pro"}:
+        names = ("timing", "speakers", "vocabulary") if model.startswith("mistralai/") else (
+            "timing", "prompt", "vocabulary")
+        for name in names:
+            result[name] = FeatureSupport(name, backend, "documented",
+                Documented(backend, f"The model page advertises {name}; no request-shape qualification is retained.",
+                           (f"https://openrouter.ai/{model}",), "2026-10-21"),
+                note="Unavailable until the transport mapping, output shape and tariff are qualified.")
     return result
 
 

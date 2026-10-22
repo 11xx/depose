@@ -3,6 +3,32 @@ from dataclasses import replace
 from ai_transcribe import catalog
 from ai_transcribe.catalog import presets
 from ai_transcribe.domain import Sha256, json_bytes
+
+
+def test_new_catalog_models_resolve_without_qualifying_advertised_features():
+    """Explicit selection must recognize the new routes without treating advertised outputs as qualified."""
+    from ai_transcribe.provider import ProviderPolicy, ProviderQuery
+    from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
+
+    policy = ProviderPolicy(as_of='2026-10-21', credentials={'openrouter': True}, prefer='cloud', fallback=False)
+    for model, price, documented in (
+        ('mistralai/voxtral-mini-transcribe-3-0', 3.850002, ('timing', 'speakers', 'vocabulary')),
+        ('mistralai/voxtral-small-transcribe-3-0', 4.4, ('timing', 'speakers', 'vocabulary')),
+        ('assemblyai/universal-3-6-pro', 5.0, ('timing', 'prompt', 'vocabulary')),
+    ):
+        route = 'openrouter:' + model
+        result = resolve_plan(PlanRequest(ProviderQuery(60), route=route), policy)
+        assert result.data and not result.problems, f'explicit model selection cannot resolve {route}'
+        assert RoutePlan.from_dict(result.data).routes[0].route.id == route
+        candidate = presets.builtin_candidate(model)
+        assert candidate.usd_per_1000min == price and candidate.price_observed_on == '2026-10-21'
+        assert candidate.price_sources and candidate.zdr
+        assert all(candidate not in preset.candidates for preset in presets.PRESETS.values())
+        assert candidate.structured_timing is None
+        assert not candidate.capabilities.diarization and not candidate.capabilities.keywords
+        for name in documented:
+            feature = candidate.features[name]
+            assert feature.status == 'documented' and not feature.to_dict()['available']
 def test_local_rows_are_free_unqualified_and_outside_cloud_presets():
     assert [row.model for row in catalog.LOCAL_CANDIDATES] == ["large-v3", "turbo", "cohere-transcribe"]
     for row in catalog.LOCAL_CANDIDATES:
@@ -42,12 +68,13 @@ def test_dated_primary_price_evidence_and_failed_timing_attempt():
     import json
 
     rows = {(row.backend, row.model): row for row in catalog.cloud_candidates()}
+    original_models = set(json.loads((Path(__file__).parent / 'fixtures/cloud/openrouter-roster-2026-10-10.json').read_text())['models'])
     mai = rows['openrouter', 'microsoft/mai-transcribe-2']
     assert mai.usd_per_1000min == 5 / 3
     assert 'promotional' in mai.price
     assert all(row.price_observed_on == '2026-10-05' and row.price_sources
                for row in rows.values() if row.backend == 'openrouter'
-               and not row.model.startswith('elevenlabs/'))
+               and row.model in original_models and not row.model.startswith('elevenlabs/'))
     for model in ('qwen/qwen3-asr-0.6b', 'openai/whisper-large-v3-turbo',
                   'nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b'):
         assert rows['openrouter', model].usd_per_1000min == .1998
@@ -77,7 +104,7 @@ def test_dated_primary_price_evidence_and_failed_timing_attempt():
                if row.backend == 'openrouter' and row.model != mai.model
                and not row.model.startswith('elevenlabs/'))
     snapshot = catalog.catalog_snapshot()
-    assert snapshot['date'] == '2026-10-10'
+    assert snapshot['date'] == '2026-10-21'
     assert next(row for row in snapshot['cloud'] if row['model'] == mai.model)['timing_qualification_attempt']['fixture_sha256'] == attempt['fixture_sha256']
 
 
@@ -117,5 +144,7 @@ def test_catalog_covers_the_dated_openrouter_transcription_roster():
 
     snapshot = json.loads((Path(__file__).parent / 'fixtures/cloud/openrouter-roster-2026-10-10.json').read_text())
     assert snapshot['observed_on'] == '2026-10-10' and len(snapshot['models']) == 25
-    assert {c.model for c in catalog.cloud_candidates() if c.backend == 'openrouter'} == set(snapshot['models'])
+    current = json.loads((Path(__file__).parent / 'fixtures/cloud/openrouter-roster-2026-10-21.json').read_text())
+    assert set(snapshot['models']) <= set(current['models']) and len(current['models']) == 28
+    assert {c.model for c in catalog.cloud_candidates() if c.backend == 'openrouter'} == set(current['models'])
     assert presets.builtin_candidate('qwen/qwen3-asr-flash-2026-02-10') is None

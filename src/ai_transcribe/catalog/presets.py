@@ -11,7 +11,7 @@ from ..domain import Sha256, json_bytes
 from .features import FeatureSupport, cloud_support
 
 
-PRESET_SNAPSHOT_DATE = "2026-10-10"
+PRESET_SNAPSHOT_DATE = "2026-10-21"
 OPENROUTER_PRICE_SOURCE = "https://openrouter.ai/api/v1/models?output_modalities=transcription"
 OPENAI_PRICE_SOURCE = "https://developers.openai.com/api/docs/pricing"
 
@@ -465,6 +465,8 @@ def _openrouter_candidate(
     media_policy: MediaPolicy = OPENROUTER_MEDIA_POLICY,
     shutdown: ShutdownAnnouncement | None = None,
     auto_requires_language_hint: bool = False,
+    price_observed_on: str = "2026-10-05",
+    price_sources: tuple[str, ...] = (OPENROUTER_PRICE_SOURCE,),
 ) -> ModelCandidate:
     """A plain OpenRouter route: one language hint, the only field every route accepts."""
     return ModelCandidate(
@@ -480,8 +482,8 @@ def _openrouter_candidate(
         media_policy=media_policy,
         zdr=zdr,
         usd_per_1000min=usd_per_1000min,
-        price_observed_on="2026-10-05",
-        price_sources=(OPENROUTER_PRICE_SOURCE,),
+        price_observed_on=price_observed_on,
+        price_sources=price_sources,
         shutdown=shutdown,
         auto_requires_language_hint=auto_requires_language_hint,
         language_hint_observation=({"observed_on": "2026-10-02", "languages_tested": ["fr"],
@@ -584,6 +586,39 @@ OPENROUTER_SCRIBE_V2_MEDICAL = replace(
 # Explicit models and designated use-case models can select catalog-only routes.
 # Together with preset routes these cover the dated OpenRouter roster.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
+    _openrouter_candidate(
+        "mistralai/voxtral-mini-transcribe-3-0", "Mistral Voxtral Mini Transcribe 3", 3.850002, True,
+        "2026-10-21: AA measured Mistral direct, not OpenRouter: 2.2% WER, 72.4x. "
+        "Timestamps, diarization and context biasing are advertised but unqualified on this route. "
+        "Media and transcript quality are unprobed; conservative WAV uploads. ZDR-listed (Mistral).",
+        price="$3.50/1000 min global; $3.85 regional; budget estimate uses the highest listed rate",
+        aa_wer="2.2%", speed_factor=72.4, media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+        price_observed_on="2026-10-21",
+        price_sources=(OPENROUTER_PRICE_SOURCE,
+                       "https://openrouter.ai/api/v1/models/mistralai/voxtral-mini-transcribe-3-0/endpoints"),
+    ),
+    _openrouter_candidate(
+        "mistralai/voxtral-small-transcribe-3-0", "Mistral Voxtral Small Transcribe 3", 4.4, True,
+        "2026-10-21: AA measured Mistral direct, not OpenRouter: 2.1% WER, 67.8x. "
+        "Timestamps, diarization and context biasing are advertised but unqualified on this route. "
+        "Media and transcript quality are unprobed; conservative WAV uploads. ZDR-listed (Mistral).",
+        price="$4.00/1000 min global; $4.40 regional; budget estimate uses the highest listed rate",
+        aa_wer="2.1%", speed_factor=67.8, media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+        price_observed_on="2026-10-21",
+        price_sources=(OPENROUTER_PRICE_SOURCE,
+                       "https://openrouter.ai/api/v1/models/mistralai/voxtral-small-transcribe-3-0/endpoints"),
+    ),
+    _openrouter_candidate(
+        "assemblyai/universal-3-6-pro", "AssemblyAI Universal-3.6 Pro", 5.0, True,
+        "2026-10-21: OpenRouter advertises word timing, prompting and keyterms, all unqualified here. "
+        "No independent AA result retained. Media and quality are unprobed; conservative WAV "
+        "policy retains the AssemblyAI 3.5 MiB cap. Prompted tariff is separate and unsupported. "
+        "ZDR-listed (AssemblyAI).",
+        price="$5/1000 min base; prompted requests have a separate tariff",
+        media_policy=OPENROUTER_ASSEMBLYAI_MEDIA_POLICY, price_observed_on="2026-10-21",
+        price_sources=(OPENROUTER_PRICE_SOURCE,
+                       "https://openrouter.ai/assemblyai/universal-3-6-pro"),
+    ),
     OPENROUTER_SCRIBE_V2_MEDICAL,
     OPENROUTER_MAI,
     OPENROUTER_GEMINI_35,

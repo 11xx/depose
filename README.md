@@ -41,6 +41,8 @@ See [cloud timing](docs/evidence-provider.md#cloud-execution).
 The [dated cloud roster](docs/stt-presets-2026-10-05.md) records prices and
 qualification observations; [Scribe comparisons](docs/stt-presets-2026-10-10.md)
 cover its normal pricing, measured results and preset placement.
+The [October 21 roster](docs/stt-roster-2026-10-21.md) covers Voxtral Transcribe 3
+and Universal-3.6 Pro, including documented features and qualification limits.
 Whisper-1 carries an announced OpenAI API shutdown
 date of 2027-02-26 in route-resolution warnings.
 

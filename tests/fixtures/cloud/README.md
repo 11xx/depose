@@ -1,5 +1,8 @@
 # Cloud timing fixtures
 
+`openrouter-roster-2026-10-21.json` retains the 28 public transcription model IDs
+and the source response digest. The October 10 snapshot remains historical.
+
 `openrouter-roster-2026-10-10.json` records the 25 model IDs returned by the
 public transcription catalog, with its source URL and response digest.
 It tests dated roster completeness without a network request.
