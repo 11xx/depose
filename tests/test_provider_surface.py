@@ -796,12 +796,14 @@ def test_use_case_cli_entry_points_share_choices_and_canonical_values(monkeypatc
 
 
 @pytest.mark.parametrize('options,detail', [
-    ({'engine': 'openrouter', 'model': 'microsoft/mai-transcribe-2'}, '--model names another model'),
+    ({'engine': 'openai', 'model': 'gpt-transcribe'}, '--model names another model'),
     ({'engine': 'faster-whisper', 'model': 'large-v3'}, '--model names another model'),
-    ({'backend': 'openrouter'}, '--backend conflicts'), ({'backend': 'local'}, '--backend conflicts'),
-    ({'timing': 'segment'}, 'cannot honor --timestamps'), ({'diarization': True}, 'cannot honor --diarize'),
+    ({'backend': 'openai'}, '--backend conflicts'), ({'backend': 'local'}, '--backend conflicts'),
+    ({'timing': 'segment', 'use_case': 'readable'}, 'gpt-transcribe cannot honor --timestamps'),
+    ({'diarization': True, 'use_case': 'readable'}, 'gpt-transcribe cannot honor --diarize'),
     ({'languages': ['en', 'pt'], 'use_case': 'evidence'}, 'scribe-v2 cannot honor --language'),
-    ({'keywords': ['TERM'], 'use_case': 'verbatim'}, 'mai-transcribe-2 cannot honor --keyword'),
+    ({'keywords': ['TERM']}, 'mai-transcribe-2 cannot honor --keyword'),
+    ({'prompt': 'Context'}, 'mai-transcribe-2 cannot honor --prompt'),
 ])
 def test_use_case_refuses_requests_its_designated_model_cannot_serve(options, detail):
     # Rejects a `--for` request that names another model, or reaches acquisition with flags its model cannot honor.
@@ -813,7 +815,8 @@ def test_use_case_refuses_requests_its_designated_model_cannot_serve(options, de
 
 
 def test_use_case_accepts_its_own_model_and_any_preset():
-    for options in ({'engine': 'openai', 'model': 'gpt-transcribe'}, {'preset': 'cheap'}, {'keywords': ('TERM',)}):
+    for options in ({'engine': 'openrouter', 'model': 'microsoft/mai-transcribe-2'}, {'preset': 'cheap'},
+                    {'diarization': True}):
         assert ProvideRequest('example.wav', 'example-bundle', use_case='tech', **options).use_case == 'technical'
 
 

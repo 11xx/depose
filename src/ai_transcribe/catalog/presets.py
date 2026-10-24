@@ -224,11 +224,14 @@ OPENAI_GPT_TRANSCRIBE = ModelCandidate(
     note="High-accuracy OpenAI direct transcription with context, keyword, and language hints.",
     capabilities=ModelCapabilities(prompt=True, keywords=True, language_hints=None, formatting_prompt=True),
     media_policy=OPENAI_MEDIA_POLICY,
-    use_cases={"technical": 2, "readable": 1, "verbatim": -1},
+    use_cases={"technical": 1, "readable": 1, "verbatim": -1},
     use_case_note=(
-        "2026-08-07, one tech interview against MAI: kept product and person names "
-        "(Sol, Tailscale, xAI, Theo, 'open weight') the other route lost, and "
-        "normalized disfluencies. Mis-split one sentence boundary."
+        "2026-08-07, one tech interview against MAI-Transcribe 1.5: kept product and person "
+        "names (Sol, Tailscale, xAI, Theo, 'open weight') the other route lost, and "
+        "normalized disfluencies. Mis-split one sentence boundary. 2026-10-22, one "
+        "140-minute AI and developer-tools podcast: third behind MAI-Transcribe 2 and "
+        "Scribe v2, with fluent substitutions of another model or company (Opus as "
+        "OpenAI, Sol as Sonnet) and dropped short turns. See docs/stt-technical-2026-10-22.md."
     ),
     usd_per_1000min=4.5,
     price_observed_on="2026-10-05",
@@ -308,12 +311,16 @@ OPENROUTER_MAI_2 = ModelCandidate(
     note="Lowest AA-WER, fastest, and cheapest MAI route; ZDR-eligible (Azure).",
     capabilities=ModelCapabilities(language_hints=1, diarization=True),
     media_policy=OPENROUTER_MEDIA_POLICY,
-    use_cases={"verbatim": 2},
+    use_cases={"technical": 2, "verbatim": 2},
     use_case_note=(
         "2026-10-19 routing choice, not a verbatim observation of this model: preferred "
         "over MAI-Transcribe 1.5 as cheaper (~$1.67 promotional vs $6/1000 min), faster "
         "(~374x vs ~195x) and lower in AA-WER (2.04% vs 2.38%), catalog figures observed "
-        "2026-10-05."
+        "2026-10-05. 2026-10-22, one 140-minute AI and developer-tools podcast against "
+        "Scribe v2, GPT Transcribe and local large-v3: first in blind range judgments and "
+        "in a whole-recording token consensus, with the fewest technical tokens no other "
+        "source supports (1.3% vs about 4%). Its slips stay local (Soul for Sol). See "
+        "docs/stt-technical-2026-10-22.md."
     ),
     zdr=True,
     usd_per_1000min=5 / 3,
@@ -535,7 +542,7 @@ OPENROUTER_SCRIBE_V2 = replace(
     ),
     price_observed_on="2026-10-10",
     price_sources=(OPENROUTER_PRICE_SOURCE, SCRIBE_SOURCE),
-    use_cases={"evidence": 2},
+    use_cases={"evidence": 2, "technical": 1},
     use_case_note=(
         "Native word confidence and qualified word/segment timing favor attributed "
         "transcription evidence; speaker and event tracks remain unsupported. "
@@ -543,7 +550,11 @@ OPENROUTER_SCRIBE_V2 = replace(
         "English song text was more accurate than MAI-2 and Voxtral Mini; Portuguese "
         "lyrics favored MAI. Speech did not show a general Scribe advantage. "
         "OpenRouter short-chunk HTTP speed was 23.1x median, separate from AA's "
-        "10-minute direct-provider measurement. See docs/stt-presets-2026-10-10.md."
+        "10-minute direct-provider measurement. See docs/stt-presets-2026-10-10.md. "
+        "2026-10-22, one 140-minute AI and developer-tools podcast: second to "
+        "MAI-Transcribe 2, with the widest conversational recall but mangled version "
+        "numbers (GLM 53, Mimo 2 6) and a flipped negation. See "
+        "docs/stt-technical-2026-10-22.md."
     ),
     structured_timing=StructuredTimingQualification(
         requested_model="elevenlabs/scribe-v2", requested_provider="elevenlabs",

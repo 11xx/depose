@@ -43,14 +43,16 @@ qualification observations; [Scribe comparisons](docs/stt-presets-2026-10-10.md)
 cover its normal pricing, measured results and preset placement.
 The [October 21 roster](docs/stt-roster-2026-10-21.md) covers Voxtral Transcribe 3
 and Universal-3.6 Pro, including documented features and qualification limits.
+The [technical comparison](docs/stt-technical-2026-10-22.md) records why
+MAI-Transcribe 2 is the technical model.
 Whisper-1 carries an announced OpenAI API shutdown
 date of 2027-02-26 in route-resolution warnings.
 
 `--for <use case>` selects the one catalog model that use case designates, the
 way `--model` selects one: `--for evidence` selects Scribe v2, `--for medical`
-Scribe v2 Medical, `--for verbatim` MAI-Transcribe 2, and `--for technical`
-(alias `tech`) or `--for readable` GPT Transcribe. `--list-presets` names each
-designation. Presets, `--sort` and local/cloud preference do not apply to it.
+Scribe v2 Medical, `--for technical` (alias `tech`) or `--for verbatim`
+MAI-Transcribe 2, and `--for readable` GPT Transcribe. `--list-presets` names
+each designation. Presets, `--sort` and local/cloud preference do not apply to it.
 Backend, credential, data-policy, budget and capability checks still do, and an
 ineligible designated model is refused with its reason, never replaced:
 

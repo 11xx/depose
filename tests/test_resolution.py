@@ -216,10 +216,10 @@ def test_use_case_plans_its_designated_model_ahead_of_an_eligible_local_route(po
         response = resolve_plan(PlanRequest(ProviderQuery(60), use_case=use_case), policy)
         resolved = RoutePlan.from_dict(response.data)
         assert not response.problems
-        assert [entry.route.id for entry in resolved.routes] == ['openai:gpt-transcribe']
+        assert [entry.route.id for entry in resolved.routes] == ['openrouter:microsoft/mai-transcribe-2']
         assert resolved.routes[0].activation == 'initial'
         assert (resolved.request.route, resolved.request.use_case, resolved.request.preset) == (
-            'openai:gpt-transcribe', 'technical', None)
+            'openrouter:microsoft/mai-transcribe-2', 'technical', None)
         assert all(entry.reason == 'not-requested' for entry in resolved.skipped)
 
 
@@ -236,7 +236,7 @@ def test_evidence_use_case_plans_scribe_outside_a_preset_that_lacks_it(policy, p
 
 @pytest.mark.parametrize('restriction,reason,code', [
     ({'offline': True}, 'offline-mode', ErrorCode.ROUTE_EXHAUSTED),
-    ({'credentials': {'openrouter': True}}, 'credential-absent', ErrorCode.CREDENTIAL_UNAVAILABLE),
+    ({'credentials': {'openai': True}}, 'credential-absent', ErrorCode.CREDENTIAL_UNAVAILABLE),
     ({'max_cost_usd': .001}, 'cost-ceiling-exceeded', ErrorCode.COST_CEILING_EXCEEDED),
 ])
 def test_ineligible_designated_model_refuses_with_its_reason_and_no_substitute(policy, tmp_path, restriction,
@@ -247,21 +247,23 @@ def test_ineligible_designated_model_refuses_with_its_reason_and_no_substitute(p
     resolved = RoutePlan.from_dict(response.data)
     assert not resolved.routes
     skipped = {entry.route.id: entry for entry in resolved.skipped}
-    designated = skipped.pop('openai:gpt-transcribe')
+    designated = skipped.pop('openrouter:microsoft/mai-transcribe-2')
     assert designated.reason == 'ineligible' and reason in designated.eligibility_reasons
     assert {entry.reason for entry in skipped.values()} == {'not-requested'}
     route, problem = first_refusal(resolved)
-    assert route == 'openai:gpt-transcribe' and problem.code is code
+    assert route == 'openrouter:microsoft/mai-transcribe-2' and problem.code is code
 
 
 def test_use_case_refuses_another_explicit_route_or_backend(policy):
     # Rejects a `--for` request that silently plans a model other than its designated one.
-    for request in (PlanRequest(ProviderQuery(60), route='openrouter:microsoft/mai-transcribe-2', use_case='technical'),
-                    PlanRequest(ProviderQuery(60), backend='openrouter', use_case='technical')):
+    for request in (PlanRequest(ProviderQuery(60), route='openai:gpt-transcribe', use_case='technical'),
+                    PlanRequest(ProviderQuery(60), backend='openai', use_case='technical')):
         response = resolve_plan(request, policy)
         assert [problem.code for problem in response.problems] == [ErrorCode.INVALID_REQUEST] and not response.data
-    response = resolve_plan(PlanRequest(ProviderQuery(60), route='openai:gpt-transcribe', use_case='technical'), policy)
-    assert [entry.route.id for entry in RoutePlan.from_dict(response.data).routes] == ['openai:gpt-transcribe']
+    response = resolve_plan(PlanRequest(ProviderQuery(60), route='openrouter:microsoft/mai-transcribe-2',
+                                        use_case='technical'), policy)
+    assert [entry.route.id for entry in RoutePlan.from_dict(response.data).routes] == [
+        'openrouter:microsoft/mai-transcribe-2']
 
 
 @pytest.mark.parametrize('use_case,model,leanings', [
@@ -318,9 +320,10 @@ def test_explicit_model_plans_mai_transcribe_1_5(policy):
 
 
 def test_use_case_designations_follow_the_unique_top_positive_leaning(policy):
-    # Rejects MAI-Transcribe 1.5, or a route with no verbatim leaning, as the `--for verbatim` model.
+    # Rejects GPT Transcribe as the `--for technical` model, and MAI-Transcribe 1.5 or a route with
+    # no verbatim leaning as the `--for verbatim` model.
     assert catalog.use_case_routes() == {
-        'technical': 'openai:gpt-transcribe', 'verbatim': 'openrouter:microsoft/mai-transcribe-2',
+        'technical': 'openrouter:microsoft/mai-transcribe-2', 'verbatim': 'openrouter:microsoft/mai-transcribe-2',
         'readable': 'openai:gpt-transcribe', 'evidence': 'openrouter:elevenlabs/scribe-v2',
         'medical': 'openrouter:elevenlabs/scribe-v2-medical'}
     for preset in catalog.PRESETS:
