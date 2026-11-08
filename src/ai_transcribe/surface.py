@@ -969,7 +969,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(ErrorCode.INVALID_REQUEST,
             "Pipeline input or stage output is invalid", arguments={"operation": "submit"})
         problems.append(problem)
-        status = Status(Processing.FAILED, ResultKind.PARTIAL if acquired else ResultKind.NONE,
+        # A refusal of the media before it is planned leaves no transcription to be partial.
+        refused = problem.code is ErrorCode.INVALID_REQUEST and planned is None
+        status = Status(Processing.FAILED, ResultKind.PARTIAL if acquired and not refused else ResultKind.NONE,
                         context_currency=ContextCurrency.CURRENT)
     finally:
         if prepared:

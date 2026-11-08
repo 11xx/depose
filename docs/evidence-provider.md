@@ -511,9 +511,12 @@ ai-transcribe provider list --json
 The command surface prints one JSON envelope. `provider list` also accepts
 duration, offline, cost, price-age, page limit and cursor options. Exit codes
 are 0 for complete, 1 for failed, 2 for invalid, 3 for partial, 4 for unavailable,
-and 130 for interrupted. SIGINT and SIGTERM during local inference signal the
-worker and retain its flushed output in a partial bundle. A crash or forced kill
-can leave an indeterminate job and an unpublished directory; neither is success.
+and 130 for interrupted. Media refused before its chunk plan exists, during
+acquisition, preparation or planning, fails with result kind `none` and an
+`invalid-request` problem, so it exits 2. SIGINT and SIGTERM during local
+inference signal the worker and retain its flushed output in a partial bundle.
+A crash or forced kill can leave an indeterminate job and an unpublished
+directory; neither is success.
 
 ## Cloud execution
 
@@ -1053,8 +1056,9 @@ in samples; `gaps_filled` and `overlaps_trimmed` hold their counts and sample
 totals. Unrelated debug and progress lines are omitted. Missing timestamps, a
 frame-number discontinuity, a sample-rate change, a non-positive frame size, a
 gap or overlap over 10 seconds, or disagreement with ffmpeg's corrections or the
-WAV sample count causes a typed `invalid-request` refusal. Source time may be
-negative; prepared-audio chunk bounds are relative to reference sample zero.
+WAV sample count causes a typed `invalid-request` refusal, before planning, and
+the command exits 2. Source time may be negative; prepared-audio chunk bounds
+are relative to reference sample zero.
 
 ## Segmentation and chunk plans
 
