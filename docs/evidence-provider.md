@@ -1026,16 +1026,35 @@ offset; preparation composes that offset with the retained file's decode
 offset. The reference WAV starts at sample zero. Codec skip, discard, padding,
 priming and delay reports remain in compact clock diagnostics and are listed in
 the derivation record. Decoder handling is already reflected in frame PTS;
-the mapping does not apply those reports twice. `ai-transcribe-ffmpeg-clock/1`
-diagnostics retain first PTS, sample rate, frame/sample totals, deduplicated codec
-reports and runs of frames with identical sample counts and PTS corrections.
-Each run is `[frame_count, samples_per_frame, pts_correction]`.
-A run's `pts_correction` is relative to first PTS plus cumulative preceding
-samples; these runs reconstruct every `ashowinfo` clock fact. Unrelated debug
-and progress lines are omitted. Missing timestamps, a
-discontinuous clock or disagreement with the WAV sample count causes a typed
-refusal. Source time may be negative; prepared-audio chunk bounds are relative
-to reference sample zero.
+the mapping does not apply those reports twice.
+
+Decoding places audio at its source timestamps. Each resampled frame's PTS is
+compared with the position its samples would take. A deviation up to the
+tolerance is timestamp jitter and passes unchanged; the tolerance is the larger
+of the decoded stream's time base in samples and 20 ms, since browser capture
+stamps packets several milliseconds off their sample count. Beyond it, a
+forward gap is filled with silence and a backward overlap is trimmed, so audio
+after either stays within the tolerance of its source time. A second
+`aresample` with `async=1` and the tolerance as its compensation thresholds
+applies these corrections; preparation computes them from the frame reports and
+refuses when ffmpeg's reported corrections differ. The native, remuxed and
+transcoded paths share this clock: the transcode corrects the source before
+encoding Opus, and every path corrects the retained audio's reference decode.
+
+`ai-transcribe-ffmpeg-clock/2` diagnostics retain first PTS, sample rate,
+tolerance and gap bound in samples, source frame and sample totals, the
+corrected sample total, deduplicated codec reports and runs of source frames
+with identical sample counts and PTS corrections. Each run is
+`[frame_count, samples_per_frame, pts_correction]`. A run's `pts_correction` is
+relative to first PTS plus cumulative preceding source samples; these runs
+reconstruct every `ashowinfo` clock fact. `corrections` lists each gap filled
+and overlap trimmed with its source frame, corrected-timeline position and size
+in samples; `gaps_filled` and `overlaps_trimmed` hold their counts and sample
+totals. Unrelated debug and progress lines are omitted. Missing timestamps, a
+frame-number discontinuity, a sample-rate change, a non-positive frame size, a
+gap or overlap over 10 seconds, or disagreement with ffmpeg's corrections or the
+WAV sample count causes a typed `invalid-request` refusal. Source time may be
+negative; prepared-audio chunk bounds are relative to reference sample zero.
 
 ## Segmentation and chunk plans
 

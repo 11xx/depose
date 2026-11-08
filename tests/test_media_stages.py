@@ -94,7 +94,7 @@ class FakeTools:
             codec = "opus" if Path(argv[-1]).suffix == ".opus" else self.codec
             output = json.dumps({"format": {"format_name": "matroska,webm", "duration": str(self.duration)},
                                  "streams": [{"index": 0, "codec_type": "audio", "codec_name": codec,
-                                              "sample_rate": "48000", "channels": 2}]}).encode()
+                                              "sample_rate": "48000", "channels": 2, "time_base": "1/1000"}]}).encode()
         elif argv[0] == "ffmpeg":
             path = Path(argv[-1])
             pcm = path.suffix == ".wav"
@@ -116,7 +116,7 @@ class FakeTools:
             if self.no_timestamps:
                 stderr = b"no timestamp evidence\n"
             if self.discontinuous:
-                stderr += (f"[Parsed_ashowinfo_0 @ fixture] n:1 pts:{pts + samples + 99} pts_time:999 "
+                stderr += (f"[Parsed_ashowinfo_0 @ fixture] n:1 pts:{pts + samples + rate} pts_time:999 "
                            f"fmt:s16 channels:1 rate:{rate} nb_samples:100\n").encode()
             return subprocess.CompletedProcess(argv, 0, b"", stderr)
         else:
@@ -256,7 +256,7 @@ def test_prepare_retained_policy_and_disposable_pcm(tmp_path, writer, native, re
         assert reference.data["padding_priming_reports"]
         diagnostics = next(item for item in writer.manifest.files if item.role == "ffmpeg-reference-log")
         clock_evidence = json.loads(read_bytes(writer.directory / diagnostics.path))
-        assert clock_evidence["schema"] == "ai-transcribe-ffmpeg-clock/1"
+        assert clock_evidence["schema"] == "ai-transcribe-ffmpeg-clock/2"
         assert clock_evidence["samples"] == prepared.samples
         assert reference.data["pcm"] == (prepared.pcm.to_dict() if retain_pcm else None)
         if native:

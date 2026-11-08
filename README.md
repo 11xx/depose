@@ -13,7 +13,12 @@ never installs an engine or downloads a model.
 
 Local media needs an audio stream that ffprobe reads. Its duration comes from
 the container, the audio stream or, as in browser MediaRecorder WebM, the span
-of its audio packets. See [acquisition](docs/evidence-provider.md#acquisition).
+of its audio packets. Audio stays at its source timestamps: jitter up to 20 ms
+passes unchanged, a longer timestamp gap is filled with silence and an overlap
+is trimmed, and the evidence records each one. A gap or overlap over 10 seconds,
+a sample-rate change or a broken frame sequence refuses the input. See
+[acquisition](docs/evidence-provider.md#acquisition) and
+[prepared audio](docs/evidence-provider.md#prepared-audio-and-reference-samples).
 
 Provider jobs retain raw responses, stage records, projections and explicit
 coverage gaps. Markdown, subtitles, segment JSONL and model disagreement views
