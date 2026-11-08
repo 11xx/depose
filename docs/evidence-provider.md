@@ -960,8 +960,15 @@ retain their rendering and verification rules.
 `ai_transcribe.acquire.acquire_local(path, writer, provenance=..., retain_source=False)`
 observes the entire regular file's SHA-256 and byte length. `MediaFacts` retains
 duration, container, all stream facts, the first audio stream, ffprobe identity,
-effective arguments and a reference to the verbatim ffprobe JSON. A changing
-file, absent audio or unknown duration causes a typed `invalid-request` refusal.
+effective arguments and a reference to the verbatim ffprobe JSON. The duration
+is the container's, else the first audio stream's, else the span of that
+stream's packets: the latest packet end minus the earliest packet timestamp,
+read with ffprobe without decoding. Browser MediaRecorder WebM carries no
+Duration element and takes the packet span. `duration_source` names `format`,
+`stream` or `packets`; `duration_packets` retains the packet probe's arguments,
+time base, packet count and first and end timestamps. A changing file, absent
+audio or codec, or no positive finite duration from any source, including a
+stream without timed packets, causes a typed `invalid-request` refusal.
 `SuppliedProvenance(info_json, yt_dlp_version, format_id)` records caller assertions
 separately from observed facts. Its exact JSON bytes are retained; assertions do
 not establish the file's origin. Source retention is an explicit option; the record cites its local path and

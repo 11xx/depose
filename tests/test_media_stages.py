@@ -67,6 +67,7 @@ class FakeTools:
         self.no_timestamps = False
         self.discontinuous = False
         self.bad_wav = False
+        self.packets = ()
 
     def __call__(self, argv):
         self.argv.append(list(argv))
@@ -87,6 +88,8 @@ class FakeTools:
             path.with_suffix(".info.json").write_bytes(self.actual_info)
             self.codec = selected["acodec"]
             output = (str(path) + "\n").encode()
+        elif argv[0] == "ffprobe" and "-show_entries" in argv:
+            output = "".join(f"{pts},{duration}\n" for pts, duration in self.packets).encode()
         elif argv[0] == "ffprobe":
             codec = "opus" if Path(argv[-1]).suffix == ".opus" else self.codec
             output = json.dumps({"format": {"format_name": "matroska,webm", "duration": str(self.duration)},

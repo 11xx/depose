@@ -11,6 +11,10 @@ transcode, and tries the configured preferred kind, local by default. Cloud exec
 price estimate within the job's cost ceiling, $0.20 by default. Transcription
 never installs an engine or downloads a model.
 
+Local media needs an audio stream that ffprobe reads. Its duration comes from
+the container, the audio stream or, as in browser MediaRecorder WebM, the span
+of its audio packets. See [acquisition](docs/evidence-provider.md#acquisition).
+
 Provider jobs retain raw responses, stage records, projections and explicit
 coverage gaps. Markdown, subtitles, segment JSONL and model disagreement views
 are conversions with source digests and loss inventories.

@@ -7,6 +7,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -31,6 +32,8 @@ class MediaFacts(Wire):
     probe: Producer
     probe_argv: tuple[str, ...]
     probe_output: Reference
+    duration_source: str = "format"
+    duration_packets: dict[str, Any] | None = None
 
     @property
     def codec(self) -> str:
@@ -55,7 +58,40 @@ class AcquiredMedia:
     format_id: str | None
 
 
+def _positive_seconds(value: Any) -> float | None:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+def _packet_duration(runner: Runner, path: Path, audio: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+    """Span of the audio stream's packets: the latest packet end minus the earliest packet start."""
+    argv = ["ffprobe", "-v", "error", "-select_streams", str(int(audio["index"])),
+            "-show_entries", "packet=pts,duration", "-of", "csv=p=0", str(path)]
+    lines = run(runner, argv).stdout.decode("utf-8").split()
+    starts, ends = [], []
+    for line in lines:
+        pts, duration = line.split(",")
+        if pts != "N/A":
+            starts.append(int(pts))
+            ends.append(int(pts) + (int(duration) if duration != "N/A" else 0))
+    if not starts:
+        raise ValueError("no timed packets")
+    time_base = Fraction(audio["time_base"])
+    first, end = min(starts), max(ends)
+    return float((end - first) * time_base), {"argv": argv, "time_base": str(time_base), "packets": len(lines),
+                                               "first_pts": first, "end_pts": end}
+
+
 def probe_media(path: Path, writer: EvidenceWriter, *, runner: Runner = subprocess_runner) -> MediaFacts:
+    """Observe container, streams and duration without decoding.
+
+    Duration comes from the container, else the audio stream, else the audio
+    packet timestamps, as in browser MediaRecorder WebM without a Duration
+    element; `duration_source` names which one.
+    """
     content = observe(path)
     producer = identity(runner, "ffprobe")
     argv = ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)]
@@ -63,19 +99,28 @@ def probe_media(path: Path, writer: EvidenceWriter, *, runner: Runner = subproce
     value = json_object(output, "ffprobe")
     try:
         streams = tuple(value["streams"])
-        audio = next(stream for stream in streams if stream["codec_type"] == "audio")
-        duration = float(value["format"].get("duration", audio.get("duration")))
-        container = value["format"]["format_name"]
-        if not math.isfinite(duration) or duration <= 0 or not container or not audio.get("codec_name"):
-            raise ValueError("missing media facts")
         if any(not isinstance(stream, dict) for stream in streams):
             raise ValueError("invalid streams")
-    except (KeyError, TypeError, ValueError, StopIteration) as exc:
+        audio = next(stream for stream in streams if stream["codec_type"] == "audio")
+        container = value["format"]["format_name"]
+        if not container or not audio.get("codec_name"):
+            raise ValueError("missing media facts")
+        packets = None
+        for source, seconds in (("format", value["format"].get("duration")), ("stream", audio.get("duration"))):
+            duration = _positive_seconds(seconds)
+            if duration is not None:
+                break
+        else:
+            source = "packets"
+            duration, packets = _packet_duration(runner, path, audio)
+            if _positive_seconds(duration) is None:
+                raise ValueError("packets span no time")
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, StopIteration, UnicodeError) as exc:
         raise invalid("ffprobe", "Media requires an audio stream, container and positive finite duration") from exc
     if observe(path) != content:
         raise invalid("source", "Media changed during probing")
     reference = published(writer.add_bytes(output, extension="json", role="ffprobe-observation"), "ffprobe")
-    return MediaFacts(content, duration, container, audio, streams, producer, tuple(argv), reference)
+    return MediaFacts(content, duration, container, audio, streams, producer, tuple(argv), reference, source, packets)
 
 
 def _extension(path: Path) -> str:
