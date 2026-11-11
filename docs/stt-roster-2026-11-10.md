@@ -91,22 +91,21 @@ non-English speech, and none of the three has been probed.
 - **Grok STT 2.0** is the nearest route to MAI-Transcribe 2 on accuracy, speed
   and price together, which makes it the candidate fallback behind it in `cheap`
   and `fast`. It has no ZDR-listed endpoint.
-- **Nemotron 3.5 Transcribe** trails GPT Transcribe (3.3%) and every `best`
-  member ahead of it on AA-WER. Its prompt-guided vocabulary is the one
-  advertised way to give hints to a route in this price range, and it is
-  unqualified.
+- **Nemotron 3.5 Transcribe** sits behind the first three `best` members on
+  AA-WER: MAI-Transcribe 2, Scribe v2 and GPT Transcribe (3.3%). Its
+  prompt-guided vocabulary is the one advertised way to give hints to a route
+  in this price range, and it is unqualified.
 - **Parakeet Ultra** would replace Parakeet TDT 0.6B v3, first in `fast` and
   second in `cheap`, if its publisher's figures hold: the same architecture and
   languages at the lowest Parakeet TDT rate. One provider serves it and no
   independent measurement exists.
 
-## Other routes on this date
+## Parakeet TDT 0.6B v3 on this date
 
 Parakeet TDT 0.6B v3 has a Prime Intellect endpoint at $1.00/1,000 minutes
-beside Together's $1.50; its budget estimate stays at the higher rate.
-Artificial Analysis measures it on Together at 4.5% AA-WER and 655.5x, still
-the fastest route in the catalog. Universal-3.5 Pro lists $5.00/1,000 minutes,
-the rate of Universal-3.6 Pro; it listed $7.50 on 2026-10-05.
+beside Together's $1.50; its budget estimate uses the higher rate. Artificial
+Analysis measures it on Together at 4.5% AA-WER and 655.5x, the fastest
+measured route in the catalog.
 
 Primary references:
 

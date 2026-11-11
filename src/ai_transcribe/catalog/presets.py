@@ -422,20 +422,21 @@ OPENROUTER_PARAKEET = ModelCandidate(
     backend="openrouter",
     model="nvidia/parakeet-tdt-0.6b-v3",
     label="NVIDIA Parakeet TDT 0.6B v3",
-    price="$0.0015/min; $1.50/1000 min",
+    price="$1.00/1000 min on Prime Intellect; $1.50 on Together; budget estimate uses the highest listed rate",
     aa_wer="4.5%",
-    speed="~964x",
-    speed_factor=964.0,
+    speed="~656x",
+    speed_factor=655.5,
     note=(
-        "Fastest OpenRouter route when AA last listed it (2026-07); the current AA index "
-        "omits TDT 0.6B v3. ZDR-eligible (Together)."
+        "Fastest route AA measures in this catalog; AA measured Together direct, not "
+        "OpenRouter, on 2026-11-10. ZDR-eligible (Prime Intellect, Together)."
     ),
     capabilities=ModelCapabilities(language_hints=1),
     media_policy=OPENROUTER_MEDIA_POLICY,
     zdr=True,
     usd_per_1000min=1.5,
-    price_observed_on="2026-10-05",
-    price_sources=(OPENROUTER_PRICE_SOURCE,),
+    price_observed_on="2026-11-10",
+    price_sources=(OPENROUTER_PRICE_SOURCE,
+                   "https://openrouter.ai/api/v1/models/nvidia/parakeet-tdt-0.6b-v3/endpoints"),
 )
 
 OPENROUTER_WHISPER_TURBO = ModelCandidate(

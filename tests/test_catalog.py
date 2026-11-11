@@ -85,9 +85,14 @@ def test_dated_primary_price_evidence_and_failed_timing_attempt():
     mai = rows['openrouter', 'microsoft/mai-transcribe-2']
     assert mai.usd_per_1000min == 5 / 3
     assert 'promotional' in mai.price
-    assert all(row.price_observed_on == '2026-10-05' and row.price_sources
+    # A row re-observed after 2026-10-05 carries the later date.
+    reobserved = {'nvidia/parakeet-tdt-0.6b-v3': '2026-11-10'}
+    assert all(row.price_observed_on == reobserved.get(row.model, '2026-10-05') and row.price_sources
                for row in rows.values() if row.backend == 'openrouter'
                and row.model in original_models and not row.model.startswith('elevenlabs/'))
+    parakeet = rows['openrouter', 'nvidia/parakeet-tdt-0.6b-v3']
+    assert parakeet.usd_per_1000min == 1.5 and 'highest listed rate' in parakeet.price
+    assert parakeet.speed_factor == 655.5 and 'omits' not in parakeet.note
     for model in ('qwen/qwen3-asr-0.6b', 'openai/whisper-large-v3-turbo',
                   'nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b'):
         assert rows['openrouter', model].usd_per_1000min == .1998
