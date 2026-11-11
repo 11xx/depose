@@ -11,7 +11,7 @@ from ..domain import Sha256, json_bytes
 from .features import FeatureSupport, cloud_support
 
 
-PRESET_SNAPSHOT_DATE = "2026-10-21"
+PRESET_SNAPSHOT_DATE = "2026-11-10"
 OPENROUTER_PRICE_SOURCE = "https://openrouter.ai/api/v1/models?output_modalities=transcription"
 OPENAI_PRICE_SOURCE = "https://developers.openai.com/api/docs/pricing"
 
@@ -598,6 +598,42 @@ OPENROUTER_SCRIBE_V2_MEDICAL = replace(
 # Together with preset routes these cover the dated OpenRouter roster.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     _openrouter_candidate(
+        "x-ai/grok-stt-2.0", "xAI Grok STT 2.0", 5 / 3, False,
+        "2026-11-10: AA measured xAI direct, not OpenRouter, as Grok Voice Transcribe 2.0: 2.3% WER, 196.4x. "
+        "Word timestamps and diarization are advertised but unqualified on this route. "
+        "Media and transcript quality are unprobed; conservative WAV uploads. "
+        "Sole xAI endpoint is not ZDR-listed.",
+        price="$0.10/audio hour; ~$1.666667/1000 min",
+        aa_wer="2.3%", speed_factor=196.4, media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+        price_observed_on="2026-11-10",
+        price_sources=(OPENROUTER_PRICE_SOURCE,
+                       "https://openrouter.ai/api/v1/models/x-ai/grok-stt-2.0/endpoints"),
+    ),
+    _openrouter_candidate(
+        "nvidia/nemotron-3.5-transcribe", "NVIDIA Nemotron 3.5 Transcribe", 1.998, True,
+        "2026-11-10: open-weight. AA measured DeepInfra direct, not OpenRouter: 3.4% WER, 63.9x. "
+        "OpenRouter also routes to Prime Intellect, which AA did not measure. Speaker attribution "
+        "and prompt-guided vocabulary are advertised but unqualified on this route. "
+        "Media and transcript quality are unprobed; conservative WAV uploads. ZDR-listed (both).",
+        price="$1.00/1000 min on Prime Intellect; $1.998 on DeepInfra; budget estimate uses the highest listed rate",
+        aa_wer="3.4%", speed_factor=63.9, media_policy=OPENROUTER_WAV_MEDIA_POLICY,
+        price_observed_on="2026-11-10",
+        price_sources=(OPENROUTER_PRICE_SOURCE,
+                       "https://openrouter.ai/api/v1/models/nvidia/nemotron-3.5-transcribe/endpoints"),
+    ),
+    _openrouter_candidate(
+        "moondream/parakeet-ultra", "Moondream Parakeet Ultra", 1.0, True,
+        "2026-11-10: open-weight post-training of Parakeet TDT 0.6B v3 for the same 25 European "
+        "languages. No independent AA result. Vendor Open ASR Leaderboard English WER: 5.80% versus "
+        "the base model's 6.26%. Segment and word timestamps are advertised but unqualified on this "
+        "route. Media and transcript quality are unprobed; conservative WAV uploads. "
+        "ZDR-listed (Prime Intellect).",
+        media_policy=OPENROUTER_WAV_MEDIA_POLICY, price_observed_on="2026-11-10",
+        price_sources=(OPENROUTER_PRICE_SOURCE,
+                       "https://openrouter.ai/api/v1/models/moondream/parakeet-ultra/endpoints",
+                       "https://huggingface.co/moondream/parakeet-ultra"),
+    ),
+    _openrouter_candidate(
         "mistralai/voxtral-mini-transcribe-3-0", "Mistral Voxtral Mini Transcribe 3", 3.850002, True,
         "2026-10-21: AA measured Mistral direct, not OpenRouter: 2.2% WER, 72.4x. "
         "Timestamps, diarization and context biasing are advertised but unqualified on this route. "
@@ -680,7 +716,7 @@ CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = (
     ),
     _openrouter_candidate(
         "x-ai/grok-stt-1.0", "xAI Grok STT 1.0", 1.67, False,
-        "AA lists it as Grok Voice Transcribe 1.0; version 2.0 (2.29%) is not on OpenRouter. "
+        "AA listed it as Grok Voice Transcribe 1.0 on 2026-10-05; Grok STT 2.0 succeeds it. "
         "Sole xAI endpoint is not ZDR-eligible.",
         aa_wer="4.03%",
         speed_factor=175.2,

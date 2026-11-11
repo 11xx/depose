@@ -52,6 +52,9 @@ qualification observations; [Scribe comparisons](docs/stt-presets-2026-10-10.md)
 cover its normal pricing, measured results and preset placement.
 The [October 21 roster](docs/stt-roster-2026-10-21.md) covers Voxtral Transcribe 3
 and Universal-3.6 Pro, including documented features and qualification limits.
+The [November 10 roster](docs/stt-roster-2026-11-10.md) covers Grok STT 2.0,
+Nemotron 3.5 Transcribe and Parakeet Ultra, and where the leading routes stand
+against MAI-Transcribe 2.
 The [technical comparison](docs/stt-technical-2026-10-22.md) records why
 MAI-Transcribe 2 is the technical model.
 Whisper-1 carries an announced OpenAI API shutdown

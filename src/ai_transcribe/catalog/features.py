@@ -13,6 +13,16 @@ FEATURES = ("speakers", "sound_events", "text_policy", "seed", "word_confidence"
 MODES = ("require", "prefer", "optional")
 MAPPINGS = ("openrouter-structured/1", "openai-multipart/1", "local-native/1")
 SCRIBE_DOC = "https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/"
+# Features an OpenRouter model page advertises for a route with no retained request-shape
+# qualification, and the date the page was read.
+ADVERTISED = {
+    "mistralai/voxtral-mini-transcribe-3-0": ("2026-10-21", ("timing", "speakers", "vocabulary")),
+    "mistralai/voxtral-small-transcribe-3-0": ("2026-10-21", ("timing", "speakers", "vocabulary")),
+    "assemblyai/universal-3-6-pro": ("2026-10-21", ("timing", "prompt", "vocabulary")),
+    "x-ai/grok-stt-2.0": ("2026-11-10", ("timing", "speakers")),
+    "nvidia/nemotron-3.5-transcribe": ("2026-11-10", ("speakers", "prompt", "vocabulary")),
+    "moondream/parakeet-ultra": ("2026-11-10", ("timing",)),
+}
 
 
 @dataclass(frozen=True)
@@ -180,15 +190,12 @@ def cloud_support(candidate):
                 parameters={"value": Parameter("enum", values=("clean",))},
                 affects=("text", "words", "segments"), conflicts=("sound_events",),
                 note="Effect and combined tariff are unqualified.")
-    if backend == "openrouter" and model in {
-            "mistralai/voxtral-mini-transcribe-3-0", "mistralai/voxtral-small-transcribe-3-0",
-            "assemblyai/universal-3-6-pro"}:
-        names = ("timing", "speakers", "vocabulary") if model.startswith("mistralai/") else (
-            "timing", "prompt", "vocabulary")
+    if backend == "openrouter" and model in ADVERTISED:
+        observed_on, names = ADVERTISED[model]
         for name in names:
             result[name] = FeatureSupport(name, backend, "documented",
                 Documented(backend, f"The model page advertises {name}; no request-shape qualification is retained.",
-                           (f"https://openrouter.ai/{model}",), "2026-10-21"),
+                           (f"https://openrouter.ai/{model}",), observed_on),
                 note="Unavailable until the transport mapping, output shape and tariff are qualified.")
     return result
 
