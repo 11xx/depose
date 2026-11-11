@@ -70,10 +70,16 @@ The eight lowest AA-WER entries of the non-streaming index on this date:
 | Gemini 3.5 Transcribe | 2.6% | 93.9x | 5.00 | `openrouter:google/gemini-3.5-transcribe` |
 
 No route in the catalog has a lower AA-WER than MAI-Transcribe 2, and no route
-under 3% is faster or cheaper. The one entry ahead of it on accuracy, a preview
-model, has no route here and runs at a fifteenth of its speed. Grok STT 2.0 is
-the only other route under 3% at MAI-Transcribe 2's rate. Microsoft labels that
-$0.10 per audio hour as introductory pricing and publishes no standard rate.
+under 3% is faster. The one entry ahead of it on accuracy, a preview model, has
+no route here and runs at a fifteenth of its speed.
+
+MAI-Transcribe 2's $0.10 per audio hour is an introductory price. Microsoft's
+launch post holds it through 2026-12-31, and its Foundry release notes give the
+standard price as $0.36 per hour, $6.00 per 1,000 minutes. At the introductory
+price no route under 3% is cheaper and Grok STT 2.0 alone matches it. At the
+standard price every other catalog route under 3% costs the same or less: Grok
+STT 2.0 at $1.67, Voxtral Mini Transcribe 3 at $3.50, Scribe v2 at $3.67 and
+Voxtral Small Transcribe 3 at $4.00 per 1,000 minutes among them.
 
 ElevenLabs released Scribe v3 on its own API on this date, as `scribe_v3`. It
 has no OpenRouter route and no Artificial Analysis result. ElevenLabs reports
@@ -114,6 +120,8 @@ Primary references:
   and its [model card](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B)
 - [Parakeet Ultra](https://openrouter.ai/moondream/parakeet-ultra)
   and its [model card](https://huggingface.co/moondream/parakeet-ultra)
-- [MAI-Transcribe 2 pricing](https://microsoft.ai/models/mai-transcribe-2/)
+- MAI-Transcribe 2 pricing: [model page](https://microsoft.ai/models/mai-transcribe-2/),
+  [launch post](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/mai-transcribe-2-highest-quality-transcription-at-the-fastest-speed-and-lowest-c/4550972)
+  and [Foundry release notes](https://github.com/microsoft-foundry/model-releases/tree/main/models/microsoft-ai/mai-transcribe-2)
 - [Scribe v3 announcement](https://elevenlabs.io/blog/scribe-v3) and
   [model reference](https://elevenlabs.io/docs/overview/models)
