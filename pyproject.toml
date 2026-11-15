@@ -33,7 +33,7 @@ pythonpath = ["tests", "war"]
 addopts = "-rfEs"
 markers = [
   "production_catalog: run against the shipped catalog instead of the invented one",
-  "owned_runtime: run against the runtime and models installed on the machine, with its real directories",
+  "owned_runtime: reach the runtime, models and hub cache installed on the machine from inside the private directories",
 ]
 
 # Lint for defects only: syntax errors, undefined names, unused imports and variables.

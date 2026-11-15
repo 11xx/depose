@@ -19,6 +19,12 @@ PRIVATE_DIRECTORIES = {
     "TMPDIR": "tmp",
 }
 KEY_STORE_COMMANDS = ("secret-tool", "gpg", "pass")
+# Variables that place the Hugging Face home, where a token is kept beside the hub cache.
+HUB_LOCATIONS = ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE")
+# What the hardware smoke test is given from the session's environment.
+OWNED_RUNTIME_INPUTS = ("AI_TRANSCRIBE_SMOKE_MODEL", "AI_TRANSCRIBE_SMOKE_AUDIO", "AI_TRANSCRIBE_SMOKE_SECONDS",
+                        "AI_TRANSCRIBE_SMOKE_LANGUAGE", "AI_TRANSCRIBE_SMOKE_PROFILE",
+                        "AI_TRANSCRIBE_SMOKE_COMPUTE_TYPE")
 
 
 class NetworkRefused(OSError):
@@ -42,6 +48,17 @@ def refused_key_stores(tmp_path_factory):
     return directory
 
 
+def installed_runtime(environment):
+    """Where an environment keeps the owned runtimes, the imported models and the hub cache, as `LocalPaths` finds them."""
+    home = Path(environment["HOME"])
+    data = Path(environment.get("XDG_DATA_HOME") or home / ".local/share")
+    cache = Path(environment.get("XDG_CACHE_HOME") or home / ".cache")
+    hub = environment.get("HF_HUB_CACHE") or environment.get("HUGGINGFACE_HUB_CACHE") or Path(
+        environment.get("HF_HOME") or cache / "huggingface") / "hub"
+    return {"data/ai-transcribe/local": data / "ai-transcribe/local",
+            "cache/ai-transcribe/models": cache / "ai-transcribe/models"}, Path(hub)
+
+
 @pytest.fixture(autouse=True)
 def isolated_process(request, tmp_path_factory, monkeypatch, refused_key_stores):
     """Give the test a private home, XDG roots and temporary directory, no credentials, and no network.
@@ -50,19 +67,31 @@ def isolated_process(request, tmp_path_factory, monkeypatch, refused_key_stores)
     process, and a refused attempt fails the test even when the code under test recovers from it. A child
     is refused by the network namespace the gates run in, which `test_isolation` witnesses.
 
-    A test marked `owned_runtime` exercises what is installed on the machine, so it keeps the real
-    directories and its `AI_TRANSCRIBE_*` settings; it still gets no credentials, key stores or network.
+    A test marked `owned_runtime` exercises what is installed on the machine. Its home, XDG roots and
+    temporary directory are as private as any test's; inside them two links lead to the machine's owned
+    runtimes and its imported models, `HF_HUB_CACHE` names the machine's hub cache, and the variables in
+    `OWNED_RUNTIME_INPUTS` are kept. Nothing else of the machine is in reach: no configuration, no
+    credential file, no Hugging Face home, no key store, no network.
     """
     owned_runtime = request.node.get_closest_marker("owned_runtime") is not None
+    links, hub = installed_runtime(os.environ) if owned_runtime else ({}, None)
     root = tmp_path_factory.mktemp("isolated")
-    for name, leaf in {} if owned_runtime else PRIVATE_DIRECTORIES.items():
+    for name, leaf in PRIVATE_DIRECTORIES.items():
         (root / leaf).mkdir()
         monkeypatch.setenv(name, str(root / leaf))
     monkeypatch.setattr(tempfile, "tempdir", None)
+    for name in HUB_LOCATIONS:
+        monkeypatch.delenv(name, raising=False)
+    for link, target in links.items():
+        (root / link).parent.mkdir(parents=True, exist_ok=True)
+        (root / link).symlink_to(target)
+    if owned_runtime:
+        monkeypatch.setenv("HF_HUB_CACHE", str(hub))
     credentials = {name for config in PROVIDERS.values() for name in (*config.env_names, config.command_env_name)}
     for name in list(os.environ):
         if name in credentials or name == "DBUS_SESSION_BUS_ADDRESS" or (
-                name.startswith("AI_TRANSCRIBE_") and name != COMMAND_TIMEOUT and not owned_runtime):
+                name.startswith("AI_TRANSCRIBE_") and name != COMMAND_TIMEOUT
+                and not (owned_runtime and name in OWNED_RUNTIME_INPUTS)):
             monkeypatch.delenv(name)
     monkeypatch.setenv("PATH", f"{refused_key_stores}{os.pathsep}{os.environ['PATH']}")
 

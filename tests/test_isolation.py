@@ -5,11 +5,16 @@ import socket
 import subprocess
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import support
 from ai_transcribe.auth import MissingCredentialError, PROVIDERS, resolve_api_key
-from support.isolation import KEY_STORE_COMMANDS, PRIVATE_DIRECTORIES, NetworkRefused
+from ai_transcribe.local.assets import LocalError, LocalPaths
+from ai_transcribe.local.preflight import preflight
+from support.isolation import KEY_STORE_COMMANDS, OWNED_RUNTIME_INPUTS, PRIVATE_DIRECTORIES, NetworkRefused
+from support.provider_list import install_assets
 
 REAL_ENVIRONMENT = dict(os.environ)
 
@@ -102,27 +107,90 @@ def test_a_child_process_cannot_reach_the_network(tmp_path, monkeypatch, command
                         "unix": "reached"}
 
 
+SMOKE_INPUTS = {"AI_TRANSCRIBE_SMOKE_AUDIO": "/srv/media/example.wav", "AI_TRANSCRIBE_SMOKE_SECONDS": "1"}
+OWNED_RUNTIME_TESTS = {
+    ("test_local_worker.py", "test_real_owned_worker_smoke"),
+    ("test_isolation.py", "test_an_owned_runtime_test_reaches_the_installed_runtime_its_models_and_its_inputs"),
+    ("test_isolation.py", "test_an_owned_runtime_test_reaches_no_credential_the_machine_holds"),
+}
+
+
 @pytest.fixture(scope="module")
-def smoke_setting():
+def machine(tmp_path_factory):
+    """A machine this module owns, standing where the real one stands for the tests that use it: an installed
+    runtime, an imported model and a hub cache; a credential in every place a key could be read from; the
+    settings a smoke test is given."""
+    home = tmp_path_factory.mktemp("machine")
+    for name in (".authinfo", ".netrc"):
+        (home / name).write_text("machine openrouter.ai login example password example-key\n")
+        (home / name).chmod(0o600)
+    hub = home / ".cache/huggingface/hub"
+    hub.mkdir(parents=True)
+    (hub.parent / "token").write_text("example-token\n")
+    paths = LocalPaths(data=home / ".local/share/ai-transcribe", cache=home / ".cache/ai-transcribe",
+                       config=home / ".config/ai-transcribe", hub=hub)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("AI_TRANSCRIBE_SMOKE_MODEL", "example-digest")
-        patch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "example-key")
-        yield
+        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "HF_HUB_CACHE",
+                     "HUGGINGFACE_HUB_CACHE"):
+            patch.delenv(name, raising=False)
+        patch.setenv("HOME", str(home))
+        patch.setenv("HF_HOME", str(hub.parent))
+        model = install_assets(SimpleNamespace(paths=paths), home, profile="cpu")["manifest_digest"]
+        for name, value in {**SMOKE_INPUTS, "AI_TRANSCRIBE_SMOKE_MODEL": model, "AI_TRANSCRIBE_NO_FALLBACK": "1",
+                            "AI_TRANSCRIBE_OPENROUTER_API_KEY": "example-key",
+                            "AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD": "printf example-key"}.items():
+            patch.setenv(name, value)
+        yield SimpleNamespace(home=home, paths=paths, model=model)
 
 
 @pytest.mark.owned_runtime
-def test_an_owned_runtime_test_keeps_the_real_directories_and_its_settings_but_no_credentials(
-        smoke_setting, isolated_process):
-    for name in PRIVATE_DIRECTORIES:
-        assert os.environ.get(name) == REAL_ENVIRONMENT.get(name)
-    assert os.environ.get("AI_TRANSCRIBE_SMOKE_MODEL") == "example-digest"
-    assert os.environ.get("AI_TRANSCRIBE_OPENROUTER_API_KEY") is None
-    assert subprocess.run(["secret-tool", "--version"], capture_output=True, timeout=30).returncode == 97
+def test_an_owned_runtime_test_reaches_the_installed_runtime_its_models_and_its_inputs(machine, isolated_process):
+    assets = preflight("cpu", os.environ["AI_TRANSCRIBE_SMOKE_MODEL"])
+    assert Path(assets.model["path"]).resolve() == machine.paths.models / machine.model
+    assert assets.python.resolve().is_relative_to(machine.paths.runtimes)
+    assert LocalPaths().hub == machine.paths.hub
+    assert {name: os.environ.get(name) for name in SMOKE_INPUTS} == SMOKE_INPUTS
+    assert set(SMOKE_INPUTS) | {"AI_TRANSCRIBE_SMOKE_MODEL"} <= set(OWNED_RUNTIME_INPUTS)
+
+
+@pytest.mark.owned_runtime
+def test_an_owned_runtime_test_reaches_no_credential_the_machine_holds(machine, isolated_process):
+    for name, leaf in PRIVATE_DIRECTORIES.items():
+        assert os.environ.get(name) == str(isolated_process.root / leaf)
+    assert Path.home() == isolated_process.root / "home" and not list(Path.home().iterdir())
+    assert not list((isolated_process.root / "config").iterdir())
+    linked = {str(path.relative_to(isolated_process.root)) for leaf in ("data", "cache")
+              for path in (isolated_process.root / leaf).rglob("*") if path.is_symlink()}
+    assert linked == {"data/ai-transcribe/local", "cache/ai-transcribe/models"}
+    assert os.environ.get("HF_HOME") is None and os.environ.get("HF_HUB_CACHE") == str(machine.paths.hub)
+    for name in ("AI_TRANSCRIBE_OPENROUTER_API_KEY", "AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD", "AI_TRANSCRIBE_NO_FALLBACK"):
+        assert os.environ.get(name) is None
+    for name in KEY_STORE_COMMANDS:
+        assert subprocess.run([name, "--version"], capture_output=True, timeout=30).returncode == 97
+    with pytest.raises(MissingCredentialError):
+        resolve_api_key("openrouter")
     with pytest.raises(NetworkRefused):
         socket.getaddrinfo("example.invalid", 443)
     isolated_process.refused.clear()
 
 
-def test_any_other_test_loses_those_settings(smoke_setting):
-    assert os.environ.get("AI_TRANSCRIBE_SMOKE_MODEL") is None
-    assert os.environ.get("AI_TRANSCRIBE_OPENROUTER_API_KEY") is None
+def test_any_other_test_reaches_nothing_of_the_machine(machine, isolated_process):
+    assert not [name for name in os.environ if name.startswith("AI_TRANSCRIBE_SMOKE_")]
+    assert os.environ.get("HF_HOME") is None and os.environ.get("HF_HUB_CACHE") is None
+    assert not [path for leaf in PRIVATE_DIRECTORIES.values() for path in (isolated_process.root / leaf).iterdir()]
+    with pytest.raises(LocalError):
+        preflight("cpu", machine.model)
+    with pytest.raises(MissingCredentialError):
+        resolve_api_key("openrouter")
+
+
+def test_only_the_hardware_smoke_test_and_the_tests_of_the_marker_are_owned_runtime(request):
+    """Claims: nothing but those three tests runs with the machine's runtime in reach. The collected tests say
+    which carry the marker; the source says where it is written, so a test this run did not collect counts too."""
+    marked = {(item.path.name, item.originalname) for item in request.session.items
+              if item.get_closest_marker("owned_runtime")}
+    assert marked <= OWNED_RUNTIME_TESTS
+    written = {path.relative_to(support.TESTS).as_posix(): path.read_text("utf-8").count("owned_runtime")
+               for path in support.TESTS.rglob("*.py") if "owned_runtime" in path.read_text("utf-8")}
+    assert set(written) == {"test_isolation.py", "publication/test_local_worker.py", "support/isolation.py"}
+    assert written["publication/test_local_worker.py"] == 1

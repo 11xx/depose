@@ -102,8 +102,10 @@ The landing gate treats any skip as a failure.
 
 Every test runs with a private home, XDG roots and temporary directory, without
 credentials, and against an invented catalog (`tests/support/catalog.py`); only a
-test marked `production_catalog` reads the shipped one, and only one marked
-`owned_runtime` keeps the machine's real directories. Tests wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT`
+test marked `production_catalog` reads the shipped one. The opt-in hardware smoke
+test is marked `owned_runtime`: inside its private directories it is given links to
+the machine's owned runtimes and imported models, the hub cache location and its
+`AI_TRANSCRIBE_SMOKE_*` inputs, and nothing else of the machine. Tests wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT`
 seconds (default 120) for each child process they start, such as `ai-transcribe`,
 a helper script, FFmpeg or phonotope; a test that checks a child's own documented
 deadline waits that deadline instead. Owned local runtimes target Linux x86_64
