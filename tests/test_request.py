@@ -81,8 +81,8 @@ def test_an_unknown_key_is_refused_by_name_wherever_it_arrives(arrival, capsys, 
         configure('[setups.notes.routing]\nprefre = "cloud"\n')
         argv = [source, "--setup", "notes"]
     code, result = planned(capsys, argv, policy, stdin=stdin)
+    assert (code, result["status"], [problem["code"] for problem in result["problems"]]) == (2, "refused", ["unknown-key"])
     problem, = result["problems"]
-    assert code == 2 and result["status"] == "refused" and problem["code"] == "unknown-key"
     assert "prefre" in problem["field"] and problem["field"] in problem["message"]
 
 
@@ -143,7 +143,8 @@ def test_dictation_does_not_fall_back_after_a_cost_refusal_and_notes_does(policy
     routes = [entry["route"]["id"] for entry in plans["notes"].data["routes"]]
     assert routes and all(route.startswith("local:") for route in routes)
     assert {entry["activation"] for entry in plans["notes"].data["routes"]} == {"cloud-route-unavailable"}
-    assert all(resolve(setup=name)["routing.zdr"] for name in plans) and not resolve(setup="cli")["routing.zdr"]
+    assert {name: (resolve(setup=name)["routing.zdr"], resolve(setup=name)["routing.fallback"]) for name in setups.BUILT_IN} == {
+        "cli": (False, True), "evidence": (False, True), "notes": (True, True), "dictation": (True, False)}
 
 
 PROVENANCE = ("policy_sources", "routing_policy", "feature_sources", "region_policy_sources", "cloud_retry_frozen",
@@ -230,7 +231,6 @@ def test_setup_list_names_the_users_setups_and_show_prints_the_whole_request(cap
 CURRENT_SETTINGS = """
 [routing]
 prefer = "cloud"
-fallback = true
 [cloud]
 max_cost_usd = 0.05
 retry_max_attempts = 2

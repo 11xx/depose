@@ -446,9 +446,11 @@ def add_flags(parser: argparse.ArgumentParser, *, only=None):
         if field.kind == "boolean":
             parser.add_argument(field.flag, action=argparse.BooleanOptionalAction, **options)
             continue
+        options["metavar"] = field.flag[2:].upper().replace("-", "_")
         if field.kind == "list":
             options["action"] = "append"
         elif field.kind == "choice":
+            del options["metavar"]
             options["choices"] = field.choices
             if field.bare is not None:
                 options.update(nargs="?", const=field.bare, metavar="MODE")
