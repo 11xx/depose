@@ -208,7 +208,7 @@ def test_complete_legacy_override_inherits_every_omitted_setting(context):
     assert ProvideRequest.from_dict(frozen).to_dict()["cloud_retry"] == options
 
 
-@pytest.mark.landing_cases("502-<html>Proxy failure</html>")
+@pytest.mark.landing_cases("502-<html>Proxy failure</html>", '502-{"error":"unavailable"}')
 @pytest.mark.parametrize("body", [b"", b"<html>Proxy failure</html>", b'{}', b'{"error":"unavailable"}'])
 @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
 def test_unverified_gateway_body_does_not_retry(context, mocked_wait, body, status):

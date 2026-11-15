@@ -97,7 +97,7 @@ def test_generic_segmentation_bundle_options_do_not_claim_phonotope_identity(aud
     assert verify_bundle(writer.directory) == ()
 
 
-@pytest.mark.landing_cases("digest", "clock", "producer-version", "verify-failure")
+@pytest.mark.landing_cases("digest", "clock", "producer-version", "unknown-field", "verify-failure")
 @pytest.mark.parametrize("mode", ["digest", "clock", "signed-zero", "count", "producer-name", "producer-version", "unknown-field", "duplicate-field", "verify-failure",
                                   "missing-device", "device-mismatch", "missing-smoothing", "zero-smoothing", "conflict-duplicate",
                                   "conflict-missing-label", "conflict-kind", "conflict-extra", "success-no-track", "unknown-failure-code",

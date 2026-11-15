@@ -50,11 +50,6 @@ def test_control_floor_rejects_one_trusted_false_alarm_island(audio):
     assert metrics["control_core_passes"] is False
 
 
-def test_present_vocals_are_selected_even_with_low_native_scores(audio):
-    segmentation = selected(audio, [(100, {"speech": .1, "singing": .1}, Classification.SPEECH)])
-    assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)
-
-
 @pytest.mark.parametrize("score,skips", [(.199, True), (.20, False), (.9, False)])
 @pytest.mark.parametrize("label", ["speech", "singing"])
 def test_strict_threshold_and_music_never_vetoes_voice(audio, score, skips, label):

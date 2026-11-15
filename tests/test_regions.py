@@ -136,3 +136,8 @@ def test_gate_removes_artificial_two_second_cores_from_long_selected_spans(audio
     segmentation = selected(audio, [vocal(69), low(100)])
     plan = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR, max_input_seconds=60))
     assert [(c.core_start, c.core_end) for c in plan.plan.chunks] == [(0, 58), (58, 70), (99, 100)]
+
+
+def test_present_vocals_are_selected_even_with_low_native_scores(audio):
+    segmentation = selected(audio, [(100, {"speech": .1, "singing": .1}, Classification.SPEECH)])
+    assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)

@@ -331,7 +331,7 @@ def test_upload_subdivision_retains_parent_intervals_and_projection_lineage(cont
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.landing_cases("openai-example-timed-m4a")
+@pytest.mark.landing_cases("openai-example-timed-m4a", "openrouter-microsoft/mai-transcribe-2-ogg")
 @pytest.mark.parametrize("backend,model,extension", [("openai", "example-timed", "m4a"),
     ("openrouter", "microsoft/mai-transcribe-2", "ogg"),
     ("openrouter", "example/wave-only", "wav")])
