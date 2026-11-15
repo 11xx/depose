@@ -20,8 +20,8 @@ qualified request shape, so a request without diarization keeps chunk-only text
 (`unqualified-option-combination`). Selection follows the same shape: without
 diarization or an applied speaker request, a segment-timed job plans another
 route, a word-timed job uses MAI only with local alignment, and an explicit MAI
-route with `--timestamps segment` is an invalid request. `--diarize` (or
-`--speakers`) requires the speaker request; `--speakers prefer|optional` sends
+route with `--timestamps segment` is an invalid request. `--speakers`
+requires the speaker request; `--speakers prefer|optional` sends
 the same request. Labels
 containing both chunk and speaker IDs are exposed once the generation lookup
 confirms the qualified Azure supplier, and a response without labels keeps its
@@ -31,7 +31,7 @@ labels are absent from projected utterances, and the request records the hidden
 chunk-scoping rule.
 Alignment preserves the labels and their scope in supplying unit metadata.
 
-Defaults can be configured in `settings.toml`:
+These are [request](request.md) fields under `cloud`:
 
 ```toml
 [cloud]
@@ -40,13 +40,10 @@ regroup_max_gap_seconds = 2.0
 regroup_max_fragment_seconds = 0.8
 ```
 
-`ProvideRequest.cloud_text` accepts these same keys. Effective values are frozen
-with each submission and participate in everyday request reuse. Changing the
-assembly settings requires a separate job. `ai-transcribe settings --json`
-reports `cloud_text` independently of retry policy. A frozen submission without
-a `cloud_text` table disables automatic MAI diarization. Its executed request and
-cloud-request evidence carry `cloud_text_legacy: true`; its original submission
-and digest remain intact.
+`--mai-diarization` and `--no-mai-diarization` set the first; the two regrouping
+fields have no flag. A job runs under the values of the request it was
+submitted with, and they participate in transcript reuse: a call that changes
+one starts a separate job.
 
 ## Alternating fragments
 

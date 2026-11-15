@@ -36,7 +36,7 @@ reason; invalid segment timing retains chunk-only text. MAI uses chunk-local
 speakers for [text regrouping](docs/cloud-text.md) and exposes labels only when
 speakers are requested and the generation lookup confirms the qualified supplier; a
 response without labels keeps its text, and the speakers layer records the
-omission. `--diarize`, or its alias `--speakers`, requires them and
+omission. `--speakers` requires them and
 selects eligible diarization routes under the cost ceiling, in preset order;
 `--speakers prefer` moves speaker routes ahead within each kind and `--speakers
 optional` exposes labels wherever the selected route supplies them. Route reports
@@ -140,65 +140,151 @@ revisions in place of the placeholders, or import a model
 with its manifest. CPU runtimes are available through `--profile cpu`. See
 [local assets](docs/local-runtime.md) for installation and model contracts.
 
-## Configuration
+## The request
 
-`$XDG_CONFIG_HOME/ai-transcribe/settings.toml` supplies operator defaults;
-`XDG_CONFIG_HOME` defaults to `~/.config`. An absent file uses these values:
+Every call is one request: a value for every field of one table. The
+[request reference](docs/request.md) lists each field with its key, what it
+takes, its default and its flag, and is generated from the table the program
+reads. A key the table lacks is refused by name with exit status 2, wherever
+it is written.
+
+A request is resolved from layers, each laid over the one before: the table's
+defaults; the settings file's top level; the built-in setup the call names;
+`[setups.NAME]` in the settings file; and the call itself, which is a request
+document, then the flags, then `--set KEY=VALUE`. The resolved request holds
+every field and nothing about which layer set it. A bundle keeps it, and a job
+that is resumed runs the request it was submitted with, whatever the settings
+file says by then.
+
+`$XDG_CONFIG_HOME/ai-transcribe/settings.toml` holds the same tables of keys as
+a request document; `XDG_CONFIG_HOME` defaults to `~/.config`. Malformed TOML,
+an unknown key and a value its field does not take are refused with the file
+and the key.
 
 ```toml
 [routing]
-prefer = "local"
-fallback = true
+fallback = false
 [cloud]
-max_cost_usd = 0.20
-retry_max_attempts = 3
-retry_max_wait_seconds = 30.0
-retry_wait_cap_seconds = 10.0
-retry_base_seconds = 1.0
-retry_job_max_wait_seconds = 60.0
-retry_rate_limit_max_attempts = 8
-pacing_max_interval_seconds = 10.0
-pacing_wait_seconds_per_chunk = 10.0
-rate_limit_chunk_fallback = true
-[local]
-gpu_memory_margin_mb = 512
-```
-
-Explicit request fields and command flags override settings. Unknown keys,
-invalid values and malformed TOML refuse with the file and key. Cloud passes
-share one job ceiling. `ai-transcribe settings --json` prints each effective
-value and its source (`default`, `settings` or `request`); it accepts the same
-policy overrides as transcription. `provider list` also reports the policy.
-Submissions retain the effective values and sources, so pending jobs keep their
-policy even if the settings file changes. Request reuse includes routing
-policy and excludes retry settings.
-
-A `[features]` table defaults [feature requests](docs/usage-examples.md#feature-requests).
-`speakers`, `sound_events` and `word_confidence` take `off`, `optional` or `prefer`:
-
-```toml
+max_cost_usd = 0.05
+retry_max_attempts = 2
 [features]
 speakers = "prefer"
-word_confidence = "optional"
+
+[setups.lecture]
+hints.languages = ["en"]
+features.timestamps = "segment"
 ```
 
-`require` is refused, so no settings file makes every job refuse; `text_policy`
-and `seed` need a value and are set per request. A request mode wins over the
-table, and `off` (`--speakers off`, `--feature NAME@off`) withdraws a default.
-Submissions retain the resolved features with each one's source in
-`feature_sources`. Request reuse compares the resolved features, not their sources.
+A setup is request fields under a name. Four are built in:
 
-Region selection defaults to `observe` for every engine family. Without a
-registered provider, inherited modes resolve to `off`; ordinary transcription stays complete and regions are
-`not-requested`. `--regions off|observe|gate` overrides the mode. An explicit
-mode in settings or a request keeps missing regions visible as unavailable
-and partial evidence. After the consumer qualification passes its control-insertion,
+| Setup | For | Sets |
+|---|---|---|
+| `cli` | The bare command | nothing |
+| `evidence` | `provide`, for a program that reads evidence | nothing |
+| `notes` | The user's own speech, kept as notes | `routing.zdr = true` |
+| `dictation` | The user's own speech, typed where the cursor is | `routing.zdr = true`, `routing.fallback = false` |
+
+`[setups.NAME]` in the settings file is laid over the built-in setup of that
+name, or defines a setup of the operator's own, as `lecture` above.
+`ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME`
+prints the whole request one resolves to; `--json` prints it as a request
+document.
+
+`routing.cloud = false` (`--no-cloud`) leaves no route that sends audio off the
+machine, and `routing.zdr = true` (`--zdr`) leaves only cloud routes with zero
+data retention beside the local ones. The fields that retry and pace cloud
+requests have no flag: set them in the settings file, a request document or
+with `--set`, as in `--set cloud.retry_max_attempts=1`.
+
+## Run, plan and the result
+
+```bash
+ai-transcribe run /srv/media/recording.webm --json
+ai-transcribe run /srv/media/recording.webm --setup notes --set cloud.max_cost_usd=0.05
+ai-transcribe plan /srv/media/recording.webm --prefer cloud --json
+ai-transcribe run --request request.json
+ffmpeg -i /srv/media/recording.webm -f wav - | ai-transcribe run - --json
+```
+
+`run` transcribes its request and `plan` dispatches nothing: it reports the
+routes each pass would take in order, the ones it would not with the reason,
+and the estimated cost. Both take `--setup NAME`, `--request FILE|-`,
+`--set KEY=VALUE`, every flag of the table and `--json`. A source of `-` reads
+audio from standard input into a private temporary file that is removed when
+the call ends, and `--request -` reads the request document from standard
+input; one call cannot do both.
+
+Each call returns one result document, `ai-transcribe-result/1`. `--json`
+prints it; without `--json` the text goes to standard output and an account
+rendered from the same document to standard error.
+
+| Field | Holds |
+|---|---|
+| `operation` | `run` or `plan` |
+| `status` | `succeeded`, `planned`, `failed`, `refused`, `partial`, `unavailable` or `cancelled` |
+| `text` | The primary pass's transcript text |
+| `layers` | The evidence layers the bundle has: `text`, `timing`, `speakers` and the like |
+| `route`, `reported_model` | The route the primary pass ran on and the model the provider reported |
+| `cost` | `estimated_usd` from planning and `reported_usd` from the provider |
+| `timings` | Seconds per stage, and `total` |
+| `problems` | Each problem with its code, message and recovery |
+| `bundle` | `path`, `job_id`, `bundle_id` and `manifest_sha256` of the evidence written |
+| `request_sha256` | Digest of the resolved request |
+| `plan` | `sha256` of the plan and, per pass, its `routes` and `skipped` routes |
+
+```json
+{
+  "schema": "ai-transcribe-result/1",
+  "operation": "run",
+  "status": "succeeded",
+  "text": "An example sentence.",
+  "layers": ["text", "timing"],
+  "route": "openai:example-model",
+  "reported_model": "example-model-2026-01-01",
+  "cost": {"estimated_usd": 0.0031, "reported_usd": 0.003},
+  "timings": {"acquire": 0.4, "prepare": 0.9, "transcribe": 3.2, "publish": 0.1, "total": 4.7},
+  "problems": [],
+  "bundle": {"path": "/srv/transcripts/example/runs/0001", "job_id": "job_example",
+             "bundle_id": "bundle_example", "manifest_sha256": "0000…0000"},
+  "request_sha256": "2d71…4881",
+  "plan": {"sha256": "1111…1111", "passes": [{"selection": "preset:balanced", "duration_seconds": 12.5,
+           "routes": [{"route": "openai:example-model", "activation": "initial", "estimated_usd": 0.0031}],
+           "skipped": []}]}
+}
+```
+
+| Exit | Status |
+|---|---|
+| 0 | `succeeded`, `planned` |
+| 1 | `failed` |
+| 2 | `refused`: the input itself, with a named problem such as `invalid-request` or `unknown-key` |
+| 3 | `partial` |
+| 4 | `unavailable` |
+| 130 | `cancelled` |
+
+With `output.bundle_dir` set, `run` writes the evidence bundle exactly there.
+Without it, `run` writes a transcript directory under `output.dir` with the
+bundle and the readable exports, and reuses a finished job for the same
+request and source.
+
+The bare command, `ai-transcribe SOURCE`, is `run` over the `cli` setup that
+prints the transcript's path and the cost report; `ai-transcribe provide
+SOURCE --bundle-dir DIR` is `run` over the `evidence` setup that prints the
+job's envelope. Both take the same flags, `--setup`, `--request` and `--set`.
+
+## Routing
+
+`regions.mode` is `auto` for every engine family: it observes when the region
+provider is registered or regions are required, and classifies nothing
+otherwise, so ordinary transcription stays complete and regions are
+`not-requested`. `--regions off|observe|gate` sets the mode; `observe` or
+`gate` keeps missing regions visible as unavailable and partial evidence. After the consumer qualification passes its control-insertion,
 subtitle and ungated Whisper audits on the corpus, the operator enables Cohere
 with `mode = "gate"` and `requires_regions = true` under
 `[regions.cohere-transcribe]`. The [benchmark gate arms](war/README.md#region-policy-arms-and-audits)
 produce that qualification evidence.
-The [region policy reference](docs/evidence-provider.md#operator-settings-and-submissions)
-describes thresholds, provider registration and retained provenance.
+The [region policy reference](docs/evidence-provider.md#requests-jobs-and-bundles)
+describes thresholds and provider registration.
 Register a region executable with `ai-transcribe local register phonotope
 /opt/phonotope/bin/phonotope`. The shared `classify-regions` pass verifies the
 prepared audio identity and clock and retains the complete detector bundle.
@@ -224,7 +310,7 @@ restricts selection to that backend; an explicit model selects one route.
 Empty, poor and indeterminate results do not activate fallback. Safe exhausted
 OpenRouter 429s or OpenRouter edge statuses 520–524 can continue remaining chunks on another
 eligible cloud route, with route attribution per chunk;
-`--no-cloud-rate-limit-chunk-fallback` disables this.
+`cloud.rate_limit_chunk_fallback = false` disables this.
 Transient cloud failures receive bounded retries before another route is tried.
 Every dispatched transient failure retains its estimate against the cost ceiling;
 reserved-but-unconfirmed spend is reported separately from provider charges. [Cloud retry policy](docs/cloud-resilience.md) documents billing
@@ -233,7 +319,7 @@ treatment, wait limits, evidence and per-job overrides.
 CUDA execution checks the selected GPU's free memory before worker startup.
 The catalog's model/compute requirement plus `local.gpu_memory_margin_mb` must
 fit; insufficient memory produces `local-resources-unavailable`. Recovery can
-select `--compute-type int8_float16`, `--device cpu`, free GPU memory or cloud.
+select `--compute-type int8_float16`, `--profile cpu`, free GPU memory or cloud.
 The provider retains admission observations and applies the routing policy; a
 resource refusal never silently changes device or precision. An unavailable
 memory query is recorded as unmeasured and allows startup with load failures as

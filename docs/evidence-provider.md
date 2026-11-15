@@ -68,21 +68,19 @@ observations and do not change catalog identity.
 ## Provider listing
 
 ```python
-from ai_transcribe.provider import ProviderBounds, ProviderPolicy, ProviderQuery, provider_list
+from ai_transcribe.provider import ProviderBounds, ProviderPolicy, provider_list
+from ai_transcribe.setups import resolve
 
-page = provider_list(
-    ProviderQuery(duration_seconds=600),
-    ProviderPolicy(price_max_age_days=30),
-    bounds=ProviderBounds(limit=20),
-)
+policy = ProviderPolicy(resolve(call={"cloud.price_max_age_days": 30}))
+page = provider_list(policy, 600, bounds=ProviderBounds(limit=20))
 ```
 
 Listing returns an `ai-transcribe-provider/1` envelope. Its `data` contains route
 metadata, the catalog and observation scope digests, the effective page limit,
 omitted counts before and after the page, and a continuation cursor. Envelope
 counts state total, returned, omitted and eligible routes. The page also retains
-the effective policy with each configurable value and its source. Limits are 1..100;
-each cursor binds the query, effective policy, catalog and observed route state.
+the policy the request states. Limits are 1..100;
+each cursor binds the duration, the request, the catalog and observed route state.
 Asset, credential, price or policy changes refuse continuation with
 `scope-advanced`, naming `provider list` as recovery. Invalid cursors receive
 `invalid-request`. Restarting observes the current scope.
@@ -158,10 +156,10 @@ input support, data policy and price. Cloud is allowed by default; offline mode,
 `allow_cloud=False` or an unmet `require_zdr` restriction disallows it. Costs are
 estimated from media duration and the catalog's comparable per-minute rate,
 including rates labelled as observed estimates. The default ceiling is 0.20
-USD per job, with request fields taking precedence over
-`settings.toml` and built-in defaults. `ProviderPolicy` accepts `prefer`,
-`fallback`, `max_cost_usd` and `gpu_memory_margin_mb`; absent values use settings.
-`price_max_age_days` defaults to 90; `as_of` defaults to the
+USD per job. `ProviderPolicy` holds the resolved [request](request.md) and reads
+every such value from it: `routing.prefer`, `routing.fallback`,
+`cloud.max_cost_usd`, `local.gpu_memory_margin_mb` and the rest.
+`cloud.price_max_age_days` defaults to 90; `as_of` defaults to the
 local calendar date. Evidence older than that limit, future-dated evidence and
 unknown rates yield `cost-unverifiable` with a null estimate. A verifiable
 estimate above the ceiling yields `cost-ceiling-exceeded`. Local provider
@@ -185,7 +183,7 @@ verifies its model before engine import using the same persistent record,
 rehashing whenever stat facts differ. Inference evidence records runtime and
 model verification as `full-sha256` or `stat-matched-record`, with `hashed_at`,
 `hash_method` and `observed_at`. Planning skips local asset observation when
-the effective routing policy permits only cloud routes; provider listing
+the request permits only cloud routes; provider listing
 observes all routes.
 Borrowed verification also keys reuse on resolved blob identities and their
 complete stat facts, retaining the full hashing time separately from each
@@ -210,18 +208,18 @@ packaged locks and requirements. Listing and planning preserve the same refusal.
 ## Route plans
 
 ```python
-from ai_transcribe.provider import ProviderPolicy, ProviderQuery
-from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
+from ai_transcribe.provider import ProviderPolicy
+from ai_transcribe.resolution import RoutePlan, resolve_plan
+from ai_transcribe.setups import resolve
 
-envelope = resolve_plan(
-    PlanRequest(ProviderQuery(duration_seconds=600), preset="balanced"),
-    ProviderPolicy(price_max_age_days=30),
-)
+policy = ProviderPolicy(resolve(call={"routing.preset": "balanced", "cloud.price_max_age_days": 30}))
+envelope = resolve_plan(policy, 600)
 plan = RoutePlan.from_dict(envelope.data)
 ```
 
 `resolve_plan` returns an `ai-transcribe-provider/1` envelope with a deterministic
-`RoutePlan` in `data`. The plan retains the effective request and policy, catalog
+`RoutePlan` in `data` for one pass of the request over audio of the given
+duration. The plan retains the duration, the pass's `route` or `preset`, the policy, catalog
 snapshot digest, observation scope digest, ordered eligible routes, each route's
 activation and rationale, and every skipped route's selection and eligibility
 reasons. It performs the same local observations as listing and dispatches
@@ -230,27 +228,27 @@ nothing. Qualification remains `unqualified`; eligibility does not promote it.
 A preset request orders kinds by `prefer` (`local` or `cloud`). Local models use catalog model order
 and then CUDA/CPU profile order, followed by other retained local manifests in
 digest order. Cloud candidates use the preset's declared order, filtered by
-credentials, input, data policy and the per-job price ceiling. A request with
-neither selector uses `balanced`. An explicit request uses the full
+credentials, input, data policy and the per-job price ceiling.
+`routing.preset` is `balanced` unless the request sets it. `resolve_plan(policy,
+duration, route=...)` plans an explicit pass by the full
 route ID returned by listing, such as `local:faster-whisper:cuda:large-v3` or
 `openai:gpt-transcribe`, and includes only that route; it does not expand into
 a preset. Unknown selections produce `invalid-request`; an empty eligible plan
 produces `route-exhausted` with the deterministic operations that remain.
 
-`PlanRequest` also accepts `backend`, `sort`, and `use_case`. Backend selection
+Planning also reads `routing.backend`, `routing.sort` and `routing.for`. Backend selection
 restricts routes and disables cross-kind fallback; cloud speed ordering
-preserves kind preference. A `use_case` selects the catalog model it designates,
+preserves kind preference. A use case selects the catalog model it designates,
 the unique cloud candidate with its highest positive use-case leaning, and plans
 it as an explicit route: the plan holds that one route, retains it as
-`request.route` beside `use_case`, and drops the preset. An explicit route naming
+`route`, and has no preset. An explicit route naming
 another model, or a backend excluding the designated one, is `invalid-request`;
 an ineligible designated route is skipped with its reasons and nothing replaces
-it. `tech` is normalized to `technical` before request retention. The catalog
+it. `tech` plans as `technical`, and a job keeps `technical` as its `routing.for`. The catalog
 snapshot binds the leanings that designate each model and the aliases as well as
 preset membership, and a catalog with no unique top positive leaning for a use
 case fails validation. Explicit route selection keeps its single route.
-Optional `prefer` and `fallback` request fields
-override policy defaults. With fallback disabled, only the preferred kind is
+With `routing.fallback` false, only the preferred kind is
 planned; its typed refusal offers allowing fallback or using the other kind.
 Native timestamp requirements append the special timestamp route to the preset.
 Diarization filters the preset to speaker-capable candidates, then appends
@@ -261,9 +259,7 @@ candidate. Route reports expose `speaker_scope: "chunk-local"` for diarized infe
 Local routes incompatible with the requested
 capabilities are skipped, rather than receiving unsupported hints.
 
-`ProviderQuery.features` carries the requested features, canonicalized as on
-`ProvideRequest` and omitted when empty, so a query without features keeps its
-encoding and scope digest. A required feature adds a `features` eligibility check
+The request's `features` fields are the requested features. A required feature adds a `features` eligibility check
 whose failure reason is `feature-unsupported`, with the route's
 `unsupported_features`; like `input-unsupported`, it skips a route rather than
 refusing with it, and a preferred kind left without routes still offers allowing
@@ -274,11 +270,9 @@ reorder. An optional feature changes no order or eligibility, only the scope
 digest. Each planned route records every requested feature's `mode` and
 `decision`, `apply` or `unsupported`.
 
-`ProviderQuery.mai_diarization` is `false` when the request's text policy
-withholds MAI diarization, and omitted otherwise, so other queries keep their
-encoding and scope digest. A route's native segment and word timing is judged
+A route's native segment and word timing is judged
 for the provider options the request forwards on it, built as execution builds
-them: MAI asks for diarization when speakers apply on it or the text policy asks.
+them: MAI asks for diarization when speakers apply on it or `cloud.mai_diarization` is true.
 
 Speakers follow the diarization request contract: a route applies them when it
 declares diarization, outside word timing, and only while no `max_speakers` is
@@ -342,41 +336,33 @@ estimate; these types do not perform routing or authorize expenditure.
 ```python
 from ai_transcribe.jobs import JobStore
 from ai_transcribe.provider import submit, run, job_status, job_result, provide
-from ai_transcribe.surface import ProvideRequest
+from ai_transcribe.setups import resolve
 
 with JobStore("/path/to/job-store") as store:
-    request = ProvideRequest("/path/to/media.webm", "/path/to/bundle",
-                             info_json="/path/to/media.info.json", preset="balanced")
+    request = resolve(setup="evidence", call={
+        "source.location": "/path/to/media.webm", "source.info_json": "/path/to/media.info.json",
+        "output.bundle_dir": "/path/to/bundle", "routing.preset": "balanced"})
     submitted = submit(request, operation_key="example-operation", store=store)
     result = run(submitted.job_id, store=store)
     status = job_status(submitted.job_id, store=store)
     verified_result = job_result(submitted.job_id, store=store)
 ```
 
-Each operation returns `ai-transcribe-provider/1`. A request accepts `source`,
-`bundle_dir`, optional `info_json`, either `engine` and `model` together or
-`preset`, `max_cost_usd` (0.20), `price_max_age_days` (90), and `offline` (false).
-Requests also accept `backend` (`auto`, `local`, `openai`, `openrouter`),
-`also` (explicit catalog routes), `sort` (`preset` or `speed`), `use_case`,
-`timing` (`any`, `segment`, `word`), `languages`, `prompt`, `keywords`,
-`diarization`, `features`, `region_seconds` (60), `request_retention` (`digest` or `full`, default `digest`),
-`retain_pcm` (false), `retain_source` (keep policy, default from `[custody]`, otherwise false),
-`keep_source_in_hold` (false), `custody` (frozen hold settings), and
-`cookies_from_browser`. Presets filter candidates by the requested capabilities;
+Each operation returns `ai-transcribe-provider/1`. A job takes a resolved
+[request](request.md) with a `source.location` and an `output.bundle_dir`;
+the reference lists every field. `routing.model` names one model, `routing.also`
+names extra passes, and without a model the request's preset or use case
+chooses. Presets filter candidates by the requested capabilities;
 explicit models, a use case's designated model and extra routes refuse
-unsupported flags and required features with `invalid-request` before submission.
-`features` maps `speakers`, `sound_events`, `text_policy`, `seed` and
-`word_confidence` to a mode (`require`, `prefer` or `optional`; a bare feature
-requires it) and typed parameters: `speakers.max_speakers` (at least 1),
-`text_policy.value` (`verbatim` or `clean`, required) and `seed.value` (at least
-0, required). The retained form is sorted and expanded; a required `speakers` is
-`diarization: true`, keeping only its parameters, so `--speakers` and `--diarize`
-retain the same request. A mode beside `diarization`, unknown names or parameters,
-and a clean text policy with sound events are invalid. Mode `off` takes no
-parameters and withdraws a `[features]` settings default; it changes nothing else.
-An empty `features` is omitted. A `use_case` with a
-different `engine` and `model`, or a backend excluding its designated model, is
-also `invalid-request`; a `preset` beside it does not apply. Language, prompt and keyword values reach the engine request.
+unsupported hints and required features with `invalid-request` before submission.
+The `features` fields `speakers`, `sound_events` and `word_confidence` take a
+mode (`off`, `optional`, `prefer` or `require`); `text_policy` and `seed` take
+a value and have their mode in `text_policy_mode` and `seed_mode`; `max_speakers`
+(at least 1) bounds requested speakers. A clean text policy with sound events,
+`max_speakers` without speakers, and required speakers with word timestamps are
+refused. A `routing.for` with a
+`routing.model` naming another model, or a backend excluding its designated model, is
+also `invalid-request`; a preset beside it does not apply. Language, prompt and keyword values reach the engine request.
 The local worker accepts one language hint. Cohere without a hint plans a
 separate faster-whisper language-identification pass and consumes its per-window
 observations; unsupported languages retain typed window outcomes. OpenRouter accepts one language hint;
@@ -469,7 +455,7 @@ status definitions. Explicit asset-error codes take precedence; other preflight/
 actual messages with the existing codes. Observed device/compute type stays
 unknown when load never completes.
 
-Resource recovery offers `submit` with `request_changes` for CUDA
+Resource recovery offers `submit` with `request_changes`, a map of request keys to new values, for CUDA
 `int8_float16`, the CPU profile when the same verified model/runtime is
 available, or a preset with the effective cloud ceiling and price-age policy.
 Cloud recovery is offered only when the current policy permits cloud.
@@ -1159,7 +1145,7 @@ limits that cannot satisfy both the minimum core and the padded input cap.
 Subdivision changes neither the map nor selection; the minimum seconds and
 sample count are retained in the plan options.
 
-`RegionSegmenter(detected, policy, policy_sources)` derives a separate consumer
+`RegionSegmenter(detected, policy)` derives a separate consumer
 selection map while retaining the attributed detector map by reference.
 `off` and absent regions use fixed segmentation. `observe` keeps the same fixed
 cores, inputs and capped subdivisions and attaches labels. Gate selection
@@ -1482,46 +1468,40 @@ word timing, speakers and evidence attribution remain in the bundle and are
 listed as losses. Verification regenerates both the disagreement view and its
 complete descriptor from the verified sources.
 
-## Operator settings and submissions
+## Requests, jobs and bundles
 
-The [configuration file](../README.md#configuration) is read with stdlib TOML.
-`ProvideRequest` accepts optional `prefer`, `fallback`, `max_cost_usd` and
-`gpu_memory_margin_mb` overrides. Submission resolves them before storing the
-request and freezes their values and provenance in `policy_sources`. Running
-that job uses the retained snapshot. Routing settings participate in everyday
-request reuse and produce a different request fingerprint. Retry policy is
-frozen separately in `cloud_retry` and is excluded from reuse identity.
-[Cloud resilience](cloud-resilience.md) defines its chunk/job wait limits and
-per-job overrides.
+A job is submitted with a resolved [request](request.md): every field with its
+value, and nothing about where a value came from. The job store keeps it as
+`{"schema": "ai-transcribe-request/1", "request": {...}}` beside the bundle
+directory, and running the job reads that request and resolves nothing again,
+so a settings file edited after submission changes nothing about the job.
+A job stored without that schema is refused with `job-outdated`, which says to
+submit it again; the entry stays in the store.
 
-Submission resolves each feature as request mode, then `[features]` setting, then
-`off`. `features` retains the resolved modes, and `feature_sources` gives every
-feature's `mode` and `source` (`default`, `settings` or `request`). Settings
-accept only `off`, `optional` and `prefer`, for features that take no value, so a
-settings default never filters routes or refuses a job; `prefer` reorders as a
-request `prefer` does. A default that the request's own features exclude, such as
-sound events under a clean text policy, yields to the request and is recorded as
-`off` from `request`. A stored request without `feature_sources` runs with no
-settings defaults; its submission and digest stay as stored, and the executed
-request records request and default sources only. Everyday reuse compares the
-resolved features and excludes `feature_sources`, so a stored request without
-them keeps its reuse identity.
+A bundle written from a request holds one record of kind `request`. Its
+`options.schema` is `ai-transcribe-request/1` and its data is the request
+document. The `provider-outcome` record holds `plan_sha256`, the digest of the
+job's route plans without their observation scope, so the same request over the
+same catalog and assets has the same digest. A bundle with no `request` record
+was written before requests were recorded: it verifies, reads, converts and
+exports the same way, and its `route-plan` records state what was planned.
 
-`ai-transcribe settings --json` observes the effective defaults without reading
-credentials or local assets, including each `[features]` default's mode and
-source. `--prefer`, `--fallback` / `--no-fallback`, `--max-cost` and
-`--gpu-memory-margin-mb` show the same precedence used for a request.
+Transcript-directory reuse compares the request without its `output` and
+`custody` groups, `evidence.reference_pcm` and the fields that retry and pace
+cloud requests, together with the digest of the source. [Cloud
+resilience](cloud-resilience.md) defines the retry and pacing fields.
 
-Region policy is resolved per engine family and frozen in
-`region_policy_sources`, independently of routing preferences. Request fields
-`region_mode`, `requires_regions`, `region_provider` and `region_options`
-override the `[regions]` table, then its family tables (`cohere-transcribe`,
-`faster-whisper`, `cloud`) override common settings. Every option retains
-`default`, `settings` or `request` provenance. Route plans include the selected
-family's policy, so a fallback or an additional route has its own decision.
+Region fields apply per engine family. A field under `regions.cohere-transcribe`,
+`regions.faster-whisper` or `regions.cloud` applies to that family's routes;
+an unset one takes the common `regions` field. Route plans include the
+selected family's policy, so a fallback or an additional route has its own
+decision.
 
-Modes are `off`, `observe` and `gate`. Every family defaults to `observe`.
-Registration enables observation; exclusion requires an explicit gate policy.
+Modes are `auto`, `off`, `observe` and `gate`, and every family defaults to
+`auto`: it observes when the region provider is registered or regions are
+required, and classifies nothing otherwise. Then fixed segmentation applies,
+regions are `not-requested`, and the layer does not make transcription partial.
+Exclusion requires `gate`.
 The recommended Cohere configuration is an operator opt-in after consumer
 qualification passes the corpus control-insertion, subtitle-retention and
 ungated Whisper audits. The [benchmark gate arms](../war/README.md#region-policy-arms-and-audits)
@@ -1534,27 +1514,18 @@ mode = "gate"
 requires_regions = true
 ```
 
-Route planning uses those family defaults when the selected provider is
-registered. Without registration, an inherited mode resolves to `off` with
-source `default: no region provider registered`; fixed segmentation applies,
-regions are `not-requested`, and the layer does not make transcription partial.
-The request snapshot retains the configured mode and its source, while the
-route plan records this effective resolution. An explicit mode in a request,
-CLI flag, `[regions]` or a family settings table still requests regions:
+The request keeps `auto`, and the route plan records the mode it resolved to.
+`observe` or `gate` requests regions outright:
 an absent provider yields `unavailable` and partial evidence. A true
-`requires_regions` prevents automatic disabling and refuses the route without
+`requires_regions` refuses the route without
 a provider. Registration presence is observed without hashing or invoking the
 executable; registered providers retain their independent verification contract.
 
 The built-in options are `vocal_threshold = 0.20`, `min_skip_seconds = 30`,
 `bridge_seconds = 2`, `padding_seconds = 1` and `provider = "phonotope"`.
 Their qualification source is phonotope's `docs/qualification.md` at revision
-`23345f3`. Built-in threshold entries in `region_policy_sources` retain this
-source as `qualification` metadata; settings and request overrides retain
-their own provenance. Frozen qualification metadata must name a supported
-source revision and match that revision's qualified value for the option.
-Frozen policies preserve the source they were submitted
-with, including policies without qualification metadata.
+`23345f3`. A chunk plan made under exactly those thresholds names that source
+in its `region_policy_qualification` option; other thresholds name none.
 Gate uses `max(speech, singing)` and excludes only continuously low vocal
 scores in sufficiently long runs after short-gap bridging; music cannot
 cause exclusion. Uncertain, failed and unavailable classifications stay
@@ -1569,8 +1540,8 @@ lost runs of 0.59 s / 1.33 s, within the 0.5% / 2 s targets. These detector-labe
 measurements do not qualify ASR word retention or insertion reduction.
 `--regions`, `--requires-regions` / `--no-requires-regions`, `--region-provider`
 and `--region-vocal-threshold`, `--region-min-skip-seconds`,
-`--region-bridge-seconds`, `--region-padding-seconds` supply request overrides.
-`settings --json` reports all family policies without loading assets.
+`--region-bridge-seconds`, `--region-padding-seconds` set the common fields.
+`ai-transcribe setup show NAME` prints every family's fields without loading assets.
 
 ## Serial local ASR and alignment
 

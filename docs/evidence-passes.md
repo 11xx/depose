@@ -46,7 +46,7 @@ closure digests, sample clock, executable path/hash/version, verification
 observation and CPU execution options before adapter invocation. The
 `evidence-pass` binds the returned detector map and any retained provider files.
 One detection is shared by routes using that provider; each route applies its
-own frozen [region policy](evidence-provider.md#operator-settings-and-submissions).
+own [region policy](evidence-provider.md#requests-jobs-and-bundles).
 Language identification and recognition consume that route's selected windows.
 The transcription summary's `regions` group names the classification passes,
 their providers, statuses and retained pass-record references.
@@ -184,16 +184,15 @@ against a real executable when `PHONOTOPE_BIN` is set:
 PHONOTOPE_BIN=/opt/phonotope/bin/phonotope uv run pytest -q tests/publication/test_phonotope.py
 ```
 
-If a mode comes from built-in family defaults and no provider is registered,
-route planning resolves it to `off` with provenance
-`default: no region provider registered`. No region pass is requested; the
+With `regions.mode` `auto` and no provider registered,
+route planning resolves the mode to `off`. No region pass is requested; the
 regions layer is `not-requested` and transcription completeness is unaffected.
-The submitted request retains its configured intent; the route plan records
-the registration-dependent effective mode. A registered provider activates
-the family default. Registration errors and changed binaries retain that mode
+The request keeps `auto`; the route plan records
+the mode it resolved to. A registered provider resolves `auto` to
+`observe`. Registration errors and changed binaries retain that mode
 and their typed verification errors.
 
-A mode explicitly supplied in the request or operator settings requests the
+`observe` or `gate` requests the
 region pass even without registration: the layer is unavailable and fixed
 segmentation applies. With `requires_regions`, the route refuses before ASR with
 registration or explicit policy-change recovery. Detector failures also refuse

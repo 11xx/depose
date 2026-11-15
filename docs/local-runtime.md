@@ -236,14 +236,14 @@ allocations. The load-error mapping remains the startup backstop.
 
 Insufficient free memory refuses before starting the worker with
 `local-resources-unavailable`, naming the device, required and free memory.
-Recovery offers the lower-memory compute type, `--device cpu` (an alias for
-`--profile cpu`) when verified CPU assets exist, freeing GPU memory, or cloud.
+Recovery offers the lower-memory compute type, `--profile cpu`
+when verified CPU assets exist, freeing GPU memory, or cloud.
 For example:
 
 ```bash
 ai-transcribe /srv/media/recording.webm --model faster-whisper:large-v3 \
   --profile cuda --compute-type int8_float16
-ai-transcribe /srv/media/recording.webm --model faster-whisper:large-v3 --device cpu
+ai-transcribe /srv/media/recording.webm --model faster-whisper:large-v3 --profile cpu
 ```
 
 The provider never silently changes device or precision after a resource

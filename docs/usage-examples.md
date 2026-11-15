@@ -19,7 +19,7 @@ An import requires a pinned `model-manifest.json`. Fetching a model requires an
 explicit repository and immutable revision. [Local assets](local-runtime.md)
 explains those contracts, CUDA installation and
 [GPU memory admission](local-runtime.md#gpu-memory-admission). Insufficient free
-GPU memory refuses worker startup; `--device cpu` aliases `--profile cpu` for
+GPU memory refuses worker startup; `--profile cpu` selects the CPU profile of
 an explicit local model. Device and compute type changes require a request. Transcription runs offline with
 respect to model assets and never downloads missing weights.
 
@@ -43,10 +43,10 @@ discovered as a sidecar, must be regular files at their final path, not symlinks
 This binds content identity and retained provenance to the files opened for
 acquisition.
 
-`auto` follows [routing settings](../README.md#configuration), with local-first,
-fallback enabled and a $0.20 ceiling as built-in defaults. `--prefer local|cloud`
-and `--fallback` / `--no-fallback` override preference and cross-kind fallback
-per request.
+`auto` follows the [request](request.md)'s routing fields, with local-first,
+fallback enabled and a $0.20 ceiling as the table's defaults. `--prefer local|cloud`
+and `--fallback` / `--no-fallback` set preference and cross-kind fallback
+for one call.
 Local models use catalog order and CUDA before CPU; cloud routes use preset
 order. Local absence, verification failure, hardware preflight or worker
 startup/load resource failure can activate cloud. Cloud cost refusals,
@@ -61,7 +61,7 @@ fallback. A bare cloud model infers its backend; `--also` uses the same syntax.
 Full local route IDs such as `local:faster-whisper:cpu:large-v3` select a profile.
 Unknown cloud models are refused because their capabilities and prices are not
 verified. `--sort speed` reorders cloud candidates by catalog speed observations;
-`AI_TRANSCRIBE_SORT` supplies its default.
+`routing.sort` in the settings file sets it for every call.
 
 `--for technical|verbatim|readable|evidence|medical` selects the one catalog
 model its use case designates, the way `--model` selects one. Each use case
@@ -77,14 +77,14 @@ may only name the same model.
 Every candidate, a designated one included, still passes backend, credentials,
 capability, data-policy and price checks. A designated model that fails one is
 refused with its reason and never replaced by another route; flags it cannot
-honor, such as `--timestamps` or `--diarize`, are `invalid-request` before
+honor, such as `--timestamps` or `--speakers`, are `invalid-request` before
 acquisition. Use `--backend openrouter` or `--prefer cloud` to prefer a cloud
 route within a preset. Evidence selection uses the existing timing/confidence
 retention; it does not request unsupported speaker or event tracks.
 
 ## Cloud cost
 
-The built-in ceiling is $0.20 per job, with operator defaults in `settings.toml`, shared by all passes, uploads, padding and
+The ceiling, `cloud.max_cost_usd`, defaults to $0.20 per job, shared by all passes, uploads, padding and
 fallback attempts. Every cloud request rechecks price evidence and remaining
 budget. `--max-cost` changes the ceiling; `--price-max-age-days` defaults to 90.
 Missing, future-dated or stale prices produce `cost-unverifiable`; excessive
@@ -264,7 +264,7 @@ ai-transcribe /path/to/recording.webm --model whisper-1 --timestamps segment
 
 Presets filter candidates by capabilities. Explicit models and extra routes
 refuse unsupported `--prompt`, `--keyword`, `--language`, `--timestamps` or
-`--diarize` with `invalid-request` before acquisition. GPT Transcribe accepts
+`--speakers` with `invalid-request` before acquisition. GPT Transcribe accepts
 literal keywords and multiple language hints; OpenRouter accepts one language
 hint and has no verified prompt/keyword contract. The local worker accepts one
 language hint and has no prompt, keyword or diarization capability.
@@ -284,30 +284,30 @@ MAI requests chunk-local speaker IDs for [text regrouping](cloud-text.md);
 since native MAI timing is qualified only with diarization, MAI then returns
 chunk-only text: `--timestamps segment` plans another route and refuses an
 explicit MAI model, and `--timestamps word` uses MAI only with local alignment.
-A speaker request that applies on MAI still sends diarization. `--diarize`
+A speaker request that applies on MAI still sends diarization. `--speakers`
 exposes MAI labels with their chunk identity once the generation lookup confirms
 the qualified supplier, without qualifying native timing; required
 speakers that are missing or unconfirmed leave the transcript partial. Rich
-projections retain the timing actually accepted. `--diarize` plans the preset's
+projections retain the timing actually accepted. `--speakers` plans the preset's
 speaker-capable candidates, then other catalog routes that declare diarization,
 and applies the backend, credential, data-policy and verified cost-ceiling checks
 to each. MAI-Transcribe 2 supplies qualified cloud speaker labels through Azure.
 The request refuses when no candidate stays eligible. An explicit `--model` or
-`--for` plans only its own
-route, which must declare diarization. `--diarize` cannot be combined with word
-timing.
+`--for` plans its own route, which must declare diarization. Required speakers
+cannot be combined with word timing.
+
 
 ## Feature requests
 
 ```bash
 ai-transcribe /path/to/recording.webm --speakers prefer
 ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2 --speakers optional
-ai-transcribe /path/to/recording.webm --feature speakers@optional --feature seed=7@optional
+ai-transcribe /path/to/recording.webm --speakers optional --seed 7 --set features.seed_mode=optional
 ```
 
 Feature flags request `speakers`, `sound_events`, `text_policy`, `seed` and
 `word_confidence` in one of three modes. A bare flag requires the feature:
-`--speakers` is `--diarize`, and both retain the same request. `prefer` moves
+`--speakers` is `--speakers require`. `prefer` moves
 routes that apply the feature ahead within each kind, without crossing from local
 to cloud or past an explicit or `--for` model. `optional` applies the feature
 where the selected route supports it and changes no selection. A required feature
@@ -320,16 +320,18 @@ on Scribe v2, Scribe v2 Medical and local faster-whisper: each word whose timing
 its producer supplied keeps that producer's native confidence in a
 [word-observation sidecar](evidence-provider.md#word-observations); values are
 uncalibrated and never comparable across producers. `--max-speakers N` bounds a
-speaker request and needs `--speakers` or `--diarize`. `--sound-events [MODE]`,
-`--text-policy verbatim|clean[@MODE]` and `--seed N[@MODE]` complete the
-vocabulary. No route qualifies them or a speaker bound yet, so requiring one
-refuses, while preferring or allowing one changes nothing. `--feature NAME[=VALUE][@MODE]` and `--feature NAME.PARAM=VALUE`
-spell any of these, and conflicting settings are refused.
+speaker request and needs `--speakers`. `--sound-events [MODE]`,
+`--text-policy verbatim|clean` and `--seed N` complete the
+vocabulary; the last two are required unless `features.text_policy_mode` or
+`features.seed_mode` says `prefer` or `optional`. No route qualifies them or a
+speaker bound yet, so requiring one
+refuses, while preferring or allowing one changes nothing. Fields that
+contradict each other are refused.
 
-The `[features]` [settings table](../README.md#configuration) defaults
-`speakers`, `sound_events` and `word_confidence` to `optional` or `prefer`. A flag
-on the command line wins over the table, and `off` withdraws its default for one
-job: `--speakers off` or `--feature word_confidence@off`.
+A `[features]` table in the [settings file](../README.md#the-request) sets any of
+these for every call. A flag
+on the command line is laid over the table, and `off` withdraws it for one
+job: `--speakers off` or `--word-confidence off`.
 
 The fixed segmenter selects the full recording in 60-second regions, marking
 them `unclassified` because it makes no speech claim. `--chunk-seconds` sets
@@ -409,8 +411,8 @@ clock bind every pass. Media is disposable by default. `--keep-source` keeps
 the acquired source in an available configured hold, with bundle retention as
 fallback, and preserves derived prepared Opus. `--keep-source-in-hold` requires
 an available hold before acquisition. `--keep-temp-media` retains reference PCM
-independently. `[custody].retain_source = true` sets the operator keep default;
-`--no-keep-source` overrides it. Jobs freeze the selected retention value.
+independently. `[custody].retain_source = true` in the settings file keeps the source on every call;
+`--no-keep-source` unsets it for one. A job runs under the keep fields of its request.
 Changes to keep choices reuse an existing transcript and perform only explicit
 custody work; they do not submit another inference request.
 `custody deposit BUNDLE` publishes thin evidence registered against the job,

@@ -28,28 +28,16 @@ Ordinary attempts must be an integer from 1 to 10; rate-limit attempts accept
 a qualifying 429 extends that limit; a subsequent 5xx or setup failure uses
 the ordinary limit. Wait values must be finite numbers
 from zero to sixty seconds for chunk waits and from zero to 3,600 seconds for
-the job wait limit. A job's `cloud_retry` object overrides these keys;
-unspecified keys use settings or built-in defaults, including when the override
-supplies every legacy retry key. Submission retains every resolved value with
-`cloud_retry_frozen: true`. Stored-submission readers explicitly freeze older
-requests before filling absent keys with built-in defaults; current operator
-settings cannot alter a frozen job. API overrides without the frozen marker
-inherit each omitted setting. API overrides and CLI flags share this merge: supplying all
-per-chunk keys still inherits the configured job wait limit unless explicitly
-overridden. Retry policy is excluded from transcript reuse identity:
-changing these settings or flags reuses an existing job. Its original policy
-stays frozen. Stored signatures that included retry settings are checked against
-the original submission before reuse; source/content changes still miss reuse.
-If that signature check names a job absent from the store, a fresh job is
-submitted and existing output bundles are retained.
-CLI overrides use `--cloud-retry-max-attempts`,
-`--cloud-retry-max-wait-seconds`, `--cloud-retry-wait-cap-seconds`, and
-`--cloud-retry-base-seconds`, and `--cloud-retry-job-max-wait-seconds`. One
-attempt disables retries, including the larger rate-limit budget.
-`--cloud-retry-rate-limit-max-attempts` and
-`--cloud-pacing-max-interval-seconds` override their settings.
-`--cloud-pacing-wait-seconds-per-chunk` sets the pacing allowance per planned
-transport chunk (zero to sixty seconds).
+the job wait limit. These are [request](request.md) fields under `cloud`,
+without flags: the settings file, a setup, a request document or
+`--set cloud.retry_max_attempts=1` sets them. One attempt disables retries,
+including the larger rate-limit budget. `cloud.pacing_wait_seconds_per_chunk`
+is the pacing allowance per planned transport chunk (zero to sixty seconds).
+A job runs under the values of the request it was submitted with. These fields
+are excluded from transcript reuse identity: a call that differs only in them
+reuses a finished job, while a changed source misses reuse. If the transcript
+directory names a job absent from the store, a fresh job is submitted and
+existing output bundles are retained.
 
 HTTP 429, 500, 502, 503, 504 and Cloudflare edge statuses 520–524 are transient.
 A complete OpenRouter error response without transcript output or reported charges is eligible under a
@@ -251,7 +239,7 @@ ID, at most 64 lookup dispatches, and a short scheduling allowance independent
 of job size. `[cloud].generation_lookup_max_seconds` defaults to twenty
 seconds and accepts finite values from zero to twenty. Zero disables in-job
 metadata requests; billing evidence and unconfirmed reservations are still
-recorded. This setting is frozen with the job's cloud policy and is excluded
+recorded. The field is part of the job's request and is excluded
 from transcript reuse identity. Native cloud segment and word timing is
 accepted only for chunks whose lookup confirmed the served identity, so a job
 requesting segment or word timestamps scales its in-job phase with its `U`
@@ -374,9 +362,7 @@ cores on the next eligible cloud route in the resolved order. The default
 `rate_limit_chunk_fallback = true` favours completion for automatic cloud
 routing: completed chunks are retained, never resent, and the continuation's
 remaining padded estimate must fit alongside every retained reservation.
-`--no-cloud-rate-limit-chunk-fallback` disables continuation;
-`--cloud-rate-limit-chunk-fallback` enables it for a job. The setting is boolean
-and frozen with the job's retry policy. An explicit model has no alternate
+`cloud.rate_limit_chunk_fallback = false` disables continuation for a job. An explicit model has no alternate
 route. The continuation uses only cloud candidates with the same resolved
 region policy, preserving the pass's selected audio; it never crosses to local.
 

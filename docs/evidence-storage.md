@@ -83,16 +83,17 @@ language passes and request-payload regeneration use a common source resolver.
 The acquisition record binds SHA-256, size, container, streams, local path or
 URL, extractor format, info JSON digest and `custody_subject`. Preparation binds
 prepared-media bytes, reference PCM bytes, sample count, sample rate and clock.
-`--keep-source` (Python `retain_source=True`, or `[custody].retain_source = true`)
+`--keep-source` (`custody.retain_source = true`)
 keeps the acquired source in the configured mediahold archive when available.
 Without an available hold it retains the acquired source and prepared Opus in
 bundle closure. With a hold, derived prepared Opus remains in the bundle to
 preserve byte reproduction across toolchain changes; native audio-only Opus
 is resolved directly from custody.
-`--keep-source-in-hold` (Python `keep_source_in_hold=True`) keeps the acquired
-source only in the hold and refuses before acquisition when it is unavailable.
-It does not retain prepared Opus. `--no-keep-source` overrides the configured
-keep default. Without a keep request, the source is cited.
+`--keep-source-in-hold` (`custody.hold_only = true`) keeps the acquired
+source only in the hold and refuses before acquisition when it is unavailable;
+it decides when both fields are true.
+It does not retain prepared Opus. `--no-keep-source` unsets a keep the settings
+file or a setup asks for. Without a keep request, the source is cited.
 `--keep-temp-media` independently retains reference PCM; it does not request
 source custody. The job request freezes the keep policy and hold configuration.
 
@@ -125,10 +126,10 @@ ai-transcribe enrich JOB_ID --align --language en --source-path /srv/media/recor
 ```
 
 Python `reconstruct_request` and `reconstruct_snapshot` accept `source_path` and
-an optional `custody` configuration dictionary; otherwise they use operator
-settings. Both retained historical bundles and cited bundles use these readers.
+an optional `custody` configuration dictionary; otherwise they use the `custody`
+fields the settings file resolves to. Both retained historical bundles and cited bundles use these readers.
 
-Optional settings in `$XDG_CONFIG_HOME/ai-transcribe/settings.toml`:
+The `custody` [request](request.md) fields, as the settings file holds them:
 
 ```toml
 [custody]
