@@ -630,6 +630,12 @@ adaptation's sample trim and codec parameters with `-bitexact -flags:a +bitexact
 Check the resulting bytes against `audio_sha256` and `bytes`; encoder versions
 must match for byte identity. Historical bundles may also inventory upload audio. The production transport
 resolves each backend's key once and holds it in memory; it appears only in the authorization header.
+A response body that could carry a credential is never retained: the body of every HTTP 401 or 403, where
+providers repeat part of the key, and any response whose body or retained headers contain the key that was
+sent. Such an attempt records `response: null`, `response_withheld: "credential"`, the status and the
+byte count, and the manifest gains a `files/response-withheld-<attempt>.bin` gap carrying a
+`credential-unavailable` problem. A body is retained whole or not at all; a withheld success fails its attempt.
+The generation lookup applies the same rule to its own responses.
 `run(..., http_transport=callable)` injects a transport without resolving keys.
 The transport receives `HTTPRequest` and returns `HTTPResponse`.
 

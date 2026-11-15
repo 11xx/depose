@@ -22,6 +22,19 @@ ENTRY = "example/openai-key"
 ITEM = "service_ai-transcribe_provider_{backend}"
 
 
+def content(path: Path) -> bytes:
+    """A file's bytes as stored, followed by its logical bytes when it is a compressed evidence file."""
+    from ai_transcribe._archive import PREFIX, read_bytes
+    stored = path.read_bytes()
+    return stored + read_bytes(path) if stored.startswith(PREFIX) else stored
+
+
+def holding(root: Path, value: str) -> list[str]:
+    """Every regular file under the root that contains the value, stored or logical."""
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*")
+                  if path.is_file() and not path.is_symlink() and value.encode() in content(path))
+
+
 class Stores:
     """Fake `pass`, `secret-tool` and `gdbus` on a private PATH, backed by files; every call is logged."""
 
@@ -74,8 +87,7 @@ else echo "(@ao [], @ao [])"; fi
 
     def holding(self, value=SENTINEL):
         """Every file under the test's root that contains the value."""
-        return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*")
-                      if path.is_file() and value.encode() in path.read_bytes())
+        return holding(self.root, value)
 
     def called(self):
         return self.calls.read_text() if self.calls.exists() else ""
@@ -240,8 +252,7 @@ def test_a_key_used_for_a_whole_transcription_reaches_no_file_output_or_child(st
     assert list((tmp_path / "output").rglob("transcript.md"))
     captured = capfd.readouterr()
     assert SENTINEL not in captured.out + captured.err
-    leaked = [str(path) for path in tmp_path.rglob("*") if path.is_file() and SENTINEL.encode() in path.read_bytes()]
-    assert leaked == []
+    assert holding(tmp_path, SENTINEL) == []
     assert SENTINEL not in os.environ.values()
     assert SENTINEL not in subprocess.run(["env"], capture_output=True, text=True, check=True).stdout
     from ai_transcribe.local.runtime import isolated_environment
@@ -520,3 +531,65 @@ def test_removed_key_inputs_are_ignored_or_refused(stores, monkeypatch, tmp_path
         assert cli.main([flag]) == 2
     assert cli.main(["reconcile", str(tmp_path), "--authinfo", "example"]) == 2
     assert SENTINEL not in "".join(capsys.readouterr())
+
+
+# --- a provider's response ------------------------------------------------------------------
+
+MASKED = SENTINEL[:6] + "..." + SENTINEL[-4:]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
+@pytest.mark.parametrize("answer", [
+    lambda: httpx.Response(401, json={"error": {"message": f"Incorrect API key provided: {SENTINEL}"}}),
+    lambda: httpx.Response(401, json={"error": {"message": f"Incorrect API key provided: {MASKED}"}}),
+    lambda: httpx.Response(403, json={"error": {"message": f"Key {MASKED} may not use this model"}}),
+    lambda: httpx.Response(200, json={"text": f"An example {SENTINEL}", "usage": {"cost": 0.001}}),
+    lambda: httpx.Response(500, headers={"x-request-id": SENTINEL}, json={"error": {"message": "example"}}),
+], ids=["401-key", "401-masked", "403-masked", "200-key", "header-key"])
+def test_a_response_that_could_carry_the_key_is_never_retained(stores, tmp_path, monkeypatch, capfd, answer):
+    # Claim: no provider response puts a key, or a part of one, in evidence. Rejects retaining the body of an
+    # authentication failure, where providers repeat a masked key, and any response that contains the key sent.
+    from ai_transcribe.cloud import HTTPTransport
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", SENTINEL)
+    sent = []
+
+    def provider(request):
+        sent.append(request.headers["authorization"])
+        response = answer()
+        return httpx.Response(response.status_code, headers=dict(response.headers),
+                              stream=httpx.ByteStream(response.content))
+    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport",
+                        lambda: HTTPTransport(transport=httpx.MockTransport(provider)))
+    assert cli.main([str(tone(tmp_path / "tone.wav")), "--model", "openrouter:microsoft/mai-transcribe-2",
+                     "--cloud-retry-max-attempts", "1", "--output-dir", str(tmp_path / "output")]) != 0
+    assert sent and set(sent) == {f"Bearer {SENTINEL}"}
+    assert stores.holding() == [] and stores.holding(MASKED) == []
+    captured = capfd.readouterr()
+    assert SENTINEL not in captured.out + captured.err and MASKED not in captured.out + captured.err
+    manifests = list((tmp_path / "output").rglob("manifest.json"))
+    assert manifests and all(b"withheld because it could carry a credential" in content(path) for path in manifests)
+
+
+def test_a_generation_lookup_never_retains_an_authentication_failure(tmp_path):
+    # Rejects the same leak through the cost lookup, which retains its own responses.
+    from ai_transcribe.cloud import HTTPResponse, withhold
+    kept = withhold(HTTPResponse(200, b'{"data": {}}', headers={"x-request-id": "example"}), SENTINEL)
+    assert kept.body == b'{"data": {}}' and kept.withheld_bytes is None
+    for response in (HTTPResponse(401, MASKED.encode()), HTTPResponse(403, b"{}"),
+                     HTTPResponse(200, b"example " + SENTINEL.encode()),
+                     HTTPResponse(429, b"{}", headers={"retry-after": SENTINEL})):
+        safe = withhold(response, SENTINEL)
+        assert safe.body == b"" and safe.withheld_bytes == len(response.body) and safe.status == response.status
+        assert SENTINEL not in repr(safe) and MASKED not in repr(safe)
+    from ai_transcribe.cloud_generation import GenerationLookup
+    from ai_transcribe.domain import Producer
+    from ai_transcribe.evidence import EvidenceWriter
+    from ai_transcribe.domain import IdKind, OpaqueId
+
+    class Lookup:
+        def generation(self, generation_id, *, timeout):
+            return HTTPResponse(401, f'{{"error": "{MASKED}"}}'.encode())
+    with EvidenceWriter(tmp_path / "bundle", job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
+        entry = GenerationLookup(writer, Lookup(), sleep=lambda seconds: None).get("gen-example")[0]
+        assert entry["state"] == "unavailable"
+    assert holding(tmp_path, MASKED) == []

@@ -70,6 +70,32 @@ class HTTPResponse:
     truncated: bool = False
     interrupted: bool = False
     headers: dict[str, str] = field(default_factory=dict)
+    # The length of a body that was not kept because it could carry a credential.
+    withheld_bytes: int | None = None
+
+
+CREDENTIAL_STATUSES = (401, 403)
+WITHHELD = "HTTP response body was withheld because it could carry a credential"
+
+
+def withhold(response: HTTPResponse, key: str | None = None) -> HTTPResponse:
+    """The response as it may be retained: whole, or without its body.
+
+    The body of an authentication or authorization failure is never kept, since providers repeat
+    part of the key there, and neither is a response that contains the key it was sent with.
+    """
+    if response.withheld_bytes is not None:
+        return response
+    in_headers = key is not None and any(key in value for value in response.headers.values())
+    if response.status in CREDENTIAL_STATUSES or in_headers or key is not None and key.encode() in response.body:
+        return replace(response, body=b"", headers={} if in_headers else response.headers,
+                       withheld_bytes=len(response.body))
+    return response
+
+
+def withheld_problem(response: HTTPResponse, **arguments) -> Problem:
+    return Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, WITHHELD,
+                        arguments={**arguments, "http_status": response.status, "bytes": response.withheld_bytes})
 
 
 class TransportUnavailable(Exception):
@@ -120,10 +146,12 @@ class HTTPTransport:
                         remaining = RESPONSE_MAX_BYTES - len(body)
                         body.extend(block[:remaining])
                         if len(block) > remaining:
-                            return HTTPResponse(response.status_code, bytes(body), truncated=True, headers=headers)
+                            return withhold(HTTPResponse(response.status_code, bytes(body), truncated=True,
+                                                         headers=headers), secret)
                 except httpx.TransportError:
-                    return HTTPResponse(response.status_code, bytes(body), interrupted=True, headers=headers)
-                return HTTPResponse(response.status_code, bytes(body), headers=headers)
+                    return withhold(HTTPResponse(response.status_code, bytes(body), interrupted=True, headers=headers),
+                                    secret)
+                return withhold(HTTPResponse(response.status_code, bytes(body), headers=headers), secret)
 
     def generation(self, generation_id, *, timeout):
         from .cloud_generation import MAX_BYTES
@@ -138,9 +166,10 @@ class HTTPTransport:
                     remaining = MAX_BYTES - len(body)
                     body.extend(block[:remaining])
                     if len(block) > remaining or time.monotonic() >= deadline:
-                        return HTTPResponse(response.status_code, bytes(body), truncated=True,
-                                            headers=_response_headers(response.headers))
-                return HTTPResponse(response.status_code, bytes(body), headers=_response_headers(response.headers))
+                        return withhold(HTTPResponse(response.status_code, bytes(body), truncated=True,
+                                                     headers=_response_headers(response.headers)), secret)
+                return withhold(HTTPResponse(response.status_code, bytes(body),
+                                             headers=_response_headers(response.headers)), secret)
 
 
 def _candidate(route):
@@ -324,7 +353,7 @@ class CloudEngine:
                 request_data.update(dispatch_data)
             context.budget.commit(request_data["estimated_cost_usd"])
             try:
-                response = self.transport(request)
+                response = withhold(self.transport(request))
             except (TransportUnavailable, httpx.ConnectError, httpx.ConnectTimeout):
                 context.budget.refund(request_data["estimated_cost_usd"])
                 raise
@@ -446,11 +475,21 @@ class CloudEngine:
                     raise
                 truncated = response.truncated or len(response.body) > RESPONSE_MAX_BYTES
                 body = response.body[:RESPONSE_MAX_BYTES]
-                response_ref = published(context.writer.add_bytes(body, extension="bin", role="http-response-body"), "http-response")
-                refs.append(response_ref)
-                request_data.update(http_status=response.status, response=response_ref.to_dict(),
-                                    response_bytes=len(body), response_truncated=truncated,
-                                    response_interrupted=response.interrupted)
+                withheld = response.withheld_bytes is not None
+                if withheld:
+                    request_data.update(http_status=response.status, response=None, response_withheld="credential",
+                                        response_bytes=response.withheld_bytes, response_truncated=truncated,
+                                        response_interrupted=response.interrupted)
+                    context.writer.manifest = replace(context.writer.manifest, gaps=(*context.writer.manifest.gaps,
+                        Gap(f"files/response-withheld-{attempt.id}.bin",
+                            withheld_problem(response, attempt_id=str(attempt.id), route=route.id))))
+                else:
+                    response_ref = published(context.writer.add_bytes(body, extension="bin", role="http-response-body"), "http-response")
+                    refs.append(response_ref)
+                    request_data.update(http_status=response.status, response=response_ref.to_dict(),
+                                        response_bytes=len(body), response_truncated=truncated,
+                                        response_interrupted=response.interrupted)
+                kept = (response_ref,) if response_ref else ()
                 if truncated or response.interrupted:
                     gap = f"files/response-tail-{attempt.id}.bin"
                     context.writer.manifest = replace(context.writer.manifest, gaps=(*context.writer.manifest.gaps,
@@ -459,7 +498,7 @@ class CloudEngine:
                 if response.interrupted:
                     request_data["billing"] = "indeterminate"
                     raise httpx.ReadError("HTTP response interrupted")
-                if not truncated:
+                if not truncated and not withheld:
                     try:
                         raw = json_object(body, "response")
                     except ProviderFailure:
@@ -485,9 +524,12 @@ class CloudEngine:
                         code = ErrorCode.CREDENTIAL_UNAVAILABLE if response.status in (401, 403) else ErrorCode.CLOUD_UNAVAILABLE
                         unavailable = replace(problem, code=code)
                     return AttemptOutcome(Status(Processing.UNAVAILABLE if unavailable else Processing.FAILED),
-                                          (response_ref,), (unavailable or problem,))
+                                          kept, (unavailable or problem,))
+                if withheld:
+                    return AttemptOutcome(Status(Processing.FAILED), (),
+                                          (withheld_problem(response, attempt_id=str(attempt.id), route=route.id),))
                 if truncated:
-                    return AttemptOutcome(Status(Processing.FAILED), (response_ref,),
+                    return AttemptOutcome(Status(Processing.FAILED), kept,
                         (Problem.make(ErrorCode.INVALID_REQUEST, "Cloud response exceeds retained byte limit",
                                       arguments={"route": route.id, "operation": "job status"}),))
                 try:

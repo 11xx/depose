@@ -100,6 +100,7 @@ class GenerationLookup:
     def get(self, generation_id, *, await_missing=False):
         """Look up one ID; `await_missing` keeps retrying a 404 past three attempts until the allowance ends."""
         global _next_query
+        from .cloud import withhold
         if generation_id in self.cache:
             return self.cache[generation_id]
         attempts, refs, metadata = [], [], None
@@ -138,19 +139,28 @@ class GenerationLookup:
                         self.queries += 1
                         started = self.clock()
                         entry.update(started_at_utc=_utc(), wait_seconds=wait)
-                        response = fetch(generation_id, timeout=min(2.0, remaining))
+                        response = withhold(fetch(generation_id, timeout=min(2.0, remaining)))
                         entry.update(http_status=response.status, observed_at_utc=_utc(),
                                      elapsed_seconds=max(0.0, self.clock() - started))
                         body = response.body[:MAX_BYTES]
-                        ref = published(self.writer.add_bytes(body, extension="bin",
-                                        role="generation-response-body"), "generation-response")
-                        refs.append(ref)
-                        entry.update(response=ref.to_dict(), response_headers={
+                        withheld = response.withheld_bytes is not None
+                        if withheld:
+                            entry.update(response=None, response_withheld="credential",
+                                         response_bytes=response.withheld_bytes)
+                        else:
+                            ref = published(self.writer.add_bytes(body, extension="bin",
+                                            role="generation-response-body"), "generation-response")
+                            refs.append(ref)
+                            entry.update(response=ref.to_dict())
+                        entry.update(response_headers={
                             k.lower(): v for k, v in response.headers.items()
                             if k.lower() in {"retry-after", "x-request-id"}},
                             response_truncated=response.truncated or len(response.body) > MAX_BYTES,
                             response_interrupted=response.interrupted)
                         attempts.append(entry)
+                        if withheld and 200 <= response.status < 300:
+                            state = "invalid-generation-response"
+                            break
                         if 200 <= response.status < 300 and not entry["response_truncated"] and not response.interrupted:
                             try:
                                 data = json_object(body, "generation").get("data")
