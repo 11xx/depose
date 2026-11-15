@@ -1,0 +1,64 @@
+# The integration gates total 15 seconds. Each budget is that gate's worst of
+# six rounds with what room the total leaves; a check that costs more than its
+# share is not added to the landing path, it goes to `suite`.
+[budget]
+total = "15s"
+
+[gates.lint]
+budget = "500ms"
+command = "uv run --no-sync ruff check -q src tests war"
+paths = [
+    ".arc/",
+    "src/",
+    "tests/",
+    "war/*.py",
+    "pyproject.toml",
+    "uv.lock",
+]
+timeout = "2m"
+
+# The landing path: every test outside tests/publication. Twelve workers on
+# eight cores: more of them add start-up and contention without finishing
+# sooner. A skipped test fails the gate, since nothing may pass with coverage
+# owed.
+[gates.test]
+budget = "14500ms"
+command = "uv run --no-sync pytest -q -n 12 -p no:cacheprovider --skips-fail tests --ignore=tests/publication"
+paths = [
+    ".arc/",
+    "src/",
+    "tests/*.py",
+    "tests/support/",
+    "tests/fixtures/",
+    "pyproject.toml",
+    "uv.lock",
+]
+timeout = "2m"
+
+# Everything that left the landing path: the war/ benchmark tooling, assertions
+# about named catalog rows, and breadth over single surfaces. Publication runs
+# it; an integration does not, and it stands outside the total.
+[gates.suite]
+command = "uv run --no-sync pytest -q -n 16 -p no:cacheprovider tests/publication"
+events = ["publication"]
+paths = [
+    ".arc/",
+    "src/",
+    "tests/",
+    "war/",
+    "pyproject.toml",
+    "uv.lock",
+]
+timeout = "10m"
+
+# Read by people only. A path no gate names affects every gate.
+[selection]
+base_passes = true
+inert = [
+    "README.md",
+    "Makefile",
+    ".gitignore",
+    "docs/",
+    "war/README.md",
+    "war/LLM-COMPARE.md",
+]

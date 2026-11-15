@@ -1,0 +1,8 @@
+# The environment is synchronized before a gate runs, as preparation: timed on
+# its own and outside the gates' budgets, which judge the checks and not how
+# many packages a change made uv install.
+[prepare]
+# Preparation runs in storage arc manages, outside the checkout, so the
+# command names the checkout whose environment it builds.
+command = "uv sync --locked --project \"$ARC_WORKTREE_PATH\""
+timeout = "5m"

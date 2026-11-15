@@ -83,8 +83,16 @@ ai-transcribe --help
 ```
 
 `make install` uses uv, pipx or pip; `INSTALLER=uv|pipx|pip` selects one explicitly.
-For checkout development, use `uv sync` and `uv run ai-transcribe`; `uv run pytest`
-runs the offline test suite. Tests wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT`
+For checkout development, use `uv sync` and `uv run ai-transcribe`.
+
+The checks a change must pass, with their commands and time budgets, are declared in
+`.arc/gates.toml`: a lint gate, the landing tests directly under `tests/`, and the
+`suite` gate over `tests/publication/`, which runs before publication and holds the
+benchmark tooling tests, assertions about named catalog rows and breadth over single
+surfaces. `uv run pytest` runs both test directories. Every test runs offline with a
+private home, XDG roots and temporary directory, and against an invented catalog
+(`tests/support/catalog.py`); only a test marked `production_catalog` reads the shipped
+one. Tests wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT`
 seconds (default 120) for each child process they start, such as `ai-transcribe`,
 a helper script, FFmpeg or phonotope; a test that checks a child's own documented
 deadline waits that deadline instead. Owned local runtimes target Linux x86_64
