@@ -100,7 +100,7 @@ class GenerationLookup:
     def get(self, generation_id, *, await_missing=False):
         """Look up one ID; `await_missing` keeps retrying a 404 past three attempts until the allowance ends."""
         global _next_query
-        from .cloud import withhold
+        from .cloud import withheld
         if generation_id in self.cache:
             return self.cache[generation_id]
         attempts, refs, metadata = [], [], None
@@ -139,14 +139,13 @@ class GenerationLookup:
                         self.queries += 1
                         started = self.clock()
                         entry.update(started_at_utc=_utc(), wait_seconds=wait)
-                        response = withhold(fetch(generation_id, timeout=min(2.0, remaining)))
+                        response = fetch(generation_id, timeout=min(2.0, remaining))
                         entry.update(http_status=response.status, observed_at_utc=_utc(),
                                      elapsed_seconds=max(0.0, self.clock() - started))
                         body = response.body[:MAX_BYTES]
-                        withheld = response.withheld_bytes is not None
-                        if withheld:
-                            entry.update(response=None, response_withheld="credential",
-                                         response_bytes=response.withheld_bytes)
+                        held = withheld(response)
+                        if held:
+                            entry.update(response=None, response_withheld="credential", response_bytes=len(body))
                         else:
                             ref = published(self.writer.add_bytes(body, extension="bin",
                                             role="generation-response-body"), "generation-response")
@@ -158,9 +157,6 @@ class GenerationLookup:
                             response_truncated=response.truncated or len(response.body) > MAX_BYTES,
                             response_interrupted=response.interrupted)
                         attempts.append(entry)
-                        if withheld and 200 <= response.status < 300:
-                            state = "invalid-generation-response"
-                            break
                         if 200 <= response.status < 300 and not entry["response_truncated"] and not response.interrupted:
                             try:
                                 data = json_object(body, "generation").get("data")
@@ -169,6 +165,12 @@ class GenerationLookup:
                                 break
                             if (isinstance(data, dict) and data.get("id") == generation_id
                                     and data.get("api_type") == "stt"):
+                                if held:
+                                    # The lookup's numbers decide cost as they would have; none of its text is kept.
+                                    data = {"id": generation_id, "api_type": "stt", **{
+                                        name: value for name, value in data.items()
+                                        if isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name)
+                                        and (value is None or type(value) in (int, float, bool))}}
                                 metadata, state = data, "available"
                                 break
                             state = "invalid-generation-response"

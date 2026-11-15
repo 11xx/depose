@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import math
 import time
 from dataclasses import dataclass, field, replace
@@ -66,36 +67,75 @@ class HTTPRequest:
 @dataclass(frozen=True)
 class HTTPResponse:
     status: int
-    body: bytes
+    body: bytes = field(repr=False)
     truncated: bool = False
     interrupted: bool = False
     headers: dict[str, str] = field(default_factory=dict)
-    # The length of a body that was not kept because it could carry a credential.
-    withheld_bytes: int | None = None
+    # A transport sets this when the key it sent appears anywhere in what came over the wire.
+    credential: bool = False
 
 
 CREDENTIAL_STATUSES = (401, 403)
 WITHHELD = "HTTP response body was withheld because it could carry a credential"
 
 
-def withhold(response: HTTPResponse, key: str | None = None) -> HTTPResponse:
-    """The response as it may be retained: whole, or without its body.
+def withheld(response: HTTPResponse) -> bool:
+    """Whether the response's body must not be retained.
 
-    The body of an authentication or authorization failure is never kept, since providers repeat
-    part of the key there, and neither is a response that contains the key it was sent with.
+    The body of an authentication or authorization failure is never kept, since providers repeat part
+    of the key there, and neither is a response that carried the key it was sent with. Withholding
+    changes what is kept and nothing else: every decision is taken from the whole response first.
     """
-    if response.withheld_bytes is not None:
-        return response
-    in_headers = key is not None and any(key in value for value in response.headers.values())
-    if response.status in CREDENTIAL_STATUSES or in_headers or key is not None and key.encode() in response.body:
-        return replace(response, body=b"", headers={} if in_headers else response.headers,
-                       withheld_bytes=len(response.body))
-    return response
+    return response.credential or response.status in CREDENTIAL_STATUSES
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            yield name
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def carries(key: str, headers, body: bytes) -> bool:
+    """Whether the key appears in what came over the wire: any header's name or value, the body's bytes,
+    or a string of the body once its JSON escapes are decoded."""
+    if any(key.lower() in name.lower() or key in value for name, value in headers):  # header names lose their case
+        return True
+    if key.encode() in body:
+        return True
+    try:
+        return any(key in text for text in _strings(json.loads(body)))
+    except (ValueError, RecursionError):
+        return False
+
+
+def billing_view(raw: dict) -> dict:
+    """What a withheld response says about money, and nothing else of it.
+
+    The view decides billing and reported cost exactly as the whole response does. It holds numbers and
+    marks, never a string from the provider.
+    """
+    def amount(value):
+        return value if type(value) in (int, float) else None if value is None else True  # True: present, not a number
+    view = {name: True for name in ("text", "segments", "words", "choices") if raw.get(name)}
+    if isinstance(raw.get("error"), dict):
+        view["error"] = {}
+    if raw.get("cost") is not None:
+        view["cost"] = amount(raw["cost"])
+    if isinstance(raw.get("usage"), dict):
+        view["usage"] = {name: amount(value) for name, value in raw["usage"].items()
+                         if isinstance(name, str) and name in ("cost", "total_cost") and value is not None}
+    return view
 
 
 def withheld_problem(response: HTTPResponse, **arguments) -> Problem:
     return Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, WITHHELD,
-                        arguments={**arguments, "http_status": response.status, "bytes": response.withheld_bytes})
+                        arguments={**arguments, "http_status": response.status, "bytes": len(response.body)})
 
 
 class TransportUnavailable(Exception):
@@ -139,19 +179,23 @@ class HTTPTransport:
                    "Authorization": f"Bearer {secret}"}
         with self.client(httpx.Timeout(120, connect=30)) as client:
             with client.stream("POST", request.url, headers=headers, content=request.body) as response:
-                headers = _response_headers(response.headers)
                 body = bytearray()
                 try:
                     for block in response.iter_raw():
                         remaining = RESPONSE_MAX_BYTES - len(body)
                         body.extend(block[:remaining])
                         if len(block) > remaining:
-                            return withhold(HTTPResponse(response.status_code, bytes(body), truncated=True,
-                                                         headers=headers), secret)
+                            return self.received(secret, response, body, block[remaining:], truncated=True)
                 except httpx.TransportError:
-                    return withhold(HTTPResponse(response.status_code, bytes(body), interrupted=True, headers=headers),
-                                    secret)
-                return withhold(HTTPResponse(response.status_code, bytes(body), headers=headers), secret)
+                    return self.received(secret, response, body, interrupted=True)
+                return self.received(secret, response, body)
+
+    @staticmethod
+    def received(secret, response, body, beyond=b"", **state):
+        """The response as received, screened for the key before any header is dropped or byte cut off."""
+        credential = carries(secret, response.headers.multi_items(), bytes(body) + beyond)
+        headers = {name: value for name, value in _response_headers(response.headers).items() if secret not in value}
+        return HTTPResponse(response.status_code, bytes(body), headers=headers, credential=credential, **state)
 
     def generation(self, generation_id, *, timeout):
         from .cloud_generation import MAX_BYTES
@@ -166,10 +210,8 @@ class HTTPTransport:
                     remaining = MAX_BYTES - len(body)
                     body.extend(block[:remaining])
                     if len(block) > remaining or time.monotonic() >= deadline:
-                        return withhold(HTTPResponse(response.status_code, bytes(body), truncated=True,
-                                                     headers=_response_headers(response.headers)), secret)
-                return withhold(HTTPResponse(response.status_code, bytes(body),
-                                             headers=_response_headers(response.headers)), secret)
+                        return self.received(secret, response, body, block[remaining:], truncated=True)
+                return self.received(secret, response, body)
 
 
 def _candidate(route):
@@ -353,7 +395,7 @@ class CloudEngine:
                 request_data.update(dispatch_data)
             context.budget.commit(request_data["estimated_cost_usd"])
             try:
-                response = withhold(self.transport(request))
+                response = self.transport(request)
             except (TransportUnavailable, httpx.ConnectError, httpx.ConnectTimeout):
                 context.budget.refund(request_data["estimated_cost_usd"])
                 raise
@@ -475,10 +517,10 @@ class CloudEngine:
                     raise
                 truncated = response.truncated or len(response.body) > RESPONSE_MAX_BYTES
                 body = response.body[:RESPONSE_MAX_BYTES]
-                withheld = response.withheld_bytes is not None
-                if withheld:
+                held = withheld(response)
+                if held:
                     request_data.update(http_status=response.status, response=None, response_withheld="credential",
-                                        response_bytes=response.withheld_bytes, response_truncated=truncated,
+                                        response_bytes=len(body), response_truncated=truncated,
                                         response_interrupted=response.interrupted)
                     context.writer.manifest = replace(context.writer.manifest, gaps=(*context.writer.manifest.gaps,
                         Gap(f"files/response-withheld-{attempt.id}.bin",
@@ -498,13 +540,17 @@ class CloudEngine:
                 if response.interrupted:
                     request_data["billing"] = "indeterminate"
                     raise httpx.ReadError("HTTP response interrupted")
-                if not truncated and not withheld:
+                # Every decision below is taken from the whole response, withheld or not.
+                whole = None
+                if not truncated:
                     try:
-                        raw = json_object(body, "response")
+                        whole = json_object(body, "response")
                     except ProviderFailure:
                         pass
+                # What outlives this attempt of a withheld response is its money, never its text.
+                raw = billing_view(whole) if held and whole is not None else whole
                 if not 200 <= response.status < 300:
-                    treatment = billing(replace(response, truncated=truncated), raw, route.backend)
+                    treatment = billing(replace(response, truncated=truncated), whole, route.backend)
                     request_data["billing"] = treatment
                     if response.status == 429 and treatment == "documented-unbilled":
                         pace = PACER.route(route.id)
@@ -525,7 +571,10 @@ class CloudEngine:
                         unavailable = replace(problem, code=code)
                     return AttemptOutcome(Status(Processing.UNAVAILABLE if unavailable else Processing.FAILED),
                                           kept, (unavailable or problem,))
-                if withheld:
+                if held:
+                    # A success whose bytes cannot be kept is no evidence; its charge still counts.
+                    reported = whole is not None and billing(response, whole, route.backend) == "reported-charge"
+                    request_data["billing"] = "reported-charge" if reported else "indeterminate"
                     return AttemptOutcome(Status(Processing.FAILED), (),
                                           (withheld_problem(response, attempt_id=str(attempt.id), route=route.id),))
                 if truncated:

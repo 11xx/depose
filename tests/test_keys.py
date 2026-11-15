@@ -571,31 +571,6 @@ def test_a_response_that_could_carry_the_key_is_never_retained(stores, tmp_path,
     assert manifests and all(b"withheld because it could carry a credential" in content(path) for path in manifests)
 
 
-def test_a_generation_lookup_never_retains_an_authentication_failure(tmp_path):
-    # Rejects the same leak through the cost lookup, which retains its own responses.
-    from ai_transcribe.cloud import HTTPResponse, withhold
-    kept = withhold(HTTPResponse(200, b'{"data": {}}', headers={"x-request-id": "example"}), SENTINEL)
-    assert kept.body == b'{"data": {}}' and kept.withheld_bytes is None
-    for response in (HTTPResponse(401, MASKED.encode()), HTTPResponse(403, b"{}"),
-                     HTTPResponse(200, b"example " + SENTINEL.encode()),
-                     HTTPResponse(429, b"{}", headers={"retry-after": SENTINEL})):
-        safe = withhold(response, SENTINEL)
-        assert safe.body == b"" and safe.withheld_bytes == len(response.body) and safe.status == response.status
-        assert SENTINEL not in repr(safe) and MASKED not in repr(safe)
-    from ai_transcribe.cloud_generation import GenerationLookup
-    from ai_transcribe.domain import Producer
-    from ai_transcribe.evidence import EvidenceWriter
-    from ai_transcribe.domain import IdKind, OpaqueId
-
-    class Lookup:
-        def generation(self, generation_id, *, timeout):
-            return HTTPResponse(401, f'{{"error": "{MASKED}"}}'.encode())
-    with EvidenceWriter(tmp_path / "bundle", job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
-        entry = GenerationLookup(writer, Lookup(), sleep=lambda seconds: None).get("gen-example")[0]
-        assert entry["state"] == "unavailable"
-    assert holding(tmp_path, MASKED) == []
-
-
 # --- every entry point ----------------------------------------------------------------------
 
 def package_mains():
@@ -929,6 +904,140 @@ def test_a_store_child_cannot_open_the_terminal_its_parent_controls():
         os.close(master)
         os.close(slave)
     assert result.stdout.split() == ["has-terminal", "no-terminal"], result.stderr
+
+
+# --- withholding changes what is kept, never what is decided ---------------------------------
+
+def cloud_requests(root: Path) -> list[dict]:
+    """Every retained cloud-request record under the root, in dispatch order."""
+    from ai_transcribe._archive import PREFIX, read_bytes
+    found = []
+    for path in root.rglob("records/*.json"):
+        value = json.loads(read_bytes(path) if path.read_bytes().startswith(PREFIX) else path.read_bytes())
+        if value.get("kind") == "cloud-request":
+            found.append(value["data"])
+    return sorted(found, key=lambda data: (data.get("dispatched_at_utc") or "", data["attempt_number"]))
+
+
+def run_against(monkeypatch, tmp_path, answers, *arguments):
+    """Transcribe a tone with automatic cloud routing against a fake provider; the POSTs it received and the exit code."""
+    from ai_transcribe.cloud import HTTPTransport
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", SENTINEL)
+    posts, waits = [], []
+
+    def provider(request):
+        posts.append(json.loads(request.content)["model"])
+        status, headers, body = answers[min(len(posts), len(answers)) - 1]
+        return httpx.Response(status, headers=headers, stream=httpx.ByteStream(json.dumps(body).encode()))
+    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport",
+                        lambda: HTTPTransport(transport=httpx.MockTransport(provider)))
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", waits.append)
+    code = cli.main([str(tone(tmp_path / "tone.wav")), "--prefer", "cloud", "--output-dir", str(tmp_path / "output"),
+                     *arguments])
+    return posts, waits, code
+
+
+# A provider can repeat the key, whole or masked, in any field the tool would otherwise record.
+CHARGED = {"error": {"message": f"Example failure for {SENTINEL}"}, "model": f"example/{MASKED}", "provider": MASKED,
+           "language": MASKED, "usage": {"cost": 0.003, "note": MASKED}}
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
+@pytest.mark.parametrize("status", [401, 520])
+def test_a_withheld_response_that_reports_a_charge_stops_dispatch(stores, tmp_path, monkeypatch, capfd, status):
+    # Claim: billing is decided from the whole response before its body is dropped. Rejects reading a withheld
+    # response as unbilled, which sends a second request, to another model or as a retry, after a charge.
+    posts, waits, code = run_against(monkeypatch, tmp_path, [(status, {}, CHARGED)])
+    assert len(posts) == 1 and code != 0
+    requests = cloud_requests(tmp_path / "output")
+    assert [(data["http_status"], data["billing"], data["provider_reported_cost_usd"], data["retry_scheduled"])
+            for data in requests] == [(status, "reported-charge", 0.003, False)]
+    assert requests[0]["response"] is None and requests[0]["usage"] == {"cost": 0.003}
+    captured = capfd.readouterr()
+    assert "$0.003" in captured.err and MASKED not in captured.out + captured.err
+    assert stores.holding() == [] and stores.holding(MASKED) == []
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
+def test_a_withheld_rate_limit_is_retried_as_its_retry_after_asks(stores, tmp_path, monkeypatch, capfd):
+    # Claim: a retry is decided from the whole response too. Rejects dropping what a rate limit asked for
+    # because its body repeated the key.
+    limited = (429, {"retry-after": "3"}, {"error": {"message": f"Rate limited: {SENTINEL}", "code": 429}})
+    posts, waits, code = run_against(monkeypatch, tmp_path, [
+        limited, (200, {}, {"text": "An example", "usage": {"cost": 0.001}})])
+    assert code == 0 and len(posts) == 2 and posts[0] == posts[1] and 3 in waits
+    first, second = cloud_requests(tmp_path / "output")
+    assert (first["billing"], first["wait_reason"], first["wait_seconds"], first["retry_scheduled"]) == (
+        "documented-unbilled", "retry-after", 3, True)
+    assert first["response"] is None and second["status"] == "succeeded"
+    assert stores.holding() == [] and SENTINEL not in "".join(capfd.readouterr())
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
+def test_a_key_in_any_wire_header_withholds_the_body(stores, tmp_path, monkeypatch, capfd):
+    # Claim: the key screen sees everything that came over the wire. Rejects screening only the headers the
+    # tool retains, which keeps a body whose masked key the unretained header gives away.
+    posts, waits, code = run_against(monkeypatch, tmp_path, [
+        (200, {"x-debug-credential": SENTINEL}, {"text": f"An example {MASKED}", "usage": {"cost": 0.001}})])
+    assert code != 0 and len(posts) == 1
+    assert stores.holding(MASKED) == [] and stores.holding() == []
+    captured = capfd.readouterr()
+    assert MASKED not in captured.out + captured.err
+    (request,) = cloud_requests(tmp_path / "output")
+    assert request["response"] is None and request["provider_reported_cost_usd"] == 0.001
+
+
+def test_the_transport_screens_wire_bytes_before_it_filters_truncates_or_decodes():
+    # Rejects a screen that runs after the header allowlist, after the size limit, or only on raw bytes.
+    from ai_transcribe import cloud
+    from ai_transcribe.cloud_generation import MAX_BYTES
+    request = cloud.HTTPRequest("openrouter", "https://example.invalid/v1", "application/json", b"{}")
+    os.environ["AI_TRANSCRIBE_OPENROUTER_API_KEY"] = SENTINEL
+    escaped = json.dumps({"error": SENTINEL}).replace("-", "\\u002d").encode()
+    assert SENTINEL.encode() not in escaped
+    cases = [
+        ({"x-debug-credential": SENTINEL}, MASKED.encode()),
+        ({f"x-{SENTINEL}": "example"}, b"{}"),
+        ({}, b"x" * (cloud.RESPONSE_MAX_BYTES - 10) + SENTINEL.encode()),
+        ({}, b"x" * (MAX_BYTES - 10) + SENTINEL.encode()),
+        ({}, escaped),
+        ({"x-request-id": f"example-{SENTINEL}"}, b"{}"),
+    ]
+    for headers, body in cases:
+        transport = cloud.HTTPTransport(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, headers=headers, stream=httpx.ByteStream(body))))
+        for response in (transport(request), transport.generation("gen-example", timeout=2)):
+            assert response.credential and cloud.withheld(response)
+            assert SENTINEL not in repr(response) and SENTINEL not in json.dumps(response.headers)
+    transport = cloud.HTTPTransport(transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, headers={"x-request-id": "example"}, stream=httpx.ByteStream(b'{"text": "An example"}'))))
+    plain = transport(request)
+    assert not plain.credential and not cloud.withheld(plain) and plain.headers == {"x-request-id": "example"}
+
+
+def test_a_generation_lookup_decides_from_a_response_it_does_not_retain(tmp_path):
+    # Claim: the cost lookup follows the same rule. Rejects retaining a credential-bearing answer, and losing
+    # the cost it reported.
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.cloud_generation import GenerationLookup
+    from ai_transcribe.domain import IdKind, OpaqueId, Producer
+    from ai_transcribe.evidence import EvidenceWriter
+    answers = {"gen-denied": HTTPResponse(401, f'{{"error": "{MASKED}"}}'.encode()),
+               "gen-charged": HTTPResponse(200, json.dumps({"data": {
+                   "id": "gen-charged", "api_type": "stt", "total_cost": 0.004, "provider_name": MASKED}}).encode(),
+                   credential=True)}
+
+    class Lookup:
+        def generation(self, generation_id, *, timeout):
+            return answers[generation_id]
+    with EvidenceWriter(tmp_path / "bundle", job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
+        lookup = GenerationLookup(writer, Lookup(), sleep=lambda seconds: None)
+        assert lookup.get("gen-denied")[0]["state"] == "unavailable"
+        charged = lookup.get("gen-charged")[0]
+        assert charged["state"] == "available" and MASKED not in json.dumps(charged)
+        assert charged["attempts"][-1]["response"] is None
+    assert b'"total_cost":0.004' in json.dumps(charged, separators=(",", ":")).encode()
+    assert holding(tmp_path, MASKED) == []
 
 
 # --- a file that does not parse -------------------------------------------------------------
