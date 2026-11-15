@@ -550,7 +550,7 @@ MASKED = SENTINEL[:6] + "..." + SENTINEL[-4:]
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
-@pytest.mark.landing_cases("401-masked", "200-key")
+@pytest.mark.landing_cases("401-masked", "403-masked", "200-key")
 @pytest.mark.parametrize("answer", [
     lambda: httpx.Response(401, json={"error": {"message": f"Incorrect API key provided: {SENTINEL}"}}),
     lambda: httpx.Response(401, json={"error": {"message": f"Incorrect API key provided: {MASKED}"}}),
