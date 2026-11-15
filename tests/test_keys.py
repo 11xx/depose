@@ -609,32 +609,72 @@ def package_mains():
 @pytest.mark.parametrize("module", package_mains())
 def test_every_main_removes_the_one_off_key_before_anything_else(module, monkeypatch, capsys):
     # Claim: no entry point of the package hands the one-off key to a child. Rejects a main, a worker's
-    # included, that parses arguments or starts work with the variable still in its environment.
+    # included, that starts a child or reads its arguments with the variable still in its environment.
+    import argparse
     import importlib
+    seen = []
+    popen, parse = subprocess.Popen, argparse.ArgumentParser.parse_known_args
+
+    class Recording(popen):  # every child, at its creation
+        def __init__(self, *args, **options):
+            seen.append(dict(os.environ if options.get("env") is None else options["env"]))
+            super().__init__(*args, **options)
+
+    def parsing(self, *args, **options):  # the first thing a main does after the removal
+        seen.append(dict(os.environ))
+        return parse(self, *args, **options)
+    entry = importlib.import_module(module).main
+    monkeypatch.setattr(subprocess, "Popen", Recording)
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_known_args", parsing)
     for backend in BACKENDS:
         monkeypatch.setenv(f"AI_TRANSCRIBE_{backend.upper()}_API_KEY", SENTINEL)
     try:
-        importlib.import_module(module).main(["--help"])
+        entry(["--help"])
     except (SystemExit, Exception):
         pass
-    assert SENTINEL not in os.environ.values()
-    assert SENTINEL not in subprocess.run(["env"], capture_output=True, text=True, check=True).stdout
-    assert SENTINEL not in "".join(capsys.readouterr())
+    subprocess.run(["true"], check=True)
+    assert len(seen) >= 2 or module == "ai_transcribe.keys"  # the group's own parser is by hand
+    assert all(SENTINEL not in environment.values() for environment in seen)
+    assert SENTINEL not in os.environ.values() and SENTINEL not in "".join(capsys.readouterr())
+
+
+WORKER_DRIVER = """
+import importlib, json, os, subprocess, sys
+log, name = sys.argv[1:3]
+
+class Recording(subprocess.Popen):
+    def __init__(self, *args, **options):
+        with open(log, "a") as stream:
+            stream.write(json.dumps(dict(os.environ if options.get("env") is None else options["env"])) + "\\n")
+        super().__init__(*args, **options)
+subprocess.Popen = Recording
+worker = importlib.import_module(name)  # imported with the key still in the environment
+from ai_transcribe.local import gpu
+worker.run_worker = lambda *args, **options: 0 if gpu.measure_gpu() else 1  # the worker's own probe starts a child
+sys.exit(worker.main(["--request", "example", "--output", "example", "--model", "example", "--hub-cache", "example",
+                      "--model-manifest-digest", "example", "--device", "cpu", "--compute-type", "int8"]))
+"""
 
 
 @pytest.mark.parametrize("module", ["ai_transcribe.local.worker", "ai_transcribe.local.transformer_worker"])
-def test_a_worker_started_directly_gives_its_children_no_key(module, tmp_path, monkeypatch):
-    # Rejects a worker whose GPU probe, or any other child, inherits the key when the launcher is bypassed.
-    import importlib
-    worker = importlib.import_module(module)
-    recorder = tmp_path / "child"
-    recorder.write_text(f'#!/bin/sh\nenv > "{tmp_path}/child.env"\n')
-    recorder.chmod(0o755)
-    monkeypatch.setattr(worker, "run_worker", lambda *args, **options: subprocess.run([str(recorder)], check=True).returncode)
-    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", SENTINEL)
-    assert worker.main(["--request", "example", "--output", "example", "--model", "example", "--hub-cache", "example",
-                        "--model-manifest-digest", "example", "--device", "cpu", "--compute-type", "int8"]) == 0
-    assert "PATH=" in (tmp_path / "child.env").read_text() and SENTINEL not in (tmp_path / "child.env").read_text()
+def test_a_worker_started_directly_gives_its_children_no_key(module, tmp_path):
+    # Claim: a worker run as its own process, without the launcher, starts no child that has the key.
+    # Rejects a child started before the removal, and an environment captured when the worker was imported.
+    import sys
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    probe = tools / "nvidia-smi"
+    probe.write_text(f'#!/bin/sh\nenv > "{tmp_path}/probe.env"\necho "0, GPU-example, 1, 2"\n')
+    probe.chmod(0o755)
+    environment = {**os.environ, "PATH": f"{tools}{os.pathsep}/usr/bin{os.pathsep}/bin", "CUDA_VISIBLE_DEVICES": "0",
+                   **{f"AI_TRANSCRIBE_{backend.upper()}_API_KEY": SENTINEL for backend in BACKENDS}}
+    done = subprocess.run([sys.executable, "-c", WORKER_DRIVER, str(tmp_path / "children.jsonl"), module],
+                          env=environment, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    children = [json.loads(line) for line in (tmp_path / "children.jsonl").read_text().splitlines()]
+    assert children and all(SENTINEL not in child.values() for child in children)
+    assert "PATH=" in (tmp_path / "probe.env").read_text() and SENTINEL not in (tmp_path / "probe.env").read_text()
+    assert SENTINEL not in done.stdout + done.stderr
 
 
 # --- private files --------------------------------------------------------------------------
