@@ -122,6 +122,7 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     assert verify_bundle(directory) == ()
 
 
+@pytest.mark.usefixtures("mocked_wait", "isolated_lookup_clock")
 def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(context, monkeypatch):
     """Each confirmed chunk of a word-timed job keeps native words, not only the first 64 lookups."""
     monkeypatch.setattr('ai_transcribe.cloud_generation._next_query', 0.0)
@@ -376,6 +377,7 @@ def test_explicit_mai_segment_request_without_diarization_is_invalid():
     assert _request({**explicit, 'timing': 'segment', 'diarization': True}).timing == 'segment'
 
 
+@pytest.mark.usefixtures("mocked_wait", "isolated_lookup_clock")
 def test_429_is_retained_typed_unavailability_after_bounded_retries(context, monkeypatch):
     request, policy, store = context
     candidate = install_qualification(monkeypatch)
@@ -406,6 +408,7 @@ def test_qualification_requires_complete_catalog_coordinates(changes):
         replace(qualified(), model='example/other-model')
 
 
+@pytest.mark.usefixtures("mocked_wait", "isolated_lookup_clock")
 def test_live_qualification_refusal_replays_offline(context):
     request, policy, store = context
     retained = response('mai-qualification-429')

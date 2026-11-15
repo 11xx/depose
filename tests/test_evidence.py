@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import sys
 
 import pytest
@@ -355,11 +356,18 @@ def test_process_crash_at_every_durability_boundary(tmp_path, command_timeout):
                                capture_output=True, text=True, check=True, timeout=command_timeout)
     boundaries = int(completed.stdout)
     assert boundaries > 10
-    for step in range(1, boundaries + 1):
+
+    def crash(step):
         directory = tmp_path / f"crash-{step}"
         result = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(directory), str(step)], capture_output=True,
                                 timeout=command_timeout)
-        assert result.returncode == 77
+        return directory, result.returncode
+
+    # Each crash has its own bundle directory, so the children run side by side.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        crashed = list(pool.map(crash, range(1, boundaries + 1)))
+    for directory, returncode in crashed:
+        assert returncode == 77
         for path in (directory / "files").glob("*"):
             assert read_bytes(path) == b"Example bytes"
         for path in (directory / "records").glob("*"):
