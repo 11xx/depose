@@ -51,7 +51,8 @@ def validate_region_settings(value):
         if family in REGION_FIELDS:
             continue
         if family not in FAMILIES or not isinstance(overrides, dict) or set(overrides) - REGION_FIELDS:
-            raise ValueError(f"regions.{family}: unknown family or option")
+            from .settings import shown_name
+            raise ValueError(f"regions.{shown_name(family)}: unknown family or option")
         RegionPolicy(**{**common, **overrides})
     return value
 

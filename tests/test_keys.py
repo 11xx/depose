@@ -748,6 +748,29 @@ def test_a_key_inside_an_argument_is_refused_and_command_arguments_are_never_sho
     assert "example-account" not in str(missing.value) and "example-account" not in json.dumps(missing.value.problem.to_dict())
 
 
+@pytest.mark.parametrize("text,told", [
+    (f'[{SENTINEL}]\nexample = 1\n\n[keys]\nopenai = "example"\n', "keys: settings hold nothing about keys"),
+    (f'[cloud]\n{SENTINEL} = 1\n', "cloud"),
+    (f'[features]\n{SENTINEL} = "prefer"\n', "features"),
+    (f'[regions]\n{SENTINEL} = 1\n', "regions"),
+    (f'[custody]\n{SENTINEL} = 1\n', "custody"),
+    (f'[{SENTINEL}]\nexample = 1\n', "unknown"),
+    (f'[routing]\n"{MASKED}" = 1\n', "routing"),
+], ids=range(7))
+def test_settings_errors_never_repeat_a_name_that_could_be_a_key(stores, text, told):
+    # Claim: a table or field name in settings is untrusted text. Rejects a diagnostic that quotes a
+    # key-shaped name, and a keys-table refusal that depends on the table coming first.
+    from ai_transcribe.settings import read_settings
+    stores.settings.write_text(text)
+    with pytest.raises(ValueError) as refused:
+        read_settings()
+    assert SENTINEL not in str(refused.value) and MASKED not in str(refused.value) and told in str(refused.value)
+    stores.settings.write_text("[cloud]\nexample_field = 1\n")
+    with pytest.raises(ValueError) as plain:
+        read_settings()
+    assert "example_field" in str(plain.value)  # a short plain name is still named
+
+
 # --- the file store and entry names ---------------------------------------------------------
 
 def test_key_use_refuses_the_file_store_so_forget_deletes_only_what_set_wrote(stores, capsys):

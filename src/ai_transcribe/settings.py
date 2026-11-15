@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,20 @@ SECTIONS = {"routing": ("prefer", "fallback"), "cloud": ("max_cost_usd", "retry_
 # Settings may default a feature but never require it, so no settings file makes every job refuse.
 FEATURE_MODES = ("off", "optional", "prefer")
 FEATURE_SOURCES = ("default", "settings", "request")
+
+
+_PLAIN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
+
+
+def shown_name(name) -> str:
+    """A table or field name as a diagnostic may repeat it.
+
+    A name in a settings file is untrusted text and may be a pasted key: only a short plain
+    identifier with nothing key-shaped in it is repeated.
+    """
+    from .keys import looks_like_key
+    plain = isinstance(name, str) and _PLAIN_NAME.fullmatch(name) and not looks_like_key(name)
+    return name if plain else "(name withheld)"
 
 
 def settings_path() -> Path:
@@ -52,13 +67,13 @@ def read_settings(path: Path | None = None) -> dict:
         return {}
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ValueError(f"{path}: settings: {exc}") from exc
+    if "keys" in value:
+        # Refused before any other entry is read, and stated without the table's contents, which may be a key.
+        raise ValueError(f"{path}: keys: settings hold nothing about keys; remove the table and run "
+                         "`ai-transcribe key set BACKEND`, or `ai-transcribe key use BACKEND STORE` "
+                         "for a key a store already holds")
     result = {}
     for section, fields in value.items():
-        if section == "keys":
-            # Stated without the table's contents, which may be a key.
-            raise ValueError(f"{path}: keys: settings hold nothing about keys; remove the table and run "
-                             "`ai-transcribe key set BACKEND`, or `ai-transcribe key use BACKEND STORE` "
-                             "for a key a store already holds")
         if section == "custody":
             from .custody import validate_settings
             try:
@@ -80,10 +95,10 @@ def read_settings(path: Path | None = None) -> dict:
                 raise ValueError(f"{path}: {exc}") from exc
             continue
         if section not in SECTIONS or not isinstance(fields, dict):
-            raise ValueError(f"{path}: {section}: unknown section or invalid table")
+            raise ValueError(f"{path}: {shown_name(section)}: unknown section or invalid table")
         for key, item in fields.items():
             if key not in SECTIONS[section]:
-                raise ValueError(f"{path}: {section}.{key}: unknown key")
+                raise ValueError(f"{path}: {section}.{shown_name(key)}: unknown key")
             try:
                 validate(key, item)
             except ValueError as exc:
@@ -136,7 +151,7 @@ def validate_feature_settings(fields):
         raise ValueError("features: unknown section or invalid table")
     for name, mode in fields.items():
         if name not in PARAMETERS:
-            raise ValueError(f"features.{name}: unknown key")
+            raise ValueError(f"features.{shown_name(name)}: unknown key")
         if name in NEEDS_VALUE:
             raise ValueError(f"features.{name}: needs a value, which only a request sets")
         if mode not in FEATURE_MODES:
