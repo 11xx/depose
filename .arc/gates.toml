@@ -1,12 +1,26 @@
 # The integration gates total 15 seconds. Each budget is that gate's worst of
 # six rounds with what room the total leaves; a check that costs more than its
 # share is not added to the landing path, it goes to `suite`.
+#
+# Every gate command has the same two prefixes.
+#
+# `unshare --map-current-user --net` gives the gate's whole process tree a
+# network namespace with no interface up: a test, a worker or a child of
+# either that tries to connect is refused by the kernel, while Unix sockets
+# keep working.
+#
+# `uv run --offline --locked --exact` makes the gate answer for its own
+# environment: it refuses a lock that does not match pyproject.toml and brings
+# the environment to exactly what the lock names before running, from the
+# cache alone. A gate therefore never runs on an environment a failed or
+# skipped preparation left behind; with nothing to change the check costs
+# about ten milliseconds.
 [budget]
 total = "15s"
 
 [gates.lint]
 budget = "500ms"
-command = "uv run --no-sync ruff check -q src tests war"
+command = "unshare --map-current-user --net uv run --offline --locked --exact ruff check -q src tests war"
 paths = [
     ".arc/",
     "src/",
@@ -17,13 +31,14 @@ paths = [
 ]
 timeout = "2m"
 
-# The landing path: every test outside tests/publication. Twelve workers on
-# eight cores: more of them add start-up and contention without finishing
-# sooner. A skipped test fails the gate, since nothing may pass with coverage
+# The landing path: every test directly under tests/. Twelve workers on eight
+# cores: more of them add start-up and contention without finishing sooner.
+# `--landing-cases` runs a matrix that names its landing cases on those cases
+# alone. A skipped test fails the gate, since nothing may pass with coverage
 # owed.
 [gates.test]
 budget = "14500ms"
-command = "uv run --no-sync pytest -q -n 12 -p no:cacheprovider --skips-fail tests --ignore=tests/publication"
+command = "unshare --map-current-user --net uv run --offline --locked --exact pytest -q -n 12 -p no:cacheprovider --skips-fail --landing-cases tests --ignore=tests/publication"
 paths = [
     ".arc/",
     "src/",
@@ -35,11 +50,12 @@ paths = [
 ]
 timeout = "2m"
 
-# Everything that left the landing path: the war/ benchmark tooling, assertions
+# The whole tree, every case of every matrix: the landing path again in full,
+# then what stays off it, which is the war/ benchmark tooling, assertions
 # about named catalog rows, and breadth over single surfaces. Publication runs
 # it; an integration does not, and it stands outside the total.
 [gates.suite]
-command = "uv run --no-sync pytest -q -n 16 -p no:cacheprovider tests/publication"
+command = "unshare --map-current-user --net uv run --offline --locked --exact pytest -q -n 16 -p no:cacheprovider tests"
 events = ["publication"]
 paths = [
     ".arc/",

@@ -12,7 +12,7 @@ help:
 	@echo "  install     Install the ai-transcribe command on PATH (editable, via $(INSTALLER))"
 	@echo "  uninstall   Remove the installed ai-transcribe command"
 	@echo "  dev         Sync the development environment (uv)"
-	@echo "  test        Run the test suite"
+	@echo "  test        Run the test suite with no network reachable"
 	@echo "  check-deps  Verify required system commands (yt-dlp, ffmpeg, ffprobe)"
 
 install: check-deps
@@ -38,8 +38,9 @@ endif
 dev:
 	uv sync
 
+# The whole tree with no network reachable, as the gates in .arc/gates.toml run it.
 test:
-	uv run pytest
+	unshare --map-current-user --net uv run --offline pytest
 
 check-deps:
 	@missing=0; \

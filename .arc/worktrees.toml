@@ -1,6 +1,9 @@
 # The environment is synchronized before a gate runs, as preparation: timed on
 # its own and outside the gates' budgets, which judge the checks and not how
-# many packages a change made uv install.
+# many packages a change made uv install. Preparation is where the network is
+# used. A gate does not depend on it having succeeded: each gate checks the
+# lock and the environment itself, offline, and fails when the cache cannot
+# supply what the lock names.
 [prepare]
 # Preparation runs in storage arc manages, outside the checkout, so the
 # command names the checkout whose environment it builds.

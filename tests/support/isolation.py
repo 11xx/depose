@@ -46,8 +46,9 @@ def refused_key_stores(tmp_path_factory):
 def isolated_process(tmp_path_factory, monkeypatch, refused_key_stores):
     """Give the test a private home, XDG roots and temporary directory, no credentials, and no network.
 
-    A child process inherits the directories and the missing credentials. The network refusal covers
-    this process only, and a refused attempt fails the test even when the code under test recovers from it.
+    A child process inherits the directories and the missing credentials. The refusal here covers this
+    process, and a refused attempt fails the test even when the code under test recovers from it. A child
+    is refused by the network namespace the gates run in, which `test_isolation` witnesses.
     """
     root = tmp_path_factory.mktemp("isolated")
     for name, leaf in PRIVATE_DIRECTORIES.items():

@@ -29,6 +29,7 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests", "war"]
+addopts = "-rs"
 markers = [
   "production_catalog: run against the shipped catalog instead of the invented one",
 ]

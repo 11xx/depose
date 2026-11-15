@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import socket
@@ -50,8 +51,52 @@ def test_a_network_attempt_is_refused_and_recorded_against_the_test(isolated_pro
     isolated_process.refused.clear()
 
 
-def test_a_unix_socket_stays_usable(tmp_path):
+def test_a_unix_socket_stays_usable(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # a socket path is limited to about a hundred bytes
     with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
-        server.bind(str(tmp_path / "socket"))
+        server.bind("socket")
         server.listen()
-        client.connect(str(tmp_path / "socket"))
+        client.connect("socket")
+
+
+CHILD_ATTEMPTS = """
+import json, socket, sys
+outcomes = {}
+for name, attempt in {
+    "listener": lambda: socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5),
+    "address": lambda: socket.create_connection(("192.0.2.1", 443), timeout=5),
+    "datagram": lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"example", ("192.0.2.1", 53)),
+    "lookup": lambda: socket.getaddrinfo("example.invalid", 443),
+    "unix": lambda: socket.socket(socket.AF_UNIX).connect("socket"),
+}.items():
+    try:
+        attempt()
+        outcomes[name] = "reached"
+    except OSError as error:
+        outcomes[name] = type(error).__name__
+    if outcomes == {"listener": "reached"}:
+        break  # not isolated: say so without sending anything beyond loopback
+print(json.dumps(outcomes))
+"""
+
+
+def test_a_child_process_cannot_reach_the_network(tmp_path, monkeypatch, command_timeout):
+    """The claim is about the process tree, so the attempts are made by an isolated child of this test.
+
+    It holds only inside a network namespace, which is where the gates run the tests. Anywhere else a
+    child reaches this test's own listener, and the test says so by skipping; a gate fails on a skip.
+    """
+    monkeypatch.chdir(tmp_path)
+    with socket.socket(socket.AF_INET) as listener, socket.socket(socket.AF_UNIX) as local:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        local.bind("socket")
+        local.listen()
+        child = subprocess.run([shutil.which("python3"), "-I", "-c", CHILD_ATTEMPTS, str(listener.getsockname()[1])],
+                               check=True, capture_output=True, text=True, timeout=command_timeout)
+    outcomes = json.loads(child.stdout)
+    if outcomes["listener"] == "reached":
+        pytest.skip("this run is outside a network namespace, so a child process can reach the network; "
+                    "the gates run inside `unshare --map-current-user --net`")
+    assert outcomes == {"listener": "OSError", "address": "OSError", "datagram": "OSError", "lookup": "gaierror",
+                        "unix": "reached"}

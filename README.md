@@ -87,12 +87,22 @@ For checkout development, use `uv sync` and `uv run ai-transcribe`.
 
 The checks a change must pass, with their commands and time budgets, are declared in
 `.arc/gates.toml`: a lint gate, the landing tests directly under `tests/`, and the
-`suite` gate over `tests/publication/`, which runs before publication and holds the
-benchmark tooling tests, assertions about named catalog rows and breadth over single
-surfaces. `uv run pytest` runs both test directories. Every test runs offline with a
-private home, XDG roots and temporary directory, and against an invented catalog
-(`tests/support/catalog.py`); only a test marked `production_catalog` reads the shipped
-one. Tests wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT`
+`suite` gate, which runs before publication over the whole tree: the landing tests
+again, then `tests/publication/` with the benchmark tooling tests, assertions about
+named catalog rows and breadth over single surfaces. A matrix marked `landing_cases`
+runs only the cases it names in the landing gate and every case in `suite`.
+
+Each gate checks `uv.lock` and the environment itself and runs inside a network
+namespace with nothing reachable (`unshare --map-current-user --net`), so no test,
+worker or child process can connect anywhere; `make test` runs the whole tree the
+same way. A plain `uv run pytest` runs the same tests without the namespace: the
+test process still refuses network sockets, child processes are not confined, and
+the test that witnesses their confinement reports itself skipped with that reason.
+The landing gate treats any skip as a failure.
+
+Every test runs with a private home, XDG roots and temporary directory, without
+credentials, and against an invented catalog (`tests/support/catalog.py`); only a
+test marked `production_catalog` reads the shipped one. Tests wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT`
 seconds (default 120) for each child process they start, such as `ai-transcribe`,
 a helper script, FFmpeg or phonotope; a test that checks a child's own documented
 deadline waits that deadline instead. Owned local runtimes target Linux x86_64
