@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from ai_transcribe.evidence import read_bytes
 import json
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,7 +9,7 @@ import pytest
 from ai_transcribe.domain import ErrorCode, Processing, ResultKind
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.local.models import verify_model
-from ai_transcribe.provider import ProviderQuery, provider_list, provide
+from ai_transcribe.provider import provider_list, provide
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import records
@@ -21,17 +20,16 @@ from support.cohere_route import install, engine_worker
 def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(context, tmp_path, monkeypatch, failure, null):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu",
-                      compute_type="float32", languages=("pt-BR",), timing="word")
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "routing.compute_type": "float32", "hints.languages": ("pt-BR",), "features.timestamps": "word"})
     calls = []
     tools = FakeTools(duration=61.25)
     tools.decode_offset = 2.0
     result = provide(request, store=store, policy=policy, runner=tools,
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure=failure, null=null))
     assert calls == ["cohere-transcribe", "qwen3-align"]
-    assert verify_bundle(request.bundle_dir) == ()
-    manifest = json.loads(read_bytes(Path(request.bundle_dir) / "manifest.json").decode("utf-8"))
-    projection = Path(request.bundle_dir) / manifest["projections"][0]["path"]
+    assert verify_bundle(request["output.bundle_dir"]) == ()
+    manifest = json.loads(read_bytes(Path(request["output.bundle_dir"]) / "manifest.json").decode("utf-8"))
+    projection = Path(request["output.bundle_dir"]) / manifest["projections"][0]["path"]
     utterances = [json.loads(line) for line in read_bytes(projection).decode("utf-8").splitlines() if '"kind":"utterance"' in line]
     assert utterances
     assert all("Example" in row["text"] for row in utterances)
@@ -48,9 +46,9 @@ def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(contex
         assert result.status.processing is Processing.SUCCEEDED
         assert utterances[0]["timing_origin"] == "aligned"
         assert utterances[0]["words"][0]["start"] == pytest.approx(2.25)
-    inference = [row for row in records(Path(request.bundle_dir)) if row.kind == "inference"]
+    inference = [row for row in records(Path(request["output.bundle_dir"])) if row.kind == "inference"]
     assert len(inference) == 2
-    inventory = next(row for row in records(Path(request.bundle_dir)) if row.kind == "transcription-passes")
+    inventory = next(row for row in records(Path(request["output.bundle_dir"])) if row.kind == "transcription-passes")
     assert [p["kind"] for p in inventory.data["passes"]] == ["transcribe", "align"]
     assert all(p["inputs"] for p in inventory.data["passes"])
     assert any(item["role"] == "evidence-pass" for item in inventory.data["passes"][1]["inputs"])
@@ -64,8 +62,7 @@ def test_serial_route_retains_stage_evidence_and_asr_on_alignment_failure(contex
 def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path, "cuda")
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cuda",
-                      compute_type="bfloat16", languages=("pt-BR",), timing="word")
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cuda", "routing.compute_type": "bfloat16", "hints.languages": ("pt-BR",), "features.timestamps": "word"})
     observations = iter((9000, 3000))
     monkeypatch.setattr("ai_transcribe.local.admission.measure_gpu", lambda: {
         "device_selector": "0", "device_index": 0, "device_uuid": "GPU-example",
@@ -75,7 +72,7 @@ def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls))
     assert calls == ["cohere-transcribe"]
     assert result.status.result_kind is ResultKind.PARTIAL
-    rows = [row for row in records(Path(request.bundle_dir)) if row.kind == "inference"]
+    rows = [row for row in records(Path(request["output.bundle_dir"])) if row.kind == "inference"]
     admissions = {row.data["engine"]: row.data["gpu_admission"] for row in rows}
     assert admissions["cohere-transcribe"]["required_mb"] == 5431
     assert admissions["cohere-transcribe"]["requirement"]["provenance"] == "measured"
@@ -87,14 +84,13 @@ def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context
 def test_fractional_source_windows_at_exact_sample_cap_are_alignable(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu",
-                      languages=("pt",), timing="word", region_seconds=60.001)
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "hints.languages": ("pt",), "features.timestamps": "word", "audio.chunk_seconds": 60.001})
     calls = []
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121.25),
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls))
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == ["cohere-transcribe", "qwen3-align"]
-    plans = [r.data["plan"] for r in records(Path(request.bundle_dir)) if r.kind == "chunk-plan"]
+    plans = [r.data["plan"] for r in records(Path(request["output.bundle_dir"])) if r.kind == "chunk-plan"]
     assert any(c["input_end"] - c["input_start"] > 35 and
                round(c["input_end"] * 16000) - round(c["input_start"] * 16000) == 560000
                for plan in plans for c in plan["chunks"])
@@ -103,42 +99,40 @@ def test_fractional_source_windows_at_exact_sample_cap_are_alignable(context, tm
 def test_unset_language_records_unavailable_identification_without_loading_cohere(context, tmp_path):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu")
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu"})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=3),
                      worker=lambda *args, **kwargs: pytest.fail("worker launched without language"))
     assert result.status.processing is Processing.UNAVAILABLE
     assert any(problem.code is ErrorCode.MODEL_NOT_VERIFIED for problem in result.problems)
-    inventory = next(r for r in records(Path(request.bundle_dir)) if r.kind == "transcription-passes")
+    inventory = next(r for r in records(Path(request["output.bundle_dir"])) if r.kind == "transcription-passes")
     assert inventory.data["passes"][0]["kind"] == "identify-language"
     assert inventory.data["passes"][0]["status"]["processing"] == "unavailable"
 
 
-@pytest.mark.parametrize("timing", ["any", "word"])
+@pytest.mark.parametrize("timing", ["chunk", "word"])
 def test_repetition_observation_survives_projection_and_alignment(context, tmp_path, monkeypatch, timing):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu",
-                      languages=("pt",), timing=timing)
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "hints.languages": ("pt",), "features.timestamps": timing})
     calls = []
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=2),
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure="repetition"))
     assert result.status.processing is Processing.SUCCEEDED
     assert calls == (["cohere-transcribe", "qwen3-align"] if timing == "word" else ["cohere-transcribe"])
-    projection_path, = (Path(request.bundle_dir) / "projections").glob("*.jsonl")
+    projection_path, = (Path(request["output.bundle_dir"]) / "projections").glob("*.jsonl")
     rows = [json.loads(line) for line in read_bytes(projection_path).decode("utf-8").splitlines()]
     utterance = next(row for row in rows if row["kind"] == "utterance")
     assert utterance["text"] == "你好世界" * 3
     assert any(row["kind"] == "review-flag" and row["utterance_id"] == utterance["id"]
                and row["reason"].startswith("repetition-loop:") for row in rows)
-    assert verify_bundle(request.bundle_dir) == ()
+    assert verify_bundle(request["output.bundle_dir"]) == ()
 
 
-@pytest.mark.parametrize("timing", ["any", "word"])
+@pytest.mark.parametrize("timing", ["chunk", "word"])
 def test_generation_truncation_is_typed_and_preserves_partial_projection(context, tmp_path, monkeypatch, timing):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu", compute_type="float32",
-                      languages=("pt-BR",), timing=timing)
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "routing.compute_type": "float32", "hints.languages": ("pt-BR",), "features.timestamps": timing})
     calls = []
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure="truncation"))
@@ -146,30 +140,29 @@ def test_generation_truncation_is_typed_and_preserves_partial_projection(context
     assert result.status.processing is Processing.FAILED and result.status.result_kind is ResultKind.PARTIAL
     problem = next(problem for problem in result.problems if problem.code is ErrorCode.GENERATION_TRUNCATED)
     assert problem.recovery[0].arguments["windows"]
-    assert verify_bundle(request.bundle_dir) == ()
-    manifest = json.loads(read_bytes(Path(request.bundle_dir) / "manifest.json").decode("utf-8"))
-    projection = Path(request.bundle_dir) / manifest["projections"][0]["path"]
+    assert verify_bundle(request["output.bundle_dir"]) == ()
+    manifest = json.loads(read_bytes(Path(request["output.bundle_dir"]) / "manifest.json").decode("utf-8"))
+    projection = Path(request["output.bundle_dir"]) / manifest["projections"][0]["path"]
     rows = [json.loads(line) for line in read_bytes(projection).decode("utf-8").splitlines()]
     assert any(row.get("kind") == "utterance" and "Example" in row["text"] for row in rows)
     assert any(row.get("kind") == "coverage" and row["state"] == "failed" for row in rows)
 
 
-@pytest.mark.parametrize("timing", ["any", "word"])
+@pytest.mark.parametrize("timing", ["chunk", "word"])
 def test_generation_truncation_with_completed_windows_is_successful_partial_processing(context, tmp_path, monkeypatch, timing):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu",
-                      languages=("pt",), timing=timing)
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "hints.languages": ("pt",), "features.timestamps": timing})
     calls = []
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure="mixed-truncation"))
     assert result.status.processing is Processing.SUCCEEDED and result.status.result_kind is ResultKind.PARTIAL
     assert calls == ["cohere-transcribe"]
     assert any(p.code is ErrorCode.GENERATION_TRUNCATED for p in result.problems)
-    inventory = next(r for r in records(Path(request.bundle_dir)) if r.kind == "transcription-passes")
+    inventory = next(r for r in records(Path(request["output.bundle_dir"])) if r.kind == "transcription-passes")
     assert inventory.data["passes"][0]["status"]["processing"] == "succeeded"
     assert inventory.data["passes"][0]["status"]["result_kind"] == "partial"
-    assert verify_bundle(request.bundle_dir) == ()
+    assert verify_bundle(request["output.bundle_dir"]) == ()
 
 
 def test_missing_stage_lock_is_a_typed_listing_refusal(context, monkeypatch):
@@ -180,7 +173,7 @@ def test_missing_stage_lock_is_a_typed_listing_refusal(context, monkeypatch):
             raise FileNotFoundError("example missing lock")
         return load_lock(profile, engine=engine)
     monkeypatch.setattr("ai_transcribe.provider.load_lock", missing)
-    result = provider_list(ProviderQuery(3), policy)
+    result = provider_list(policy, 3)
     assert result.status.processing is Processing.UNAVAILABLE
     assert result.problems[0].code is ErrorCode.ENGINE_NOT_INSTALLED
     assert result.problems[0].field == "runtime.lock"
@@ -195,7 +188,7 @@ def test_language_pass_supplies_cohere_windows_and_keeps_unsupported_outcomes(co
     whisper = tmp_path / "whisper"
     whisper.mkdir()
     install_assets(policy, whisper, profile="cpu")
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu", timing="word" if not mixed else "any")
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "features.timestamps": "word" if not mixed else "chunk"})
     detected = []
 
     class Model:
@@ -230,7 +223,7 @@ def test_language_pass_supplies_cohere_windows_and_keeps_unsupported_outcomes(co
     assert result.status.processing is Processing.SUCCEEDED
     assert result.status.result_kind is (ResultKind.PARTIAL if mixed else ResultKind.NONEMPTY)
     assert any(p.code is ErrorCode.LANGUAGE_UNSUPPORTED for p in result.problems) is mixed
-    evidence = records(Path(request.bundle_dir))
+    evidence = records(Path(request["output.bundle_dir"]))
     passes = next(r for r in evidence if r.kind == "transcription-passes").data["passes"]
     assert [p["kind"] for p in passes] == (["identify-language", "transcribe"] if mixed else ["identify-language", "transcribe", "align"])
     if not mixed:
@@ -241,4 +234,4 @@ def test_language_pass_supplies_cohere_windows_and_keeps_unsupported_outcomes(co
     assert len(lid.data["windows"]) == 2 and lid.data["windows"][0]["probability"] == .9
     selection = next(r for r in evidence if r.kind == "layer-selection")
     assert all(u["language"] == passes[0]["record"] and u["source"]["window"] for u in selection.data["units"])
-    assert verify_bundle(request.bundle_dir) == ()
+    assert verify_bundle(request["output.bundle_dir"]) == ()

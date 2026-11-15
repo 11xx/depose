@@ -98,7 +98,7 @@ def test_compacted_cloud_jobs_resume_observe_and_replay_without_dispatch(context
     from support.media_stages import FakeTools
 
     request, policy, store = context
-    request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2")
+    request = request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2"})
     def snapshot(self, artifact):
         return {"backend": self.backend, "method": "POST", "url": self.url,
                 "headers": {"Content-Type": self.content_type, "Accept-Encoding": "identity"},

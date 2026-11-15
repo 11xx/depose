@@ -99,7 +99,7 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
         raise invalid("passes", "Request --align or --identify-language")
     if language is not None and (not isinstance(language, str) or not language or language == "auto"):
         raise invalid("language", "Supply a language hint or omit it for a language pass")
-    policy = policy or ProviderPolicy(offline=True, allow_cloud=False, credentials={})
+    policy = policy or _local_policy()
     directory, manifest, records = _source(source, store)
     selected = _selected(manifest, records, projection)
     header, _ = _projection(_artifact_bytes(directory, manifest, selected.path))
@@ -113,10 +113,9 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
         "align_route": _route(policy, "qwen3-align", route if align else None, profile) if align else None,
         "language_route": _route(policy, "faster-whisper", route if not align else None, profile) if lid else None,
         "policy": {key: value for key, value in policy.scope().items() if key != "as_of"}}
-    from .settings import read_settings
-    from .custody import validate_settings, load_custody_evidence
+    from .custody import configured_custody, load_custody_evidence
     request["source_path"] = str(Path(source_path).expanduser().absolute()) if source_path else None
-    request["custody"] = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
+    request["custody"] = configured_custody(custody)
     custody_warnings = []
     attachments = load_custody_evidence(directory, manifest, store.custody_locations(manifest.job_id), warnings=custody_warnings)
     if attachments:
@@ -134,10 +133,16 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
                    data={**(result.data or {}), "custody_warnings": custody_warnings})
 
 
+def _local_policy():
+    """A policy that reaches no cloud route and no key."""
+    from .setups import resolve
+    return ProviderPolicy(resolve(call={"routing.offline": True, "routing.cloud": False}), credentials={})
+
+
 def run_enrichment(identifier, snapshot, *, store, policy, runner, worker, authority):
     request = snapshot.submission.request
-    policy = policy or ProviderPolicy(offline=True, allow_cloud=False, credentials={})
-    policy = policy.with_overrides(gpu_memory_margin_mb=request["policy"]["gpu_memory_margin_mb"])
+    policy = policy or _local_policy()
+    policy = policy.with_values({"local.gpu_memory_margin_mb": request["policy"]["gpu_memory_margin_mb"]})
     try:
         store.dispatch(identifier, route="evidence-enrichment", request=request, authority=authority,
                        require_unattempted=True,

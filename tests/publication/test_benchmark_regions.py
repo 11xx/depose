@@ -14,6 +14,7 @@ from support.phonotope import executable as phonotope_executable, detection
 from support.regions import low, vocal, region_map, MapSegmenter
 from local_scores import interval_audit
 from support.benchmark_regions import Adapter, registered
+from ai_transcribe.setups import resolve
 
 
 @pytest.mark.parametrize("cells,options,floor", [
@@ -401,7 +402,7 @@ def test_cohere_observe_and_gate_dispatch_passes_on_same_map(tmp_path, monkeypat
     from support.cohere_route import install, engine_worker
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    policy = ProviderPolicy(paths=paths, credentials={})
+    policy = ProviderPolicy(resolve(), paths=paths, credentials={})
     install(policy, tmp_path)
     registered(paths, tmp_path)
     path, clip = manifest(tmp_path)

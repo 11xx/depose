@@ -3,13 +3,14 @@ from dataclasses import replace
 import pytest
 
 from ai_transcribe import catalog
-from ai_transcribe.domain import ErrorCode, ProviderEnvelope, Sha256, json_bytes
-from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
-from ai_transcribe.resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan
+from ai_transcribe.domain import ErrorCode, ProviderEnvelope, ProviderFailure, Sha256, json_bytes
+from ai_transcribe.provider import ProviderBounds, provider_list
+from ai_transcribe.resolution import RoutePlan, cloud_fallback_allowed, resolve_plan
 from support.provider_list import install_assets
 from support import catalog as synthetic
 from support.resolution import plan
 from ai_transcribe.resolution import first_refusal
+from ai_transcribe.surface import admit
 
 
 def test_local_first_then_eligible_preset_order(policy, tmp_path):
@@ -17,7 +18,7 @@ def test_local_first_then_eligible_preset_order(policy, tmp_path):
     response, resolved = plan(policy)
     assert response.schema == "ai-transcribe-provider/1"
     assert ProviderEnvelope.from_bytes(response.to_bytes()) == response
-    assert resolved.request.preset == "balanced"
+    assert resolved.preset == "balanced"
     assert [entry.route.id for entry in resolved.routes] == [
         "local:faster-whisper:cuda:large-v3",
         "openrouter:microsoft/mai-transcribe-2",
@@ -34,7 +35,7 @@ def test_local_first_then_eligible_preset_order(policy, tmp_path):
 
 
 def test_unavailable_local_and_expensive_cloud_candidates_are_skipped(policy):
-    response, resolved = plan(policy, query=ProviderQuery(3600), preset="best")
+    response, resolved = plan(policy.with_values({"routing.preset": "best"}), duration=3600)
     assert [entry.route.id for entry in resolved.routes] == [
         "openrouter:microsoft/mai-transcribe-2", "openrouter:example/steady",
         "openai:example-mini",
@@ -47,7 +48,7 @@ def test_unavailable_local_and_expensive_cloud_candidates_are_skipped(policy):
     assert skipped["openai:gpt-transcribe"].reason == "ineligible"
     assert skipped["openai:gpt-transcribe"].eligibility_reasons == ("cost-ceiling-exceeded",)
     assert skipped["openrouter:example/outside"].reason == "outside-preset"
-    listed = provider_list(ProviderQuery(3600), policy, bounds=ProviderBounds(100))
+    listed = provider_list(policy, 3600, bounds=ProviderBounds(100))
     assert response.counts["selected"] + response.counts["skipped"] == listed.counts["total"]
 
 
@@ -65,7 +66,7 @@ def test_explicit_unavailable_or_unverifiable_route_has_no_substitution(policy):
     response, resolved = plan(policy, route="openai:example-speakers")
     assert not resolved.routes
     assert response.problems[0].code is ErrorCode.ROUTE_EXHAUSTED
-    skipped = next(entry for entry in resolved.skipped if entry.route.id == resolved.request.route)
+    skipped = next(entry for entry in resolved.skipped if entry.route.id == resolved.route)
     assert skipped.reason == "ineligible" and skipped.eligibility_reasons == ("cost-unverifiable",)
     response, resolved = plan(policy, route="local:faster-whisper:cuda:large-v3")
     assert not resolved.routes and response.problems[0].recovery[0].operation == "provider list"
@@ -74,19 +75,18 @@ def test_explicit_unavailable_or_unverifiable_route_has_no_substitution(policy):
 def test_required_speakers_with_local_preference_and_no_fallback_offers_both_recoveries(policy, tmp_path):
     # Rejects a route-exhausted refusal that leaves the caller no fallback or cloud submission.
     install_assets(policy, tmp_path)
-    response = resolve_plan(PlanRequest(ProviderQuery(600, diarization=True), prefer="local", fallback=False), policy)
+    response = resolve_plan(policy.with_values({"features.speakers": "require", "routing.prefer": "local", "routing.fallback": False}), 600)
     assert not RoutePlan.from_dict(response.data).routes
     [problem] = response.problems
     assert problem.code is ErrorCode.ROUTE_EXHAUSTED
     changes = [recovery.arguments["request_changes"] for recovery in problem.recovery if recovery.operation == "submit"]
-    assert [(change["fallback"], change.get("prefer")) for change in changes] == [(True, None), (False, "cloud")]
+    assert [(change["routing.fallback"], change.get("routing.prefer")) for change in changes] == [(True, None), (False, "cloud")]
 
 
 def test_diarization_keeps_explicit_model_and_backend_exclusive(policy):
-    _, explicit = plan(policy, query=ProviderQuery(600, diarization=True),
-                       route="openrouter:microsoft/mai-transcribe-2")
+    _, explicit = plan(policy.with_values({"features.speakers": "require"}), duration=600, route="openrouter:microsoft/mai-transcribe-2")
     assert [p.route.id for p in explicit.routes] == ["openrouter:microsoft/mai-transcribe-2"]
-    result = resolve_plan(PlanRequest(ProviderQuery(600, diarization=True), backend="openai"), policy)
+    result = resolve_plan(policy.with_values({"features.speakers": "require", "routing.backend": "openai"}), 600)
     resolved = RoutePlan.from_dict(result.data)
     assert not resolved.routes
     assert next(r for r in resolved.skipped if r.route.id == "openai:example-speakers").reason == "ineligible"
@@ -94,7 +94,7 @@ def test_diarization_keeps_explicit_model_and_backend_exclusive(policy):
 
 def test_offline_policy_keeps_eligible_local_only(policy, tmp_path):
     install_assets(policy, tmp_path)
-    _, resolved = plan(replace(policy, offline=True))
+    _, resolved = plan(policy.with_values({"routing.offline": True}))
     assert [entry.route.id for entry in resolved.routes] == ["local:faster-whisper:cuda:large-v3"]
     assert all("offline-mode" in entry.eligibility_reasons for entry in resolved.skipped if entry.route.backend != "local")
 
@@ -122,7 +122,7 @@ def test_plan_retains_stable_snapshot_and_selection_evidence(policy):
     assert first.to_bytes() == replay.to_bytes()
     assert first.catalog_sha256 == catalog.catalog_digest()
     assert first.catalog_sha256 == Sha256.of(json_bytes(catalog.catalog_snapshot()))
-    _, longer = plan(policy, query=ProviderQuery(601))
+    _, longer = plan(policy, duration=601)
     assert longer.catalog_sha256 == first.catalog_sha256
     assert longer.scope_sha256 != first.scope_sha256
     assert first.policy["max_cost_usd"] == 0.20
@@ -162,21 +162,19 @@ def test_plan_has_no_http_or_worker_dispatch(policy, monkeypatch):
 def test_evidence_use_case_plans_scribe_outside_a_preset_that_lacks_it(policy, preset):
     # Rejects `--for evidence` that only joins or reorders the preset pool.
     assert 'elevenlabs/scribe-v2' not in {row.model for row in catalog.PRESETS[preset].candidates}
-    response = resolve_plan(PlanRequest(ProviderQuery(60), preset=preset, use_case='evidence'),
-                            replace(policy, as_of='2026-10-10'))
+    response = resolve_plan(replace(policy, as_of='2026-10-10').with_values({"routing.preset": preset, "routing.for": 'evidence'}), 60)
     resolved = RoutePlan.from_dict(response.data)
     assert [entry.route.id for entry in resolved.routes] == ['openrouter:elevenlabs/scribe-v2']
-    assert resolved.request.preset is None
+    assert resolved.preset is None
 
 
 def test_use_case_refuses_another_explicit_route_or_backend(policy):
     # Rejects a `--for` request that silently plans a model other than its designated one.
-    for request in (PlanRequest(ProviderQuery(60), route='openai:gpt-transcribe', use_case='technical'),
-                    PlanRequest(ProviderQuery(60), backend='openai', use_case='technical')):
-        response = resolve_plan(request, policy)
+    technical = policy.with_values({"routing.for": 'technical'})
+    for response in (resolve_plan(technical, 60, route='openai:gpt-transcribe'),
+                     resolve_plan(technical.with_values({"routing.backend": 'openai'}), 60)):
         assert [problem.code for problem in response.problems] == [ErrorCode.INVALID_REQUEST] and not response.data
-    response = resolve_plan(PlanRequest(ProviderQuery(60), route='openrouter:microsoft/mai-transcribe-2',
-                                        use_case='technical'), policy)
+    response = resolve_plan(technical, 60, route='openrouter:microsoft/mai-transcribe-2')
     assert [entry.route.id for entry in RoutePlan.from_dict(response.data).routes] == [
         'openrouter:microsoft/mai-transcribe-2']
 
@@ -188,16 +186,15 @@ def test_use_case_refuses_another_explicit_route_or_backend(policy):
 def test_catalog_without_one_top_positive_leaning_fails_use_case_validation(policy, monkeypatch, use_case, model,
                                                                              leanings):
     # Rejects a catalog where `--for` would choose between tied models or designate an unfavored one.
-    from ai_transcribe.surface import ProvideRequest
 
     monkeypatch.setattr(catalog, 'CATALOG_CANDIDATES', tuple(
         replace(row, use_cases=leanings) if row.model == model else row for row in catalog.CATALOG_CANDIDATES))
-    response = resolve_plan(PlanRequest(ProviderQuery(60), use_case=use_case), policy)
+    response = resolve_plan(policy.with_values({"routing.for": use_case}), 60)
     assert [problem.code for problem in response.problems] == [ErrorCode.INVALID_REQUEST] and not response.data
     with pytest.raises(ValueError, match=use_case):
         catalog.use_case_routes()
-    with pytest.raises(ValueError, match=use_case):
-        ProvideRequest('example.wav', 'example-bundle', use_case=use_case)
+    with pytest.raises(ProviderFailure, match=use_case):
+        admit(policy.request.with_values({"source.location": 'example.wav', "routing.for": use_case}))
 
 
 def test_best_never_plans_mai_transcribe_1_5_even_when_mai_2_is_ineligible(policy, monkeypatch):
@@ -215,7 +212,7 @@ def test_best_never_plans_mai_transcribe_1_5_even_when_mai_2_is_ineligible(polic
 
     monkeypatch.setattr(resolution, '_observe', mai_2_ineligible)
     for backend in ('auto', 'openrouter'):
-        result = resolve_plan(PlanRequest(ProviderQuery(600), preset='best', backend=backend), policy)
+        result = resolve_plan(policy.with_values({"routing.preset": 'best', "routing.backend": backend}), 600)
         resolved = RoutePlan.from_dict(result.data)
         ids = [entry.route.id for entry in resolved.routes]
         assert ids and 'openrouter:microsoft/mai-transcribe-2' not in ids
@@ -234,28 +231,21 @@ def test_explicit_model_plans_mai_transcribe_1_5(policy):
     assert [entry.route.id for entry in resolved.routes] == ['openrouter:example/predecessor']
 
 
-def test_tech_alias_retains_the_canonical_request_and_plan(policy):
-    from ai_transcribe.surface import ProvideRequest
-
-    canonical = PlanRequest(ProviderQuery(60), use_case='technical')
-    alias = PlanRequest(ProviderQuery(60), use_case='tech')
-    assert alias == canonical and alias.to_dict()['use_case'] == 'technical'
-    assert resolve_plan(alias, policy).to_bytes() == resolve_plan(canonical, policy).to_bytes()
-    assert ProvideRequest('example.wav', 'example-bundle', use_case='tech').use_case == 'technical'
+def test_tech_alias_plans_as_the_canonical_use_case_and_a_job_keeps_the_canonical_name(policy):
+    alias, canonical = (policy.with_values({"routing.for": name}) for name in ('tech', 'technical'))
+    assert resolve_plan(alias, 60).data["routes"] == resolve_plan(canonical, 60).data["routes"]
+    assert admit(alias.request.with_values({"source.location": 'example.wav'}))["routing.for"] == 'technical'
 
 
-def test_unknown_selections_and_conflicting_request_are_refused(policy):
-    for request in (PlanRequest(ProviderQuery(600), preset="absent"),
-                    PlanRequest(ProviderQuery(600), route="openai:absent")):
-        response = resolve_plan(request, policy)
+def test_unknown_selections_are_refused(policy):
+    for response in (resolve_plan(policy.with_values({"routing.preset": "absent"}), 600),
+                     resolve_plan(policy, 600, route="openai:absent")):
         assert response.problems[0].code is ErrorCode.INVALID_REQUEST
         assert response.problems[0].recovery[0].operation == "plan resolve"
-    with pytest.raises(ValueError):
-        PlanRequest(ProviderQuery(600), preset="balanced", route="openai:gpt-transcribe")
 
 
 def test_whisper_shutdown_warning_preserves_timed_route_eligibility(policy):
-    response, resolved = plan(policy, route='openai:example-timed', query=ProviderQuery(1, timing='word'))
+    response, resolved = plan(policy.with_values({"features.timestamps": 'word'}), duration=1, route='openai:example-timed')
     assert not response.problems and len(resolved.routes) == 1
     chosen = resolved.routes[0]
     assert chosen.route.eligible and chosen.route.word_timing == 'native'
@@ -266,30 +256,32 @@ def test_whisper_shutdown_warning_preserves_timed_route_eligibility(policy):
     assert chosen.route.warnings == (f'{retirement.service} shutdown announced for {retirement.shutdown_on}',)
     assert chosen.route.warnings[0] in chosen.rationale
     assert RoutePlan.from_bytes(resolved.to_bytes()) == resolved
-    listed = provider_list(ProviderQuery(1), policy, bounds=ProviderBounds(100))
+    listed = provider_list(policy, 1, bounds=ProviderBounds(100))
     whisper = next(row for row in listed.data['routes'] if row['id'] == 'openai:example-timed')
     assert whisper['shutdown'] == chosen.route.shutdown
     assert whisper['warnings'] == list(chosen.route.warnings)
 
 
 @pytest.mark.parametrize("restrictions", [
-    {"max_cost_usd": .000001}, {"credentials": {}}, {"offline": True},
-    {"prefer": "local", "fallback": False}])
+    {"cloud.max_cost_usd": .000001}, {"credentials": {}}, {"routing.offline": True},
+    {"routing.prefer": "local", "routing.fallback": False}])
 def test_diarization_does_not_bypass_policy_restrictions(policy, restrictions):
-    _, resolved = plan(replace(policy, **restrictions), query=ProviderQuery(600, diarization=True))
+    restricted = replace(policy, **restrictions) if "credentials" in restrictions else policy.with_values(restrictions)
+    _, resolved = plan(restricted.with_values({"features.speakers": "require"}), duration=600)
     assert not resolved.routes
 
 
 @pytest.mark.parametrize('restriction,reason,code', [
-    ({'offline': True}, 'offline-mode', ErrorCode.ROUTE_EXHAUSTED),
+    ({'routing.offline': True}, 'offline-mode', ErrorCode.ROUTE_EXHAUSTED),
     ({'credentials': {'openai': True}}, 'credential-absent', ErrorCode.CREDENTIAL_UNAVAILABLE),
-    ({'max_cost_usd': .001}, 'cost-ceiling-exceeded', ErrorCode.COST_CEILING_EXCEEDED),
+    ({'cloud.max_cost_usd': .001}, 'cost-ceiling-exceeded', ErrorCode.COST_CEILING_EXCEEDED),
 ])
 def test_ineligible_designated_model_refuses_with_its_reason_and_no_substitute(policy, tmp_path, restriction,
                                                                                reason, code):
     # Rejects a designated model replaced by a local, cheaper or credentialed route.
     install_assets(policy, tmp_path)
-    response = resolve_plan(PlanRequest(ProviderQuery(600), use_case='technical'), replace(policy, **restriction))
+    restricted = replace(policy, **restriction) if "credentials" in restriction else policy.with_values(restriction)
+    response = resolve_plan(restricted.with_values({"routing.for": 'technical'}), 600)
     resolved = RoutePlan.from_dict(response.data)
     assert not resolved.routes
     skipped = {entry.route.id: entry for entry in resolved.skipped}

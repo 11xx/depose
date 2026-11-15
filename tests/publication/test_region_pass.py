@@ -1,6 +1,5 @@
 from ai_transcribe.evidence import read_bytes
 import json
-from dataclasses import replace
 from pathlib import Path
 import pytest
 from ai_transcribe.domain import (Coverage, CoverageState, ErrorCode, Processing, ResultKind)
@@ -13,7 +12,6 @@ from support.provider_list import install_assets
 from support.regions import low, vocal
 from support.cohere_route import install, engine_worker
 from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.settings import settings_path
 from support.region_pass import FakeAdapter, register, projections
 
 
@@ -22,12 +20,12 @@ def test_pass_precedes_dispatch_binds_inputs_and_is_reused_across_routes(context
     install_assets(policy, tmp_path, profile="cpu")
     register(policy, tmp_path)
     adapter = FakeAdapter([vocal(5), low(100)])
-    request = replace(request, region_mode="gate", also=("local:faster-whisper:cpu:large-v3",))
+    request = request.with_values({"regions.mode": "gate", "routing.also": ("local:faster-whisper:cpu:large-v3",)})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=100),
                      worker=fake_worker, region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED
     assert len(adapter.calls) == 1
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     detection = next(r for r in records(directory) if r.kind == "evidence-pass" and r.data["kind"] == "classify-regions")
     assert detection.data["status"]["processing"] == "succeeded"
     assert detection.data["outputs"] and detection.producer.package == "ai-transcribe.passes"
@@ -51,14 +49,14 @@ def test_instrumental_control_dispatches_only_padded_edges(context, tmp_path):
         chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, text=None, **kwargs)
 
-    result = provide(replace(request, region_mode="gate", requires_regions=True, timing="word"),
+    result = provide(request.with_values({"regions.mode": "gate", "regions.requires_regions": True, "features.timestamps": "word"}),
                      store=store, policy=policy, runner=FakeTools(duration=100), worker=worker,
                      region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED
     assert result.status.result_kind is ResultKind.SUCCESSFUL_EMPTY
     assert [(c["core_start"], c["core_end"], c["input_start"], c["input_end"]) for c in chunks] == [
         (0, 1, 0, 2), (99, 100, 98, 100)]
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     coverage = [Coverage.from_dict(r) for _, rows in projections(directory) for r in rows if r["kind"] == "coverage"]
     assert [(c.start, c.end, c.state) for c in coverage] == [
         (0, 1, CoverageState.TRANSCRIBED_EMPTY), (1, 99, CoverageState.NOT_SELECTED),
@@ -81,46 +79,37 @@ def test_missing_provider_disables_default_regions_and_uses_fixed_windows(contex
         seen.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
-    result = provide(replace(request, region_mode=None), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": "auto"}), store=store, policy=policy,
                      runner=FakeTools(duration=100), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED
     assert result.status.result_kind is ResultKind.NONEMPTY
     assert not result.problems
     assert [(c["core_start"], c["core_end"]) for c in seen] == [(0, 60), (60, 100)]
-    layers = next(r.data["layers"] for r in records(Path(request.bundle_dir)) if r.kind == "evidence-layers")
+    layers = next(r.data["layers"] for r in records(Path(request["output.bundle_dir"])) if r.kind == "evidence-layers")
     assert layers["regions"]["state"] == "not-requested" and not layers["regions"]["requested"]
-    evidence = records(Path(request.bundle_dir))
+    evidence = records(Path(request["output.bundle_dir"]))
     assert not any(r.kind == "evidence-pass" and r.data["kind"] == "classify-regions" for r in evidence)
     resolved = next(r for r in evidence if r.kind == "route-plan").data
-    assert resolved["routes"][0]["region_policy"]["mode"] == {
-        "value": "off", "source": "default: no region provider registered"}
-    assert resolved["request"]["region_policies"]["faster-whisper"]["mode"] == {
-        "value": "observe", "source": "default"}
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert resolved["routes"][0]["region_policy"]["mode"] == "off"
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("mode", ["observe", "gate"])
-@pytest.mark.parametrize("origin", ["request", "settings", "family-settings"])
-def test_missing_explicit_region_provider_is_unavailable_and_partial(context, tmp_path, mode, origin):
+@pytest.mark.parametrize("key", ["regions.mode", "regions.faster-whisper.mode"])
+def test_missing_explicit_region_provider_is_unavailable_and_partial(context, tmp_path, mode, key):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    if origin != "request":
-        path = settings_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        section = "regions.faster-whisper" if origin == "family-settings" else "regions"
-        path.write_text(f'[{section}]\nmode = "{mode}"')
-    request = replace(request, region_mode=mode if origin == "request" else None)
+    request = request.with_values({key: mode})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=100), worker=fake_worker)
     assert result.status.processing is Processing.SUCCEEDED
     assert result.status.result_kind is ResultKind.PARTIAL
     assert any(p.code is ErrorCode.REGIONS_UNAVAILABLE for p in result.problems)
-    evidence = records(Path(request.bundle_dir))
+    evidence = records(Path(request["output.bundle_dir"]))
     layers = next(r.data["layers"] for r in evidence if r.kind == "evidence-layers")
     assert layers["regions"]["state"] == "unavailable" and layers["regions"]["requested"]
     resolved = next(r for r in evidence if r.kind == "route-plan").data
-    assert resolved["routes"][0]["region_policy"]["mode"] == {
-        "value": mode, "source": "request" if origin == "request" else "settings"}
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert resolved["routes"][0]["region_policy"]["mode"] == mode
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_detector_failure_keeps_audio_selected_and_records_unknown(context, tmp_path):
@@ -128,14 +117,14 @@ def test_detector_failure_keeps_audio_selected_and_records_unknown(context, tmp_
     install_assets(policy, tmp_path, profile="cpu")
     register(policy, tmp_path)
     adapter = FakeAdapter([low(30)], failure=RuntimeError("fixture detector failure"))
-    result = provide(replace(request, region_mode="gate"), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": "gate"}), store=store, policy=policy,
                      runner=FakeTools(duration=30), worker=fake_worker, region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED
     assert result.status.result_kind is ResultKind.PARTIAL
     assert any(p.code is ErrorCode.REGIONS_FAILED for p in result.problems)
-    coverage = [r for _, rows in projections(Path(request.bundle_dir)) for r in rows if r["kind"] == "coverage"]
+    coverage = [r for _, rows in projections(Path(request["output.bundle_dir"])) for r in rows if r["kind"] == "coverage"]
     assert any(r["state"] == "classification-unknown" for r in coverage)
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("mode", ["off", "observe", "gate"])
@@ -150,18 +139,18 @@ def test_whisper_unskipped_modes_preserve_fixed_inputs(context, tmp_path, mode, 
         chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
-    result = provide(replace(request, region_mode=mode, region_options={"padding_seconds": padding}), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": mode, "regions.padding_seconds": padding}), store=store, policy=policy,
                      runner=FakeTools(duration=130), worker=worker, region_adapter=FakeAdapter([vocal(130)]))
     assert result.status.processing is Processing.SUCCEEDED
     expected = [(0, 60), (60, 120), (120, 130)]
     assert [(c["core_start"], c["core_end"]) for c in chunks] == expected
     if mode == "gate":
-        plan = next(r.data["plan"] for r in records(Path(request.bundle_dir)) if r.kind == "chunk-plan"
+        plan = next(r.data["plan"] for r in records(Path(request["output.bundle_dir"])) if r.kind == "chunk-plan"
                     and "region_policy" in r.options)
         assert plan["engine_limits"]["max_input_seconds"] is None
         assert not plan["parents"]
     assert [(c["input_start"], c["input_end"]) for c in chunks] == [(0, 61), (59, 121), (119, 130)]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("mode,cells", [("off", [vocal(100)]), ("observe", [vocal(10), low(100)]),
@@ -175,23 +164,22 @@ def test_cohere_observation_and_unskipped_gate_match_off_windows(context, tmp_pa
     def worker(path, *args, **kwargs):
         chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return transcription(path, *args, **kwargs)
-    result = provide(replace(request, region_mode=mode, region_options={"padding_seconds": 3},
-                             engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",)),
+    result = provide(request.with_values({"regions.mode": mode, "regions.padding_seconds": 3, "routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)}),
                      store=store, policy=policy, runner=FakeTools(duration=100), worker=worker,
                      region_adapter=FakeAdapter(cells))
     assert result.status.processing is Processing.SUCCEEDED
     assert [(c["id"], c["core_start"], c["core_end"], c["input_start"], c["input_end"]) for c in chunks] == [
         ("chunk-1.1", 0, 33, 0, 34), ("chunk-1.2", 33, 60, 32, 61),
         ("chunk-2.1", 60, 93, 59, 94), ("chunk-2.2", 93, 100, 92, 100)]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
-@pytest.mark.parametrize("mode", [None, "observe"])
+@pytest.mark.parametrize("mode", ["auto", "observe"])
 def test_registered_provider_must_supply_a_valid_wire_envelope(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     register(policy, tmp_path)
-    result = provide(replace(request, region_mode=mode), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": mode}), store=store, policy=policy,
                      runner=FakeTools(duration=10), worker=fake_worker)
     assert result.status.processing is Processing.FAILED
     assert any(p.code is ErrorCode.INVALID_REQUEST for p in result.problems)
@@ -202,16 +190,16 @@ def test_registered_provider_observes_all_cohere_audio_by_default(context, tmp_p
     install(policy, tmp_path)
     register(policy, tmp_path)
     adapter, calls = FakeAdapter([low(100)]), []
-    request = replace(request, region_mode=None, engine="cohere-transcribe", model="cohere-transcribe",
-                      languages=("pt",))
+    request = request.with_values({"regions.mode": "auto", "routing.model": "cohere-transcribe:cohere-transcribe",
+                                   "hints.languages": ("pt",)})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=100),
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls), region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED, result.problems
     assert calls == ["cohere-transcribe"] and len(adapter.calls) == 1
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     evidence = records(directory)
     route = next(r for r in evidence if r.kind == "route-plan").data["routes"][0]
-    assert route["region_policy"]["mode"] == {"value": "observe", "source": "default"}
+    assert route["region_policy"]["mode"] == "observe"
     plans = [r.data["plan"] for r in evidence if r.kind == "chunk-plan" and "region_policy" in r.options]
     assert plans and all(sum(c["core_end"] - c["core_start"] for c in p["chunks"]) == 100 for p in plans)
     assert not any(r.get("state") == "not-selected" for _, rows in projections(directory) for r in rows)
@@ -222,19 +210,18 @@ def test_mixed_family_policies_share_detection_and_restore_primary_selection(con
     request, policy, store = context
     install(policy, tmp_path)
     register(policy, tmp_path)
-    settings = settings_path()
-    settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text('[regions.cohere-transcribe]\nmode = "gate"\nrequires_regions = true')
     adapter, calls, cloud = FakeAdapter([vocal(5), low(100)]), [], []
     worker = engine_worker(policy, tmp_path, monkeypatch, calls)
-    request = replace(request, region_mode=None, engine="cohere-transcribe", model="cohere-transcribe",
-                      languages=("pt",), also=("openai:gpt-transcribe",))
+    request = request.with_values({"regions.mode": "auto", "routing.model": "cohere-transcribe:cohere-transcribe",
+                                   "hints.languages": ("pt",), "routing.also": ("openai:gpt-transcribe",),
+                                   "regions.cohere-transcribe.mode": "gate",
+                                   "regions.cohere-transcribe.requires_regions": True})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=100), worker=worker,
                      http_transport=lambda payload: cloud.append(payload) or HTTPResponse(200, b'{"text":"Example"}'),
                      region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED and len(adapter.calls) == 1
     assert calls == ["cohere-transcribe"] and len(cloud) == 2
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     evidence = records(directory)
     plans = [r.data["plan"] for r in evidence if r.kind == "chunk-plan" and "region_policy" in r.options]
     assert {p["options"]["region_policy"]["mode"] for p in plans} == {"gate", "observe"}
@@ -275,12 +262,12 @@ def test_language_identification_only_consumes_selected_windows(context, tmp_pat
         output_path.write_text("".join(json.dumps({"schema": "ai-transcribe-worker-output/1", **r}) + "\n" for r in rows))
         return 0
 
-    result = provide(replace(request, region_mode="gate", engine="cohere-transcribe", model="cohere-transcribe"),
+    result = provide(request.with_values({"regions.mode": "gate", "routing.model": "cohere-transcribe:cohere-transcribe"}),
                      store=store, policy=policy, runner=FakeTools(duration=100), worker=worker, region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED, [p.to_dict() for p in result.problems]
     assert calls == ["cohere-transcribe"]
     assert [(c["core_start"], c["core_end"]) for c in lid_windows] == [(0, 6), (99, 100)]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_successful_regions_do_not_mask_unavailable_asr(context, tmp_path):
@@ -291,13 +278,13 @@ def test_successful_regions_do_not_mask_unavailable_asr(context, tmp_path):
     def unavailable(*args, **kwargs):
         raise LocalError("engine-not-installed", "Example unavailable ASR", "Install the ASR runtime.")
 
-    result = provide(replace(request, region_mode="observe", fallback=False), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": "observe", "routing.fallback": False}), store=store, policy=policy,
                      runner=FakeTools(duration=100), worker=unavailable, region_adapter=FakeAdapter([vocal(100)]))
     assert result.status.processing is Processing.UNAVAILABLE
     assert any(p.code is ErrorCode.ENGINE_NOT_INSTALLED for p in result.problems)
 
 
-@pytest.mark.parametrize("mode", [None, "gate"])
+@pytest.mark.parametrize("mode", ["auto", "gate"])
 def test_requirement_refuses_with_recovery_before_inference(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -305,12 +292,12 @@ def test_requirement_refuses_with_recovery_before_inference(context, tmp_path, m
     def forbidden(*args, **kwargs):
         pytest.fail("ASR dispatch without required region provider")
 
-    result = provide(replace(request, region_mode=mode, requires_regions=True, fallback=False),
+    result = provide(request.with_values({"regions.mode": mode, "regions.requires_regions": True, "routing.fallback": False}),
                      store=store, policy=policy, runner=FakeTools(duration=10), worker=forbidden)
     assert result.status.processing is Processing.UNAVAILABLE
     problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_UNAVAILABLE)
     assert any(r.operation == "local register" for r in problem.recovery)
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_changed_binary_is_refused_and_requires_reregistration(context, tmp_path):
@@ -319,7 +306,7 @@ def test_changed_binary_is_refused_and_requires_reregistration(context, tmp_path
     binary = register(policy, tmp_path)
     binary.write_text('#!/bin/sh\nprintf "example-detector 2\\n"\n')
     adapter = FakeAdapter([low(30)])
-    result = provide(replace(request, region_mode="gate", requires_regions=True, fallback=False), store=store,
+    result = provide(request.with_values({"regions.mode": "gate", "regions.requires_regions": True, "routing.fallback": False}), store=store,
                      policy=policy, runner=FakeTools(duration=30), worker=fake_worker, region_adapter=adapter)
     assert result.status.processing is Processing.UNAVAILABLE and adapter.calls == []
     problem = next(p for p in result.problems if p.code is ErrorCode.EXECUTABLE_CHANGED)
@@ -330,8 +317,8 @@ def test_off_never_dispatches_or_requests_region_pass(context, tmp_path):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     adapter = FakeAdapter([low(10)], failure=AssertionError("off dispatched detector"))
-    result = provide(replace(request, region_mode="off"), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": "off"}), store=store, policy=policy,
                      runner=FakeTools(duration=10), worker=fake_worker, region_adapter=adapter)
     assert result.status.processing is Processing.SUCCEEDED and adapter.calls == []
     assert not any(r.kind == "evidence-pass" and r.data["kind"] == "classify-regions"
-                   for r in records(Path(request.bundle_dir)))
+                   for r in records(Path(request["output.bundle_dir"])))

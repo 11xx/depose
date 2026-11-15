@@ -1,4 +1,3 @@
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -8,35 +7,11 @@ from ai_transcribe.request_payload import reconstruct_request
 from ai_transcribe.evidence import verify_bundle, read_bytes
 
 
-def test_retention_policy_changes_reuse_identity_and_keeps_default_compatibility(context):
-    from ai_transcribe.surface import ProvideRequest
-    request = context[0]
-    legacy = request.to_dict()
-    del legacy["request_retention"]
-    restored = ProvideRequest.from_dict(legacy)
-    assert restored.request_retention == "digest"
-    assert request.reuse_dict() == restored.reuse_dict()
-    assert request.reuse_dict() != replace(request, request_retention="full").reuse_dict()
-    with pytest.raises(ValueError, match="request_retention"):
-        replace(request, request_retention="invalid")
-
-
 @pytest.mark.parametrize("mode", ["digest", "full"])
-def test_both_cli_entry_points_forward_retention(context, monkeypatch, capsys, mode):
-    from ai_transcribe import cli, everyday, provider_cli
-    from ai_transcribe.domain import ProviderEnvelope, Processing, Status
-
-    request = context[0]
-    args = cli._parse_args([request.source, "--request-retention", mode])
-    assert everyday._request(args, request.source, None, Path(request.bundle_dir)).request_retention == mode
-    calls = []
-    def provide(value, **options):
-        calls.append(value)
-        return ProviderEnvelope("provide", status=Status(Processing.SUCCEEDED))
-    monkeypatch.setattr(provider_cli, "provide", provide)
-    assert provider_cli.main(["provide", request.source, "--bundle-dir", request.bundle_dir,
-                              "--request-retention", mode]) == 0
-    assert calls[0].request_retention == mode
+def test_the_retention_flag_sets_what_a_bundle_keeps_of_each_cloud_request(mode):
+    from ai_transcribe.provider_cli import provide_request
+    request = provide_request(["example.wav", "--bundle-dir", "example-bundle", "--request-retention", mode])
+    assert request["evidence.requests"] == mode
 
 
 def test_ogg_serial_restoration_preserves_packets_and_valid_checksums(tmp_path, command_timeout):
@@ -63,8 +38,6 @@ def test_ogg_serial_restoration_preserves_packets_and_valid_checksums(tmp_path, 
 
 @pytest.mark.parametrize("retain_source", [False, True])
 def test_recipe_regenerates_from_moved_source_or_retained_bundle(context, tmp_path, retain_source):
-    from dataclasses import replace
-    from pathlib import Path
     from ai_transcribe.cloud import HTTPResponse
     from ai_transcribe.provider import provide
     from ai_transcribe.domain import EvidenceManifest
@@ -75,11 +48,11 @@ def test_recipe_regenerates_from_moved_source_or_retained_bundle(context, tmp_pa
     def transport(payload):
         payloads.append(payload.body)
         return HTTPResponse(200, b'{"text":"Example transcript"}')
-    provide(replace(request, engine="openai", model="gpt-transcribe", retain_source=retain_source),
+    provide(request.with_values({"routing.model": "openai:gpt-transcribe", "custody.retain_source": retain_source}),
         store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     moved = tmp_path / "moved.webm"
-    Path(request.source).rename(moved)
+    Path(request["source.location"]).rename(moved)
     manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     artifact = next(a for a in manifest.files if a.role == "http-request-recipe")
     assert reconstruct_request(directory, artifact.path, source_path=moved, runner=FakeTools(duration=1)) == payloads[0]

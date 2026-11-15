@@ -14,8 +14,11 @@ from pathlib import Path
 
 import httpx
 import pytest
+from support.everyday import run_with
 
 from ai_transcribe import cli, keys
+from ai_transcribe.domain import ProviderFailure
+from ai_transcribe.setups import resolve
 
 SENTINEL = "sk-example-SENTINEL-0123456789abcdefghij"
 BACKENDS = ("openai", "openrouter", "elevenlabs")
@@ -115,9 +118,8 @@ def stores(tmp_path, monkeypatch):
 @pytest.fixture
 def media_tools_in_process(monkeypatch):
     """Answer `ffmpeg` and `ffprobe` in process, for a transcription whose claim is not about the children it starts."""
-    from ai_transcribe import everyday
     from support.media_stages import FakeTools
-    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, runner=FakeTools(duration=1)))
+    run_with(monkeypatch, runner=FakeTools(duration=1))
 
 
 def mode(path):
@@ -176,8 +178,8 @@ SOURCES = [recorded_pass, recorded_secret_service, recorded_file, recorded_comma
 def test_a_key_dispatch_finds_is_never_absent_in_a_plan(stores, configure):
     # Claim: planning and dispatch read one configuration. Rejects a plan-time check that knows fewer sources
     # than the resolver, which reports credential-absent for a key a request would be sent with.
-    from ai_transcribe.provider import ProviderBounds, ProviderPolicy, ProviderQuery, _credentials, provider_list
-    assert _credentials(ProviderPolicy()) == dict.fromkeys(BACKENDS, "credential-absent")
+    from ai_transcribe.provider import ProviderBounds, ProviderPolicy, _credentials, provider_list
+    assert _credentials(ProviderPolicy(resolve())) == dict.fromkeys(BACKENDS, "credential-absent")
     with pytest.raises(keys.KeyUnavailable) as absent:
         keys.resolve("openai")
     assert absent.value.reason == "absent"
@@ -186,8 +188,8 @@ def test_a_key_dispatch_finds_is_never_absent_in_a_plan(stores, configure):
     # A default store that cannot be searched may hold any backend's key, so a plan calls none of them absent.
     others = configure is default_secret_service_unsearchable
     unknown = None if others else "credential-absent"
-    assert _credentials(ProviderPolicy()) == {"openai": None, "openrouter": unknown, "elevenlabs": unknown}
-    plan = provider_list(ProviderQuery(60), ProviderPolicy(), bounds=ProviderBounds(limit=100)).to_dict()
+    assert _credentials(ProviderPolicy(resolve())) == {"openai": None, "openrouter": unknown, "elevenlabs": unknown}
+    plan = provider_list(ProviderPolicy(resolve()), 60, bounds=ProviderBounds(limit=100)).to_dict()
     absent = {route["id"].split(":")[0] for route in plan["data"]["routes"] if "credential-absent" in route["reasons"]}
     cloud = {route["id"].split(":")[0] for route in plan["data"]["routes"]} & set(BACKENDS)
     assert "openai" in cloud and absent == (set() if others else cloud - {"openai"})
@@ -511,9 +513,9 @@ def test_keys_forget_removes_the_record_and_only_a_file_stores_key(stores, capsy
 def test_a_settings_file_with_a_keys_table_is_refused_without_its_values(stores, capsys, tmp_path, text):
     # Claim: settings know nothing about keys, not even a pointer to one. Rejects reading a keys table from
     # settings, and a refusal that repeats anything the table holds.
-    from ai_transcribe.settings import read_settings
+    from ai_transcribe.settings import read as read_settings
     stores.settings.write_text(text)
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(ProviderFailure) as refused:
         read_settings()
     message = str(refused.value)
     assert str(stores.settings) in message and "ai-transcribe key set" in message and "ai-transcribe key use" in message
@@ -589,7 +591,7 @@ def test_a_response_that_could_carry_the_key_is_never_retained(stores, media_too
     monkeypatch.setattr("ai_transcribe.surface.HTTPTransport",
                         lambda: HTTPTransport(transport=httpx.MockTransport(provider)))
     assert cli.main([str(tone(tmp_path / "tone.wav")), "--model", "openrouter:microsoft/mai-transcribe-2",
-                     "--cloud-retry-max-attempts", "1", "--output-dir", str(tmp_path / "output")]) != 0
+                     "--set", "cloud.retry_max_attempts=1", "--output-dir", str(tmp_path / "output")]) != 0
     assert sent and set(sent) == {f"Bearer {SENTINEL}"}
     assert stores.holding() == [] and stores.holding(MASKED) == []
     captured = capfd.readouterr()
@@ -811,13 +813,13 @@ def test_a_key_inside_an_argument_is_refused_and_command_arguments_are_never_sho
 def test_settings_errors_never_repeat_a_name_that_could_be_a_key(stores, text, told):
     # Claim: a table or field name in settings is untrusted text. Rejects a diagnostic that quotes a
     # key-shaped name, and a keys-table refusal that depends on the table coming first.
-    from ai_transcribe.settings import read_settings
+    from ai_transcribe.settings import read as read_settings
     stores.settings.write_text(text)
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(ProviderFailure) as refused:
         read_settings()
     assert SENTINEL not in str(refused.value) and MASKED not in str(refused.value) and told in str(refused.value)
     stores.settings.write_text("[cloud]\nexample_field = 1\n")
-    with pytest.raises(ValueError) as plain:
+    with pytest.raises(ProviderFailure) as plain:
         read_settings()
     assert "example_field" in str(plain.value)  # a short plain name is still named
 
@@ -873,7 +875,7 @@ RECORDS = {"pass": f'store = "pass:{ENTRY}"', "secret-service": 'store = "secret
 def test_planning_reports_a_recorded_store_that_cannot_run_as_dispatch_would(stores, store, reason):
     # Claim: a plan calls a key available only when its store can be asked. Rejects a plan that counts a
     # recorded store whose helper is missing, or whose key file is, and one that then falls through.
-    from ai_transcribe.provider import ProviderBounds, ProviderPolicy, ProviderQuery, _credentials, provider_list
+    from ai_transcribe.provider import ProviderBounds, ProviderPolicy, _credentials, provider_list
     stores.secret("openai", "example-other-key")
     os.environ["AI_TRANSCRIBE_OPENAI_API_KEY"] = "example-one-off-key"
     stores.home.mkdir(parents=True, mode=0o700)
@@ -885,11 +887,11 @@ def test_planning_reports_a_recorded_store_that_cannot_run_as_dispatch_would(sto
         keys.resolve("openai")
     assert dispatch.value.reason == reason
     assert not keys.configured("openai")
-    assert _credentials(ProviderPolicy())["openai"] == f"credential-{reason}"
+    assert _credentials(ProviderPolicy(resolve()))["openai"] == f"credential-{reason}"
     with pytest.raises(keys.KeyUnavailable) as plan:
         keys.check("openai")
     assert plan.value.problem == dispatch.value.problem
-    listed = provider_list(ProviderQuery(60), ProviderPolicy(), bounds=ProviderBounds(limit=100)).to_dict()
+    listed = provider_list(ProviderPolicy(resolve()), 60, bounds=ProviderBounds(limit=100)).to_dict()
     reasons = {reason for route in listed["data"]["routes"] if route["id"].startswith("openai:") for reason in route["reasons"]}
     assert f"credential-{reason}" in reasons and "credential-absent" not in reasons
 
@@ -1082,9 +1084,9 @@ def test_a_generation_lookup_decides_from_a_response_it_does_not_retain(tmp_path
 def test_a_file_that_does_not_parse_is_reported_by_position_only(stores, capsys, tmp_path, text):
     # Claim: no message is built from a parser's own words about a file a person wrote. Rejects repeating a
     # decode error, which quotes the name it tripped on.
-    from ai_transcribe.settings import read_settings
+    from ai_transcribe.settings import read as read_settings
     stores.settings.write_text(text)
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(ProviderFailure) as refused:
         read_settings()
     message = str(refused.value)
     assert SENTINEL not in message and MASKED not in message
@@ -1116,7 +1118,7 @@ BILLING_WORDS = {"reported-charge", "output-present", "unverified", "documented-
 # The request record of a withheld response, complete: every name at the top, every name below it, and every
 # string the tool writes there, as a literal or as the form of a value the tool makes.
 RECORD_FIELDS = {
-    "attempt_id", "attempt_limit", "attempt_number", "attempt_state", "authority", "billing", "cloud_text_legacy",
+    "attempt_id", "attempt_limit", "attempt_number", "attempt_state", "authority", "billing",
     "cumulative_job_wait_seconds", "cumulative_wait_seconds", "dispatch_job_offset_seconds", "dispatched_at_utc",
     "estimated_cost_usd", "http_status", "interval", "pacing", "payload_sha256", "problems", "provider_options",
     "provider_reported_cost_usd", "request", "request_retention", "request_sha256", "requested_model", "response",
@@ -1274,7 +1276,7 @@ def test_a_null_beside_a_number_gives_the_same_charge_kept_or_withheld(stores, m
     costs, printed = [], []
     for name, headers in (("kept", {}), ("withheld", {"x-debug-credential": SENTINEL})):
         (tmp_path / name).mkdir()
-        run_against(monkeypatch, tmp_path / name, [(status, headers, body)], "--cloud-retry-max-attempts", "1",
+        run_against(monkeypatch, tmp_path / name, [(status, headers, body)], "--set", "cloud.retry_max_attempts=1",
                     "--model", "openrouter:microsoft/mai-transcribe-2")
         request = cloud_requests(tmp_path / name / "output")[0]
         assert (request["response"] is None) == (name == "withheld")

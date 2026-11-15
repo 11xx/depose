@@ -6,7 +6,6 @@ from ai_transcribe.request_payload import assemble, recipe, validate, reconstruc
 from ai_transcribe.evidence import verify_bundle
 from support.evidence import writer
 import json
-from dataclasses import replace
 from pathlib import Path
 from ai_transcribe.evidence import read_bytes
 
@@ -71,7 +70,7 @@ def test_caller_retention_is_recorded_without_embedding_job_store_audio(context,
 
     request, policy, store = context
     engine, model = route.split(":", 1)
-    request = replace(request, engine=engine, model=model, request_retention=mode)
+    request = request.with_values({"routing.model": f"{engine}:{model}", "evidence.requests": mode})
     bodies = []
     def transport(value):
         bodies.append(value.body)
@@ -79,9 +78,9 @@ def test_caller_retention_is_recorded_without_embedding_job_store_audio(context,
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=1),
                      http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     snapshot = store.job_status(result.job_id)
-    assert snapshot.submission.request["request_retention"] == mode
+    assert snapshot.submission.request["request"]["evidence"]["requests"] == mode
     policy_record, = [r.data for r in records(directory) if r.kind == "request-retention"]
     assert policy_record["mode"] == mode
     assert policy_record["job_store_payload_storage"] == "artifact-reference"
@@ -99,7 +98,7 @@ def test_caller_retention_is_recorded_without_embedding_job_store_audio(context,
     assert "payload_recipe" not in child.request
     assert bodies[0] not in json_bytes(child.request)
     if mode == "full":
-        Path(request.source).unlink()
+        Path(request["source.location"]).unlink()
         assert read_bytes(directory / request_artifact) == bodies[0]
         assert reconstruct_request(directory, request_artifact) == bodies[0]
         assert reconstruct_snapshot(directory, child.request) == bodies[0]

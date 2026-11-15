@@ -1,7 +1,6 @@
-from ai_transcribe.provider import ProviderQuery
-from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
+from ai_transcribe.resolution import RoutePlan, resolve_plan
 
 
-def plan(policy, *, query=None, preset=None, route=None):
-    response = resolve_plan(PlanRequest(query or ProviderQuery(600), preset=preset, route=route), policy)
+def plan(policy, *, duration=600, route=None):
+    response = resolve_plan(policy, duration, route=route)
     return response, RoutePlan.from_dict(response.data)

@@ -91,8 +91,6 @@ class EngineContext:
     timing: str = "any"
     # Requested speaker mode applied on the route; None leaves provider labels hidden.
     speakers: str | None = None
-    cloud_text: dict | None = None
-    cloud_text_legacy: bool = False
     window_languages: dict | None = None
     language_ref: Reference | None = None
     request_retention: str = "digest"

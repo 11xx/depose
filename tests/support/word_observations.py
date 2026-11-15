@@ -29,11 +29,11 @@ class Scribe:
 
 def scribe_job(context, model, mode="require", provider=None):
     request, policy, store = context
-    request = replace(request, engine="openrouter", model=model, features={"word_confidence": mode})
+    request = request.with_values({"routing.model": f"openrouter:{model}", "features.word_confidence": mode})
     transport = Scribe(f"{model.split('/')[1]}-qualification-2026-10-10.json", provider)
     result = provide(request, store=store, policy=replace(policy, as_of="2026-10-12"),
                      runner=FakeTools(duration=8), http_transport=transport)
-    return Path(request.bundle_dir), result, transport.live
+    return Path(request["output.bundle_dir"]), result, transport.live
 
 
 def bound(directory):

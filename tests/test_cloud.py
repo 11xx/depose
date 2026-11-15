@@ -37,7 +37,7 @@ def test_openai_exact_payload_grant_response_and_summary(context):
         assert "payload_base64" not in child.request
         assert child.request["payload_bytes"] == len(payload.body)
         from ai_transcribe.request_payload import assemble
-        saved = json.loads(read_bytes(Path(request.bundle_dir) / child.request["payload_artifact"]["path"]))
+        saved = json.loads(read_bytes(Path(request["output.bundle_dir"]) / child.request["payload_artifact"]["path"]))
         audio = payload.body.split(b'filename="audio.m4a"', 1)[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
         assert assemble(saved, audio) == payload.body
         assert child.request["payload_sha256"] == str(Sha256.of(payload.body))
@@ -54,7 +54,7 @@ def test_openai_exact_payload_grant_response_and_summary(context):
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert [c[0] for c in calls] == ["grant", "grant", "http"]
     assert calls[1][1] == calls[2][1]
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     native = next(r for r in records(directory) if r.kind == "cloud-request")
     assert read_bytes(directory / native.data["response"]["path"]) == body
     assert native.data["requested_model"] == "gpt-transcribe"
@@ -81,7 +81,7 @@ def test_timeout_retains_indeterminate_attempt_and_never_resends(context):
     assert ErrorCode.DISPATCH_INDETERMINATE in {p.code for p in result.problems}
     run(result.job_id, store=store, http_transport=timeout)
     assert len(calls) == 1
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_remote_authority_denial_sends_nothing(context):
@@ -123,7 +123,7 @@ def test_price_is_rechecked_before_each_request(context, monkeypatch, change, co
     assert code in {p.code for p in result.problems}
     assert result.status.processing is Processing.UNAVAILABLE
     assert result.status.result_kind.value == "partial"
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_404_after_success_does_not_restart_another_route(context):
@@ -145,7 +145,7 @@ def test_cumulative_ceiling_cannot_be_reset_by_fallback(context):
     def transport(payload):
         calls.append(payload)
         return HTTPResponse(404, b'{"error":{"message":"unavailable"}}')
-    result = provide(replace(request, max_cost_usd=.003), store=store, policy=policy,
+    result = provide(request.with_values({"cloud.max_cost_usd": .003}), store=store, policy=policy,
                      runner=TransportTools(duration=60), http_transport=transport)
     assert len(calls) == 1
     assert ErrorCode.COST_CEILING_EXCEEDED in {p.code for p in result.problems}
@@ -157,7 +157,7 @@ def test_cumulative_ceiling_cannot_be_reset_by_fallback(context):
                                               ("2027-02-01", .2, ErrorCode.COST_UNVERIFIABLE)])
 def test_cost_policy_refuses_without_any_http_request(context, as_of, ceiling, code):
     request, policy, store = context
-    result = provide(replace(request, max_cost_usd=ceiling), store=store, policy=replace(policy, as_of=as_of),
+    result = provide(request.with_values({"cloud.max_cost_usd": ceiling}), store=store, policy=replace(policy, as_of=as_of),
                      runner=TransportTools(duration=60), http_transport=lambda r: pytest.fail("cost refusal dispatched"))
     assert result.status.processing is Processing.UNAVAILABLE
     assert code in {p.code for p in result.problems}
@@ -173,7 +173,7 @@ def test_reported_cost_and_padding_guard_later_requests(context):
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=121), http_transport=transport)
     assert len(calls) == 1
     assert ErrorCode.COST_CEILING_EXCEEDED in {p.code for p in result.problems}
-    assert summary(Path(request.bundle_dir))["inference"]["actual_cost_usd"] == .2
+    assert summary(Path(request["output.bundle_dir"]))["inference"]["actual_cost_usd"] == .2
 
 
 def test_interruption_keeps_partial_cloud_output_and_indeterminate_dispatch(context):
@@ -190,7 +190,7 @@ def test_interruption_keeps_partial_cloud_output_and_indeterminate_dispatch(cont
     assert store.job_status(result.job_id).attempts[-1].state is AttemptState.INDETERMINATE
     run(result.job_id, store=store, http_transport=transport)
     assert len(calls) == 2
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_fallback_crosses_backends_using_the_same_shared_plan(context):
@@ -205,7 +205,7 @@ def test_fallback_crosses_backends_using_the_same_shared_plan(context):
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == [("openrouter", "microsoft/mai-transcribe-2"),
                      ("openrouter", "example/steady"), ("openai", "gpt-transcribe")]
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     plans = [r for r in records(directory) if r.kind == "transport-plan"]
     assert len({r.options["source_plan_id"] for r in plans}) == 1
     assert summary(directory)["inference"]["actual_cost_usd"] is None
@@ -217,7 +217,7 @@ def test_fallback_crosses_backends_using_the_same_shared_plan(context):
 
 def test_cloud_does_not_dispatch_a_final_sliver(context):
     request, policy, store = context
-    request = replace(request, engine="openrouter", model="example/cheapest", max_cost_usd=.01)
+    request = request.with_values({"routing.model": "openrouter:example/cheapest", "cloud.max_cost_usd": .01})
     intervals = []
     def transport(payload):
         attempt = store.job_status(job_id).attempts[-1]
@@ -232,7 +232,7 @@ def test_cloud_does_not_dispatch_a_final_sliver(context):
     assert intervals == [(0, 60), (60, 120.0135)]
     assert result.counts["coverage"] == 0
     assert len(store.job_status(job_id).attempts) == 3
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     segmentation = next(r for r in records(directory) if r.kind == "segmentation")
     assert [(r["start"], r["end"]) for r in segmentation.data["speech_map"]["regions"]] == intervals
     assert summary(directory)["coverage"]["missing"] == []
@@ -249,7 +249,7 @@ def test_oom_load_failure_is_a_cost_guarded_cloud_fallback(context, tmp_path, ce
     def transport(payload):
         calls.append(payload)
         return HTTPResponse(200, b'{"text":"Example"}')
-    result = provide(replace(request, max_cost_usd=ceiling), store=store, policy=policy,
+    result = provide(request.with_values({"cloud.max_cost_usd": ceiling}), store=store, policy=policy,
                      runner=TransportTools(duration=60), worker=load_failure_worker("CUDA failed with error out of memory"),
                      http_transport=transport)
     assert result.status.processing is expected, result.to_dict()
@@ -257,10 +257,10 @@ def test_oom_load_failure_is_a_cost_guarded_cloud_fallback(context, tmp_path, ce
     if ceiling:
         reason = result.data["fallbacks"][0]["reason"]
         assert reason["code"] == "local-resources-unavailable" and reason["message"] == "CUDA failed with error out of memory"
-        assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == "local-resources-unavailable"
+        assert summary(Path(request["output.bundle_dir"]))["inference"]["fallback_reason"] == "local-resources-unavailable"
     else:
         assert {ErrorCode.LOCAL_RESOURCES_UNAVAILABLE, ErrorCode.COST_CEILING_EXCEEDED} <= {p.code for p in result.problems}
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -271,7 +271,7 @@ def test_bounded_or_interrupted_response_declares_gap(context, interrupted):
                      http_transport=lambda r: HTTPResponse(200, body, interrupted=interrupted))
     assert result.status.processing is Processing.FAILED
     assert result.status.reference_integrity.value == "missing"
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     native = next(r for r in records(directory) if r.kind == "cloud-request")
     assert read_bytes(directory / native.data["response"]["path"]) == body[:RESPONSE_MAX_BYTES]
     assert native.data["response_interrupted"] is interrupted
@@ -293,7 +293,7 @@ def test_cloud_projection_preserves_available_timing(context, native, origin, wo
                      http_transport=lambda r: HTTPResponse(200, json.dumps(native).encode()))
     assert result.status.processing is Processing.SUCCEEDED
     assert result.counts["words"] == words
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     data = summary(directory)
     assert data["projection"]["timing_origins"] == ([origin] if origin else [])
     rows = [json.loads(line) for line in read_bytes(directory / data["projection"]["file"]).splitlines()]
@@ -315,11 +315,11 @@ def test_upload_subdivision_retains_parent_intervals_and_projection_lineage(cont
     def transport(payload):
         calls.append(json.loads(payload.body))
         return HTTPResponse(200, b'{"text":"Example", "words":[{"word":"Example", "start":0.1,"end":0.2}]}')
-    result = provide(replace(request, engine="openrouter", model=model), store=store, policy=policy,
+    result = provide(request.with_values({"routing.model": f"openrouter:{model}"}), store=store, policy=policy,
                      runner=TransportTools(duration=4), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert len(calls) == 2 and result.counts["words"] == 0
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     plan_record = next(r for r in records(directory) if r.kind == "transport-plan")
     plan = plan_record.data["plan"]
     assert [(c["core_start"], c["core_end"]) for c in plan["chunks"]] == [(0, 2), (2, 4)]
@@ -349,14 +349,14 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
         out.setsampwidth(2)
         out.setframerate(16000)
         out.writeframes(b"\x00\x00" * 32000)
-    request = replace(request, source=str(source), engine=backend, model=model)
+    request = request.with_values({"source.location": str(source), "routing.model": f"{backend}:{model}"})
     payloads = []
     def transport(request):
         payloads.append(request)
         return HTTPResponse(200, b'{"text":"Example"}')
     result = provide(request, store=store, policy=policy, http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     plan = next(r for r in records(directory) if r.kind == "transport-plan")
     adaptation = plan.data["adaptations"][0]
     assert adaptation["format"] == extension
@@ -409,7 +409,7 @@ def test_transport_balances_three_children_above_the_minimum(context, monkeypatc
         intervals.append(attempt.request["chunk"])
         assert len(base64.b64decode(json.loads(payload.body)["input_audio"]["data"])) <= 70000
         return HTTPResponse(200, b'{"text":"Example"}')
-    request = replace(request, engine="openrouter", model=model)
+    request = request.with_values({"routing.model": f"openrouter:{model}"})
     submitted = provide(request, wait=False, store=store)
     job_id = submitted.job_id
     result = run(job_id, store=store, policy=policy, runner=TransportTools(duration=6.0135), http_transport=transport)
@@ -418,7 +418,7 @@ def test_transport_balances_three_children_above_the_minimum(context, monkeypatc
     assert all(c["core_end"] - c["core_start"] >= 2 for c in intervals)
     assert intervals[0]["core_start"] == 0 and intervals[-1]["core_end"] == 6.0135
     assert all(left["core_end"] == right["core_start"] for left, right in zip(intervals, intervals[1:]))
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     plan = next(r for r in records(directory) if r.kind == "transport-plan")
     assert plan.options["min_region_seconds"] == 2 and plan.options["min_region_samples"] == 32000
     assert all(c["parent_id"] == "chunk-1" for c in plan.data["plan"]["chunks"])
@@ -434,13 +434,13 @@ def test_transport_refuses_uploads_that_require_subminimum_children(context, mon
     original = catalog.cloud_candidates
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c,
         media_policy=replace(c.media_policy, max_chunk_bytes=cap)) if c.model == model else c for c in original()))
-    result = provide(replace(request, engine="openrouter", model=model), store=store, policy=policy,
+    result = provide(request.with_values({"routing.model": f"openrouter:{model}"}), store=store, policy=policy,
                      runner=TransportTools(duration=duration), http_transport=lambda r: pytest.fail("sub-minimum upload dispatched"))
     assert result.status.processing is Processing.FAILED
     assert len(store.job_status(result.job_id).attempts) == 1
     problem = next(p for p in result.problems if p.code is ErrorCode.INVALID_REQUEST)
     assert problem.field == "transport" and "sub-minimum" in problem.message
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     refusal = next(r for r in records(directory) if r.kind == "transport-refusal")
     assert refusal.options["min_region_seconds"] == 2 and refusal.options["min_region_samples"] == 32000
     assert refusal.data["adaptations"] == []
@@ -456,13 +456,12 @@ def test_transport_refuses_uploads_that_require_subminimum_children(context, mon
 @pytest.mark.parametrize("status", [400, 401, 404, 413, 422, 500, 503])
 def test_http_error_bodies_are_retained_verbatim(context, status, backend):
     request, policy, store = context
-    request = cloud_request(request) if backend == "openai" else replace(
-        request, engine="openrouter", model="microsoft/mai-transcribe-2")
+    request = cloud_request(request) if backend == "openai" else request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2"})
     body = b'  <error>Example upstream failure\x00\xff</error>\n'
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1),
                      http_transport=lambda r: HTTPResponse(status, body))
     assert result.status.processing is (Processing.UNAVAILABLE if status in (401, 404, 500, 503) else Processing.FAILED)
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     native = next(r for r in records(directory) if r.kind == "cloud-request")
     if status == 401:  # an authentication failure's body is never retained
         assert native.data["response"] is None and native.data["response_withheld"] == "credential"
@@ -482,7 +481,7 @@ def test_http_error_bodies_are_retained_verbatim(context, status, backend):
 ])
 def test_openrouter_uses_measured_catalog_contract(context, model, extension, cap):
     request, policy, store = context
-    request = replace(request, engine="openrouter", model=model)
+    request = request.with_values({"routing.model": f"openrouter:{model}"})
     calls = []
     def transport(payload):
         data = json.loads(payload.body)
@@ -498,7 +497,7 @@ def test_openrouter_uses_measured_catalog_contract(context, model, extension, ca
     result = provide(request, store=store, policy=policy, runner=tools, http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert len(calls) == 2
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     data = summary(directory)
     assert data["inference"]["actual_cost_usd"] == .006
     assert data["projection"]["timing_origins"] == ["chunk-only"]

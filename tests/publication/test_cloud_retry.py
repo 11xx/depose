@@ -1,5 +1,4 @@
 import json
-from dataclasses import replace
 from pathlib import Path
 import httpx
 import pytest
@@ -27,9 +26,9 @@ def test_retry_records_each_authorized_attempt_and_reported_cost(context, mocked
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert mocked_wait == [2] and len(calls) == 2
-    assert next(r.data for r in records(Path(request.bundle_dir))
+    assert next(r.data for r in records(Path(request["output.bundle_dir"]))
                 if r.kind == "provider-outcome")["actual_cost_usd"] is None
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     attempts = sorted((r.data for r in records(directory) if r.kind == "cloud-request"),
                       key=lambda r: r["attempt_number"])
     assert attempts[0]["http_status"] == status
@@ -71,14 +70,14 @@ def test_retries_then_next_cloud_then_allowed_local(context, tmp_path, monkeypat
     def worker(*args, **kwargs):
         calls.append("local")
         return fake_worker(*args, **kwargs)
-    result = provide(replace(request, prefer="cloud", fallback=local), store=store, policy=policy,
+    result = provide(request.with_values({"routing.prefer": "cloud", "routing.fallback": local}), store=store, policy=policy,
                      runner=FakeTools(duration=1), worker=worker, http_transport=transport)
     assert calls == [models[0]] * 3 + [models[1]] * 3 + (["local"] if local else [])
     assert result.status.processing is (Processing.SUCCEEDED if local else Processing.UNAVAILABLE)
     assert result.data["fallbacks"][0]["from_route"] == f"openrouter:{models[0]}"
     assert result.data["fallbacks"][0]["to_route"] == f"openrouter:{models[1]}"
     assert len(result.data["fallbacks"]) == (2 if local else 1)
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("status", [520, 521, 522, 523, 524])
@@ -93,7 +92,7 @@ def test_edge_errors_retry_with_unverified_reserved_billing(context, mocked_wait
     result = provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED and len(calls) == 2
     assert mocked_wait == [1]
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     failure = next(r.data for r in records(directory) if r.kind == "cloud-request" and r.data["http_status"] == status)
     assert failure["billing"] == "unverified" and failure["retry_scheduled"]
     outcome = next(r.data for r in records(directory) if r.kind == "provider-outcome")

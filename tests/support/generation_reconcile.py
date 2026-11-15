@@ -18,6 +18,6 @@ def source_bundle(context):
         HTTPResponse(200, b'{"text":"Example"}', headers={"x-generation-id": "gen-known"}),
         HTTPResponse(200, b'{"text":"Other","usage":{"cost":0}}', headers={"x-generation-id": "gen-later"})],
         lambda identifier: metadata(identifier, .001) if identifier == "gen-known" else HTTPResponse(401, b'{"error":{}}'))
-    result, directory = execute(context, transport, also=("example/cheapest",))
+    result, directory = execute(context, transport, values={"routing.also": ("example/cheapest",)})
     assert result.status.processing is Processing.SUCCEEDED
     return directory

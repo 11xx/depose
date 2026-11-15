@@ -1,0 +1,387 @@
+"""One request, one result: the field table, the layers of defaults, and what every call returns."""
+import io
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+import support
+from ai_transcribe import catalog, commands, engine, reference, setups
+from ai_transcribe.domain import ErrorCode, EvidenceRecord, Problem, Processing, ProviderFailure, ResultKind, Status
+from ai_transcribe.evidence import read_bytes, verify_bundle
+from ai_transcribe.provider_cli import provide_request
+from ai_transcribe.request import FIELDS, SCHEMA, TABLE, Request, assignments
+from ai_transcribe.resolution import RoutePlan, resolve_plan
+from ai_transcribe.result import Bundle, Cost, Result, render, status_word
+from ai_transcribe.setups import resolve
+from ai_transcribe.surface import plan_digest, run, submit
+from support.catalog import OPENROUTER_CHEAPEST, OPENROUTER_RELAY
+from support.media_stages import FakeTools
+from support.provider_list import install_assets
+from support.provider_surface import fake_worker, records
+from support.settings import configure
+
+FIELD_SETUP = """
+[setups.field.routing]
+prefer = "cloud"
+fallback = false
+[setups.field.cloud]
+max_cost_usd = 0.5
+[setups.field.hints]
+languages = ["en"]
+"""
+
+
+def planned(capsys, argv, policy, **seams):
+    """The result document `plan` prints for a command line, planned for ten minutes of audio."""
+    code = commands.plan_command([*argv, "--json"], policy=policy, runner=FakeTools(duration=600), **seams)
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.fixture
+def source(tmp_path):
+    path = tmp_path / "example.wav"
+    path.write_bytes(b"example audio")
+    return str(path)
+
+
+def test_one_request_plans_alike_from_flags_a_document_and_a_setup(capsys, policy, source):
+    """The same fields reach the same request and the same plan however they arrive; a form that
+    resolved a field differently would change both digests."""
+    configure(FIELD_SETUP)
+    document = {"routing": {"prefer": "cloud", "fallback": False}, "cloud": {"max_cost_usd": 0.5},
+                "hints": {"languages": ["en"]}}
+    forms = {
+        "flags": planned(capsys, [source, "--prefer", "cloud", "--no-fallback", "--max-cost", "0.5", "--language", "en"], policy),
+        "document": planned(capsys, [source, "--request", "-"], policy, stdin=io.StringIO(json.dumps(document))),
+        "setup": planned(capsys, [source, "--setup", "field"], policy),
+        "set": planned(capsys, [source, "--set", "routing.prefer=cloud", "--set", "routing.fallback=false",
+                                "--set", "cloud.max_cost_usd=0.5", "--set", "hints.languages=en"], policy),
+    }
+    assert {code for code, _ in forms.values()} == {0}
+    assert len({result["plan"]["sha256"] for _, result in forms.values()}) == 1
+    assert len({result["request_sha256"] for _, result in forms.values()}) == 1
+    _, other = planned(capsys, [source, "--prefer", "cloud", "--no-fallback", "--max-cost", "0.6", "--language", "en"], policy)
+    assert other["plan"]["sha256"] != forms["flags"][1]["plan"]["sha256"]
+
+
+@pytest.mark.parametrize("arrival", ["document", "set", "flag", "settings", "setup"])
+def test_an_unknown_key_is_refused_by_name_wherever_it_arrives(arrival, capsys, policy, source):
+    argv, stdin = [source], None
+    if arrival == "document":
+        argv, stdin = [source, "--request", "-"], io.StringIO('{"routing": {"prefre": "cloud"}}')
+    elif arrival == "set":
+        argv = [source, "--set", "routing.prefre=cloud"]
+    elif arrival == "flag":
+        argv = [source, "--prefre", "cloud"]
+    elif arrival == "settings":
+        configure('[routing]\nprefre = "cloud"\n')
+    else:
+        configure('[setups.notes.routing]\nprefre = "cloud"\n')
+        argv = [source, "--setup", "notes"]
+    code, result = planned(capsys, argv, policy, stdin=stdin)
+    problem, = result["problems"]
+    assert code == 2 and result["status"] == "refused" and problem["code"] == "unknown-key"
+    assert "prefre" in problem["field"] and problem["field"] in problem["message"]
+
+
+def test_each_layer_overrides_the_one_before(monkeypatch):
+    """Defaults, the settings file's top level, the built-in setup, `[setups.NAME]`, then the call."""
+    key, name = "cloud.max_cost_usd", "probe"
+    monkeypatch.setitem(setups.BUILT_IN, name, {key: 0.33})
+    assert resolve()[key] == TABLE[key].default == 0.20
+    configure("[cloud]\nmax_cost_usd = 0.31\n")
+    assert resolve()[key] == 0.31
+    assert resolve(setup=name)[key] == 0.33
+    configure("[cloud]\nmax_cost_usd = 0.31\n[setups.probe.cloud]\nmax_cost_usd = 0.34\n")
+    assert resolve(setup=name)[key] == 0.34
+    assert resolve(setup=name, call={key: 0.35})[key] == 0.35
+    assert resolve(setup="cli")[key] == 0.31
+
+
+def test_every_flag_run_accepts_is_generated_from_the_table():
+    """A flag declared beside the table would be one the table's documentation, validation and digest never saw."""
+    parser = commands.request_parser("ai-transcribe run", "")
+    generated = {option for field in FIELDS if field.flag and field.flag.startswith("--")
+                 for option in ((field.flag, "--no-" + field.flag[2:]) if field.kind == "boolean" else (field.flag,))}
+    actions = [action for action in parser._actions if action.dest != "help"]
+    assert {option for action in actions for option in action.option_strings} == generated | set(commands.CALL_OPTIONS)
+    assert {action.dest for action in actions if not action.option_strings} == {
+        field.key for field in FIELDS if field.flag and not field.flag.startswith("--")}
+    assert not [field.key for field in FIELDS if field.key.startswith(("cloud.retry", "cloud.pacing")) and field.flag]
+
+
+def cloud_plan(policy, values, monkeypatch):
+    preset = replace(catalog.PRESETS["cheap"], candidates=(OPENROUTER_RELAY, OPENROUTER_CHEAPEST))
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS, "cheap": preset})
+    plan = RoutePlan.from_dict(resolve_plan(policy.with_values({"routing.prefer": "cloud", "routing.preset": "cheap",
+                                                                **values}), 60).data)
+    return [entry.route.id for entry in plan.routes], {entry.route.id: entry.eligibility_reasons for entry in plan.skipped}
+
+
+def test_zdr_keeps_only_routes_the_catalog_marks_zero_retention_and_no_cloud_keeps_none_that_leave_the_machine(
+        policy, tmp_path, monkeypatch):
+    install_assets(policy, tmp_path)
+    relay, cheapest = (f"openrouter:{row.model}" for row in (OPENROUTER_RELAY, OPENROUTER_CHEAPEST))
+    assert not OPENROUTER_RELAY.zdr and OPENROUTER_CHEAPEST.zdr
+    routes, _ = cloud_plan(policy, {}, monkeypatch)
+    assert routes[:2] == [relay, cheapest]
+    routes, skipped = cloud_plan(policy, {"routing.zdr": True}, monkeypatch)
+    assert cheapest in routes and relay not in routes and skipped[relay] == ("data-policy-denied",)
+    routes, skipped = cloud_plan(policy, {"routing.cloud": False}, monkeypatch)
+    assert routes and all(route.startswith("local:") for route in routes)
+    assert skipped[relay] == skipped[cheapest] == ("data-policy-denied",)
+
+
+def test_dictation_does_not_fall_back_after_a_cost_refusal_and_notes_does(policy, tmp_path):
+    install_assets(policy, tmp_path)
+    call = {"routing.prefer": "cloud", "cloud.max_cost_usd": 0.0001}
+    plans = {name: resolve_plan(replace(policy, request=resolve(setup=name, call=call)), 3600) for name in ("dictation", "notes")}
+    assert not plans["dictation"].data["routes"]
+    assert plans["dictation"].problems[0].code is ErrorCode.COST_CEILING_EXCEEDED
+    routes = [entry["route"]["id"] for entry in plans["notes"].data["routes"]]
+    assert routes and all(route.startswith("local:") for route in routes)
+    assert {entry["activation"] for entry in plans["notes"].data["routes"]} == {"cloud-route-unavailable"}
+    assert all(resolve(setup=name)["routing.zdr"] for name in plans) and not resolve(setup="cli")["routing.zdr"]
+
+
+PROVENANCE = ("policy_sources", "routing_policy", "feature_sources", "region_policy_sources", "cloud_retry_frozen",
+              "cloud_text_frozen", "features_frozen")
+
+
+def keys_of(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from keys_of(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from keys_of(item)
+
+
+def test_a_bundle_holds_the_resolved_request_and_a_resume_plans_from_it_alone(context, tmp_path):
+    """The job runs the request it was submitted with: a settings file changed before the run moves nothing."""
+    base, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    configure("[cloud]\nmax_cost_usd = 0.05\n[routing]\nfallback = false\n")
+    request = resolve(call={key: base[key] for key in ("source.location", "source.info_json", "output.bundle_dir", "regions.mode")})
+    assert request["cloud.max_cost_usd"] == 0.05 and not request["routing.fallback"]
+    submitted = submit(request, store=store)
+    entry = store.job_status(submitted.job_id).submission.request
+    configure('[cloud]\nmax_cost_usd = 0.9\n[routing]\nprefer = "cloud"\n')
+    result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=1), worker=fake_worker)
+    assert result.status.processing is Processing.SUCCEEDED
+    written = records(Path(request["output.bundle_dir"]))
+    kept, = (record for record in written if record.kind == "request")
+    assert Request.from_document(kept.data).stored() == {key: entry[key] for key in ("schema", "request")}
+    assert kept.data["cloud"]["max_cost_usd"] == 0.05 and kept.data["routing"] | {"prefer": "local", "fallback": False} == kept.data["routing"]
+    assert not {key for record in written for key in keys_of(record.to_dict())} & set(PROVENANCE)
+    assert not set(keys_of(entry)) & set(PROVENANCE)
+    outcome, = (record for record in written if record.kind == "provider-outcome")
+    replanned = engine.plan(Request.from_document(kept.data), policy=policy, runner=FakeTools(duration=1))
+    assert outcome.data["plan_sha256"] == replanned.plan["sha256"]
+    assert outcome.data["plan_sha256"] == str(plan_digest(record.data for record in written if record.kind == "route-plan"))
+
+
+def test_a_job_stored_without_a_request_is_refused_by_name_and_left_in_the_store(tmp_path, context):
+    _, policy, store = context
+    older = {"source": "/srv/media/example.webm", "bundle_dir": str(tmp_path / "older"), "price_max_age_days": 90}
+    receipt = store.submit(older, operation_key="older")
+    with pytest.raises(ProviderFailure) as refused:
+        run(receipt.job_id, store=store, policy=policy)
+    assert refused.value.problem.code is ErrorCode.JOB_OUTDATED and "submit it again" in refused.value.problem.message
+    assert store.job_status(receipt.job_id).submission.request == older and not (tmp_path / "older").exists()
+
+
+def test_a_bundle_written_without_a_request_record_still_verifies_and_reads():
+    """A bundle that predates the request record is told apart by lacking one, and is read as before."""
+    bundle = support.FIXTURES / "conversion" / "bundle"
+    assert verify_bundle(bundle) == ()
+    manifest = json.loads(read_bytes(bundle / "manifest.json"))
+    kinds = {EvidenceRecord.from_bytes(read_bytes(bundle / item["path"])).kind for item in manifest["records"]}
+    assert kinds and "request" not in kinds and engine.recorded_request(bundle) is None
+
+
+def test_the_generated_reference_matches_the_table():
+    assert (support.FIXTURES.parents[1] / "docs" / "request.md").read_text("utf-8") == reference.document()
+
+
+def test_bare_setup_prints_the_verbs_and_reads_no_settings_file(capsys):
+    configure("this is not a settings file [")
+    assert commands.setup_command([]) == 0
+    shown = capsys.readouterr()
+    assert all(f"  {verb}" in shown.out for verb in ("list", "show NAME")) and not shown.err
+    assert commands.setup_command(["list"]) == 2 and "settings" in capsys.readouterr().err
+
+
+def test_setup_list_names_the_users_setups_and_show_prints_the_whole_request(capsys):
+    configure("[setups.field.routing]\nzdr = true\n[setups.notes.cloud]\nmax_cost_usd = 0.4\n")
+    assert commands.setup_command(["list"]) == 0
+    assert capsys.readouterr().out.split() == ["cli", "evidence", "notes", "dictation", "field"]
+    assert commands.setup_command(["show", "notes", "--json"]) == 0
+    stored = json.loads(capsys.readouterr().out)
+    assert stored["schema"] == SCHEMA and Request.from_stored(stored) == resolve(setup="notes")
+    assert stored["request"]["cloud"]["max_cost_usd"] == 0.4 and stored["request"]["routing"]["zdr"] is True
+    assert commands.setup_command(["show", "absent", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["problems"][0]["field"] == "setup"
+
+
+CURRENT_SETTINGS = """
+[routing]
+prefer = "cloud"
+fallback = true
+[cloud]
+max_cost_usd = 0.05
+retry_max_attempts = 2
+pacing_max_interval_seconds = 0
+rate_limit_chunk_fallback = false
+generation_lookup_max_seconds = 5
+mai_diarization = false
+regroup_max_gap_seconds = 1.5
+[local]
+gpu_memory_margin_mb = 256
+[custody]
+retain_source = true
+[regions]
+mode = "observe"
+vocal_threshold = 0.25
+[regions.cloud]
+mode = "gate"
+requires_regions = true
+[features]
+speakers = "prefer"
+word_confidence = "optional"
+"""
+
+
+def test_the_tables_a_settings_file_holds_keep_their_meaning_as_request_keys():
+    configure(CURRENT_SETTINGS)
+    request = resolve()
+    assert request["routing.prefer"] == "cloud" and request["cloud.retry_max_attempts"] == 2
+    assert request["custody.retain_source"] and request["features.speakers"] == "prefer"
+    assert request.region_policy("cloud") == {**request.region_policy("faster-whisper"), "mode": "gate", "requires_regions": True}
+    assert request.region_policy("faster-whisper")["vocal_threshold"] == 0.25
+    # A common region field set by the call replaces what the file set for one engine.
+    assert resolve(call={"regions.mode": "off", "regions.requires_regions": False}).region_policy("cloud")["mode"] == "off"
+
+
+@pytest.mark.parametrize("text,field", [
+    ('[routing]\nprefer = "remote"', "routing.prefer"), ("[cloud]\nmax_cost_usd = nan", "cloud.max_cost_usd"),
+    ("[cloud]\nretry_max_attempts = 11", "cloud.retry_max_attempts"), ("[features]\nspeakers = true", "features.speakers"),
+    ("[regions]\nvocal_threshold = 2", "regions.vocal_threshold"), ('routing = "cloud"', "routing"),
+    ('[keys]\nopenai = "example"', "keys"), ("[setups]\nnotes = 1", "[setups.notes]"),
+])
+def test_a_settings_file_is_refused_naming_the_file_and_the_field(text, field):
+    path = configure(text)
+    with pytest.raises(ProviderFailure) as refused:
+        resolve()
+    assert str(path) in refused.value.problem.message and field in refused.value.problem.message
+    assert refused.value.problem.code is ErrorCode.INVALID_REQUEST
+
+
+def test_set_reads_each_kind_of_field_and_unsets_one_that_may_be_unset():
+    assert assignments(["routing.fallback=false", "cloud.retry_max_attempts=2", "audio.chunk_seconds=30",
+                        "hints.languages=en,pt", "routing.model=", "features.speakers=prefer"]) == {
+        "routing.fallback": False, "cloud.retry_max_attempts": 2, "audio.chunk_seconds": 30.0,
+        "hints.languages": ("en", "pt"), "routing.model": None, "features.speakers": "prefer"}
+    for item in ("routing.fallback=yes", "cloud.retry_max_attempts=0", "routing.prefer=", "routing.prefer"):
+        with pytest.raises(ProviderFailure):
+            assignments([item])
+
+
+@pytest.mark.parametrize("values,field", [
+    ({"features.max_speakers": 2}, "features.max_speakers"),
+    ({"features.speakers": "require", "features.timestamps": "word"}, "features.speakers"),
+    ({"features.text_policy": "clean", "features.sound_events": "prefer"}, "features.sound_events"),
+    ({"regions.mode": "off", "regions.requires_regions": True}, "regions.requires_regions"),
+    ({"custody.custodian": "mediahold"}, "custody.custodian"),
+    ({"source.location": "https://example.invalid/watch", "routing.offline": True}, "routing.offline"),
+    ({"output.operation_key": "example"}, "output.operation_key"),
+    ({"output.bundle_dir": "/srv/bundles/example", "output.force": True}, "output.force"),
+])
+def test_fields_that_contradict_each_other_are_refused_naming_one(values, field):
+    with pytest.raises(ProviderFailure) as refused:
+        resolve(call=values)
+    assert refused.value.problem.field == field
+
+
+def test_standard_input_carries_the_audio_or_the_request_and_not_both(capsys):
+    assert commands.run_command(["-", "--request", "-", "--json"], stdin=io.StringIO("{}")) == 2
+    problem, = json.loads(capsys.readouterr().out)["problems"]
+    assert problem["field"] == "--request" and "standard input" in problem["message"]
+
+
+def test_plan_reads_audio_from_standard_input_and_leaves_no_copy(capsys, policy, tmp_path):
+    install_assets(policy, tmp_path)
+    code, result = planned(capsys, ["-"], policy, audio=io.BytesIO(b"example audio"))
+    assert code == 0 and result["status"] == "planned" and result["route"].startswith("local:")
+    assert result["cost"] == {"estimated_usd": 0.0, "reported_usd": None} and not result["bundle"] and result["text"] is None
+    assert not list(Path(support.FIXTURES.parents[1]).glob("standard-input")) and not [
+        path for path in Path(__import__("tempfile").gettempdir()).iterdir() if path.name.startswith("ai-transcribe-stdin-")]
+
+
+def test_run_returns_the_result_document_and_the_text_is_rendered_from_it(context, tmp_path, capsys):
+    base, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    argv = [base["source.location"], "--info-json", base["source.info_json"], "--bundle-dir", base["output.bundle_dir"],
+            "--regions", "off", "--json"]
+    code = commands.run_command(argv, store=store, policy=policy, runner=FakeTools(duration=1), worker=fake_worker)
+    document = json.loads(capsys.readouterr().out)
+    result = Result.from_dict(document)
+    assert code == 0 == result.exit_code and set(document) == {
+        "schema", "operation", "status", "text", "layers", "route", "reported_model", "cost", "timings", "problems",
+        "bundle", "request_sha256", "plan"}
+    assert (result.schema, result.operation, result.status, result.text) == ("ai-transcribe-result/1", "run", "succeeded", "Example")
+    assert result.route == "local:faster-whisper:cpu:large-v3" and result.reported_model == "large-v3"
+    assert "text" in result.layers and result.cost == Cost(0.0, 0.0) and not result.problems
+    assert {"acquire", "prepare", "transcribe", "publish", "total"} <= set(result.timings)
+    manifest = json.loads(read_bytes(Path(result.bundle.path) / "manifest.json"))
+    assert (result.bundle.job_id, result.bundle.bundle_id) == (manifest["job_id"], manifest["id"])
+    assert result.plan["passes"][0]["routes"][0]["route"] == result.route
+    assert str(result.request_sha256) == str(engine.recorded_request(Path(result.bundle.path)).digest())
+    text, account = render(result)
+    assert text == "Example\n" and f"Route: {result.route} (reported model large-v3)" in account
+    assert f"Bundle: {result.bundle.path}" in account and "Cost: estimated $0.000000; reported $0.000000" in account
+
+
+def test_what_a_person_sees_is_rendered_from_the_result_document_alone():
+    problem = Problem.make(ErrorCode.COST_CEILING_EXCEEDED, "Cloud estimate exceeds the ceiling")
+    result = Result("run", "partial", text="Example words", layers=("text", "timing"), route="openrouter:example/steady",
+                    reported_model="example/steady-20260101", cost=Cost(0.012, None), timings={"transcribe": 1.5, "total": 2.0},
+                    problems=(problem,), bundle=Bundle("/srv/bundles/example", "job-" + "0" * 32))
+    text, account = render(Result.from_bytes(result.to_bytes()))
+    assert text == "Example words\n"
+    assert account.splitlines() == [
+        "ai-transcribe: cost-ceiling-exceeded: Cloud estimate exceeds the ceiling", "Status: partial",
+        "Route: openrouter:example/steady (reported model example/steady-20260101)", "Layers: text, timing",
+        "Cost: estimated $0.012000", "Timings: transcribe 1.50s, total 2.00s", "Bundle: /srv/bundles/example"]
+
+
+@pytest.mark.parametrize("status,problems,word,code", [
+    (Status(Processing.SUCCEEDED, ResultKind.NONEMPTY), (), "succeeded", 0),
+    (Status(Processing.FAILED), (), "failed", 1),
+    (Status(Processing.FAILED), (ErrorCode.INVALID_REQUEST,), "refused", 2),
+    (Status(Processing.FAILED), (ErrorCode.UNKNOWN_KEY,), "refused", 2),
+    (Status(Processing.FAILED), (ErrorCode.JOB_OUTDATED,), "refused", 2),
+    (Status(Processing.SUCCEEDED, ResultKind.PARTIAL), (), "partial", 3),
+    (Status(Processing.UNAVAILABLE), (ErrorCode.INVALID_REQUEST,), "unavailable", 4),
+    (Status(Processing.CANCELLED, ResultKind.PARTIAL), (), "cancelled", 130),
+])
+def test_a_status_has_one_word_and_one_exit_code(status, problems, word, code):
+    problems = tuple(Problem.make(problem, "Example") for problem in problems)
+    assert status_word(status, problems) == word and Result("run", word).exit_code == code
+
+
+def test_provide_translates_its_flags_into_a_request_over_the_evidence_setup(monkeypatch, source, tmp_path):
+    monkeypatch.setitem(setups.BUILT_IN, "evidence", {"cloud.max_cost_usd": 0.07})
+    request = provide_request([source, "--bundle-dir", str(tmp_path / "bundle"), "--engine", "openai", "--model", "gpt-transcribe",
+                               "--timestamps", "segment", "--no-fallback", "--set", "cloud.retry_max_attempts=2", "--json"])
+    assert request == resolve(setup="evidence", call={
+        "source.location": source, "output.bundle_dir": str(tmp_path / "bundle"), "routing.model": "openai:gpt-transcribe",
+        "features.timestamps": "segment", "routing.fallback": False, "cloud.retry_max_attempts": 2})
+    assert request["cloud.max_cost_usd"] == 0.07
+    for argv in ([source], [source, "--bundle-dir", "x", "--engine", "openai"],
+                 [source, "--bundle-dir", "x", "--cloud-retry-max-attempts", "2"]):
+        with pytest.raises(ProviderFailure):
+            provide_request(argv)

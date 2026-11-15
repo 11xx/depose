@@ -1,5 +1,4 @@
 import json
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -42,8 +41,8 @@ class Transport:
         return self.lookup(generation_id)
 
 
-def execute(context, transport, **options):
+def execute(context, transport, values=None):
     request, policy, store = context
-    result = provide(replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", **options),
+    result = provide(request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", **(values or {})}),
         store=store, policy=policy, runner=TransportTools(duration=1), http_transport=transport)
-    return result, Path(request.bundle_dir)
+    return result, Path(request["output.bundle_dir"])

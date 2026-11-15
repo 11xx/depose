@@ -19,11 +19,11 @@ def test_clock_or_sample_changes_refuse_before_alignment(context, tmp_path, monk
     install(policy, tmp_path)
     calls = []
     worker = engine_worker(policy, tmp_path, monkeypatch, calls)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
     provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
     tools = FakeTools(duration=3)
     tools.decode_offset = 10
-    result = enrich(request.bundle_dir, align=True, language="pt", store=store, policy=policy, runner=tools, worker=worker)
+    result = enrich(request["output.bundle_dir"], align=True, language="pt", store=store, policy=policy, runner=tools, worker=worker)
     assert result.status.processing is Processing.FAILED
     assert result.problems[0].field == "clock" and calls == ["cohere-transcribe"]
 
@@ -31,13 +31,13 @@ def test_clock_or_sample_changes_refuse_before_alignment(context, tmp_path, monk
 def test_corrupt_source_refuses_before_job_or_inference(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
     provide(request, store=store, policy=policy, runner=FakeTools(duration=3),
             worker=engine_worker(policy, tmp_path, monkeypatch, []))
-    member = next((Path(request.bundle_dir) / "files").iterdir())
+    member = next((Path(request["output.bundle_dir"]) / "files").iterdir())
     member.write_bytes(b"corrupt")
     with pytest.raises(ProviderFailure) as error:
-        enrich(request.bundle_dir, align=True, language="pt", store=store, policy=policy,
+        enrich(request["output.bundle_dir"], align=True, language="pt", store=store, policy=policy,
                worker=lambda *args, **kwargs: pytest.fail("corrupt evidence reached worker"))
     assert error.value.problem.code is ErrorCode.BUNDLE_INVALID
 
@@ -46,10 +46,10 @@ def test_contribution_verifier_checks_consumed_digest_after_valid_closure_hashes
     from ai_transcribe.domain import Sha256
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
     worker = engine_worker(policy, tmp_path, monkeypatch, [])
     provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
-    result = enrich(request.bundle_dir, align=True, language="pt", store=store, policy=policy,
+    result = enrich(request["output.bundle_dir"], align=True, language="pt", store=store, policy=policy,
                     runner=FakeTools(duration=3), worker=worker)
     destination = Path(result.data["bundle_dir"])
     contribution = next(r for r in records(destination) if r.kind == "contribution")
@@ -74,8 +74,7 @@ def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_
 
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="openai", model="gpt-transcribe", languages=("en",),
-                      region_seconds=60)
+    request = request.with_values({"routing.model": "openai:gpt-transcribe", "hints.languages": ("en",), "audio.chunk_seconds": 60})
     left, right = "An example telling you what it thinks", "telling you what it thinks next example"
     if legacy:
         original_project = surface.project
@@ -90,7 +89,7 @@ def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_
     assert original.status.processing is Processing.SUCCEEDED, original.to_dict()
     if legacy:
         monkeypatch.setattr(surface, "project", original_project)
-    before = tree(Path(request.bundle_dir))
+    before = tree(Path(request["output.bundle_dir"]))
 
     class Backend:
         def infer(self, audio, language, text):
@@ -125,7 +124,7 @@ def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_
     assert units[1]["text"] == (right if aligned == "left" else "it thinks next example")
     boundary, = header["options"]["chunk_text_overlap"]["boundaries"]
     assert not boundary["merged"] and boundary["reason"] == "missing-incomplete-or-timed-output"
-    assert tree(Path(request.bundle_dir)) == before
+    assert tree(Path(request["output.bundle_dir"])) == before
     assert verify_bundle(destination) == ()
 
 
@@ -133,14 +132,13 @@ def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_
 def test_later_alignment_binds_source_reuses_pcm_and_replays_job(context, tmp_path, monkeypatch, retain_pcm):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu",
-                      languages=("pt",), retain_pcm=retain_pcm)
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "hints.languages": ("pt",), "evidence.reference_pcm": retain_pcm})
     calls = []
     worker = engine_worker(policy, tmp_path, monkeypatch, calls)
     tools = FakeTools(duration=61.25)
     tools.decode_offset = 2
     original = provide(request, store=store, policy=policy, runner=tools, worker=worker)
-    source = Path(request.bundle_dir)
+    source = Path(request["output.bundle_dir"])
     before = tree(source)
     tools.argv.clear()
     result = enrich(original.job_id, align=True, language="pt", profile="cpu", store=store, policy=policy,
@@ -178,7 +176,7 @@ def test_alignment_preserves_exact_speaker_text_units(context, tmp_path, monkeyp
     candidates = catalog.cloud_candidates
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c, usd_per_1000min=6)
         if c.model == "example-speakers" else c for c in candidates()))
-    source = provide(replace(request, engine="openai", model="example-speakers", diarization=True, timing="segment"),
+    source = provide(request.with_values({"routing.model": "openai:example-speakers", "features.speakers": "require", "features.timestamps": "segment"}),
         store=store, policy=policy, runner=FakeTools(duration=3), http_transport=lambda payload: HTTPResponse(200,
             b'{"text":"Example text","segments":[{"text":"Example","start":0.25,"end":0.75,"speaker":"A"},'
             b'{"text":"text","start":0.8,"end":1.1,"speaker":"B"}]}'))
@@ -220,18 +218,18 @@ def test_existing_mai_cloud_windows_align_later_with_exact_text_and_stage_proven
     from ai_transcribe.cloud import HTTPResponse
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", retain_pcm=retain_pcm)
+    request = request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", "evidence.reference_pcm": retain_pcm})
     tools = FakeTools(duration=121)
     calls = []
     original = provide(request, store=store, policy=policy, runner=tools,
         http_transport=lambda payload: HTTPResponse(200, b'{"text":" Example text "}'))
     assert original.status.processing is Processing.SUCCEEDED
-    before = tree(Path(request.bundle_dir))
+    before = tree(Path(request["output.bundle_dir"]))
     worker = engine_worker(policy, tmp_path, monkeypatch, calls)
     result = enrich(original.job_id, align=True, language="pt", profile="cpu", store=store, policy=policy,
                     runner=tools, worker=worker)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    assert calls == ["qwen3-align"] and tree(Path(request.bundle_dir)) == before
+    assert calls == ["qwen3-align"] and tree(Path(request["output.bundle_dir"])) == before
     destination = Path(result.data["bundle_dir"])
     evidence = records(destination)
     contribution = next(r for r in evidence if r.kind == "contribution")

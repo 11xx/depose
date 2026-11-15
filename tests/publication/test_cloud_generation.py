@@ -1,5 +1,4 @@
 import json
-from dataclasses import replace
 from pathlib import Path
 import pytest
 from ai_transcribe.evidence import read_bytes
@@ -29,15 +28,14 @@ def test_live_mai_qualification_projects_lookup_verified_timing(context, timing)
     transport = Replay([HTTPResponse(retained['http_status'], json.dumps(retained['response']).encode(),
                                    headers={'x-generation-id': 'gen-example'})],
                        lambda identifier: metadata(identifier, **retained['generation']))
-    result = provide(replace(request, engine='openrouter', model='microsoft/mai-transcribe-2',
-                             timing=timing, languages=('en',)), store=store, policy=policy,
+    result = provide(request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", "features.timestamps": timing, "hints.languages": ('en',)}), store=store, policy=policy,
                      runner=TransportTools(duration=retained['audio_seconds']), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert result.counts['words'] == 18
     assert calls[0]['response_format'] == retained['response_format']
     assert calls[0]['timestamp_granularities'] == retained['granularities']
     assert {key: calls[0][key] for key in retained['request']} == retained['request']
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     initial = next(r.data for r in records(directory) if r.kind == 'cloud-request')
     assert initial['timing']['reason'] == 'missing-reported-provider'
     enriched = next(r.data for r in records(directory) if r.kind == 'cloud-generation-inference')
@@ -60,10 +58,10 @@ def test_unqualified_route_stays_chunk_timed(context):
     raw.pop("model")
     raw.pop("provider")
     request, policy, store = context
-    request = replace(request, engine='openrouter', model='example/predecessor')
+    request = request.with_values({"routing.model": "openrouter:example/predecessor"})
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=1), http_transport=Transport([
         HTTPResponse(200, json.dumps(raw).encode(), headers={"x-generation-id": "gen-timing"})]))
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     assert result.status.processing is Processing.SUCCEEDED and result.counts["words"] == 0
     enriched = next(r.data for r in records(directory) if r.kind == "cloud-generation-inference")
     assert enriched["timing_observations"][0]["status"] == "unqualified"

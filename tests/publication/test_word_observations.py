@@ -1,5 +1,4 @@
 import json
-from dataclasses import replace
 from pathlib import Path
 import pytest
 from ai_transcribe.convert import convert, verify_conversion
@@ -55,10 +54,10 @@ def test_faster_whisper_rows_carry_engine_probability(context, tmp_path):
     # Rejects local word probability that is dropped, relabelled as provider confidence or left unattributed.
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    request = replace(request, features={"word_confidence": "require"})
+    request = request.with_values({"features.word_confidence": "require"})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=probability_worker())
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     header, utterances, sidecar, layer = bound(directory)
     route = header["options"]["route"]
     assert route.startswith("local:faster-whisper:cpu:")
@@ -101,8 +100,7 @@ def test_corrected_projection_carries_no_word_observations(context, tmp_path):
     from ai_transcribe.convert import read_projection
     from ai_transcribe.correct import correct
     from support.correct import RULE, contribution, rules, transcribe
-    source = transcribe(context, tmp_path, worker=probability_worker(" whispr then"), duration=1,
-                        features={"word_confidence": "require"})
+    source = transcribe(context, tmp_path, worker=probability_worker(" whispr then"), duration=1, values={"features.word_confidence": "require"})
     destination = Path(correct(source, rules(RULE), store=context[2]).data["bundle_dir"])
     assert verify_bundle(destination) == ()
     selected = contribution(destination)
@@ -120,7 +118,7 @@ def test_enriched_projection_carries_no_word_observations(context, tmp_path, mon
     from ai_transcribe.provider import enrich
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    original = provide(replace(request, features={"word_confidence": "require"}), store=store, policy=policy,
+    original = provide(request.with_values({"features.word_confidence": "require"}), store=store, policy=policy,
                        runner=FakeTools(duration=3), worker=probability_worker())
 
     class Model:

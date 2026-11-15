@@ -33,12 +33,12 @@ def test_local_unavailability_executes_cloud_and_fills_summary(context, tmp_path
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60), worker=worker, http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == ["microsoft/mai-transcribe-2"]
-    data = summary(Path(request.bundle_dir))
+    data = summary(Path(request["output.bundle_dir"]))
     assert data["inference"]["route_kind"] == "cloud" and data["inference"]["fallback_reason"] == reason
     assert data["inference"]["estimated_cost_usd"] == pytest.approx(.1 / 60)
     assert data["inference"]["actual_cost_usd"] == .001
     assert result.data["fallbacks"][0]["reason"]["code"] == reason
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("status,expected_calls,processing", [(404, 2, Processing.SUCCEEDED),
@@ -57,7 +57,7 @@ def test_cloud_fallback_order_and_terminal_results(context, status, expected_cal
     expected = ["microsoft/mai-transcribe-2", "microsoft/mai-transcribe-2" if status == 500
                 else "example/steady"]
     assert calls == expected[:expected_calls]
-    assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == "engine-not-installed"
+    assert summary(Path(request["output.bundle_dir"]))["inference"]["fallback_reason"] == "engine-not-installed"
     if status in (404, 500):
         assert not result.problems
         assert len(result.data["fallbacks"]) == (1 if status == 500 else 2)
@@ -78,8 +78,8 @@ def test_cloud_word_ownership_keeps_token_separation(context):
         return HTTPResponse(200, json.dumps(raw).encode())
     provide(cloud_request(request, "example-timed"), store=store, policy=policy,
                      runner=TransportTools(duration=62), http_transport=transport)
-    data = summary(Path(request.bundle_dir))
-    rows = [json.loads(line) for line in read_bytes(Path(request.bundle_dir) / data["projection"]["file"]).splitlines()]
+    data = summary(Path(request["output.bundle_dir"]))
+    rows = [json.loads(line) for line in read_bytes(Path(request["output.bundle_dir"]) / data["projection"]["file"]).splitlines()]
     utterances = [r for r in rows if r["kind"] == "utterance"]
     assert utterances[1]["text"] == "Example Next"
     assert utterances[1]["start"] == 60.1

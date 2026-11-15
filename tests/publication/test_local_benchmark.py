@@ -17,6 +17,7 @@ from local_corpus import load_corpus
 from local_resources import ResourceSampler, gpu_memory
 from local_scores import align, error_counts, normalize, score
 from support.local_benchmark import manifest, FakeMedia, no_gpu_sampler
+from ai_transcribe.setups import resolve
 
 
 def word(text, start, end, timing="word"):
@@ -233,7 +234,7 @@ def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path,
     from support.media_stages import FakeTools
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    policy = ProviderPolicy(paths=paths, credentials={})
+    policy = ProviderPolicy(resolve(), paths=paths, credentials={})
     install_stages(policy, tmp_path)
     path, clip = manifest(tmp_path)
     clip["language"] = "pt-BR"
@@ -406,7 +407,7 @@ def test_cohere_pass_is_optional_and_retains_text_on_alignment_failure(tmp_path,
     from ai_transcribe.provider import ProviderPolicy
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    policy = ProviderPolicy(paths=paths, credentials={})
+    policy = ProviderPolicy(resolve(), paths=paths, credentials={})
     install(policy, tmp_path)
     path, clip = manifest(tmp_path)
     clip["language"] = "pt-BR"
@@ -426,7 +427,6 @@ def test_cohere_pass_is_optional_and_retains_text_on_alignment_failure(tmp_path,
 @pytest.mark.parametrize("compact_maps", [False, True])
 @pytest.mark.parametrize("passes", [[], ["qwen3-align"]])
 def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(context, tmp_path, monkeypatch, passes, compact_maps):
-    from dataclasses import replace
     from ai_transcribe.cloud import HTTPResponse
     from ai_transcribe.provider import provide
     from support.cohere_route import install, engine_worker
@@ -443,11 +443,10 @@ def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(cont
         register(policy, tmp_path)
         adapter = FakeAdapter([vocal(61.25, singing=True)])
     install(policy, tmp_path)
-    request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", retain_pcm=True,
-                      languages=("pt",), region_mode="observe" if compact_maps else "off")
+    request = request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", "evidence.reference_pcm": True, "hints.languages": ("pt",), "regions.mode": "observe" if compact_maps else "off"})
     provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
             http_transport=lambda payload: HTTPResponse(200, b'{"text":" Example text "}'), region_adapter=adapter)
-    source = Path(request.bundle_dir)
+    source = Path(request["output.bundle_dir"])
     before = tree(source)
     if compact_maps:
         import local_route
@@ -525,7 +524,7 @@ def test_truncated_cohere_never_dispatches_alignment(tmp_path, monkeypatch):
     from ai_transcribe.provider import ProviderPolicy
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    policy = ProviderPolicy(paths=paths, credentials={})
+    policy = ProviderPolicy(resolve(), paths=paths, credentials={})
     install(policy, tmp_path)
     path, clip = manifest(tmp_path)
     clip["language"] = "pt-BR"

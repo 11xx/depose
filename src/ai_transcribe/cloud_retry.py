@@ -6,26 +6,20 @@ import random
 import time
 from email.utils import parsedate_to_datetime
 
-from .settings import read_settings, validate
+# The request's `cloud.` fields that bound waits and attempts, by the names the retry code reads them under.
+OPTIONS = ("retry_max_attempts", "retry_max_wait_seconds", "retry_wait_cap_seconds", "retry_base_seconds",
+           "retry_job_max_wait_seconds", "retry_rate_limit_max_attempts", "pacing_max_interval_seconds",
+           "pacing_wait_seconds_per_chunk", "rate_limit_chunk_fallback", "generation_lookup_max_seconds")
 
-DEFAULTS = {"retry_max_attempts": 3, "retry_max_wait_seconds": 30.0,
-            "retry_wait_cap_seconds": 10.0, "retry_base_seconds": 1.0,
-            "retry_job_max_wait_seconds": 60.0, "retry_rate_limit_max_attempts": 8,
-            "pacing_max_interval_seconds": 10.0, "pacing_wait_seconds_per_chunk": 10.0,
-            "rate_limit_chunk_fallback": True, "generation_lookup_max_seconds": 20.0}
+
+def default_options() -> dict:
+    """The retry options of a request that sets none of them."""
+    from .request import TABLE
+    return {name: TABLE[f"cloud.{name}"].default for name in OPTIONS}
+
+
 EDGE_TRANSIENT = {520, 521, 522, 523, 524}
 TRANSIENT = {429, 500, 502, 503, 504} | EDGE_TRANSIENT
-
-
-def policy(value=None, *, frozen=False):
-    if value is not None and (not isinstance(value, dict) or set(value) - DEFAULTS.keys()):
-        raise ValueError("cloud_retry: unknown option or invalid table")
-    configured = {} if frozen or value is not None and DEFAULTS.keys() <= value.keys() else read_settings()
-    result = {key: configured.get(key, default) for key, default in DEFAULTS.items()}
-    result.update(value or {})
-    for key, item in result.items():
-        validate(key, item)
-    return result
 
 
 def wait(headers, attempt, options, *, now=None, jitter=None):

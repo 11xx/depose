@@ -1,5 +1,4 @@
 import json
-from dataclasses import replace
 from pathlib import Path
 import pytest
 from ai_transcribe.convert import convert, read_projection, verify_conversion
@@ -71,7 +70,7 @@ def test_native_language_attributes_scoped_rules_but_hints_only_propose(context,
     observed = transcribe(context, tmp_path)
     applied = transformation(Path(correct(observed, rules(scoped), store=context[2]).data["bundle_dir"]))
     assert applied.data["counts"]["edits"] == 2 and {u["language"] for u in applied.data["utterances"]} == {"en"}
-    hinted = transcribe(context, tmp_path, install=False, languages=("en",), bundle_dir=str(tmp_path / "hinted"))
+    hinted = transcribe(context, tmp_path, install=False, values={"hints.languages": ("en",), "output.bundle_dir": str(tmp_path / "hinted")})
     proposed = transformation(Path(correct(hinted, rules(scoped), store=context[2]).data["bundle_dir"]))
     assert proposed.data["no_op"] and {c["candidate_reason"] for c in proposed.data["candidates"]} == {
         "matching-language-unattributed"}
@@ -94,8 +93,7 @@ def test_silent_and_gated_windows_are_complete(context, tmp_path):
     """Skipped non-vocal regions and completed windows without text do not block a correction."""
     request, policy, store = context
     register(policy, tmp_path)
-    source = transcribe(context, tmp_path, worker=silent_tail_worker, duration=100,
-                        adapter=FakeAdapter([vocal(5), low(100)]), region_mode="gate")
+    source = transcribe(context, tmp_path, worker=silent_tail_worker, duration=100, adapter=FakeAdapter([vocal(5), low(100)]), values={"regions.mode": "gate"})
     result = correct(source, rules(RULE), store=store)
     assert result.status.processing is Processing.SUCCEEDED, result.problems
     record = transformation(Path(result.data["bundle_dir"]))
@@ -109,11 +107,11 @@ def test_silent_and_gated_windows_are_complete(context, tmp_path):
 def truncated_source(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu", languages=("pt",))
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "hints.languages": ("pt",)})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
                      worker=engine_worker(policy, tmp_path, monkeypatch, [], failure="mixed-truncation"))
     assert (result.status.processing, result.status.result_kind) == (Processing.SUCCEEDED, ResultKind.PARTIAL)
-    return Path(request.bundle_dir)
+    return Path(request["output.bundle_dir"])
 
 
 @pytest.mark.parametrize("window", ["failed", "truncated"])

@@ -1,4 +1,3 @@
-from dataclasses import replace
 from pathlib import Path
 import json
 import pytest
@@ -15,12 +14,12 @@ from support.provider_surface import records
 def test_failed_later_alignment_publishes_transcript_and_contribution(context, tmp_path, monkeypatch, failure):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
     calls = []
     worker = engine_worker(policy, tmp_path, monkeypatch, calls)
     provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
     failing = engine_worker(policy, tmp_path, monkeypatch, calls, failure=failure)
-    result = enrich(request.bundle_dir, align=True, language="pt", store=store, policy=policy,
+    result = enrich(request["output.bundle_dir"], align=True, language="pt", store=store, policy=policy,
                     runner=FakeTools(duration=3), worker=failing)
     assert result.status.result_kind is ResultKind.PARTIAL
     assert any(p.code is ErrorCode.ALIGNMENT_FAILED for p in result.problems)
@@ -33,15 +32,15 @@ def test_failed_later_alignment_publishes_transcript_and_contribution(context, t
 def test_explicit_key_conflicts_and_submitted_enrichment_runs_via_provider(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
     calls = []
     worker = engine_worker(policy, tmp_path, monkeypatch, calls)
     provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
-    submitted = enrich(request.bundle_dir, align=True, language="pt", operation_key="example", wait=False,
+    submitted = enrich(request["output.bundle_dir"], align=True, language="pt", operation_key="example", wait=False,
                        store=store, policy=policy)
     assert submitted.status.processing is Processing.NOT_RUN
     with pytest.raises(ProviderFailure) as error:
-        enrich(request.bundle_dir, align=True, language="en", operation_key="example", wait=False, store=store, policy=policy)
+        enrich(request["output.bundle_dir"], align=True, language="en", operation_key="example", wait=False, store=store, policy=policy)
     assert error.value.problem.code is ErrorCode.OPERATION_KEY_CONFLICT
     completed = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
     assert completed.status.processing is Processing.SUCCEEDED
@@ -50,11 +49,11 @@ def test_explicit_key_conflicts_and_submitted_enrichment_runs_via_provider(conte
 def test_failed_followup_keeps_prior_aligned_units_and_supplier(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",), timing="word")
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",), "features.timestamps": "word"})
     calls = []
     worker = engine_worker(policy, tmp_path, monkeypatch, calls)
     source = provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
-    original = records(Path(request.bundle_dir))
+    original = records(Path(request["output.bundle_dir"]))
     old_selection = next(r for r in original if r.kind == "layer-selection")
     failing = engine_worker(policy, tmp_path, monkeypatch, calls, failure="inference")
     result = enrich(source.job_id, align=True, language="pt", store=store, policy=policy,
@@ -114,12 +113,12 @@ def test_conversions_select_contribution_and_retain_unit_suppliers_without_sourc
     from ai_transcribe.convert import convert, verify_conversion
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
     worker = engine_worker(policy, tmp_path, monkeypatch, [])
     original = provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
     result = enrich(original.job_id, align=True, language="pt", store=store, policy=policy,
                     runner=FakeTools(duration=3), worker=worker)
-    Path(request.bundle_dir).rename(tmp_path / "retired-source")
+    Path(request["output.bundle_dir"]).rename(tmp_path / "retired-source")
     destination = Path(result.data["bundle_dir"])
     output = tmp_path / f"export.{format}"
     descriptor = convert(destination, format=format, output=output)
@@ -135,7 +134,7 @@ def test_unavailable_later_pass_is_recorded_without_discarding_text(context, tmp
     from ai_transcribe.local.assets import LocalError
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
     worker = engine_worker(policy, tmp_path, monkeypatch, [])
     original = provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=worker)
 
@@ -157,7 +156,7 @@ def test_cloud_window_above_aligner_limit_retains_text_with_unavailable_pass(con
     from ai_transcribe.cloud import HTTPResponse
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", region_seconds=301)
+    request = request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", "audio.chunk_seconds": 301})
     original = provide(request, store=store, policy=policy, runner=FakeTools(duration=301),
         http_transport=lambda payload: HTTPResponse(200, b'{"text":" Example text "}'))
     result = enrich(original.job_id, align=True, language="pt", profile="cpu", store=store, policy=policy,
@@ -174,11 +173,11 @@ def test_alignment_resolves_moved_source_and_refuses_different_revision(context,
     request, policy, store = context
     install(policy, tmp_path)
     worker = engine_worker(policy, tmp_path, monkeypatch, [])
-    original = provide(replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cpu", languages=("pt",)),
+    original = provide(request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "hints.languages": ("pt",)}),
         store=store, policy=policy, runner=FakeTools(duration=61.25),
         worker=worker)
     moved = tmp_path / "moved.webm"
-    Path(request.source).rename(moved)
+    Path(request["source.location"]).rename(moved)
     result = enrich(original.job_id, align=True, language="pt", profile="cpu", source_path=moved,
         store=store, policy=policy, runner=FakeTools(duration=61.25),
         worker=worker)
@@ -194,16 +193,16 @@ def test_alignment_resolves_moved_source_and_refuses_different_revision(context,
 def test_indeterminate_enrichment_is_observed_without_redispatch(context, tmp_path, monkeypatch):
     request, policy, store = context
     install(policy, tmp_path)
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",))
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
     provide(request, store=store, policy=policy, runner=FakeTools(duration=3),
             worker=engine_worker(policy, tmp_path, monkeypatch, []))
-    submitted = enrich(request.bundle_dir, align=True, language="pt", wait=False, store=store, policy=policy)
+    submitted = enrich(request["output.bundle_dir"], align=True, language="pt", wait=False, store=store, policy=policy)
 
     def interrupted(attempt):
         raise RuntimeError("example interruption without established outcome")
 
     with pytest.raises(ProviderFailure):
         store.dispatch(submitted.job_id, route="evidence-enrichment", request={}, executor=interrupted)
-    result = enrich(request.bundle_dir, align=True, language="pt", store=store, policy=policy,
+    result = enrich(request["output.bundle_dir"], align=True, language="pt", store=store, policy=policy,
                     worker=lambda *args, **kwargs: pytest.fail("indeterminate attempt redispatched"))
     assert result.job_id == submitted.job_id and result.status.processing is Processing.INDETERMINATE

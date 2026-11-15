@@ -10,9 +10,8 @@ from .domain import (
     ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none,
 )
 from .feature_requests import preferred as preferred_features, supports
-from .settings import validate
-from .region_policy import effective_region_policies, route_region_policy
-from .provider import ProviderPolicy, ProviderQuery, RouteObservation, _observe, unverifiable_price
+from .region_policy import route_region_policy
+from .provider import ProviderPolicy, RouteObservation, _observe, unverifiable_price
 
 
 LOCAL_UNAVAILABILITY = (
@@ -24,36 +23,6 @@ LOCAL_UNAVAILABILITY = (
 
 def cloud_fallback_allowed(reason: str) -> bool:
     return reason in LOCAL_UNAVAILABILITY
-
-
-@dataclass(frozen=True)
-class PlanRequest(Wire):
-    query: ProviderQuery
-    preset: str | None = None
-    route: str | None = None
-    backend: str = "auto"
-    sort: str = "preset"
-    use_case: str | None = None
-
-    prefer: str | None = None
-    fallback: bool | None = None
-    region_policies: dict | None = None
-
-    def __post_init__(self):
-        object.__setattr__(self, "use_case", catalog.presets.canonical_use_case(self.use_case))
-        if self.region_policies is not None:
-            effective_region_policies(sources=self.region_policies)
-        for key in ("prefer", "fallback"):
-            if getattr(self, key) is not None:
-                validate(key, getattr(self, key))
-        if self.preset is not None and self.route is not None:
-            raise ValueError("select a preset or an explicit route")
-        if self.backend not in ("auto", "local", "openai", "openrouter"):
-            raise ValueError("unknown backend")
-        if self.sort not in ("preset", "speed"):
-            raise ValueError("unknown candidate ordering")
-        if self.use_case not in (None, *catalog.presets.USE_CASES):
-            raise ValueError("unknown use case")
 
 
 @dataclass(frozen=True)
@@ -74,7 +43,10 @@ class SkippedRoute(Wire):
 
 @dataclass(frozen=True)
 class RoutePlan(Wire):
-    request: PlanRequest
+    """One pass: the routes it may take in order, and those it may not with the reason."""
+    duration_seconds: float
+    route: str | None
+    preset: str | None
     policy: dict
     catalog_sha256: Sha256
     scope_sha256: Sha256
@@ -89,76 +61,81 @@ def _invalid(message: str, **arguments) -> ProviderEnvelope:
                                               (Recovery("plan resolve", arguments),)),))
 
 
-def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelope:
-    """Resolve a request without dispatch; cloud routes retain explicit activation conditions."""
-    policy = policy.with_overrides(prefer=request.prefer, fallback=request.fallback)
-    request = replace(request, region_policies=effective_region_policies(sources=request.region_policies))
-    if request.use_case is not None:
+def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str | None = None) -> ProviderEnvelope:
+    """Plan one pass of the request without dispatch; cloud routes retain explicit activation conditions.
+
+    `route` names the pass's route; without it the pass takes the use case's designated model
+    when the request names one, and otherwise chooses among the preset's candidates.
+    """
+    request = policy.request
+    use_case = catalog.presets.canonical_use_case(request["routing.for"])
+    backend, sort = request["routing.backend"], request["routing.sort"]
+    preset = None
+    if use_case is not None:
         try:
-            designated = catalog.use_case_route(request.use_case)
+            designated = catalog.use_case_route(use_case)
         except ValueError as exc:
-            return _invalid(str(exc), use_case=request.use_case)
-        if request.route not in (None, designated):
+            return _invalid(str(exc), use_case=use_case)
+        if route not in (None, designated):
             return _invalid("The use case designates another model than the explicit route",
-                            use_case=request.use_case, route=request.route, designated=designated)
-        if request.backend not in ("auto", designated.split(":", 1)[0]):
+                            use_case=use_case, route=route, designated=designated)
+        if backend not in ("auto", designated.split(":", 1)[0]):
             return _invalid("The use case designates a model outside the requested backend",
-                            use_case=request.use_case, backend=request.backend, designated=designated)
-        request = replace(request, route=designated, preset=None)
-    if request.backend != "auto" or request.route is not None:
-        kind = ("local" if request.route.startswith("local:") else "cloud") if request.route else (
-            "local" if request.backend == "local" else "cloud")
-        policy = policy.with_overrides(prefer=kind, fallback=False)
+                            use_case=use_case, backend=backend, designated=designated)
+        route = designated
+    if backend != "auto" or route is not None:
+        kind = ("local" if route.startswith("local:") else "cloud") if route else (
+            "local" if backend == "local" else "cloud")
+        policy = policy.with_values({"routing.prefer": kind, "routing.fallback": False})
     policy = replace(policy, as_of=policy.scope()["as_of"])
-    if request.route is None:
-        preset = request.preset or "balanced"
+    if route is None:
+        preset = request["routing.preset"]
         if preset not in catalog.PRESETS:
             return _invalid("Unknown transcription preset", preset=preset)
-        request = replace(request, preset=preset)
     try:
-        observations, snapshot_digest, scope = _observe(request.query, policy,
+        observations, snapshot_digest, scope = _observe(policy, duration_seconds,
                                                        include_local=policy.prefer == "local" or policy.fallback)
     except ProviderFailure as exc:
         return ProviderEnvelope("plan resolve", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
-    if request.route is None:
+    if route is None:
         from .provider import EligibilityCheck
-        observations = [replace(route, checks=(*route.checks,
+        observations = [replace(observed, checks=(*observed.checks,
                             EligibilityCheck("automatic-selection", False, "language-hint-required")))
-                        if route.selection_constraints and not route.selection_constraints["hint_accepted"]
-                        else route for route in observations]
-    by_id = {route.id: route for route in observations}
-    if request.route is not None:
-        if request.route == "local:cohere-transcribe":
-            engine = request.route.split(":", 1)[1]
-            matches = [route for route in observations if route.engine == engine and route.model == engine]
+                        if observed.selection_constraints and not observed.selection_constraints["hint_accepted"]
+                        else observed for observed in observations]
+    by_id = {observed.id: observed for observed in observations}
+    explicit = route is not None
+    if explicit:
+        if route == "local:cohere-transcribe":
+            engine = route.split(":", 1)[1]
+            matches = [observed for observed in observations if observed.engine == engine and observed.model == engine]
             if matches:
-                chosen = next((route for route in matches if route.eligible), matches[0])
-                request = replace(request, route=chosen.id)
-        if request.route not in by_id:
-            return _invalid("Explicit route is absent from provider observations", route=request.route)
-        selected = (request.route,)
+                route = next((observed for observed in matches if observed.eligible), matches[0]).id
+        if route not in by_id:
+            return _invalid("Explicit route is absent from provider observations", route=route)
+        selected = (route,)
     else:
-        candidates = catalog.PRESETS[request.preset].candidates
-        if request.query.diarization:
+        candidates = catalog.PRESETS[preset].candidates
+        if policy.diarization:
             pool = (*candidates, *catalog.cloud_candidates())
             candidates = tuple({(row.backend, row.model): row for row in pool
                                 if row.capabilities.diarization}.values())
-        elif request.query.timing != "any":
+        elif policy.timing != "any":
             candidates = (*candidates, catalog.SPECIAL_CANDIDATES["timestamps"])
-        if request.sort == "speed":
+        if sort == "speed":
             candidates = tuple(sorted(candidates, key=lambda row: row.speed_factor or 0, reverse=True))
-        local = tuple(route.id for route in observations if route.backend == "local"
-                      and request.backend in ("auto", "local")
-                      and next((row.auto_select for row in catalog.LOCAL_CANDIDATES if row.engine == route.engine
-                                and row.model == route.model), route.engine == "faster-whisper"))
+        local = tuple(observed.id for observed in observations if observed.backend == "local"
+                      and backend in ("auto", "local")
+                      and next((row.auto_select for row in catalog.LOCAL_CANDIDATES if row.engine == observed.engine
+                                and row.model == observed.model), observed.engine == "faster-whisper"))
         cloud = tuple(f"{row.backend}:{row.model}" for row in candidates
-                      if request.backend in ("auto", row.backend))
-        prefer = preferred_features(request.query.features)
+                      if backend in ("auto", row.backend))
+        prefer = preferred_features(policy.features)
         if prefer:
             # Routes honoring more preferred features lead their kind; kinds keep their order.
             def honored(identifier):
                 row = _candidate(by_id[identifier])
-                return -sum(supports(row, name, spec, timing=request.query.timing) for name, spec in prefer.items())
+                return -sum(supports(row, name, spec, timing=policy.timing) for name, spec in prefer.items())
             local, cloud = tuple(sorted(local, key=honored)), tuple(sorted(cloud, key=honored))
         preferred, alternative = (local, cloud) if policy.prefer == "local" else (cloud, local)
         selected = preferred + (alternative if policy.fallback else ())
@@ -166,44 +143,45 @@ def resolve_plan(request: PlanRequest, policy: ProviderPolicy) -> ProviderEnvelo
     ordered = []
     counts = {"local": 0, "cloud": 0}
     for identifier in selected:
-        route = by_id[identifier]
-        if not route.eligible:
+        observed = by_id[identifier]
+        if not observed.eligible:
             continue
-        kind = "local" if route.backend == "local" else "cloud"
-        if request.route is not None or kind == policy.prefer and not counts[kind]:
+        kind = "local" if observed.backend == "local" else "cloud"
+        if explicit or kind == policy.prefer and not counts[kind]:
             activation = "initial"
         elif counts[kind]:
             activation = "local-unavailable" if kind == "local" else "cloud-route-unavailable"
         else:
             activation = "local-unavailable" if policy.prefer == "local" else "cloud-route-unavailable"
         rationale = (f"Eligible {kind} candidate; prefer={policy.prefer}, fallback={policy.fallback}; "
-                     f"sort={request.sort}, use_case={request.use_case}")
-        if request.use_case:
-            rationale = f"Designated {request.use_case} model; prefer={policy.prefer}, fallback={policy.fallback}"
-        if route.warnings:
-            rationale += "; " + "; ".join(route.warnings)
+                     f"sort={sort}, use_case={use_case}")
+        if use_case:
+            rationale = f"Designated {use_case} model; prefer={policy.prefer}, fallback={policy.fallback}"
+        if observed.warnings:
+            rationale += "; " + "; ".join(observed.warnings)
         counts[kind] += 1
-        ordered.append(PlannedRoute(route, activation, rationale,
-                                   route_region_policy(request.region_policies, route.engine, paths=policy.paths),
-                                   _feature_decisions(route, request.query)))
+        ordered.append(PlannedRoute(observed, activation, rationale,
+                                   route_region_policy(request, observed.engine, paths=policy.paths),
+                                   _feature_decisions(observed, policy)))
     included = {entry.route.id for entry in ordered}
     skipped = []
-    for route in observations:
-        if route.id in included:
+    for observed in observations:
+        if observed.id in included:
             continue
-        if route.id in selected:
+        if observed.id in selected:
             reason = "ineligible"
-        elif request.route is None and route.id in disabled:
+        elif not explicit and observed.id in disabled:
             reason = "fallback-disabled"
         else:
-            reason = "not-requested" if request.route is not None else "outside-preset"
-        skipped.append(SkippedRoute(route, reason, route.reasons))
-    plan = RoutePlan(request, policy.scope(), snapshot_digest, scope, tuple(ordered), tuple(skipped))
+            reason = "not-requested" if explicit else "outside-preset"
+        skipped.append(SkippedRoute(observed, reason, observed.reasons))
+    plan = RoutePlan(duration_seconds, route, preset, policy.scope(), snapshot_digest, scope, tuple(ordered), tuple(skipped))
     problems = () if ordered else (
-        Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No requested route is eligible", arguments={"selection": request.to_dict()},
+        Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No requested route is eligible",
+                     arguments={"selection": {"route": route, "preset": preset, "backend": backend, "use_case": use_case}},
                      remaining_capabilities=("provider list", "local status", "models verify")),
     )
-    if not ordered and not policy.fallback and request.route is None:
+    if not ordered and not policy.fallback and not explicit:
         refusal = first_refusal(plan)
         problems = (with_routing_recovery(refusal[1] if refusal else problems[0], policy.prefer),)
     return ProviderEnvelope(
@@ -222,14 +200,14 @@ def _candidate(route):
                 None)
 
 
-def _feature_decisions(route, query):
+def _feature_decisions(route, policy):
     """Each requested feature's mode and whether the route applies it; None without requested features."""
-    if not query.features:
+    if not policy.features:
         return None
     row = _candidate(route)
     return {name: {"mode": spec.get("mode", "require"),
-                   "decision": "apply" if supports(row, name, spec, timing=query.timing) else "unsupported"}
-            for name, spec in query.features.items()}
+                   "decision": "apply" if supports(row, name, spec, timing=policy.timing) else "unsupported"}
+            for name, spec in policy.features.items()}
 
 
 def route_refusal(route):
@@ -269,8 +247,9 @@ def first_refusal(plan):
 
 def with_routing_recovery(problem, preferred):
     arguments = problem.recovery[0].arguments
-    changes = {"engine": None, "model": None, "profile": None, "compute_type": None, "backend": "auto"}
+    changes = {"routing.model": None, "routing.profile": None, "routing.compute_type": None, "routing.backend": "auto"}
     recovery = tuple(Recovery("submit", {**arguments, "request_changes": {**changes, **override},
                                         "bundle_dir": "fresh", "operation_key": "mint"}) for override in (
-        {"fallback": True}, {"prefer": "cloud" if preferred == "local" else "local", "fallback": False}))
+        {"routing.fallback": True},
+        {"routing.prefer": "cloud" if preferred == "local" else "local", "routing.fallback": False}))
     return replace(problem, recovery=(*problem.recovery, *recovery))

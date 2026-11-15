@@ -7,7 +7,7 @@ from pathlib import Path
 import struct
 
 from .domain import Classification, IdKind, OpaqueId, Producer, Selection, SpeechMap, SpeechRegion
-from .region_policy import RegionPolicy
+from .region_policy import RegionPolicy, qualification
 from .phonotope import _native_rows
 from .segment import FixedSegmenter, SegmentedAudio, _bound, _sample_option
 
@@ -135,13 +135,14 @@ def _labels(regions):
 class RegionSegmenter:
     detected: SegmentedAudio | None
     policy: RegionPolicy
-    policy_sources: dict
     region_seconds: float = 60.0
 
     def segment(self, reference):
         fixed = FixedSegmenter(self.region_seconds).segment(reference)
-        options = {**fixed.options, "region_policy": self.policy.to_dict(),
-                   "region_policy_sources": self.policy_sources, "selection_decider": PRODUCER.to_dict()}
+        options = {**fixed.options, "region_policy": self.policy.to_dict(), "selection_decider": PRODUCER.to_dict()}
+        qualified = qualification(self.policy)
+        if qualified:
+            options["region_policy_qualification"] = qualified
         if self.detected is None or self.policy.mode == "off":
             return replace(fixed, options=options)
         source = self.detected.speech_map

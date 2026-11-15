@@ -14,6 +14,7 @@ from ai_transcribe.local.models import build_manifest, check_manifest
 from ai_transcribe.local.models import model_status, verify_model
 from support.local_assets import model_directory
 from support.hf_snapshot import register
+from ai_transcribe.setups import resolve
 
 
 def test_registration_borrows_verified_bytes_and_separates_licence(snapshot):
@@ -97,7 +98,7 @@ def test_borrowed_observations_and_preflight_reuse_inventory_hashes(snapshot, mo
         calls.append(path)
         return original(path)
     monkeypatch.setattr(storage, "file_digest", hashed)
-    policy = ProviderPolicy(paths=paths, credentials={})
+    policy = ProviderPolicy(resolve(), paths=paths, credentials={})
     provider_list(policy=policy)
     first = len(calls)
     assert first == len(model["manifest"]["files"])

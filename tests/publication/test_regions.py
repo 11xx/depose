@@ -40,7 +40,7 @@ def test_control_floor_rejects_one_trusted_false_alarm_island(audio):
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(
         region_map(reference, [low(40), vocal(40.01), low(100)], writer=writer)))
     policy = RegionPolicy(mode="gate")
-    result = segment_audio(reference, writer, segmenter=RegionSegmenter(detected, policy, {}))
+    result = segment_audio(reference, writer, segmenter=RegionSegmenter(detected, policy))
     samples = sum(round(r.end * reference.sample_rate) - round(r.start * reference.sample_rate)
                   for r in result.speech_map.regions if r.selection is Selection.SELECTED)
     metrics = control_core_metrics(detected, reference, policy, samples)
@@ -71,7 +71,7 @@ def test_uncertain_selection_stays_selected_with_low_scores(audio):
     source = region_map(reference, [low(100)], writer=writer)
     source = replace(source, regions=(replace(source.regions[0], selection=Selection.UNKNOWN),))
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
-    result = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
+    result = RegionSegmenter(detected, RegionPolicy(mode="gate")).segment(reference)
     assert all(r.selection is Selection.SELECTED for r in result.regions)
 
 
@@ -80,7 +80,7 @@ def test_partition_maxima_without_native_frames_cannot_establish_absence(audio):
     source = region_map(reference, [low(100)], writer=writer)
     source = replace(source, options={"score_aggregation": "maximum"})
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(source))
-    result = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
+    result = RegionSegmenter(detected, RegionPolicy(mode="gate")).segment(reference)
     assert all(r.selection is Selection.SELECTED for r in result.regions)
 
 

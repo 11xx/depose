@@ -1,8 +1,7 @@
-from dataclasses import replace
 from pathlib import Path
 import pytest
 from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.cloud_retry import DEFAULTS
+from support.cloud_retry import DEFAULTS
 from ai_transcribe.domain import Processing
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide
@@ -33,15 +32,15 @@ def test_sixty_chunks_complete_with_separate_scaling_pacing_allowance(context, m
         statuses.append(status)
         clock[0] += 1.5
         return HTTPResponse(status, b'{"text":"Example","cost":0.0001}' if status == 200 else b'{"error":{}}', headers=headers)
-    request = cloud(replace(request, region_seconds=2))
+    request = cloud(request.with_values({"audio.chunk_seconds": 2}))
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=120), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert statuses.count(200) == 60 and statuses.count(429) == 1
-    retained = records(Path(request.bundle_dir))
+    retained = records(Path(request["output.bundle_dir"]))
     outcome = next(r.data for r in retained if r.kind == "provider-outcome")
     assert outcome["pacing_chunks"] == 60 and outcome["pacing_allowance_seconds"] == 600
     assert 60 < outcome["pacing_wait_seconds"] <= 600
     assert outcome["retry_wait_seconds"] <= DEFAULTS["retry_job_max_wait_seconds"]
     assert sum(waits) == pytest.approx(outcome["pacing_wait_seconds"] + outcome["retry_wait_seconds"])
     assert not any(r.data.get("pacing_refusal") for r in retained if r.kind == "cloud-request")
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()

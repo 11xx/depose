@@ -1,10 +1,10 @@
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 import pytest
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.cloud_pacing import RoutePace
-from ai_transcribe.cloud_retry import DEFAULTS, attempt_limit
+from ai_transcribe.cloud_retry import attempt_limit
+from support.cloud_retry import DEFAULTS
 from ai_transcribe.domain import Processing
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide
@@ -78,7 +78,7 @@ def test_pacing_between_chunks_has_timestamps_and_retained_headers(context, mock
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED
     assert mocked_wait == [2, 2, 2]
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     requests = sorted((r.data for r in records(directory) if r.kind == "cloud-request"),
                       key=lambda r: r["dispatch_job_offset_seconds"])
     assert [r["dispatch_job_offset_seconds"] for r in requests] == [0, 2, 4, 6]
@@ -99,7 +99,7 @@ def test_pacing_survives_between_jobs_in_one_process(context, mocked_wait):
         calls.append(payload)
         return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "2"}) if len(calls) == 1 else HTTPResponse(200, b'{"text":"Example"}')
     first = provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
-    second = provide(cloud(replace(request, bundle_dir=str(Path(request.bundle_dir).with_name("other")), region_seconds=30)),
+    second = provide(cloud(request.with_values({"output.bundle_dir": str(Path(request["output.bundle_dir"]).with_name("other")), "audio.chunk_seconds": 30})),
         store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert first.job_id != second.job_id and second.status.processing is Processing.SUCCEEDED
     assert mocked_wait == [2, 2]
@@ -111,10 +111,10 @@ def test_pacing_refuses_dispatch_when_its_own_allowance_is_exhausted(context, mo
     def transport(payload):
         calls.append(payload)
         return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"}) if len(calls) == 1 else HTTPResponse(200, b'{"text":"Example"}')
-    request = cloud(request, cloud_retry={"retry_job_max_wait_seconds": 1, "pacing_wait_seconds_per_chunk": 0})
+    request = cloud(request, values={"cloud.retry_job_max_wait_seconds": 1, "cloud.pacing_wait_seconds_per_chunk": 0})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
     assert result.status.processing is Processing.FAILED and len(calls) == 2
-    blocked = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request" and r.data.get("pacing_refusal"))
+    blocked = next(r.data for r in records(Path(request["output.bundle_dir"])) if r.kind == "cloud-request" and r.data.get("pacing_refusal"))
     assert blocked["pacing_refusal"] == "pacing-total-wait-limit" and blocked["dispatched_at_utc"] is None
 
 
@@ -181,13 +181,13 @@ def test_known_undispatched_failures_leave_timestamps_and_pacing_clock_untouched
         if failure == "credentials":
             raise TransportUnavailable
         raise (httpx.ConnectError if failure == "connect" else httpx.ConnectTimeout)("Example setup failure")
-    request = cloud(request, cloud_retry={"retry_max_attempts": 1})
+    request = cloud(request, values={"cloud.retry_max_attempts": 1})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert result.status.processing is Processing.UNAVAILABLE
-    request_data = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request")
+    request_data = next(r.data for r in records(Path(request["output.bundle_dir"])) if r.kind == "cloud-request")
     assert request_data["dispatched_at_utc"] is None and request_data["dispatch_job_offset_seconds"] is None
     assert pace.last_dispatch == pace.last_accepted_dispatch == 1
-    outcome = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "provider-outcome")
+    outcome = next(r.data for r in records(Path(request["output.bundle_dir"])) if r.kind == "provider-outcome")
     assert outcome["estimated_cost_usd"] == outcome["reserved_unconfirmed_cost_usd"] == 0
 
 
@@ -252,9 +252,8 @@ def test_a_series_of_responses_paces_the_same_kept_or_withheld(context, monkeypa
                 headers = {**headers, "x-debug-credential": placeholder}
             return httpx.Response(status, headers=headers, stream=httpx.ByteStream(
                 b'{"error":{}}' if status == 429 else b'{"text":"Example %d","cost":0.001}' % len(calls)))
-        directory = Path(request.bundle_dir).with_name("held" if held else "kept")
-        result = provide(replace(request, prefer="cloud", fallback=False, region_seconds=60, bundle_dir=str(directory),
-                                 cloud_retry={"pacing_wait_seconds_per_chunk": 3}),
+        directory = Path(request["output.bundle_dir"]).with_name("held" if held else "kept")
+        result = provide(request.with_values({"routing.prefer": "cloud", "routing.fallback": False, "audio.chunk_seconds": 60, "output.bundle_dir": str(directory), "cloud.pacing_wait_seconds_per_chunk": 3}),
                          store=store, policy=policy, runner=FakeTools(duration=180),
                          http_transport=adapter.HTTPTransport(transport=httpx.MockTransport(provider)))
         found = records(directory)

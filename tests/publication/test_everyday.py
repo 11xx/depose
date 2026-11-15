@@ -1,15 +1,14 @@
-from dataclasses import replace
 from pathlib import Path
 import io
 import json
 import re
 import sys
 import pytest
+from support.everyday import run_with
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe import cli, everyday
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.convert import verify_conversion
-from ai_transcribe.surface import ProvideRequest
 from ai_transcribe.domain import EvidenceManifest, OpaqueId, Processing, Sha256
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.inputs import output_directory
@@ -117,8 +116,7 @@ def test_terminal_stderr_shows_each_phase_and_cloud_chunk_as_it_starts(command, 
     def transport(payload):
         at_request.append(stream.getvalue().splitlines()[-1])
         return HTTPResponse(200, b'{"text":"A different example","usage":{"cost":0.001}}')
-    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=store, policy=policy, runner=tools,
-                                                                    worker=fake_worker, http_transport=transport))
+    run_with(monkeypatch, store=store, policy=policy, runner=tools, worker=fake_worker, http_transport=transport)
     monkeypatch.setattr(sys, "stderr", stream)
     assert cli.main([*argv, *CHUNKED_CLOUD]) == 0
     route = "openai:gpt-transcribe"
@@ -184,25 +182,11 @@ def test_use_case_refusals_are_typed_and_never_substitute(command, tmp_path, cap
     assert "cost-ceiling-exceeded" in stderr and not calls["http"] and not calls["worker"]
 
 
-def test_use_case_job_stored_with_a_preset_is_not_reused(command, monkeypatch, capsys):
-    # Rejects reusing a job whose stored request ranked the use case inside the default preset.
-    argv, _, _, _, _, calls = command
-    original = everyday._request
-    with monkeypatch.context() as legacy:
-        legacy.setattr(everyday, "_request", lambda args, *rest: replace(original(args, *rest), preset=args.preset))
-        assert cli.main([*argv, "--for", "tech"]) == 0
-    first, _ = current(transcript(capsys)[0].parent)
-    assert cli.main([*argv, "--for", "tech"]) == 0
-    path, stderr = transcript(capsys)
-    assert current(path.parent)[0]["job_id"] != first["job_id"] and "reused job" not in stderr
-    assert len(calls["http"]) == 2
-
-
 def test_v1_directory_and_render_input_are_untouched(command, capsys):
     argv, request, _, _, tools, calls = command
     base = Path(argv[-1])
-    metadata = json.loads(read_bytes(Path(request.info_json)))
-    metadata["timestamp"] = Path(request.source).stat().st_mtime
+    metadata = json.loads(read_bytes(Path(request["source.info_json"])))
+    metadata["timestamp"] = Path(request["source.location"]).stat().st_mtime
     directory = output_directory(base, metadata)
     directory.mkdir(parents=True)
     (directory / "transcript.bundle.json").write_bytes(b"do not parse")
@@ -239,7 +223,7 @@ def test_default_non_opus_input_cites_prepared_and_observed_source_digest(comman
     assert "reference-pcm" not in {a.role for a in manifest.files}
     assert "retained-audio" not in {a.role for a in manifest.files}
     acquired = next(r for r in records(bundle) if r.kind == "acquisition")
-    assert acquired.data["observation"]["content"]["sha256"] == str(Sha256.of(read_bytes(Path(request.source))))
+    assert acquired.data["observation"]["content"]["sha256"] == str(Sha256.of(read_bytes(Path(request["source.location"]))))
     assert verify_bundle(bundle) == ()
 
 
@@ -255,8 +239,7 @@ def test_url_acquisition_identity_is_retained_without_native_audio(command, caps
             return result
     tools = URLTools(duration=1)
     tools.actual_override = metadata
-    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=store, policy=policy, runner=tools,
-        worker=fake_worker, http_transport=lambda payload: HTTPResponse(200, b'{"text":"URL example"}')))
+    run_with(monkeypatch, store=store, policy=policy, runner=tools, worker=fake_worker, http_transport=lambda payload: HTTPResponse(200, b'{"text":"URL example"}'))
     assert cli.main([metadata["webpage_url"], *argv[1:]]) == 0
     path, _ = transcript(capsys)
     assert path.parent.name == "Example channel __ 2026-01-02 __ Example recording [VIDEO_ID]"
@@ -292,19 +275,19 @@ def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command,
     install_assets(policy, tmp_path, profile="cpu")
     data = tmp_path / "xdg-data"
     monkeypatch.setenv("XDG_DATA_HOME", str(data))
-    metadata = json.loads(read_bytes(Path(request.info_json)))
-    metadata["timestamp"] = Path(request.source).stat().st_mtime
+    metadata = json.loads(read_bytes(Path(request["source.info_json"])))
+    metadata["timestamp"] = Path(request["source.location"]).stat().st_mtime
     old_directory = output_directory(data / "ai-transcribe", metadata)
     old_directory.mkdir(parents=True)
     (old_directory / "transcript.bundle.json").write_bytes(b"unread v1 bundle")
     (old_directory / "transcript.md").write_bytes(b"retained v1 transcript")
     original = tree(old_directory)
-    assert cli.main([request.source]) == 0
+    assert cli.main([request["source.location"]]) == 0
     path, _ = transcript(capsys)
     assert path.parent == output_directory(data / "ai-transcribe" / "transcripts", metadata)
     assert tree(old_directory) == original
     assert len(calls["worker"]) == 1 and not calls["http"]
-    assert cli.main([request.source, "--render-only"]) == 0
+    assert cli.main([request["source.location"], "--render-only"]) == 0
     assert transcript(capsys)[0] == path
     assert tree(old_directory) == original and len(calls["worker"]) == 1
     assert cli.main(argv) == 0
@@ -315,7 +298,7 @@ def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command,
 
 def test_default_root_uses_xdg_data_fallback(monkeypatch):
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
-    assert cli._parse_args([]).output_dir.expanduser() == Path.home() / ".local/share/ai-transcribe/transcripts"
+    assert everyday.transcripts_directory() == Path.home() / ".local/share/ai-transcribe/transcripts"
 
 
 @pytest.mark.parametrize("source_form", ["media", "file-uri", "info-json", "explicit-info", "deleted-media"])
@@ -327,14 +310,14 @@ def test_render_only_original_local_source_is_offline(command, tmp_path, capsys,
     assert cli.main(argv) == 0
     path, _ = transcript(capsys)
     expected = read_bytes(path)
-    source = request.source
+    source = request["source.location"]
     options = []
     if source_form == "file-uri":
         source = Path(source).as_uri()
     elif source_form == "info-json":
-        source = request.info_json
+        source = request["source.info_json"]
     elif source_form == "explicit-info":
-        options = ["--info-json", request.info_json]
+        options = ["--info-json", request["source.info_json"]]
     elif source_form == "deleted-media":
         Path(source).unlink()
     tools.argv.clear()
@@ -383,8 +366,7 @@ def test_render_only_url_restores_files_without_network(command, capsys, monkeyp
             return result
     tools = URLTools(duration=1)
     tools.actual_override = metadata
-    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=store, policy=policy, runner=tools,
-        worker=fake_worker, http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}')))
+    run_with(monkeypatch, store=store, policy=policy, runner=tools, worker=fake_worker, http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
     assert cli.main([original, *argv[1:]]) == 0
     path, _ = transcript(capsys)
     expected = read_bytes(path)
@@ -415,12 +397,12 @@ def test_render_only_source_reports_ambiguous_and_missing_candidates(command, tm
     before = tree(root)
     tools.argv.clear()
     with pytest.raises(ProviderFailure) as failure:
-        everyday._resolve_render_source(request.source, root, None)
+        everyday._resolve_render_source(request["source.location"], root, None)
     problem = failure.value.problem
     assert problem.code is ErrorCode.INVALID_REQUEST
     assert problem.recovery[0].operation == "render-only"
     assert set(problem.recovery[0].arguments["candidates"]) == {str(path.parent), str(duplicate)}
-    assert cli.main([request.source, "--render-only", *argv[1:]]) == 2
+    assert cli.main([request["source.location"], "--render-only", *argv[1:]]) == 2
     stderr = capsys.readouterr().err
     assert "invalid-request" in stderr and str(path.parent) in stderr and str(duplicate) in stderr
     assert cli.main(["https://youtu.be/MISSING_ID", "--render-only", *argv[1:]]) == 2
@@ -443,10 +425,8 @@ def test_everyday_reports_known_subtotal_when_a_chunk_cost_is_missing(context, t
     def transport(payload):
         calls.append(payload)
         return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.000123456789}}' if len(calls) == 1 else b'{"text":"Example"}')
-    def execute(args):
-        return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
-    monkeypatch.setattr(cli, "run_everyday", execute)
-    assert cli.main([request.source, "--output-dir", str(tmp_path / "output"), "--model", "openai:gpt-transcribe"]) == 0
+    run_with(monkeypatch, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
+    assert cli.main([request["source.location"], "--output-dir", str(tmp_path / "output"), "--model", "openai:gpt-transcribe"]) == 0
     path, stderr = transcript(capsys)
     assert len(calls) == 2
     assert "Reported cost subtotal: $0.000123456789 (incomplete)" in stderr
@@ -466,40 +446,13 @@ def test_retry_settings_and_flags_preserve_job_reuse(command, capsys):
     output, _ = transcript(capsys)
     first, _ = current(output.parent)
     frozen = store.job_status(OpaqueId.parse(first["job_id"])).submission.request
-    assert frozen["cloud_retry"]["retry_max_attempts"] == 2
+    assert frozen["request"]["cloud"]["retry_max_attempts"] == 2
     path.write_text('[cloud]\nretry_max_attempts = 4\nretry_job_max_wait_seconds = 6')
-    assert cli.main([*args, "--cloud-retry-max-attempts", "5", "--cloud-retry-job-max-wait-seconds", "3"]) == 0
+    assert cli.main([*args, "--set", "cloud.retry_max_attempts=5", "--set", "cloud.retry_job_max_wait_seconds=3"]) == 0
     output, stderr = transcript(capsys)
     assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
     assert "Task cost: $0 (reused job)" in stderr
     assert store.job_status(OpaqueId.parse(first["job_id"])).submission.request == frozen
-
-
-@pytest.mark.parametrize("change_source", [False, True])
-def test_retry_aware_signature_from_existing_job_is_reused(command, monkeypatch, capsys, change_source):
-    from ai_transcribe import cloud_retry
-    argv, request, policy, store, tools, calls = command
-    args = [*argv, "--model", "openai:gpt-transcribe"]
-    original = everyday._signature
-    defaults = cloud_retry.DEFAULTS
-    with monkeypatch.context() as legacy:
-        legacy.setattr(cloud_retry, "DEFAULTS", {key: value for key, value in defaults.items() if key != "retry_job_max_wait_seconds"})
-        legacy.setattr(everyday, "_signature", lambda request: everyday._signature_value(request.to_dict()))
-        assert cli.main(args) == 0
-    output, _ = transcript(capsys)
-    first, _ = current(output.parent)
-    frozen = store.job_status(OpaqueId.parse(first["job_id"])).submission.request
-    assert "retry_job_max_wait_seconds" not in frozen["cloud_retry"]
-    assert first["request_sha256"] != original(ProvideRequest.from_dict(frozen))
-    if change_source:
-        Path(request.source).write_bytes(b"Different example container")
-    assert cli.main([*args, "--cloud-retry-max-attempts", "1"]) == 0
-    output, stderr = transcript(capsys)
-    if change_source:
-        assert current(output.parent)[0]["job_id"] != first["job_id"] and len(calls["http"]) == 2
-    else:
-        assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
-        assert "Task cost: $0 (reused job)" in stderr
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -512,8 +465,7 @@ def test_request_submits_when_recorded_job_is_missing(command, tmp_path, monkeyp
     first, first_bundle = current(output.parent)
     retained = tree(first_bundle.parent)
     with JobStore(tmp_path / "fresh-jobs") as fresh_store:
-        monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=fresh_store,
-            policy=policy, runner=tools, http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}')))
+        run_with(monkeypatch, store=fresh_store, policy=policy, runner=tools, http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
         assert cli.main([*args, *(["--chunk-seconds", "2"] if changed else [])]) == 0
         output, stderr = transcript(capsys)
         second, second_bundle = current(output.parent)
@@ -571,7 +523,7 @@ def test_request_retention_policy_changes_start_distinct_cloud_jobs(command, cap
     full, bundle = current(path.parent)
     assert full["job_id"] != digest["job_id"]
     assert len(calls["http"]) == 2
-    assert store.job_status(OpaqueId.parse(full["job_id"])).submission.request["request_retention"] == "full"
+    assert store.job_status(OpaqueId.parse(full["job_id"])).submission.request["request"]["evidence"]["requests"] == "full"
     assert cli.main([*selected, "--request-retention", "full"]) == 0
     transcript(capsys)
     assert current(path.parent)[0]["job_id"] == full["job_id"]
@@ -626,25 +578,10 @@ def test_saved_request_that_no_longer_validates_is_not_reusable(command, monkeyp
     assert current(path.parent)[0]["job_id"] != first["job_id"] and len(calls["http"]) == 2
 
 
-@pytest.mark.parametrize("legacy", ["none", "retention", "missing-retention"])
-def test_keep_flag_changes_reuse_the_job_without_another_paid_request(command, capsys, monkeypatch, legacy):
+def test_keep_flag_changes_reuse_the_job_without_another_paid_request(command, capsys):
     argv, request, policy, store, tools, calls = command
     args = [*argv, "--model", "openai:gpt-transcribe"]
-    if legacy != "none":
-        with monkeypatch.context() as previous:
-            def signature(request):
-                value = request.to_dict()
-                value.pop("cloud_retry", None)
-                value.pop("cloud_retry_frozen", None)
-                value.pop("custody", None)
-                value.pop("keep_source_in_hold", None)
-                if legacy == "missing-retention":
-                    value.pop("retain_source", None)
-                return everyday._signature_value(value, include_custody=True)
-            previous.setattr(everyday, "_signature", signature)
-            assert cli.main(args) == 0
-    else:
-        assert cli.main(args) == 0
+    assert cli.main(args) == 0
     output, _ = transcript(capsys)
     first, bundle = current(output.parent)
     saved = store.job_status(OpaqueId.parse(first["job_id"]))
@@ -675,8 +612,7 @@ def test_pcm_only_refusal_exits_nonzero_without_repeating_inference(command, mon
         if argv[0] == "ffmpeg" and "libopus" in argv:
             Path(argv[-1]).write_bytes(b"different encoder bytes")
         return result
-    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=store,
-        policy=command[2], runner=drift, http_transport=lambda payload: pytest.fail("keep must reuse inference")))
+    run_with(monkeypatch, store=store, policy=command[2], runner=drift, http_transport=lambda payload: pytest.fail("keep must reuse inference"))
     assert cli.main([*args, "--keep-temp-media"]) != 0
     _, report = transcript(capsys)
     assert "PCM retention failed" in report and "Task cost: $0 (reused job)" in report

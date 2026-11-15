@@ -15,6 +15,15 @@ def subject(content):
     return {"platform": "ai-transcribe", "kind": "sources", "native_id": str(content.sha256)}
 
 
+def configured_custody(custody=None) -> dict:
+    """The custody options an operation runs under: the caller's, or those the settings file resolves to."""
+    if custody is None:
+        from .setups import resolve
+        request = resolve()
+        custody = {**request.custody(), "retain_source": request["custody.retain_source"]}
+    return validate_settings(custody)
+
+
 def validate_settings(value):
     if not isinstance(value, dict) or set(value) - {"retain_source", "custodian", "root", "archive_id"}:
         raise ValueError("custody: expected retain_source, custodian, root and archive_id")
@@ -76,7 +85,6 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
                    runner=subprocess_runner, custodian_runner=subprocess.run, custody_evidence=None):
     """Prefer a retained copy, then explicit path, custodian, local path and URL."""
     from .everyday import _artifact_bytes
-    from .settings import read_settings
 
     expected = ByteObservation.from_dict(acquisition.data["observation"]["content"])
     tried = []
@@ -104,7 +112,7 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
         found = candidate(source_path, "caller")
         if found:
             return found
-    config = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
+    config = configured_custody(custody)
     from .domain import EvidenceRecord
     locations = custody_locations(manifest.job_id) if custody_evidence is None else custody_evidence
     attachments = load_custody_evidence(directory, manifest, locations, warnings=[])
@@ -548,7 +556,6 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
     from .everyday import _records
     from .evidence import EvidenceWriter, read_bytes
     from .jobs import CustodyLocation, JobStore
-    from .settings import read_settings
     from .stage_tools import import_file, published, record
 
     if store is None:
@@ -562,7 +569,7 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
     if len(acquisitions) != 1:
         raise invalid("source", "Deposit requires exactly one acquisition")
     acquisition = acquisitions[0]
-    config = validate_settings(custody if custody is not None else read_settings().get("custody", {}))
+    config = configured_custody(custody)
     client, reason = keeping_client(keep_source and not only_hold, keep_source and only_hold, config, invoke=custodian_runner)
     locations = custody_locations(manifest.job_id, store)
     if bundle_dir is not None:
@@ -671,15 +678,6 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
     return ProviderEnvelope("custody deposit", manifest.job_id, status=status,
         handles=(Reference("manifest.json"),), problems=(failure,) if failure else (),
         data={"bundle_dir": str(destination), "source_custody": data, "custody_evidence": location.to_dict()})
-
-
-def add_keep_arguments(parser):
-    keep = parser.add_mutually_exclusive_group()
-    keep.add_argument("--keep-source", action="store_true", default=None,
-                      help="Keep the source in the configured hold, with bundle retention as fallback")
-    keep.add_argument("--keep-source-in-hold", action="store_true",
-                      help="Keep the source only in the hold; refuse before acquisition if unavailable")
-    keep.add_argument("--no-keep-source", dest="keep_source", action="store_false", help="Cite the source without keeping it")
 
 
 def report_custody(records):

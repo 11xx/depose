@@ -1,0 +1,54 @@
+"""The request reference, written from the field table and the built-in setups.
+
+`python -m ai_transcribe.reference` prints the document that `docs/request.md` holds.
+"""
+from __future__ import annotations
+
+from . import request, setups
+
+DOCUMENT = """# The request
+
+Every call is one request: every field below with a value. This page is generated from the
+field table in `src/ai_transcribe/request.py` and the built-in setups in
+`src/ai_transcribe/setups.py`; `python -m ai_transcribe.reference > docs/request.md` rewrites it.
+
+## Where a value comes from
+
+Each layer is laid over the one before it, so the last one that sets a field decides it:
+
+1. the default in the table below;
+2. the top level of the settings file;
+3. the built-in setup the call names with `--setup NAME`;
+4. `[setups.NAME]` in the settings file, which may also define a setup of the user's own;
+5. the call: a request document given with `--request FILE|-`, then the flags, then `--set KEY=VALUE`.
+
+The settings file and a request document hold the same tables of keys, the first as TOML and the
+second as JSON. A key that is not in the table is refused by name with exit 2, wherever it is
+written. A layer that sets a common `regions` field replaces what an earlier layer set for one
+engine under `regions.ENGINE`.
+
+The resolved request holds every field and nothing about which layer set it. A bundle keeps it
+as its `request` record, and a job that is resumed runs the request it was submitted with.
+
+## Setups
+
+{setups}
+`ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
+request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;
+`provide` uses `evidence`.
+
+## Fields
+
+A field that is unset has no value. On a command line a boolean flag also has a `--no-` form, a
+flag that takes a list repeats, and `--set KEY=` unsets a field that may be unset; `--set` writes
+a list as `KEY=a,b`.
+
+{fields}"""
+
+
+def document() -> str:
+    return DOCUMENT.format(setups=setups.reference(), fields=request.reference()).rstrip() + "\n"
+
+
+if __name__ == "__main__":
+    print(document(), end="")

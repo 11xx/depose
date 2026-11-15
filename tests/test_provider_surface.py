@@ -22,7 +22,7 @@ from support.provider_surface import load_failure_worker
 
 def test_nonempty_bundle_refuses_before_acquisition_or_cloud(context):
     request, policy, store = context
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     directory.mkdir()
     (directory / "crash-remnant.bin").write_bytes(b"Example")
 
@@ -47,7 +47,7 @@ def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
 
     submitted = submit(request, operation_key="example-key", store=store)
     assert job_status(submitted.job_id, store=store).status.processing is Processing.NOT_RUN
-    assert not Path(request.bundle_dir).exists()
+    assert not Path(request["output.bundle_dir"]).exists()
     assert submit(request, operation_key="example-key", store=store) == submitted
     result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=121), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
@@ -57,7 +57,7 @@ def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
     assert " Example" not in result.to_bytes().decode()
     assert run(submitted.job_id, store=store, worker=lambda *a, **k: pytest.fail("replayed")) == result
     assert provide(request, operation_key="example-key", store=store).receipt == submitted.receipt
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     assert verify_bundle(directory) == ()
     data = summary(directory)
     assert data["source"]["video_id"] == "example-video" and data["source"]["supplier_asserted"]
@@ -73,7 +73,7 @@ def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
     for group in (data["projection"], data["acquisition"]["info_json"]):
         artifact = inventory[group["file"]]
         assert group["sha256"] == str(artifact.sha256) == hashlib.sha256(read_bytes(directory / group["file"])).hexdigest()
-    assert data["acquisition"]["info_json"]["sha256"] == hashlib.sha256(read_bytes(Path(request.info_json))).hexdigest()
+    assert data["acquisition"]["info_json"]["sha256"] == hashlib.sha256(read_bytes(Path(request["source.info_json"]))).hexdigest()
     assert {k: v for k, v in data["status"].items() if k != "references"} == manifest.status.to_dict()
 
 
@@ -86,18 +86,18 @@ def test_cloud_credentials_unavailable_retains_durable_fallback(context):
     assert result.problems[0].remaining_capabilities[0].startswith("openai:")
     assert result.data["fallbacks"][0]["to_route"].startswith("openrouter:")
     assert result.data["fallbacks"][0]["reason"]["code"] == "engine-not-installed"
-    data = summary(Path(request.bundle_dir))
+    data = summary(Path(request["output.bundle_dir"]))
     assert data["inference"]["route_kind"] == "cloud"
     assert data["inference"]["estimated_cost_usd"] <= .2
     assert data["inference"]["actual_cost_usd"] is None
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("as_of,ceiling,code", [("2026-10-05", 0, ErrorCode.COST_CEILING_EXCEEDED),
                                               ("2027-02-01", .2, ErrorCode.COST_UNVERIFIABLE)])
 def test_cost_refusals_are_typed(context, as_of, ceiling, code):
     request, policy, store = context
-    result = provide(replace(request, max_cost_usd=ceiling), store=store, policy=replace(policy, as_of=as_of),
+    result = provide(request.with_values({"cloud.max_cost_usd": ceiling}), store=store, policy=replace(policy, as_of=as_of),
                      runner=FakeTools(duration=60), worker=lambda *a, **k: pytest.fail("dispatch"))
     assert result.status.processing is Processing.UNAVAILABLE
     assert code in {problem.code for problem in result.problems}
@@ -122,17 +122,17 @@ def test_local_unavailability_activates_only_guarded_remaining_routes(context, t
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker)
     assert result.status.processing is Processing.UNAVAILABLE
     assert result.data["fallbacks"][0]["reason"]["code"] == expected
-    assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == expected
+    assert summary(Path(request["output.bundle_dir"]))["inference"]["fallback_reason"] == expected
 
 
 @pytest.mark.parametrize("missing", [False, True])
 def test_result_rechecks_reference_integrity(context, tmp_path, missing):
     request, policy, store = context
-    request = replace(request, retain_source=True)
+    request = request.with_values({"custody.retain_source": True})
     install_assets(policy, tmp_path, profile="cpu")
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=fake_worker)
-    data = summary(Path(request.bundle_dir))
-    path = Path(request.bundle_dir) / data["retained_audio"]["file"]
+    data = summary(Path(request["output.bundle_dir"]))
+    path = Path(request["output.bundle_dir"]) / data["retained_audio"]["file"]
     if missing:
         path.unlink()
     else:
@@ -175,7 +175,7 @@ def test_concurrent_run_starts_one_pipeline(context, tmp_path, monkeypatch):
 def test_wait_false_and_indeterminate_attempt_do_not_dispatch(context):
     request, policy, store = context
     result = provide(request, wait=False, store=store)
-    assert result.status.processing is Processing.NOT_RUN and not Path(request.bundle_dir).exists()
+    assert result.status.processing is Processing.NOT_RUN and not Path(request["output.bundle_dir"]).exists()
     store.register_attempt(result.job_id, route="example", request={})
     observed = run(result.job_id, store=store, worker=lambda *a, **k: pytest.fail("redispatch"))
     assert observed.problems[0].code is ErrorCode.DISPATCH_INDETERMINATE
@@ -207,7 +207,7 @@ def test_local_start_failure_cannot_bypass_cost_ceiling(context, tmp_path):
     def worker(*args, **kwargs):
         raise OSError("example launch failure")
 
-    result = provide(replace(request, max_cost_usd=0), store=store, policy=policy,
+    result = provide(request.with_values({"cloud.max_cost_usd": 0}), store=store, policy=policy,
                      runner=FakeTools(duration=60), worker=worker)
     assert result.status.processing is Processing.UNAVAILABLE and not result.data["fallbacks"]
     assert ErrorCode.COST_CEILING_EXCEEDED in {p.code for p in result.problems}
@@ -219,7 +219,7 @@ def test_failure_during_acquisition_has_one_referenced_summary(context):
     tools.failed_tool = "ffprobe"
     result = provide(request, store=store, policy=policy, runner=tools)
     assert result.status.processing is Processing.FAILED
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     assert verify_bundle(directory) == ()
     data = summary(directory)
     assert data["acquisition"]["acquired_at"] is None
@@ -238,15 +238,7 @@ def test_cost_estimate_uses_acquired_media_duration(context):
 
     result = provide(request, store=store, policy=policy, runner=Tools(duration=121))
     assert result.data["fallbacks"][0]["estimate"]["duration_seconds"] == 121
-    assert summary(Path(request.bundle_dir))["coverage"]["missing"] == [[0, 120]]
-
-
-def test_new_local_options_preserve_existing_submission_receipts(context):
-    request, _, store = context
-    legacy = request.to_dict()
-    assert "profile" not in legacy and "compute_type" not in legacy
-    receipt = store.submit(legacy, operation_key="legacy-receipt")
-    assert submit(request, store=store, operation_key="legacy-receipt").receipt == receipt
+    assert summary(Path(request["output.bundle_dir"]))["coverage"]["missing"] == [[0, 120]]
 
 
 def test_provide_and_job_result_under_symlinked_ancestor(context, tmp_path):
@@ -256,13 +248,12 @@ def test_provide_and_job_result_under_symlinked_ancestor(context, tmp_path):
     request, policy, store = context
     alias = tmp_path / "alias"
     alias.symlink_to(tmp_path, target_is_directory=True)
-    request = replace(request, source=str(alias / "example.webm"), info_json=str(alias / "example.info.json"),
-                      bundle_dir=str(alias / "bundle"), engine="openai", model="gpt-transcribe")
+    request = request.with_values({"source.location": str(alias / "example.webm"), "source.info_json": str(alias / "example.info.json"), "output.bundle_dir": str(alias / "bundle"), "routing.model": "openai:gpt-transcribe"})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=2),
                      http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert job_result(result.job_id, store=store).status.processing is Processing.SUCCEEDED
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     assert verify_bundle(directory) == ()
     assert summary(directory)["source"]["title"] == "Example"
     assert main(["evidence", "verify", str(directory)]) == 0
@@ -270,12 +261,12 @@ def test_provide_and_job_result_under_symlinked_ancestor(context, tmp_path):
 
 def test_explicit_model_does_not_expand_to_cloud_and_request_conflict_is_invalid(context, tmp_path):
     request, policy, store = context
-    result = provide(replace(request, engine="faster-whisper", model="large-v3"), store=store,
+    result = provide(request.with_values({"routing.model": "faster-whisper:large-v3"}), store=store,
                      policy=policy, runner=FakeTools(duration=60))
     assert result.status.processing is Processing.UNAVAILABLE and not result.data["fallbacks"]
     submit(request, operation_key="conflict", store=store)
     with pytest.raises(ProviderFailure) as error:
-        submit(replace(request, max_cost_usd=.3), operation_key="conflict", store=store)
+        submit(request.with_values({"cloud.max_cost_usd": .3}), operation_key="conflict", store=store)
     assert error.value.problem.code is ErrorCode.OPERATION_KEY_CONFLICT
 
 
@@ -286,13 +277,13 @@ def test_resource_recoveries_are_executable_new_submissions(context, tmp_path, t
     request, policy, store = context
     model = install_assets(policy, tmp_path, profile="cuda")
     install_runtime("cpu", paths=policy.paths, installer=fake_installer)
-    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda")
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda"})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
                      worker=load_failure_worker("CUDA failed with error out of memory"))
     problem = result.problems[0]
-    recovery = next(r for r in problem.recovery if r.operation == "submit" and r.arguments["request_changes"].get("profile") == target)
+    recovery = next(r for r in problem.recovery if r.operation == "submit" and r.arguments["request_changes"].get("routing.profile") == target)
     assert recovery.arguments["bundle_dir"] == "fresh" and recovery.arguments["operation_key"] == "mint"
-    changed = replace(request, **recovery.arguments["request_changes"], bundle_dir=str(tmp_path / "retry-bundle"))
+    changed = request.with_values({**recovery.arguments["request_changes"], "output.bundle_dir": str(tmp_path / "retry-bundle")})
     calls = []
     def worker(*args, **options):
         calls.append(options)
@@ -303,4 +294,4 @@ def test_resource_recoveries_are_executable_new_submissions(context, tmp_path, t
     assert calls[0]["profile"] == target
     assert calls[0]["compute_type"] == ("int8_float16" if target == "cuda" else "int8")
     assert calls[0]["model_digest"] == model["manifest_digest"]
-    assert verify_bundle(Path(changed.bundle_dir)) == ()
+    assert verify_bundle(Path(changed["output.bundle_dir"])) == ()

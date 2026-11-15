@@ -19,7 +19,7 @@ def test_gate_bridges_short_gaps_keeps_islands_and_pads_long_nonvocal_runs(audio
     reference, writer = audio
     planned = plan_chunks(reference, segmentation, writer, limits=EngineLimits(DETECTOR, max_input_seconds=35))
     assert [(c.core_start, c.core_end) for c in planned.plan.chunks] == [(0, 9), (39, 42), (99, 100)]
-    assert planned.plan.options["region_policy_sources"]["min_skip_seconds"]["qualification"] == {
+    assert planned.plan.options["region_policy_qualification"] == {
         "project": "phonotope", "document": "docs/qualification.md", "revision": "23345f3"}
     projection = project((), planned.plan, segmentation.speech_map, job_id=writer.manifest.job_id,
                          references=(segmentation.record, planned.record))
@@ -74,7 +74,7 @@ def test_off_and_absent_regions_preserve_fixed_planning(audio):
     reference, writer = audio
     for mode in ("off", "observe", "gate"):
         policy = RegionPolicy(mode=mode)
-        segmentation = segment_audio(reference, writer, segmenter=RegionSegmenter(None, policy, {}))
+        segmentation = segment_audio(reference, writer, segmenter=RegionSegmenter(None, policy))
         fixed = FixedSegmenter().segment(reference)
         assert [(r.start, r.end, r.classification) for r in segmentation.speech_map.regions] == [
             (r.start, r.end, r.classification) for r in fixed.regions]

@@ -1,4 +1,3 @@
-from dataclasses import replace
 from pathlib import Path
 
 
@@ -30,4 +29,4 @@ class TransportTools(FakeTools):
 
 
 def cloud_request(request, model="gpt-transcribe"):
-    return replace(request, engine="openai", model=model)
+    return request.with_values({"routing.model": f"openai:{model}"})

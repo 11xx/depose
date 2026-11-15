@@ -15,7 +15,7 @@ from ._archive import read_bytes
 from .cloud_pacing import _seconds
 from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderFailure, Status, json_bytes
 from .stage_tools import json_object, published, record
-from .settings import validate
+from .request import TABLE
 
 PRODUCER = Producer("ai-transcribe.cloud-generation", "1")
 MAX_BYTES = 256 * 1024
@@ -95,7 +95,7 @@ class GenerationLookup:
         self.writer, self.transport = writer, transport
         self.sleep, self.clock = sleep or time.sleep, clock or time.monotonic
         if max_seconds is not None:
-            validate("generation_lookup_max_seconds", max_seconds)
+            TABLE["cloud.generation_lookup_max_seconds"].accept(max_seconds)
         scaled = max_seconds is None or scaled and max_seconds > 0
         allowance = min(MAX_JOB_SECONDS, max(JOB_SECONDS, request_count * SECONDS_PER_ID))
         self.job_seconds = max(max_seconds or 0, allowance) if scaled else max_seconds

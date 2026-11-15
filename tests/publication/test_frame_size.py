@@ -57,7 +57,7 @@ def test_synthetic_hour_keeps_region_and_plan_records_compact(tmp_path, command_
             vocal = np.maximum(speech, singing)
             for mode in ("observe", "gate"):
                 regions = segment_audio(reference, writer,
-                    segmenter=RegionSegmenter(detected, RegionPolicy(mode=mode), {}))
+                    segmenter=RegionSegmenter(detected, RegionPolicy(mode=mode)))
                 assert "vocal_evidence" not in regions.speech_map.options
                 cells = regions.speech_map.options["vocal_track"]
                 assert len(cells) == 7

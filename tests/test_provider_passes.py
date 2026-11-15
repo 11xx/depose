@@ -1,4 +1,3 @@
-from dataclasses import replace
 from pathlib import Path
 import pytest
 from ai_transcribe.cloud import HTTPResponse
@@ -9,12 +8,12 @@ from support.media_stages import FakeTools
 from support.provider_surface import records
 
 
-@pytest.mark.parametrize("options,flag", [({"prompt":"Example"}, "--prompt"),
-    ({"keywords":["TERM"]}, "--keyword"), ({"languages":["en", "pt"]}, "--language")])
+@pytest.mark.parametrize("options,flag", [({"hints.prompt": "Example"}, "--prompt"),
+    ({"hints.keywords": ("TERM",)}, "--keyword"), ({"hints.languages": ("en", "pt")}, "--language")])
 def test_explicit_extra_unsupported_flags_refuse_before_job_or_dispatch(context, options, flag):
     request, _, store = context
     with pytest.raises(ProviderFailure) as error:
-        submit({**request.to_dict(), "also":["openrouter:microsoft/mai-transcribe-2"], **options}, store=store)
+        submit(request.with_values({"routing.also": ("openrouter:microsoft/mai-transcribe-2",), **options}), store=store)
     assert error.value.problem.code is ErrorCode.INVALID_REQUEST
     assert flag in error.value.problem.message
     assert "mai-transcribe-2" in error.value.problem.message
@@ -23,23 +22,22 @@ def test_explicit_extra_unsupported_flags_refuse_before_job_or_dispatch(context,
 def test_also_shares_cumulative_job_cost_ceiling(context):
     request, policy, store = context
     calls = []
-    result = provide(replace(request, engine="openai", model="gpt-transcribe", also=("openai:example-timed",), max_cost_usd=.009),
+    result = provide(request.with_values({"routing.model": "openai:gpt-transcribe", "routing.also": ("openai:example-timed",), "cloud.max_cost_usd": .009}),
         store=store, policy=policy, runner=FakeTools(duration=60),
         http_transport=lambda payload: calls.append(payload) or HTTPResponse(200, b'{"text":"Example"}'))
     assert len(calls) == 1
     assert result.status.processing is Processing.SUCCEEDED
     assert result.status.result_kind.value == "partial"
     assert any(p.code is ErrorCode.COST_CEILING_EXCEEDED for p in result.problems)
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_cloud_passes_receive_identical_base_core_and_padding_bounds(context):
     request, policy, store = context
-    result = provide(replace(request, engine="openai", model="gpt-transcribe",
-                             also=("openrouter:microsoft/mai-transcribe-2",)),
+    result = provide(request.with_values({"routing.model": "openai:gpt-transcribe", "routing.also": ("openrouter:microsoft/mai-transcribe-2",)}),
         store=store, policy=policy, runner=FakeTools(duration=121),
         http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
-    evidence = records(Path(request.bundle_dir))
+    evidence = records(Path(request["output.bundle_dir"]))
     plans = [r.data["plan"] for r in evidence if r.kind == "transport-plan"]
     assert len(plans) == 2 and plans[0]["chunks"] == plans[1]["chunks"]
     assert plans[0]["segmentation_id"] == plans[1]["segmentation_id"]
@@ -61,19 +59,19 @@ def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, mon
     aligned_worker = engine_worker(policy, tmp_path, monkeypatch, calls)
 
     def worker(request_path, output_path, **options):
-        planned = [r for r in records(Path(request.bundle_dir)) if r.kind == "pass-plan"]
+        planned = [r for r in records(Path(request["output.bundle_dir"])) if r.kind == "pass-plan"]
         assert len(planned) == 1 and planned[0].data["kind"] == "align"
         assert planned[0].data["provider"]["engine"] == "qwen3-align"
         assert any(a["role"] == "evidence-pass" for a in planned[0].data["inputs"])
         return aligned_worker(request_path, output_path, **options)
 
-    result = provide(replace(request, engine=engine, model=model, timing="word", languages=("pt",)),
+    result = provide(request.with_values({"routing.model": f"{engine}:{model}", "features.timestamps": "word", "hints.languages": ("pt",)}),
         store=store, policy=policy, runner=FakeTools(duration=121),
         worker=worker,
         http_transport=lambda payload: uploads.append(payload) or HTTPResponse(200, b'{"text":" Example text "}'))
     assert result.status.processing is Processing.SUCCEEDED
     assert calls == ["qwen3-align"] and len(uploads) == 2
-    evidence = records(Path(request.bundle_dir))
+    evidence = records(Path(request["output.bundle_dir"]))
     passes = next(r for r in evidence if r.kind == "transcription-passes").data["passes"]
     assert [p["kind"] for p in passes] == ["transcribe", "align"]
     assert passes[0]["route"] == f"{engine}:{model}"
@@ -88,4 +86,4 @@ def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, mon
     assert admission["input_seconds"] == 62
     if profile == "cuda":
         assert admission["window_scaling"]["input_seconds"] == 62 and admission["model_peak_mb"] > 3072
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()

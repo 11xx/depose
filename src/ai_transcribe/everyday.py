@@ -9,7 +9,7 @@ import shlex
 import stat
 import sys
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -17,74 +17,56 @@ from urllib.parse import urlparse
 
 from . import _durability as disk
 from . import _archive as archive
+from . import cloud_retry
 from . import keys
 from .convert import convert, descriptor_path
 from .cloud import route_suppliers
 from .cloud_generation import export_request
 from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Problem, Processing,
-                     ProviderFailure, Recovery, Sha256, json_bytes)
+                     ProviderEnvelope, ProviderFailure, Recovery, Sha256, json_bytes)
+from .request import Request
 from .engines import reporting
 from .evidence import _artifact_path, _verify
 from .inputs import _safe_name, inspect_source, offline_source_id, output_directory
 from .jobs import JobStore
 from .local.launch import launch_worker
-from .provider import ProviderPolicy, job_result, run as run_job, submit
-from .provider_cli import exit_code
+from .provider import ProviderPolicy, job_result, run as run_job
 from .stage_tools import invalid, observe, subprocess_runner
-from .surface import ProvideRequest, route_selector, _request as normalize_request
-from .cloud_turns import arguments as text_arguments
-from .feature_requests import arguments as feature_arguments
-from .settings import retry_arguments
-from .region_policy import region_arguments
+from .surface import admit, named_route, route_selector, submit
 
 CURRENT = "current.json"
 EXPORTS = "exports.json"
+# Groups that say where a run writes and what it keeps of the source. A finished job is reused across
+# them, across the retained reference audio, and across how cloud requests are retried and paced.
+_UNSIGNED = ("output", "custody")
 
 
-def _request(args, source, info, bundle):
-    engine, model, profile = route_selector(args.model) if args.model else (None, None, None)
-    if profile and args.profile and profile != args.profile:
-        raise invalid("--profile", "Profile conflicts with the explicit local route")
-    return normalize_request(ProvideRequest(source, str(bundle), info, engine, model,
-        None if engine or args.for_use_case else args.preset,
-        args.max_cost, args.price_max_age_days, args.offline, profile=profile or args.profile,
-        compute_type=args.compute_type, backend=args.backend, also=tuple(args.also), sort=args.sort,
-        prefer=args.prefer, fallback=args.fallback, gpu_memory_margin_mb=args.gpu_memory_margin_mb,
-        **retry_arguments(args), **text_arguments(args),
-        use_case=args.for_use_case, timing="any" if args.timestamps == "chunk" else args.timestamps,
-        languages=tuple(args.language), prompt=args.prompt, keywords=tuple(args.keyword),
-        diarization=args.diarize, **feature_arguments(args), region_seconds=args.chunk_seconds, retain_pcm=args.keep_temp_media,
-        retain_source=args.keep_source,
-        request_retention=args.request_retention,
-        keep_source_in_hold=args.keep_source_in_hold,
-        cookies_from_browser=args.cookies_from_browser, **region_arguments(args)))
+@dataclass(frozen=True)
+class Outcome:
+    """What a run left: the job's envelope, its bundle, and what the transcript directory holds of it."""
+    envelope: ProviderEnvelope
+    request: Request
+    bundle: Path | None = None
+    transcript: Path | None = None
+    reused: bool = False
+    submitted: bool = False
+    notes: tuple[str, ...] = ()
+    records: tuple = ()
+    timings: dict = field(default_factory=dict)
 
 
 def _signature(request):
-    return _signature_value(request.reuse_dict())
-
-
-def _saved_signature(saved):
-    """Signature of a stored request under current validation; None when it no longer validates."""
-    try:
-        return _signature(ProvideRequest.from_dict({**saved, "cloud_retry_frozen": True, "features_frozen": True}))
-    except (ValueError, TypeError):
-        return None
-
-
-def _signature_value(value, *, include_custody=False):
-    value = dict(value)
-    if value.get("request_retention") == "digest":
-        del value["request_retention"]
-    if not include_custody:
-        for key in ("retain_source", "retain_pcm", "keep_source_in_hold", "custody"):
-            value.pop(key, None)
-    del value["bundle_dir"]
-    if not value["source"].startswith(("https://", "http://")):
-        value["source_sha256"] = str(observe(Path(value["source"])).sha256)
-    if value.get("info_json"):
-        value["info_sha256"] = str(observe(Path(value["info_json"])).sha256)
-    return str(Sha256.of(json_bytes(value)))
+    """The digest a transcript directory reuses a finished job under: the request and the bytes of its source."""
+    document = {group: fields for group, fields in request.document().items() if group not in _UNSIGNED}
+    del document["evidence"]["reference_pcm"]
+    for name in cloud_retry.OPTIONS:
+        del document["cloud"][name]
+    source = document["source"]
+    if not source["location"].startswith(("https://", "http://")):
+        source["sha256"] = str(observe(Path(source["location"])).sha256)
+    if source["info_json"]:
+        source["info_sha256"] = str(observe(Path(source["info_json"])).sha256)
+    return str(Sha256.of(json_bytes(document)))
 
 
 def _v1_guard(directory):
@@ -254,8 +236,8 @@ def _route_report(records):
               "elapsed_seconds": w.get("elapsed_seconds", w.get("wait_elapsed_seconds"))} for w in waits]
     reported = [r["provider_reported_cost_usd"] for r in requests if r.get("provider_reported_cost_usd") is not None]
     cost_basis = "provider-reported" if any(r.data.get("route_kind") == "cloud" for r in inferences) else "local"
-    diarized = any(r.data.get("request", {}).get("query", {}).get("diarization")
-                   for r in records if r.kind == "route-plan")
+    diarized = any(r.data.get("features", {}).get("speakers") == "require" for r in records if r.kind == "request") or any(
+        r.data.get("request", {}).get("query", {}).get("diarization") for r in records if r.kind == "route-plan")
     speaker_scope = "chunk-local" if (diarized and inferences or any(
         r.data.get("speaker_scope") == "chunk-local" for r in inferences)) else None
     return {"routes_tried": tried, "final_routes": final, "chunk_routes": chunks, "route_suppliers": route_suppliers(requests, final), "cost_basis": cost_basis,
@@ -620,42 +602,37 @@ def render_only(source, *, output_dir, info_json=None, promote=False):
     return 0
 
 
-def run(args, *, store=None, policy=None, runner=None, worker=None, http_transport=None):
+def transcripts_directory() -> Path:
+    """Where transcript directories go when a request names no `output.dir`."""
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "ai-transcribe" / "transcripts"
+
+
+def transcribe(request: Request, *, store=None, policy=None, runner=None, worker=None, http_transport=None,
+               progress=None) -> Outcome:
+    """Run the request into the transcript directory of its source, reusing a finished job for the same request."""
     runner, worker = runner or subprocess_runner, worker or launch_worker
-    if args.render_only:
-        return render_only(args.source, output_dir=args.output_dir, info_json=args.info_json, promote=args.primary)
-    if not args.source:
-        raise invalid("source", "URL or local media is required")
-    initial = _request(args, args.source, str(args.info_json) if args.info_json else None, "unused")
-    if initial.keep_source_in_hold:
+    request = admit(request)
+    if request["custody.hold_only"]:
         from .custody import keeping_client
-        keeping_client(False, True, initial.custody or {})
-    source, info, metadata = inspect_source(args.source, args.info_json, runner,
-                                          cookies_from_browser=args.cookies_from_browser)
-    directory = output_directory(args.output_dir, metadata).absolute()
-    request = _request(args, source, info, directory / "unused")
+        keeping_client(False, True, request.custody())
+    source, info, metadata = inspect_source(request["source.location"], request["source.info_json"], runner,
+                                          cookies_from_browser=request["source.cookies_from_browser"])
+    directory = output_directory(Path(request["output.dir"] or transcripts_directory()), metadata).absolute()
+    request = request.with_values({"source.location": source, "source.info_json": info})
     signature = _signature(request)
     if store is None:
         with JobStore() as owned:
-            return _run(request, signature, directory, args, owned, policy, runner, worker, http_transport)
-    return _run(request, signature, directory, args, store, policy, runner, worker, http_transport)
+            return _run(request, signature, directory, owned, policy, runner, worker, http_transport, progress)
+    return _run(request, signature, directory, store, policy, runner, worker, http_transport, progress)
 
 
-def _run(request, signature, directory, args, store, policy, runner, worker, http_transport):
-    progress = reporting(_progress if sys.stderr.isatty() else None)
+def _run(request, signature, directory, store, policy, runner, worker, http_transport, progress):
+    progress = reporting(progress)
+    notes, submitted = [], False
     with _lock(directory):
         entry = _current(directory)
-        available = entry is not None and not args.force and store.has_job(OpaqueId.parse(entry["job_id"]))
-        reused = available and entry["request_sha256"] == signature
-        if available and not reused:
-            saved = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request
-            without_retry = {k: v for k, v in saved.items() if k not in ("cloud_retry", "cloud_retry_frozen")}
-            variants = [saved, without_retry]
-            variants.extend({k: v for k, v in value.items() if k not in ("custody", "keep_source_in_hold")}
-                            for value in (saved, without_retry))
-            prior_signatures = {_signature_value(value, include_custody=include)
-                                for value in variants for include in (False, True)}
-            reused = entry["request_sha256"] in prior_signatures and _saved_signature(saved) == signature
+        reused = (entry is not None and not request["output.force"] and store.has_job(OpaqueId.parse(entry["job_id"]))
+                  and entry["request_sha256"] == signature)
         if reused:
             bundle = _bundle_path(directory, entry)
             result = job_result(entry["job_id"], store=store)
@@ -663,51 +640,61 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
                 raise invalid(CURRENT, "Job and bundle handles disagree")
             if result.problems and any(p.code is ErrorCode.BUNDLE_INVALID for p in result.problems):
                 raise ProviderFailure(next(p for p in result.problems if p.code is ErrorCode.BUNDLE_INVALID))
-            if request.retain_source or request.keep_source_in_hold or request.retain_pcm:
+            if request["custody.retain_source"] or request["custody.hold_only"] or request["evidence.reference_pcm"]:
                 from .custody import deposit_bundle
-                kept = deposit_bundle(bundle, source_path=request.source if not request.source.startswith(("https://", "http://")) else None,
-                    custody=request.custody or {}, runner=runner, store=store, only_hold=request.keep_source_in_hold,
-                    keep_source=bool(request.retain_source) or request.keep_source_in_hold, keep_pcm=request.retain_pcm)
+                location = request["source.location"]
+                kept = deposit_bundle(bundle, source_path=location if not location.startswith(("https://", "http://")) else None,
+                    custody=request.custody(), runner=runner, store=store, only_hold=request["custody.hold_only"],
+                    keep_source=request["custody.retain_source"] or request["custody.hold_only"],
+                    keep_pcm=request["evidence.reference_pcm"])
                 if kept.data.get("reused"):
-                    print("Source custody already satisfied; reused verified attachment", file=sys.stderr)
+                    notes.append("Source custody already satisfied; reused verified attachment")
                 result = job_result(entry["job_id"], store=store)
                 if kept.problems:
                     result = replace(result, status=kept.status, problems=(*result.problems, *kept.problems))
         else:
             bundle = directory / "runs" / f"run-{uuid4().hex}" / "evidence"
-            request = replace(request, bundle_dir=str(bundle))
-            submitted = submit(request, store=store)
-            entry = {"job_id": str(submitted.job_id), "bundle": str(bundle.relative_to(directory)),
+            created = submit(request, bundle_dir=bundle, store=store)
+            entry = {"job_id": str(created.job_id), "bundle": str(bundle.relative_to(directory)),
                      "request_sha256": signature}
             _replace(bundle.parent / "run.json", json_bytes(entry))
             _replace(directory / CURRENT, json_bytes(entry))
-            print(f"Job: {submitted.job_id}", file=sys.stderr)
+            submitted = True
         if not reused or result.status.processing is Processing.NOT_RUN:
             reused = False
             if policy is None:
                 backends = set()
-                if not request.offline:
-                    backends.update(("openai", "openrouter") if request.backend == "auto" and request.engine is None
-                                    else (request.engine or request.backend,))
-                    backends.update(route_selector(spec)[0] for spec in request.also)
+                if not request["routing.offline"]:
+                    engine = named_route(request)[0]
+                    backends.update(("openai", "openrouter") if request["routing.backend"] == "auto" and engine is None
+                                    else (engine or request["routing.backend"],))
+                    backends.update(route_selector(spec)[0] for spec in request["routing.also"])
                 credentials = {backend: keys.configured(backend) for backend in backends if backend in keys.BACKENDS}
-                policy = ProviderPolicy(credentials=credentials)
+                policy = ProviderPolicy(request, credentials=credentials)
             result = run_job(entry["job_id"], store=store, policy=policy, runner=runner,
                              worker=worker, http_transport=http_transport, progress=progress)
-        for problem in result.problems:
-            print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
+        transcript, evidence = None, ()
         if (bundle / "manifest.json").exists():
             progress("export")
-            path = render(bundle, directory, promote=args.primary)
+            transcript = render(bundle, directory, promote=request["output.primary"])
             manifest, evidence = _records(bundle)
-            from .custody import load_custody_evidence, report_custody_warnings
-            custody_warnings = []
-            attachments = load_custody_evidence(bundle, manifest, store.custody_locations(manifest.job_id), warnings=custody_warnings)
-            report_custody_warnings(custody_warnings)
+            from .custody import load_custody_evidence
+            warnings = []
+            attachments = load_custody_evidence(bundle, manifest, store.custody_locations(manifest.job_id), warnings=warnings)
+            notes.extend(f"Custody warning: {warning['message']} ({warning['bundle_dir']})" for warning in warnings)
             evidence.extend(e for _, _, e in attachments)
-            if path:
-                print(path, flush=True)
-            _cost(evidence, reused=reused, bundle=bundle)
-        else:
-            _cost((), reused=reused)
-        return exit_code(result)
+        return Outcome(result, request, bundle if (bundle / "manifest.json").exists() else None, transcript, reused,
+                       submitted, tuple(notes), tuple(evidence))
+
+
+def report(outcome: Outcome) -> None:
+    """Print what the bare command prints of a run: the transcript's path, then the routes and the cost."""
+    if outcome.submitted:
+        print(f"Job: {outcome.envelope.job_id}", file=sys.stderr)
+    for note in outcome.notes:
+        print(note, file=sys.stderr)
+    for problem in outcome.envelope.problems:
+        print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
+    if outcome.transcript:
+        print(outcome.transcript, flush=True)
+    _cost(outcome.records, reused=outcome.reused, bundle=outcome.bundle)

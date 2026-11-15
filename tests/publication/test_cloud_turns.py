@@ -6,16 +6,16 @@ from types import SimpleNamespace
 import pytest
 
 from ai_transcribe.evidence import read_bytes
-from ai_transcribe import cli
 from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse, OpenAIEngine, OpenRouterEngine
 from ai_transcribe.cloud_timing import normalize, structured_request
-from ai_transcribe.cloud_turns import DEFAULTS, assemble, policy, regroup
+from ai_transcribe.cloud_turns import assemble, regroup
+from support.cloud_turns import DEFAULTS
 from ai_transcribe.domain import Processing
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide
-from ai_transcribe.settings import settings_path
-from ai_transcribe.surface import ProvideRequest
+from ai_transcribe.domain import ProviderFailure
+from ai_transcribe.setups import resolve
 from support.cloud_timing import qualified
 from support.media_stages import FakeTools
 from support.project import end, fixture, projection, start
@@ -105,35 +105,20 @@ def test_direct_openai_speaker_ids_obey_explicit_chunk_scope(diarize):
     assert (result.header.options.get("speaker_scope") == "chunk-local") is diarize
 
 
-def test_settings_and_request_override_are_frozen_and_affect_reuse(context):
-    request, _, _ = context
-    path = settings_path()
-    path.parent.mkdir(parents=True)
-    path.write_text("[cloud]\nmai_diarization = false\nregroup_max_gap_seconds = 1.5\n")
-    frozen = request.to_dict()
-    assert frozen["cloud_text"]["mai_diarization"] is False
-    assert frozen["cloud_text"]["regroup_max_gap_seconds"] == 1.5
-    path.write_text("[cloud]\nmai_diarization = true\n")
-    retained = ProvideRequest.from_dict(frozen)
-    assert retained.to_dict()["cloud_text"] == frozen["cloud_text"]
-    assert retained.reuse_dict() != request.reuse_dict()
-    assert structured_request(OPENROUTER_MAI_2, mai_diarization=False)["provider"]["options"] == {
-        "azure": {}}
-    assert cli._parse_args(["/srv/media/example.wav", "--no-mai-diarization"]).mai_diarization is False
-    assert cli._parse_args(["/srv/media/example.wav", "--mai-diarization"]).mai_diarization is True
+def test_withheld_mai_diarization_forwards_no_provider_option():
+    assert structured_request(OPENROUTER_MAI_2, mai_diarization=False)["provider"]["options"] == {"azure": {}}
 
 
 @pytest.mark.parametrize("option", [{"mai_diarization": "yes"}, {"regroup_max_gap_seconds": -1},
                                     {"regroup_max_fragment_seconds": float("nan")}, {"unknown": True}])
 def test_text_policy_rejects_invalid_options(option):
-    with pytest.raises(ValueError):
-        policy(option)
+    with pytest.raises(ProviderFailure):
+        resolve(call={f"cloud.{name}": value for name, value in option.items()})
 
 
 def test_explicit_diarization_enables_speakers_over_disabled_default(context):
     request, policy, store = context
-    request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, diarization=True,
-                      cloud_text={"mai_diarization": False})
+    request = request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "features.speakers": "require", "cloud.mai_diarization": False})
     calls = []
     def transport(payload):
         calls.append(json.loads(payload.body))
@@ -145,12 +130,11 @@ def test_explicit_diarization_enables_speakers_over_disabled_default(context):
 
 def test_disabled_default_retains_lines_and_records_actual_forwarded_options(context):
     request, policy, store = context
-    request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model,
-                      cloud_text={"mai_diarization": False})
+    request = request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "cloud.mai_diarization": False})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
                      http_transport=lambda r: HTTPResponse(200, read_bytes(FIXTURES / "alternating-lines.json")))
     assert result.status.processing is Processing.SUCCEEDED
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     retained = next(r for r in records(directory) if r.kind == "cloud-request")
     assert retained.data["provider_options"] == {"azure": {}}
     assert retained.data["timing"]["provider_options"] == retained.data["provider_options"]
@@ -161,17 +145,16 @@ def test_disabled_default_retains_lines_and_records_actual_forwarded_options(con
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.parametrize("features,partial", [(None, True), ({"speakers": "optional"}, False)])
-def test_missing_requested_speakers_keep_the_text_and_fail_only_their_layer(context, features, partial):
+@pytest.mark.parametrize("speakers,partial", [("require", True), ("optional", False)])
+def test_missing_requested_speakers_keep_the_text_and_fail_only_their_layer(context, speakers, partial):
     # Rejects an attempt failure for an omitted speaker layer, or a partial job when speakers were optional.
     request, policy, store = context
-    request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, diarization=features is None,
-                      features=features)
+    request = request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "features.speakers": speakers})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
                      http_transport=ConfirmedMai(read_bytes(FIXTURES / "alternating-lines.json")))
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert result.status.result_kind.value == ("partial" if partial else "nonempty")
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     rows = [json.loads(line) for line in read_bytes(directory / summary(directory)["projection"]["file"]).splitlines()]
     assert [r["text"] for r in rows if r["kind"] == "utterance"] == response("alternating-lines")["text"].splitlines()
     layer = next(r for r in records(directory) if r.kind == "evidence-layers").data["layers"]["speakers"]
@@ -183,11 +166,11 @@ def test_missing_requested_speakers_keep_the_text_and_fail_only_their_layer(cont
 def test_confirmed_supplier_exposes_requested_speakers(context):
     # Rejects requested labels withheld after the generation lookup confirms the qualified supplier.
     request, policy, store = context
-    request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, diarization=True)
+    request = request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "features.speakers": "require"})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
                      http_transport=ConfirmedMai(read_bytes(FIXTURES / "alternating-speakers.json")))
     assert result.status.processing is Processing.SUCCEEDED and result.status.result_kind.value == "nonempty"
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     rows = [json.loads(line) for line in read_bytes(directory / summary(directory)["projection"]["file"]).splitlines()]
     utterances = [r for r in rows if r["kind"] == "utterance"]
     assert utterances and all(u["speaker"].startswith("chunk ") for u in utterances)
@@ -237,12 +220,3 @@ def test_qualified_blank_segments_do_not_shift_speaker_labels(blank):
         ("First.", "chunk c0 speaker 0"), ("Second.", "chunk c0 speaker 1")]
     assert [result.header.options["source_units"][str(u.id)]["segment_index"]
             for u in result.utterances] == [0, 2]
-
-
-def test_frozen_legacy_policy_is_explicit_and_never_reloads_default_diarization(context):
-    request, _, _ = context
-    legacy = replace(request, cloud_text_frozen=True).to_dict()
-    assert legacy["cloud_text"]["mai_diarization"] is False and legacy["cloud_text_legacy"] is True
-    assert ProvideRequest.from_dict(legacy).to_dict() == legacy
-    with pytest.raises(ValueError, match="cloud_text_legacy"):
-        replace(request, cloud_text_legacy=True, cloud_text=DEFAULTS)

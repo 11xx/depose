@@ -5,7 +5,7 @@ import pytest
 
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud_pacing import RoutePace
-from ai_transcribe.cloud_retry import DEFAULTS
+from support.cloud_retry import DEFAULTS
 import support
 
 

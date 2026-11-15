@@ -9,5 +9,3 @@ def configure(text):
     path.write_text(text)
     return path
 
-
-BASE = ("/srv/media/example.webm", "/srv/bundles/example")

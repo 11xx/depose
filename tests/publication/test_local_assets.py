@@ -20,6 +20,7 @@ from ai_transcribe.local.runtime import (
     LOCKS, install_runtime, load_lock, prune_runtimes, runtime_lock, runtime_status, verify_runtime,
 )
 from support.local_assets import REVISION, REPO, MODEL_FILES, FakeFetcher, fake_installer, model_directory, asset_identity
+from ai_transcribe.setups import resolve
 
 
 def test_fetch_pins_every_file_and_retains_licence(paths):
@@ -291,7 +292,7 @@ def test_observations_and_preflight_reuse_inventory_hashes(paths, monkeypatch):
         calls.append(path)
         return original(path)
     monkeypatch.setattr(assets, "file_digest", hashed)
-    policy = ProviderPolicy(paths=paths, credentials={})
+    policy = ProviderPolicy(resolve(), paths=paths, credentials={})
     provider_list(policy=policy)
     first = len(calls)
     assert first == 0
@@ -371,7 +372,7 @@ def test_inventory_changed_during_hash_is_never_cached_as_verified(paths, monkey
 
 def test_asset_cli_dispatch_leaves_transcription_path_unused(paths, monkeypatch, capsys):
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
-    monkeypatch.setattr("ai_transcribe.cli.run_everyday", lambda args: pytest.fail("transcription dispatched"))
+    monkeypatch.setattr("ai_transcribe.cli.bare", lambda argv: pytest.fail("transcription dispatched"))
     assert main(["local", "status"]) == 0
     assert json.loads(capsys.readouterr().out) == {"models": [], "runtimes": [], "executables": []}
     assert main(["models", "verify", "example-model"]) == 1

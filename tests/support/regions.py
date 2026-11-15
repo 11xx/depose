@@ -8,7 +8,7 @@ from ai_transcribe.domain import (Classification, IdKind,
                                  OpaqueId, Producer, RegionLabel, Selection, SpeechMap, SpeechRegion)
 from ai_transcribe.evidence import EvidenceWriter
 from ai_transcribe.prepare import prepare_audio
-from ai_transcribe.region_policy import RegionPolicy, effective_region_policies
+from ai_transcribe.region_policy import RegionPolicy
 from ai_transcribe.regions import RegionSegmenter
 from ai_transcribe.segment import segment_audio
 from support.media_stages import FakeTools
@@ -80,8 +80,7 @@ def selected(audio, cells, *, policy=None, aggregation="maximum"):
     reference, writer = audio
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(region_map(reference, cells, aggregation=aggregation, writer=writer)))
     policy = policy or RegionPolicy(mode="gate")
-    evidence = effective_region_policies(region_mode=policy.mode)["cohere-transcribe"]
-    return segment_audio(reference, writer, segmenter=RegionSegmenter(detected, policy, evidence))
+    return segment_audio(reference, writer, segmenter=RegionSegmenter(detected, policy))
 
 
 def low(end, speech=.01, singing=.02, music=.95):

@@ -8,7 +8,6 @@ from ai_transcribe.catalog import presets
 from ai_transcribe.catalog.rows import Promotion
 from ai_transcribe.domain import ErrorCode
 from ai_transcribe.engines import CloudBudget
-from ai_transcribe.provider import ProviderQuery
 from ai_transcribe.resolution import first_refusal
 from support import catalog as synthetic
 from support.provider_list import rows
@@ -21,10 +20,10 @@ ROUTE = f"{PROMOTED.backend}:{PROMOTED.model}"
 
 
 def test_a_price_past_its_age_limit_refuses_as_unverifiable_and_names_the_row_and_its_observation(policy):
-    cloud_only = replace(policy, prefer="cloud", fallback=False)
-    _, resolved = plan(replace(cloud_only, as_of="2026-11-04"), preset="cheap")
+    cloud_only = policy.with_values({"routing.prefer": "cloud", "routing.fallback": False, "routing.preset": "cheap"})
+    _, resolved = plan(replace(cloud_only, as_of="2026-11-04"))
     assert resolved.routes, "a price is usable on the last day of its age limit"
-    response, resolved = plan(replace(cloud_only, as_of="2026-11-05"), preset="cheap")
+    response, resolved = plan(replace(cloud_only, as_of="2026-11-05"))
     assert not resolved.routes and response.problems[0].code is ErrorCode.COST_UNVERIFIABLE
     (route, _), problem = first_refusal(resolved), response.problems[0]
     assert route in problem.message and f"observed on {synthetic.OBSERVED_ON}" in problem.message
@@ -34,13 +33,12 @@ def test_a_promotion_is_charged_against_the_ceiling_through_its_last_day_and_the
     others = catalog.cloud_candidates()
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(
         PROMOTED if row.model == PROMOTED.model else row for row in others))
-    hour = ProviderQuery(3600)
-    last = rows(replace(policy, as_of=LAST_DAY), hour)[ROUTE]
+    last = rows(replace(policy, as_of=LAST_DAY), duration=3600)[ROUTE]
     assert last["eligible"] and last["cost"]["estimated_usd"] == 0.09
     assert last["price_evidence"]["promotion"] == {"usd_per_minute": 0.0015, "last_day": LAST_DAY,
                                                    "sources": list(PROMOTED.promotion.sources), "applied": True}
     assert last["price_evidence"]["sources"] == list(PROMOTED.promotion.sources)
-    after = rows(replace(policy, as_of="2026-10-21"), hour)[ROUTE]
+    after = rows(replace(policy, as_of="2026-10-21"), duration=3600)[ROUTE]
     assert after["reasons"] == ["cost-ceiling-exceeded"] and after["cost"]["estimated_usd"] == 0.36
     assert not after["price_evidence"]["promotion"]["applied"]
     assert after["price_evidence"]["sources"] == list(PROMOTED.price_sources)
@@ -65,7 +63,7 @@ def test_an_active_promotion_uses_its_own_observation(policy, monkeypatch, stand
     row = replace(PROMOTED, price_observed_on=standard_on,
                   promotion=replace(PROMOTED.promotion, last_day="2026-04-30", observed_on=promotion_on))
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: (row,))
-    quoted = rows(replace(policy, as_of="2026-04-01"), ProviderQuery(3600))[ROUTE]
+    quoted = rows(replace(policy, as_of="2026-04-01"), duration=3600)[ROUTE]
     assert quoted["eligible"] is fresh
     assert quoted["reasons"] == ([] if fresh else ["cost-unverifiable"])
     assert quoted["price_evidence"]["observed_on"] == promotion_on

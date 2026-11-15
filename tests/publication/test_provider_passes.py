@@ -1,4 +1,3 @@
-from dataclasses import replace
 from pathlib import Path
 import json
 import pytest
@@ -16,11 +15,11 @@ def test_local_and_cloud_passes_share_acquisition_map_and_base_plan(context, tmp
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     requests = []
-    result = provide(replace(request, also=("openai:gpt-transcribe", "openai:gpt-transcribe"), languages=("en",)),
+    result = provide(request.with_values({"routing.also": ("openai:gpt-transcribe", "openai:gpt-transcribe"), "hints.languages": ("en",)}),
         store=store, policy=policy, runner=FakeTools(duration=121), worker=fake_worker,
         http_transport=lambda payload: requests.append(payload) or HTTPResponse(200, b'{"text":"Other example"}'))
     assert result.status.processing is Processing.SUCCEEDED
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     assert verify_bundle(directory) == ()
     evidence = records(directory)
     assert len([r for r in evidence if r.kind == "acquisition"]) == 1
@@ -41,8 +40,7 @@ def test_local_and_cloud_passes_share_acquisition_map_and_base_plan(context, tmp
 def test_cloud_context_values_reach_exact_request(context):
     request, policy, store = context
     requests = []
-    result = provide(replace(request, engine="openai", model="gpt-transcribe", prompt="Example context",
-                             keywords=("AC-42",), languages=("en", "pt")),
+    result = provide(request.with_values({"routing.model": "openai:gpt-transcribe", "hints.prompt": "Example context", "hints.keywords": ("AC-42",), "hints.languages": ("en", "pt")}),
         store=store, policy=policy, runner=FakeTools(duration=1),
         http_transport=lambda payload: requests.append(payload) or HTTPResponse(200, b'{"text":"Example"}'))
     assert result.status.processing is Processing.SUCCEEDED
@@ -60,7 +58,7 @@ def test_native_word_timing_selects_qualified_mai_without_alignment(context):
             return super().__call__(payload)
     transport = Replay([HTTPResponse(200, b'{"text":"Example","segments":[{"text":"Example","start":0.1,"end":0.5}],"words":[{"word":"Example","start":0.1,"end":0.5}]}',
                                     headers={'x-generation-id': 'gen-example'})], metadata)
-    result = provide(replace(request, timing="word"), store=store, policy=policy, runner=FakeTools(duration=1),
+    result = provide(request.with_values({"features.timestamps": "word"}), store=store, policy=policy, runner=FakeTools(duration=1),
         http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED
     assert len(calls) == 1 and json.loads(calls[0].body)['model'] == 'microsoft/mai-transcribe-2'
@@ -72,12 +70,12 @@ def test_empty_primary_with_nonempty_extra_is_a_nonempty_job_without_fallback(co
     from ai_transcribe.domain import ResultKind
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    result = provide(replace(request, also=("openai:gpt-transcribe",)), store=store, policy=policy,
+    result = provide(request.with_values({"routing.also": ("openai:gpt-transcribe",)}), store=store, policy=policy,
         runner=FakeTools(duration=1), worker=lambda *args, **kwargs: fake_worker(*args, text=None, **kwargs),
         http_transport=lambda payload: HTTPResponse(200, b'{"text":"Extra reading"}'))
     assert result.status.result_kind is ResultKind.NONEMPTY
     assert not result.data["fallbacks"]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_chunk_request_defers_word_timing_without_loading_aligner(context, tmp_path, monkeypatch):
@@ -85,11 +83,11 @@ def test_chunk_request_defers_word_timing_without_loading_aligner(context, tmp_p
     request, policy, store = context
     install(policy, tmp_path)
     calls = []
-    result = provide(replace(request, engine="cohere-transcribe", model="cohere-transcribe", languages=("pt",)),
+    result = provide(request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)}),
         store=store, policy=policy, runner=FakeTools(duration=3),
         worker=engine_worker(policy, tmp_path, monkeypatch, calls))
     assert result.status.processing is Processing.SUCCEEDED and calls == ["cohere-transcribe"]
-    evidence = records(Path(request.bundle_dir))
+    evidence = records(Path(request["output.bundle_dir"]))
     layers = next(r for r in evidence if r.kind == "evidence-layers")
     assert layers.data["layers"]["timing"]["state"] == "deferred"
 
@@ -127,8 +125,7 @@ def test_mai_with_twenty_nine_placements_and_one_null_unit_is_successful_partial
         return transformer_worker.run_worker(request_path, output_path, engine="qwen3-align", device="cpu",
             compute_type="float32", model_path=Path(assets["path"]), model_manifest_digest=options["model_digest"], hub_cache=cache)
 
-    request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", languages=("pt",),
-                      timing="any" if later else "word")
+    request = request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", "hints.languages": ("pt",), "features.timestamps": "chunk" if later else "word"})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker,
                      http_transport=lambda payload: HTTPResponse(200, json.dumps({"text": text}).encode()))
     if later:

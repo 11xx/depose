@@ -1,0 +1,182 @@
+# The request
+
+Every call is one request: every field below with a value. This page is generated from the
+field table in `src/ai_transcribe/request.py` and the built-in setups in
+`src/ai_transcribe/setups.py`; `python -m ai_transcribe.reference > docs/request.md` rewrites it.
+
+## Where a value comes from
+
+Each layer is laid over the one before it, so the last one that sets a field decides it:
+
+1. the default in the table below;
+2. the top level of the settings file;
+3. the built-in setup the call names with `--setup NAME`;
+4. `[setups.NAME]` in the settings file, which may also define a setup of the user's own;
+5. the call: a request document given with `--request FILE|-`, then the flags, then `--set KEY=VALUE`.
+
+The settings file and a request document hold the same tables of keys, the first as TOML and the
+second as JSON. A key that is not in the table is refused by name with exit 2, wherever it is
+written. A layer that sets a common `regions` field replaces what an earlier layer set for one
+engine under `regions.ENGINE`.
+
+The resolved request holds every field and nothing about which layer set it. A bundle keeps it
+as its `request` record, and a job that is resumed runs the request it was submitted with.
+
+## Setups
+
+| Setup | For | Sets |
+|---|---|---|
+| `cli` | What the bare command uses. | nothing |
+| `evidence` | A bundle for a program that reads evidence. | nothing |
+| `notes` | The user's own speech, kept as notes. | `routing.zdr = true` |
+| `dictation` | The user's own speech, typed where the cursor is. | `routing.zdr = true`, `routing.fallback = false` |
+
+`ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
+request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;
+`provide` uses `evidence`.
+
+## Fields
+
+A field that is unset has no value. On a command line a boolean flag also has a `--no-` form, a
+flag that takes a list repeats, and `--set KEY=` unsets a field that may be unset; `--set` writes
+a list as `KEY=a,b`.
+
+### `source`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `source.location` | text | unset | `SOURCE` | URL, local media or local .info.json to transcribe; `-` reads audio from standard input |
+| `source.info_json` | text | unset | `--info-json` | Supplier metadata for local media, as a yt-dlp info JSON file |
+| `source.cookies_from_browser` | text | unset | `--cookies-from-browser` | Browser whose cookies yt-dlp reads to fetch a URL |
+
+### `output`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `output.dir` | text | unset | `--output-dir` | Directory that holds one transcript directory per source, with its runs and readable exports; unset, the transcripts folder of the data directory |
+| `output.bundle_dir` | text | unset | `--bundle-dir` | Write the evidence bundle exactly here and render no exports |
+| `output.force` | true or false | false | `--force`, `--no-force` | Start a separate job in the transcript directory and keep prior evidence and exports |
+| `output.primary` | true or false | false | `--primary`, `--no-primary` | Make this run's primary pass the transcript directory's transcript.md, segments.jsonl and reports |
+| `output.operation_key` | text | unset | `--operation-key` | Name under which a bundle written to output.bundle_dir is submitted once; the same name with the same request returns the same job |
+
+### `evidence`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `evidence.requests` | digest or full | `digest` | `--request-retention` | What a bundle keeps of each cloud request: its digest and recipe, or the full body with the uploaded audio |
+| `evidence.reference_pcm` | true or false | false | `--keep-temp-media`, `--no-keep-temp-media` | Keep the reference PCM beside the evidence |
+
+### `custody`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `custody.retain_source` | true or false | false | `--keep-source`, `--no-keep-source` | Keep the source: in the hold when one is configured, in the bundle otherwise |
+| `custody.hold_only` | true or false | false | `--keep-source-in-hold`, `--no-keep-source-in-hold` | Keep the source only in the hold, and refuse before acquisition when the hold is unavailable |
+| `custody.custodian` | mediahold | unset |  | Program that holds kept sources |
+| `custody.root` | text | unset |  | Absolute path of the custodian's archive |
+| `custody.archive_id` | text | unset |  | UUID of the custodian's archive |
+
+### `routing`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `routing.prefer` | local or cloud | `local` | `--prefer` | Kind of route tried first when the route is chosen automatically |
+| `routing.fallback` | true or false | true | `--fallback`, `--no-fallback` | Try the other kind of route after the preferred kind is refused |
+| `routing.cloud` | true or false | true | `--cloud`, `--no-cloud` | Allow routes that send audio off the machine |
+| `routing.zdr` | true or false | false | `--zdr`, `--no-zdr` | Allow only cloud routes the catalog marks as zero data retention |
+| `routing.offline` | true or false | false | `--offline`, `--no-offline` | Local source and local engines only, with no model download |
+| `routing.backend` | auto, local, openai or openrouter | `auto` | `--backend` | Restrict automatic selection to one backend; `auto` follows routing.prefer |
+| `routing.preset` | text | `balanced` | `--preset` | Catalog preset whose candidates automatic selection tries |
+| `routing.sort` | preset or speed | `preset` | `--sort` | Order of a preset's cloud candidates: as the preset lists them, or fastest first |
+| `routing.for` | text | unset | `--for` | Use case whose designated catalog model is the route |
+| `routing.model` | text | unset | `--model` | The route: a catalog model, BACKEND:MODEL, or local:ENGINE:PROFILE:MODEL |
+| `routing.also` | a list of text | none | `--also` | Further routes, each transcribing the same audio as a pass of its own |
+| `routing.profile` | cpu or cuda | unset | `--profile` | Device of an explicit local route |
+| `routing.compute_type` | float16, int8_float16, int8, bfloat16 or float32 | unset | `--compute-type` | Numeric precision of an explicit local route |
+
+### `hints`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `hints.languages` | a list of text | none | `--language` | Languages spoken in the audio, as codes a route accepts |
+| `hints.keywords` | a list of text | none | `--keyword` | Terms the audio is expected to contain |
+| `hints.prompt` | text | unset | `--prompt` | Free text describing the audio to a route that takes a prompt |
+
+### `audio`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `audio.chunk_seconds` | a number at least 2 | `60.0` | `--chunk-seconds` | Width of the fixed regions the audio is cut into |
+
+### `cloud`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `cloud.max_cost_usd` | a number at least 0 | `0.2` | `--max-cost` | Ceiling in US dollars shared by every cloud pass of a run |
+| `cloud.price_max_age_days` | a whole number at least 0 | `90` | `--price-max-age-days` | Age in days past which an observed price no longer verifies a cost |
+| `cloud.mai_diarization` | true or false | true | `--mai-diarization`, `--no-mai-diarization` | Ask MAI routes for chunk-local speakers, which regroup their text into turns |
+| `cloud.regroup_max_gap_seconds` | a number from 0 to 10 | `2.0` |  | Longest silence between fragments regrouped into one turn |
+| `cloud.regroup_max_fragment_seconds` | a number from 0 to 10 | `0.8` |  | Longest fragment regrouped into a neighbouring turn |
+| `cloud.retry_max_attempts` | a whole number from 1 to 10 | `3` |  | Attempts per chunk |
+| `cloud.retry_max_wait_seconds` | a number from 0 to 60 | `30.0` |  | Total retry wait per chunk, in seconds |
+| `cloud.retry_wait_cap_seconds` | a number from 0 to 60 | `10.0` |  | Longest single retry wait, in seconds |
+| `cloud.retry_base_seconds` | a number from 0 to 60 | `1.0` |  | First exponential retry wait, in seconds |
+| `cloud.retry_job_max_wait_seconds` | a number from 0 to 3600 | `60.0` |  | Total retry wait across every cloud route and chunk of a run, in seconds |
+| `cloud.retry_rate_limit_max_attempts` | a whole number from 1 to 20 | `8` |  | Attempts per chunk after a rate limit that names a short wait |
+| `cloud.pacing_max_interval_seconds` | a number from 0 to 60 | `10.0` |  | Longest learned spacing between requests to one route, in seconds; zero disables pacing |
+| `cloud.pacing_wait_seconds_per_chunk` | a number from 0 to 60 | `10.0` |  | Pacing wait allowed per planned chunk, in seconds |
+| `cloud.rate_limit_chunk_fallback` | true or false | true |  | Continue the remaining chunks on another eligible cloud route after a route exhausts its rate-limit retries |
+| `cloud.generation_lookup_max_seconds` | a number from 0 to 20 | `20.0` |  | Longest wait for a provider's cost report after a run, in seconds |
+
+### `local`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `local.gpu_memory_margin_mb` | a whole number at least 0 | `512` | `--gpu-memory-margin-mb` | Free GPU memory kept beyond what a local model needs, in mebibytes |
+
+### `regions`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `regions.mode` | auto, off, observe or gate | `auto` | `--regions` | What region classification does: `gate` skips audio classified as not vocal, `observe` records the classification and transcribes everything, `off` classifies nothing, and `auto` observes when the region provider is registered |
+| `regions.requires_regions` | true or false | false | `--requires-regions`, `--no-requires-regions` | Refuse a route whose regions cannot be classified |
+| `regions.provider` | text | `phonotope` | `--region-provider` | Registered executable that classifies regions |
+| `regions.vocal_threshold` | a number from 0 to 1 | `0.2` | `--region-vocal-threshold` | Frame score at or above which audio counts as vocal |
+| `regions.min_skip_seconds` | a number above 0 | `30.0` | `--region-min-skip-seconds` | Shortest non-vocal stretch that is skipped |
+| `regions.bridge_seconds` | a number at least 0 | `2.0` | `--region-bridge-seconds` | Longest non-vocal gap kept inside vocal audio |
+| `regions.padding_seconds` | a number at least 0 | `1.0` | `--region-padding-seconds` | Audio kept on each side of a skipped stretch |
+| `regions.faster-whisper.mode` | auto, off, observe or gate | unset |  | `regions.mode` for faster-whisper routes; unset, the common value |
+| `regions.faster-whisper.requires_regions` | true or false | unset |  | `regions.requires_regions` for faster-whisper routes; unset, the common value |
+| `regions.faster-whisper.provider` | text | unset |  | `regions.provider` for faster-whisper routes; unset, the common value |
+| `regions.faster-whisper.vocal_threshold` | a number from 0 to 1 | unset |  | `regions.vocal_threshold` for faster-whisper routes; unset, the common value |
+| `regions.faster-whisper.min_skip_seconds` | a number above 0 | unset |  | `regions.min_skip_seconds` for faster-whisper routes; unset, the common value |
+| `regions.faster-whisper.bridge_seconds` | a number at least 0 | unset |  | `regions.bridge_seconds` for faster-whisper routes; unset, the common value |
+| `regions.faster-whisper.padding_seconds` | a number at least 0 | unset |  | `regions.padding_seconds` for faster-whisper routes; unset, the common value |
+| `regions.cohere-transcribe.mode` | auto, off, observe or gate | unset |  | `regions.mode` for cohere-transcribe routes; unset, the common value |
+| `regions.cohere-transcribe.requires_regions` | true or false | unset |  | `regions.requires_regions` for cohere-transcribe routes; unset, the common value |
+| `regions.cohere-transcribe.provider` | text | unset |  | `regions.provider` for cohere-transcribe routes; unset, the common value |
+| `regions.cohere-transcribe.vocal_threshold` | a number from 0 to 1 | unset |  | `regions.vocal_threshold` for cohere-transcribe routes; unset, the common value |
+| `regions.cohere-transcribe.min_skip_seconds` | a number above 0 | unset |  | `regions.min_skip_seconds` for cohere-transcribe routes; unset, the common value |
+| `regions.cohere-transcribe.bridge_seconds` | a number at least 0 | unset |  | `regions.bridge_seconds` for cohere-transcribe routes; unset, the common value |
+| `regions.cohere-transcribe.padding_seconds` | a number at least 0 | unset |  | `regions.padding_seconds` for cohere-transcribe routes; unset, the common value |
+| `regions.cloud.mode` | auto, off, observe or gate | unset |  | `regions.mode` for cloud routes; unset, the common value |
+| `regions.cloud.requires_regions` | true or false | unset |  | `regions.requires_regions` for cloud routes; unset, the common value |
+| `regions.cloud.provider` | text | unset |  | `regions.provider` for cloud routes; unset, the common value |
+| `regions.cloud.vocal_threshold` | a number from 0 to 1 | unset |  | `regions.vocal_threshold` for cloud routes; unset, the common value |
+| `regions.cloud.min_skip_seconds` | a number above 0 | unset |  | `regions.min_skip_seconds` for cloud routes; unset, the common value |
+| `regions.cloud.bridge_seconds` | a number at least 0 | unset |  | `regions.bridge_seconds` for cloud routes; unset, the common value |
+| `regions.cloud.padding_seconds` | a number at least 0 | unset |  | `regions.padding_seconds` for cloud routes; unset, the common value |
+
+### `features`
+
+| Key | Takes | Default | Flag | Meaning |
+|---|---|---|---|---|
+| `features.timestamps` | chunk, segment or word | `chunk` | `--timestamps` | Finest timing the transcript must carry |
+| `features.speakers` | off, optional, prefer or require | `off` | `--speakers [MODE]` | Chunk-local speaker labels |
+| `features.max_speakers` | a whole number at least 1 | unset | `--max-speakers` | Upper bound on speakers per chunk |
+| `features.sound_events` | off, optional, prefer or require | `off` | `--sound-events [MODE]` | Provider-tagged non-speech events |
+| `features.word_confidence` | off, optional, prefer or require | `off` | `--word-confidence [MODE]` | Producer-native, uncalibrated word confidence |
+| `features.text_policy` | verbatim or clean | unset | `--text-policy` | Transcription style asked of the provider |
+| `features.text_policy_mode` | optional, prefer or require | `require` |  | How strongly features.text_policy is asked for |
+| `features.seed` | a whole number at least 0 | unset | `--seed` | Reproducibility hint passed to the provider |
+| `features.seed_mode` | optional, prefer or require | `require` |  | How strongly features.seed is asked for |

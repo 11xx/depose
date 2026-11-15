@@ -1,6 +1,5 @@
 import pytest
 from ai_transcribe import catalog
-from dataclasses import replace
 from pathlib import Path
 from ai_transcribe.domain import ErrorCode, Processing
 from ai_transcribe.evidence import verify_bundle
@@ -14,7 +13,6 @@ from support.gpu_admission import measured
 import builtins
 import subprocess
 from types import SimpleNamespace
-from ai_transcribe import cli
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.local import launch
 from ai_transcribe.local.admission import measure_gpu
@@ -58,12 +56,12 @@ def test_allowed_unmeasured_and_compute_override_evidence(context, tmp_path, mon
     def worker(*args, **kwargs):
         calls.append(kwargs)
         return fake_worker(*args, **kwargs)
-    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda",
-                      compute_type=compute, gpu_memory_margin_mb=margin)
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda", "routing.compute_type": compute,
+                                   **({} if margin is None else {"local.gpu_memory_margin_mb": margin})})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED
     assert calls[0]["compute_type"] == (compute or "float16")
-    value = next(r for r in records(Path(request.bundle_dir)) if r.kind == "inference").data["gpu_admission"]
+    value = next(r for r in records(Path(request["output.bundle_dir"])) if r.kind == "inference").data["gpu_admission"]
     assert value["status"] == status and value["free_mb"] == free
     assert value["margin_mb"] == (512 if margin is None else margin)
 
@@ -87,13 +85,13 @@ def test_boundary_yield_retains_partial_bundle_and_never_resubmits_audio(context
             "error": {"code": "local-resources-unavailable", "detail": "CUDA chunk boundary: free 127 MiB below 512 MiB"}})
         output_path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
         return 3
-    result = provide(replace(request, prefer="local", fallback=True, region_seconds=2), store=store, policy=policy,
+    result = provide(request.with_values({"routing.prefer": "local", "routing.fallback": True, "audio.chunk_seconds": 2}), store=store, policy=policy,
         runner=FakeTools(duration=6), worker=yielded,
         http_transport=lambda *a, **k: pytest.fail("yielded audio was resubmitted"))
     assert result.status.processing is Processing.FAILED
     assert any(p.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE for p in result.problems)
     assert result.data["fallbacks"] == []
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     assert verify_bundle(directory) == ()
     projections = list((directory / "projections").glob("*.jsonl"))
     utterances = [json.loads(line) for path in projections for line in read_bytes(path).splitlines()
@@ -112,8 +110,7 @@ def test_transformer_boundary_yield_offers_typed_cpu_and_cloud_recovery(context,
     monkeypatch.setattr(admission, "measure_gpu", lambda: measured(8192))
     boundary = iter([1024, 127])
     monkeypatch.setattr(gpu, "measure_gpu", lambda: measured(next(boundary)))
-    request = replace(request, engine="cohere-transcribe", model="cohere-transcribe", profile="cuda",
-                      languages=("pt-BR",), prefer="local", fallback=True)
+    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cuda", "hints.languages": ("pt-BR",), "routing.prefer": "local", "routing.fallback": True})
     calls = []
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
                      worker=engine_worker(policy, tmp_path, monkeypatch, calls),
@@ -122,25 +119,22 @@ def test_transformer_boundary_yield_offers_typed_cpu_and_cloud_recovery(context,
     assert result.status.processing is Processing.FAILED and result.data["fallbacks"] == []
     problem = next(p for p in result.problems if p.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE)
     changes = [r.arguments["request_changes"] for r in problem.recovery if r.operation == "submit"]
-    assert any(c.get("profile") == "cpu" and c.get("engine") == "cohere-transcribe" for c in changes)
-    assert any(c.get("prefer") == "cloud" for c in changes)
+    assert any(c.get("routing.profile") == "cpu" and c.get("routing.model", "").startswith("cohere-transcribe:")
+               for c in changes)
+    assert any(c.get("routing.prefer") == "cloud" for c in changes)
     assert all(r.arguments["requested_device"] == "cuda" for r in problem.recovery)
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
-def test_admission_uses_settings_margin(context, tmp_path, monkeypatch):
-    from ai_transcribe.settings import settings_path
+def test_admission_uses_the_requests_margin(context, tmp_path, monkeypatch):
     request, policy, store = context
     install_assets(policy, tmp_path)
-    path = settings_path()
-    path.parent.mkdir(parents=True)
-    path.write_text("[local]\ngpu_memory_margin_mb = 128\n")
     monkeypatch.setattr(admission, "measure_gpu", lambda: measured(4400))
-    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=fake_worker)
+    result = provide(request.with_values({"local.gpu_memory_margin_mb": 128}), store=store, policy=policy,
+                     runner=FakeTools(duration=1), worker=fake_worker)
     assert result.status.processing is Processing.SUCCEEDED
-    evidence = next(r for r in records(Path(request.bundle_dir)) if r.kind == "inference")
+    evidence = next(r for r in records(Path(request["output.bundle_dir"])) if r.kind == "inference")
     assert evidence.data["gpu_admission"]["required_mb"] == 4328
-    assert evidence.options["routing_policy"]["gpu_memory_margin_mb"] == {"value": 128, "source": "settings"}
 
 
 @pytest.mark.parametrize("visible,expected", [(None, "0"), ("2,1", "2"), ("GPU-example", "GPU-example")])
@@ -236,11 +230,11 @@ def test_gpu_refusal_never_starts_worker_or_silently_switches_cpu(context, tmp_p
     def transport(payload):
         clouds.append(payload)
         return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.001}}')
-    result = provide(replace(request, fallback=fallback), store=store, policy=policy, runner=FakeTools(duration=60),
+    result = provide(request.with_values({"routing.fallback": fallback}), store=store, policy=policy, runner=FakeTools(duration=60),
                      worker=lambda *a, **k: pytest.fail("worker started despite admission refusal"), http_transport=transport)
     assert bool(clouds) == fallback
     assert result.status.processing is (Processing.SUCCEEDED if fallback else Processing.UNAVAILABLE)
-    evidence = next(r for r in records(Path(request.bundle_dir)) if r.kind == "inference" and r.data["route_kind"] == "local")
+    evidence = next(r for r in records(Path(request["output.bundle_dir"])) if r.kind == "inference" and r.data["route_kind"] == "local")
     assert evidence.data["gpu_admission"]["status"] == "refused"
     assert evidence.data["gpu_admission"]["required_mb"] == 4712
     assert evidence.data["gpu_admission"]["free_mb"] == 2700
@@ -250,11 +244,11 @@ def test_gpu_refusal_never_starts_worker_or_silently_switches_cpu(context, tmp_p
     else:
         problem = next(p for p in result.problems if p.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE)
         changes = [r.arguments.get("request_changes", {}) for r in problem.recovery]
-        assert any(c.get("compute_type") == "int8_float16" for c in changes)
-        assert any(c.get("profile") == "cpu" for c in changes)
-        assert any(c.get("prefer") == "cloud" for c in changes)
-        assert any(c.get("fallback") is True for c in changes)
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+        assert any(c.get("routing.compute_type") == "int8_float16" for c in changes)
+        assert any(c.get("routing.profile") == "cpu" for c in changes)
+        assert any(c.get("routing.prefer") == "cloud" for c in changes)
+        assert any(c.get("routing.fallback") is True for c in changes)
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_launcher_refuses_before_popen_and_pins_measured_device(context, tmp_path, monkeypatch):
@@ -284,11 +278,6 @@ def test_launcher_refuses_before_popen_and_pins_measured_device(context, tmp_pat
                                model_name="large-v3", compute_type="float16", paths=policy.paths) == 0
     assert calls[0][1]["env"]["CUDA_VISIBLE_DEVICES"] == "GPU-example"
     assert calls[0][0][-3:] == ["cuda", "--compute-type", "float16"]
-
-
-def test_device_cpu_cli_alias():
-    args = cli._parse_args(["/srv/media/example.webm", "--model", "faster-whisper:large-v3", "--device", "cpu"])
-    assert args.profile == "cpu"
 
 
 @pytest.mark.parametrize("selector", ["", "-1", "MIG-example"])

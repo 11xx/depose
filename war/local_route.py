@@ -22,6 +22,7 @@ from ai_transcribe.surface import _infer
 
 from local_corpus import LANGUAGES
 from local_scores import score
+from ai_transcribe.setups import resolve
 
 
 def stage_identity(asset):
@@ -140,7 +141,7 @@ def run_passes(clip, variant, assets, reference, plan, directory, settings, prep
     from local_benchmark import skipped_report
 
     directory.mkdir()
-    policy = ProviderPolicy(paths=paths, offline=True, allow_cloud=False, credentials={})
+    policy = ProviderPolicy(resolve(call={"routing.offline": True, "routing.cloud": False}), paths=paths, credentials={})
     stages = [stage_identity(asset) for asset in assets]
     measured = MeasuredInference(sampler_factory, settings.get("sample_interval_seconds", .5))
     if variant["engine"] == "retained-cloud":

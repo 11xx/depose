@@ -10,10 +10,11 @@ from ai_transcribe import catalog
 from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.cloud_timing import TimingObservation, normalize
-from ai_transcribe.domain import Processing, SampleClock, Sha256, TimingOrigin
+from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure, SampleClock, Sha256, TimingOrigin
 from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import ProviderQuery, provide
-from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
+from ai_transcribe.provider import provide
+from ai_transcribe.resolution import RoutePlan, resolve_plan
+from ai_transcribe.surface import admit
 from support.media_stages import FakeTools
 from support.project import end, fixture, projection, start
 from support.provider_surface import records, summary
@@ -66,7 +67,7 @@ def test_live_scribe_fixtures_qualify_native_words_and_reject_supplier_substitut
 def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatch, name, grains, origin, reason):
     request, policy, store = context
     candidate = install_qualification(monkeypatch, grains)
-    request = replace(request, engine='openrouter', model=candidate.model, timing=grains[-1])
+    request = request.with_values({"routing.model": f"openrouter:{candidate.model}", "features.timestamps": grains[-1]})
     tools = FakeTools(duration=1)
     tools.decode_offset = 4
     body = read_bytes(FIXTURES / f'{name}.json')
@@ -84,7 +85,7 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
     assert calls[0]['response_format'] == 'verbose_json'
     assert calls[0]['timestamp_granularities'] == list(grains)
     assert calls[0]['provider'] == {'options': {'azure': {'diarization': {'enabled': True}}}}
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     record = next(row for row in records(directory) if row.kind == 'cloud-generation-inference').data['requests'][0]
     timing = TimingObservation.from_dict(record['timing'])
     assert timing.basis is origin and timing.reason == reason
@@ -119,7 +120,7 @@ def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(co
     monkeypatch.setattr('ai_transcribe.cloud_generation.time.sleep', lambda _: None)
     request, policy, store = context
     candidate = install_qualification(monkeypatch)
-    request = replace(request, engine='openrouter', model=candidate.model, timing='word', region_seconds=2)
+    request = request.with_values({"routing.model": f"openrouter:{candidate.model}", "features.timestamps": 'word', "audio.chunk_seconds": 2})
     body, served, dispatches, lookups = read_bytes(FIXTURES / 'word-timing.json'), response('word-timing'), [], []
     class Transport:
         def __call__(self, payload):
@@ -131,7 +132,7 @@ def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(co
                 'model': served['model'], 'provider_name': served['provider']}}).encode())
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=65 * 2), http_transport=Transport())
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    requests = next(row for row in records(Path(request.bundle_dir))
+    requests = next(row for row in records(Path(request["output.bundle_dir"]))
                     if row.kind == 'cloud-generation-inference').data['requests']
     reasons = [TimingObservation.from_dict(r['timing']).reason for r in requests]
     assert reasons == [None] * 65
@@ -151,7 +152,7 @@ def late_metadata_job(context, monkeypatch, timing, missing):
     monkeypatch.setattr(cloud_generation, '_next_query', 0.0)
     request, policy, store = context
     candidate = install_qualification(monkeypatch)
-    request = replace(request, engine='openrouter', model=candidate.model, timing=timing)
+    request = request.with_values({"routing.model": f"openrouter:{candidate.model}", "features.timestamps": timing})
     tools = FakeTools(duration=1)
     tools.decode_offset = 4
     body, served, lookups = read_bytes(FIXTURES / 'word-timing.json'), response('word-timing'), []
@@ -166,7 +167,7 @@ def late_metadata_job(context, monkeypatch, timing, missing):
                 'model': served['model'], 'provider_name': served['provider']}}).encode())
     result = provide(request, store=store, policy=policy, runner=tools, http_transport=Transport())
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    requests = next(row for row in records(Path(request.bundle_dir))
+    requests = next(row for row in records(Path(request["output.bundle_dir"]))
                     if row.kind == 'cloud-generation-inference').data['requests']
     return requests[0], lookups
 
@@ -184,7 +185,7 @@ def test_word_timed_job_keeps_native_words_when_generation_metadata_arrives_late
 def test_untimed_job_stops_a_missing_generation_lookup_after_three_attempts(context, monkeypatch):
     """An untimed job does not wait on late generation metadata beyond three lookups per ID."""
     # Rejects extending the missing-record window to jobs whose transcript does not depend on it.
-    record, lookups = late_metadata_job(context, monkeypatch, 'any', missing=5)
+    record, lookups = late_metadata_job(context, monkeypatch, 'chunk', missing=5)
     assert record['generation']['state'] == 'unavailable'
     assert len(lookups) == 3
 
@@ -286,11 +287,10 @@ def test_aggregator_timestamp_flag_and_unqualified_fields_are_never_timing(conte
     monkeypatch.setattr(catalog, 'cloud_candidates', lambda: tuple(replace(row,
         structured_timing=None, capabilities=replace(row.capabilities, timestamps=True)) if row.backend == 'openrouter' else row
         for row in original()))
-    explicit = PlanRequest(ProviderQuery(1, timing='word'), route=f'openrouter:{OPENROUTER_MAI_2.model}')
-    assert not RoutePlan.from_dict(resolve_plan(explicit, policy).data).routes
-    accepted = replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model, timing='word')
-    assert accepted.timing == 'word'
-    request = replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model)
+    explicit = resolve_plan(policy.with_values({"features.timestamps": 'word'}), 1, route=f'openrouter:{OPENROUTER_MAI_2.model}')
+    assert not RoutePlan.from_dict(explicit.data).routes
+    assert admit(request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "features.timestamps": 'word'}))
+    request = request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}"})
     calls=[]
     def transport(payload):
         calls.append(json.loads(payload.body))
@@ -300,78 +300,73 @@ def test_aggregator_timestamp_flag_and_unqualified_fields_are_never_timing(conte
     assert calls[0]['response_format'] == 'verbose_json'
     assert calls[0]['timestamp_granularities'] == ['segment', 'word']
     assert calls[0]['provider'] == {'options': {'azure': {'diarization': {'enabled': True}}}}
-    assert summary(Path(request.bundle_dir))['projection']['timing_origins'] == ['chunk-only']
+    assert summary(Path(request["output.bundle_dir"]))['projection']['timing_origins'] == ['chunk-only']
 
 
 def test_segment_qualification_does_not_advertise_words(context, monkeypatch):
     request, policy, _ = context
     candidate = install_qualification(monkeypatch, ('segment',))
     for timing, eligible in (('word', False), ('segment', True)):
-        resolved = resolve_plan(PlanRequest(ProviderQuery(1, timing=timing), route=f'openrouter:{candidate.model}'), policy)
+        resolved = resolve_plan(policy.with_values({"features.timestamps": timing}), 1, route=f'openrouter:{candidate.model}')
         plan = RoutePlan.from_dict(resolved.data)
         assert bool(plan.routes) is eligible
-    accepted = replace(request, engine='openrouter', model=candidate.model, timing='word')
-    assert accepted.timing == 'word'
-    assert replace(request, engine='openrouter', model=candidate.model, timing='segment')
+    for timing in ('word', 'segment'):
+        assert admit(request.with_values({"routing.model": f"openrouter:{candidate.model}", "features.timestamps": timing}))
 
 
 def test_direct_diarized_segment_request_requires_diarization(context):
     request, _, _ = context
-    with pytest.raises(ValueError, match='cannot honor'):
-        replace(request, engine='openai', model='example-speakers', timing='segment')
-    assert replace(request, engine='openai', model='example-speakers', timing='segment', diarization=True)
+    timed = request.with_values({"routing.model": "openai:example-speakers", "features.timestamps": 'segment'})
+    with pytest.raises(ProviderFailure, match='cannot honor'):
+        admit(timed)
+    assert admit(timed.with_values({"features.speakers": "require"}))
 
 
-def planned_routes(context, **options):
-    """Run a job without a usable transport and return its planned route IDs and plan query."""
+def planned_routes(context, values):
+    """Run a job without a usable transport and return the route IDs its recorded plan takes in order."""
     from ai_transcribe.cloud import TransportUnavailable
     request, policy, store = context
-    request = replace(request, **options)
+    request = request.with_values(values)
     def unavailable(payload):
         raise TransportUnavailable
     provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=unavailable)
-    plan = next(row for row in records(Path(request.bundle_dir)) if row.kind == 'route-plan').data
-    return [entry['route']['id'] for entry in plan['routes']], plan['request']['query']
+    plan = next(row for row in records(Path(request["output.bundle_dir"])) if row.kind == 'route-plan').data
+    return [entry['route']['id'] for entry in plan['routes']]
 
 
 @pytest.mark.parametrize('timing', ['segment', 'word'])
 def test_timed_plan_skips_mai_when_its_forwarded_shape_has_no_timing_qualification(context, timing):
     """A timed job that withholds MAI diarization plans routes whose forwarded shape qualifies native timing."""
     # Rejects planning MAI first, whose azure: {} request the qualification never accepts, leaving chunk-only text.
-    routes, query = planned_routes(context, timing=timing, cloud_text={'mai_diarization': False})
-    assert routes == ['openai:example-timed']
-    assert query['mai_diarization'] is False
+    assert planned_routes(context, {"features.timestamps": timing, "cloud.mai_diarization": False}) == ['openai:example-timed']
 
 
-@pytest.mark.parametrize('options', [{}, {'features': {'speakers': 'optional'}, 'cloud_text': {'mai_diarization': False}}])
-def test_timed_plan_keeps_mai_when_its_forwarded_shape_qualifies(context, options):
+@pytest.mark.parametrize('values', [{}, {"features.speakers": 'optional', "cloud.mai_diarization": False}])
+def test_timed_plan_keeps_mai_when_its_forwarded_shape_qualifies(context, values):
     """MAI stays first while it forwards diarization, by default or because a speaker request applies on it."""
-    # Rejects dropping MAI for a shape that qualifies, or a plan query whose bytes change without the setting.
-    routes, query = planned_routes(context, timing='segment', **options)
-    assert routes == ['openrouter:microsoft/mai-transcribe-2', 'openai:example-timed']
-    assert query.get('mai_diarization', 'absent') == ('absent' if not options else False)
+    # Rejects dropping MAI for a shape that qualifies.
+    assert planned_routes(context, {"features.timestamps": 'segment', **values}) == [
+        'openrouter:microsoft/mai-transcribe-2', 'openai:example-timed']
 
 
-def test_explicit_mai_segment_request_without_diarization_is_invalid():
+def test_explicit_mai_segment_request_without_diarization_is_invalid(context):
     """An explicit MAI route cannot honor segment timestamps when its request withholds diarization."""
     # Rejects reaching acquisition with a route whose timing would be unqualified for the shape it forwards.
-    from ai_transcribe.domain import ErrorCode, ProviderFailure
-    from ai_transcribe.surface import _request
-    explicit = {'source': 'example.wav', 'bundle_dir': 'example-bundle', 'engine': 'openrouter',
-                'model': OPENROUTER_MAI_2.model, 'cloud_text': {'mai_diarization': False}}
+    request, _, _ = context
+    explicit = request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "cloud.mai_diarization": False})
     with pytest.raises(ProviderFailure) as refused:
-        _request({**explicit, 'timing': 'segment'})
+        admit(explicit.with_values({"features.timestamps": 'segment'}))
     assert refused.value.problem.code is ErrorCode.INVALID_REQUEST
     assert 'mai-transcribe-2 cannot honor --timestamps' in refused.value.problem.message
-    assert _request({**explicit, 'timing': 'word'}).timing == 'word'
-    assert _request({**explicit, 'timing': 'segment', 'diarization': True}).timing == 'segment'
+    assert admit(explicit.with_values({"features.timestamps": 'word'}))
+    assert admit(explicit.with_values({"features.timestamps": 'segment', "features.speakers": 'require'}))
 
 
 @pytest.mark.usefixtures("mocked_wait", "isolated_lookup_clock")
 def test_429_is_retained_typed_unavailability_after_bounded_retries(context, monkeypatch):
     request, policy, store = context
     candidate = install_qualification(monkeypatch)
-    request=replace(request, engine='openrouter', model=candidate.model, timing='word')
+    request=request.with_values({"routing.model": f"openrouter:{candidate.model}", "features.timestamps": 'word'})
     calls=[]
     body=read_bytes(FIXTURES/'rate-limited.json')
     def transport(payload):
@@ -379,7 +374,7 @@ def test_429_is_retained_typed_unavailability_after_bounded_retries(context, mon
         return HTTPResponse(429, body)
     result=provide(request, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert result.status.processing is Processing.UNAVAILABLE and len(calls) == 3
-    directory=Path(request.bundle_dir)
+    directory=Path(request["output.bundle_dir"])
     record=next(row for row in records(directory) if row.kind == 'cloud-request')
     timing=TimingObservation.from_dict(record.data['timing'])
     assert timing.status == 'unavailable' and timing.reason == 'http-429'
@@ -403,7 +398,7 @@ def test_live_qualification_refusal_replays_offline(context):
     request, policy, store = context
     retained = response('mai-qualification-429')
     candidate = synthetic.OPENROUTER_MAI_2
-    request = replace(request, engine='openrouter', model=candidate.model)
+    request = request.with_values({"routing.model": f"openrouter:{candidate.model}"})
     calls=[]
     body=json.dumps(retained['response']).encode()
     def transport(payload):
@@ -412,7 +407,7 @@ def test_live_qualification_refusal_replays_offline(context):
     result=provide(request, store=store, policy=policy,
                    runner=FakeTools(duration=retained['audio_seconds']), http_transport=transport)
     assert result.status.processing is Processing.UNAVAILABLE and len(calls) == 3
-    record=next(row for row in records(Path(request.bundle_dir)) if row.kind == 'cloud-request')
+    record=next(row for row in records(Path(request["output.bundle_dir"])) if row.kind == 'cloud-request')
     timing=TimingObservation.from_dict(record.data['timing'])
     assert timing.status == 'unavailable' and timing.reason == 'http-429'
     assert timing.qualification['observed_on'] == '2026-10-06'

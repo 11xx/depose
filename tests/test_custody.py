@@ -1,6 +1,5 @@
 import json
 import subprocess
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,9 +9,6 @@ from ai_transcribe.custody import resolve_source, validate_settings
 from ai_transcribe.domain import ProviderFailure, Sha256
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.prepare import prepare_audio
-from ai_transcribe.settings import read_settings, settings_path
-from ai_transcribe.surface import ProvideRequest, submit
-from ai_transcribe.jobs import JobStore
 from support.evidence import writer
 from support.media_stages import FakeTools
 from support.custody import records
@@ -118,59 +114,6 @@ def test_reacquisition_pins_recorded_format_and_refuses_url_revision(tmp_path, c
 def test_invalid_custody_settings(value):
     with pytest.raises(ValueError, match="custody"):
         validate_settings(value)
-
-
-def test_retention_setting_and_explicit_override_freeze_in_job(tmp_path):
-    settings = settings_path()
-    settings.parent.mkdir(parents=True)
-    settings.write_text('[custody]\nretain_source = true\n')
-    assert read_settings()["custody"]["retain_source"] is True
-    request = ProvideRequest("/srv/media/source.webm", str(tmp_path / "bundle"))
-    with JobStore(tmp_path / "jobs") as store:
-        first = submit(request, store=store, operation_key="frozen")
-        saved = store.job_status(first.job_id).submission.request
-        assert saved["retain_source"] is True
-        settings.write_text('[custody]\nretain_source = false\n')
-        assert submit(saved, store=store, operation_key="frozen").job_id == first.job_id
-        assert store.job_status(submit(replace(request, retain_source=False), store=store).job_id).submission.request["retain_source"] is False
-
-
-def test_historical_snapshot_omitted_retention_stays_frozen_when_settings_change(tmp_path):
-    snapshot = ProvideRequest("/srv/media/source.webm", str(tmp_path / "bundle")).to_dict()
-    del snapshot["retain_source"]
-    with JobStore(tmp_path / "jobs") as store:
-        receipt = store.submit(snapshot, operation_key="historical")
-        settings = settings_path()
-        settings.parent.mkdir(parents=True)
-        settings.write_text('[custody]\nretain_source = true\n')
-        replay = submit(snapshot, store=store, operation_key="historical")
-        assert replay.job_id == receipt.job_id
-        assert store.job_status(replay.job_id).submission.request == snapshot
-        assert ProvideRequest.from_dict(snapshot).to_dict() == snapshot
-
-
-def test_running_historical_snapshot_retains_prepared_audio_after_settings_change(context):
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.provider import run
-    from ai_transcribe.domain import Processing
-    from support.provider_surface import records as bundle_records
-
-    request, policy, store = context
-    snapshot = replace(request, engine="openai", model="gpt-transcribe").to_dict()
-    del snapshot["retain_source"]
-    receipt = store.submit(snapshot, operation_key="historical-run")
-    settings = settings_path()
-    settings.parent.mkdir(parents=True)
-    settings.write_text('[custody]\nretain_source = true\n')
-    result = run(receipt.job_id, store=store, policy=policy, runner=FakeTools(duration=1),
-                 http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
-    assert result.status.processing is Processing.SUCCEEDED
-    evidence = bundle_records(Path(request.bundle_dir))
-    assert next(r for r in evidence if r.kind == "acquisition").options["retain_source"] is False
-    assert next(r for r in evidence if r.kind == "preparation").options["retain_source"] is True
-    from ai_transcribe.everyday import _records
-    manifest, _ = _records(Path(request.bundle_dir))
-    assert any(a.role == "retained-audio" for a in manifest.files)
 
 
 def test_nonidentical_reencode_refusal_names_recorded_encoder(tmp_path):

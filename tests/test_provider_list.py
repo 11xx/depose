@@ -1,7 +1,6 @@
 from __future__ import annotations
 from dataclasses import replace
 import pytest
-from ai_transcribe.provider import ProviderQuery
 from support import catalog as synthetic
 from support.provider_list import rows
 from ai_transcribe.domain import ErrorCode
@@ -19,11 +18,11 @@ def test_missing_assets_report_separate_reasons_and_zero_cost(policy):
 
 
 def test_cloud_credentials_policy_and_input_checks_stay_independent(policy):
-    denied = replace(policy, credentials={}, offline=True, allow_cloud=False)
-    cloud = rows(denied, ProviderQuery(600, input_kind="image"))["openai:gpt-transcribe"]
-    assert set(cloud["reasons"]) == {"offline-mode", "credential-absent", "input-unsupported", "data-policy-denied"}
+    denied = replace(policy.with_values({"routing.offline": True, "routing.cloud": False}), credentials={})
+    cloud = rows(denied)["openai:gpt-transcribe"]
+    assert set(cloud["reasons"]) == {"offline-mode", "credential-absent", "data-policy-denied"}
     assert next(check for check in cloud["checks"] if check["dimension"] == "price")["passed"]
-    zdr = rows(replace(policy, require_zdr=True))
+    zdr = rows(policy.with_values({"routing.zdr": True}))
     assert zdr["openrouter:microsoft/mai-transcribe-2"]["eligible"]
     assert "data-policy-denied" in zdr["openai:gpt-transcribe"]["reasons"]
 
@@ -33,8 +32,8 @@ def test_cost_duration_ceiling_and_exact_boundary(policy):
     assert cloud["cost"]["estimated_usd"] == 0.045
     assert cloud["cost"]["ceiling_usd"] == 0.20
     assert cloud["price_evidence"]["observed_on"] == "2026-10-05"
-    assert "cost-ceiling-exceeded" in rows(policy, ProviderQuery(3600))[cloud["id"]]["reasons"]
-    boundary = rows(replace(policy, max_cost_usd=0.045))[cloud["id"]]
+    assert "cost-ceiling-exceeded" in rows(policy, duration=3600)[cloud["id"]]["reasons"]
+    boundary = rows(policy.with_values({"cloud.max_cost_usd": 0.045}))[cloud["id"]]
     assert boundary["eligible"]
 
 
@@ -60,7 +59,7 @@ def test_credential_presence_does_not_execute_configured_commands(policy, monkey
 
 
 def test_native_timing_does_not_claim_openrouter_word_support(policy):
-    listed = rows(policy, ProviderQuery(600, timing="word"))
+    listed = rows(policy.with_values({"features.timestamps": "word"}), duration=600)
     assert listed["openai:example-timed"]["eligible"]
     assert listed["openai:example-timed"]["word_timing"] == "native"
     assert "input-unsupported" in listed["openrouter:example/retiring"]["reasons"]
@@ -80,15 +79,15 @@ def test_catalog_date_cannot_refresh_a_stale_individual_price(policy, monkeypatc
 
 
 def test_asset_changes_advance_scope_without_changing_catalog(policy, tmp_path):
-    first = provider_list(ProviderQuery(600), policy, bounds=ProviderBounds(2))
+    first = provider_list(policy, 600, bounds=ProviderBounds(2))
     install_assets(policy, tmp_path)
-    second = provider_list(ProviderQuery(600), policy, bounds=ProviderBounds(2, first.data["next_cursor"]))
+    second = provider_list(policy, 600, bounds=ProviderBounds(2, first.data["next_cursor"]))
     assert second.problems[0].code is ErrorCode.SCOPE_ADVANCED
     assert rows(policy)["local:faster-whisper:cuda:large-v3"]["price_evidence"]["catalog_sha256"] == first.data["catalog_sha256"]
 
 
 @pytest.mark.landing_cases("-1", "nan")
 @pytest.mark.parametrize("duration", [-1, float("inf"), float("nan")])
-def test_invalid_duration_is_refused(duration):
+def test_invalid_duration_is_refused(policy, duration):
     with pytest.raises(ValueError):
-        ProviderQuery(duration)
+        provider_list(policy, duration)

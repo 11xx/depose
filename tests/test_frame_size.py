@@ -28,4 +28,4 @@ def test_planning_rechecks_the_native_sidecar_digest(audio):
     struct.pack_into("<f", body, 24, .1)
     path.write_bytes(body)
     with pytest.raises(ValueError, match="native track digest differs"):
-        RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
+        RegionSegmenter(detected, RegionPolicy(mode="gate")).segment(reference)

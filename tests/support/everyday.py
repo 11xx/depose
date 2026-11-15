@@ -5,9 +5,17 @@ import json
 import pytest
 
 from ai_transcribe.evidence import read_bytes
-from ai_transcribe import cli, everyday
+from ai_transcribe import cli
 from ai_transcribe.cloud import HTTPResponse
 from support.media_stages import FakeTools
+
+
+BARE = cli.bare
+
+
+def run_with(monkeypatch, **seams):
+    """Have the bare command run with these stand-ins for the job store, the machine and the network."""
+    monkeypatch.setattr(cli, "bare", lambda argv: BARE(argv, **seams))
 
 
 @pytest.fixture
@@ -21,10 +29,8 @@ def command(context, tmp_path, monkeypatch):
     def transport(payload):
         calls["http"].append(payload)
         return HTTPResponse(200, b'{"text":"A different example","usage":{"cost":0.001}}')
-    def execute(args):
-        return everyday.run(args, store=store, policy=policy, runner=tools, worker=worker, http_transport=transport)
-    monkeypatch.setattr(cli, "run_everyday", execute)
-    argv = [request.source, "--output-dir", str(tmp_path / "output")]
+    run_with(monkeypatch, store=store, policy=policy, runner=tools, worker=worker, http_transport=transport)
+    argv = [request["source.location"], "--output-dir", str(tmp_path / "output")]
     return argv, request, policy, store, tools, calls
 
 

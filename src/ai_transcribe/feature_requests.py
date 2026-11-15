@@ -1,9 +1,9 @@
-"""Requested transcription features: canonical modes, route support and the CLI grammar."""
+"""Requested transcription features: canonical modes and route support."""
 from __future__ import annotations
 
 from .catalog.features import AVAILABLE, MODES
 
-# Request features beside the legacy fields (timing, languages, keywords, prompt), with
+# The features a request names beside timestamps, languages, keywords and prompt, with
 # their typed parameters: int with a minimum, or an enumerated value.
 PARAMETERS = {
     "speakers": {"max_speakers": 1},
@@ -13,15 +13,14 @@ PARAMETERS = {
     "word_confidence": {},
 }
 NEEDS_VALUE = ("text_policy", "seed")
-FLAGS = {"speakers": "--speakers", "sound_events": "--sound-events", "text_policy": "--text-policy",
-         "seed": "--seed", "word_confidence": "--word-confidence"}
 # Features ai-transcribe applies on a supporting route. A qualified descriptor without an
 # applier leaves its feature unavailable to requests.
 APPLIED = frozenset({"speakers", "word_confidence"})
 
 
-def canonical(features, *, diarization=False):
-    """Sorted, expanded features and diarization; a required `speakers` is `diarization`."""
+def canonical(features):
+    """Sorted, expanded features, and whether speakers are required; required speakers keep only their parameters."""
+    diarization = False
     if features is None:
         return None, diarization
     if not isinstance(features, dict):
@@ -47,9 +46,7 @@ def canonical(features, *, diarization=False):
                 raise ValueError(f"features.{name}.{key}: invalid value")
         if name in NEEDS_VALUE and "value" not in spec:
             raise ValueError(f"features.{name}: a value is required")
-        if name == "speakers" and (mode == "require" or diarization):
-            if mode != "require":
-                raise ValueError("features.speakers: --diarize already requires speakers")
+        if name == "speakers" and mode == "require":
             diarization = True
             if spec:
                 result[name] = spec
@@ -92,53 +89,15 @@ def _admits(parameter, value):
             and (parameter.maximum is None or value <= parameter.maximum))
 
 
-def add_arguments(parser):
-    group = parser.add_argument_group("features", "A bare flag requires the feature; prefer reorders "
-                                      "routes within a kind, optional changes no selection and off "
-                                      "withdraws a settings default")
-    for name, purpose in (("speakers", "Chunk-local speaker labels; --speakers alone equals --diarize"),
-                          ("sound_events", "Provider-tagged non-speech events"),
-                          ("word_confidence", "Producer-native, uncalibrated word confidence")):
-        group.add_argument(FLAGS[name], dest="feature_" + name, nargs="?", const="require", choices=(*MODES, "off"),
-                           metavar="MODE", help=purpose)
-    group.add_argument("--max-speakers", dest="feature_max_speakers", type=int, metavar="N",
-                       help="Upper bound on speakers per chunk; needs --speakers or --diarize")
-    group.add_argument("--text-policy", dest="feature_text_policy", metavar="VALUE[@MODE]",
-                       help="Provider transcription style: verbatim or clean")
-    group.add_argument("--seed", dest="feature_seed", metavar="N[@MODE]", help="Best-effort reproducibility hint")
-    group.add_argument("--feature", dest="feature_specs", action="append", default=[],
-                       metavar="NAME[=VALUE][@MODE]|NAME.PARAM=VALUE")
-
-
-def arguments(args):
-    """The request fields that a parsed command line's feature flags select."""
-    specs = [f"{name}@{getattr(args, 'feature_' + name)}" for name in ("speakers", "sound_events", "word_confidence")
-             if getattr(args, "feature_" + name, None)]
-    if getattr(args, "feature_max_speakers", None) is not None:
-        specs.append(f"speakers.max_speakers={args.feature_max_speakers}")
-    for name in ("text_policy", "seed"):
-        if getattr(args, "feature_" + name, None):
-            specs.append(f"{name}={getattr(args, 'feature_' + name)}")
+def requested(request):
+    """The request's feature fields in canonical form, and whether speakers are required."""
     features = {}
-    for spec in (*specs, *getattr(args, "feature_specs", ())):
-        name, values = _parse(spec)
-        entry = features.setdefault(name, {})
-        for key, value in values.items():
-            if entry.get(key, value) != value:
-                raise ValueError(f"--feature {spec}: conflicts with another {name} setting")
-            entry[key] = value
-    if "mode" not in features.get("speakers", {"mode": None}) and not getattr(args, "diarize", False):
-        raise ValueError("--max-speakers needs --speakers or --diarize")
-    return {"features": features} if features else {}
-
-
-def _parse(spec):
-    head, at, mode = spec.partition("@")
-    head, equals, value = head.partition("=")
-    name, dot, parameter = head.partition(".")
-    if not name or at and not mode or equals and not value or dot and not (parameter and value and not at):
-        raise ValueError(f"--feature {spec}: expected NAME[=VALUE][@MODE] or NAME.PARAM=VALUE")
-    value = int(value) if value.lstrip("-").isdigit() else value
-    if dot:
-        return name, {parameter: value}
-    return name, {"mode": mode or "require", **({"value": value} if equals else {})}
+    for name in ("speakers", "sound_events", "word_confidence"):
+        if request[f"features.{name}"] != "off":
+            features[name] = {"mode": request[f"features.{name}"]}
+    if request["features.max_speakers"] is not None:
+        features["speakers"]["max_speakers"] = request["features.max_speakers"]
+    for name in NEEDS_VALUE:
+        if request[f"features.{name}"] is not None:
+            features[name] = {"mode": request[f"features.{name}_mode"], "value": request[f"features.{name}"]}
+    return canonical(features or None)

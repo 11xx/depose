@@ -9,7 +9,7 @@ import threading
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
-from ..settings import effective_policy
+from ..request import TABLE
 from .admission import admit_gpu
 from .assets import LocalError, LocalPaths, read_json
 from .preflight import preflight
@@ -108,7 +108,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                 if log_path is not None:
                     log = stack.enter_context(log_path.open("xb"))
                     streams = {"stdout": log, "stderr": log}
-                margin = (effective_policy().values["gpu_memory_margin_mb"] if gpu_memory_margin_mb is None
+                margin = (TABLE["local.gpu_memory_margin_mb"].default if gpu_memory_margin_mb is None
                           else gpu_memory_margin_mb)
                 memory_model = engine if engine != "faster-whisper" else model_name or model_digest
                 duration = {"input_seconds": window_seconds(request.chunks)} if engine == "qwen3-align" else {}

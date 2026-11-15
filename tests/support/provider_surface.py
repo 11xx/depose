@@ -15,7 +15,7 @@ from ai_transcribe.local.assets import LocalPaths, MODEL_MANIFEST, write_json
 from ai_transcribe.local.models import build_manifest, import_model
 from ai_transcribe.local.runtime import install_runtime
 from ai_transcribe.provider import ProviderPolicy
-from ai_transcribe.surface import ProvideRequest
+from ai_transcribe.setups import resolve
 
 
 @pytest.fixture
@@ -25,13 +25,14 @@ def context(tmp_path, monkeypatch):
         raise TransportUnavailable
     monkeypatch.setattr("ai_transcribe.surface.HTTPTransport", lambda **options: unavailable)
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    policy = ProviderPolicy(paths=paths, as_of="2026-10-05", credentials={"openai": True, "openrouter": True})
     source = tmp_path / "example.webm"
     source.write_bytes(b"example native opus")
     info = tmp_path / "example.info.json"
     info.write_text('{ "id": "example-video", "title": "Example", "extractor_key": "Example", '
                     '"webpage_url": "https://example.invalid/watch/example-video" }\n')
-    request = ProvideRequest(str(source), str(tmp_path / "bundle"), str(info), region_mode="off")
+    request = resolve(call={"source.location": str(source), "output.bundle_dir": str(tmp_path / "bundle"),
+                            "source.info_json": str(info), "regions.mode": "off"})
+    policy = ProviderPolicy(request, paths=paths, as_of="2026-10-05", credentials={"openai": True, "openrouter": True})
     with JobStore(tmp_path / "jobs") as store:
         yield request, policy, store
 

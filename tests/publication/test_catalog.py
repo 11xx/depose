@@ -6,6 +6,7 @@ from ai_transcribe.domain import Sha256, json_bytes
 
 
 import pytest
+from ai_transcribe.setups import resolve
 
 # What must hold of the shipped catalog beyond the landing path's invariants.
 pytestmark = pytest.mark.production_catalog
@@ -13,16 +14,16 @@ pytestmark = pytest.mark.production_catalog
 
 def test_a_route_known_only_from_its_model_page_resolves_without_qualifying_what_the_page_advertises():
     """Explicit selection reaches a route admitted from a model page; nothing the page advertises is available on it."""
-    from ai_transcribe.provider import ProviderPolicy, ProviderQuery
-    from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
+    from ai_transcribe.provider import ProviderPolicy
+    from ai_transcribe.resolution import RoutePlan, resolve_plan
 
     unprobed = [row for row in catalog.cloud_candidates() if row.advertised]
     assert unprobed
     for candidate in unprobed:
         route = f'{candidate.backend}:{candidate.model}'
-        policy = ProviderPolicy(as_of=candidate.price_observed_on, credentials={candidate.backend: True},
-                                prefer='cloud', fallback=False)
-        result = resolve_plan(PlanRequest(ProviderQuery(60), route=route), policy)
+        request = resolve(call={"routing.prefer": "cloud", "routing.fallback": False})
+        policy = ProviderPolicy(request, as_of=candidate.price_observed_on, credentials={candidate.backend: True})
+        result = resolve_plan(policy, 60, route=route)
         assert result.data and not result.problems, f'explicit model selection cannot resolve {route}'
         assert RoutePlan.from_dict(result.data).routes[0].route.id == route
         assert all(candidate not in preset.candidates for preset in presets.PRESETS.values())

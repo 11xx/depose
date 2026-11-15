@@ -3,11 +3,11 @@ import io
 import json
 import sys
 import time
-from dataclasses import replace
 
-from ai_transcribe import cli, everyday, surface
+from ai_transcribe import cli, surface
 from ai_transcribe.domain import Processing
 from ai_transcribe.evidence import read_bytes
+from support.everyday import run_with
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker
@@ -57,10 +57,9 @@ def transcribe(context, root, monkeypatch, worker, stream):
     request, policy, store = context
     tools = FakeTools(duration=5)
     with monkeypatch.context() as patched:
-        patched.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=store, policy=policy,
-                                                                        runner=tools, worker=worker))
+        run_with(patched, store=store, policy=policy, runner=tools, worker=worker)
         patched.setattr(sys, "stderr", stream)
-        code = cli.main([request.source, "--output-dir", str(root), "--backend", "local", "--chunk-seconds", "2"])
+        code = cli.main([request["source.location"], "--output-dir", str(root), "--backend", "local", "--chunk-seconds", "2"])
     return code, stream.getvalue().splitlines()
 
 
@@ -108,7 +107,7 @@ def test_following_leaves_the_parsed_worker_output_unchanged(context, tmp_path, 
     monkeypatch.setattr(surface, "read_worker_output", lambda path: parsed.append(original(path)) or parsed[-1])
     chunks, statuses = [], []
     for name, progress in (("following", lambda phase, **detail: chunks.append(detail.get("chunk"))), ("plain", None)):
-        result = surface.provide(replace(request, bundle_dir=str(tmp_path / name), region_seconds=2, prefer="local"),
+        result = surface.provide(request.with_values({"output.bundle_dir": str(tmp_path / name), "audio.chunk_seconds": 2, "routing.prefer": "local"}),
                                  store=store, policy=policy, runner=FakeTools(duration=5), progress=progress,
                                  worker=paced_worker(tmp_path, startup=.3, pause=.15))
         statuses.append(result.status.processing)

@@ -1,3 +1,4 @@
+from ai_transcribe.cloud_retry import default_options
 from dataclasses import replace
 
 import pytest
@@ -16,8 +17,8 @@ def mocked_wait(monkeypatch):
     return waits
 
 
-def cloud(request, **options):
-    return replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", **options)
+def cloud(request, values=None):
+    return request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", **(values or {})})
 
 
 def two_clouds(monkeypatch):
@@ -27,3 +28,7 @@ def two_clouds(monkeypatch):
     monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
         "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
     return models
+
+
+# The options of a request that sets none of them.
+DEFAULTS = default_options()

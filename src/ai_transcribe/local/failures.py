@@ -23,7 +23,7 @@ def load_problem(error, route, compute_type, policy, *, cpu_available=False, pre
             and not _RESOURCE_ERROR.search(message)):
         return Problem.make(ErrorCode.PREFLIGHT_UNAVAILABLE, message, arguments=arguments)
 
-    local = {"engine": route.engine, "model": route.model_digest or route.model, "preset": None}
+    local = {"routing.model": f"{route.engine}:{route.model_digest or route.model}"}
     recovery = []
 
     def retry(changes):
@@ -31,15 +31,17 @@ def load_problem(error, route, compute_type, policy, *, cpu_available=False, pre
                                              "operation_key": "mint", "bundle_dir": "fresh"}))
 
     if route.engine == "faster-whisper" and route.profile == "cuda" and compute_type != "int8_float16":
-        retry({**local, "profile": "cuda", "compute_type": "int8_float16"})
+        retry({**local, "routing.profile": "cuda", "routing.compute_type": "int8_float16"})
     if route.profile != "cpu" and cpu_available:
-        retry({**local, "profile": "cpu", "compute_type": "int8" if route.engine == "faster-whisper" else "float32"})
+        retry({**local, "routing.profile": "cpu",
+               "routing.compute_type": "int8" if route.engine == "faster-whisper" else "float32"})
     gpu_memory = route.profile == "cuda" and error.get("type") != "MemoryError"
     recovery.append(Recovery("manual", {**arguments,
         "action": "free GPU memory" if gpu_memory else "free system memory",
         "then": "submit a new job with a fresh bundle directory and operation key"}))
     if policy.allow_cloud and not policy.offline:
-        retry({"engine": None, "model": None, "profile": None, "compute_type": None,
-               "preset": preset, "backend": "auto", "prefer": "cloud", "fallback": False, "max_cost_usd": policy.max_cost_usd,
-               "price_max_age_days": policy.price_max_age_days, "offline": False})
+        retry({"routing.model": None, "routing.profile": None, "routing.compute_type": None, "routing.preset": preset,
+               "routing.backend": "auto", "routing.prefer": "cloud", "routing.fallback": False,
+               "routing.offline": False, "cloud.max_cost_usd": policy.max_cost_usd,
+               "cloud.price_max_age_days": policy.price_max_age_days})
     return Problem(ErrorCode.LOCAL_RESOURCES_UNAVAILABLE, message, "worker.load", tuple(recovery))

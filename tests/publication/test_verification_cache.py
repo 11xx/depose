@@ -13,11 +13,12 @@ from ai_transcribe.local import assets, snapshot as snapshots
 from ai_transcribe.local.assets import LocalError, LocalPaths, digest, read_json, write_json
 from ai_transcribe.local.models import fetch_model, verify_manifest, verify_model
 from ai_transcribe.local.runtime import install_runtime, verify_runtime
-from ai_transcribe.provider import ProviderPolicy, ProviderQuery, provider_list
-from ai_transcribe.resolution import PlanRequest, resolve_plan
+from ai_transcribe.provider import ProviderPolicy, provider_list
+from ai_transcribe.resolution import resolve_plan
 from support.hf_snapshot import register
 from support.local_assets import FakeFetcher, REPO, REVISION, fake_installer
 import support
+from ai_transcribe.setups import resolve
 
 
 def records(paths):
@@ -307,9 +308,9 @@ def test_failed_atomic_publication_leaves_no_success_or_partial_record(paths, mo
 def test_cloud_first_plan_and_provider_listing_reuse_persistent_assets(paths, monkeypatch):
     install_runtime("cpu", paths=paths, installer=fake_installer)
     fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="large-v3")
-    policy = ProviderPolicy(paths=paths, credentials={"openai": True}, as_of="2026-10-05")
+    policy = ProviderPolicy(resolve(), paths=paths, credentials={"openai": True}, as_of="2026-10-05")
     monkeypatch.setattr(assets, "file_digest", lambda *args: pytest.fail("unchanged inventory was hashed"))
     listed = provider_list(policy=policy)
-    planned = resolve_plan(PlanRequest(ProviderQuery(1), prefer="cloud"), policy)
+    planned = resolve_plan(policy.with_values({"routing.prefer": "cloud"}), 1)
     assert any(row["eligible"] and row["backend"] == "local" for row in listed.data["routes"])
     assert any(row["route"]["backend"] == "local" for row in planned.data["routes"])

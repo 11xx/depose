@@ -4,6 +4,8 @@ from ai_transcribe import cli, everyday
 from ai_transcribe.domain import EvidenceManifest, OpaqueId, Sha256
 from ai_transcribe.evidence import verify_bundle
 from support.provider_list import install_assets
+from ai_transcribe.setups import resolve
+from support.everyday import run_with
 from support.everyday import current, transcript
 import json
 from ai_transcribe.inputs import output_directory
@@ -64,9 +66,8 @@ def test_source_lookup_never_reads_uncontained_record_artifacts(tmp_path, monkey
 def test_concurrent_identical_commands_execute_one_job(command, tmp_path):
     argv, _, policy, _, tools, calls = command
     install_assets(policy, tmp_path, profile="cpu")
-    args = cli._parse_args(argv)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: cli.run_everyday(args), range(2)))
+        results = list(pool.map(lambda _: cli.main(argv), range(2)))
     assert results == [0, 0] and len(calls["worker"]) == 1
 
 
@@ -74,13 +75,12 @@ def test_unattempted_submission_resumes_safely_from_output_index(command, tmp_pa
     argv, _, policy, store, tools, calls = command
     install_assets(policy, tmp_path, profile="cpu")
     from ai_transcribe.inputs import inspect_source
-    from ai_transcribe.provider import submit
-    args = cli._parse_args(argv)
-    source, info, metadata = inspect_source(args.source, args.info_json, tools)
-    directory = output_directory(args.output_dir, metadata)
+    from ai_transcribe.surface import admit, submit
+    source, info, metadata = inspect_source(argv[0], None, tools)
+    directory = output_directory(Path(argv[2]), metadata)
     bundle = directory / "runs" / "run-example" / "evidence"
-    request = everyday._request(args, source, info, bundle)
-    submitted = submit(request, store=store)
+    request = admit(resolve(setup="cli", call={"source.location": source, "source.info_json": info, "output.dir": argv[2]}))
+    submitted = submit(request, bundle_dir=bundle, store=store)
     entry = {"job_id":str(submitted.job_id), "bundle":"runs/run-example/evidence",
              "request_sha256":everyday._signature(request)}
     bundle.parent.mkdir(parents=True)
@@ -95,9 +95,8 @@ def test_local_worker_that_exits_without_output_reports_its_typed_problem(contex
     # Rejects a render that derives suppliers from the failed pass's missing route and ends in a traceback.
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(
-        args, store=store, policy=policy, runner=FakeTools(duration=1), worker=lambda *args, **options: 1))
-    assert cli.main([request.source, "--output-dir", str(tmp_path / "output"), "--backend", "local"]) == 4
+    run_with(monkeypatch, store=store, policy=policy, runner=FakeTools(duration=1), worker=lambda *args, **options: 1)
+    assert cli.main([request["source.location"], "--output-dir", str(tmp_path / "output"), "--backend", "local"]) == 4
     assert "ai-transcribe: worker-start-failed: Local worker produced no start evidence" in capsys.readouterr().err
 
 
@@ -109,8 +108,8 @@ def test_use_case_runs_its_designated_cloud_model_instead_of_the_local_route(com
     path, _ = transcript(capsys)
     assert calls["http"] and not calls["worker"]
     entry, bundle = current(path.parent)
-    request = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request
-    assert request["use_case"] == "technical" and request["preset"] is None
+    request = store.job_status(OpaqueId.parse(entry["job_id"])).submission.request["request"]
+    assert request["routing"]["for"] == "technical" and request["routing"]["preset"] == "cheap"
     plan = next(r for r in records(bundle) if r.kind == "route-plan").data
     assert [route["route"]["id"] for route in plan["routes"]] == ["openrouter:microsoft/mai-transcribe-2"]
 
@@ -130,11 +129,9 @@ def test_everyday_reports_retries_fallback_exact_cost_and_reuse(context, tmp_pat
         if model == models[0]:
             return HTTPResponse(429, b'{"error":{"message":"unavailable"}}', headers={"Retry-After": "2"})
         return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.000123456789}}')
-    def execute(args):
-        return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
-    monkeypatch.setattr(cli, "run_everyday", execute)
-    argv = [request.source, "--output-dir", str(tmp_path / "output"), "--prefer", "cloud", "--no-fallback",
-            "--cloud-retry-rate-limit-max-attempts", "3", "--cloud-pacing-max-interval-seconds", "0"]
+    run_with(monkeypatch, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    argv = [request["source.location"], "--output-dir", str(tmp_path / "output"), "--prefer", "cloud", "--no-fallback",
+            "--set", "cloud.retry_rate_limit_max_attempts=3", "--set", "cloud.pacing_max_interval_seconds=0"]
     assert cli.main(argv) == 0
     path, stderr = transcript(capsys)
     assert calls == [models[0]] * 3 + [models[1]]
@@ -171,10 +168,8 @@ def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_p
     def interrupt(_):
         raise KeyboardInterrupt
     monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
-    def execute(args):
-        return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
-    monkeypatch.setattr(cli, "run_everyday", execute)
-    assert cli.main([request.source, "--output-dir", str(tmp_path / "output"), "--model", "openrouter:microsoft/mai-transcribe-2"]) != 0
+    run_with(monkeypatch, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert cli.main([request["source.location"], "--output-dir", str(tmp_path / "output"), "--model", "openrouter:microsoft/mai-transcribe-2"]) != 0
     output, stderr = transcript(capsys)
     entry, bundle = current(output.parent)
     assert len(calls) == 1 and store.job_status(OpaqueId.parse(entry["job_id"])).status.processing is Processing.CANCELLED
@@ -264,8 +259,7 @@ def test_cloud_fallback_uses_mock_http_and_reports_job_cost(command, capsys, mon
         assert json.loads(request.content)["model"] == "microsoft/mai-transcribe-2"
         return httpx.Response(200, stream=httpx.ByteStream(b'{"text":"HTTP example","usage":{"cost":0.003}}'))
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
-    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, store=store, policy=policy, runner=tools,
-                                                                    worker=fake_worker))
+    run_with(monkeypatch, store=store, policy=policy, runner=tools, worker=fake_worker)
     assert cli.main(argv) == 0
     path, stderr = transcript(capsys)
     _, bundle = current(path.parent)
@@ -277,11 +271,8 @@ def test_cloud_fallback_uses_mock_http_and_reports_job_cost(command, capsys, mon
 
 def test_everyday_reports_unknown_cost_without_presenting_estimate_as_reported(context, tmp_path, monkeypatch, capsys):
     request, policy, store = context
-    def execute(args):
-        return everyday.run(args, store=store, policy=policy, runner=FakeTools(duration=1),
-                            http_transport=lambda _: HTTPResponse(200, b'{"text":"Example"}'))
-    monkeypatch.setattr(cli, "run_everyday", execute)
-    assert cli.main([request.source, "--output-dir", str(tmp_path / "output"), "--model", "openai:gpt-transcribe"]) == 0
+    run_with(monkeypatch, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=lambda _: HTTPResponse(200, b'{"text":"Example"}'))
+    assert cli.main([request["source.location"], "--output-dir", str(tmp_path / "output"), "--model", "openai:gpt-transcribe"]) == 0
     path, stderr = transcript(capsys)
     assert "reported cost unavailable" in stderr
     report = json.loads(read_bytes(path.parent / "usage.json"))["route_report"]

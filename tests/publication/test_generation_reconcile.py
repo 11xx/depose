@@ -6,6 +6,7 @@ from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import Processing
 from ai_transcribe.everyday import _route_report
 from support.cloud import TransportTools
+from support.everyday import run_with
 from support.cloud_generation import Transport, execute
 from support.generation_reconcile import records
 
@@ -13,14 +14,11 @@ pytestmark = pytest.mark.usefixtures("isolated_lookup_clock")
 
 
 def test_cli_reconcile_hint_is_last_even_when_the_job_reports_errors(context, tmp_path, monkeypatch, capsys):
-    from ai_transcribe import everyday
     request, policy, store = context
-    def run(args):
-        return everyday.run(args, store=store, policy=policy, runner=TransportTools(duration=1),
-            http_transport=Transport([HTTPResponse(404, b'{"error":{}}', headers={"x-generation-id": "gen-unresolved"})],
-                                     lookup=lambda _: HTTPResponse(401, b'{"error":{}}')))
-    monkeypatch.setattr(cli, "run_everyday", run)
-    assert cli.main([request.source, "--model", "openrouter:microsoft/mai-transcribe-2",
+    run_with(monkeypatch, store=store, policy=policy, runner=TransportTools(duration=1),
+             http_transport=Transport([HTTPResponse(404, b'{"error":{}}', headers={"x-generation-id": "gen-unresolved"})],
+                                      lookup=lambda _: HTTPResponse(401, b'{"error":{}}')))
+    assert cli.main([request["source.location"], "--model", "openrouter:microsoft/mai-transcribe-2",
                      "--output-dir", str(tmp_path / "exports")]) == 4
     stderr = capsys.readouterr().err
     assert "ai-transcribe:" in stderr

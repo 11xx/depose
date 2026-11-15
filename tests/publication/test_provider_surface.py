@@ -5,14 +5,14 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import replace
 from pathlib import Path
 import pytest
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import ErrorCode, EvidenceManifest, Processing, ProviderFailure
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import job_result, provide, submit
-from ai_transcribe.surface import ProvideRequest
+from ai_transcribe.setups import resolve
+from ai_transcribe.surface import admit
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import records, summary, fake_worker, subprocess_assets, load_failure_worker
@@ -29,10 +29,10 @@ from ai_transcribe.domain import ResultKind
 def test_summary_platform_token_preserves_raw_extractor_key(context, metadata, platform, extractor_key):
     request, policy, store = context
     info_bytes = json.dumps({"id": "example-video", **metadata}).encode() + b"\n"
-    Path(request.info_json).write_bytes(info_bytes)
+    Path(request["source.info_json"]).write_bytes(info_bytes)
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1))
     assert result.status.processing is Processing.UNAVAILABLE
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     data = summary(directory)
     assert data["source"]["platform"] == platform
     assert data["source"]["extractor_key"] == extractor_key
@@ -44,7 +44,7 @@ def test_summary_platform_token_preserves_raw_extractor_key(context, metadata, p
 def test_undeclared_language_reaches_local_and_is_retained(context, tmp_path):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    request = replace(request, languages=("es",))
+    request = request.with_values({"hints.languages": ("es",)})
 
     def worker(request_path, *args, **kwargs):
         assert json.loads(read_bytes(request_path))["language"] == "es"
@@ -52,7 +52,7 @@ def test_undeclared_language_reaches_local_and_is_retained(context, tmp_path):
 
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED
-    route_plan = next(row for row in records(Path(request.bundle_dir)) if row.kind == "route-plan")
+    route_plan = next(row for row in records(Path(request["output.bundle_dir"])) if row.kind == "route-plan")
     checks = route_plan.data["routes"][0]["route"]["checks"]
     assert {"dimension": "language", "passed": True, "reason": "undeclared-language"} in checks
     assert all(a.route == "provider-pipeline" for a in store.job_status(result.job_id).attempts)
@@ -65,7 +65,7 @@ def test_remuxed_bitrate_uses_audio_only_probe_with_direct_reference(context):
             result = super().__call__(argv)
             if argv[0] == "ffprobe" and argv[1] != "-version":
                 probe = json.loads(result.stdout)
-                source = argv[-1] == request.source
+                source = argv[-1] == request["source.location"]
                 if source:
                     probe["streams"].append({"index": 1, "codec_type": "video", "codec_name": "vp9"})
                 probe["format"]["bit_rate"] = "900000" if source else "120000"
@@ -73,7 +73,7 @@ def test_remuxed_bitrate_uses_audio_only_probe_with_direct_reference(context):
             return result
     result = provide(request, store=store, policy=policy, runner=Tools(duration=1))
     assert result.status.processing is Processing.UNAVAILABLE
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     data = summary(directory)
     assert data["retained_audio"]["derivation"] == "remux"
     assert data["retained_audio"]["bitrate_kbps"] == 120
@@ -104,7 +104,7 @@ def test_native_opus_bitrate_uses_retained_probe_observations(context, stream_ra
 
     result = provide(request, store=store, policy=policy, runner=Tools(duration=1))
     assert result.status.processing is Processing.UNAVAILABLE
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     data = summary(directory)
     assert data["retained_audio"]["bitrate_kbps"] == data["acquisition"]["media"]["bitrate_kbps"] == expected
     manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
@@ -193,8 +193,8 @@ def test_local_worker_receives_merged_tail_in_shared_plan(context, tmp_path):
     assert result.status.processing is Processing.SUCCEEDED
     assert cores == [(0, 60), (60, 120.0135)]
     assert result.counts["utterances"] == 2 and result.counts["coverage"] == 0
-    assert summary(Path(request.bundle_dir))["coverage"]["counts"]["classification-unknown"] == 0
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert summary(Path(request["output.bundle_dir"]))["coverage"]["counts"]["classification-unknown"] == 0
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("message,error_type", [
@@ -210,7 +210,7 @@ def test_local_worker_receives_merged_tail_in_shared_plan(context, tmp_path):
 def test_load_resource_failure_preserves_cause_and_requested_settings(context, tmp_path, message, error_type):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cuda")
-    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda")
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda"})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
                      worker=load_failure_worker(message, error_type=error_type))
     assert result.status.processing is Processing.UNAVAILABLE
@@ -221,12 +221,12 @@ def test_load_resource_failure_preserves_cause_and_requested_settings(context, t
                for r in problem.recovery)
     assert "local status" not in {r.operation for r in problem.recovery}
     changes = [r.arguments["request_changes"] for r in problem.recovery if r.operation == "submit"]
-    assert any(c.get("compute_type") == "int8_float16" for c in changes)
-    assert not any(c.get("profile") == "cpu" for c in changes)
-    assert any(c.get("preset") == "balanced" and c["max_cost_usd"] == .2 for c in changes)
+    assert any(c.get("routing.compute_type") == "int8_float16" for c in changes)
+    assert not any(c.get("routing.profile") == "cpu" for c in changes)
+    assert any(c.get("routing.preset") == "balanced" and c["cloud.max_cost_usd"] == .2 for c in changes)
     action = "free system memory" if error_type == "MemoryError" else "free GPU memory"
     assert any(r.operation == "manual" and r.arguments["action"] == action for r in problem.recovery)
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     inference = next(r for r in records(directory) if r.kind == "inference")
     for asset in ("runtime_verification", "model_verification"):
         observation = inference.data[asset]
@@ -234,9 +234,7 @@ def test_load_resource_failure_preserves_cause_and_requested_settings(context, t
         assert observation["hash_method"] == "sha256"
         assert observation["hashed_at"] <= observation["observed_at"]
     assert inference.data["load_error"]["message"] == message
-    assert {key: value for key, value in inference.options.items() if key != "routing_policy"} == {
-        "requested_device": "cuda", "requested_compute_type": "float16"}
-    assert inference.options["routing_policy"]["fallback"] == {"value": False, "source": "request"}
+    assert inference.options == {"requested_device": "cuda", "requested_compute_type": "float16"}
     assert inference.data["problem"] == problem.to_dict()
     assert summary(directory)["inference"]["device"] is None
     assert summary(directory)["inference"]["compute_type"] is None
@@ -250,7 +248,7 @@ def test_load_resource_failure_preserves_cause_and_requested_settings(context, t
 def test_load_failures_keep_asset_codes_and_other_causes(context, tmp_path, code, message):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cuda")
-    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda")
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda"})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
                      worker=load_failure_worker(message, error_code=code))
     assert result.status.processing is Processing.UNAVAILABLE
@@ -259,82 +257,63 @@ def test_load_failures_keep_asset_codes_and_other_causes(context, tmp_path, code
     assert problem.message == message
 
 
-@pytest.mark.parametrize("changes", [{"profile":"cuda"},
-    {"engine":"faster-whisper", "model":"large-v3", "profile":"cpu", "compute_type":"float16"},
-    {"engine":"faster-whisper", "model":"large-v3", "compute_type":"int8_float16"},
-    {"engine":"openrouter", "model":"microsoft/mai-transcribe-2", "profile":"cuda"}])
+@pytest.mark.parametrize("changes", [{"routing.profile": "cuda"},
+    {"routing.model": "faster-whisper:large-v3", "routing.profile": "cpu", "routing.compute_type": "float16"},
+    {"routing.model": "faster-whisper:large-v3", "routing.compute_type": "int8_float16"},
+    {"routing.model": "openrouter:microsoft/mai-transcribe-2", "routing.profile": "cuda"}])
 def test_invalid_profile_compute_selections_are_typed(context, changes):
     request, _, store = context
     with pytest.raises(ProviderFailure) as error:
-        submit({**request.to_dict(), **changes}, store=store)
+        submit(request.with_values(changes), store=store)
     assert error.value.problem.code is ErrorCode.INVALID_REQUEST
 
 
-def test_provider_cli_accepts_local_resource_recovery_options(monkeypatch, capsys):
-    from ai_transcribe import provider_cli
-    from ai_transcribe.domain import ProviderEnvelope, Status
-    calls = []
-    def fake_provide(request, **options):
-        calls.append(request)
-        return ProviderEnvelope("provide", status=Status(Processing.SUCCEEDED))
-    monkeypatch.setattr(provider_cli, "provide", fake_provide)
-    assert provider_cli.main(["provide", "example.wav", "--bundle-dir", "example-bundle", "--engine", "faster-whisper",
-                              "--model", "large-v3", "--profile", "cuda", "--compute-type", "int8_float16", "--json"]) == 0
-    assert calls[0].profile == "cuda" and calls[0].compute_type == "int8_float16"
-    assert json.loads(capsys.readouterr().out)["operation"] == "provide"
+def test_provide_accepts_local_resource_recovery_options():
+    from ai_transcribe.provider_cli import provide_request
+    request = provide_request(["example.wav", "--bundle-dir", "example-bundle", "--engine", "faster-whisper",
+                               "--model", "large-v3", "--profile", "cuda", "--compute-type", "int8_float16", "--json"])
+    assert (request["routing.model"], request["routing.profile"], request["routing.compute_type"]) == (
+        "faster-whisper:large-v3", "cuda", "int8_float16")
 
 
 @pytest.mark.parametrize('value,canonical', [('evidence', 'evidence'), ('medical', 'medical'), ('tech', 'technical')])
-def test_use_case_cli_entry_points_share_choices_and_canonical_values(monkeypatch, capsys, value, canonical):
-    from ai_transcribe import cli, provider_cli
-    from ai_transcribe.domain import ProviderEnvelope, Status
-
-    assert cli._parse_args(['example.wav', '--for', value]).for_use_case == canonical
-    calls = []
-
-    def fake_provide(request, **options):
-        calls.append(request)
-        return ProviderEnvelope('provide', status=Status(Processing.SUCCEEDED))
-
-    monkeypatch.setattr(provider_cli, 'provide', fake_provide)
-    assert provider_cli.main(['provide', 'example.wav', '--bundle-dir', 'example-bundle',
-                              '--for', value, '--json']) == 0
-    assert calls[0].use_case == canonical
-    capsys.readouterr()
+def test_a_job_keeps_the_canonical_name_of_its_use_case(value, canonical):
+    from ai_transcribe.provider_cli import provide_request
+    request = provide_request(['example.wav', '--bundle-dir', 'example-bundle', '--for', value, '--json'])
+    assert admit(request)["routing.for"] == canonical
 
 
-@pytest.mark.parametrize('options,detail', [
-    ({'engine': 'openai', 'model': 'gpt-transcribe'}, '--model names another model'),
-    ({'engine': 'faster-whisper', 'model': 'large-v3'}, '--model names another model'),
-    ({'backend': 'openai'}, '--backend conflicts'), ({'backend': 'local'}, '--backend conflicts'),
-    ({'timing': 'segment', 'use_case': 'readable'}, 'gpt-transcribe cannot honor --timestamps'),
-    ({'diarization': True, 'use_case': 'readable'}, 'gpt-transcribe cannot honor --diarize'),
-    ({'languages': ['en', 'pt'], 'use_case': 'evidence'}, 'scribe-v2 cannot honor --language'),
-    ({'keywords': ['TERM']}, 'mai-transcribe-2 cannot honor --keyword'),
-    ({'prompt': 'Context'}, 'mai-transcribe-2 cannot honor --prompt'),
+@pytest.mark.parametrize('values,detail', [
+    ({'routing.model': 'openai:gpt-transcribe'}, 'routing.model names another model'),
+    ({'routing.model': 'faster-whisper:large-v3'}, 'routing.model names another model'),
+    ({'routing.backend': 'openai'}, 'routing.backend conflicts'), ({'routing.backend': 'local'}, 'routing.backend conflicts'),
+    ({'features.timestamps': 'segment', 'routing.for': 'readable'}, 'gpt-transcribe cannot honor --timestamps'),
+    ({'features.speakers': 'require', 'routing.for': 'readable'}, 'gpt-transcribe cannot honor --speakers'),
+    ({'hints.languages': ('en', 'pt'), 'routing.for': 'evidence'}, 'scribe-v2 cannot honor --language'),
+    ({'hints.keywords': ('TERM',)}, 'mai-transcribe-2 cannot honor --keyword'),
+    ({'hints.prompt': 'Context'}, 'mai-transcribe-2 cannot honor --prompt'),
 ])
-def test_use_case_refuses_requests_its_designated_model_cannot_serve(options, detail):
+def test_use_case_refuses_requests_its_designated_model_cannot_serve(values, detail):
     # Rejects a `--for` request that names another model, or reaches acquisition with flags its model cannot honor.
-    from ai_transcribe.surface import _request
-
     with pytest.raises(ProviderFailure) as refused:
-        _request({'source': 'example.wav', 'bundle_dir': 'example-bundle', 'use_case': 'tech', **options})
+        admit(resolve(call={'source.location': 'example.wav', 'routing.for': 'tech', **values}))
     assert refused.value.problem.code is ErrorCode.INVALID_REQUEST and detail in refused.value.problem.message
 
 
 def test_use_case_accepts_its_own_model_and_any_preset():
-    for options in ({'engine': 'openrouter', 'model': 'microsoft/mai-transcribe-2'}, {'preset': 'cheap'},
-                    {'diarization': True}):
-        assert ProvideRequest('example.wav', 'example-bundle', use_case='tech', **options).use_case == 'technical'
+    for values in ({'routing.model': 'openrouter:microsoft/mai-transcribe-2'}, {'routing.preset': 'cheap'},
+                   {'features.speakers': 'require'}):
+        admitted = admit(resolve(call={'source.location': 'example.wav', 'routing.for': 'tech', **values}))
+        assert admitted['routing.for'] == 'technical'
 
 
 @pytest.mark.parametrize("offline,allow_cloud", [(True, True), (False, False)])
 def test_resource_failure_respects_cloud_recovery_policy(context, tmp_path, offline, allow_cloud):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cuda")
-    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda",
-                      compute_type="int8_float16", offline=offline)
-    result = provide(request, store=store, policy=replace(policy, allow_cloud=allow_cloud),
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda", "routing.compute_type": "int8_float16", "routing.offline": offline,
+                                   "routing.cloud": allow_cloud})
+    result = provide(request, store=store, policy=policy,
                      runner=FakeTools(duration=60), worker=load_failure_worker("CUDA failed with error out of memory"))
     problem = result.problems[0]
     assert problem.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
@@ -346,7 +325,7 @@ def test_resource_failure_respects_cloud_recovery_policy(context, tmp_path, offl
 def test_cpu_resource_failure_requests_system_memory_recovery(context, tmp_path):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    request = replace(request, engine="faster-whisper", model="large-v3", profile="cpu", offline=True)
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cpu", "routing.offline": True})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
                      worker=load_failure_worker("Unable to allocate array", error_type="MemoryError"))
     problem = result.problems[0]
@@ -359,7 +338,7 @@ def test_cpu_resource_failure_requests_system_memory_recovery(context, tmp_path)
 def test_native_load_error_takes_precedence_over_generic_terminal_message(context, tmp_path):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cuda")
-    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda")
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda"})
     raw_worker = load_failure_worker("CUDA failed with error out of memory")
     def worker(request_path, output_path, **options):
         code = raw_worker(request_path, output_path, **options)
@@ -379,7 +358,7 @@ def test_compression_failure_keeps_valid_job_successful(context, monkeypatch, ca
     from ai_transcribe.domain import Sha256
 
     request, policy, store = context
-    request = replace(request, engine="openai", model="gpt-transcribe")
+    request = request.with_values({"routing.model": "openai:gpt-transcribe"})
     def interrupted(parent, root, manifest):
         if failure == "after-member":
             folder = os.open("records", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root)
@@ -399,17 +378,17 @@ def test_compression_failure_keeps_valid_job_successful(context, monkeypatch, ca
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=2),
                      http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    assert not result.problems and verify_bundle(Path(request.bundle_dir)) == ()
+    assert not result.problems and verify_bundle(Path(request["output.bundle_dir"])) == ()
     assert not store.job_status(result.job_id).problems
     assert job_result(result.job_id, store=store).status.processing is Processing.SUCCEEDED
     assert "Bundle compression deferred" in caplog.text
-    report = Path(request.bundle_dir).with_name("bundle.compression.json")
+    report = Path(request["output.bundle_dir"]).with_name("bundle.compression.json")
     if failure == "diagnostic":
         assert not report.exists() and "diagnostic could not be stored" in caplog.text
     else:
         record = json.loads(report.read_bytes())
         assert record["event"] == "compression-deferred"
-        assert record["manifest_sha256"] == str(Sha256.of(read_bytes(Path(request.bundle_dir) / "manifest.json")))
+        assert record["manifest_sha256"] == str(Sha256.of(read_bytes(Path(request["output.bundle_dir"]) / "manifest.json")))
 
 
 def copied_digests(value):
@@ -428,9 +407,9 @@ def copied_digests(value):
 def test_summary_digests_and_identities_have_direct_evidence(context, tmp_path, codec):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    result = provide(replace(request, retain_source=True), store=store, policy=policy, runner=FakeTools(codec=codec, duration=1), worker=fake_worker)
+    result = provide(request.with_values({"custody.retain_source": True}), store=store, policy=policy, runner=FakeTools(codec=codec, duration=1), worker=fake_worker)
     assert result.status.processing is Processing.SUCCEEDED
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     data = summary(directory)
     manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     inventory = {a.path: a for a in (*manifest.files, *manifest.records, *manifest.projections)}
@@ -477,8 +456,8 @@ def test_empty_poor_partial_and_cancelled_results_never_fallback(context, tmp_pa
     assert len(calls) == 1 and not result.data["fallbacks"]
     assert result.status.processing is {"complete": Processing.SUCCEEDED, "partial": Processing.FAILED,
                                         "interrupted": Processing.CANCELLED}[worker_status]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
-    data = summary(Path(request.bundle_dir))
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
+    data = summary(Path(request["output.bundle_dir"]))
     if worker_status != "complete":
         assert result.status.result_kind is ResultKind.PARTIAL
         assert data["coverage"]["counts"]["failed"] == 1

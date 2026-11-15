@@ -1,3 +1,4 @@
+from ai_transcribe.cloud_turns import default_options
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud import HTTPResponse
 import support
@@ -26,3 +27,7 @@ FIXTURES = support.FIXTURES / "cloud"
 
 def response(name="alternating-speakers"):
     return json.loads(read_bytes(FIXTURES / f"{name}.json"))
+
+
+# The options of a request that sets none of them.
+DEFAULTS = default_options()

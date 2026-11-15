@@ -288,6 +288,8 @@ class ErrorCode(str, Enum):
     ALIGNMENT_UNAVAILABLE = "alignment-unavailable"
     GENERATION_TRUNCATED = "generation-truncated"
     INVALID_REQUEST = "invalid-request"
+    UNKNOWN_KEY = "unknown-key"
+    JOB_OUTDATED = "job-outdated"
     AUTHORITY_MISSING = "authority-missing"
     DISPATCH_INDETERMINATE = "dispatch-indeterminate"
     PUBLICATION_CONFLICT = "publication-conflict"
@@ -343,6 +345,8 @@ class Problem(Wire):
             ErrorCode.ALIGNMENT_UNAVAILABLE: ("enrich", "models verify", "local status"),
             ErrorCode.GENERATION_TRUNCATED: ("submit",),
             ErrorCode.INVALID_REQUEST: ("submit",),
+            ErrorCode.UNKNOWN_KEY: ("setup show",),
+            ErrorCode.JOB_OUTDATED: ("submit",),
             ErrorCode.AUTHORITY_MISSING: ("authority open",),
             ErrorCode.DISPATCH_INDETERMINATE: ("job status",),
             ErrorCode.PUBLICATION_CONFLICT: ("bundle verify",),

@@ -14,10 +14,13 @@ import support
 FIXTURES = support.FIXTURES / "cloud"
 from ai_transcribe import cli
 from ai_transcribe.domain import ErrorCode, ProviderFailure
-from ai_transcribe.feature_requests import arguments
-from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
-from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
-from ai_transcribe.surface import ProvideRequest, _request
+from ai_transcribe.commands import parse, request_parser
+from ai_transcribe.feature_requests import requested
+from ai_transcribe.provider import ProviderBounds, provider_list
+from ai_transcribe.request import flag_values
+from ai_transcribe.resolution import RoutePlan, resolve_plan
+from ai_transcribe.setups import resolve
+from ai_transcribe.surface import admit
 from support.provider_list import install_assets
 from support.feature_requests import routes
 
@@ -27,11 +30,11 @@ from support.feature_requests import routes
 def test_requested_speakers_are_exposed_and_their_absence_keeps_the_text(context, fixture, labelled, mode):
     # Rejects requested speakers left hidden on a capable route, or a missing label failing the transcript.
     request, policy, store = context
-    request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, features={"speakers": mode})
+    request = request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "features.speakers": mode})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
                      http_transport=ConfirmedMai(read_bytes(FIXTURES / f"{fixture}.json")))
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     data = summary(directory)
     rows = [json.loads(line) for line in read_bytes(directory / data["projection"]["file"]).splitlines()]
     utterances = [r for r in rows if r["kind"] == "utterance"]
@@ -42,55 +45,44 @@ def test_requested_speakers_are_exposed_and_their_absence_keeps_the_text(context
     assert layers["speakers"]["requested"] == mode and result.status.result_kind.value == "nonempty"
 
 
-BASE = ("example.wav", "example-bundle")
+def flags(argv):
+    """The request a command line's flags resolve to."""
+    return resolve(call=flag_values(parse(request_parser("example", "example"), ["example.wav", *argv])))
 
 
-def test_diarize_and_speakers_store_the_same_request():
-    # Rejects a `--speakers` request stored apart from `--diarize`, which would plan or reuse differently.
-    legacy = ProvideRequest(*BASE, diarization=True)
-    for features in ({"speakers": "require"}, {"speakers": {"mode": "require"}}, {"speakers": {}}):
-        assert ProvideRequest(*BASE, features=features).to_bytes() == legacy.to_bytes()
-    flags = cli._parse_args(["example.wav", "--speakers"])
-    assert ProvideRequest(*BASE, diarization=flags.diarize, **arguments(flags)).to_bytes() == legacy.to_bytes()
-    assert ProviderQuery(60, features={"speakers": "require"}) == ProviderQuery(60, diarization=True)
-    bounded = ProvideRequest(*BASE, features={"speakers": {"max_speakers": 2}})
-    assert bounded.diarization and bounded.features == {"speakers": {"max_speakers": 2}}
-    assert ProvideRequest.from_bytes(bounded.to_bytes()).to_bytes() == bounded.to_bytes()
-
-
-@pytest.mark.parametrize("argv,expected", [
-    (["--speakers", "prefer"], {"speakers": {"mode": "prefer"}}),
-    (["--sound-events", "--word-confidence", "optional"],
-     {"sound_events": {"mode": "require"}, "word_confidence": {"mode": "optional"}}),
-    (["--seed", "42@optional", "--text-policy", "verbatim"],
-     {"seed": {"mode": "optional", "value": 42}, "text_policy": {"mode": "require", "value": "verbatim"}}),
-    (["--diarize", "--max-speakers", "2"], {"speakers": {"max_speakers": 2}}),
-    (["--feature", "speakers@optional", "--feature", "seed=7"],
-     {"seed": {"mode": "require", "value": 7}, "speakers": {"mode": "optional"}}),
+@pytest.mark.parametrize("argv,expected,diarization", [
+    (["--speakers"], None, True),
+    (["--speakers", "--max-speakers", "2"], {"speakers": {"max_speakers": 2}}, True),
+    (["--speakers", "prefer"], {"speakers": {"mode": "prefer"}}, False),
+    (["--sound-events", "require", "--word-confidence", "optional"],
+     {"sound_events": {"mode": "require"}, "word_confidence": {"mode": "optional"}}, False),
+    (["--seed", "42", "--set", "features.seed_mode=optional", "--text-policy", "verbatim"],
+     {"seed": {"mode": "optional", "value": 42}, "text_policy": {"mode": "require", "value": "verbatim"}}, False),
 ])
-def test_feature_flags_expand_into_the_canonical_request(argv, expected):
-    flags = cli._parse_args(["example.wav", *argv])
-    request = ProvideRequest(*BASE, diarization=flags.diarize, **arguments(flags))
-    assert request.features == expected and list(request.features) == sorted(request.features)
+def test_feature_flags_expand_into_the_canonical_request(argv, expected, diarization):
+    arguments = parse(request_parser("example", "example"), ["example.wav", *argv])
+    from ai_transcribe.request import assignments
+    request = resolve(call={**flag_values(arguments), **assignments(arguments.set)})
+    features, required_speakers = requested(request)
+    assert (features, required_speakers) == (expected, diarization)
+    assert features is None or list(features) == sorted(features)
 
 
 @pytest.mark.parametrize("argv", [
-    ["--max-speakers", "2"], ["--diarize", "--speakers", "optional"], ["--seed", "1", "--feature", "seed=2"],
-    ["--text-policy", "clean", "--sound-events", "optional"], ["--text-policy", "loud"], ["--seed", "-1"],
-    ["--feature", "seed"], ["--feature", "events"], ["--feature", "speakers.max_speakers=0@prefer"],
+    ["--max-speakers", "2"], ["--text-policy", "clean", "--sound-events", "optional"], ["--text-policy", "loud"],
+    ["--seed", "-1"], ["--speakers", "--max-speakers", "0"],
 ])
 def test_malformed_or_conflicting_feature_requests_are_invalid(argv):
-    flags = cli._parse_args(["example.wav", *argv])
-    with pytest.raises(ValueError):
-        ProvideRequest(*BASE, diarization=flags.diarize, **arguments(flags))
+    with pytest.raises(ProviderFailure) as refused:
+        flags(argv)
+    assert refused.value.problem.code is ErrorCode.INVALID_REQUEST
 
 
 def test_optional_keeps_route_order_and_changes_the_scope_digest(policy, tmp_path):
     # Rejects an optional feature that reorders or filters routes, or that leaves no trace in the plan scope.
     install_assets(policy, tmp_path)
-    plain = RoutePlan.from_dict(resolve_plan(PlanRequest(ProviderQuery(60), preset="cheap"), policy).data)
-    optional = RoutePlan.from_dict(resolve_plan(PlanRequest(ProviderQuery(60, features={"speakers": "optional"}),
-                                                            preset="cheap"), policy).data)
+    plain = RoutePlan.from_dict(resolve_plan(policy.with_values({"routing.preset": "cheap"}), 60).data)
+    optional = RoutePlan.from_dict(resolve_plan(policy.with_values({"features.speakers": "optional", "routing.preset": "cheap"}), 60).data)
     assert [e.route.id for e in optional.routes] == [e.route.id for e in plain.routes]
     assert [e.route.id for e in plain.routes][1] != "openrouter:microsoft/mai-transcribe-2"
     assert optional.scope_sha256 != plain.scope_sha256
@@ -100,20 +92,18 @@ def test_optional_keeps_route_order_and_changes_the_scope_digest(policy, tmp_pat
     assert all(e.route.unsupported_features is None for e in optional.routes)
 
 
-@pytest.mark.parametrize("options,flag", [
-    ({"engine": "openrouter", "model": "elevenlabs/scribe-v2-medical", "features": {"text_policy": {"value": "clean"}}},
-     "--text-policy"),
-    ({"also": ["openrouter:elevenlabs/scribe-v2"], "features": {"sound_events": "require"}}, "--sound-events"),
-    ({"use_case": "evidence", "features": {"seed": {"value": 7}}}, "--seed"),
-    ({"engine": "openrouter", "model": OPENROUTER_MAI_2.model, "features": {"word_confidence": "require"}},
-     "--word-confidence"),
-    ({"engine": "openrouter", "model": OPENROUTER_MAI_2.model, "diarization": True,
-      "features": {"speakers": {"max_speakers": 2}}}, "--max-speakers"),
+@pytest.mark.parametrize("values,flag", [
+    ({"routing.model": "openrouter:elevenlabs/scribe-v2-medical", "features.text_policy": "clean"}, "--text-policy"),
+    ({"routing.also": ("openrouter:elevenlabs/scribe-v2",), "features.sound_events": "require"}, "--sound-events"),
+    ({"routing.for": "evidence", "features.seed": 7}, "--seed"),
+    ({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "features.word_confidence": "require"}, "--word-confidence"),
+    ({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "features.speakers": "require", "features.max_speakers": 2},
+     "--max-speakers"),
 ])
-def test_explicit_routes_refuse_required_features_they_cannot_honor(options, flag):
+def test_explicit_routes_refuse_required_features_they_cannot_honor(values, flag):
     # Rejects an explicit, extra or designated route that would run without a required feature.
     with pytest.raises(ProviderFailure) as refused:
-        _request({"source": BASE[0], "bundle_dir": BASE[1], **options})
+        admit(resolve(call={"source.location": "example.wav", **values}))
     assert refused.value.problem.code is ErrorCode.INVALID_REQUEST and f"cannot honor {flag}" in refused.value.problem.message
 
 
@@ -129,22 +119,18 @@ def test_word_confidence_selects_scribe_or_local_faster_whisper(policy, tmp_path
     # Rejects a word-confidence request that refuses every route, or that plans a route without native confidence.
     install_assets(policy, tmp_path)
     policy = replace(policy, as_of="2026-10-12")
-    planned = routes(resolve_plan(PlanRequest(ProviderQuery(60, features={"word_confidence": "require"}),
-                                              prefer=prefer), policy))
+    planned = routes(resolve_plan(policy.with_values({"features.word_confidence": "require", "routing.prefer": prefer}), 60))
     assert planned[0].startswith("local:faster-whisper:" if prefer == "local" else "openrouter:elevenlabs/scribe-v2")
     assert all(route.startswith(("local:faster-whisper:", "openrouter:elevenlabs/scribe-v2")) for route in planned)
     assert any(route.startswith("openrouter:") for route in planned) and any(r.startswith("local:") for r in planned)
-    explicit = _request({"source": BASE[0], "bundle_dir": BASE[1], "engine": "faster-whisper", "model": "large-v3",
-                         "features": {"word_confidence": "require"}})
-    assert explicit.features == {"word_confidence": {"mode": "require"}}
+    assert admit(resolve(call={"source.location": "example.wav", "routing.model": "faster-whisper:large-v3",
+                               "features.word_confidence": "require"}))
 
 
-def test_requests_without_features_keep_their_encodings(policy, tmp_path):
+def test_a_request_without_features_leaves_none_in_a_listing_or_a_plan(policy, tmp_path):
     install_assets(policy, tmp_path)
-    assert "features" not in ProvideRequest(*BASE).to_dict()
-    assert "features" not in ProviderQuery(600).to_dict()
-    listed = provider_list(ProviderQuery(600), policy, bounds=ProviderBounds(100))
+    listed = provider_list(policy, 600, bounds=ProviderBounds(100))
     assert all("unsupported_features" not in row and all(check["dimension"] != "features" for check in row["checks"])
                for row in listed.data["routes"])
-    plan = resolve_plan(PlanRequest(ProviderQuery(600)), policy).data
-    assert "features" not in plan["request"]["query"] and all("features" not in e for e in plan["routes"])
+    plan = resolve_plan(policy, 600).data
+    assert all("features" not in e for e in plan["routes"])

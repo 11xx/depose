@@ -3,7 +3,6 @@ import copy
 import json
 import shutil
 import subprocess
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -81,9 +80,12 @@ class HoldCLI:
         return subprocess.CompletedProcess(argv, status, body, b"")
 
 
-def transcribe(context, *, cli=None, tools=None, **options):
+def transcribe(context, *, cli=None, tools=None, custody=None, retain_source=False, hold_only=False, values=None):
     request, policy, store = context
-    return provide(replace(request, engine="openai", model="gpt-transcribe", **options), store=store, policy=policy,
+    request = request.with_values({"routing.model": "openai:gpt-transcribe", "custody.retain_source": retain_source,
+                                   "custody.hold_only": hold_only,
+                                   **{f"custody.{name}": value for name, value in (custody or {}).items()}, **(values or {})})
+    return provide(request, store=store, policy=policy,
                    runner=tools or FakeTools(duration=1), custodian_runner=cli,
                    http_transport=lambda request: HTTPResponse(200, b'{"text":"Example"}'))
 

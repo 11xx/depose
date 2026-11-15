@@ -6,10 +6,11 @@ import pytest
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud import HTTPResponse, HTTPTransport
 from ai_transcribe.cloud_generation import export_request, GenerationLookup
-from ai_transcribe.domain import Processing, IdKind, OpaqueId
+from ai_transcribe.domain import Processing, ProviderFailure, IdKind, OpaqueId
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.everyday import _cost, _route_report, render
 from ai_transcribe.provider import provide, run
+from ai_transcribe.surface import admit
 from support.cloud import TransportTools
 from support.cloud_timing import response
 from support.provider_surface import records, summary
@@ -100,9 +101,9 @@ def test_live_mai_fixture_replayed_without_diarization_is_not_qualified_timing(c
 
     retained = response('mai-qualification-2026-10-06')
     request, _, _ = context
-    with pytest.raises(ValueError, match='mai-transcribe-2 cannot honor --timestamps'):
-        replace(request, engine='openrouter', model=OPENROUTER_MAI_2.model, timing='segment',
-                languages=('en',), cloud_text={'mai_diarization': False})
+    with pytest.raises(ProviderFailure, match='mai-transcribe-2 cannot honor --timestamps'):
+        admit(request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}", "features.timestamps": 'segment',
+                                   "hints.languages": ('en',), "cloud.mai_diarization": False}))
     identity = {'model': retained['generation']['model'], 'provider': retained['generation']['provider_name']}
     plan, _ = fixture()
     chunk = replace(plan.chunks[0], input_end=retained['audio_seconds'], core_end=retained['audio_seconds'])
@@ -119,7 +120,7 @@ def test_all_pass_dispatches_precede_lookup_and_duplicate_ids_keep_reservations(
     transport = Transport([
         HTTPResponse(200, b'{"text":"Example"}', headers={"x-generation-id": "gen-shared"}),
         HTTPResponse(200, b'{"text":"Other"}', headers={"x-generation-id": "gen-shared"})])
-    result, directory = execute(context, transport, also=("example/cheapest",))
+    result, directory = execute(context, transport, values={"routing.also": ("example/cheapest",)})
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert [event[0] for event in transport.events] == ["transcription", "transcription", "lookup"]
     report = _route_report(records(directory))
@@ -141,9 +142,9 @@ def test_invalid_lookup_charge_preserves_reservation(context, charge):
 def test_openai_without_cost_stays_estimated(context):
     request, policy, store = context
     transport = Transport([HTTPResponse(200, b'{"text":"Example"}')])
-    result = provide(replace(request, engine="openai", model="gpt-transcribe"), store=store, policy=policy,
+    result = provide(request.with_values({"routing.model": "openai:gpt-transcribe"}), store=store, policy=policy,
                      runner=TransportTools(duration=1), http_transport=transport)
-    report = _route_report(records(Path(request.bundle_dir)))
+    report = _route_report(records(Path(request["output.bundle_dir"])))
     assert result.status.processing is Processing.SUCCEEDED
     assert report["confirmed_cost_usd"] == 0 and report["actual_cost_usd"] is None
     assert report["reserved_unconfirmed_cost_usd"] > 0
@@ -162,7 +163,7 @@ def test_lookup_rate_limits_retries_caches_and_records_availability(context, mon
             return HTTPResponse(404, b'{"error":{}}') if len(calls) < 3 else metadata(identifier)
     def sleep(seconds):
         clock[0] += seconds
-    with EvidenceWriter(Path(context[0].bundle_dir), job_id=OpaqueId.mint(IdKind.JOB),
+    with EvidenceWriter(Path(context[0]["output.bundle_dir"]), job_id=OpaqueId.mint(IdKind.JOB),
                         producer=Producer("example", "1")) as writer:
         lookup = GenerationLookup(writer, LookupTransport(), sleep=sleep, clock=lambda: clock[0])
         first = lookup.get("gen-example")
@@ -206,10 +207,10 @@ def test_local_cancel_does_not_record_cloud_generation_error(context, monkeypatc
         raise KeyboardInterrupt
     monkeypatch.setattr("ai_transcribe.surface.prepare_audio", interrupt)
     request, policy, store = context
-    result = provide(replace(request, engine="faster-whisper", model="large-v3", offline=True),
+    result = provide(request.with_values({"routing.model": "faster-whisper:large-v3", "routing.offline": True}),
                      store=store, policy=policy, runner=TransportTools(duration=1))
     assert result.status.processing is Processing.CANCELLED
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     assert not any(r.kind == "cloud-generation-error" for r in records(directory))
     assert verify_bundle(directory) == ()
 
@@ -233,7 +234,7 @@ def test_dated_qualification_uses_lookup_identity(context, monkeypatch, served_m
     raw.pop("provider")
     transport = Transport([HTTPResponse(200, json.dumps(raw).encode(), headers={"x-generation-id": "gen-timing"})],
                           lambda identifier: metadata(identifier, model=served_model))
-    result, directory = execute(context, transport, timing="word")
+    result, directory = execute(context, transport, values={"features.timestamps": "word"})
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert result.counts["words"] == words
     data = summary(directory)
@@ -289,13 +290,12 @@ def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatc
         return metadata(identifier, **fields)
     headers = {} if failure in ('no-lookup', 'body-identity-only') else {'x-generation-id': 'gen-example'}
     transport = Transport([HTTPResponse(200, json.dumps(raw).encode(), headers=headers)], lookup)
-    result = provide(replace(request, engine='openrouter', model='microsoft/mai-transcribe-2',
-                             timing='word', languages=('en',)), store=store, policy=policy,
+    result = provide(request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", "features.timestamps": 'word', "hints.languages": ('en',)}), store=store, policy=policy,
                      runner=TransportTools(duration=retained['audio_seconds']), worker=worker,
                      http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == ['qwen3-align'] and result.counts['words'] == 18
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     inference = next(r.data for r in records(directory) if r.kind == 'cloud-generation-inference')
     assert inference['timing_observations'][0]['reason'] == reason
     if failure in ('lookup-without-provider', 'lookup-without-model'):
@@ -331,11 +331,11 @@ def test_qualified_route_aligns_after_unusable_generation_timing(context, tmp_pa
     def checked_worker(*args, **kwargs):
         assert transport.events[-1][0] == "lookup"
         return worker(*args, **kwargs)
-    result = provide(replace(request, engine="openrouter", model=candidate.model, timing="word", languages=("pt",)),
+    result = provide(request.with_values({"routing.model": f"openrouter:{candidate.model}", "features.timestamps": "word", "hints.languages": ("pt",)}),
         store=store, policy=policy, runner=TransportTools(duration=2), worker=checked_worker, http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == ["qwen3-align"] and result.counts["words"] == 2
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     assert summary(directory)["projection"]["timing_origins"] == ["aligned"]
     assert verify_bundle(directory) == ()
 
@@ -381,7 +381,7 @@ def test_interrupted_lookup_labels_every_unreconciled_request(context, tmp_path)
                      headers={"x-generation-id": "gen-first"}),
         HTTPResponse(200, b'{"text":"Other","usage":{"cost":0}}',
                      headers={"x-generation-id": "gen-second"})], interrupt)
-    result, directory = execute(context, transport, also=("example/cheapest",))
+    result, directory = execute(context, transport, values={"routing.also": ("example/cheapest",)})
     assert result.status.processing is Processing.CANCELLED
     retained = records(directory)
     report = _route_report(retained)

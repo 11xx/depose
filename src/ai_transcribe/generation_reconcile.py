@@ -114,17 +114,17 @@ def reconcile_bundle(source, *, bundle_dir=None, transport=None):
 def main(argv):
     from . import keys
     keys.adopt_environment()
-    import signal
-    from .provider_cli import Parser, _interrupt, exit_code
+    from .commands import Parser, interruptible
     from .domain import ErrorCode, Problem, ProviderFailure
+    from .result import envelope_exit_code
     parser = Parser(prog="ai-transcribe reconcile", description="Look up unresolved generations from local evidence without transcription.")
     parser.add_argument("bundle")
     parser.add_argument("--bundle-dir", type=Path, help="Publish a separate reconciliation bundle")
     parser.add_argument("--json", action="store_true")
-    previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
-        args = parser.parse_args(argv)
-        result = reconcile_bundle(args.bundle, bundle_dir=args.bundle_dir)
+        with interruptible():
+            args = parser.parse_args(argv)
+            result = reconcile_bundle(args.bundle, bundle_dir=args.bundle_dir)
     except ProviderFailure as exc:
         result = ProviderEnvelope("reconcile", status=Status(Processing.FAILED), problems=(exc.problem,))
     except (ValueError, TypeError, OSError):
@@ -132,7 +132,5 @@ def main(argv):
             ErrorCode.INVALID_REQUEST, "Reconciliation requires readable local evidence and writable separate storage"),))
     except KeyboardInterrupt:
         result = ProviderEnvelope("reconcile", status=Status(Processing.CANCELLED))
-    finally:
-        signal.signal(signal.SIGTERM, previous)
     print(result.to_bytes().decode(), end="")
-    return exit_code(result)
+    return envelope_exit_code(result)

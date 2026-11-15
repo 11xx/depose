@@ -189,7 +189,7 @@ def plan_chunks(reference: PreparedAudio, segmentation: SegmentedAudio, writer: 
         partitions = partition_samples(start, end, width, minimum)
         for child_index, (left, right) in enumerate(partitions, 1):
             chunks.append(interval(f"{identifier}.{child_index}", region, left, right, identifier))
-    region_options = {key: speech_map.options[key] for key in ("region_policy", "region_policy_sources")
+    region_options = {key: speech_map.options[key] for key in ("region_policy", "region_policy_qualification")
                       if key in speech_map.options}
     if track:
         region_options["vocal_track_reference"] = segmentation.record.to_dict()

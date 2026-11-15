@@ -22,8 +22,8 @@ from ai_transcribe.domain import (EngineLimits, ErrorCode, EvidenceRecord, IdKin
 from ai_transcribe.engines import CloudBudget, EngineContext, EngineResult
 from ai_transcribe.jobs import AttemptOutcome, JobStore
 from ai_transcribe.passes import align, partial_windows, pass_record
-from ai_transcribe.provider import ProviderPolicy, ProviderQuery, RouteObservation
-from ai_transcribe.resolution import PlanRequest, resolve_plan
+from ai_transcribe.provider import ProviderPolicy, RouteObservation
+from ai_transcribe.resolution import resolve_plan
 from ai_transcribe.region_policy import RegionPolicy
 from ai_transcribe.segment import plan_chunks
 from ai_transcribe.stage_tools import record
@@ -31,6 +31,7 @@ from ai_transcribe.stage_tools import record
 from local_corpus import LANGUAGES, number
 from local_route import MeasuredInference, finish_attempt, local_route, stage_identity
 from local_slices import planned_seconds
+from ai_transcribe.setups import resolve
 
 LEDGER_SCHEMA = "ai-transcribe-benchmark-spend/1"
 ATTEMPT_STATES = ("dispatching", "completed", "reconciled")
@@ -275,8 +276,7 @@ def timing_report(row, raw, chunk, *, identity):
 
 
 def resolve_route(variant, seconds, policy, language):
-    envelope = resolve_plan(PlanRequest(ProviderQuery(seconds, languages=(LANGUAGES[language],)),
-                                       route=variant["route"]), policy)
+    envelope = resolve_plan(policy.with_values({"hints.languages": (LANGUAGES[language],)}), seconds, route=variant["route"])
     if not envelope.data or not envelope.data["routes"]:
         raise ValueError(f"cloud route is ineligible: {variant['route']}: "
                          + "; ".join(p.message for p in envelope.problems))
@@ -291,8 +291,7 @@ def reservation_key(clip, variant):
 def reserve_matrix(spend, matrix, prepared, paths):
     from local_regions import selected
 
-    policy = ProviderPolicy(paths=paths, prefer="cloud", fallback=False, max_cost_usd=float(spend.budget),
-                            credentials={"openai": True, "openrouter": True})
+    policy = ProviderPolicy(resolve(call={"routing.prefer": "cloud", "routing.fallback": False, "cloud.max_cost_usd": float(spend.budget)}), paths=paths, credentials={"openai": True, "openrouter": True})
     for clip, writer, reference, base, segmentation, regions, _, _ in prepared:
         for variant in matrix:
             if variant["engine"] not in ("openai", "openrouter"):
@@ -323,8 +322,7 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
     if spend.stopped:
         return skipped_report(clip, variant, directory, preparation, "benchmark budget exhausted")
     directory.mkdir()
-    policy = ProviderPolicy(paths=paths, prefer="cloud", fallback=False, max_cost_usd=float(spend.budget),
-                            credentials={"openai": True, "openrouter": True})
+    policy = ProviderPolicy(resolve(call={"routing.prefer": "cloud", "routing.fallback": False, "cloud.max_cost_usd": float(spend.budget)}), paths=paths, credentials={"openai": True, "openrouter": True})
     seconds = sum(c.input_end - c.input_start for c in plan.plan.chunks)
     route = resolve_route(variant, seconds, policy, clip["language"])
     route_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "benchmark-cloud-route",

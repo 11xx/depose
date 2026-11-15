@@ -125,7 +125,7 @@ def test_cancellation_does_not_confirm_zeros_in_unvisited_requests(context):
     def interrupt(_):
         raise KeyboardInterrupt
     transport.lookup = interrupt
-    result, source = execute(context, transport, also=("example/cheapest",))
+    result, source = execute(context, transport, values={"routing.also": ("example/cheapest",)})
     assert result.status.processing is Processing.CANCELLED
     assert transport.events[-1] == ("lookup", "gen-first")
     outcome = next(r.data for r in records(source) if r.kind == "provider-outcome")
@@ -222,12 +222,10 @@ def test_timed_in_job_phase_scales_with_the_job_unless_disabled(tmp_path):
         assert transport.events == []
 
 
-def test_settings_disable_only_in_job_lookups_and_hint_names_the_bundle(context, tmp_path, capsys):
-    from support.settings import configure
+def test_a_request_disables_only_in_job_lookups_and_the_hint_names_the_bundle(context, tmp_path, capsys):
     from ai_transcribe.everyday import _cost
-    configure('[cloud]\ngeneration_lookup_max_seconds = 0\n')
     in_job = Transport(lookup=lambda _: pytest.fail("disabled in-job lookup dispatched"))
-    result, source = execute(context, in_job)
+    result, source = execute(context, in_job, {"cloud.generation_lookup_max_seconds": 0})
     assert result.status.processing is Processing.SUCCEEDED
     assert in_job.events == [("transcription", "openrouter")]
     lookup = next(r for r in records(source) if r.kind == "cloud-generation-lookup")

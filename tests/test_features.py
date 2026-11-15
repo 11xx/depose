@@ -3,12 +3,12 @@ from dataclasses import replace
 import pytest
 from ai_transcribe import cli, provider
 from ai_transcribe.catalog.features import Documented, FeatureSupport, support_matrix
-from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
+from ai_transcribe.provider import ProviderBounds, provider_list
 from support import catalog as synthetic
 
 
-LEGACY_FIELDS = {'prompt': {'prompt': True}, 'vocabulary': {'keywords': True},
-                 'language': {'languages': ('en',)}, 'speakers': {'diarization': True}}
+LEGACY_FIELDS = {'prompt': {'hints.prompt': 'An example'}, 'vocabulary': {'hints.keywords': ('example',)},
+                 'language': {'hints.languages': ('en',)}, 'speakers': {'features.speakers': 'require'}}
 
 
 def test_capabilities_and_descriptors_agree(policy):
@@ -16,12 +16,12 @@ def test_capabilities_and_descriptors_agree(policy):
     admitted, and timing with the route's native details; it must not call example-timed timing,
     example-speakers speakers or local timing and language unavailable."""
     for feature, fields in LEGACY_FIELDS.items():
-        routes, _, _ = provider._observe(ProviderQuery(60, **fields), policy)
+        routes, _, _ = provider._observe(policy.with_values(fields), 60)
         assert {r.backend for r in routes} == {'local', 'openai', 'openrouter'}
         for route in routes:
             admitted = next(c.passed for c in route.checks if c.dimension == 'input')
             assert route.features[feature]['available'] == admitted, (route.id, feature)
-    routes, _, _ = provider._observe(ProviderQuery(60), policy)
+    routes, _, _ = provider._observe(policy, 60)
     for route in routes:
         native = {d for d in ('segment', 'word') if getattr(route, d + '_timing') == 'native'}
         timing = route.features['timing']
@@ -62,5 +62,5 @@ def test_discovery_does_not_resolve_credentials_or_dispatch(monkeypatch, capsys,
     result = json.loads(capsys.readouterr().out)
     assert result['schema'] == 'ai-transcribe-feature-catalog/1'
     assert not result['routes']['openrouter:elevenlabs/scribe-v2']['speakers']['available']
-    listed = provider_list(ProviderQuery(0), policy, bounds=ProviderBounds(100))
+    listed = provider_list(policy, 0, bounds=ProviderBounds(100))
     assert all(row['features'] for row in listed.data['routes'])

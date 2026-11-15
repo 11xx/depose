@@ -5,11 +5,8 @@ import pytest
 from ai_transcribe.evidence import read_bytes
 from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse, OpenRouterEngine
-from ai_transcribe.cloud_turns import DEFAULTS
 from ai_transcribe.domain import Classification, Processing
 from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import run
-from ai_transcribe.settings import settings_path
 from support.media_stages import FakeTools
 from support.project import end, fixture, projection, start
 from support.provider_surface import records
@@ -68,42 +65,12 @@ def test_unqualified_regrouping_spans_cannot_create_vocal_gaps_or_overlap_review
     assert all("provider_span_input_seconds" in units[str(u.id)] for u in result.utterances)
 
 
-def test_resumed_legacy_submission_omits_diarization_and_marks_frozen_compatibility(context):
-    request, policy, store = context
-    legacy = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model).to_dict()
-    legacy.pop("cloud_text")
-    legacy.pop("cloud_text_frozen")
-    submitted = store.submit(legacy)
-    path = settings_path()
-    path.parent.mkdir(parents=True)
-    path.write_text("[cloud]\nmai_diarization = true\nregroup_max_gap_seconds = 8.0\n")
-    calls = []
-    def transport(payload):
-        calls.append(json.loads(payload.body))
-        return HTTPResponse(200, read_bytes(FIXTURES / "alternating-lines.json"))
-    result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=20), http_transport=transport)
-    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    assert calls[0]["provider"]["options"] == {"azure": {}}
-    snapshot = store.job_status(submitted.job_id)
-    assert snapshot.submission.request == legacy
-    effective = snapshot.attempts[0].request
-    assert effective["cloud_text"] == {**DEFAULTS, "mai_diarization": False}
-    assert effective["cloud_text_frozen"] and effective["cloud_text_legacy"]
-    directory = Path(request.bundle_dir)
-    retained = next(r for r in records(directory) if r.kind == "cloud-request")
-    assert retained.data["cloud_text_legacy"] is True
-    assert retained.data["timing"]["provider_options"] == {"azure": {}}
-    assert run(submitted.job_id, store=store, policy=policy,
-               http_transport=lambda r: pytest.fail("resumed completed job dispatched")) == result
-    assert verify_bundle(directory) == ()
-
-
 @pytest.mark.landing_cases("True")
 @pytest.mark.parametrize("diarize", [False, True])
 def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
     request, policy, store = context
-    request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, diarization=diarize,
-                      region_seconds=60)
+    request = request.with_values({"routing.model": f"openrouter:{OPENROUTER_MAI_2.model}",
+                                   "features.speakers": "require" if diarize else "off", "audio.chunk_seconds": 60})
     body = read_bytes(FIXTURES / "alternating-speakers.json")
     calls = []
     def transport(payload):
@@ -112,7 +79,7 @@ def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls[0]["provider"]["options"] == {"azure": {"diarization": {"enabled": True}}}
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     request_record = next(r for r in records(directory) if r.kind == "cloud-request")
     assembly = request_record.data["text_assembly"]
     assert len(assembly["groups"]) == 2
@@ -143,12 +110,12 @@ def test_automatic_diarization_reports_chunk_local_speakers(context, tmp_path, c
     from ai_transcribe.everyday import _cost, _route_report, render
 
     request, policy, store = context
-    request = replace(request, backend="openrouter", diarization=True)
+    request = request.with_values({"routing.backend": "openrouter", "features.speakers": "require"})
     transport = ConfirmedMai(read_bytes(FIXTURES / "alternating-speakers.json"))
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert len(transport.calls) == 1 and transport.calls[0]["model"] == OPENROUTER_MAI_2.model
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     retained = records(directory)
     report = _route_report(retained)
     assert report["final_routes"] == ["openrouter:microsoft/mai-transcribe-2"]

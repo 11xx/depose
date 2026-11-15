@@ -16,6 +16,7 @@ from support.media_stages import FakeTools
 import cloud_benchmark as cloud
 import local_benchmark as bench
 from support.cloud_benchmark import GenerationTransport, config, corpus, run, spend_rows
+from ai_transcribe.setups import resolve
 
 
 @pytest.mark.parametrize("route", ["openai:gpt-transcribe", "openrouter:microsoft/mai-transcribe-2"])
@@ -471,7 +472,7 @@ def test_cloud_plus_local_alignment_uses_existing_evidence_pass(tmp_path, monkey
     from ai_transcribe.local.assets import LocalPaths
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    policy = ProviderPolicy(paths=paths, credentials={})
+    policy = ProviderPolicy(resolve(), paths=paths, credentials={})
     install(policy, tmp_path)
     calls = []
     recordings = corpus(tmp_path)

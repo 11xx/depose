@@ -14,7 +14,7 @@ from ._archive import read_bytes
 from . import catalog
 from .cloud_retry import TRANSIENT, attempt_limit, billing, edge_retryable, wait as retry_wait
 from .cloud_pacing import PACER
-from .cloud_turns import assemble, policy as text_policy, speaker_label
+from .cloud_turns import assemble, default_options, speaker_label
 from .cloud_text import WordAssignmentError, assign_words, text_key, text_segments
 from .cloud_features import speakers
 from .cloud_timing import normalize, observation, structured_request
@@ -26,7 +26,7 @@ from .engines import EngineResult
 from .jobs import AttemptOutcome
 from .providers import OPENAI_ENDPOINT, OPENROUTER_ENDPOINT, _openai_form_data
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
-from .provider import ProviderQuery, cloud_price, estimate_usd, unverifiable_price
+from .provider import Audio, cloud_price, estimate_usd, unverifiable_price
 from .stage_tools import identity, invalid, json_object, published, record, run
 
 PRODUCER = Producer("ai-transcribe.cloud-engine", "1")
@@ -464,7 +464,7 @@ class CloudEngine:
             context.progress("chunk", route=route.id, chunk=index + 1, chunks=len(planned.plan.chunks))
             snapshot = catalog.catalog_snapshot()
             candidate = _candidate(route)
-            price, cost, check = cloud_price(candidate, ProviderQuery(route.cost.duration_seconds), context.policy,
+            price, cost, check = cloud_price(candidate, Audio(route.cost.duration_seconds), context.policy,
                                              snapshot, Sha256.of(json_bytes(snapshot)))
             request_estimate = estimate_usd(chunk.input_end - chunk.input_start, cost.usd_per_minute) if check.passed else None
             snapshot_ref = published(context.writer.add_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot"), "catalog")
@@ -621,7 +621,6 @@ class CloudEngine:
                 return AttemptOutcome(Status(Processing.SUCCEEDED), (response_ref,))
 
             request_data = {"requested_model": route.model,
-                            "cloud_text_legacy": context.cloud_text_legacy,
                             "provider_options": (json_object(request.body, "request").get("provider", {}).get("options", {})
                                                  if route.backend == "openrouter" else {}),
                             "estimated_cost_usd": request_estimate, "interval": chunk.to_dict(),
@@ -764,7 +763,7 @@ class CloudEngine:
                 "requests": requests, "retry_policy": context.policy.cloud_retry,
                 "usage": [r.get("usage") for r in requests], "language": next((r.get("language") for r in requests if r.get("language")), None)}
         evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
-            {"routing_policy": context.policy.policy_sources}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data))
+            {}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data))
         return EngineResult(planned, evidence, tuple(rows), status, unavailable, tuple(problems))
 
 
@@ -784,7 +783,7 @@ class OpenRouterEngine(CloudEngine):
                     if request_data.get("identity_source") == "generation-lookup" else {})
         native, timing = normalize(candidate, raw, chunk, identity=identity, options=request_data.get("provider_options"))
         observed = speakers(candidate, raw, request_data, mode=context.speakers if context else None, identity=identity)
-        options = text_policy(context.cloud_text if context else None)
+        options = context.policy.cloud_text if context else default_options()
         native, assembly = assemble(raw, chunk, native, timing, options,
                                     diarization=bool(observed and observed["exposed"]))
         request_data["text_assembly"] = assembly
@@ -799,7 +798,7 @@ class OpenRouterEngine(CloudEngine):
         if context.languages:
             payload["language"] = context.languages[0]
         payload.update(structured_request(_candidate(route), speakers=context.speakers,
-                                          mai_diarization=text_policy(context.cloud_text)["mai_diarization"]))
+                                          mai_diarization=context.policy.mai_diarization))
         return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))
 
 
@@ -881,7 +880,7 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
     backends = list(dict.fromkeys(s["backend"] for s in suppliers))
     model = suppliers[0]["model"] if len(suppliers) == 1 else "mixed"
     evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-continuation", PRODUCER,
-        {"routing_policy": context.policy.policy_sources}, Status(state), (*references, plan_ref),
+        {}, Status(state), (*references, plan_ref),
         {**first_data, "chunk_routes": chunk_routes,
          "engine": first_data["engine"] if len(suppliers) == 1 else "mixed",
          "backend": backends[0] if len(backends) == 1 else "mixed",

@@ -1,0 +1,110 @@
+"""The result document every `run` and `plan` returns, and what a person is shown of it."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from .domain import ErrorCode, Problem, Processing, ResultKind, Sha256, Status, Wire
+
+SCHEMA = "ai-transcribe-result/1"
+# A status, and the exit code a command that returns it ends with.
+EXIT_CODES = {"succeeded": 0, "planned": 0, "failed": 1, "refused": 2, "partial": 3, "unavailable": 4, "cancelled": 130}
+# Problems that refuse the input itself, before or instead of any work.
+REFUSALS = frozenset({ErrorCode.INVALID_REQUEST, ErrorCode.UNKNOWN_KEY, ErrorCode.JOB_OUTDATED})
+
+
+# The stages a run is timed by, in the order they happen; `total` is the whole call.
+STAGES = ("acquire", "prepare", "regions", "identify-language", "transcribe", "align", "reconcile", "publish", "export",
+          "total")
+
+
+@dataclass(frozen=True)
+class Cost(Wire):
+    """US dollars: what planning estimated, and what the provider reported once it did."""
+    estimated_usd: float | None = None
+    reported_usd: float | None = None
+
+
+@dataclass(frozen=True)
+class Bundle(Wire):
+    """The evidence bundle a run wrote."""
+    path: str
+    job_id: str
+    bundle_id: str | None = None
+    manifest_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class Result(Wire):
+    operation: str
+    status: Literal["succeeded", "planned", "failed", "refused", "partial", "unavailable", "cancelled"]
+    text: str | None = None
+    layers: tuple[str, ...] = ()
+    route: str | None = None
+    reported_model: str | None = None
+    cost: Cost = Cost()
+    timings: dict[str, float] = field(default_factory=dict)
+    problems: tuple[Problem, ...] = ()
+    bundle: Bundle | None = None
+    request_sha256: Sha256 | None = None
+    plan: dict[str, Any] | None = None
+    schema: Literal["ai-transcribe-result/1"] = SCHEMA
+
+    @property
+    def exit_code(self) -> int:
+        return EXIT_CODES[self.status]
+
+
+def status_word(status: Status | None, problems=()) -> str:
+    """The one word a result gives for a job's status and problems."""
+    status = status or Status()
+    if status.processing is Processing.CANCELLED:
+        return "cancelled"
+    if status.processing is Processing.UNAVAILABLE:
+        return "unavailable"
+    if status.result_kind is ResultKind.PARTIAL:
+        return "partial"
+    if any(problem.code in REFUSALS for problem in problems):
+        return "refused"
+    if status.processing is Processing.FAILED or problems:
+        return "failed"
+    return "succeeded"
+
+
+def envelope_exit_code(envelope) -> int:
+    """The exit code of a command that prints a job's envelope."""
+    return EXIT_CODES[status_word(envelope.status, envelope.problems)]
+
+
+def refused(operation: str, *problems: Problem) -> Result:
+    """The result of a call that was not taken: `refused` for bad input, `failed` for anything else."""
+    return Result(operation, "refused" if any(problem.code in REFUSALS for problem in problems) else "failed",
+                  problems=tuple(problems))
+
+
+def render(result: Result) -> tuple[str, str]:
+    """What a person is shown of a result: the text for standard output, and the account for standard error."""
+    lines = [f"ai-transcribe: {problem.code.value}: {problem.message}" for problem in result.problems]
+    lines.append(f"Status: {result.status}")
+    if result.plan:
+        for number, planned in enumerate(result.plan["passes"], 1):
+            routes = " -> ".join(f"{entry['route']} (${entry['estimated_usd']:.6f})" if entry["estimated_usd"] is not None
+                                 else entry["route"] for entry in planned["routes"])
+            lines.append(f"Pass {number}: {routes or 'no eligible route'}")
+            if not result.bundle:
+                lines.extend(f"  not taken: {entry['route']} ({', '.join(entry['eligibility_reasons']) or entry['reason']})"
+                             for entry in planned["skipped"] if entry["reason"] in ("ineligible", "fallback-disabled"))
+    if result.route:
+        lines.append(f"Route: {result.route}" + (f" (reported model {result.reported_model})" if result.reported_model else ""))
+    if result.layers:
+        lines.append("Layers: " + ", ".join(result.layers))
+    estimated, reported = result.cost.estimated_usd, result.cost.reported_usd
+    if estimated is not None or reported is not None:
+        lines.append("Cost: " + "; ".join(f"{name} ${amount:.6f}" for name, amount in (("estimated", estimated), ("reported", reported))
+                                         if amount is not None))
+    if result.timings:
+        stages = sorted(result.timings, key=lambda stage: STAGES.index(stage) if stage in STAGES else len(STAGES) - 1)
+        lines.append("Timings: " + ", ".join(f"{stage} {result.timings[stage]:.2f}s" for stage in stages))
+    if result.bundle:
+        lines.append(f"Bundle: {result.bundle.path}")
+    return (result.text + "\n" if result.text else ""), "\n".join(lines) + "\n"

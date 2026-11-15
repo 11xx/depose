@@ -6,14 +6,14 @@ import pytest
 from ai_transcribe.local.assets import MODEL_MANIFEST, LocalPaths, write_json
 from ai_transcribe.local.models import build_manifest, import_model
 from ai_transcribe.local.runtime import install_runtime
-from ai_transcribe.provider import ProviderBounds, ProviderPolicy, ProviderQuery, provider_list
+from ai_transcribe.provider import ProviderBounds, ProviderPolicy, provider_list
+from ai_transcribe.setups import resolve
 
 
 @pytest.fixture
 def policy(tmp_path):
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    return ProviderPolicy(price_max_age_days=30, as_of="2026-10-05", paths=paths,
-                          credentials={"openai": True, "openrouter": True})
+    return ProviderPolicy(resolve(call={"cloud.price_max_age_days": 30}), as_of="2026-10-05", paths=paths, credentials={"openai": True, "openrouter": True})
 
 
 def fake_installer(root, lock, requirements):
@@ -39,6 +39,6 @@ def install_assets(policy, directory, *, profile="cuda", name="large-v3"):
     return import_model(root, paths=policy.paths, name=name)
 
 
-def rows(policy, query=None):
-    envelope = provider_list(query or ProviderQuery(600), policy, bounds=ProviderBounds(100))
+def rows(policy, *, duration=600):
+    envelope = provider_list(policy, duration, bounds=ProviderBounds(100))
     return {row["id"]: row for row in envelope.data["routes"]}

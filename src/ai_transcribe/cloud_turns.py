@@ -5,38 +5,17 @@ import unicodedata
 
 from .chunk_overlap import _cjk
 from .cloud_text import text_segments
-from .settings import read_settings, validate
 
 RULE = "chunk-local-alternating-fragments/1"
-DEFAULTS = {"mai_diarization": True, "regroup_max_gap_seconds": 2.0,
-            "regroup_max_fragment_seconds": .8}
+# The request's `cloud.` fields that shape cloud text, by the names the regrouping reads them under.
+OPTIONS = ("mai_diarization", "regroup_max_gap_seconds", "regroup_max_fragment_seconds")
 TERMINALS = ".!?。！？"
 
 
-def policy(value=None, *, frozen=False):
-    if value is not None and (not isinstance(value, dict) or set(value) - DEFAULTS.keys()):
-        raise ValueError("cloud_text: unknown option or invalid table")
-    configured = {} if frozen or value is not None and DEFAULTS.keys() <= value.keys() else read_settings()
-    result = {key: configured.get(key, default) for key, default in DEFAULTS.items()}
-    if frozen and value is None:
-        result["mai_diarization"] = False
-    result.update(value or {})
-    for key, item in result.items():
-        validate(key, item)
-    return result
-
-
-def add_arguments(parser):
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--mai-diarization", action="store_true", default=None,
-                       help="Request chunk-local MAI speakers for text regrouping")
-    group.add_argument("--no-mai-diarization", dest="mai_diarization", action="store_false",
-                       help="Preserve MAI provider fragments without requesting speakers")
-
-
-def arguments(args):
-    value = getattr(args, "mai_diarization", None)
-    return {"cloud_text": {**policy(), "mai_diarization": value}} if value is not None else {}
+def default_options() -> dict:
+    """The text options of a request that sets none of them."""
+    from .request import TABLE
+    return {name: TABLE[f"cloud.{name}"].default for name in OPTIONS}
 
 
 def _join(fragments):

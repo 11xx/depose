@@ -23,7 +23,7 @@ def test_skip_spans_match_qualification_golden_vectors(native_case):
         p = vector["policy"]
         policy = RegionPolicy(mode="gate", vocal_threshold=p["threshold"], min_skip_seconds=p["minimum_seconds"],
                               bridge_seconds=p["bridge_seconds"], padding_seconds=p["padding_seconds"])
-        gate = RegionSegmenter(detected, policy, {}).segment(reference)
+        gate = RegionSegmenter(detected, policy).segment(reference)
         raw = _frame_track(detected, reference, policy, veto=False)
         assert [[s["start"], s["end"]] for s in _skip_runs(raw, policy, reference.sample_rate)] == vector["skipped"]
         actual = [[round(r.start * reference.sample_rate), round(r.end * reference.sample_rate)]
@@ -38,7 +38,7 @@ def test_skip_spans_match_qualification_golden_vectors(native_case):
                 assert decision["policy"] == policy.to_dict()
                 assert decision["frame_range"][0] < decision["frame_range"][1]
                 assert decision["vocal_score_statistics"]["samples"] == round((region.end - region.start) * reference.sample_rate)
-        observe = RegionSegmenter(detected, RegionPolicy(**{**policy.to_dict(), "mode": "observe"}), {}).segment(reference)
+        observe = RegionSegmenter(detected, RegionPolicy(**{**policy.to_dict(), "mode": "observe"})).segment(reference)
         assert observe.options["vocal_track"] == gate.options["vocal_track"]
         assert observe.options["would_skip"] == gate.options["would_skip"]
         assert all(r.selection is Selection.SELECTED for r in observe.regions)

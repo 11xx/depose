@@ -31,23 +31,14 @@ def test_continuation_checks_remaining_cost_and_keeps_failed_reservations(contex
         if len(calls) == 1:
             return HTTPResponse(200, b'{"text":"First","cost":0.0042}')
         return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
-    request = replace(request_options(request), max_cost_usd=.01)
+    request = request_options(request).with_values({"cloud.max_cost_usd": .01})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is Processing.FAILED
     assert calls == [models[1], models[1]]
-    outcome = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "provider-outcome")
+    outcome = next(r.data for r in records(Path(request["output.bundle_dir"])) if r.kind == "provider-outcome")
     assert outcome["reserved_unconfirmed_cost_usd"] > 0
     assert result.counts["utterances"] == 1
-    assert verify_bundle(Path(request.bundle_dir)) == ()
-
-
-def test_fallback_option_is_validated_and_cli_configurable(capsys):
-    from ai_transcribe import cli
-    from ai_transcribe.cloud_retry import policy
-    assert cli.main(["settings", "--no-cloud-rate-limit-chunk-fallback", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["data"]["cloud_retry"]["rate_limit_chunk_fallback"] is False
-    with pytest.raises(ValueError):
-        policy({"rate_limit_chunk_fallback": "false"})
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_unaffordable_continuation_candidate_is_skipped_before_dispatch(context, monkeypatch, mocked_wait):
@@ -65,11 +56,11 @@ def test_unaffordable_continuation_candidate_is_skipped_before_dispatch(context,
         if len(calls) == 1:
             return HTTPResponse(200, b'{"text":"First","cost":0.0042}')
         return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"}) if model == first else HTTPResponse(200, b'{"text":"Remaining"}')
-    request = replace(request_options(request), max_cost_usd=.01)
+    request = request_options(request).with_values({"cloud.max_cost_usd": .01})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == [first, first, third, third]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context, monkeypatch, mocked_wait, tmp_path):
@@ -90,7 +81,7 @@ def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=120), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == [models[0]] * 4 + [models[1]]
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     projection = summary(directory)["projection"]
     header, *rows = map(json.loads, read_bytes(directory / projection["file"]).decode("utf-8").splitlines())
     routes = {"chunk-1": f"openrouter:{models[0]}", "chunk-2": f"openrouter:{models[1]}"}
@@ -133,13 +124,13 @@ def test_continuation_preserves_completed_subdivisions_when_next_route_splits_ag
     request = request_options(request)
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=12), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    retained = records(Path(request.bundle_dir))
+    retained = records(Path(request["output.bundle_dir"]))
     combined = next(r.data for r in retained if r.kind == "cloud-continuation")
     assert combined["chunk_routes"] == {"chunk-1.1": f"openrouter:{models[0]}",
         "chunk-1.2.1": f"openrouter:{models[1]}", "chunk-1.2.2": f"openrouter:{models[1]}"}
     plan = next(r.data["plan"] for r in retained if r.kind == "cloud-continuation-plan" and r.data["plan"]["options"].get("chunk_routes"))
     assert [(c["core_start"], c["core_end"]) for c in plan["chunks"]] == [(0, 6), (6, 9), (9, 12)]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_pacing_cancellation_preserves_output_without_reserving_undispatched_chunk(context, monkeypatch):
@@ -153,16 +144,16 @@ def test_pacing_cancellation_preserves_output_without_reserving_undispatched_chu
     def interrupt(_):
         raise KeyboardInterrupt
     monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
-    request = replace(request, prefer="cloud", fallback=False)
+    request = request.with_values({"routing.prefer": "cloud", "routing.fallback": False})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is Processing.CANCELLED and len(calls) == 1
     assert result.counts["utterances"] == 1 and not result.data["fallbacks"]
-    retained = records(Path(request.bundle_dir))
+    retained = records(Path(request["output.bundle_dir"]))
     request_data = next(r.data for r in retained if r.kind == "cloud-request" and r.data.get("pacing_wait"))
     assert request_data["pacing_wait"]["wait_state"] == "cancelled" and request_data["dispatched_at_utc"] is None
     outcome = next(r.data for r in retained if r.kind == "provider-outcome")
     assert outcome["reserved_unconfirmed_cost_usd"] == 0
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("after_429", [True, False])
@@ -182,12 +173,12 @@ def test_pacing_refusal_after_success_retains_safe_rate_limit_eligibility(contex
             return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "2"})
         headers = {} if after_429 else {"x-ratelimit-reset-requests": "4s", "x-ratelimit-limit-requests": "1"}
         return HTTPResponse(200, b'{"text":"Example","cost":0.001}', headers=headers)
-    request = replace(request, prefer="cloud", fallback=False, cloud_retry={"pacing_wait_seconds_per_chunk": 0})
+    request = request.with_values({"routing.prefer": "cloud", "routing.fallback": False, "cloud.pacing_wait_seconds_per_chunk": 0})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is (Processing.SUCCEEDED if after_429 else Processing.FAILED), result.to_dict()
     assert calls == ([models[0]] * 3 + [models[1]] if after_429 else [models[0]])
     assert len(result.data["fallbacks"]) == (1 if after_429 else 0)
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.parametrize("reset,refusal", [("4s", "pacing-total-wait-limit"), ("30s", "pacing-wait-exceeds-cap")])
@@ -207,19 +198,19 @@ def test_success_capacity_basis_replaces_rate_limit_continuation_eligibility(con
         if len(calls) == 2:
             return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "2"})
         return HTTPResponse(200, b'{"text":"Example","cost":0.001}', headers=headers if len(calls) == 3 else {})
-    request = replace(request, prefer="cloud", fallback=False, cloud_retry={"pacing_wait_seconds_per_chunk": 0})
+    request = request.with_values({"routing.prefer": "cloud", "routing.fallback": False, "cloud.pacing_wait_seconds_per_chunk": 0})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is Processing.FAILED, result.to_dict()
     assert calls == [models[0]] * 3 and not result.data["fallbacks"]
     assert result.counts["utterances"] == 2
-    retained = records(Path(request.bundle_dir))
+    retained = records(Path(request["output.bundle_dir"]))
     blocked = next(r.data for r in retained if r.kind == "cloud-request" and r.data.get("pacing_refusal"))
     assert blocked["pacing_refusal"] == refusal and blocked["dispatched_at_utc"] is None
     assert blocked["pacing"]["basis"] == {"reason": "request-reset-capacity", "reset_seconds": float(reset[:-1]), "capacity": 0}
     assert blocked["pacing"]["learned_headers"] == headers
     assert blocked["pacing"]["rate_limit_eligible"] is False
     assert not any(r.kind == "cloud-continuation" for r in retained)
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.landing_cases("524")
@@ -241,7 +232,7 @@ def test_remaining_chunks_change_route_with_exported_attribution(context, monkey
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == [models[0]] * 4 + [models[1]] * 2
     assert len(result.data["fallbacks"]) == 1
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     retained = records(directory)
     continuation = next(r for r in retained if r.kind == "cloud-continuation")
     assert continuation.data["chunk_routes"] == {
@@ -290,8 +281,8 @@ def test_continuation_requires_enabled_safe_429(context, monkeypatch, mocked_wai
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is (Processing.CANCELLED if failure == "cancel" else Processing.FAILED)
     assert result.counts["utterances"] == 1 and not result.data["fallbacks"]
-    assert not any(r.kind == "cloud-continuation" for r in records(Path(request.bundle_dir)))
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert not any(r.kind == "cloud-continuation" for r in records(Path(request["output.bundle_dir"])))
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_continuation_can_advance_through_multiple_clouds(context, monkeypatch, mocked_wait):
@@ -314,7 +305,7 @@ def test_continuation_can_advance_through_multiple_clouds(context, monkeypatch, 
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == [first] * 4 + [second] * 3 + [third] * 2
     assert len(result.data["fallbacks"]) == 2
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.landing_cases("True")
@@ -337,14 +328,14 @@ def test_mixed_pass_summary_and_usage_preserve_all_supplier_identities(context, 
         label = "first" if model == first else "second"
         return HTTPResponse(200, json.dumps({"text": "Example", "model": "example-model-" + label,
             "provider": "example-provider-" + label, "usage": {"cost": .001}}).encode())
-    request = replace(request, prefer="cloud", fallback=False, cloud_retry={"retry_max_attempts": 1})
+    request = request.with_values({"routing.prefer": "cloud", "routing.fallback": False, "cloud.retry_max_attempts": 1})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     output = tmp_path / "exports"
     output.mkdir()
-    render(Path(request.bundle_dir), output)
+    render(Path(request["output.bundle_dir"]), output)
     usage = json.loads(read_bytes(output / "usage.json").decode("utf-8"))
-    inference = summary(Path(request.bundle_dir))["inference"]
+    inference = summary(Path(request["output.bundle_dir"]))["inference"]
     backend = "openrouter" if same_backend else "mixed"
     assert usage["backend"] == inference["backend"] == backend
     assert usage["model"] == inference["model"] == inference["engine"] == "mixed"
@@ -354,4 +345,4 @@ def test_mixed_pass_summary_and_usage_preserve_all_supplier_identities(context, 
     assert [s["route"] for s in suppliers] == usage["route_report"]["final_routes"]
     assert [s["reported_models"] for s in suppliers] == [["example-model-first"], ["example-model-second"]]
     assert [s["reported_providers"] for s in suppliers] == [["example-provider-first"], ["example-provider-second"]]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()

@@ -49,10 +49,10 @@ def test_reference_clock_with_negative_origin_survives_detection(context, tmp_pa
     executable(tmp_path, policy.paths, "energy")
     tools = FakeTools(duration=30)
     tools.decode_offset = -3.25
-    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": "observe"}), store=store, policy=policy,
                      runner=tools, worker=fake_worker)
     assert result.status.processing is Processing.SUCCEEDED
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     region_bundle = detection(directory).options["bundle"]
     evidence = json.loads(read_bytes(directory / region_bundle["files"]["evidence.json"]["path"]))
     assert evidence["input"]["clock"] == {"offset": -3.25, "rate": 1 / 16000}
@@ -123,13 +123,13 @@ def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
     def forbidden(*args, **kwargs):
         pytest.fail("ASR after invalid region evidence")
 
-    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": "observe"}), store=store, policy=policy,
                      runner=FakeTools(duration=30), worker=forbidden)
     assert result.status.processing is Processing.FAILED
     problem = next(p for p in result.problems if p.code is ErrorCode.INVALID_REQUEST)
     if mode.startswith("producer-"):
         assert "producer name or version differs from pinned executable" in problem.recovery[0].arguments["integrity_reason"]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.landing_cases("published-unsynced-None", "published-unsynced-verify-failure-invalid-request",
@@ -159,7 +159,7 @@ def test_published_unsynced_requires_verification_without_redetection(context, t
         assert code is not ErrorCode.INVALID_REQUEST, "ASR after invalid published evidence"
         return fake_worker(*args, **kwargs)
 
-    result = provide(replace(request, region_mode="observe"), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": "observe"}), store=store, policy=policy,
                      runner=FakeTools(duration=30), worker=worker)
     assert operations == (["detect"] if code is ErrorCode.REGIONS_FAILED else ["detect", "verify"])
     assert result.status.processing is (Processing.FAILED if code is ErrorCode.INVALID_REQUEST else Processing.SUCCEEDED)
@@ -167,12 +167,12 @@ def test_published_unsynced_requires_verification_without_redetection(context, t
         assert any(p.code is code for p in result.problems)
     else:
         assert not result.problems
-        facts = detection(Path(request.bundle_dir)).options["phonotope_execution"]
+        facts = detection(Path(request["output.bundle_dir"])).options["phonotope_execution"]
         assert facts == {"detect": {"status": "published-unsynced", "exit_code": 8,
                                    "error": {"code": "published-unsynced", "exit_code": 8, "message": "Example sync failure"}},
                          "verify": {"status": "ok", "exit_code": 0}}
         assert result.status.result_kind is ResultKind.NONEMPTY
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_path):
@@ -185,9 +185,9 @@ def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_p
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     executable(tmp_path, policy.paths, "music")
-    result = provide(replace(request, region_mode="observe"), store=store, policy=policy, runner=FakeTools(duration=100),
+    result = provide(request.with_values({"regions.mode": "observe"}), store=store, policy=policy, runner=FakeTools(duration=100),
                      worker=fake_worker, region_adapter=HistoricalAdapter())
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     assert result.status.processing is Processing.SUCCEEDED, result.problems
     contracts = {}
     assert verify_bundle(directory, phonotope_contracts=contracts) == ()
@@ -210,7 +210,7 @@ def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_p
                                 record=detected.references[0])
     source = SegmentedAudio(detected, Reference(f"records/{detected.id}.json"), Sha256.parse(
         next(r for r in records(directory) if r.id == detected.id).data["reference_pcm"]["sha256"]), directory)
-    gate = RegionSegmenter(source, RegionPolicy(mode="gate"), {}).segment(reference)
+    gate = RegionSegmenter(source, RegionPolicy(mode="gate")).segment(reference)
     assert any(r.selection is Selection.NOT_SELECTED for r in gate.regions)
     evidence_path = next(path for path, state in contracts.items() if state == "historical")
     (directory / evidence_path).write_bytes(read_bytes(directory / evidence_path) + b" ")
@@ -224,10 +224,10 @@ def test_live_contract_and_shared_detection(context, tmp_path, mode):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     executable(tmp_path, policy.paths, mode)
-    request = replace(request, region_mode="observe", also=("local:faster-whisper:cpu:large-v3",))
+    request = request.with_values({"regions.mode": "observe", "routing.also": ("local:faster-whisper:cpu:large-v3",)})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=30), worker=fake_worker)
     assert result.status.processing is Processing.SUCCEEDED, result.problems
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     speech_map = detection(directory)
     assert speech_map.options["passes"][0]["states"][0]["state"] == "not-evaluated"
     assert any(label.label == "energy:rms" for r in speech_map.regions for label in r.labels)
@@ -286,21 +286,21 @@ def test_gate_retains_unknown_and_records_nonvocal_coverage(context, tmp_path, m
         chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
-    result = provide(replace(request, region_mode="gate", requires_regions=True), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": "gate", "regions.requires_regions": True}), store=store, policy=policy,
                      runner=FakeTools(duration=40), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED, result.problems
     assert [(c["core_start"], c["core_end"]) for c in chunks] == expected
-    coverage = [r for _, rows in projections(Path(request.bundle_dir)) for r in rows if r["kind"] == "coverage"]
+    coverage = [r for _, rows in projections(Path(request["output.bundle_dir"])) for r in rows if r["kind"] == "coverage"]
     skipped = [r for r in coverage if r["state"] == CoverageState.NOT_SELECTED.value]
     assert bool(skipped) == (mode != "energy")
     assert all(r["reason"] == "not-transcribed-non-vocal" and r["decision"]["vocal_score"] == 0 for r in skipped)
     if skipped:
         assert all(d["package"].startswith("example:aed") for r in skipped for d in r["decision"]["detectors"])
     if mode == "aed-only":
-        speech_map = detection(Path(request.bundle_dir))
+        speech_map = detection(Path(request["output.bundle_dir"]))
         assert speech_map.options["passes"][0]["outcome"]["status"] == "not-requested"
         assert "energy.track" not in speech_map.options["bundle"]["files"]
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.landing_cases("False-partial-failed-detector-failed-True")
@@ -322,12 +322,12 @@ def test_published_aed_failures_retain_outcomes_and_never_gate(context, tmp_path
         chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
-    result = provide(replace(request, region_mode="gate", requires_regions=required), store=store, policy=policy,
+    result = provide(request.with_values({"regions.mode": "gate", "regions.requires_regions": required}), store=store, policy=policy,
                      runner=FakeTools(duration=100), worker=worker)
     assert result.status.processing is Processing.SUCCEEDED, result.problems
     assert result.status.result_kind is ResultKind.PARTIAL
     assert sum(c["core_end"] - c["core_start"] for c in chunks) == 100
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     speech_map = detection(directory)
     aed = speech_map.options["passes"][1]
     assert aed["outcome"] == {"status": status, "error_code": code}
@@ -365,7 +365,7 @@ def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, c
     assert "cpu_identity" not in aed["options"]["values"]
     assert all(r.classification is Classification.UNKNOWN for r in speech_map.regions)
     detected = segment_audio(reference, writer, segmenter=ReturnedRegionMap(speech_map))
-    selected = RegionSegmenter(detected, RegionPolicy(mode="gate"), {}).segment(reference)
+    selected = RegionSegmenter(detected, RegionPolicy(mode="gate")).segment(reference)
     assert all(r.selection is Selection.SELECTED for r in selected.regions)
     writer.finish()
     assert verify_bundle(writer.directory) == ()
@@ -379,11 +379,11 @@ def test_unavailable_execution_provider_refuses_required_regions(context, tmp_pa
     def forbidden(*args, **kwargs):
         pytest.fail("ASR without required region execution provider")
 
-    result = provide(replace(request, region_mode="gate", requires_regions=True, fallback=False),
+    result = provide(request.with_values({"regions.mode": "gate", "regions.requires_regions": True, "routing.fallback": False}),
                      store=store, policy=policy, runner=FakeTools(duration=30), worker=forbidden)
     assert result.status.processing is Processing.UNAVAILABLE
     assert any(p.code is ErrorCode.REGIONS_UNAVAILABLE for p in result.problems)
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.landing_cases("conflict-singing-silence-vs-learned-singing")
@@ -396,9 +396,9 @@ def test_conflicts_retain_typed_observations_and_review_text_and_empty_coverage(
     executable(tmp_path, policy.paths, mode)
     tools = FakeTools(duration=30)
     tools.decode_offset = -3.25
-    result = provide(replace(request, region_mode="observe"), store=store, policy=policy, runner=tools, worker=fake_worker)
+    result = provide(request.with_values({"regions.mode": "observe"}), store=store, policy=policy, runner=tools, worker=fake_worker)
     assert result.status.processing is Processing.SUCCEEDED, result.problems
-    directory = Path(request.bundle_dir)
+    directory = Path(request["output.bundle_dir"])
     speech_map = detection(directory)
     conflict = next(c for c in speech_map.options["disagreements"] if c["label"] == vocal)
     assert conflict["kind"] == kind and conflict["span"] == {"start": 0, "end": 80000}
@@ -442,7 +442,7 @@ def test_metadata_limit_makes_regions_unavailable_without_retry(context, tmp_pat
         chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
-    result = provide(replace(request, region_mode=mode, requires_regions=required, fallback=False),
+    result = provide(request.with_values({"regions.mode": mode, "regions.requires_regions": required, "routing.fallback": False}),
                      store=store, policy=policy, runner=FakeTools(duration=100), worker=worker)
     assert operations == ["detect"]
     assert result.status.processing is (Processing.UNAVAILABLE if required else Processing.SUCCEEDED)
@@ -451,7 +451,7 @@ def test_metadata_limit_makes_regions_unavailable_without_retry(context, tmp_pat
     assert "per-input limit" in problem.message
     assert not any(p.code in (ErrorCode.INVALID_REQUEST, ErrorCode.REGIONS_FAILED) for p in result.problems)
     assert [(c["core_start"], c["core_end"]) for c in chunks] == ([] if required else [(0, 60), (60, 100)])
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.landing_cases("True-asset-integrity")
@@ -476,7 +476,7 @@ def test_corrupt_embedded_assets_require_intact_registration_without_retry(conte
         chunks.extend(json.loads(read_bytes(path).decode("utf-8"))["chunks"])
         return fake_worker(path, *args, **kwargs)
 
-    result = provide(replace(request, region_mode="gate", requires_regions=required, fallback=False),
+    result = provide(request.with_values({"regions.mode": "gate", "regions.requires_regions": required, "routing.fallback": False}),
                      store=store, policy=policy, runner=FakeTools(duration=100), worker=worker)
     assert operations == (["detect"] if mode == "asset-integrity" else ["detect", "verify"])
     assert result.status.processing is (Processing.UNAVAILABLE if required else Processing.SUCCEEDED)
@@ -486,7 +486,7 @@ def test_corrupt_embedded_assets_require_intact_registration_without_retry(conte
     assert [r.operation for r in problem.recovery] == ["local register", "submit"]
     assert not any(p.code in (ErrorCode.INVALID_REQUEST, ErrorCode.REGIONS_FAILED) for p in result.problems)
     assert [(c["core_start"], c["core_end"]) for c in chunks] == ([] if required else [(0, 60), (60, 100)])
-    assert verify_bundle(Path(request.bundle_dir)) == ()
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
 @pytest.mark.landing_cases("null--not-requested", "null-None-succeeded", "present-CPU-unavailable", "present-cpu-not-requested")

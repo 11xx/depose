@@ -6,7 +6,6 @@ import pytest
 
 from ai_transcribe.catalog.data import parse
 from ai_transcribe.domain import ErrorCode
-from ai_transcribe.provider import ProviderQuery
 from ai_transcribe.resolution import first_refusal
 from support.resolution import plan
 
@@ -124,13 +123,13 @@ def test_listed_rate_cannot_round_below_a_callers_ceiling(policy, monkeypatch):
     document = DOCUMENT.replace("usd = 0.004\nper = \"minute\"", "usd = 0.000010000004\nper = \"second\"")
     row, = parse(document).listed
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: (row,))
-    route, hour = f"{row.backend}:{row.model}", ProviderQuery(3600)
-    policy = replace(policy, as_of="2026-03-02").with_overrides(prefer="cloud", max_cost_usd=0.036)
-    _, resolved = plan(policy, route=route, query=hour)
+    route = f"{row.backend}:{row.model}"
+    policy = replace(policy, as_of="2026-03-02").with_values({"routing.prefer": "cloud", "cloud.max_cost_usd": 0.036})
+    _, resolved = plan(policy, route=route, duration=3600)
     assert not resolved.routes
     refused_route, problem = first_refusal(resolved)
     assert refused_route == route and problem.code is ErrorCode.COST_CEILING_EXCEEDED
-    _, resolved = plan(policy.with_overrides(max_cost_usd=0.037), route=route, query=hour)
+    _, resolved = plan(policy.with_values({"cloud.max_cost_usd": 0.037}), route=route, duration=3600)
     assert Decimal(str(resolved.routes[0].route.cost.estimated_usd)) >= Decimal("0.0360000144")
 
 

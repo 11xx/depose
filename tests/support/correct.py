@@ -3,7 +3,6 @@ from ai_transcribe.domain import EvidenceRecord, Utterance
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.provider import provide
 import json
-from dataclasses import replace
 from pathlib import Path
 
 
@@ -27,14 +26,14 @@ def worker_with(text=" whispr then", **options):
     return lambda *args, **kwargs: fake_worker(*args, text=text, **options, **kwargs)
 
 
-def transcribe(context, tmp_path, *, worker=None, duration=121, adapter=None, install=True, **changes):
+def transcribe(context, tmp_path, *, worker=None, duration=121, adapter=None, install=True, values=None):
     request, policy, store = context
     if install:
         install_assets(policy, tmp_path, profile="cpu")
-    request = replace(request, **changes)
+    request = request.with_values(values or {})
     provide(request, store=store, policy=policy, runner=FakeTools(duration=duration),
             worker=worker or worker_with(), region_adapter=adapter)
-    return Path(request.bundle_dir)
+    return Path(request["output.bundle_dir"])
 
 
 def contribution(directory):

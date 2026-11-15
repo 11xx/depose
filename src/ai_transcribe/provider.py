@@ -7,6 +7,7 @@ import math
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from fractions import Fraction
+from functools import cached_property
 from typing import Literal, Mapping
 
 from . import catalog
@@ -17,87 +18,92 @@ from .domain import (
     cost_upper_bound, json_bytes,
 )
 from .cloud_timing import provider_options
-from .feature_requests import canonical as canonical_features, required as required_features, supports
-from .settings import effective_policy
+from .cloud_retry import OPTIONS as RETRY_OPTIONS
+from .cloud_turns import OPTIONS as TEXT_OPTIONS
+from .feature_requests import requested as requested_features, required as required_features, supports
+from .request import Request
 from .local.assets import LocalError, LocalPaths
 from .local.models import model_status, resolve_model
 from .local.runtime import load_lock, runtime_status
 
 
 @dataclass(frozen=True)
-class ProviderQuery(Wire):
+class Audio:
+    """What a plan knows of the audio it is priced for."""
     duration_seconds: float
-    capability: str = "transcribe"
-    input_kind: str = "audio"
-    timing: Literal["any", "segment", "word"] = "any"
-    languages: tuple[str, ...] = ()
-    prompt: bool = False
-    keywords: bool = False
-    diarization: bool = False
-    features: dict | None = absent_when_none()
-    # False when the request's text policy withholds MAI diarization; absent while MAI asks for it.
-    mai_diarization: bool | None = absent_when_none()
 
     def __post_init__(self):
-        features, diarization = canonical_features(self.features, diarization=self.diarization)
-        object.__setattr__(self, "features", features)
-        object.__setattr__(self, "diarization", diarization)
-        if self.mai_diarization is not None and type(self.mai_diarization) is not bool:
-            raise ValueError("mai_diarization: expected boolean")
-        if self.mai_diarization:
-            object.__setattr__(self, "mai_diarization", None)
-        if not math.isfinite(self.duration_seconds) or self.duration_seconds < 0:
+        if type(self.duration_seconds) not in (int, float) or not math.isfinite(self.duration_seconds) or self.duration_seconds < 0:
             raise ValueError("duration must be finite and nonnegative")
-        if self.timing not in ("any", "segment", "word"):
-            raise ValueError("unsupported timing detail")
 
 
 @dataclass(frozen=True)
 class ProviderPolicy:
-    price_max_age_days: int = 90
-    max_cost_usd: float | None = None
-    offline: bool = False
-    allow_cloud: bool = True
-    require_zdr: bool = False
+    """The request as planning and dispatch read it, with what was observed around it.
+
+    `as_of`, `paths` and `credentials` are observations of the day and the machine. Every other
+    attribute is read from the request, here and nowhere else.
+    """
+    request: Request
     as_of: str | None = None
     paths: LocalPaths | None = None
     credentials: Mapping[str, bool] | None = None
 
-    prefer: str | None = None
-    fallback: bool | None = None
-    gpu_memory_margin_mb: int | None = None
-    policy_sources: dict | None = None
-    cloud_retry: dict | None = None
-
     def __post_init__(self):
-        from .cloud_retry import policy as retry_policy
-        object.__setattr__(self, "cloud_retry", retry_policy(self.cloud_retry))
-        resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
-                                    max_cost_usd=self.max_cost_usd, gpu_memory_margin_mb=self.gpu_memory_margin_mb)
-        for key, value in resolved.values.items():
-            object.__setattr__(self, key, value)
-        object.__setattr__(self, "policy_sources", resolved.evidence())
-        if type(self.price_max_age_days) is not int or self.price_max_age_days < 0:
-            raise ValueError("price age must be a nonnegative number of days")
-        if not math.isfinite(self.max_cost_usd) or self.max_cost_usd < 0:
-            raise ValueError("cost ceiling must be finite and nonnegative")
+        if not isinstance(self.request, Request):
+            raise ValueError("a policy is derived from a resolved request")
         if self.as_of is not None:
             date.fromisoformat(self.as_of)
         if self.credentials is not None and any(type(value) is not bool for value in self.credentials.values()):
             raise ValueError("credential observations must be booleans")
 
-    def with_overrides(self, **values):
-        values = {key: value for key, value in values.items() if value is not None}
-        sources = {**self.policy_sources, **{key: {"value": value, "source": "request"}
-                                            for key, value in values.items()}}
-        return replace(self, **values, policy_sources=sources)
+    price_max_age_days = property(lambda self: self.request["cloud.price_max_age_days"])
+    max_cost_usd = property(lambda self: self.request["cloud.max_cost_usd"])
+    offline = property(lambda self: self.request["routing.offline"])
+    allow_cloud = property(lambda self: self.request["routing.cloud"])
+    require_zdr = property(lambda self: self.request["routing.zdr"])
+    prefer = property(lambda self: self.request["routing.prefer"])
+    fallback = property(lambda self: self.request["routing.fallback"])
+    gpu_memory_margin_mb = property(lambda self: self.request["local.gpu_memory_margin_mb"])
+    languages = property(lambda self: self.request["hints.languages"])
+    mai_diarization = property(lambda self: self.request["cloud.mai_diarization"])
+
+    @property
+    def timing(self) -> str:
+        """The timing detail a route must supply: `any` when chunk timing is enough."""
+        detail = self.request["features.timestamps"]
+        return "any" if detail == "chunk" else detail
+
+    @cached_property
+    def cloud_retry(self) -> dict:
+        return {name: self.request[f"cloud.{name}"] for name in RETRY_OPTIONS}
+
+    @cached_property
+    def cloud_text(self) -> dict:
+        return {name: self.request[f"cloud.{name}"] for name in TEXT_OPTIONS}
+
+    @cached_property
+    def _requested(self):
+        return requested_features(self.request)
+
+    @property
+    def features(self) -> dict | None:
+        """The requested features in canonical form; required speakers are `diarization`."""
+        return self._requested[0]
+
+    @property
+    def diarization(self) -> bool:
+        return self._requested[1]
+
+    def with_values(self, changes) -> ProviderPolicy:
+        return replace(self, request=self.request.with_values(changes))
 
     def scope(self) -> dict:
         return {"price_max_age_days": self.price_max_age_days, "max_cost_usd": self.max_cost_usd,
                 "offline": self.offline, "allow_cloud": self.allow_cloud, "require_zdr": self.require_zdr,
                 "as_of": self.as_of or date.today().isoformat(),
                 "prefer": self.prefer, "fallback": self.fallback, "gpu_memory_margin_mb": self.gpu_memory_margin_mb,
-                "routing_policy": self.policy_sources, "cloud_retry": self.cloud_retry}
+                "cloud_retry": self.cloud_retry}
 
 
 @dataclass(frozen=True)
@@ -178,7 +184,7 @@ def estimate_usd(duration_seconds: float, usd_per_minute: float) -> float:
     return cost_upper_bound(Fraction(str(duration_seconds)) * Fraction(str(usd_per_minute)) / 60)
 
 
-def _price(rate: float | None, description: str, local: bool, query: ProviderQuery,
+def _price(rate: float | None, description: str, local: bool, query: Audio,
            policy: ProviderPolicy, snapshot: dict, snapshot_digest: Sha256, *,
            observed_on: str | None = None, sources: tuple[str, ...] = ()) -> tuple[dict, CostEstimate, EligibilityCheck]:
     observed = observed_on or snapshot["date"]
@@ -202,7 +208,7 @@ def _price(rate: float | None, description: str, local: bool, query: ProviderQue
     return evidence, cost, _check("price", within, reason)
 
 
-def cloud_price(row, query: ProviderQuery, policy: ProviderPolicy, snapshot: dict,
+def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
                 snapshot_digest: Sha256) -> tuple[dict, CostEstimate, EligibilityCheck]:
     """A cloud row's price evidence, estimate and price check at the rate charged on the policy's date.
 
@@ -246,20 +252,20 @@ def _aligner_available(policy):
 
 def _cloud_routes(query, policy, snapshot, snapshot_digest):
     credentials = _credentials(policy)
+    request, languages = policy.request, policy.languages
     routes = []
     for row in catalog.cloud_candidates():
         capabilities = row.capabilities
-        segment = "native" if native_timing(row, "segment", query) else "chunk-only"
-        word = "native" if native_timing(row, "word", query) else "unavailable"
-        supported = (query.capability == "transcribe" and query.input_kind == "audio"
-                     and (query.timing != "segment" or segment == "native")
-                     and (query.timing != "word" or word == "native" or _aligner_available(policy))
-                     and (not query.prompt or capabilities.prompt)
-                     and (not query.keywords or capabilities.keywords)
-                     and (not query.diarization or capabilities.diarization)
-                     and (capabilities.language_hints is None or len(query.languages) <= capabilities.language_hints))
+        segment = "native" if native_timing(row, "segment", policy) else "chunk-only"
+        word = "native" if native_timing(row, "word", policy) else "unavailable"
+        supported = ((policy.timing != "segment" or segment == "native")
+                     and (policy.timing != "word" or word == "native" or _aligner_available(policy))
+                     and (request["hints.prompt"] is None or capabilities.prompt)
+                     and (not request["hints.keywords"] or capabilities.keywords)
+                     and (not policy.diarization or capabilities.diarization)
+                     and (capabilities.language_hints is None or len(languages) <= capabilities.language_hints))
         evidence, cost, price = cloud_price(row, query, policy, snapshot, snapshot_digest)
-        unsupported = _unsupported_features(row, query)
+        unsupported = _unsupported_features(row, policy)
         checks = (
             _check("offline", not policy.offline, "offline-mode"),
             _check("installation", True, "engine-not-installed"),
@@ -274,8 +280,8 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
         warnings = (f"{row.shutdown.service} shutdown announced for {row.shutdown.shutdown_on}",) if row.shutdown else ()
         constraint = None
         if row.auto_requires_language_hint:
-            accepted = (bool(query.languages) and all(hint.strip() for hint in query.languages)
-                        and (capabilities.language_hints is None or len(query.languages) <= capabilities.language_hints))
+            accepted = (bool(languages) and all(hint.strip() for hint in languages)
+                        and (capabilities.language_hints is None or len(languages) <= capabilities.language_hints))
             constraint = {"auto_requires_language_hint": True, "hint_accepted": bool(accepted),
                           "observation": dict(row.language_hint_observation)}
             if not accepted:
@@ -289,22 +295,23 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
     return routes
 
 
-def native_timing(row, detail, query):
-    """Whether a cloud route returns native `detail` timing for the provider options the query forwards on it."""
-    spec = (query.features or {}).get("speakers")
-    speakers = query.diarization or spec is not None and supports(row, "speakers", spec, timing=query.timing)
+def native_timing(row, detail, policy):
+    """Whether a cloud route returns native `detail` timing for the provider options the request forwards on it."""
+    spec = (policy.features or {}).get("speakers")
+    speakers = policy.diarization or spec is not None and supports(row, "speakers", spec, timing=policy.timing)
     return row.supports_timing(detail, provider_options(row, speakers=speakers,
-                                                        mai_diarization=query.mai_diarization is not False))
+                                                        mai_diarization=policy.mai_diarization))
 
 
-def _unsupported_features(row, query):
-    """Required features the route cannot honor; None when the query requires none."""
-    required = required_features(query.features)
+def _unsupported_features(row, policy):
+    """Required features the route cannot honor; None when the request requires none."""
+    required = required_features(policy.features)
     return tuple(name for name, spec in required.items()
-                 if not supports(row, name, spec, timing=query.timing)) if required else None
+                 if not supports(row, name, spec, timing=policy.timing)) if required else None
 
 
 def _local_routes(query, policy, snapshot, snapshot_digest):
+    request, languages = policy.request, policy.languages
     paths = policy.paths or LocalPaths()
     runtimes = runtime_status(paths)
     models = {row["manifest_digest"]: row for row in model_status(paths)}
@@ -349,16 +356,15 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
             first = stages[0]
             evidence, cost, price = _price(0.0, "Local execution: no provider charge", True,
                                           query, policy, snapshot, snapshot_digest)
-            supported = (query.capability == "transcribe" and query.input_kind == "audio"
-                         and not query.prompt and not query.keywords and not query.diarization
-                         and len(query.languages) <= 1
-                         and (query.timing == "any" or getattr(candidate, query.timing + "_timing") == "native"
-                              or query.timing == "word" and candidate.engine == "cohere-transcribe"))
-            normalized = tuple(code.lower().split("-", 1)[0] for code in query.languages)
+            supported = (request["hints.prompt"] is None and not request["hints.keywords"] and not policy.diarization
+                         and len(languages) <= 1
+                         and (policy.timing == "any" or getattr(candidate, policy.timing + "_timing") == "native"
+                              or policy.timing == "word" and candidate.engine == "cohere-transcribe"))
+            normalized = tuple(code.lower().split("-", 1)[0] for code in languages)
             explicit = candidate.engine != "faster-whisper"
             language_ok = not explicit or not normalized or all(code in candidate.languages for code in normalized)
-            undeclared = any(code not in ("auto", *(candidate.languages or ())) for code in query.languages)
-            unsupported = _unsupported_features(candidate, query)
+            undeclared = any(code not in ("auto", *(candidate.languages or ())) for code in languages)
+            unsupported = _unsupported_features(candidate, policy)
             checks = (
                 _check("offline", True, "offline-mode"),
                 _check("installation", all(stage["runtime_digest"] for stage in stages), "engine-not-installed"),
@@ -380,7 +386,9 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
     return routes
 
 
-def _observe(query: ProviderQuery, policy: ProviderPolicy, *, include_local: bool = True):
+def _observe(policy: ProviderPolicy, duration_seconds: float, *, include_local: bool = True):
+    """Every route the request could take for audio of this length, with why each is or is not eligible."""
+    query = Audio(duration_seconds)
     policy = replace(policy, as_of=policy.scope()["as_of"])
     snapshot = catalog.catalog_snapshot()
     snapshot_digest = Sha256.of(json_bytes(snapshot))
@@ -392,7 +400,8 @@ def _observe(query: ProviderQuery, policy: ProviderPolicy, *, include_local: boo
         raise ProviderFailure(Problem(ErrorCode.ENGINE_NOT_INSTALLED,
             "Packaged runtime locks could not be verified", "runtime.lock",
             (Recovery("manual", {"action": "Restore the packaged runtime locks and requirements."}),))) from exc
-    scope = Sha256.of(json_bytes({"query": query.to_dict(), "policy": policy.scope(),
+    scope = Sha256.of(json_bytes({"duration_seconds": query.duration_seconds, "request_sha256": str(policy.request.digest()),
+                                 "as_of": policy.as_of,
                                  "catalog_sha256": str(snapshot_digest),
                                  "routes": [route.to_dict() for route in routes]}))
     return routes, snapshot_digest, scope
@@ -408,12 +417,11 @@ def _failure(code: ErrorCode, message: str, **arguments) -> ProviderEnvelope:
                             problems=(Problem(code, message, None, (Recovery("provider list", arguments),)),))
 
 
-def provider_list(query: ProviderQuery = ProviderQuery(0), policy: ProviderPolicy | None = None,
+def provider_list(policy: ProviderPolicy, duration_seconds: float = 0,
                   *, bounds: ProviderBounds = ProviderBounds()) -> ProviderEnvelope:
     """Observe local assets and credential presence; never construct a provider client."""
-    policy = policy or ProviderPolicy()
     try:
-        routes, snapshot_digest, scope = _observe(query, policy)
+        routes, snapshot_digest, scope = _observe(policy, duration_seconds)
     except ProviderFailure as exc:
         return ProviderEnvelope("provider list", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
     offset = 0

@@ -31,8 +31,7 @@ def detect_regions(matrix, writer, reference, plan, segmentation, directory, *, 
 
 
 def selected(reference, writer, regions, policy):
-    sources = {key: {"value": value, "source": "request"} for key, value in policy.to_dict().items()}
-    return segment_audio(reference, writer, segmenter=RegionSegmenter(regions.detected, policy, sources))
+    return segment_audio(reference, writer, segmenter=RegionSegmenter(regions.detected, policy))
 
 
 def skipped_intervals(segmentation, reference):

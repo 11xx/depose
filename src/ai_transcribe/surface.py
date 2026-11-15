@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import tempfile
 import time
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -12,7 +12,7 @@ from . import catalog
 from .acquire import SuppliedProvenance, acquire_local, acquire_url
 from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecord, Fallback,
     IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
-    ReferenceIntegrity, ResultKind, Selection, Sha256, Status, Wire, json_bytes, EngineLimits)
+    ReferenceIntegrity, ResultKind, Selection, Sha256, Status, json_bytes, EngineLimits)
 from .evidence import EvidenceWriter, verify_bundle
 from . import keys
 from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, continue_rate_limited
@@ -30,213 +30,19 @@ from .local.models import resolve_model
 from .local.preflight import preflight
 from .prepare import prepare_audio
 from .project import project, read_worker_output
-from .provider import ProviderPolicy, ProviderQuery, _observe, native_timing, unverifiable_price
-from .feature_requests import (FLAGS as FEATURE_FLAGS, PARAMETERS as FEATURE_PARAMETERS, canonical as canonical_features,
-                               required as required_features, supports as feature_supported)
-from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan, first_refusal, with_routing_recovery
+from .provider import ProviderPolicy, _observe, native_timing, unverifiable_price
+from .feature_requests import required as required_features, supports as feature_supported
+from .request import SCHEMA, TABLE, Request, refusal
+from .resolution import RoutePlan, cloud_fallback_allowed, resolve_plan, first_refusal, with_routing_recovery
 from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
-from .settings import effective_features, effective_policy, validate
-from .region_policy import effective_region_policies, region_overrides, policy_values
+from .region_policy import policy_values
 from .regions import RegionSegmenter
 from .region_pass import classify_regions
 from .summary import PRODUCER, write_summary
 from .passes import (align, identify_language, pass_record, select_layers, layer_outcomes, partial_windows,
                      controlled_partial, job_outcome, speaker_layer, word_confidence_layer, layer_incomplete)
 from .word_observations import publish as publish_word_observations
-
-
-@dataclass(frozen=True)
-class ProvideRequest(Wire):
-    source: str
-    bundle_dir: str
-    info_json: str | None = None
-    engine: str | None = None
-    model: str | None = None
-    preset: str | None = None
-    max_cost_usd: float | None = None
-    price_max_age_days: int = 90
-    offline: bool = False
-    profile: str | None = None
-    compute_type: str | None = None
-    backend: str = "auto"
-    also: tuple[str, ...] = ()
-    sort: str = "preset"
-    use_case: str | None = None
-    timing: str = "any"
-    languages: tuple[str, ...] = ()
-    prompt: str | None = None
-    keywords: tuple[str, ...] = ()
-    diarization: bool = False
-    features: dict | None = None
-    feature_sources: dict | None = None
-    features_frozen: bool = False
-    region_seconds: float = 60.0
-    retain_pcm: bool = False
-    retain_source: bool | None = None
-    keep_source_in_hold: bool = False
-    custody: dict | None = None
-    cookies_from_browser: str | None = None
-
-    prefer: str | None = None
-    fallback: bool | None = None
-    gpu_memory_margin_mb: int | None = None
-    policy_sources: dict | None = None
-    region_mode: str | None = None
-    requires_regions: bool | None = None
-    region_provider: str | None = None
-    region_options: dict | None = None
-    region_policy_sources: dict | None = None
-    cloud_retry: dict | None = None
-    cloud_retry_frozen: bool = False
-    cloud_text: dict | None = None
-    cloud_text_frozen: bool = False
-    cloud_text_legacy: bool = False
-    request_retention: str = "digest"
-
-    def to_dict(self):
-        from .cloud_retry import policy as retry_policy
-        from .cloud_turns import policy as text_policy
-        value = super().to_dict()
-        from .settings import read_settings
-        if self.retain_source is None and self.policy_sources is not None:
-            del value["retain_source"]
-        else:
-            value["retain_source"] = (self.retain_source if self.retain_source is not None
-                                      else read_settings().get("custody", {}).get("retain_source", False))
-        from .custody import validate_settings
-        if self.custody is not None or self.policy_sources is None:
-            value["custody"] = validate_settings(self.custody if self.custody is not None else read_settings().get("custody", {}))
-        else:
-            del value["custody"]
-            if not self.keep_source_in_hold:
-                del value["keep_source_in_hold"]
-        value["cloud_text"] = text_policy(self.cloud_text, frozen=self.cloud_text_frozen)
-        value["cloud_text_frozen"] = True
-        value["cloud_text_legacy"] = self.cloud_text_legacy or self.cloud_text_frozen and self.cloud_text is None
-        if not value["cloud_text_legacy"]:
-            del value["cloud_text_legacy"]
-        value["cloud_retry"] = retry_policy(self.cloud_retry, frozen=self.cloud_retry_frozen)
-        value["cloud_retry_frozen"] = True
-        value["features"], value["feature_sources"] = effective_features(
-            self.features, self.diarization, sources=self.feature_sources, frozen=self.features_frozen)
-        del value["features_frozen"]
-        resolved = effective_policy(sources=self.policy_sources, prefer=self.prefer, fallback=self.fallback,
-                                    max_cost_usd=self.max_cost_usd, gpu_memory_margin_mb=self.gpu_memory_margin_mb)
-        value.update(resolved.values, policy_sources=resolved.evidence())
-        value["region_policy_sources"] = effective_region_policies(sources=self.region_policy_sources,
-            region_mode=self.region_mode, requires_regions=self.requires_regions,
-            region_provider=self.region_provider, region_options=self.region_options)
-        defaults = {"profile": None, "compute_type": None, "backend": "auto", "also": [],
-                    "sort": "preset", "use_case": None, "timing": "any", "languages": [],
-                    "prompt": None, "keywords": [], "diarization": False, "features": None, "region_seconds": 60.0,
-                    "prefer": None, "fallback": None, "gpu_memory_margin_mb": None, "policy_sources": None,
-                    "retain_pcm": False, "cookies_from_browser": None}
-        defaults.update(region_mode=None, requires_regions=None, region_provider=None, region_options=None)
-        for key, default in defaults.items():
-            if value[key] == default:
-                del value[key]
-        return value
-
-    def reuse_dict(self):
-        value = self.to_dict()
-        if value["request_retention"] == "digest":
-            del value["request_retention"]
-        value.pop("cloud_retry", None)
-        value.pop("cloud_retry_frozen", None)
-        value.pop("feature_sources", None)
-        for key in ("retain_source", "retain_pcm", "keep_source_in_hold", "custody"):
-            value.pop(key, None)
-        return value
-
-    def __post_init__(self):
-        if self.request_retention not in ("digest", "full"):
-            raise ValueError("request_retention: expected digest or full")
-        object.__setattr__(self, "use_case", catalog.presets.canonical_use_case(self.use_case))
-        features, diarization = _requested_features(self.features, self.diarization)
-        object.__setattr__(self, "features", features)
-        object.__setattr__(self, "diarization", diarization)
-        if type(self.features_frozen) is not bool:
-            raise ValueError("features_frozen: expected boolean")
-        if self.feature_sources is not None:
-            effective_features(features, diarization, sources=self.feature_sources)
-        from .custody import validate_settings
-        if self.custody is not None:
-            validate_settings(self.custody)
-        if type(self.keep_source_in_hold) is not bool:
-            raise ValueError("keep_source_in_hold: expected boolean")
-        if self.retain_source is not None and type(self.retain_source) is not bool:
-            raise ValueError("retain_source: expected boolean")
-        if not self.source or not self.bundle_dir:
-            raise ValueError("source and bundle directory are required")
-        from .cloud_retry import policy as retry_policy
-        from .cloud_turns import policy as text_policy
-        if type(self.cloud_text_frozen) is not bool:
-            raise ValueError("cloud_text_frozen: expected boolean")
-        if type(self.cloud_text_legacy) is not bool:
-            raise ValueError("cloud_text_legacy: expected boolean")
-        if self.cloud_text_legacy and text_policy(self.cloud_text, frozen=self.cloud_text_frozen)["mai_diarization"]:
-            raise ValueError("cloud_text_legacy: automatic diarization must be disabled")
-        if self.cloud_text is not None:
-            text_policy(self.cloud_text, frozen=self.cloud_text_frozen)
-        if type(self.cloud_retry_frozen) is not bool:
-            raise ValueError("cloud_retry_frozen: expected boolean")
-        if self.cloud_retry is not None:
-            retry_policy(self.cloud_retry, frozen=self.cloud_retry_frozen)
-        region_overrides(region_mode=self.region_mode, requires_regions=self.requires_regions,
-                         region_provider=self.region_provider, region_options=self.region_options)
-        if self.region_policy_sources is not None:
-            effective_region_policies(sources=self.region_policy_sources)
-        if bool(self.engine) != bool(self.model) or self.preset and self.engine:
-            raise ValueError("select engine and model together, or a preset")
-        if self.preset is not None and self.preset not in catalog.PRESETS:
-            raise ValueError("unknown transcription preset")
-        if self.engine is not None:
-            engines = {row.engine for row in catalog.LOCAL_CANDIDATES} | {row.backend for row in catalog.cloud_candidates()}
-            if self.engine not in engines:
-                raise ValueError("unknown transcription engine")
-            if self.engine not in {row.engine for row in catalog.LOCAL_CANDIDATES} and not any(row.backend == self.engine and row.model == self.model
-                                                         for row in catalog.cloud_candidates()):
-                raise ValueError("unknown cloud transcription model")
-        if self.profile is not None or self.compute_type is not None:
-            if self.engine not in {row.engine for row in catalog.LOCAL_CANDIDATES}:
-                raise ValueError("profile and compute type require an explicit local engine and model")
-            if self.profile not in COMPUTE_TYPES:
-                raise ValueError("compute type requires an explicit cpu or cuda profile")
-            family = self.engine
-            if self.compute_type is not None and self.compute_type not in compute_types(family, self.profile):
-                raise ValueError("compute type is unsupported for the selected profile")
-        if self.offline and urlparse(self.source).scheme in ("http", "https"):
-            raise ValueError("offline acquisition requires a local source")
-        if self.info_json and urlparse(self.source).scheme in ("http", "https"):
-            raise ValueError("supplier info JSON requires a local source")
-        for key in ("prefer", "fallback", "max_cost_usd", "gpu_memory_margin_mb"):
-            if getattr(self, key) is not None:
-                validate(key, getattr(self, key))
-        if type(self.price_max_age_days) is not int or self.price_max_age_days < 0:
-            raise ValueError("price age must be a nonnegative number of days")
-        PlanRequest(ProviderQuery(0, timing=self.timing, languages=self.languages), backend=self.backend,
-                    sort=self.sort, use_case=self.use_case)
-        if not isinstance(self.region_seconds, (int, float)) or not 2 <= self.region_seconds < float("inf"):
-            raise ValueError("--chunk-seconds must be finite and at least 2 seconds")
-        if self.engine:
-            if self.backend not in ("auto", "local" if self.engine in {row.engine for row in catalog.LOCAL_CANDIDATES} else self.engine):
-                raise ValueError("--backend conflicts with the explicit model")
-            _validate_hints(self, self.engine, self.model)
-        if self.use_case:
-            designated = catalog.use_case_route(self.use_case)
-            engine, model = designated.split(":", 1)
-            if self.engine and (self.engine, self.model) != (engine, model):
-                raise ValueError(f"--for {self.use_case} selects {designated}; --model names another model")
-            if self.backend not in ("auto", engine):
-                raise ValueError(f"--backend conflicts with {designated}, the --for {self.use_case} model")
-            _validate_hints(self, engine, model)
-        for spec in self.also:
-            engine, model, _ = route_selector(spec)
-            _validate_hints(self, engine, model)
-        if self.diarization and self.timing == "word":
-            raise ValueError("--diarize does not support --timestamps word")
-
 
 
 def route_selector(spec):
@@ -263,79 +69,115 @@ def route_selector(spec):
     return engine, model, None
 
 
-def _requested_features(features, diarization):
-    """Canonical request features, keeping each mode `off` until settings resolve."""
-    off = {name for name, spec in features.items() if spec == "off" or isinstance(spec, dict)
-           and spec.get("mode") == "off"} if isinstance(features, dict) else set()
-    for name in off:
-        if name not in FEATURE_PARAMETERS:
-            raise ValueError(f"features.{name}: unknown feature")
-        if features[name] not in ("off", {"mode": "off"}):
-            raise ValueError(f"features.{name}: off takes no parameters")
-        if name == "speakers" and diarization:
-            raise ValueError("features.speakers: --diarize already requires speakers")
-    requested, diarization = canonical_features({name: spec for name, spec in features.items() if name not in off}
-                                                if off else features, diarization=diarization)
-    requested = {**(requested or {}), **{name: {"mode": "off"} for name in off}}
-    return dict(sorted(requested.items())) or None, diarization
+def named_route(request):
+    """The engine, model and profile `routing.model` names, each None when the request names no model."""
+    if request["routing.model"] is None:
+        return None, None, request["routing.profile"]
+    engine, model, profile = route_selector(request["routing.model"])
+    if profile and request["routing.profile"] and profile != request["routing.profile"]:
+        raise ValueError("routing.profile conflicts with the profile routing.model names")
+    return engine, model, profile or request["routing.profile"]
 
 
-def _validate_hints(request, engine, model):
+def admit(request: Request) -> Request:
+    """The request as a job takes it: checked against the catalog, with its paths made absolute."""
+    try:
+        if request["source.location"] is None:
+            raise ValueError("source.location: a URL or local media is required")
+        use_case = catalog.presets.canonical_use_case(request["routing.for"])
+        if use_case not in (None, *catalog.presets.USE_CASES):
+            raise ValueError("routing.for: unknown use case")
+        engine, model, profile = named_route(request)
+        backend = request["routing.backend"]
+        local_engines = {row.engine for row in catalog.LOCAL_CANDIDATES}
+        if engine is None and use_case is None and request["routing.preset"] not in catalog.PRESETS:
+            raise ValueError("routing.preset: unknown transcription preset")
+        if profile is not None or request["routing.compute_type"] is not None:
+            if engine not in local_engines:
+                raise ValueError("routing.profile and routing.compute_type need routing.model to name a local model")
+            if profile not in COMPUTE_TYPES:
+                raise ValueError("routing.compute_type needs routing.profile")
+            if request["routing.compute_type"] is not None and request["routing.compute_type"] not in compute_types(engine, profile):
+                raise ValueError("routing.compute_type is unsupported for the selected profile")
+        policy = ProviderPolicy(request)
+        if engine:
+            if backend not in ("auto", "local" if engine in local_engines else engine):
+                raise ValueError("routing.backend conflicts with routing.model")
+            _validate_hints(policy, engine, model)
+        if use_case:
+            designated = catalog.use_case_route(use_case)
+            designated_engine, designated_model = designated.split(":", 1)
+            if engine and (engine, model) != (designated_engine, designated_model):
+                raise ValueError(f"routing.for {use_case} selects {designated}; routing.model names another model")
+            if backend not in ("auto", designated_engine):
+                raise ValueError(f"routing.backend conflicts with {designated}, the routing.for {use_case} model")
+            _validate_hints(policy, designated_engine, designated_model)
+        for spec in request["routing.also"]:
+            _validate_hints(policy, *route_selector(spec)[:2])
+    except ProviderFailure:
+        raise
+    except (ValueError, TypeError) as exc:
+        raise invalid("request", str(exc)) from exc
+    paths = {"routing.for": use_case}
+    for key in ("source.location", "source.info_json", "output.dir", "output.bundle_dir"):
+        value = request[key]
+        if value is not None and not (key == "source.location" and urlparse(value).scheme in ("http", "https")):
+            paths[key] = str(Path(value).expanduser().absolute())
+    return request.with_values(paths)
+
+
+def _validate_hints(policy, engine, model):
+    request = policy.request
     candidate = next((row for row in catalog.cloud_candidates() if row.backend == engine and row.model == model), None)
     capabilities = candidate.capabilities if candidate else None
     local = next((row for row in catalog.LOCAL_CANDIDATES if row.engine == engine and row.model == model), None)
-    unsupported = [flag for flag, enabled, supported in (
-        ("--prompt", bool(request.prompt), capabilities is not None and capabilities.prompt),
-        ("--keyword", bool(request.keywords), capabilities is not None and capabilities.keywords),
-        ("--language", bool(request.languages), (capabilities.language_hints is None or len(request.languages) <= capabilities.language_hints)
-         if capabilities is not None else len(request.languages) <= 1),
-        ("--diarize", request.diarization, capabilities is not None and capabilities.diarization),
-        ("--timestamps", request.timing != "any", request.timing != "segment" or engine == "faster-whisper" or candidate is not None
-         and native_timing(candidate, request.timing, _timing_query(request))
-         and (engine == "openrouter" or capabilities.timestamps or request.diarization)),
+    languages = request["hints.languages"]
+    unsupported = [key for key, enabled, supported in (
+        ("hints.prompt", request["hints.prompt"] is not None, capabilities is not None and capabilities.prompt),
+        ("hints.keywords", bool(request["hints.keywords"]), capabilities is not None and capabilities.keywords),
+        ("hints.languages", bool(languages), (capabilities.language_hints is None or len(languages) <= capabilities.language_hints)
+         if capabilities is not None else len(languages) <= 1),
+        ("features.speakers", policy.diarization, capabilities is not None and capabilities.diarization),
+        ("features.timestamps", policy.timing != "any", policy.timing != "segment" or engine == "faster-whisper" or candidate is not None
+         and native_timing(candidate, policy.timing, policy)
+         and (engine == "openrouter" or capabilities.timestamps or policy.diarization)),
     ) if enabled and not supported]
-    unsupported += ["--max-speakers" if name == "speakers" else FEATURE_FLAGS[name]
-                    for name, spec in required_features(request.features).items()
-                    if not feature_supported(candidate or local, name, spec, timing=request.timing)]
+    unsupported += ["features.max_speakers" if name == "speakers" else f"features.{name}"
+                    for name, spec in required_features(policy.features).items()
+                    if not feature_supported(candidate or local, name, spec, timing=policy.timing)]
     if unsupported:
-        raise ValueError(f"{engine}:{model} cannot honor {', '.join(unsupported)}")
+        raise ValueError(f"{engine}:{model} cannot honor {', '.join(TABLE[key].flag for key in unsupported)}")
 
 
-def _mai_diarization(request):
-    from .cloud_turns import policy as text_policy
-    return text_policy(request.cloud_text, frozen=request.cloud_text_frozen)["mai_diarization"]
+def job_entry(request: Request, bundle_dir) -> dict:
+    """What the job store keeps of a job: the whole request, and where its bundle is written."""
+    return {**request.stored(), "bundle_dir": str(bundle_dir)}
 
 
-def _timing_query(request):
-    """The query fields that decide native timing, with features resolved as submission resolves them."""
-    features, _ = effective_features(request.features, request.diarization, sources=request.feature_sources,
-                                     frozen=request.features_frozen)
-    return ProviderQuery(0, timing=request.timing, diarization=request.diarization, features=features,
-                         mai_diarization=_mai_diarization(request))
-
-
-def _request(request):
-    try:
-        value = request if isinstance(request, ProvideRequest) else ProvideRequest.from_dict(request)
-        value = ProvideRequest.from_bytes(value.to_bytes())
-        resolved = effective_policy(sources=value.policy_sources, prefer=value.prefer, fallback=value.fallback,
-                                    max_cost_usd=value.max_cost_usd, gpu_memory_margin_mb=value.gpu_memory_margin_mb)
-        return replace(value, **resolved.values, policy_sources=resolved.evidence(), source=str(Path(value.source).expanduser().absolute())
-                       if urlparse(value.source).scheme not in ("http", "https") else value.source,
-                       bundle_dir=str(Path(value.bundle_dir).expanduser().absolute()),
-                       info_json=str(Path(value.info_json).expanduser().absolute()) if value.info_json else None)
-    except (ValueError, TypeError) as exc:
-        raise invalid("request", str(exc)) from exc
-
-
-def submit(request: ProvideRequest | dict, *, operation_key=None, store: JobStore | None = None):
-    request = _request(request)
+def submit(request: Request, *, bundle_dir=None, operation_key=None, store: JobStore | None = None):
+    """Record a job for the request. Its bundle goes to `bundle_dir`, or to the request's `output.bundle_dir`."""
+    if not isinstance(request, Request):
+        raise invalid("request", "A job takes a resolved request")
+    request = admit(request)
+    bundle_dir = bundle_dir or request["output.bundle_dir"]
+    if bundle_dir is None:
+        raise refusal("output.bundle_dir", "output.bundle_dir: a job needs a directory for its bundle")
     if store is None:
         with JobStore() as owned:
-            return submit(request, operation_key=operation_key, store=owned)
-    receipt = store.submit(request.to_dict(), operation_key=operation_key)
+            return submit(request, bundle_dir=bundle_dir, operation_key=operation_key, store=owned)
+    receipt = store.submit(job_entry(request, Path(bundle_dir).expanduser().absolute()),
+                           operation_key=operation_key or request["output.operation_key"])
     return ProviderEnvelope("submit", receipt.job_id, receipt, store.job_status(receipt.job_id).status,
                             data={"request_sha256": str(receipt.request_sha256)})
+
+
+def job_request(entry) -> Request:
+    """The request a stored job holds, read back whole; a job stored without one is refused by name."""
+    if entry.get("schema") != SCHEMA:
+        raise ProviderFailure(Problem.make(ErrorCode.JOB_OUTDATED,
+            "The job was submitted in a form that is no longer run; submit it again", field="request",
+            arguments={"bundle_dir": "fresh", "operation_key": "mint"}))
+    return Request.from_stored({key: entry[key] for key in ("schema", "request")})
 
 
 def _identifier(job_id):
@@ -360,7 +202,6 @@ def job_status(job_id, *, store: JobStore | None = None):
         data={"request_sha256": str(snapshot.submission.request_sha256),
               "bundle_dir": snapshot.submission.request["bundle_dir"],
               "custody_evidence": [location.to_dict() for location in store.custody_locations(snapshot.submission.job_id)],
-              "policy": snapshot.submission.request.get("policy_sources"),
               "fallbacks": [item.to_dict() for item in snapshot.fallbacks]})
 
 
@@ -451,20 +292,14 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
     if snapshot.submission.request.get("operation") == "correct":
         from .correct import run_correction
         return run_correction(identifier, snapshot, store=store, authority=authority)
-    request = _request({**snapshot.submission.request, "cloud_retry_frozen": True, "cloud_text_frozen": True,
-                        "features_frozen": True})
-    policy = policy or ProviderPolicy(request.price_max_age_days, request.max_cost_usd, request.offline,
-                                      prefer=request.prefer, fallback=request.fallback,
-                                      gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources,
-                     cloud_retry=request.cloud_retry)
-    policy = replace(policy, max_cost_usd=request.max_cost_usd, price_max_age_days=request.price_max_age_days,
-                     offline=request.offline, as_of=policy.scope()["as_of"], prefer=request.prefer, fallback=request.fallback,
-                     gpu_memory_margin_mb=request.gpu_memory_margin_mb, policy_sources=request.policy_sources,
-                     cloud_retry=request.cloud_retry)
+    request = job_request(snapshot.submission.request)
+    bundle_dir = snapshot.submission.request["bundle_dir"]
+    policy = replace(policy, request=request) if policy else ProviderPolicy(request)
+    policy = replace(policy, as_of=policy.scope()["as_of"])
     try:
-        store.dispatch(identifier, route="provider-pipeline", request=request.to_dict(), authority=authority,
+        store.dispatch(identifier, route="provider-pipeline", request=snapshot.submission.request, authority=authority,
                        require_unattempted=True,
-                       executor=lambda attempt: _execute(request, policy, store, attempt, runner, worker,
+                       executor=lambda attempt: _execute(request, bundle_dir, policy, store, attempt, runner, worker,
                                                          authority, http_transport, region_adapter, custodian_runner,
                                                          reporting(progress)))
     except ProviderFailure as exc:
@@ -473,48 +308,68 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
     return replace(job_result(identifier, store=store), operation="run")
 
 
-def provide(request: ProvideRequest | dict, *, wait=True, operation_key=None, store: JobStore | None = None, **options):
+def provide(request: Request, *, wait=True, bundle_dir=None, operation_key=None, store: JobStore | None = None, **options):
     if store is None:
         with JobStore() as owned:
-            return provide(request, wait=wait, operation_key=operation_key, store=owned, **options)
-    submitted = submit(request, operation_key=operation_key, store=store)
+            return provide(request, wait=wait, bundle_dir=bundle_dir, operation_key=operation_key, store=owned, **options)
+    submitted = submit(request, bundle_dir=bundle_dir, operation_key=operation_key, store=store)
     result = run(submitted.job_id, store=store, **options) if wait else submitted
     return replace(result, operation="provide", receipt=submitted.receipt)
 
 
-def _selection(request, query, policy):
-    region_options = {"region_policies": request.region_policy_sources}
-    if request.use_case:
-        return PlanRequest(query, route=catalog.use_case_route(request.use_case), use_case=request.use_case,
-                           **region_options)
-    if not request.engine:
-        return PlanRequest(query, preset=request.preset, backend=request.backend, sort=request.sort,
-                           **region_options)
-    if request.engine not in {row.engine for row in catalog.LOCAL_CANDIDATES}:
-        return PlanRequest(query, route=f"{request.engine}:{request.model}", **region_options)
-    routes, _, _ = _observe(query, policy)
-    model = request.model
-    matches = [r for r in routes if r.backend == "local" and r.engine == request.engine and r.model == model]
+def pass_routes(policy, duration_seconds):
+    """The route each pass of the request names, in order: the request's own, then each of `routing.also`.
+
+    None stands for a pass whose route planning chooses.
+    """
+    request = policy.request
+    routes = [_route(policy, duration_seconds, request["routing.for"], *named_route(request))]
+    for spec in dict.fromkeys(request["routing.also"]):
+        route = _route(policy, duration_seconds, None, *route_selector(spec))
+        if route not in routes:
+            routes.append(route)
+    return routes
+
+
+def _route(policy, duration_seconds, use_case, engine, model, profile):
+    if use_case:
+        return catalog.use_case_route(use_case)
+    if not engine:
+        return None
+    if engine not in {row.engine for row in catalog.LOCAL_CANDIDATES}:
+        return f"{engine}:{model}"
+    routes, _, _ = _observe(policy, duration_seconds)
+    matches = [r for r in routes if r.backend == "local" and r.engine == engine and r.model == model]
     if not matches:
         try:
-            model = resolve_model(model, policy.paths or LocalPaths())
+            digest = resolve_model(model, policy.paths or LocalPaths())
         except LocalError as exc:
             raise ProviderFailure(Problem.make(ErrorCode.MODEL_NOT_VERIFIED, exc.detail,
-                                               arguments={"model": request.model})) from exc
-        matches = [r for r in routes if r.backend == "local" and r.engine == request.engine and r.model_digest == model]
+                                               arguments={"model": model})) from exc
+        matches = [r for r in routes if r.backend == "local" and r.engine == engine and r.model_digest == digest]
     if not matches:
         raise invalid("model", "Local model is absent from provider observations")
-    if request.profile is not None:
-        matches = [r for r in matches if r.profile == request.profile]
+    if profile is not None:
+        matches = [r for r in matches if r.profile == profile]
     if not matches:
         raise invalid("profile", "Local route has no matching runtime profile")
-    route = next((r for r in matches if r.eligible), matches[0])
-    return PlanRequest(query, route=route.id, **region_options)
+    return next((r for r in matches if r.eligible), matches[0]).id
 
 
-def _speaker_mode(request, selected):
+def plan_digest(plans) -> Sha256:
+    """One digest for the passes a request plans: each pass's routes, the routes it skips, and why.
+
+    It covers what planning read and decided, so two requests that differ only in fields planning
+    does not read share it.
+    """
+    passes = [plan if isinstance(plan, dict) else plan.to_dict() for plan in plans]
+    return Sha256.of(json_bytes({"passes": [{key: value for key, value in entry.items() if key != "scope_sha256"}
+                                            for entry in passes]}))
+
+
+def _speaker_mode(policy, selected):
     """Speaker mode a planned route applies: required diarization, or a mode its decision applies."""
-    if request.diarization:
+    if policy.diarization:
         return "require"
     decision = (selected.features or {}).get("speakers", {})
     return decision.get("mode") if decision.get("decision") == "apply" else None
@@ -524,20 +379,20 @@ def _unavailable(code, detail, route=None):
     return Problem.make(ErrorCode(code), detail, arguments={"route": route, "operation": "local status"})
 
 
-def _recovery_directory(request, attempt):
-    return Path(request.bundle_dir).absolute().parent / "source-recovery" / str(attempt.job_id)
+def _recovery_directory(bundle_dir, attempt):
+    return Path(bundle_dir).absolute().parent / "source-recovery" / str(attempt.job_id)
 
 
-def _execute(request, policy, store, attempt, runner, worker, authority, http_transport, region_adapter, custodian_runner,
-             progress):
+def _execute(request, bundle_dir, policy, store, attempt, runner, worker, authority, http_transport, region_adapter,
+             custodian_runner, progress):
     try:
-        with EvidenceWriter(Path(request.bundle_dir), job_id=attempt.job_id, producer=PRODUCER) as writer:
+        with EvidenceWriter(Path(bundle_dir), job_id=attempt.job_id, producer=PRODUCER) as writer:
             with tempfile.TemporaryDirectory(prefix=".provider-", dir=writer.directory.parent) as work:
-                outcome = _pipeline(request, policy, store, attempt, runner, worker, writer, Path(work), authority,
+                outcome = _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, writer, Path(work), authority,
                                     http_transport, region_adapter, custodian_runner, progress)
                 if outcome.status.processing is Processing.SUCCEEDED:
                     import shutil
-                    shutil.rmtree(_recovery_directory(request, attempt), ignore_errors=True)
+                    shutil.rmtree(_recovery_directory(bundle_dir, attempt), ignore_errors=True)
                 return outcome
     except ProviderFailure as exc:
         return AttemptOutcome(Status(Processing.FAILED), problems=(exc.problem,))
@@ -546,16 +401,20 @@ def _execute(request, policy, store, attempt, runner, worker, authority, http_tr
             "Pipeline requires writable bundle storage", arguments={"operation": "store open"}),))
 
 
-def _pipeline(request, policy, store, attempt, runner, worker, writer, work, authority, http_transport, region_adapter, custodian_runner,
-              progress):
+def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, writer, work, authority, http_transport,
+              region_adapter, custodian_runner, progress):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
+    languages, retain_source, hold_only = request["hints.languages"], request["custody.retain_source"], request["custody.hold_only"]
+    plans = []
     references = []
+    references.append(record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "request", PRODUCER,
+        {"schema": SCHEMA}, Status(Processing.SUCCEEDED), (), request.document())))
     references.append(record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "request-retention",
         PRODUCER, {}, Status(Processing.SUCCEEDED), (),
-        {"mode": request.request_retention, "payload_storage": "bundle",
-         "representation": "body" if request.request_retention == "full" else "audio-free-recipe",
+        {"mode": request["evidence.requests"], "payload_storage": "bundle",
+         "representation": "body" if request["evidence.requests"] == "full" else "audio-free-recipe",
          "job_store_payload_storage": "artifact-reference"})))
     cloud_budget = CloudBudget()
     lookup_transport = http_transport if http_transport is not None else HTTPTransport()
@@ -566,25 +425,24 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
     pending_rows = ()
     try:
         from .custody import keeping_client, keep_acquired
-        client, retention_reason = keeping_client(request.retain_source, request.keep_source_in_hold,
-                                                request.custody or {}, invoke=custodian_runner)
-        retain_local = bool(request.retain_source) and client is None and not request.keep_source_in_hold
+        client, retention_reason = keeping_client(retain_source, hold_only, request.custody(), invoke=custodian_runner)
+        retain_local = retain_source and client is None and not hold_only
         progress("acquire")
-        if urlparse(request.source).scheme in ("http", "https"):
-            preserve_download = bool(request.retain_source) or request.keep_source_in_hold
-            download_work = _recovery_directory(request, attempt) if preserve_download else work
+        if urlparse(request["source.location"]).scheme in ("http", "https"):
+            preserve_download = retain_source or hold_only
+            download_work = _recovery_directory(bundle_dir, attempt) if preserve_download else work
             download_work.mkdir(parents=True, exist_ok=True)
-            acquired = acquire_url(request.source, writer, work_directory=download_work, runner=runner,
-                                   cookies_from_browser=request.cookies_from_browser, retain_source=retain_local,
+            acquired = acquire_url(request["source.location"], writer, work_directory=download_work, runner=runner,
+                                   cookies_from_browser=request["source.cookies_from_browser"], retain_source=retain_local,
                                    preserve_on_failure=preserve_download)
         else:
             provenance = None
-            if request.info_json:
-                info_bytes = read_bytes(Path(request.info_json))
+            if request["source.info_json"]:
+                info_bytes = read_bytes(Path(request["source.info_json"]))
                 info = json_object(info_bytes, "info_json")
                 format_id = info.get("format_id")
                 provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
-            acquired = acquire_local(Path(request.source), writer, provenance=provenance, retain_source=retain_local, runner=runner)
+            acquired = acquire_local(Path(request["source.location"]), writer, provenance=provenance, retain_source=retain_local, runner=runner)
         acquisition_record = EvidenceRecord.from_bytes(read_bytes(writer.directory / acquired.record.path))
         tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()
         acquisition_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
@@ -594,41 +452,31 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
              "supplier_asserted": bool(acquisition_record.data.get("provenance"))}))
         references.append(acquisition_ref)
         acquired, source_custody, custody_ref = keep_acquired(acquired, writer, client=client,
-            keep=bool(request.retain_source), only_hold=request.keep_source_in_hold, reason=retention_reason)
+            keep=retain_source, only_hold=hold_only, reason=retention_reason)
         references.append(custody_ref)
         if source_custody["disposition"] == "not-kept":
             raise invalid("custody", "Source hold failed: " + source_custody["reason"]
                           + "; source remains at " + source_custody["recovery_source"])
         derived_audio = acquired.facts.codec != "opus" or any(s.get("codec_type") != "audio" for s in acquired.facts.streams)
-        retain_audio = (not request.keep_source_in_hold and (request.retain_source is None
-                        or bool(request.retain_source) and (source_custody["disposition"] != "held" or derived_audio)))
+        retain_audio = not hold_only and retain_source and (source_custody["disposition"] != "held" or derived_audio)
         progress("prepare")
         prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner,
-                                 retain_pcm=request.retain_pcm, retain_audio=retain_audio)
-        segmentation = segment_audio(prepared, writer, segmenter=FixedSegmenter(request.region_seconds))
+                                 retain_pcm=request["evidence.reference_pcm"], retain_audio=retain_audio)
+        segmentation = segment_audio(prepared, writer, segmenter=FixedSegmenter(request["audio.chunk_seconds"]))
         planned = plan_chunks(prepared, segmentation, writer,
                               limits=EngineLimits(Producer("ai-transcribe.faster-whisper-worker", "1")))
         shared_planned = planned
         shared_segmentation = segmentation
-        query = ProviderQuery(acquired.facts.duration, timing=request.timing, languages=request.languages,
-                              prompt=bool(request.prompt), keywords=bool(request.keywords), diarization=request.diarization,
-                              features=request.features, mai_diarization=_mai_diarization(request))
-        selections = [_selection(request, query, policy)]
-        for spec in dict.fromkeys(request.also):
-            engine, model, profile = route_selector(spec)
-            extra = replace(request, engine=engine, model=model, profile=profile, compute_type=None,
-                            preset=None, backend="auto", also=(), use_case=None)
-            selection = _selection(extra, query, policy)
-            if selection not in selections:
-                selections.append(selection)
+        duration = acquired.facts.duration
+        selections = pass_routes(policy, duration)
         passes = []
         region_results, region_maps, region_plans = {}, {}, {}
         primary = None
-        confidence_mode = (request.features or {}).get("word_confidence", {}).get("mode")
+        confidence_mode = (policy.features or {}).get("word_confidence", {}).get("mode")
         confidence_chunks = {}
         completed_routes = set()
         for selection in selections:
-            if selection.route in completed_routes:
+            if selection in completed_routes:
                 continue
             if primary is not None and status.processing is Processing.CANCELLED:
                 break
@@ -638,12 +486,13 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             text_entry = None
             language_pass, window_languages = None, None
             status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
-            resolved = resolve_plan(selection, policy)
+            resolved = resolve_plan(policy, duration, route=selection)
             if resolved.data is None:
                 raise ProviderFailure(resolved.problems[0])
+            plans.append(resolved.data)
             route_plan = RoutePlan.from_dict(resolved.data)
-            execution_policy = replace(policy, prefer=route_plan.policy["prefer"], fallback=route_plan.policy["fallback"],
-                                       policy_sources=route_plan.policy["routing_policy"])
+            execution_policy = policy.with_values({"routing.prefer": route_plan.policy["prefer"],
+                                                   "routing.fallback": route_plan.policy["fallback"]})
             snapshot = published(writer.add_bytes(json_bytes(catalog.catalog_snapshot()), extension="json", role="catalog-snapshot"), "catalog")
             route_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
                 policy.scope(), resolved.status, (snapshot,), route_plan.to_dict()))
@@ -704,7 +553,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     map_key = canonical_bytes({"policy": selected.region_policy, "detected": detected.record.to_dict()})
                     if map_key not in region_maps:
                         region_maps[map_key] = segment_audio(prepared, writer,
-                            segmenter=RegionSegmenter(detected, region_policy, selected.region_policy, request.region_seconds))
+                            segmenter=RegionSegmenter(detected, region_policy, request["audio.chunk_seconds"]))
                     segmentation = region_maps[map_key]
                     skips_audio = any(r.selection is Selection.NOT_SELECTED for r in segmentation.speech_map.regions)
                     plan_key = (map_key, route.engine == "cohere-transcribe")
@@ -723,7 +572,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 local_engine = LocalEngine(_infer, worker) if route.engine == "faster-whisper" else TransformerEngine(_infer, worker)
                 engine = {"local": local_engine, "openai": OpenAIEngine(transport),
                           "openrouter": OpenRouterEngine(transport)}[route.backend]
-                if execution_plan.plan.chunks and route.engine == "cohere-transcribe" and not request.languages:
+                if execution_plan.plan.chunks and route.engine == "cohere-transcribe" and not languages:
                     from .segment import bound_plan
                     execution_plan = bound_plan(prepared, execution_plan, writer, max_input_seconds=35)
                     progress("identify-language")
@@ -735,15 +584,14 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     problems.extend(lid_problems)
                 context = EngineContext(execution_policy, store, attempt, authority, writer, work, execution_plan, prepared,
                                         route_ref, price_refs[route.id], runner, cloud_budget,
-                                        local_compute_type=request.compute_type if primary is None else None,
+                                        local_compute_type=request["routing.compute_type"] if primary is None else None,
                                         available_local_profiles=tuple(dict.fromkeys(r.profile for r in
                                             (*[s.route for s in route_plan.routes], *[s.route for s in route_plan.skipped])
                                             if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
-                                        recovery_preset=request.preset or "balanced", languages=request.languages, prompt=request.prompt,
-                                        keywords=request.keywords, timing=request.timing,
-                                        speakers=_speaker_mode(request, selected),
-                                        cloud_text=request.cloud_text, cloud_text_legacy=request.cloud_text_legacy,
-                                        request_retention=request.request_retention,
+                                        recovery_preset=request["routing.preset"], languages=languages, prompt=request["hints.prompt"],
+                                        keywords=request["hints.keywords"], timing=policy.timing,
+                                        speakers=_speaker_mode(policy, selected),
+                                        request_retention=request["evidence.requests"],
                                         window_languages=window_languages, language_ref=language_pass,
                                         progress=progress)
                 if not execution_plan.plan.chunks:
@@ -788,11 +636,11 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 text_entry["source_plan_id"] = str(shared_planned.plan.id)
                 passes.append(text_entry)
                 timing_pass, route_passes = None, [text_entry]
-                if (route.backend == "local" and request.timing == "word" and worker_status is Processing.SUCCEEDED
+                if (route.backend == "local" and policy.timing == "word" and worker_status is Processing.SUCCEEDED
                         and not any(r["record"] == "truncation" for r in rows)
                         and any(r["record"] == "segment" and r["native"]["text"] and not r["native"].get("words")
                                 for r in rows)):
-                    if not request.languages and window_languages is None:
+                    if not languages and window_languages is None:
                         progress("identify-language")
                         window_languages, lid_entry, language_pass, lid_problems = identify_language(
                             writer, planned, segmentation, prepared, policy=execution_policy, work=work,
@@ -803,7 +651,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     progress("align")
                     rows, align_entry, timing_pass, align_problems = align(writer, planned, segmentation, prepared, rows,
                         policy=execution_policy, work=work, worker=worker, infer_worker=_infer, text_ref=text_pass,
-                        language=request.languages, profile=route.profile if route.backend == "local" else None,
+                        language=languages, profile=route.profile if route.backend == "local" else None,
                         window_languages=window_languages)
                     align_entry["source_plan_id"] = str(shared_planned.plan.id)
                     passes.append(align_entry)
@@ -811,9 +659,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     problems.extend(align_problems)
                 projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
                                      references=(inference_ref, planned.record, segmentation.record),
-                                     language=request.languages[0] if request.languages else None)
-                projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass, language_ref=language_pass or (text_pass if request.languages or route.engine == "faster-whisper" else None),
-                    language_basis="identified" if language_pass else "supplier-hint" if request.languages
+                                     language=languages[0] if languages else None)
+                projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass, language_ref=language_pass or (text_pass if languages or route.engine == "faster-whisper" else None),
+                    language_basis="identified" if language_pass else "supplier-hint" if languages
                                    else "native" if route.engine == "faster-whisper" else None)
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
                     "route": route.id, "source_plan_id": str(shared_planned.plan.id),
@@ -827,7 +675,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 break
             else:
                 if failure:
-                    if not execution_policy.fallback and selection.route is None:
+                    if not execution_policy.fallback and selection is None:
                         failure = with_routing_recovery(failure, execution_policy.prefer)
                     problems.append(failure)
                 problems.extend(p for p in resolved.problems if p.code not in {item.code for item in problems})
@@ -846,9 +694,9 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             if projection is None:
                 projection = project(pending_rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
                                      references=tuple(dict.fromkeys((*references, planned.record, segmentation.record))),
-                                     language=request.languages[0] if request.languages else None)
+                                     language=languages[0] if languages else None)
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
-                    "source_plan_id": str(shared_planned.plan.id), "route": selection.route}))
+                    "source_plan_id": str(shared_planned.plan.id), "route": selection}))
                 projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
             if projection.header.options.get("route"):
                 completed_routes.add(projection.header.options["route"])
@@ -874,7 +722,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
         if cloud_budget.requests:
             progress("reconcile")
         _reconcile_safely(writer, cloud_budget, lookup_transport,
-                          max_seconds=policy.cloud_retry["generation_lookup_max_seconds"], scaled=request.timing != "any")
+                          max_seconds=policy.cloud_retry["generation_lookup_max_seconds"], scaled=policy.timing != "any")
         for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in cloud_outputs:
             try:
                 enriched = enrich_result(result, context, lookup_transport)
@@ -882,7 +730,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 _generation_error(writer, exc)
                 enriched = result
             inference, rows = enriched.evidence, enriched.rows
-            needs_alignment = (request.timing == "word" and enriched.status is Processing.SUCCEEDED
+            needs_alignment = (policy.timing == "word" and enriched.status is Processing.SUCCEEDED
                 and not any(r["record"] == "truncation" for r in rows)
                 and any(r["record"] == "segment" and r["native"]["text"] and not r["native"].get("words")
                         for r in rows))
@@ -898,7 +746,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     consumed=(context.prepared.record,), chunk_routes=enriched.chunk_routes)
                 timing_ref = None
                 if needs_alignment:
-                    if not request.languages and window_languages is None:
+                    if not languages and window_languages is None:
                         progress("identify-language")
                         window_languages, lid_entry, language_ref, lid_problems = identify_language(
                             writer, enriched.planned, segments, context.prepared, policy=context.policy,
@@ -909,16 +757,16 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                     progress("align")
                     rows, align_entry, timing_ref, align_problems = align(writer, enriched.planned, segments,
                         context.prepared, rows, policy=context.policy, work=work, worker=worker, infer_worker=_infer,
-                        text_ref=text_ref, language=request.languages, window_languages=window_languages)
+                        text_ref=text_ref, language=languages, window_languages=window_languages)
                     align_entry["source_plan_id"] = str(shared_planned.plan.id)
                     passes.append(align_entry)
                     problems.extend(align_problems)
                 updated = project(rows, enriched.planned.plan, segments.speech_map, job_id=attempt.job_id,
                     references=(inference, enriched.planned.record, segments.record),
-                    language=request.languages[0] if request.languages else None)
+                    language=languages[0] if languages else None)
                 updated = select_layers(writer, updated, text_ref=text_ref, timing_ref=timing_ref,
-                    language_ref=language_ref or (text_ref if request.languages else None),
-                    language_basis="identified" if language_ref else "supplier-hint" if request.languages else None)
+                    language_ref=language_ref or (text_ref if languages else None),
+                    language_basis="identified" if language_ref else "supplier-hint" if languages else None)
                 updated = replace(updated, header=replace(updated.header, options={**updated.header.options,
                     **{key: prior_projection.header.options[key] for key in
                        ("route", "source_plan_id", "chunk_routes") if key in prior_projection.header.options}}))
@@ -939,7 +787,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
             planned, segmentation, projection, projection_ref, inference_ref, status = primary
             speaker_requests = EvidenceRecord.from_bytes(read_bytes(writer.directory / inference_ref.path)).data.get(
                 "requests", ()) if inference_ref else ()
-            speakers = speaker_layer("require" if request.diarization else (request.features or {}).get(
+            speakers = speaker_layer("require" if policy.diarization else (policy.features or {}).get(
                 "speakers", {}).get("mode"), speaker_requests, text_available=any(
                 p["kind"] == "transcribe" and p["status"]["processing"] == "succeeded" for p in passes))
             confidence = word_confidence_layer(confidence_mode, confidence_chunks.get(projection.header.id),
@@ -953,7 +801,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                 tuple(dict.fromkeys(r for p in passes for r in (Reference.from_dict(ref) for ref in p["references"]))),
                 {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))
             references.append(passes_ref)
-            references.append(layer_outcomes(writer, projection, timing=request.timing, languages=request.languages, passes=passes,
+            references.append(layer_outcomes(writer, projection, timing=policy.timing, languages=languages, passes=passes,
                                               speakers=speakers, word_confidence=confidence))
     except KeyboardInterrupt as exc:
         if not reconciliation_started:
@@ -999,6 +847,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
          "source_custody": source_custody,
          "source_recovery_directory": str(download_work) if download_work is not None
              and download_work != work and status.processing is not Processing.SUCCEEDED else None,
+         "plan_sha256": str(plan_digest(plans)) if plans else None,
          "estimated_cost_usd": float(cloud_budget.committed_usd),
          **cost_report(cloud_budget),
          "reserved_unconfirmed_cost_usd": float(cloud_budget.unconfirmed_usd),
@@ -1158,7 +1007,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     verified_row = next((row for row in rows if row["record"] == "model-verified"), {})
     model_verification = verified_row.get("verification", model_verification)
     evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
-        {"requested_device": route.profile, "requested_compute_type": compute_type, "routing_policy": policy.policy_sources},
+        {"requested_device": route.profile, "requested_compute_type": compute_type},
         Status(Processing.UNAVAILABLE if failure else worker_status,
                ResultKind.PARTIAL if partial_windows(rows) else ResultKind.NONE), tuple(refs),
         {"engine": route.engine, "engine_version": loaded.get("versions", {}).get("faster-whisper"),

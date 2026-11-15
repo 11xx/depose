@@ -11,9 +11,8 @@ from ai_transcribe.custody import deposit_bundle
 from ai_transcribe.domain import Processing, ProviderFailure
 from ai_transcribe.everyday import _records
 from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.settings import settings_path
 from support.media_stages import FakeTools
-from support.hold_deposit import ARCHIVE_ID, HoldCLI
+from support.hold_deposit import HoldCLI
 from support.hold_deposit import transcribe
 from support.hold_deposit import custody_record
 
@@ -45,17 +44,17 @@ def test_keep_falls_back_locally_when_hold_unavailable(context, tmp_path, availa
     assert result.status.processing is Processing.SUCCEEDED
     assert result.data["source_custody"]["disposition"] == "retained-locally"
     assert result.data["source_custody"]["reason"]
-    manifest, _ = _records(Path(context[0].bundle_dir))
+    manifest, _ = _records(Path(context[0]["output.bundle_dir"]))
     assert {"acquired-media", "retained-audio"} <= {a.role for a in manifest.files}
 
 
 def test_hold_failure_after_admission_refuses_without_local_source(context, tmp_path):
     cli = HoldCLI(tmp_path / "hold")
     cli.exit = ("deposit", 6)
-    result = transcribe(context, cli=cli, custody=cli.config, keep_source_in_hold=True)
+    result = transcribe(context, cli=cli, custody=cli.config, hold_only=True)
     assert result.status.processing is Processing.FAILED
     assert "Source hold failed" in result.problems[0].message
-    manifest, records = _records(Path(context[0].bundle_dir))
+    manifest, records = _records(Path(context[0]["output.bundle_dir"]))
     assert not {"acquired-media", "retained-audio"} & {a.role for a in manifest.files}
     assert not any(r.kind == "preparation" for r in records)
 
@@ -72,36 +71,26 @@ def test_cli_hold_only_refuses_before_url_metadata_or_acquisition(tmp_path, monk
 def test_held_nonopus_preserves_prepared_audio_only_for_keep_fallback_policy(context, tmp_path, only_hold):
     cli = HoldCLI(tmp_path / "hold")
     result = transcribe(context, cli=cli, custody=cli.config, retain_source=True,
-                        keep_source_in_hold=only_hold, tools=FakeTools(codec="aac", duration=1))
+                        hold_only=only_hold, tools=FakeTools(codec="aac", duration=1))
     assert result.status.processing is Processing.SUCCEEDED
-    manifest, records = _records(Path(context[0].bundle_dir))
+    manifest, records = _records(Path(context[0]["output.bundle_dir"]))
     assert "acquired-media" not in {a.role for a in manifest.files}
     assert ("retained-audio" in {a.role for a in manifest.files}) is not only_hold
     assert next(r for r in records if r.kind == "preparation").options["retain_source"] is not only_hold
 
 
-def test_custody_configuration_and_keep_default_are_frozen_on_submission(context, tmp_path):
+def test_a_job_runs_under_the_custody_its_request_recorded(context, tmp_path):
     from ai_transcribe.provider import submit, run
     cli = HoldCLI(tmp_path / "hold")
     request, policy, store = context
-    settings = settings_path()
-    settings.parent.mkdir(parents=True)
-    settings.write_text(f'[custody]\nretain_source = true\ncustodian = "mediahold"\nroot = "{cli.root}"\narchive_id = "{ARCHIVE_ID}"\n')
-    submitted = submit(replace(request, engine="openai", model="gpt-transcribe"), store=store)
+    submitted = submit(request.with_values({"routing.model": "openai:gpt-transcribe", "custody.retain_source": True,
+                                            **{f"custody.{name}": value for name, value in cli.config.items()}}), store=store)
     snapshot = store.job_status(submitted.job_id).submission.request
-    assert snapshot["custody"] == {**cli.config, "retain_source": True}
-    assert snapshot["retain_source"] is True
-    settings.write_text('[custody]\nretain_source = false\n')
+    assert snapshot["request"]["custody"] == {**cli.config, "retain_source": True, "hold_only": False}
     result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=1), custodian_runner=cli,
                  http_transport=lambda request: HTTPResponse(200, b'{"text":"Example"}'))
     assert result.status.processing is Processing.SUCCEEDED
     assert result.data["source_custody"]["disposition"] == "held"
-
-
-def test_keep_flags_are_mutually_exclusive():
-    from ai_transcribe.cli import _parse_args
-    with pytest.raises(ProviderFailure):
-        _parse_args(["/srv/media/source.webm", "--keep-source", "--keep-source-in-hold"])
 
 
 @pytest.mark.parametrize("duration,expected", [("12.5", 12.5), ("0", 0.0), ("N/A", None), (None, None)])
@@ -146,8 +135,8 @@ def test_source_extensions_follow_mediahold_portable_limit(suffix, expected):
 
 
 def test_deposit_replay_survives_bundle_relocation(context, tmp_path):
-    assert transcribe(context, retain_source=True).status.processing is Processing.SUCCEEDED
-    directory = Path(context[0].bundle_dir)
+    assert transcribe(context, values={"custody.retain_source": True}).status.processing is Processing.SUCCEEDED
+    directory = Path(context[0]["output.bundle_dir"])
     cli = HoldCLI(tmp_path / "hold")
     first = deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
     from ai_transcribe.custody import unregister_attachment
@@ -155,7 +144,7 @@ def test_deposit_replay_survives_bundle_relocation(context, tmp_path):
     moved = tmp_path / "relocated-evidence"
     shutil.copytree(directory, moved)
     shutil.rmtree(directory)
-    Path(context[0].source).unlink()
+    Path(context[0]["source.location"]).unlink()
     result = deposit_bundle(moved, custody=cli.config, custodian_runner=cli)
     assert result.status.processing is Processing.SUCCEEDED
     requests = [request for verb, request in cli.calls if verb == "deposit"]
@@ -165,10 +154,10 @@ def test_deposit_replay_survives_bundle_relocation(context, tmp_path):
 
 def test_bundle_deposit_failure_preserves_reacquired_download(context, tmp_path):
     tools = FakeTools(duration=1)
-    assert transcribe(context, source="https://www.example.com/watch/example", info_json=None, tools=tools).status.processing is Processing.SUCCEEDED
+    assert transcribe(context, tools=tools, values={"source.location": "https://www.example.com/watch/example", "source.info_json": None}).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
     cli.exit = ("deposit", 5)
-    result = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, runner=tools)
+    result = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config, custodian_runner=cli, runner=tools)
     assert result.status.processing is Processing.FAILED
     data = result.data["source_custody"]
     assert data["hold_state"] == "indeterminate"
@@ -180,8 +169,8 @@ def test_bundle_deposit_failure_preserves_reacquired_download(context, tmp_path)
 @pytest.mark.parametrize("retained", [False, True])
 def test_thin_deposit_is_registered_against_immutable_job(context, tmp_path, retained):
     from ai_transcribe.provider import job_result
-    original = transcribe(context, retain_source=retained)
-    directory = Path(context[0].bundle_dir)
+    original = transcribe(context, values={"custody.retain_source": retained})
+    directory = Path(context[0]["output.bundle_dir"])
     before = context[2].job_status(original.job_id)
     cli = HoldCLI(tmp_path / "hold")
     deposited = deposit_bundle(directory, custody=cli.config, custodian_runner=cli, store=context[2])
@@ -205,7 +194,7 @@ def test_changed_thin_evidence_is_a_warning_and_not_transcript_corruption(contex
     from ai_transcribe.domain import ReferenceIntegrity
     original = transcribe(context)
     cli = HoldCLI(tmp_path / "hold")
-    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2])
+    deposited = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config, custodian_runner=cli, store=context[2])
     directory = Path(deposited.data["bundle_dir"])
     (directory / "manifest.json").write_bytes(b"changed manifest")
     found = job_result(original.job_id, store=context[2])
@@ -220,9 +209,9 @@ def test_cached_local_retention_retries_available_hold_after_storage_refusal(con
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
     cli.exit = ("deposit", 6)
-    first = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
+    first = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
     assert first.data["source_custody"]["disposition"] == "retained-locally"
-    second = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
+    second = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
     assert not second.data.get("reused")
     assert second.data["source_custody"]["disposition"] == "retained-locally"
     assert len([v for v, _ in cli.calls if v == "deposit"]) == 2
@@ -231,9 +220,9 @@ def test_cached_local_retention_retries_available_hold_after_storage_refusal(con
 def test_bad_current_hold_does_not_satisfy_cached_keep(context, tmp_path):
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
-    first = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2])
+    first = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config, custodian_runner=cli, store=context[2])
     (cli.root / first.data["source_custody"]["holding"]["locator"]).write_bytes(b"corrupt holding")
-    result = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
+    result = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config, custodian_runner=cli, store=context[2], only_hold=False)
     assert not result.data.get("reused")
     assert result.data["source_custody"]["disposition"] == "retained-locally"
 
@@ -243,7 +232,7 @@ def test_store_unregister_resolves_registered_aliases_and_requires_confirmation(
     from ai_transcribe.jobs import CustodyLocation
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
-    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config if held else {},
+    deposited = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config if held else {},
                               custodian_runner=cli, store=context[2], only_hold=held)
     directory = Path(deposited.data["bundle_dir"])
     alias = tmp_path / "attachment-alias"
@@ -266,7 +255,7 @@ def test_unregister_cli_allows_unavailable_or_failed_attachments_without_confirm
     cli = HoldCLI(tmp_path / "hold")
     if kind == "failed":
         cli.exit = ("deposit", 5)
-    deposited = deposit_bundle(context[0].bundle_dir, custody=cli.config, custodian_runner=cli)
+    deposited = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config, custodian_runner=cli)
     directory = Path(deposited.data["bundle_dir"])
     if kind == "missing":
         shutil.rmtree(directory)
