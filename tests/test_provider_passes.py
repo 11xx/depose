@@ -66,7 +66,7 @@ def test_explicit_extra_unsupported_flags_refuse_before_job_or_dispatch(context,
 def test_also_shares_cumulative_job_cost_ceiling(context):
     request, policy, store = context
     calls = []
-    result = provide(replace(request, engine="openai", model="gpt-transcribe", also=("openai:whisper-1",), max_cost_usd=.009),
+    result = provide(replace(request, engine="openai", model="gpt-transcribe", also=("openai:example-timed",), max_cost_usd=.009),
         store=store, policy=policy, runner=FakeTools(duration=60),
         http_transport=lambda payload: calls.append(payload) or HTTPResponse(200, b'{"text":"Example"}'))
     assert len(calls) == 1

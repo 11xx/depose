@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from ai_transcribe import catalog, cli
-from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
+from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.feature_requests import arguments
@@ -92,7 +92,7 @@ def test_optional_keeps_route_order_and_changes_the_scope_digest(policy, tmp_pat
     assert optional.scope_sha256 != plain.scope_sha256
     decisions = {e.route.id: e.features["speakers"] for e in optional.routes}
     assert decisions["openrouter:microsoft/mai-transcribe-2"] == {"mode": "optional", "decision": "apply"}
-    assert decisions["openai:gpt-4o-mini-transcribe-2025-12-15"] == {"mode": "optional", "decision": "unsupported"}
+    assert decisions["openai:example-mini"] == {"mode": "optional", "decision": "unsupported"}
     assert all(e.route.unsupported_features is None for e in optional.routes)
 
 

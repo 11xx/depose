@@ -10,6 +10,7 @@ import pytest
 from ai_transcribe.domain import ErrorCode, ProviderEnvelope, json_bytes
 from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
 from support.provider_list import install_assets
+from support import catalog as synthetic
 
 
 def rows(policy, query=None):
@@ -135,7 +136,7 @@ def test_cost_duration_ceiling_and_exact_boundary(policy):
 
 
 def test_unknown_stale_and_future_prices_fail_closed(policy):
-    assert rows(policy)["openai:gpt-4o-transcribe-diarize"]["reasons"] == ["cost-unverifiable"]
+    assert rows(policy)["openai:example-speakers"]["reasons"] == ["cost-unverifiable"]
     for as_of in ("2026-12-01", "2026-09-01"):
         stale = rows(replace(policy, as_of=as_of))["openai:gpt-transcribe"]
         assert stale["reasons"] == ["cost-unverifiable"]
@@ -157,9 +158,9 @@ def test_credential_presence_does_not_execute_configured_commands(policy, monkey
 
 def test_native_timing_does_not_claim_openrouter_word_support(policy):
     listed = rows(policy, ProviderQuery(600, timing="word"))
-    assert listed["openai:whisper-1"]["eligible"]
-    assert listed["openai:whisper-1"]["word_timing"] == "native"
-    assert "input-unsupported" in listed["openrouter:openai/whisper-1"]["reasons"]
+    assert listed["openai:example-timed"]["eligible"]
+    assert listed["openai:example-timed"]["word_timing"] == "native"
+    assert "input-unsupported" in listed["openrouter:example/retiring"]["reasons"]
 
 
 def test_paging_round_trip_and_scope_binding(policy):
@@ -214,5 +215,5 @@ def test_catalog_date_cannot_refresh_a_stale_individual_price(policy, monkeypatc
     mai = rows(policy)['openrouter:microsoft/mai-transcribe-2']
     assert mai['price_evidence']['observed_on'] == '2020-01-01'
     assert mai['price_evidence']['freshness'] == 'stale'
-    assert mai['price_evidence']['sources'] == list(catalog.presets.OPENROUTER_MAI_2.price_sources)
+    assert mai['price_evidence']['sources'] == list(synthetic.OPENROUTER_MAI_2.price_sources)
     assert 'cost-unverifiable' in mai['reasons']

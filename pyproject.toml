@@ -29,6 +29,9 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests", "war"]
+markers = [
+  "production_catalog: run against the shipped catalog instead of the invented one",
+]
 
 [tool.ruff.lint]
 select = ["E9", "F"]

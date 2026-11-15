@@ -1,7 +1,7 @@
 import time
 from dataclasses import replace
 
-from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
+from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.cloud import OpenRouterEngine, _native
 from ai_transcribe.convert import convert, verify_conversion
 from ai_transcribe.domain import (Classification, EvidenceRecord, IdKind, OpaqueId, Producer,

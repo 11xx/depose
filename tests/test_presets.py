@@ -12,6 +12,10 @@ from ai_transcribe.catalog.presets import (
     builtin_candidate,
     format_presets,
 )
+import pytest
+
+# Assertions about named rows of the shipped catalog.
+pytestmark = pytest.mark.production_catalog
 
 
 def test_wer_value_parses_leading_percentage() -> None:

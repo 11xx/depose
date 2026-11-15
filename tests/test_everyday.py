@@ -602,7 +602,7 @@ def test_source_lookup_never_reads_uncontained_record_artifacts(tmp_path, monkey
 def test_everyday_reports_retries_fallback_exact_cost_and_reuse(context, tmp_path, monkeypatch, capsys):
     from ai_transcribe import catalog
     request, policy, store = context
-    models = ("microsoft/mai-transcribe-2", "mistralai/voxtral-mini-transcribe")
+    models = ("microsoft/mai-transcribe-2", "example/steady")
     rows = tuple(next(row for row in catalog.cloud_candidates() if row.model == model) for model in models)
     monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
         "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})

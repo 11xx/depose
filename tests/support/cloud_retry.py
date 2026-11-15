@@ -22,7 +22,7 @@ def cloud(request, **options):
 
 def two_clouds(monkeypatch):
     from ai_transcribe import catalog
-    models = ("microsoft/mai-transcribe-2", "mistralai/voxtral-mini-transcribe")
+    models = ("microsoft/mai-transcribe-2", "example/steady")
     rows = tuple(next(row for row in catalog.cloud_candidates() if row.model == model) for model in models)
     monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
         "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})

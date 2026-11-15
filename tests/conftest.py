@@ -10,6 +10,7 @@ from support.isolation import COMMAND_TIMEOUT
 
 # Support modules whose fixtures every test module may request by name.
 pytest_plugins = (
+    "support.catalog",
     "support.cloud_generation",
     "support.cloud_retry",
     "support.everyday",

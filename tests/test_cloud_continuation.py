@@ -221,8 +221,8 @@ def test_continuation_can_advance_through_multiple_clouds(context, monkeypatch, 
 def test_unaffordable_continuation_candidate_is_skipped_before_dispatch(context, monkeypatch, mocked_wait):
     from ai_transcribe import catalog
     request, policy, store = context
-    first, second = "mistralai/voxtral-mini-transcribe", "microsoft/mai-transcribe-2"
-    third = "openai/whisper-large-v3-turbo"
+    first, second = "example/steady", "microsoft/mai-transcribe-2"
+    third = "example/cheapest"
     rows = tuple(next(c for c in catalog.cloud_candidates() if c.model == model) for model in (first, second, third))
     monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS, "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
     calls = []
@@ -327,7 +327,7 @@ def test_mixed_pass_summary_and_usage_preserve_all_supplier_identities(context, 
     from support.provider_surface import summary
     request, policy, store = context
     first = "microsoft/mai-transcribe-2"
-    second = "mistralai/voxtral-mini-transcribe" if same_backend else "gpt-transcribe"
+    second = "example/steady" if same_backend else "gpt-transcribe"
     rows = tuple(next(c for c in catalog.cloud_candidates() if c.model == model) for model in (first, second))
     monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS, "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
     calls = []

@@ -11,10 +11,12 @@ from ai_transcribe.cloud_timing import structured_request
 from ai_transcribe.domain import Sha256
 from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
 import support
+from support import catalog as synthetic
 
 FIXTURES = support.FIXTURES / 'features'
 
 
+@pytest.mark.production_catalog
 def test_default_wire_goldens_cover_every_cloud_candidate():
     actual = {}
     for row in catalog.cloud_candidates():
@@ -24,6 +26,7 @@ def test_default_wire_goldens_cover_every_cloud_candidate():
     assert actual == json.loads((FIXTURES / 'default-requests.json').read_bytes())
 
 
+@pytest.mark.production_catalog
 def test_matrix_and_qualification_fixtures():
     matrix = support_matrix()
     assert {r: {k: v['status'] for k,v in f.items()} for r,f in matrix.items()} == json.loads((FIXTURES / 'support-matrix.json').read_bytes())
@@ -52,8 +55,8 @@ LEGACY_FIELDS = {'prompt': {'prompt': True}, 'vocabulary': {'keywords': True},
 
 def test_capabilities_and_descriptors_agree(policy):
     """Discovery reports a legacy feature available exactly where its legacy request field is
-    admitted, and timing with the route's native details; it must not call whisper-1 timing,
-    gpt-4o-transcribe-diarize speakers or local timing and language unavailable."""
+    admitted, and timing with the route's native details; it must not call example-timed timing,
+    example-speakers speakers or local timing and language unavailable."""
     for feature, fields in LEGACY_FIELDS.items():
         routes, _, _ = provider._observe(ProviderQuery(60, **fields), policy)
         assert {r.backend for r in routes} == {'local', 'openai', 'openrouter'}
@@ -67,8 +70,8 @@ def test_capabilities_and_descriptors_agree(policy):
         assert timing['available'] == bool(native), route.id
         assert set(timing['parameters'].get('detail', {}).get('values', ())) == native, route.id
     matrix = support_matrix()
-    assert matrix['openai:whisper-1']['timing']['status'] == 'contract'
-    assert matrix['openai:gpt-4o-transcribe-diarize']['speakers']['status'] == 'contract'
+    assert matrix['openai:example-timed']['timing']['status'] == 'contract'
+    assert matrix['openai:example-speakers']['speakers']['status'] == 'contract'
     assert matrix['local:faster-whisper:large-v3']['language']['status'] == 'contract'
 
 
@@ -88,7 +91,7 @@ def test_descriptors_refuse_unattributed_or_cross_transport_qualification():
         FeatureSupport('speakers', 'openrouter', 'qualified')
     with pytest.raises(ValueError):
         FeatureSupport('speakers', 'openrouter', 'documented', Documented('openai', 'example', ('https://example.com',), '2026-10-13'))
-    q = catalog.presets.OPENROUTER_MAI_2.features['speakers'].qualifications[0]
+    q = synthetic.OPENROUTER_MAI_2.features['speakers'].qualifications[0]
     with pytest.raises(ValueError):
         replace(q, fixture='../private.json')
     with pytest.raises(ValueError):

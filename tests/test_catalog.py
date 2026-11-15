@@ -16,6 +16,10 @@ UNPROBED_ROUTES = (
     ('nvidia/nemotron-3.5-transcribe', 1.998, '2026-11-10', True, ('speakers', 'prompt', 'vocabulary')),
     ('moondream/parakeet-ultra', 1.0, '2026-11-10', True, ('timing',)),
 )
+import pytest
+
+# Assertions about named rows of the shipped catalog.
+pytestmark = pytest.mark.production_catalog
 
 
 def test_new_catalog_models_resolve_without_qualifying_advertised_features():

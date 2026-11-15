@@ -315,8 +315,8 @@ def test_alignment_preserves_exact_speaker_text_units(context, tmp_path, monkeyp
     from ai_transcribe import catalog
     candidates = catalog.cloud_candidates
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c, usd_per_1000min=6)
-        if c.model == "gpt-4o-transcribe-diarize" else c for c in candidates()))
-    source = provide(replace(request, engine="openai", model="gpt-4o-transcribe-diarize", diarization=True, timing="segment"),
+        if c.model == "example-speakers" else c for c in candidates()))
+    source = provide(replace(request, engine="openai", model="example-speakers", diarization=True, timing="segment"),
         store=store, policy=policy, runner=FakeTools(duration=3), http_transport=lambda payload: HTTPResponse(200,
             b'{"text":"Example text","segments":[{"text":"Example","start":0.25,"end":0.75,"speaker":"A"},'
             b'{"text":"text","start":0.8,"end":1.1,"speaker":"B"}]}'))

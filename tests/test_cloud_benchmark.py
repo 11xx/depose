@@ -339,7 +339,7 @@ def test_preview_shows_cost_and_ledger_without_transport_or_assets(tmp_path, mon
 
 def test_unverifiable_duration_price_refuses_even_in_preview():
     with pytest.raises(ValueError, match="price unavailable"):
-        cloud.estimates(bench.variants(config("openai:gpt-4o-transcribe-diarize")),
+        cloud.estimates(bench.variants(config("openai:example-speakers")),
                         [{"slice": {"start": 0, "end": 60}}])
 
 
@@ -382,7 +382,7 @@ def test_cloud_named_slice_keeps_shifted_source_clock_and_word_scores(tmp_path):
     clip = recordings["recordings"][0]
     clip.update(source_start=2, reference_segments=[{"start": 12, "end": 13, "text": "Example"}],
                 word_boundaries=[{"start": 12, "end": 13, "words": [{"start": 12.25, "end": 12.75, "text": "Example"}]}])
-    settings = config("openai:whisper-1")
+    settings = config("openai:example-timed")
     settings["slices"] = {"synthetic": {"windows": [{"id": "middle", "start": 10, "end": 20}]}}
     tools = FakeTools(duration=61.25)
     tools.decode_offset = 2
@@ -424,7 +424,7 @@ def test_openrouter_carried_timing_cannot_bypass_generation_identity(tmp_path, m
 
 
 def test_benchmark_uses_generation_identity_to_project_qualified_scribe_words(tmp_path):
-    from ai_transcribe.catalog.presets import OPENROUTER_SCRIBE_V2
+    from support.catalog import OPENROUTER_SCRIBE_V2
 
     qualification = OPENROUTER_SCRIBE_V2.structured_timing
 
@@ -484,7 +484,7 @@ def test_transport_upload_subdivision_stays_inside_reserved_cost(tmp_path, monke
     from support.cloud import TransportTools
 
     candidates = catalog.cloud_candidates()
-    model = "assemblyai/universal-3-5-pro"
+    model = "example/wave-only"
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: [replace(c,
         media_policy=replace(c.media_policy, max_chunk_bytes=70000)) if c.model == model else c for c in candidates])
     recordings = corpus(tmp_path, duration=4)
@@ -507,7 +507,7 @@ def test_unencodable_cloud_arm_retains_failure_without_dispatch(tmp_path, monkey
     from support.cloud import TransportTools
 
     candidates = catalog.cloud_candidates()
-    model = "assemblyai/universal-3-5-pro"
+    model = "example/wave-only"
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: [replace(c,
         media_policy=replace(c.media_policy, max_chunk_bytes=1)) if c.model == model else c for c in candidates])
     recordings = corpus(tmp_path, duration=4)
@@ -559,7 +559,7 @@ def test_cloud_plus_local_alignment_uses_existing_evidence_pass(tmp_path, monkey
     raw = {"text": " Example text "}
     if native:
         raw["words"] = [{"word": "Example", "start": .1, "end": .2}, {"word": "text", "start": .2, "end": .3}]
-    report, = run(tmp_path, config("openai:whisper-1", passes=["qwen3-align"]), corpus=recordings, paths=paths,
+    report, = run(tmp_path, config("openai:example-timed", passes=["qwen3-align"]), corpus=recordings, paths=paths,
                     transport=lambda r: HTTPResponse(200, json.dumps(raw).encode()),
                     launcher=engine_worker(policy, tmp_path, monkeypatch, calls, failure=failure))
     assert calls == ["qwen3-align"]

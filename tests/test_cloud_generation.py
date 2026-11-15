@@ -188,7 +188,7 @@ def test_live_mai_qualification_projects_lookup_verified_timing(context, timing)
 
 def test_live_mai_fixture_replayed_without_diarization_is_not_qualified_timing(context):
     # Rejects native timing accepted for a request shape the retained qualification never observed.
-    from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
+    from support.catalog import OPENROUTER_MAI_2
     from ai_transcribe.cloud_timing import normalize
     from support.project import fixture
 
@@ -273,7 +273,7 @@ def test_unqualified_route_stays_chunk_timed(context):
     raw.pop("model")
     raw.pop("provider")
     request, policy, store = context
-    request = replace(request, engine='openrouter', model='microsoft/mai-transcribe-1.5')
+    request = replace(request, engine='openrouter', model='example/predecessor')
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=1), http_transport=Transport([
         HTTPResponse(200, json.dumps(raw).encode(), headers={"x-generation-id": "gen-timing"})]))
     directory = Path(request.bundle_dir)
@@ -287,7 +287,7 @@ def test_all_pass_dispatches_precede_lookup_and_duplicate_ids_keep_reservations(
     transport = Transport([
         HTTPResponse(200, b'{"text":"Example"}', headers={"x-generation-id": "gen-shared"}),
         HTTPResponse(200, b'{"text":"Other"}', headers={"x-generation-id": "gen-shared"})])
-    result, directory = execute(context, transport, also=("openai/whisper-large-v3-turbo",))
+    result, directory = execute(context, transport, also=("example/cheapest",))
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert [event[0] for event in transport.events] == ["transcription", "transcription", "lookup"]
     report = _route_report(records(directory))
@@ -486,7 +486,7 @@ def test_interrupted_lookup_labels_every_unreconciled_request(context, tmp_path)
                      headers={"x-generation-id": "gen-first"}),
         HTTPResponse(200, b'{"text":"Other","usage":{"cost":0}}',
                      headers={"x-generation-id": "gen-second"})], interrupt)
-    result, directory = execute(context, transport, also=("openai/whisper-large-v3-turbo",))
+    result, directory = execute(context, transport, also=("example/cheapest",))
     assert result.status.processing is Processing.CANCELLED
     retained = records(directory)
     report = _route_report(retained)

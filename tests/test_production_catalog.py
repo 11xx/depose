@@ -1,0 +1,92 @@
+"""What must hold of every row of the shipped catalog, whatever its rows are."""
+import json
+from datetime import date
+
+import pytest
+
+import support
+from ai_transcribe import catalog
+from ai_transcribe.catalog import presets
+from ai_transcribe.domain import Sha256
+
+pytestmark = pytest.mark.production_catalog
+
+
+def declared_rows():
+    """Every cloud row as declared, before `cloud_candidates` folds rows that share an id."""
+    return (*presets.CATALOG_CANDIDATES, *presets.SPECIAL_CANDIDATES.values(),
+            *(row for preset in presets.PRESETS.values() for row in preset.candidates))
+
+
+def test_the_shipped_catalog_is_the_one_under_test():
+    assert catalog.PRESETS is presets.PRESETS
+    assert not any(row.model.startswith("example") for row in catalog.cloud_candidates())
+
+
+def test_every_priced_row_has_a_dated_price_and_its_sources():
+    snapshot = date.fromisoformat(catalog.catalog_snapshot()["date"])
+    for row in catalog.cloud_candidates():
+        route = f"{row.backend}:{row.model}"
+        assert date.fromisoformat(row.price_observed_on) <= snapshot, route
+        assert row.price, route
+        if row.usd_per_1000min is None:
+            continue
+        assert row.usd_per_1000min > 0, route
+        assert row.price_sources and all(source.startswith("https://") for source in row.price_sources), route
+
+
+def test_route_ids_are_unique():
+    rows = {}
+    for row in declared_rows():
+        assert rows.setdefault((row.backend, row.model), row) is row, f"{row.backend}:{row.model} is declared twice"
+    assert len(catalog.cloud_candidates()) == len(rows)
+    local = [(row.engine, row.model) for row in catalog.LOCAL_CANDIDATES]
+    assert len(local) == len(set(local))
+
+
+def test_every_preset_and_designation_names_a_row_that_exists():
+    routes = {f"{row.backend}:{row.model}": row for row in catalog.cloud_candidates()}
+    for name, preset in catalog.PRESETS.items():
+        assert preset.name == name and preset.candidates
+        models = [row.model for row in preset.candidates]
+        assert len(models) == len(set(models)), name
+        assert all(row.usd_per_1000min is not None for row in preset.candidates), name
+    assert set(catalog.use_case_routes()) == set(presets.USE_CASES)
+    assert set(catalog.use_case_routes().values()) <= set(routes)
+    assert set(presets.USE_CASE_ALIASES.values()) <= set(presets.USE_CASES)
+    assert presets.SPECIAL_CANDIDATES["timestamps"].supports_timing("word")
+    assert presets.SPECIAL_CANDIDATES["diarized"].capabilities.diarization
+    assert all(presets.builtin_candidate(row.model) is not None for row in routes.values())
+
+
+def test_the_retained_rosters_still_match():
+    """Each dated roster keeps the routes of the one before, and the catalog names every route of the latest."""
+    rosters = sorted((json.loads(path.read_text()) for path in (support.FIXTURES / "cloud").glob("openrouter-roster-*.json")),
+                     key=lambda roster: roster["observed_on"])
+    assert rosters
+    for earlier, later in zip(rosters, rosters[1:]):
+        assert set(earlier["models"]) <= set(later["models"])
+    for roster in rosters:
+        date.fromisoformat(roster["observed_on"])
+        Sha256.parse(roster["source_sha256"])
+        assert len(roster["models"]) == len(set(roster["models"]))
+    assert {row.model for row in catalog.cloud_candidates() if row.backend == "openrouter"} == set(rosters[-1]["models"])
+    assert rosters[-1]["observed_on"] <= catalog.catalog_snapshot()["date"]
+
+
+def test_every_retained_qualification_fixture_still_matches_its_row():
+    qualified = [row for row in catalog.cloud_candidates() if row.structured_timing]
+    assert qualified
+    for row in qualified:
+        qualification = row.structured_timing
+        retained = (support.REPOSITORY / qualification.fixture).read_bytes()
+        assert qualification.fixture_sha256 == str(Sha256.of(retained)), row.model
+        live = json.loads(retained)
+        assert live["http_status"] == 200 and live["observed_on"] == qualification.observed_on
+        assert live["requested_model"] == qualification.requested_model == row.model
+        assert live["requested_provider"] == qualification.requested_provider
+        assert tuple(live["granularities"]) == qualification.granularities
+    for row in catalog.cloud_candidates():
+        attempt = row.timing_qualification_attempt
+        if attempt:
+            assert attempt["fixture_sha256"] == str(Sha256.of((support.REPOSITORY / attempt["fixture"]).read_bytes()))

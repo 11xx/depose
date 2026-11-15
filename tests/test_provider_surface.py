@@ -24,6 +24,7 @@ from ai_transcribe.surface import ProvideRequest
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import records, summary, fake_worker, subprocess_assets, load_failure_worker
+from support import catalog as synthetic
 
 
 def copied_digests(value):
@@ -373,7 +374,7 @@ def test_default_price_freshness_boundary(context, monkeypatch, age, eligible):
     from ai_transcribe.cloud import HTTPResponse
 
     request, policy, store = context
-    candidate = catalog.presets.OPENAI_GPT_TRANSCRIBE
+    candidate = synthetic.OPENAI_GPT_TRANSCRIBE
     monkeypatch.setattr(catalog, 'PRESETS', {
         'balanced': replace(catalog.PRESETS['balanced'], candidates=(candidate,)),
     })

@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from ai_transcribe.evidence import read_bytes
-from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
+from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.cloud import _native
 from ai_transcribe.cloud_timing import normalize
 from ai_transcribe.domain import TimingOrigin

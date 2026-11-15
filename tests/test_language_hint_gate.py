@@ -6,10 +6,11 @@ from ai_transcribe import catalog, everyday
 from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Processing, Status
 from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
 from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
+from support import catalog as synthetic
 
 
-@pytest.mark.parametrize("candidate", [catalog.presets.OPENROUTER_VOXTRAL_SMALL,
-                                      catalog.presets.OPENROUTER_VOXTRAL_MINI_3B])
+@pytest.mark.parametrize("candidate", [synthetic.OPENROUTER_NEEDS_HINT_SMALL,
+                                      synthetic.OPENROUTER_NEEDS_HINT])
 def test_automatic_hint_gate_and_explicit_warning(policy, monkeypatch, candidate):
     monkeypatch.setitem(catalog.PRESETS, "hint-test", catalog.presets.Preset("hint-test", "test", (candidate,)))
     identifier = f"{candidate.backend}:{candidate.model}"
@@ -34,13 +35,13 @@ def test_automatic_hint_gate_and_explicit_warning(policy, monkeypatch, candidate
 
 
 def test_explicit_constraint_cannot_bypass_policy(policy):
-    request = PlanRequest(ProviderQuery(60), route="openrouter:mistralai/voxtral-mini-3b-2507")
+    request = PlanRequest(ProviderQuery(60), route="openrouter:example/needs-hint")
     for blocked in (replace(policy, offline=True), replace(policy, credentials={}), replace(policy, max_cost_usd=0)):
         assert not RoutePlan.from_dict(resolve_plan(request, blocked).data).routes
 
 
 def test_explicit_warnings_are_retained_and_printed(policy, capsys):
-    plan = resolve_plan(PlanRequest(ProviderQuery(60), route="openrouter:mistralai/voxtral-mini-3b-2507"), policy)
+    plan = resolve_plan(PlanRequest(ProviderQuery(60), route="openrouter:example/needs-hint"), policy)
     records = [EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", Producer("test", "1"), {},
                               Status(Processing.SUCCEEDED), (), plan.data)]
     report = everyday._route_report(records)
@@ -51,7 +52,7 @@ def test_explicit_warnings_are_retained_and_printed(policy, capsys):
 
 def test_hint_acceptance_is_independent_of_other_capability_failures(policy):
     result = provider_list(ProviderQuery(60, languages=("fr",), timing="segment"), policy, bounds=ProviderBounds(100))
-    row = next(row for row in result.data["routes"] if row["id"] == "openrouter:mistralai/voxtral-mini-3b-2507")
+    row = next(row for row in result.data["routes"] if row["id"] == "openrouter:example/needs-hint")
     assert row["selection_constraints"]["hint_accepted"]
     assert any(check["reason"] == "input-unsupported" for check in row["checks"])
 
@@ -59,7 +60,7 @@ def test_hint_acceptance_is_independent_of_other_capability_failures(policy):
 def test_provider_cli_warns_explicit_also_before_dispatch(capsys):
     from ai_transcribe.provider_cli import warn_explicit_language_hints
     from ai_transcribe.surface import ProvideRequest
-    request = ProvideRequest("example.wav", "example-bundle", also=("openrouter:mistralai/voxtral-mini-3b-2507",))
+    request = ProvideRequest("example.wav", "example-bundle", also=("openrouter:example/needs-hint",))
     warn_explicit_language_hints(request)
     assert "language-hint-required" in capsys.readouterr().err
     warn_explicit_language_hints(replace(request, languages=("fr",)))

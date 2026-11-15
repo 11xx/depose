@@ -7,7 +7,7 @@ import pytest
 
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe import cli
-from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
+from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse, OpenAIEngine, OpenRouterEngine
 from ai_transcribe.cloud_timing import normalize, structured_request
 from ai_transcribe.cloud_turns import DEFAULTS, assemble, policy, regroup

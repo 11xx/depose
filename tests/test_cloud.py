@@ -131,7 +131,7 @@ def test_bounded_or_interrupted_response_declares_gap(context, interrupted):
 ])
 def test_cloud_projection_preserves_available_timing(context, native, origin, words):
     request, policy, store = context
-    request = cloud_request(request, "whisper-1")
+    request = cloud_request(request, "example-timed")
     tools = FakeTools(duration=1)
     tools.decode_offset = 4
     result = provide(request, store=store, policy=policy, runner=tools,
@@ -193,9 +193,9 @@ def test_price_is_rechecked_before_each_request(context, monkeypatch, change, co
 
 @pytest.mark.parametrize("model,extension,cap", [
     ("microsoft/mai-transcribe-2", "ogg", 10 * 1024 * 1024),
-    ("mistralai/voxtral-small-24b-2507-stt", "ogg", 10 * 1024 * 1024),
-    ("assemblyai/universal-3-5-pro", "wav", 7 * 1024 * 1024 // 2),
-    ("meta/muse-voice-transcribe-1.0", "wav", 10 * 1024 * 1024),
+    ("example/needs-hint-small", "ogg", 10 * 1024 * 1024),
+    ("example/wave-only", "wav", 7 * 1024 * 1024 // 2),
+    ("example/wave-open", "wav", 10 * 1024 * 1024),
 ])
 def test_openrouter_uses_measured_catalog_contract(context, model, extension, cap):
     request, policy, store = context
@@ -229,7 +229,7 @@ def test_openrouter_uses_measured_catalog_contract(context, model, extension, ca
 def test_upload_subdivision_retains_parent_intervals_and_projection_lineage(context, monkeypatch):
     from ai_transcribe import catalog
     request, policy, store = context
-    model = "assemblyai/universal-3-5-pro"
+    model = "example/wave-only"
     original = catalog.cloud_candidates
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c,
         media_policy=replace(c.media_policy, max_chunk_bytes=70000)) if c.model == model else c for c in original()))
@@ -296,7 +296,7 @@ def test_cloud_fallback_order_and_terminal_results(context, status, expected_cal
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60), http_transport=transport)
     assert result.status.processing is processing, result.to_dict()
     expected = ["microsoft/mai-transcribe-2", "microsoft/mai-transcribe-2" if status == 500
-                else "mistralai/voxtral-mini-transcribe"]
+                else "example/steady"]
     assert calls == expected[:expected_calls]
     assert summary(Path(request.bundle_dir))["inference"]["fallback_reason"] == "engine-not-installed"
     if status in (404, 500):
@@ -344,7 +344,7 @@ def test_cloud_word_ownership_keeps_token_separation(context):
             {"word":"Example", "start":1.1, "end":1.4},
             {"word":"Next", "start":1.5, "end":1.8}]}
         return HTTPResponse(200, json.dumps(raw).encode())
-    provide(cloud_request(request, "whisper-1"), store=store, policy=policy,
+    provide(cloud_request(request, "example-timed"), store=store, policy=policy,
                      runner=TransportTools(duration=62), http_transport=transport)
     data = summary(Path(request.bundle_dir))
     rows = [json.loads(line) for line in read_bytes(Path(request.bundle_dir) / data["projection"]["file"]).splitlines()]
@@ -404,7 +404,7 @@ def test_fallback_crosses_backends_using_the_same_shared_plan(context):
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == [("openrouter", "microsoft/mai-transcribe-2"),
-                     ("openrouter", "mistralai/voxtral-mini-transcribe"), ("openai", "gpt-transcribe")]
+                     ("openrouter", "example/steady"), ("openai", "gpt-transcribe")]
     directory = Path(request.bundle_dir)
     plans = [r for r in records(directory) if r.kind == "transport-plan"]
     assert len({r.options["source_plan_id"] for r in plans}) == 1
@@ -415,9 +415,9 @@ def test_fallback_crosses_backends_using_the_same_shared_plan(context):
     assert not result.problems and verify_bundle(directory) == ()
 
 
-@pytest.mark.parametrize("backend,model,extension", [("openai", "whisper-1", "m4a"),
+@pytest.mark.parametrize("backend,model,extension", [("openai", "example-timed", "m4a"),
     ("openrouter", "microsoft/mai-transcribe-2", "ogg"),
-    ("openrouter", "assemblyai/universal-3-5-pro", "wav")])
+    ("openrouter", "example/wave-only", "wav")])
 def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_path, command_timeout, backend, model,
                                                                     extension):
     import shutil
@@ -481,7 +481,7 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
 
 def test_cloud_does_not_dispatch_a_final_sliver(context):
     request, policy, store = context
-    request = replace(request, engine="openrouter", model="openai/whisper-large-v3-turbo", max_cost_usd=.01)
+    request = replace(request, engine="openrouter", model="example/cheapest", max_cost_usd=.01)
     intervals = []
     def transport(payload):
         attempt = store.job_status(job_id).attempts[-1]
@@ -506,7 +506,7 @@ def test_cloud_does_not_dispatch_a_final_sliver(context):
 def test_transport_balances_three_children_above_the_minimum(context, monkeypatch):
     from ai_transcribe import catalog
     request, policy, store = context
-    model = "assemblyai/universal-3-5-pro"
+    model = "example/wave-only"
     original = catalog.cloud_candidates
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c,
         media_policy=replace(c.media_policy, max_chunk_bytes=70000)) if c.model == model else c for c in original()))
@@ -536,7 +536,7 @@ def test_transport_balances_three_children_above_the_minimum(context, monkeypatc
 def test_transport_refuses_uploads_that_require_subminimum_children(context, monkeypatch, duration, cap):
     from ai_transcribe import catalog
     request, policy, store = context
-    model = "assemblyai/universal-3-5-pro"
+    model = "example/wave-only"
     original = catalog.cloud_candidates
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c,
         media_policy=replace(c.media_policy, max_chunk_bytes=cap)) if c.model == model else c for c in original()))

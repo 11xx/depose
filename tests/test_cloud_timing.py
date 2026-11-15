@@ -7,7 +7,7 @@ import pytest
 
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe import catalog
-from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
+from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.cloud_timing import TimingObservation, normalize
 from ai_transcribe.domain import Processing, SampleClock, Sha256, TimingOrigin
@@ -19,6 +19,7 @@ from support.project import end, fixture, projection, start
 from support.provider_surface import records, summary
 from support.cloud_timing import FIXTURES, response, qualified
 import support
+from support import catalog as synthetic
 
 
 def install_qualification(monkeypatch, granularities=('segment', 'word')):
@@ -326,8 +327,8 @@ def test_segment_qualification_does_not_advertise_words(context, monkeypatch):
 def test_direct_diarized_segment_request_requires_diarization(context):
     request, _, _ = context
     with pytest.raises(ValueError, match='cannot honor'):
-        replace(request, engine='openai', model='gpt-4o-transcribe-diarize', timing='segment')
-    assert replace(request, engine='openai', model='gpt-4o-transcribe-diarize', timing='segment', diarization=True)
+        replace(request, engine='openai', model='example-speakers', timing='segment')
+    assert replace(request, engine='openai', model='example-speakers', timing='segment', diarization=True)
 
 
 def planned_routes(context, **options):
@@ -347,7 +348,7 @@ def test_timed_plan_skips_mai_when_its_forwarded_shape_has_no_timing_qualificati
     """A timed job that withholds MAI diarization plans routes whose forwarded shape qualifies native timing."""
     # Rejects planning MAI first, whose azure: {} request the qualification never accepts, leaving chunk-only text.
     routes, query = planned_routes(context, timing=timing, cloud_text={'mai_diarization': False})
-    assert routes == ['openai:whisper-1']
+    assert routes == ['openai:example-timed']
     assert query['mai_diarization'] is False
 
 
@@ -356,7 +357,7 @@ def test_timed_plan_keeps_mai_when_its_forwarded_shape_qualifies(context, option
     """MAI stays first while it forwards diarization, by default or because a speaker request applies on it."""
     # Rejects dropping MAI for a shape that qualifies, or a plan query whose bytes change without the setting.
     routes, query = planned_routes(context, timing='segment', **options)
-    assert routes == ['openrouter:microsoft/mai-transcribe-2', 'openai:whisper-1']
+    assert routes == ['openrouter:microsoft/mai-transcribe-2', 'openai:example-timed']
     assert query.get('mai_diarization', 'absent') == ('absent' if not options else False)
 
 
@@ -408,7 +409,7 @@ def test_qualification_requires_complete_catalog_coordinates(changes):
 def test_live_qualification_refusal_replays_offline(context):
     request, policy, store = context
     retained = response('mai-qualification-429')
-    candidate = catalog.presets.OPENROUTER_MAI_2
+    candidate = synthetic.OPENROUTER_MAI_2
     request = replace(request, engine='openrouter', model=candidate.model)
     calls=[]
     body=json.dumps(retained['response']).encode()

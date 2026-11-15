@@ -86,6 +86,7 @@ def test_unmeasured_admission_proceeds_and_cpu_does_not_probe(monkeypatch):
     assert admission.admit_gpu("cpu", "large-v3", "int8", 512)["status"] == "not-applicable"
 
 
+@pytest.mark.production_catalog
 def test_compute_model_and_unknown_requirements_are_explicit():
     cohere = catalog.gpu_memory_requirement("cohere-transcribe", "bfloat16")
     assert (cohere.peak_mb, cohere.provenance, cohere.units) == (4919, "measured", "MiB")
@@ -115,6 +116,7 @@ def test_alignment_memory_admission_scales_with_padded_window_and_records_estima
     assert observed[0]["required_mb"] > 8192
 
 
+@pytest.mark.production_catalog
 def test_alignment_memory_is_measured_only_within_the_sampled_window_and_estimated_beyond():
     for seconds in (None, 0, 12.5, 35):
         sampled = catalog.gpu_memory_requirement("qwen3-align", "bfloat16", input_seconds=seconds)

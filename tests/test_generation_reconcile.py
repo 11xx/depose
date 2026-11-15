@@ -32,7 +32,7 @@ def source_bundle(context):
         HTTPResponse(200, b'{"text":"Example"}', headers={"x-generation-id": "gen-known"}),
         HTTPResponse(200, b'{"text":"Other","usage":{"cost":0}}', headers={"x-generation-id": "gen-later"})],
         lambda identifier: metadata(identifier, .001) if identifier == "gen-known" else HTTPResponse(401, b'{"error":{}}'))
-    result, directory = execute(context, transport, also=("openai/whisper-large-v3-turbo",))
+    result, directory = execute(context, transport, also=("example/cheapest",))
     assert result.status.processing is Processing.SUCCEEDED
     return directory
 
@@ -145,7 +145,7 @@ def test_cancellation_does_not_confirm_zeros_in_unvisited_requests(context):
     def interrupt(_):
         raise KeyboardInterrupt
     transport.lookup = interrupt
-    result, source = execute(context, transport, also=("openai/whisper-large-v3-turbo",))
+    result, source = execute(context, transport, also=("example/cheapest",))
     assert result.status.processing is Processing.CANCELLED
     assert transport.events[-1] == ("lookup", "gen-first")
     outcome = next(r.data for r in records(source) if r.kind == "provider-outcome")

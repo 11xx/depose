@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from ai_transcribe import cli
-from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
+from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.domain import Processing, ProviderFailure, Sha256, json_bytes
 from ai_transcribe.everyday import _saved_signature, _signature
 from ai_transcribe.evidence import read_bytes
