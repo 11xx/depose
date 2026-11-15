@@ -721,3 +721,68 @@ def test_a_fifo_where_a_file_should_be_is_refused_at_once(stores, place):
     stores.registry.write_bytes(b"#" * (1 << 20))
     stores.registry.chmod(0o600)
     assert isinstance(promptly(keys.read_registry, fifo), ValueError)  # a registry is small
+
+
+# --- what may be recorded and shown ---------------------------------------------------------
+
+def test_a_key_inside_an_argument_is_refused_and_command_arguments_are_never_shown(stores, capsys):
+    # Claim: nothing key-shaped is recorded, wherever it sits in a word, and a command store is shown as its
+    # program only. Rejects a whole-word check, and a listing, message or repr that carries the arguments.
+    for arguments in (["use", "openai", "command", "example-helper", f"Authorization: Bearer {SENTINEL}"],
+                      ["use", "openai", "command", "example-helper", f"--key={SENTINEL}"],
+                      ["use", "openai", f"pass:example/prefix.{SENTINEL}"],
+                      ["use", "openai", f"secret-service={SENTINEL}"],
+                      ["set", "openai", "--store", f"pass:example/{SENTINEL}/entry"]):
+        assert keys.main(arguments, stdin=io.StringIO("example-key")) == 2
+    assert not stores.home.exists() and SENTINEL not in "".join(capsys.readouterr())
+    assert keys.main(["use", "openai", "command", f"{stores.bin}/pass", "show", "--example-account", ENTRY]) == 0
+    stores.pass_entry(ENTRY, "example-key")
+    assert keys.main(["list"]) == 0 and keys.main(["list", "--json"]) == 0
+    shown = "".join(capsys.readouterr()) + repr(keys.read_registry()) + str(keys.source("openai"))
+    assert "command: pass" in shown and "example-account" not in shown and ENTRY not in shown
+    assert "--example-account" in stores.registry.read_text()  # the registry is where the arguments are
+    assert "must not carry a secret" in keys.help_text()
+    (stores.bin / "pass").unlink()
+    with pytest.raises(keys.KeyUnavailable) as missing:
+        keys.resolve("openai")
+    assert "example-account" not in str(missing.value) and "example-account" not in json.dumps(missing.value.problem.to_dict())
+
+
+# --- the file store and entry names ---------------------------------------------------------
+
+def test_key_use_refuses_the_file_store_so_forget_deletes_only_what_set_wrote(stores, capsys):
+    # Claim: the file store holds only what `key set --store file` wrote. Rejects adopting a file made
+    # elsewhere, which `key forget` would then delete, and trusting a hand-edited record of one.
+    stores.home.mkdir(parents=True, mode=0o700)
+    stores.key_files.mkdir(mode=0o700)
+    existing = stores.key_files / "openai"
+    existing.write_text("example-existing-key\n")
+    existing.chmod(0o600)
+    assert keys.main(["use", "openai", "file"]) == 2
+    assert "ai-transcribe key set openai --store file" in capsys.readouterr().err
+    assert keys.main(["forget", "openai"]) == 0
+    assert existing.read_text() == "example-existing-key\n" and not stores.registry.exists()
+    stores.registry.write_text('[stores.openai]\nstore = "file"\n')
+    stores.registry.chmod(0o600)
+    existing.chmod(0o644)
+    with pytest.raises(ValueError) as refused:
+        keys.read_registry()
+    assert "example-existing-key" not in str(refused.value)
+    assert keys.main(["forget", "openai"]) == 0  # the record goes; a file that fails the checks is left alone
+    assert existing.exists() and "left in place" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("entry", ["../outside", "/absolute/example", "example/../../outside", "example//entry",
+                                   "./example", "example/.", "example/"])
+def test_a_pass_entry_name_is_confined_to_the_password_store(stores, entry):
+    # Claim: an entry name is a relative path inside the password store. Rejects an absolute path, an empty
+    # component and a `.` or `..` component, on the command line and in a hand-edited registry.
+    assert keys.main(["use", "openai", f"pass:{entry}"]) == 2
+    assert keys.main(["set", "openai", "--store", f"pass:{entry}"], stdin=io.StringIO("example-key")) == 2
+    assert not stores.home.exists() and stores.called() == ""
+    stores.home.mkdir(parents=True, mode=0o700)
+    stores.registry.write_text(f'[stores.openai]\nstore = "pass:{entry}"\n')
+    stores.registry.chmod(0o600)
+    with pytest.raises(ValueError):
+        keys.resolve("openai")
+    assert stores.called() == ""

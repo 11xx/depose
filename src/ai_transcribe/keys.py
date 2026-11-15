@@ -20,7 +20,6 @@ import math
 import os
 import re
 import secrets
-import shlex
 import shutil
 import signal
 import stat
@@ -65,7 +64,8 @@ class Store:
     """A place a key is kept, as the registry records it and the command line names it."""
     kind: str  # pass, secret-service, file or command
     entry: str | None = None
-    command: tuple[str, ...] = ()
+    # Arguments are kept for the lookup and never shown: only the program's name is.
+    command: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def spec(self) -> str:
@@ -120,9 +120,10 @@ NOT_A_KEY = "this names where a key is kept and is never the key; give the key t
 
 
 def looks_like_key(text: str) -> bool:
-    if _KEY_PREFIX.fullmatch(text):
+    """Whether anything key-shaped sits anywhere in the text: a known key prefix, or a long mixed token."""
+    if _KEY_PREFIX.search(text):
         return True
-    return bool(_KEY_TOKEN.fullmatch(text)) and any(c.isdigit() for c in text) and any(c.isalpha() for c in text)
+    return any(any(c.isdigit() for c in token) and any(c.isalpha() for c in token) for token in _KEY_TOKEN.findall(text))
 
 
 def data_directory() -> Path:
@@ -141,6 +142,8 @@ def parse_store(spec, command=()) -> Store:
     """A store from its name. No message repeats the name: a key pasted in its place must not be echoed."""
     if not isinstance(spec, str):
         raise ValueError(f"expected a store: {STORES}")
+    if looks_like_key(spec):
+        raise ValueError(f"the store name holds something that looks like a key; {NOT_A_KEY}")
     if spec != "command" and command:
         raise ValueError("only the command store takes further arguments")
     if spec in ("secret-service", "file"):
@@ -150,14 +153,15 @@ def parse_store(spec, command=()) -> Store:
                 or any(not isinstance(item, str) or not item for item in command)):
             raise ValueError("the command store takes the command that prints the key, as separate arguments")
         if any(looks_like_key(item) for item in command):
-            raise ValueError(f"a command argument looks like a key; {NOT_A_KEY}")
+            raise ValueError(f"a command argument holds something that looks like a key; {NOT_A_KEY}")
         return Store("command", command=tuple(command))
     if spec.startswith("pass:"):
         entry = spec[len("pass:"):]
-        if looks_like_key(entry) or looks_like_key(entry.rsplit("/", 1)[-1]):
-            raise ValueError(f"the pass entry looks like a key; {NOT_A_KEY}")
         if not entry or entry.startswith("-") or any(c.isspace() or not c.isprintable() for c in entry):
             raise ValueError("pass:ENTRY takes the entry's name in the password store")
+        if any(component in ("", ".", "..") for component in entry.split("/")):
+            raise ValueError("pass:ENTRY takes a relative name inside the password store: no leading or doubled "
+                             "slash, and no `.` or `..` component")
         return Store("pass", entry=entry)
     raise ValueError(f"unknown store; expected one of {STORES}")
 
@@ -448,7 +452,8 @@ def _search(backend: Backend, timeout: float) -> str:
 
 
 def _recorded(kept: Store) -> Source:
-    detail = {"pass": kept.entry, "command": shlex.join(kept.command), "file": UNENCRYPTED}.get(kept.kind, "")
+    detail = {"pass": kept.entry, "command": Path(kept.command[0]).name if kept.command else "",
+              "file": UNENCRYPTED}.get(kept.kind, "")
     return Source(kept.kind, detail or f"service={SERVICE}", "registry")
 
 
@@ -726,10 +731,11 @@ def _use(arguments) -> int:
         raise ValueError(usage)
     command = arguments[2:]
     kept = parse_store(arguments[1], command[1:] if command[:1] == ["--"] else command)
+    if kept.kind == "file":
+        raise ValueError("key use cannot record the file store: it holds only a key that `key set` wrote. Pipe an "
+                         f"existing key file into `ai-transcribe key set {backend} --store file`")
     _record(read_registry(verify=False), backend, kept)
     print(f"{backend}: recorded {_recorded(kept)}; no key was read")
-    if kept.kind == "file":
-        print(f"{backend}: the key is expected {UNENCRYPTED}, in {key_file(backend)}")
     return 0
 
 
@@ -788,7 +794,8 @@ def help_text() -> str:
         *(f"  {verb.ljust(width)}  {line}" for verb, line in VERBS), "",
         f"BACKEND  {', '.join(BACKENDS)}",
         f"STORE    {STORES}", "",
-        f"The file store keeps the key {UNENCRYPTED}; a command store is read-only.",
+        f"The file store keeps the key {UNENCRYPTED} and is written only by set.",
+        "A command store is read-only; its arguments are recorded in the registry and must not carry a secret.",
         "A key is never an argument, and no verb prints one.",
         f"Stores are recorded in {registry_path()}, which never holds a key."])
 
