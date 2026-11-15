@@ -1,35 +1,25 @@
 import json
-import shutil
 import socket
 import subprocess
 import sys
 from decimal import localcontext
 from pathlib import Path
-
 import pytest
-
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.convert import (ConversionDescriptor, convert, descriptor_path,
                                   UntimedProjectionError, UnrepresentableTimingError, verify_conversion)
 from ai_transcribe.domain import ErrorCode, EvidenceManifest, Problem, ProviderFailure, Sha256, TimingOrigin, json_bytes
 from ai_transcribe.evidence import verify_bundle
-import support
+from support.convert import FIXTURE, TIMED, OUTPUTS, rewrite_projection
 
-FIXTURE = support.FIXTURES / "conversion"
-TIMED = "projection-00000000000000000000000000000004"
+
 UNTIMED = "projection-00000000000000000000000000000005"
+
+
 SYNTHESIZED = "projection-00000000000000000000000000000006"
-OUTPUTS = {"md": "transcript.md", "vtt": "transcript.vtt", "srt": "transcript.srt",
-           "segments-jsonl": "segments.jsonl"}
+
+
 NON_TIMED = ("md", "segments-jsonl")
-
-
-@pytest.fixture
-def bundle(tmp_path):
-    directory = tmp_path / "bundle"
-    shutil.copytree(FIXTURE / "bundle", directory)
-    assert verify_bundle(directory) == ()
-    return directory
 
 
 def snapshot(directory):
@@ -214,20 +204,6 @@ def test_conversion_requires_no_inference_credentials_network_or_subprocess(bund
     convert(bundle, projection=TIMED, format="md", output=tmp_path / "transcript.md")
 
 
-@pytest.mark.parametrize("format", OUTPUTS)
-def test_cli_subprocess_acceptance(bundle, tmp_path, command_timeout, format):
-    output = tmp_path / OUTPUTS[format]
-    command = [sys.executable, "-m", "ai_transcribe", "convert", str(bundle), "--projection", TIMED,
-               "--format", format, "--output", str(output)]
-    process = subprocess.run([*command, "--json"], capture_output=True, timeout=command_timeout)
-    assert process.returncode == 0, process.stderr.decode()
-    assert process.stdout == read_bytes(descriptor_path(output))
-    assert json.loads(process.stdout)["schema"] == "ai-transcribe-conversion/1"
-    again = subprocess.run(command, capture_output=True, timeout=command_timeout)
-    assert again.returncode == 0 and b"Wrote" in again.stdout
-    assert verify_conversion(bundle, output) == ()
-
-
 def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path, command_timeout):
     command = [sys.executable, "-m", "ai_transcribe", "convert", str(bundle), "--json"]
     invalid = subprocess.run(command, capture_output=True, timeout=command_timeout)
@@ -238,20 +214,6 @@ def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path, command_
                               "--output", str(tmp_path / "result.md")], capture_output=True, timeout=command_timeout)
     assert corrupt.returncode == 1
     assert json.loads(corrupt.stdout)["problems"][0]["code"] == "bundle-invalid"
-
-
-def rewrite_projection(bundle, projection, transform):
-    path = bundle / f"projections/{projection}.jsonl"
-    rows = list(map(json.loads, read_bytes(path).splitlines()))
-    transform(rows)
-    body = b"".join(json_bytes(row) for row in rows)
-    path.write_bytes(body)
-    manifest_path = bundle / "manifest.json"
-    manifest = json.loads(read_bytes(manifest_path))
-    artifact = next(row for row in manifest["projections"] if row["path"] == f"projections/{projection}.jsonl")
-    artifact.update(sha256=str(Sha256.of(body)), bytes=len(body))
-    manifest_path.write_bytes(json_bytes(manifest))
-    assert verify_bundle(bundle) == ()
 
 
 @pytest.mark.parametrize("format", ["vtt", "srt"])
@@ -535,55 +497,6 @@ def test_retained_whole_second_coverage_range_remains_verifiable(bundle, tmp_pat
     output.write_bytes(body)
     descriptor_path(output).write_bytes(descriptor.to_bytes())
     assert verify_conversion(bundle, output) == ()
-
-
-@pytest.mark.parametrize("format", ["md", "vtt", "srt"])
-def test_long_human_transcript_has_compact_trimmed_utterances(bundle, tmp_path, format):
-    count = 1579
-    def long_transcript(rows):
-        template = rows[1]
-        rows[1:] = [{**template, "id": f"record-{index + 256:032x}", "text": " I'll wait… next. ",
-                     "start": index * 5.7, "end": index * 5.7 + 1, "speaker": None, "words": []}
-                    for index in range(count)]
-    rewrite_projection(bundle, TIMED, long_transcript)
-    output = tmp_path / OUTPUTS[format]
-    descriptor = convert(bundle, projection=TIMED, format=format, output=output)
-    body = read_bytes(output).decode("utf-8")
-    assert len(descriptor.mappings) == count
-    assert body.count("I'll wait… next.") == count
-    assert "  I'll" not in body and "next. " not in body
-    if format == "md":
-        assert len(body.strip().split("\n\n")) == count + 1
-        assert "### " not in body and "record-" not in body and "\\." not in body
-    assert verify_conversion(bundle, output) == ()
-
-
-@pytest.mark.parametrize("detector_failed", [False, True])
-def test_markdown_notes_only_failed_detectors_across_completed_cores(tmp_path, detector_failed):
-    from ai_transcribe.domain import Classification, EvidenceRecord, Processing, ResultKind, Status
-    from ai_transcribe.evidence import EvidenceWriter
-    from support.project import P, end, fixture, projection, segment, start
-
-    classifications = [Classification.UNCLASSIFIED] * 151 + [
-        Classification.UNKNOWN if detector_failed else Classification.UNCLASSIFIED]
-    plan, speech_map = fixture(classifications)
-    rows = [row for chunk in plan.chunks for row in (start(chunk), segment(chunk), end(chunk))]
-    projected = projection(plan, speech_map, rows)
-    directory = tmp_path / "completed-bundle"
-    status = Status(Processing.SUCCEEDED, ResultKind.NONEMPTY)
-    with EvidenceWriter(directory, job_id=projected.header.job_id, producer=P, status=status) as writer:
-        writer.add_record(EvidenceRecord(speech_map.id, "segmentation", P, {}, status,
-                                        data={"speech_map": speech_map.to_dict()}))
-        writer.add_record(EvidenceRecord(plan.id, "chunk-plan", P, {}, status, data={"plan": plan.to_dict()}))
-        writer.add_projection(projected.header, projected.records)
-        writer.finish()
-    assert verify_bundle(directory) == ()
-    output = tmp_path / "transcript.md"
-    convert(directory, projection=str(projected.header.id), format="md", output=output)
-    body = read_bytes(output).decode("utf-8")
-    assert len(projected.utterances) == body.count("Example") == 152
-    assert len(projected.coverage) == body.count("*(coverage: classification unknown)*") == int(detector_failed)
-    assert verify_conversion(directory, output) == ()
 
 
 def chunk_turns(rows):

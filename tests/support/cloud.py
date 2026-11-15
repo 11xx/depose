@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 
@@ -26,3 +27,7 @@ class TransportTools(FakeTools):
                 output.write_bytes(f"encoded {start}:{end}".encode())
             return subprocess.CompletedProcess(argv, 0, b"", b"example transport log")
         return super().__call__(argv)
+
+
+def cloud_request(request, model="gpt-transcribe"):
+    return replace(request, engine="openai", model=model)

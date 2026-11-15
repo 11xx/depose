@@ -1,21 +1,15 @@
-import json
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
 from ai_transcribe import catalog, cli
 from support.catalog import OPENROUTER_MAI_2
-from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
-from ai_transcribe.evidence import read_bytes
+from ai_transcribe.domain import ErrorCode, ProviderFailure
 from ai_transcribe.feature_requests import arguments
-from ai_transcribe.provider import ProviderBounds, ProviderQuery, provide, provider_list
+from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
 from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
 from ai_transcribe.surface import ProvideRequest, _request
-from support.media_stages import FakeTools
 from support.provider_list import install_assets
-from support.cloud_turns import ConfirmedMai
-from support.provider_surface import records, summary
 import support
 
 FIXTURES = support.FIXTURES / "cloud"
@@ -168,21 +162,3 @@ def test_requests_without_features_keep_their_encodings(policy, tmp_path):
     assert "features" not in plan["request"]["query"] and all("features" not in e for e in plan["routes"])
 
 
-@pytest.mark.parametrize("fixture,labelled", [("alternating-speakers", True), ("alternating-lines", False)])
-@pytest.mark.parametrize("mode", ["optional", "prefer"])
-def test_requested_speakers_are_exposed_and_their_absence_keeps_the_text(context, fixture, labelled, mode):
-    # Rejects requested speakers left hidden on a capable route, or a missing label failing the transcript.
-    request, policy, store = context
-    request = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model, features={"speakers": mode})
-    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=20),
-                     http_transport=ConfirmedMai(read_bytes(FIXTURES / f"{fixture}.json")))
-    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    directory = Path(request.bundle_dir)
-    data = summary(directory)
-    rows = [json.loads(line) for line in read_bytes(directory / data["projection"]["file"]).splitlines()]
-    utterances = [r for r in rows if r["kind"] == "utterance"]
-    assert utterances and all((u["speaker"] is not None) == labelled for u in utterances)
-    assert (rows[0]["options"].get("speaker_scope") == "chunk-local") is labelled
-    layers = next(r for r in records(directory) if r.kind == "evidence-layers").data["layers"]
-    assert layers["speakers"]["state"] == ("available" if labelled else "failed")
-    assert layers["speakers"]["requested"] == mode and result.status.result_kind.value == "nonempty"

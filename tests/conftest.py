@@ -13,16 +13,31 @@ pytest_plugins = (
     "support.catalog",
     "support.cloud_generation",
     "support.cloud_retry",
+    "support.convert",
     "support.everyday",
     "support.hf_snapshot",
     "support.isolation",
     "support.local_assets",
-    "support.local_benchmark",
     "support.provider_list",
     "support.provider_surface",
     "support.regions",
     "support.transformer_worker",
 )
+
+
+def pytest_addoption(parser):
+    parser.addoption("--skips-fail", action="store_true",
+                     help="Report a skipped test as failed: the run owes every test it names.")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if report.skipped and item.config.getoption("--skips-fail") and not hasattr(report, "wasxfail"):
+        reason = report.longrepr[2] if isinstance(report.longrepr, tuple) else str(report.longrepr)
+        report.outcome = "failed"
+        report.longrepr = f"skipped in a run where skips fail: {reason}"
+    return report
 
 
 @pytest.fixture(scope="session")

@@ -87,7 +87,7 @@ stay below 500 KB, including repeated cap reductions. Integrity tests require
 planning to reject changed native sidecars and changed region records.
 
 ```sh
-uv run pytest -q tests/test_frame_parity.py
+uv run pytest -q tests/publication/test_frame_parity.py
 PHONOTOPE_BIN=/opt/phonotope/bin/phonotope uv run pytest -q
 ```
 

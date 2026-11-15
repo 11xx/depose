@@ -403,7 +403,7 @@ AI_TRANSCRIBE_SMOKE_AUDIO=/path/to/prepared.wav \
 AI_TRANSCRIBE_SMOKE_SECONDS=5 \
 AI_TRANSCRIBE_SMOKE_PROFILE=cuda \
 AI_TRANSCRIBE_SMOKE_COMPUTE_TYPE=float16 \
-uv run --offline pytest -q tests/test_local_worker.py::test_real_owned_worker_smoke
+uv run --offline pytest -q tests/publication/test_local_worker.py::test_real_owned_worker_smoke
 ```
 
 The profile defaults to CPU with INT8. CUDA defaults to FLOAT16 when its compute

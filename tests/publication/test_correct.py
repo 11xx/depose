@@ -1,72 +1,21 @@
 import json
 from dataclasses import replace
 from pathlib import Path
-
 import pytest
-
 from ai_transcribe.convert import convert, read_projection, verify_conversion
 from ai_transcribe.correct import correct
-from ai_transcribe.domain import ErrorCode, EvidenceRecord, Processing, ProviderFailure, ResultKind, Utterance
+from ai_transcribe.domain import ErrorCode, EvidenceRecord, Processing, ProviderFailure, ResultKind
 from ai_transcribe.evidence import read_bytes, verify_bundle
 from ai_transcribe.everyday import render
-from ai_transcribe.provider import job_result, provide
+from ai_transcribe.provider import provide
 from support.cohere_route import engine_worker, install
 from support.media_stages import FakeTools
 from support.provider_surface import fake_worker
 from support.region_pass import FakeAdapter, register
 from support.regions import low, vocal
 from support.correct import RULE, rules, worker_with, transcribe, contribution
-
-
-def tree(directory):
-    return {str(p.relative_to(directory)): p.read_bytes() for p in sorted(directory.rglob("*")) if p.is_file()}
-
-
-def offline(monkeypatch):
-    """Fail on any socket, HTTP client, credential lookup or child process."""
-    calls = []
-
-    def refuse(*args, **kwargs):
-        calls.append(args)
-        raise AssertionError("corrections must not reach networks, credentials or processes")
-    for target in ("socket.socket.connect", "socket.create_connection", "socket.getaddrinfo", "httpx.Client.send",
-                   "subprocess.Popen", "ai_transcribe.keys.resolve", "ai_transcribe.keys.source",
-                   "ai_transcribe.keys._ask"):
-        monkeypatch.setattr(target, refuse)
-    return calls
-
-
-def transformation(directory):
-    """The transformation record named by the bundle's own contribution, never an inherited one."""
-    return EvidenceRecord.from_bytes(read_bytes(directory / contribution(directory).data["correction"]["transformation"]["path"]))
-
-
-def utterances(directory, projection):
-    return [row for row in read_projection(directory, projection)[1] if isinstance(row, Utterance)]
-
-
-def test_correction_publishes_separate_projection_offline_and_leaves_source_bytes(context, tmp_path, monkeypatch):
-    """A correction adds a contribution beside unchanged evidence; it never mutates the source or reaches out."""
-    source = transcribe(context, tmp_path)
-    before = tree(source)
-    calls = offline(monkeypatch)
-    result = correct(source, rules(RULE), store=context[2])
-    assert result.status.processing is Processing.SUCCEEDED and not result.problems and not calls
-    assert tree(source) == before
-    destination = Path(result.data["bundle_dir"])
-    assert verify_bundle(destination) == ()
-    selected = contribution(destination)
-    original, corrected = selected.data["projection"]["id"], selected.data["correction"]["projection"]["id"]
-    assert result.data["projection_id"] == original and result.data["corrected_projection_id"] == corrected
-    assert {u.text for u in utterances(destination, original)} == {" whispr then"}
-    assert {u.text for u in utterances(destination, corrected)} == {" Whisper then"}
-    assert str(read_projection(destination)[0].id) == original
-    record = transformation(destination)
-    document = read_bytes(destination / record.data["rules"]["document"]["path"])
-    assert document == rules(RULE) and record.data["rules"]["snapshot"]["rules"][0]["id"] == RULE["id"]
-    assert record.data["counts"]["edits"] == 2 and not record.data["no_op"]
-    assert all(e["projection_sha256"] == selected.data["consumed"][0]["sha256"] for e in record.data["edits"])
-    assert job_result(result.job_id, store=context[2]).data["corrected_projection_id"] == corrected
+from support.correct import tree, offline, transformation, utterances
+from ai_transcribe.provider import job_result
 
 
 def test_timed_words_keep_ownership_order_speakers_timings_and_drop_text_confidence(context, tmp_path):
@@ -280,3 +229,27 @@ def test_cli_correct_prints_handles_offline_and_refuses_invalid_rules(context, t
         assert main(["correct", str(source), "--rules", str(path)]) == 2
         problem = json.loads(capsys.readouterr().out)["problems"][0]
         assert (problem["code"], problem["field"]) == ("invalid-request", "rules")
+
+
+def test_correction_publishes_separate_projection_offline_and_leaves_source_bytes(context, tmp_path, monkeypatch):
+    """A correction adds a contribution beside unchanged evidence; it never mutates the source or reaches out."""
+    source = transcribe(context, tmp_path)
+    before = tree(source)
+    calls = offline(monkeypatch)
+    result = correct(source, rules(RULE), store=context[2])
+    assert result.status.processing is Processing.SUCCEEDED and not result.problems and not calls
+    assert tree(source) == before
+    destination = Path(result.data["bundle_dir"])
+    assert verify_bundle(destination) == ()
+    selected = contribution(destination)
+    original, corrected = selected.data["projection"]["id"], selected.data["correction"]["projection"]["id"]
+    assert result.data["projection_id"] == original and result.data["corrected_projection_id"] == corrected
+    assert {u.text for u in utterances(destination, original)} == {" whispr then"}
+    assert {u.text for u in utterances(destination, corrected)} == {" Whisper then"}
+    assert str(read_projection(destination)[0].id) == original
+    record = transformation(destination)
+    document = read_bytes(destination / record.data["rules"]["document"]["path"])
+    assert document == rules(RULE) and record.data["rules"]["snapshot"]["rules"][0]["id"] == RULE["id"]
+    assert record.data["counts"]["edits"] == 2 and not record.data["no_op"]
+    assert all(e["projection_sha256"] == selected.data["consumed"][0]["sha256"] for e in record.data["edits"])
+    assert job_result(result.job_id, store=context[2]).data["corrected_projection_id"] == corrected

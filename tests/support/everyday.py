@@ -1,3 +1,4 @@
+from support.provider_surface import fake_worker
 from pathlib import Path
 import json
 
@@ -7,7 +8,6 @@ from ai_transcribe.evidence import read_bytes
 from ai_transcribe import cli, everyday
 from ai_transcribe.cloud import HTTPResponse
 from support.media_stages import FakeTools
-from support.provider_surface import fake_worker
 
 
 @pytest.fixture
@@ -36,3 +36,7 @@ def current(path):
 def transcript(capsys):
     captured = capsys.readouterr()
     return Path(captured.out.strip().splitlines()[-1]), captured.err
+
+
+def tree(path):
+    return {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}

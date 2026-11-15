@@ -1,5 +1,4 @@
 import json
-import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -7,22 +6,19 @@ from pathlib import Path
 import pytest
 
 from ai_transcribe.acquire import acquire_local, acquire_url
-from ai_transcribe.custody import reference_audio, resolve_source, validate_settings
-from ai_transcribe.domain import EvidenceRecord, ProviderFailure, Sha256
-from ai_transcribe.evidence import read_bytes, verify_bundle
+from ai_transcribe.custody import resolve_source, validate_settings
+from ai_transcribe.domain import ProviderFailure, Sha256
+from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.prepare import prepare_audio
 from ai_transcribe.settings import read_settings, settings_path
 from ai_transcribe.surface import ProvideRequest, submit
 from ai_transcribe.jobs import JobStore
 from support.evidence import writer
 from support.media_stages import FakeTools
+from support.custody import records
 
 CONFIG = {"custodian": "mediahold", "root": "/srv/media/archive",
           "archive_id": "00000000-0000-0000-0000-000000000001"}
-
-
-def records(output):
-    return [EvidenceRecord.from_bytes(read_bytes(output.directory / item.path)) for item in output.manifest.records]
 
 
 def acquisition(output, source, *, retain=False):
@@ -115,30 +111,6 @@ def test_reacquisition_pins_recorded_format_and_refuses_url_revision(tmp_path, c
         assert len(tools.argv) == 1
         assert tools.argv[0][tools.argv[0].index("-f") + 1] == acquired.data["format_id"]
         assert "--dump-single-json" not in tools.argv[0]
-
-
-@pytest.mark.parametrize("codec", ["opus", "aac", "opus-video"])
-def test_real_reference_reproduction_without_retained_media(tmp_path, command_timeout, codec):
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        pytest.skip("FFmpeg required")
-    source = tmp_path / ("source.wav" if codec == "aac" else "source.mkv")
-    argv = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.25"]
-    if codec == "opus-video":
-        argv += ["-f", "lavfi", "-i", "color=size=16x16:rate=10:duration=0.25", "-c:v", "ffv1"]
-    argv += ["-c:a", "pcm_s16le" if codec == "aac" else "libopus", str(source)]
-    subprocess.run(argv, capture_output=True, check=True, timeout=command_timeout)
-    with writer(tmp_path / "bundle") as output:
-        acquired = acquire_local(source, output)
-        with prepare_audio(acquired, output, work_directory=tmp_path, retain_audio=False) as prepared:
-            expected = prepared.content
-        output.finish()
-        assert not {"acquired-media", "retained-audio", "reference-pcm"} & {a.role for a in output.manifest.files}
-        preparation = next(r for r in records(output) if r.kind == "preparation")
-        work = tmp_path / "replay"
-        work.mkdir()
-        result = reference_audio(output.directory, output.manifest, records(output), preparation, work)
-        assert str(Sha256.of(result.read_bytes())) == str(expected.sha256)
-        assert verify_bundle(output.directory) == ()
 
 
 @pytest.mark.parametrize("value", [{"retain_source": 1}, {"custodian": "other"},

@@ -181,7 +181,7 @@ The opt-in integration test runs CPU detection and verifies synthetic bundles
 against a real executable when `PHONOTOPE_BIN` is set:
 
 ```sh
-PHONOTOPE_BIN=/opt/phonotope/bin/phonotope uv run pytest -q tests/test_phonotope.py
+PHONOTOPE_BIN=/opt/phonotope/bin/phonotope uv run pytest -q tests/publication/test_phonotope.py
 ```
 
 If a mode comes from built-in family defaults and no provider is registered,
