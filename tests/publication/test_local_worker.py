@@ -6,19 +6,22 @@ import pytest
 from ai_transcribe.local import worker
 from ai_transcribe.local.assets import write_json
 from ai_transcribe.local.launch import launch_worker
-import dataclasses
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import time
-import wave
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from ai_transcribe.local.assets import MODEL_MANIFEST, LocalError, LocalPaths, read_json
-from ai_transcribe.local.models import build_manifest, import_model
+from ai_transcribe.local.models import import_model
 from ai_transcribe.local.runtime import LOCKS, install_runtime, prune_runtimes, runtime_lock, verify_runtime
 from support.local_assets import asset_identity
+from support import local_worker
+from support.local_worker import Segment, FakeEngine, run, records
+
+
+job = local_worker.job
 
 
 @pytest.mark.owned_runtime
@@ -45,120 +48,6 @@ def test_real_owned_worker_smoke(tmp_path):
     assert rows[-1]["completed_chunks"] == 1
     loaded = next(row for row in rows if row["record"] == "loaded")
     assert loaded["versions"]["faster-whisper"] and loaded["versions"]["ctranslate2"]
-
-
-@dataclasses.dataclass
-class Word:
-    start: float = 0.25
-    end: float = 0.75
-    word: str = " Example"
-    probability: float = 0.875
-
-
-@dataclasses.dataclass
-class Segment:
-    id: int = 1
-    seek: int = 0
-    start: float = 0.25
-    end: float = 0.75
-    text: str = " Example."
-    tokens: tuple[int, ...] = (42, 43)
-    temperature: float = 0.0
-    avg_logprob: float = -0.375
-    compression_ratio: float = 1.25
-    no_speech_prob: float = 0.125
-    words: tuple[Word, ...] = dataclasses.field(default_factory=lambda: (Word(),))
-
-
-@dataclasses.dataclass
-class Info:
-    language: str = "en"
-    language_probability: float = 0.9375
-    transcription_options: dict = dataclasses.field(default_factory=lambda: dict(worker.DECODING))
-
-
-class FakeEngine(ModuleType):
-    def __init__(self, outcomes):
-        super().__init__("faster_whisper")
-        self.__version__ = "example-engine-version"
-        self.outcomes = outcomes
-        self.loads = []
-        self.calls = []
-        engine = self
-
-        class Model:
-            def __init__(self, path, **kwargs):
-                engine.loads.append((path, kwargs))
-                self.model = SimpleNamespace(device=kwargs["device"], compute_type=kwargs["compute_type"])
-                self.feature_extractor = SimpleNamespace(sampling_rate=100)
-
-            def transcribe(self, audio, **kwargs):
-                outcome = engine.outcomes[len(engine.calls)]
-                engine.calls.append((audio, kwargs))
-
-                def generate():
-                    for value in outcome:
-                        if isinstance(value, BaseException):
-                            raise value
-                        yield value
-
-                return generate(), Info()
-
-        self.WhisperModel = Model
-
-
-def write_wav(path, samples, *, rate=100, channels=1, width=2):
-    with wave.open(str(path), "wb") as out:
-        out.setnchannels(channels)
-        out.setsampwidth(width)
-        out.setframerate(rate)
-        out.writeframes(b"".join(int(value).to_bytes(width, "little", signed=True) * channels
-                                 for value in samples))
-
-
-@pytest.fixture
-def job(tmp_path, monkeypatch):
-    root = tmp_path / "model"
-    root.mkdir()
-    for name, content in {
-        "model.bin": b"example weights", "config.json": b"{}",
-        "tokenizer.json": b'{"model":{}}', "preprocessor_config.json": b"{}",
-        "vocabulary.json": b"[]",
-    }.items():
-        (root / name).write_bytes(content)
-    manifest = build_manifest(root, repo="example/whisper-model", revision="a" * 40)
-    write_json(root / MODEL_MANIFEST, manifest)
-    from ai_transcribe.local.assets import digest
-
-    audio = tmp_path / "example.wav"
-    write_wav(audio, range(600))
-    request = {
-        "audio_path": str(audio), "language": "auto", "decoding": dict(worker.DECODING),
-        "chunks": [
-            {"id": "chunk-1", "core_start": 0.0, "core_end": 2.0, "input_start": 0.0, "input_end": 2.5},
-            {"id": "chunk-2", "core_start": 2.0, "core_end": 4.0, "input_start": 1.5, "input_end": 4.5},
-        ],
-    }
-    request_path = tmp_path / "request.json"
-    write_json(request_path, request)
-    hub = tmp_path / "hub"
-    hub.mkdir()
-    monkeypatch.setattr(worker, "_version", lambda name: None)
-    return SimpleNamespace(root=root, request=request, request_path=request_path,
-                           output=tmp_path / "worker.jsonl", hub=hub,
-                           manifest_digest=digest(manifest), tmp_path=tmp_path)
-
-
-def run(job):
-    return worker.run_worker(job.request_path, job.output, model_path=job.root,
-                             model_manifest_digest=job.manifest_digest, hub_cache=job.hub,
-                             device="cpu", compute_type="int8")
-
-
-def records(job, kind=None):
-    result = [json.loads(line) for line in job.output.read_text().splitlines()]
-    assert all(record["schema"] == worker.WORKER_SCHEMA for record in result)
-    return result if kind is None else [record for record in result if record["record"] == kind]
 
 
 FAKE_MODULE = '''
@@ -244,41 +133,6 @@ def test_language_only_mode_uses_detection_api_without_transcription(job, monkey
     observed = records(job, "language-identification")
     assert len(observed) == 2 and observed[0]["native"]["probabilities"] == [["pt", .875], ["en", .125]]
     assert not records(job, "segment")
-
-
-def test_load_once_exact_decoding_native_segments_and_padded_slices(job, monkeypatch):
-    engine = FakeEngine([[Segment()], [Segment()]])
-    monkeypatch.setitem(sys.modules, "faster_whisper", engine)
-    assert run(job) == 0
-    assert len(engine.loads) == 1
-    assert engine.loads[0] == (str(job.root), {
-        "device": "cpu", "compute_type": "int8", "local_files_only": True, "download_root": str(job.hub),
-    })
-    assert [[round(sample * 32768) for sample in call[0].tolist()] for call in engine.calls] == [
-        list(range(250)), list(range(150, 450))]
-    assert all(call[1] == {"language": None, **worker.DECODING} for call in engine.calls)
-    assert records(job, "audio")[0]["reader"] == "wav-pcm-s16le-mono"
-    native = records(job, "segment")[0]["native"]
-    assert native == {**dataclasses.asdict(Segment()), "tokens": [42, 43],
-                      "words": [dataclasses.asdict(Word())]}
-    assert records(job, "loaded")[0]["versions"]["faster-whisper"] == "example-engine-version"
-    assert records(job, "loaded")[0]["device"] == "cpu"
-    assert records(job, "loaded")[0]["compute_type"] == "int8"
-    assert records(job, "start")[0]["representation"] == "native-object-serialization"
-    assert records(job, "start")[0]["verbatim_response"] is False
-    assert records(job, "start")[0]["temperature_fallback"] is False
-    assert records(job, "terminal")[0]["completed_chunks"] == 2
-    assert all(record["timing_origin"] == "padded-input-relative" for record in records(job, "chunk-start"))
-
-
-@pytest.mark.parametrize("fmt", [{"rate": 200}, {"channels": 2}, {"width": 4}])
-def test_reference_audio_format_is_enforced(job, monkeypatch, fmt):
-    write_wav(Path(job.request["audio_path"]), range(600), **fmt)
-    monkeypatch.setitem(sys.modules, "faster_whisper", FakeEngine([[Segment()], [Segment()]]))
-    assert run(job) == 3
-    terminal = records(job, "terminal")[0]
-    assert terminal["stage"] == "decode-audio"
-    assert "16-bit mono PCM WAV at 100 Hz" in terminal["error"]["message"]
 
 
 def test_timing_includes_generator_exhaustion(job, monkeypatch):
@@ -383,16 +237,6 @@ def test_nonempty_hub_cache_is_rejected_before_loading(job, monkeypatch):
 def test_request_rejects_ambiguous_or_changed_settings(job, change):
     with pytest.raises((ValueError, TypeError)):
         worker.WorkerRequest.from_dict({**job.request, **change})
-
-
-def test_chunk_bounds_are_not_silently_clipped(job, monkeypatch):
-    job.request["chunks"][1]["input_end"] = 7.0
-    write_json(job.request_path, job.request)
-    engine = FakeEngine([[], []])
-    monkeypatch.setitem(sys.modules, "faster_whisper", engine)
-    assert run(job) == 3
-    assert len(engine.calls) == 1
-    assert "exceed audio" in records(job, "terminal")[0]["error"]["message"]
 
 
 def test_model_load_failure_has_timing_and_no_successful_chunks(job, monkeypatch):

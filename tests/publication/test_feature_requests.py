@@ -12,13 +12,14 @@ from support.provider_surface import records, summary
 import support
 
 FIXTURES = support.FIXTURES / "cloud"
-from ai_transcribe import catalog, cli
+from ai_transcribe import cli
 from ai_transcribe.domain import ErrorCode, ProviderFailure
 from ai_transcribe.feature_requests import arguments
 from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
 from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
 from ai_transcribe.surface import ProvideRequest, _request
 from support.provider_list import install_assets
+from support.feature_requests import routes
 
 
 @pytest.mark.parametrize("fixture,labelled", [("alternating-speakers", True), ("alternating-lines", False)])
@@ -42,10 +43,6 @@ def test_requested_speakers_are_exposed_and_their_absence_keeps_the_text(context
 
 
 BASE = ("example.wav", "example-bundle")
-
-
-def routes(response):
-    return [entry.route.id for entry in RoutePlan.from_dict(response.data).routes]
 
 
 def test_diarize_and_speakers_store_the_same_request():
@@ -86,21 +83,6 @@ def test_malformed_or_conflicting_feature_requests_are_invalid(argv):
     flags = cli._parse_args(["example.wav", *argv])
     with pytest.raises(ValueError):
         ProvideRequest(*BASE, diarization=flags.diarize, **arguments(flags))
-
-
-@pytest.mark.parametrize("prefer", ["local", "cloud"])
-def test_prefer_reorders_within_a_kind_and_never_crosses_kinds(policy, tmp_path, prefer):
-    # Rejects a preferred feature that is ignored, or that moves a cloud route ahead of local.
-    install_assets(policy, tmp_path)
-    plain = routes(resolve_plan(PlanRequest(ProviderQuery(60), preset="cheap", prefer=prefer), policy))
-    preferred = routes(resolve_plan(PlanRequest(ProviderQuery(60, features={"speakers": "prefer"}), preset="cheap",
-                                                prefer=prefer), policy))
-    local = [route for route in plain if route.startswith("local:")]
-    cloud = [route for route in plain if not route.startswith("local:")]
-    mai = "openrouter:microsoft/mai-transcribe-2"
-    reordered = [mai, *(route for route in cloud if route != mai)]
-    assert cloud[0] != mai and local
-    assert preferred == (local + reordered if prefer == "local" else reordered + local)
 
 
 def test_optional_keeps_route_order_and_changes_the_scope_digest(policy, tmp_path):
@@ -164,19 +146,6 @@ def test_word_confidence_selects_scribe_or_local_faster_whisper(policy, tmp_path
     explicit = _request({"source": BASE[0], "bundle_dir": BASE[1], "engine": "faster-whisper", "model": "large-v3",
                          "features": {"word_confidence": "require"}})
     assert explicit.features == {"word_confidence": {"mode": "require"}}
-
-
-@pytest.mark.parametrize("restriction", [
-    {"offline": True}, {"require_zdr": True}, {"max_cost_usd": .000001}, {"credentials": {"openai": True}}])
-def test_policy_still_excludes_a_preferred_feature_route(policy, monkeypatch, restriction):
-    mai = replace(OPENROUTER_MAI_2, zdr=False)
-    monkeypatch.setattr(catalog, "PRESETS", {name: replace(preset, candidates=tuple(
-        mai if row.model == mai.model else row for row in preset.candidates)) for name, preset in catalog.PRESETS.items()})
-    query = ProviderQuery(600, features={"speakers": "prefer"})
-    assert routes(resolve_plan(PlanRequest(query, prefer="cloud"), policy))[0] == "openrouter:" + mai.model
-    assert "openrouter:" + mai.model not in routes(resolve_plan(PlanRequest(query, prefer="cloud"),
-                                                                replace(policy, **restriction)))
-    assert "openrouter:" + mai.model not in routes(resolve_plan(PlanRequest(query, backend="openai"), policy))
 
 
 def test_requests_without_features_keep_their_encodings(policy, tmp_path):

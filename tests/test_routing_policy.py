@@ -100,3 +100,12 @@ def test_runtime_price_refusal_falls_back_before_remote_dispatch(context, tmp_pa
     assert result.data["fallbacks"][-1]["reason"]["code"] == "cost-unverifiable"
     assert result.data["fallbacks"][-1]["to_route"].startswith("local:")
     assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_local_preferred_no_fallback_returns_asset_reason(context):
+    request, policy, store = context
+    result = provide(replace(request, fallback=False), store=store, policy=policy, runner=FakeTools(duration=1),
+                     http_transport=lambda payload: pytest.fail("cloud fallback disabled"))
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert result.problems[0].code is ErrorCode.ENGINE_NOT_INSTALLED
+    assert any(r.arguments.get("request_changes", {}).get("prefer") == "cloud" for r in result.problems[0].recovery)

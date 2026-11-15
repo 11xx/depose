@@ -1,9 +1,8 @@
 from dataclasses import replace
 import pytest
 from ai_transcribe import catalog
-from ai_transcribe.domain import ErrorCode
 from ai_transcribe.provider import ProviderQuery
-from ai_transcribe.resolution import PlanRequest, RoutePlan, first_refusal, resolve_plan
+from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
 from support.provider_list import install_assets
 from support import catalog as synthetic
 from support.resolution import plan
@@ -50,14 +49,6 @@ def test_diarization_preserves_preset_order_and_appends_other_catalog_routes(pol
         assert [p.route.id for p in resolved.routes] == expected
 
 
-@pytest.mark.parametrize("restrictions", [
-    {"max_cost_usd": .000001}, {"credentials": {}}, {"offline": True},
-    {"prefer": "local", "fallback": False}])
-def test_diarization_does_not_bypass_policy_restrictions(policy, restrictions):
-    _, resolved = plan(replace(policy, **restrictions), query=ProviderQuery(600, diarization=True))
-    assert not resolved.routes
-
-
 def test_use_case_plans_its_designated_model_ahead_of_an_eligible_local_route(policy, tmp_path):
     # Rejects `--for` as a ranking hint that keeps an eligible local route or preset fallbacks first.
     install_assets(policy, tmp_path)
@@ -70,26 +61,6 @@ def test_use_case_plans_its_designated_model_ahead_of_an_eligible_local_route(po
         assert (resolved.request.route, resolved.request.use_case, resolved.request.preset) == (
             'openrouter:microsoft/mai-transcribe-2', 'technical', None)
         assert all(entry.reason == 'not-requested' for entry in resolved.skipped)
-
-
-@pytest.mark.parametrize('restriction,reason,code', [
-    ({'offline': True}, 'offline-mode', ErrorCode.ROUTE_EXHAUSTED),
-    ({'credentials': {'openai': True}}, 'credential-absent', ErrorCode.CREDENTIAL_UNAVAILABLE),
-    ({'max_cost_usd': .001}, 'cost-ceiling-exceeded', ErrorCode.COST_CEILING_EXCEEDED),
-])
-def test_ineligible_designated_model_refuses_with_its_reason_and_no_substitute(policy, tmp_path, restriction,
-                                                                               reason, code):
-    # Rejects a designated model replaced by a local, cheaper or credentialed route.
-    install_assets(policy, tmp_path)
-    response = resolve_plan(PlanRequest(ProviderQuery(600), use_case='technical'), replace(policy, **restriction))
-    resolved = RoutePlan.from_dict(response.data)
-    assert not resolved.routes
-    skipped = {entry.route.id: entry for entry in resolved.skipped}
-    designated = skipped.pop('openrouter:microsoft/mai-transcribe-2')
-    assert designated.reason == 'ineligible' and reason in designated.eligibility_reasons
-    assert {entry.reason for entry in skipped.values()} == {'not-requested'}
-    route, problem = first_refusal(resolved)
-    assert route == 'openrouter:microsoft/mai-transcribe-2' and problem.code is code
 
 
 def test_use_case_designations_follow_the_unique_top_positive_leaning(policy):

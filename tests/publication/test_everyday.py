@@ -19,7 +19,6 @@ from support.provider_surface import fake_worker, records
 from support.everyday import current, transcript
 from support.everyday import tree
 import httpx
-from concurrent.futures import ThreadPoolExecutor
 
 
 def test_local_worker_that_exits_without_output_reports_its_typed_problem(context, tmp_path, monkeypatch, capsys):
@@ -907,31 +906,3 @@ def test_everyday_local_cli_writes_verified_familiar_exports(command, tmp_path, 
     assert not (path.parent / "transcript.bundle.json").exists()
 
 
-def test_concurrent_identical_commands_execute_one_job(command, tmp_path):
-    argv, _, policy, _, tools, calls = command
-    install_assets(policy, tmp_path, profile="cpu")
-    args = cli._parse_args(argv)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: cli.run_everyday(args), range(2)))
-    assert results == [0, 0] and len(calls["worker"]) == 1
-
-
-def test_unattempted_submission_resumes_safely_from_output_index(command, tmp_path, capsys):
-    argv, _, policy, store, tools, calls = command
-    install_assets(policy, tmp_path, profile="cpu")
-    from ai_transcribe.inputs import inspect_source
-    from ai_transcribe.provider import submit
-    args = cli._parse_args(argv)
-    source, info, metadata = inspect_source(args.source, args.info_json, tools)
-    directory = output_directory(args.output_dir, metadata)
-    bundle = directory / "runs" / "run-example" / "evidence"
-    request = everyday._request(args, source, info, bundle)
-    submitted = submit(request, store=store)
-    entry = {"job_id":str(submitted.job_id), "bundle":"runs/run-example/evidence",
-             "request_sha256":everyday._signature(request)}
-    bundle.parent.mkdir(parents=True)
-    (directory / "current.json").write_text(json.dumps(entry))
-    assert cli.main(argv) == 0
-    path, _ = transcript(capsys)
-    assert current(path.parent)[0]["job_id"] == str(submitted.job_id)
-    assert len(calls["worker"]) == 1 and verify_bundle(bundle) == ()

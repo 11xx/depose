@@ -13,6 +13,15 @@ from ai_transcribe.surface import ProvideRequest, _request, submit
 from ai_transcribe.jobs import JobStore
 from support.settings import configure
 from support.settings import BASE
+from pathlib import Path
+from support.catalog import OPENROUTER_MAI_2
+from ai_transcribe.domain import Processing, Sha256, json_bytes
+from ai_transcribe.evidence import read_bytes
+from ai_transcribe.provider import run
+from support.cloud_turns import ConfirmedMai
+from support.media_stages import FakeTools
+from support.provider_surface import records
+import support
 
 
 def test_absent_and_partial_settings_preserve_defaults():
@@ -178,3 +187,26 @@ def test_settings_view_reports_feature_defaults_with_provenance(capsys):
     assert json.loads(capsys.readouterr().out)["data"]["features"] == {
         "sound_events": {"mode": "off", "source": "settings"}, "speakers": {"mode": "off", "source": "default"},
         "word_confidence": {"mode": "optional", "source": "settings"}}
+
+
+FIXTURES = support.FIXTURES / "cloud"
+
+
+def test_stored_request_without_feature_sources_keeps_no_defaults_and_its_digest(context):
+    # Rejects current settings defaults reaching a job stored without feature provenance, and a rewritten submission.
+    request, policy, store = context
+    legacy = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model).to_dict()
+    del legacy["feature_sources"]
+    submitted = store.submit(legacy)
+    configure('[features]\nspeakers = "prefer"\n')
+    result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=20),
+                 http_transport=ConfirmedMai(read_bytes(FIXTURES / "alternating-speakers.json")))
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    snapshot = store.job_status(submitted.job_id)
+    assert snapshot.submission.request == legacy
+    assert snapshot.submission.request_sha256 == submitted.request_sha256 == Sha256.of(json_bytes(legacy))
+    effective = snapshot.attempts[0].request
+    assert "features" not in effective
+    assert effective["feature_sources"]["speakers"] == {"mode": "off", "source": "default"}
+    layers = next(r for r in records(Path(request.bundle_dir)) if r.kind == "evidence-layers").data["layers"]
+    assert layers["speakers"] == {"state": "not-requested", "requested": False}

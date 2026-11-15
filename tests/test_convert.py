@@ -10,6 +10,7 @@ from ai_transcribe.domain import ErrorCode, EvidenceManifest, ProviderFailure, S
 from ai_transcribe.evidence import verify_bundle
 from support.convert import FIXTURE, TIMED, OUTPUTS, rewrite_projection
 from support.convert import UNTIMED, chunk_turns, snapshot
+from ai_transcribe.domain import Problem, json_bytes
 
 
 SYNTHESIZED = "projection-00000000000000000000000000000006"
@@ -488,3 +489,36 @@ def test_retained_empty_chunk_turn_conversion_remains_verifiable(bundle, tmp_pat
     assert verify_conversion(bundle, output) == ()
 
 
+def declare_gap(bundle, role):
+    manifest_path = bundle / "manifest.json"
+    manifest = json.loads(read_bytes(manifest_path))
+    record = next(row for row in manifest["records"] if row["role"] == role)
+    manifest["records"].remove(record)
+    manifest["gaps"].append({"path": record["path"], "problem": Problem.make(
+        ErrorCode.STORAGE_FAILURE, "Artifact could not be published", field=record["path"]).to_dict()})
+    manifest["status"]["reference_integrity"] = "missing"
+    (bundle / record["path"]).unlink()
+    manifest_path.write_bytes(json_bytes(manifest))
+    assert verify_bundle(bundle) == ()
+
+
+@pytest.mark.parametrize("role", ["segmentation", "chunk-plan"])
+def test_region_evidence_gap_leaves_singing_coverage_unknown(bundle, tmp_path, role):
+    """A region record declared as a manifest gap leaves singing coverage unknown: every format, legacy converter
+    and projection read proceeds, and version 9 omits lyrics instead of refusing or falling back to labels."""
+    from ai_transcribe.convert import _load, _render, read_projection
+    rewrite_projection(bundle, TIMED, chunk_turns)
+    declare_gap(bundle, role)
+    for format in OUTPUTS:
+        output = tmp_path / OUTPUTS[format]
+        convert(bundle, projection=TIMED, format=format, output=output)
+        assert b"lyrics" not in read_bytes(output)
+        assert verify_conversion(bundle, output) == ()
+    source, header, rows = _load(bundle, TIMED)
+    legacy = tmp_path / "legacy.md"
+    body, descriptor = _render(source, header, rows, "md", legacy.name, version="8")
+    assert "≈ (chunk-only) *(lyrics)*".encode() in body
+    legacy.write_bytes(body)
+    descriptor_path(legacy).write_bytes(descriptor.to_bytes())
+    assert verify_conversion(bundle, legacy) == ()
+    assert read_projection(bundle, TIMED)[1] == rows

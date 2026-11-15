@@ -1,7 +1,9 @@
+from ai_transcribe.evidence import read_bytes
+from ai_transcribe.cloud import HTTPResponse
+import support
 import json
 
 
-from ai_transcribe.cloud import HTTPResponse
 
 
 class ConfirmedMai:
@@ -17,3 +19,10 @@ class ConfirmedMai:
     def generation(self, identifier, *, timeout):
         return HTTPResponse(200, json.dumps({"data": {"id": identifier, "api_type": "stt",
             "model": "microsoft/mai-transcribe-2-20260903", "provider_name": "Azure"}}).encode())
+
+
+FIXTURES = support.FIXTURES / "cloud"
+
+
+def response(name="alternating-speakers"):
+    return json.loads(read_bytes(FIXTURES / f"{name}.json"))

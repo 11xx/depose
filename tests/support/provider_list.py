@@ -6,7 +6,7 @@ import pytest
 from ai_transcribe.local.assets import MODEL_MANIFEST, LocalPaths, write_json
 from ai_transcribe.local.models import build_manifest, import_model
 from ai_transcribe.local.runtime import install_runtime
-from ai_transcribe.provider import ProviderPolicy
+from ai_transcribe.provider import ProviderBounds, ProviderPolicy, ProviderQuery, provider_list
 
 
 @pytest.fixture
@@ -37,3 +37,8 @@ def install_assets(policy, directory, *, profile="cuda", name="large-v3"):
         (root / filename).write_bytes(content)
     write_json(root / MODEL_MANIFEST, build_manifest(root, repo="example/whisper-model", revision="a" * 40))
     return import_model(root, paths=policy.paths, name=name)
+
+
+def rows(policy, query=None):
+    envelope = provider_list(query or ProviderQuery(600), policy, bounds=ProviderBounds(100))
+    return {row["id"]: row for row in envelope.data["routes"]}

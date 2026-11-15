@@ -5,6 +5,9 @@ from ai_transcribe.domain import EvidenceManifest, OpaqueId, Sha256
 from ai_transcribe.evidence import verify_bundle
 from support.provider_list import install_assets
 from support.everyday import current, transcript
+import json
+from ai_transcribe.inputs import output_directory
+from concurrent.futures import ThreadPoolExecutor
 
 
 def test_cost_refusal_keeps_evidence_without_remote_dispatch(command, capsys):
@@ -52,3 +55,31 @@ def test_source_lookup_never_reads_uncontained_record_artifacts(tmp_path, monkey
     assert failure.value.problem.code is ErrorCode.BUNDLE_INVALID
 
 
+def test_concurrent_identical_commands_execute_one_job(command, tmp_path):
+    argv, _, policy, _, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    args = cli._parse_args(argv)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: cli.run_everyday(args), range(2)))
+    assert results == [0, 0] and len(calls["worker"]) == 1
+
+
+def test_unattempted_submission_resumes_safely_from_output_index(command, tmp_path, capsys):
+    argv, _, policy, store, tools, calls = command
+    install_assets(policy, tmp_path, profile="cpu")
+    from ai_transcribe.inputs import inspect_source
+    from ai_transcribe.provider import submit
+    args = cli._parse_args(argv)
+    source, info, metadata = inspect_source(args.source, args.info_json, tools)
+    directory = output_directory(args.output_dir, metadata)
+    bundle = directory / "runs" / "run-example" / "evidence"
+    request = everyday._request(args, source, info, bundle)
+    submitted = submit(request, store=store)
+    entry = {"job_id":str(submitted.job_id), "bundle":"runs/run-example/evidence",
+             "request_sha256":everyday._signature(request)}
+    bundle.parent.mkdir(parents=True)
+    (directory / "current.json").write_text(json.dumps(entry))
+    assert cli.main(argv) == 0
+    path, _ = transcript(capsys)
+    assert current(path.parent)[0]["job_id"] == str(submitted.job_id)
+    assert len(calls["worker"]) == 1 and verify_bundle(bundle) == ()

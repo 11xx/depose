@@ -1,42 +1,11 @@
-from dataclasses import replace
-from pathlib import Path
 import pytest
-from support.catalog import OPENROUTER_MAI_2
-from ai_transcribe.domain import Processing, ProviderFailure, Sha256, json_bytes
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.provider import ProviderQuery, run
+from ai_transcribe.domain import ProviderFailure
+from ai_transcribe.provider import ProviderQuery
 from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
 from ai_transcribe.surface import ProvideRequest, _request
-from support.cloud_turns import ConfirmedMai
-from support.media_stages import FakeTools
 from support.provider_list import install_assets
-from support.provider_surface import records
 from support.settings import configure
-import support
 from support.settings import BASE
-
-
-FIXTURES = support.FIXTURES / "cloud"
-
-
-def test_stored_request_without_feature_sources_keeps_no_defaults_and_its_digest(context):
-    # Rejects current settings defaults reaching a job stored without feature provenance, and a rewritten submission.
-    request, policy, store = context
-    legacy = replace(request, engine="openrouter", model=OPENROUTER_MAI_2.model).to_dict()
-    del legacy["feature_sources"]
-    submitted = store.submit(legacy)
-    configure('[features]\nspeakers = "prefer"\n')
-    result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=20),
-                 http_transport=ConfirmedMai(read_bytes(FIXTURES / "alternating-speakers.json")))
-    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    snapshot = store.job_status(submitted.job_id)
-    assert snapshot.submission.request == legacy
-    assert snapshot.submission.request_sha256 == submitted.request_sha256 == Sha256.of(json_bytes(legacy))
-    effective = snapshot.attempts[0].request
-    assert "features" not in effective
-    assert effective["feature_sources"]["speakers"] == {"mode": "off", "source": "default"}
-    layers = next(r for r in records(Path(request.bundle_dir)) if r.kind == "evidence-layers").data["layers"]
-    assert layers["speakers"] == {"state": "not-requested", "requested": False}
 
 
 @pytest.mark.parametrize("prefer", ["local", "cloud"])

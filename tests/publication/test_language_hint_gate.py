@@ -34,12 +34,6 @@ def test_automatic_hint_gate_and_explicit_warning(policy, monkeypatch, candidate
         assert row["selection_constraints"]["observation"]["languages_tested"] == ["fr"]
 
 
-def test_explicit_constraint_cannot_bypass_policy(policy):
-    request = PlanRequest(ProviderQuery(60), route="openrouter:example/needs-hint")
-    for blocked in (replace(policy, offline=True), replace(policy, credentials={}), replace(policy, max_cost_usd=0)):
-        assert not RoutePlan.from_dict(resolve_plan(request, blocked).data).routes
-
-
 def test_explicit_warnings_are_retained_and_printed(policy, capsys):
     plan = resolve_plan(PlanRequest(ProviderQuery(60), route="openrouter:example/needs-hint"), policy)
     records = [EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", Producer("test", "1"), {},

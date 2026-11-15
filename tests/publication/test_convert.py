@@ -8,7 +8,7 @@ from ai_transcribe.convert import (convert, descriptor_path,
 from ai_transcribe.evidence import verify_bundle
 from support.convert import TIMED, OUTPUTS, rewrite_projection
 from pathlib import Path
-from ai_transcribe.domain import ErrorCode, Problem, ProviderFailure, TimingOrigin, json_bytes
+from ai_transcribe.domain import ErrorCode, ProviderFailure, TimingOrigin
 from support.convert import UNTIMED, chunk_turns, snapshot
 
 
@@ -73,19 +73,6 @@ def test_markdown_notes_only_failed_detectors_across_completed_cores(tmp_path, d
     assert len(projected.utterances) == body.count("Example") == 152
     assert len(projected.coverage) == body.count("*(coverage: classification unknown)*") == int(detector_failed)
     assert verify_conversion(directory, output) == ()
-
-
-def declare_gap(bundle, role):
-    manifest_path = bundle / "manifest.json"
-    manifest = json.loads(read_bytes(manifest_path))
-    record = next(row for row in manifest["records"] if row["role"] == role)
-    manifest["records"].remove(record)
-    manifest["gaps"].append({"path": record["path"], "problem": Problem.make(
-        ErrorCode.STORAGE_FAILURE, "Artifact could not be published", field=record["path"]).to_dict()})
-    manifest["status"]["reference_integrity"] = "missing"
-    (bundle / record["path"]).unlink()
-    manifest_path.write_bytes(json_bytes(manifest))
-    assert verify_bundle(bundle) == ()
 
 
 def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path, command_timeout):
@@ -195,23 +182,3 @@ def test_empty_chunk_turn_keeps_header_attribution(bundle, tmp_path, empty_indic
     assert verify_conversion(bundle, output) == () and snapshot(bundle) == before
 
 
-@pytest.mark.parametrize("role", ["segmentation", "chunk-plan"])
-def test_region_evidence_gap_leaves_singing_coverage_unknown(bundle, tmp_path, role):
-    """A region record declared as a manifest gap leaves singing coverage unknown: every format, legacy converter
-    and projection read proceeds, and version 9 omits lyrics instead of refusing or falling back to labels."""
-    from ai_transcribe.convert import _load, _render, read_projection
-    rewrite_projection(bundle, TIMED, chunk_turns)
-    declare_gap(bundle, role)
-    for format in OUTPUTS:
-        output = tmp_path / OUTPUTS[format]
-        convert(bundle, projection=TIMED, format=format, output=output)
-        assert b"lyrics" not in read_bytes(output)
-        assert verify_conversion(bundle, output) == ()
-    source, header, rows = _load(bundle, TIMED)
-    legacy = tmp_path / "legacy.md"
-    body, descriptor = _render(source, header, rows, "md", legacy.name, version="8")
-    assert "≈ (chunk-only) *(lyrics)*".encode() in body
-    legacy.write_bytes(body)
-    descriptor_path(legacy).write_bytes(descriptor.to_bytes())
-    assert verify_conversion(bundle, legacy) == ()
-    assert read_projection(bundle, TIMED)[1] == rows
