@@ -14,6 +14,7 @@ from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecor
     IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
     ReferenceIntegrity, ResultKind, Selection, Sha256, Status, Wire, json_bytes, EngineLimits)
 from .evidence import EvidenceWriter, verify_bundle
+from . import keys
 from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, continue_rate_limited
 from .cloud_generation import reconcile, enrich_result, cost_report
 from .engines import CloudBudget, EngineContext, LocalEngine, reporting
@@ -433,6 +434,7 @@ def job_result(job_id, *, store: JobStore | None = None):
 def run(job_id, *, store: JobStore | None = None, authority=None, policy: ProviderPolicy | None = None,
         runner=subprocess_runner, worker=launch_worker, http_transport=None, region_adapter=None, custodian_runner=None,
         progress=None):
+    keys.adopt_environment()
     if store is None:
         with JobStore() as owned:
             return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker,
@@ -556,7 +558,7 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
          "representation": "body" if request.request_retention == "full" else "audio-free-recipe",
          "job_store_payload_storage": "artifact-reference"})))
     cloud_budget = CloudBudget()
-    lookup_transport = http_transport if http_transport is not None else HTTPTransport(authinfo_path=policy.authinfo_path)
+    lookup_transport = http_transport if http_transport is not None else HTTPTransport()
     cloud_outputs = []
     source_custody = custody_ref = None
     download_work = None

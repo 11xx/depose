@@ -6,7 +6,7 @@ import signal
 import sys
 from pathlib import Path
 
-from .auth import AuthError, try_resolve_api_key
+from . import keys
 from .catalog.presets import USE_CASE_CHOICES, canonical_use_case, format_presets, preset_names
 from .domain import ErrorCode, ProviderFailure
 from .everyday import run as run_everyday
@@ -18,7 +18,7 @@ from .provider_cli import Parser, _interrupt
 
 def _parse_args(argv):
     parser = Parser(prog="ai-transcribe", description="Transcribe a URL or local media into retained evidence and readable exports.",
-        epilog="Commands: provide, enrich, correct, reconcile, evidence cat, evidence verify, jobs status, provider list, convert, local, models.")
+        epilog="Commands: keys, provide, enrich, correct, reconcile, evidence cat, evidence verify, jobs status, provider list, convert, local, models.")
     parser.add_argument("source", nargs="?", help="yt-dlp URL, local media, or local .info.json")
     parser.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto",
                         help="auto follows routing settings; an explicit backend restricts selection")
@@ -38,7 +38,6 @@ def _parse_args(argv):
     parser.add_argument("--prompt")
     parser.add_argument("--output-dir", type=Path,
                         default=Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")) / "ai-transcribe" / "transcripts")
-    parser.add_argument("--authinfo", type=Path)
     parser.add_argument("--info-json", type=Path)
     parser.add_argument("--chunk-seconds", type=float, default=60, help="Fixed segmentation region width, at least 2 seconds")
     parser.add_argument("--cookies-from-browser")
@@ -58,7 +57,6 @@ def _parse_args(argv):
     parser.add_argument("--primary", action="store_true",
                         help="Make this run's primary pass the directory's transcript.md, segments.jsonl and reports")
     parser.add_argument("--render-only", action="store_true", help="Export an existing source, directory or bundle without network or inference")
-    parser.add_argument("--check-auth", action="store_true")
     parser.add_argument("--list-presets", action="store_true")
     args = parser.parse_args(argv)
     if args.sort not in ("preset", "speed"):
@@ -68,6 +66,9 @@ def _parse_args(argv):
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    keys.adopt_environment()
+    if argv and argv[0] == "keys":
+        return keys.main(argv[1:])
     if argv and argv[0] == "features":
         from .features_cli import main as features_main
         return features_main(argv[1:])
@@ -98,18 +99,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.list_presets:
             print(format_presets())
             return 0
-        if args.check_auth:
-            backends = ("openai", "openrouter") if args.backend == "auto" else (args.backend,)
-            found = False
-            for backend in backends:
-                if backend == "local":
-                    print("local: no credential required")
-                    found = True
-                    continue
-                secret = try_resolve_api_key(backend, args.authinfo)
-                print(f"{backend}: {secret.source if secret else 'missing'}")
-                found |= secret is not None
-            return 0 if found else 1
         return run_everyday(args)
     except ProviderFailure as exc:
         print(f"ai-transcribe: {exc.problem.code.value}: {exc.problem.message}", file=sys.stderr)
@@ -117,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, TypeError) as exc:
         print(f"ai-transcribe: invalid-request: {exc}", file=sys.stderr)
         return 2
-    except (AuthError, OSError) as exc:
+    except OSError as exc:
         print(f"ai-transcribe: storage-failure: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

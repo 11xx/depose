@@ -242,7 +242,7 @@ def route_refusal(route):
                 "Cloud estimate exceeds --max-cost; raise --max-cost or use local" if code == "cost-ceiling-exceeded" else
                 "Cloud price cannot be verified" if code == "cost-unverifiable" else "Requested local assets are unavailable",
                 arguments={"route": route.id, "estimate": route.cost.to_dict(), "max_cost_usd": route.cost.ceiling_usd})
-    if any(reason in route.reasons for reason in ("credential-absent", "credential-unchecked")):
+    if "credential-absent" in route.reasons:
         return Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, "Cloud credentials are unavailable",
                             arguments={"route": route.id})
     return Problem.make(ErrorCode.ROUTE_EXHAUSTED, "Requested route is unavailable",

@@ -82,7 +82,7 @@ acquisition. Use `--backend openrouter` or `--prefer cloud` to prefer a cloud
 route within a preset. Evidence selection uses the existing timing/confidence
 retention; it does not request unsupported speaker or event tracks.
 
-## Cloud cost and credentials
+## Cloud cost
 
 The built-in ceiling is $0.20 per job, with operator defaults in `settings.toml`, shared by all passes, uploads, padding and
 fallback attempts. Every cloud request rechecks price evidence and remaining
@@ -95,37 +95,97 @@ Provider-reported charges may exceed estimates;
 the guard controls further dispatch rather than promising a final invoice.
 `--offline` requires a local source and prevents cloud dispatch.
 
-Credential lookup checks, in order:
+## Keys
 
-1. `AI_TRANSCRIBE_OPENAI_API_KEY` or `AI_TRANSCRIBE_OPENROUTER_API_KEY`.
-2. `OPENAI_API_KEY` or `OPENROUTER_API_KEY`.
-3. `AI_TRANSCRIBE_OPENAI_API_KEY_CMD` or `AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD`.
-4. Freedesktop Secret Service through `secret-tool`.
-5. `~/.authinfo.gpg`, `~/.authinfo` and `~/.netrc`.
+Each cloud backend, `openai`, `openrouter` and `elevenlabs`, takes one API key.
+One resolver serves planning and dispatch. It takes a backend's key from the
+first source configured for it:
 
-`--authinfo /path/to/private.authinfo` selects a file. Plain credential files
-require private permissions. Example key-command configuration:
+1. the store that the `keys` table of `settings.toml` names for the backend;
+2. the Secret Service item with attributes `service ai-transcribe provider BACKEND`;
+3. the environment variable `AI_TRANSCRIBE_OPENAI_API_KEY`,
+   `AI_TRANSCRIBE_OPENROUTER_API_KEY` or `AI_TRANSCRIBE_ELEVENLABS_API_KEY`,
+   meant for one-off use.
+
+A configured source is final: when the store it names refuses or stays silent,
+the request is refused, and no later source is tried. Variables other tools
+read, such as `OPENAI_API_KEY`, are not consulted.
+
+### The `keys` table
+
+```toml
+[keys]
+timeout_seconds = 5          # above 0, at most 60
+
+[keys.openai]
+command = ["pass", "show", "example/openai-key"]
+set_command = ["pass", "insert", "--echo", "--force", "example/openai-key"]
+
+[keys.elevenlabs]
+secret_service = { service = "example-service", account = "example-account" }
+```
+
+A backend names exactly one of:
+
+- `command`, an argument list run without a shell. The first line of its
+  standard output is the key. `set_command`, optional, receives a new key as
+  one line on standard input and is what `keys set` runs.
+- `secret_service`, the attributes of a Secret Service item, read and written
+  with `secret-tool`.
+
+The settings file never holds a key. A value that looks like one, or any
+other entry in the table, is refused with a message that names the entry and
+omits the value.
+
+### Stores never prompt
+
+A lookup command and `secret-tool` run with no terminal, standard input closed
+and the display variables removed, under `timeout_seconds`. At the deadline
+the command and its children are killed. A store that does not answer, exits
+with a failure or prints nothing yields `credential-unavailable`, naming the
+backend and the source; a silent store is reported as possibly locked. Unlock
+the store and repeat the command.
+
+### Planning
+
+A plan asks only whether a source is configured. A source named in settings
+counts as configured. The default Secret Service item is found by a search
+that reads no secret and unlocks nothing; when that search is impossible, a
+plan assumes the item may exist. The environment variable counts when set.
+A plan runs no lookup command and reads no key, and it never reports
+`credential-absent` for a key that dispatch would find.
+
+### The `keys` command
 
 ```bash
-AI_TRANSCRIBE_OPENAI_API_KEY_CMD='pass show api/example-provider' \
-  ai-transcribe --backend openai --check-auth
-ai-transcribe --check-auth
-ai-transcribe --list-presets
+ai-transcribe keys
+ai-transcribe keys --json
+ai-transcribe keys --check
+ai-transcribe keys set openrouter
+printf '%s\n' "$EXAMPLE_KEY" | ai-transcribe keys set openrouter
 ```
 
-Authinfo entries use the provider host and a placeholder key:
+`keys` resolves every backend and prints its source and whether a key
+resolved. `--json` prints one `ai-transcribe-keys/1` document with the same
+rows. `--check` also sends each resolved key to its provider's free account
+endpoint and reports whether the provider accepts it, with the remaining credit
+where the provider reports one. No form prints a key or part of one.
 
-```netrc
-machine api.openai.com login apikey password EXAMPLE_API_KEY
-machine openrouter.ai login apikey password EXAMPLE_API_KEY
-```
+`keys set BACKEND` reads a key from a hidden prompt, or from standard input
+when that is not a terminal, and writes it to the backend's store:
+`set_command` for a command source, the named Secret Service item, or the
+default item when settings name nothing. It then resolves the backend and
+confirms that the stored key is the one read. A key is never accepted as an
+argument.
 
-Secret Service entries use `service ai-transcribe provider openai` or
-`provider openrouter` attributes.
+### Where a key can be seen
 
-These commands acquire no media and call no transcription API. Provider listing
-uses local presence observations rather than running secret commands; everyday
-execution performs full credential resolution for its eligible cloud backends.
+A key exists in the store, in the memory of the running process and in the
+authorization header of a provider request. It is absent from bundles, request
+recipes and retained request bodies, the job store, exports, and standard
+output and error. ai-transcribe removes the one-off variable from its own
+environment at startup, so ffmpeg, ffprobe, yt-dlp, local workers and every
+other child process start without it.
 
 ## Hints, timing and segmentation
 

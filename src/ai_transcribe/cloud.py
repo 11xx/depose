@@ -18,7 +18,7 @@ from .cloud_turns import assemble, policy as text_policy, speaker_label
 from .cloud_text import WordAssignmentError, assign_words, text_key, text_segments
 from .cloud_features import speakers
 from .cloud_timing import normalize, observation, structured_request
-from .auth import AuthError, resolve_api_key
+from . import keys
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
                      PlanInterval, Problem, Processing, Producer, ProviderFailure,
                      Sha256, Status, json_bytes)
@@ -76,18 +76,42 @@ class TransportUnavailable(Exception):
     """Local authorization or connection setup prevented dispatch."""
 
 
+class KeyRefused(TransportUnavailable):
+    """The key resolver gave no key; `problem` says which backend and why."""
+
+    def __init__(self, problem):
+        super().__init__(problem.message)
+        self.problem = problem
+
+
 class HTTPTransport:
-    def __init__(self, *, authinfo_path=None):
-        self.authinfo_path = authinfo_path
+    """Sends requests under the backend's key. A backend's store is asked once; its key, or its refusal, is kept in memory."""
+
+    def __init__(self, *, transport=None):
+        self.transport = transport
+        self._keys = {}
+
+    def key(self, backend):
+        if backend not in self._keys:
+            try:
+                self._keys[backend] = keys.resolve(backend).value
+            except keys.KeyUnavailable as exc:
+                self._keys[backend] = KeyRefused(exc.problem)
+            except (ValueError, OSError):
+                self._keys[backend] = TransportUnavailable()
+        if isinstance(self._keys[backend], TransportUnavailable):
+            raise self._keys[backend]
+        return self._keys[backend]
+
+    def client(self, timeout):
+        options = {} if self.transport is None else {"transport": self.transport}
+        return httpx.Client(timeout=timeout, follow_redirects=False, **options)
 
     def __call__(self, request: HTTPRequest) -> HTTPResponse:
-        try:
-            secret = resolve_api_key(request.backend, self.authinfo_path)
-        except (AuthError, OSError, UnicodeError):
-            raise TransportUnavailable from None
+        secret = self.key(request.backend)
         headers = {"Content-Type": request.content_type, "Accept-Encoding": "identity",
-                   "Authorization": f"Bearer {secret.value}"}
-        with httpx.Client(timeout=httpx.Timeout(120, connect=30), follow_redirects=False) as client:
+                   "Authorization": f"Bearer {secret}"}
+        with self.client(httpx.Timeout(120, connect=30)) as client:
             with client.stream("POST", request.url, headers=headers, content=request.body) as response:
                 headers = _response_headers(response.headers)
                 body = bytearray()
@@ -103,13 +127,10 @@ class HTTPTransport:
 
     def generation(self, generation_id, *, timeout):
         from .cloud_generation import MAX_BYTES
-        try:
-            secret = resolve_api_key("openrouter", self.authinfo_path)
-        except (AuthError, OSError, UnicodeError):
-            raise TransportUnavailable from None
-        headers = {"Accept-Encoding": "identity", "Authorization": f"Bearer {secret.value}"}
+        secret = self.key("openrouter")
+        headers = {"Accept-Encoding": "identity", "Authorization": f"Bearer {secret}"}
         deadline = time.monotonic() + timeout
-        with httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False) as client:
+        with self.client(httpx.Timeout(timeout)) as client:
             with client.stream("GET", "https://openrouter.ai/api/v1/generation",
                                params={"id": generation_id}, headers=headers) as response:
                 body = bytearray()
@@ -405,8 +426,11 @@ class CloudEngine:
                         request_data.update(billing="not-dispatched", pacing_refusal=str(exc))
                         return refuse(Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud pacing wait cannot fit",
                             arguments={"route": route.id, "reason": str(exc)}))
-                    return refuse(Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, "Cloud credentials are unavailable",
-                        arguments={"route": route.id}, remaining_capabilities=(route.id,)))
+                    refused = exc.problem if isinstance(exc, KeyRefused) else None
+                    return refuse(Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE,
+                        refused.message if refused else "Cloud credentials are unavailable",
+                        arguments={**(refused.recovery[0].arguments if refused else {}), "route": route.id},
+                        remaining_capabilities=(route.id,)))
                 except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                     sent = False
                     retryable = True

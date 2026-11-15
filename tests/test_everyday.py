@@ -123,7 +123,7 @@ def test_reuse_rerender_and_force_keep_old_jobs_and_exports(command, tmp_path, c
     before = read_bytes(path)
     for output in path.parent.glob("transcript*.md"):
         output.unlink()
-    monkeypatch.setattr(everyday, "try_resolve_api_key", lambda *args: pytest.fail("render resolved credentials"))
+    monkeypatch.setattr(everyday.keys, "source", lambda *args, **kwargs: pytest.fail("render resolved credentials"))
     assert cli.main(["--render-only", str(path.parent)]) == 0
     assert transcript(capsys)[0] == path
     assert read_bytes(path) == before and not tools.argv and len(calls["worker"]) == 1
@@ -378,12 +378,10 @@ def test_concurrent_identical_commands_execute_one_job(command, tmp_path):
     assert results == [0, 0] and len(calls["worker"]) == 1
 
 
-def test_auth_and_preset_commands_do_not_acquire(command, capsys, monkeypatch):
+def test_keys_and_preset_commands_do_not_acquire(command, capsys, monkeypatch):
     _, _, _, _, tools, calls = command
-    monkeypatch.setattr(cli, "try_resolve_api_key", lambda *args: None)
-    assert cli.main(["--check-auth"]) == 1
-    assert "openai: missing" in capsys.readouterr().out
-    assert cli.main(["--backend", "local", "--check-auth"]) == 0
+    assert cli.main(["keys"]) == 0
+    assert "openai" in capsys.readouterr().out
     assert cli.main(["--list-presets"]) == 0
     assert "PRESETS" in capsys.readouterr().out
     assert not tools.argv and not calls["http"]
@@ -525,7 +523,7 @@ def test_render_only_original_local_source_is_offline(command, tmp_path, capsys,
         pytest.fail("render-only reached an external operation")
     monkeypatch.setattr(socket, "socket", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
-    monkeypatch.setattr(everyday, "try_resolve_api_key", forbidden)
+    monkeypatch.setattr(everyday.keys, "source", forbidden)
     monkeypatch.setattr(everyday, "JobStore", forbidden)
     assert cli.main([source, "--render-only", *argv[1:], *options]) == 0
     rendered, stderr = transcript(capsys)
@@ -576,7 +574,7 @@ def test_render_only_url_restores_files_without_network(command, capsys, monkeyp
         pytest.fail("render-only reached the network, credentials or a subprocess")
     monkeypatch.setattr(socket, "socket", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
-    monkeypatch.setattr(everyday, "try_resolve_api_key", forbidden)
+    monkeypatch.setattr(everyday.keys, "source", forbidden)
     monkeypatch.setattr(everyday, "JobStore", forbidden)
     assert cli.main([source, "--render-only", *argv[1:]]) == 0
     rendered, stderr = transcript(capsys)

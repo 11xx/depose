@@ -4,15 +4,13 @@ from __future__ import annotations
 import base64
 import json
 import math
-import os
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from decimal import Decimal
-from pathlib import Path
 from typing import Literal, Mapping
 
 from . import catalog
-from .auth import AuthError, PROVIDERS, _default_authinfo_paths, _find_password, _read_authinfo
+from . import keys
 from .domain import (
     ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope,
     ProviderFailure, Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none, json_bytes,
@@ -63,7 +61,6 @@ class ProviderPolicy:
     as_of: str | None = None
     paths: LocalPaths | None = None
     credentials: Mapping[str, bool] | None = None
-    authinfo_path: Path | None = None
 
     prefer: str | None = None
     fallback: bool | None = None
@@ -157,30 +154,12 @@ def _check(dimension: str, passed: bool, reason: str) -> EligibilityCheck:
     return EligibilityCheck(dimension, passed, None if passed else reason)
 
 
-def _credentials(policy: ProviderPolicy) -> dict[str, str]:
+def _credentials(policy: ProviderPolicy) -> dict[str, bool]:
+    """Whether each backend has a key: the caller's observations, else the resolver's configured sources."""
     if policy.credentials is not None:
-        return {backend: "present" if policy.credentials.get(backend, False) else "absent" for backend in PROVIDERS}
-    result = {}
-    for backend, config in PROVIDERS.items():
-        if any(os.environ.get(name, "").strip() for name in config.env_names):
-            result[backend] = "present"
-            continue
-        state = "unchecked" if os.environ.get(config.command_env_name) else "absent"
-        paths = [policy.authinfo_path] if policy.authinfo_path else _default_authinfo_paths()
-        for path in paths:
-            try:
-                if not path.exists():
-                    continue
-                if path.suffix == ".gpg":
-                    state = "unchecked"
-                    continue
-                if _find_password(_read_authinfo(path), config.authinfo_machines):
-                    state = "present"
-                    break
-            except (AuthError, OSError, UnicodeError):
-                state = "unchecked"
-        result[backend] = state
-    return result
+        return {backend: bool(policy.credentials.get(backend, False)) for backend in keys.BACKENDS}
+    table = keys.read_table()
+    return {backend: keys.configured(backend, table=table) for backend in keys.BACKENDS}
 
 
 def _price(rate: float | None, description: str, local: bool, query: ProviderQuery,
@@ -239,8 +218,7 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
             _check("offline", not policy.offline, "offline-mode"),
             _check("installation", True, "engine-not-installed"),
             _check("verification", True, "model-not-verified"),
-            _check("credentials", credentials[row.backend] == "present",
-                   "credential-unchecked" if credentials[row.backend] == "unchecked" else "credential-absent"),
+            _check("credentials", credentials[row.backend], "credential-absent"),
             _check("input", supported, "input-unsupported"),
             *((_check("features", not unsupported, "feature-unsupported"),) if unsupported is not None else ()),
             _check("data-policy", policy.allow_cloud and (not policy.require_zdr or row.zdr is True), "data-policy-denied"),

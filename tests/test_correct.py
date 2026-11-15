@@ -53,10 +53,8 @@ def offline(monkeypatch):
         calls.append(args)
         raise AssertionError("corrections must not reach networks, credentials or processes")
     for target in ("socket.socket.connect", "socket.create_connection", "socket.getaddrinfo", "httpx.Client.send",
-                   "subprocess.Popen", "ai_transcribe.auth.resolve_api_key", "ai_transcribe.auth.try_resolve_api_key",
-                   "ai_transcribe.auth._read_authinfo", "ai_transcribe.auth._run_key_command",
-                   "ai_transcribe.auth._lookup_secret_tool", "ai_transcribe.cloud.resolve_api_key",
-                   "ai_transcribe.everyday.try_resolve_api_key", "ai_transcribe.provider._read_authinfo"):
+                   "subprocess.Popen", "ai_transcribe.keys.resolve", "ai_transcribe.keys.source",
+                   "ai_transcribe.keys._ask"):
         monkeypatch.setattr(target, refuse)
     return calls
 

@@ -208,7 +208,7 @@ def test_conversion_requires_no_inference_credentials_network_or_subprocess(bund
         pytest.fail("conversion reached an external operation")
     monkeypatch.setattr(socket, "socket", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
-    monkeypatch.setattr("ai_transcribe.auth.try_resolve_api_key", forbidden)
+    monkeypatch.setattr("ai_transcribe.keys.resolve", forbidden)
     monkeypatch.setattr("ai_transcribe.surface.provide", forbidden)
     convert(bundle, projection=TIMED, format="md", output=tmp_path / "transcript.md")
 

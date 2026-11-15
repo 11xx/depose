@@ -181,14 +181,15 @@ Borrowed verification also keys reuse on resolved blob identities and their
 complete stat facts, retaining the full hashing time separately from each
 observation time.
 
-Credential presence uses environment values and private plain authinfo/netrc
-files, returning no secrets or credential paths. Key commands, encrypted files
-and secret-service lookups are not executed. Unresolved configured commands,
-encrypted files and unreadable files yield `credential-unchecked`; absent
-locally observable keys yield `credential-absent`. A caller that has checked its
-credential store locally may supply `credentials={"openai": True}` (or the
-OpenRouter equivalent); this is a presence observation, not dispatch authority.
-The CLI's full credential resolver remains separate.
+Credential presence comes from the key resolver's configured sources: a store
+named in the `keys` settings table, the default Secret Service item, or the
+one-off environment variable. The observation returns no key, runs no lookup
+command and unlocks nothing; a backend with no configured source yields
+`credential-absent`. Dispatch resolves the key from the same sources, so a
+route a plan calls keyless has no key at dispatch either. A caller may supply
+its own observation as `credentials={"openai": True}` (or another backend's
+equivalent); this is a presence observation, not dispatch authority.
+[Keys](usage-examples.md#keys) describes the sources.
 
 An invalid packaged runtime lock produces an unavailable envelope with
 `engine-not-installed`, field `runtime.lock`, and manual recovery to restore the
@@ -627,8 +628,8 @@ and bitexact flags describe regeneration. Decode the retained audio with the
 preparation parameters, check its reference PCM digest, then apply the
 adaptation's sample trim and codec parameters with `-bitexact -flags:a +bitexact`.
 Check the resulting bytes against `audio_sha256` and `bytes`; encoder versions
-must match for byte identity. Historical bundles may also inventory upload audio. Credentials are resolved inside
-the production transport and appear only in the authorization header.
+must match for byte identity. Historical bundles may also inventory upload audio. The production transport
+resolves each backend's key once and holds it in memory; it appears only in the authorization header.
 `run(..., http_transport=callable)` injects a transport without resolving keys.
 The transport receives `HTTPRequest` and returns `HTTPResponse`.
 

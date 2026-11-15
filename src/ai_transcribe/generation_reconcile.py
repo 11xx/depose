@@ -59,7 +59,7 @@ def _confirmed_cache(records):
     return cache
 
 
-def reconcile_bundle(source, *, bundle_dir=None, transport=None, authinfo_path=None):
+def reconcile_bundle(source, *, bundle_dir=None, transport=None):
     from .enrich import _copy_source
     directory = Path(source).expanduser().resolve(strict=True)
     manifest, records = _records(directory)
@@ -76,7 +76,7 @@ def reconcile_bundle(source, *, bundle_dir=None, transport=None, authinfo_path=N
                    str(OpaqueId.mint(IdKind.BUNDLE))).resolve()
     if destination == directory or destination.is_relative_to(directory):
         raise invalid("bundle_dir", "Reconciliation storage must be outside the source bundle")
-    transport = transport if transport is not None else HTTPTransport(authinfo_path=authinfo_path)
+    transport = transport if transport is not None else HTTPTransport()
     with EvidenceWriter(destination, job_id=manifest.job_id, producer=PRODUCER, status=manifest.status) as writer:
         _copy_source(directory, manifest, writer)
         if _manifest_bytes(directory) != body:
@@ -118,12 +118,11 @@ def main(argv):
     parser = Parser(prog="ai-transcribe reconcile", description="Look up unresolved generations from local evidence without transcription.")
     parser.add_argument("bundle")
     parser.add_argument("--bundle-dir", type=Path, help="Publish a separate reconciliation bundle")
-    parser.add_argument("--authinfo", type=Path)
     parser.add_argument("--json", action="store_true")
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
         args = parser.parse_args(argv)
-        result = reconcile_bundle(args.bundle, bundle_dir=args.bundle_dir, authinfo_path=args.authinfo)
+        result = reconcile_bundle(args.bundle, bundle_dir=args.bundle_dir)
     except ProviderFailure as exc:
         result = ProviderEnvelope("reconcile", status=Status(Processing.FAILED), problems=(exc.problem,))
     except (ValueError, TypeError, OSError):

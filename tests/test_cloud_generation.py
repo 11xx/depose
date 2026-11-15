@@ -380,8 +380,7 @@ def test_lookup_rate_limits_retries_caches_and_records_availability(context, mon
 
 
 def test_real_get_transport_uses_auth_query_and_bounds(monkeypatch):
-    from types import SimpleNamespace
-    monkeypatch.setattr("ai_transcribe.cloud.resolve_api_key", lambda *args: SimpleNamespace(value="example-secret"))
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "example-secret")
     seen = []
     def handler(request):
         seen.append(request)

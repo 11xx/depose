@@ -176,20 +176,16 @@ def test_unknown_stale_and_future_prices_fail_closed(policy):
 
 
 def test_credential_presence_does_not_execute_configured_commands(policy, monkeypatch, tmp_path):
-    for name in ("AI_TRANSCRIBE_OPENAI_API_KEY", "OPENAI_API_KEY", "AI_TRANSCRIBE_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY_CMD", "example-credential-command")
+    settings = tmp_path / "settings-config" / "ai-transcribe" / "settings.toml"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('[keys.openai]\ncommand = ["example-credential-command"]\n')
     monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: pytest.fail("command executed"))
-    policy = replace(policy, credentials=None, authinfo_path=tmp_path / "missing-authinfo")
-    assert "credential-unchecked" in rows(policy)["openai:gpt-transcribe"]["reasons"]
-    monkeypatch.setenv("OPENAI_API_KEY", "example-key")
+    monkeypatch.setattr("subprocess.Popen", lambda *args, **kwargs: pytest.fail("command executed"))
+    policy = replace(policy, credentials=None)
     assert rows(policy)["openai:gpt-transcribe"]["eligible"]
-    authinfo = tmp_path / "authinfo"
-    authinfo.write_text("machine openrouter.ai password example-key\n")
-    authinfo.chmod(0o600)
-    assert rows(replace(policy, authinfo_path=authinfo))["openrouter:microsoft/mai-transcribe-2"]["eligible"]
-    authinfo.chmod(0o644)
-    assert "credential-unchecked" in rows(replace(policy, authinfo_path=authinfo))["openrouter:microsoft/mai-transcribe-2"]["reasons"]
+    assert "credential-absent" in rows(policy)["openrouter:microsoft/mai-transcribe-2"]["reasons"]
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "example-key")
+    assert rows(policy)["openrouter:microsoft/mai-transcribe-2"]["eligible"]
 
 
 def test_native_timing_does_not_claim_openrouter_word_support(policy):

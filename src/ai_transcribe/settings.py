@@ -54,6 +54,13 @@ def read_settings(path: Path | None = None) -> dict:
         raise ValueError(f"{path}: settings: {exc}") from exc
     result = {}
     for section, fields in value.items():
+        if section == "keys":
+            from .keys import parse_table
+            try:
+                parse_table(fields)
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from None
+            continue
         if section == "custody":
             from .custody import validate_settings
             try:

@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 from . import _durability as disk
 from . import _archive as archive
-from .auth import try_resolve_api_key
+from . import keys
 from .convert import convert, descriptor_path
 from .cloud import route_suppliers
 from .cloud_generation import export_request
@@ -690,9 +690,8 @@ def _run(request, signature, directory, args, store, policy, runner, worker, htt
                     backends.update(("openai", "openrouter") if request.backend == "auto" and request.engine is None
                                     else (request.engine or request.backend,))
                     backends.update(route_selector(spec)[0] for spec in request.also)
-                credentials = {backend: try_resolve_api_key(backend, args.authinfo) is not None
-                               for backend in backends if backend in ("openai", "openrouter")}
-                policy = ProviderPolicy(credentials=credentials, authinfo_path=args.authinfo)
+                credentials = {backend: keys.configured(backend) for backend in backends if backend in keys.BACKENDS}
+                policy = ProviderPolicy(credentials=credentials)
             result = run_job(entry["job_id"], store=store, policy=policy, runner=runner,
                              worker=worker, http_transport=http_transport, progress=progress)
         for problem in result.problems:
