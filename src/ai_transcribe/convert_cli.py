@@ -16,6 +16,8 @@ class Parser(argparse.ArgumentParser):
 
 
 def main(argv):
+    from . import keys
+    keys.adopt_environment()
     parser = Parser(prog="ai-transcribe convert")
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--projection", help="Projection ID; defaults to the primary or latest contribution")

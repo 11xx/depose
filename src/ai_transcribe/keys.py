@@ -28,6 +28,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .local import key_variables
 from .domain import ErrorCode, Problem, ProviderFailure
 
 SERVICE = "ai-transcribe"
@@ -49,7 +50,7 @@ class Backend:
 
     @property
     def variable(self) -> str:
-        return f"AI_TRANSCRIBE_{self.name.upper()}_API_KEY"
+        return key_variables.variable(self.name)
 
     @property
     def attributes(self) -> tuple[str, ...]:
@@ -241,12 +242,10 @@ def adopt_environment() -> None:
 
     The key stays in this process's memory, so no child started afterwards inherits it.
     """
-    for backend in BACKENDS.values():
-        value = os.environ.pop(backend.variable, None)
-        if value is not None:
-            _ONE_OFF.pop(backend.name, None)
-            if value.strip():
-                _ONE_OFF[backend.name] = value.strip()
+    for backend, value in key_variables.remove().items():
+        _ONE_OFF.pop(backend, None)
+        if value.strip():
+            _ONE_OFF[backend] = value.strip()
 
 
 def forget_environment() -> None:
@@ -473,11 +472,8 @@ def _check_elevenlabs(client, key: str) -> dict:
     return {"accepted": accepted, "status": status, "credit": credit}
 
 
-BACKENDS: dict[str, Backend] = {
-    "openai": Backend("openai", _check_openai),
-    "openrouter": Backend("openrouter", _check_openrouter),
-    "elevenlabs": Backend("elevenlabs", _check_elevenlabs),
-}
+BACKENDS: dict[str, Backend] = {name: Backend(name, check) for name, check in zip(
+    key_variables.BACKENDS, (_check_openai, _check_openrouter, _check_elevenlabs), strict=True)}
 
 
 def live(backend: str, key: Key, *, transport=None) -> dict:

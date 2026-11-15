@@ -701,6 +701,8 @@ def report_custody(records):
 
 
 def main(argv):
+    from . import keys
+    keys.adopt_environment()
     from .domain import Processing, ProviderEnvelope, Status
     from .provider_cli import Parser, exit_code
 

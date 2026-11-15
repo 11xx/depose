@@ -593,3 +593,44 @@ def test_a_generation_lookup_never_retains_an_authentication_failure(tmp_path):
         entry = GenerationLookup(writer, Lookup(), sleep=lambda seconds: None).get("gen-example")[0]
         assert entry["state"] == "unavailable"
     assert holding(tmp_path, MASKED) == []
+
+
+# --- every entry point ----------------------------------------------------------------------
+
+def package_mains():
+    import ast
+    root = Path(keys.__file__).parent
+    return [".".join(("ai_transcribe", *path.relative_to(root).with_suffix("").parts))
+            for path in sorted(root.rglob("*.py"))
+            if any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in ast.parse(path.read_text()).body)]
+
+
+@pytest.mark.parametrize("module", package_mains())
+def test_every_main_removes_the_one_off_key_before_anything_else(module, monkeypatch, capsys):
+    # Claim: no entry point of the package hands the one-off key to a child. Rejects a main, a worker's
+    # included, that parses arguments or starts work with the variable still in its environment.
+    import importlib
+    for backend in BACKENDS:
+        monkeypatch.setenv(f"AI_TRANSCRIBE_{backend.upper()}_API_KEY", SENTINEL)
+    try:
+        importlib.import_module(module).main(["--help"])
+    except (SystemExit, Exception):
+        pass
+    assert SENTINEL not in os.environ.values()
+    assert SENTINEL not in subprocess.run(["env"], capture_output=True, text=True, check=True).stdout
+    assert SENTINEL not in "".join(capsys.readouterr())
+
+
+@pytest.mark.parametrize("module", ["ai_transcribe.local.worker", "ai_transcribe.local.transformer_worker"])
+def test_a_worker_started_directly_gives_its_children_no_key(module, tmp_path, monkeypatch):
+    # Rejects a worker whose GPU probe, or any other child, inherits the key when the launcher is bypassed.
+    import importlib
+    worker = importlib.import_module(module)
+    recorder = tmp_path / "child"
+    recorder.write_text(f'#!/bin/sh\nenv > "{tmp_path}/child.env"\n')
+    recorder.chmod(0o755)
+    monkeypatch.setattr(worker, "run_worker", lambda *args, **options: subprocess.run([str(recorder)], check=True).returncode)
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", SENTINEL)
+    assert worker.main(["--request", "example", "--output", "example", "--model", "example", "--hub-cache", "example",
+                        "--model-manifest-digest", "example", "--device", "cpu", "--compute-type", "int8"]) == 0
+    assert "PATH=" in (tmp_path / "child.env").read_text() and SENTINEL not in (tmp_path / "child.env").read_text()

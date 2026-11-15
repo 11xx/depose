@@ -9,6 +9,8 @@ from .catalog.features import support_matrix
 
 
 def main(argv=None):
+    from . import keys
+    keys.adopt_environment()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", help="Exact backend:model or local:engine:model catalog identity")
     parser.add_argument("--json", action="store_true")

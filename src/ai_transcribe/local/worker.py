@@ -298,6 +298,8 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
 
 
 def main(argv: list[str] | None = None) -> int:
+    from . import key_variables
+    key_variables.remove()  # before an engine loads or a child starts
     parser = argparse.ArgumentParser(description="Owned offline faster-whisper worker")
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

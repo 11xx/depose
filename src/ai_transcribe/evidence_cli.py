@@ -11,6 +11,8 @@ from .provider_cli import Parser
 
 
 def main(argv):
+    from . import keys
+    keys.adopt_environment()
     parser = Parser(prog="ai-transcribe evidence")
     commands = parser.add_subparsers(dest="operation", required=True)
     cat = commands.add_parser("cat", help="Write a verified member's logical bytes to stdout")

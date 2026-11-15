@@ -56,6 +56,8 @@ def warn_explicit_language_hints(request):
 
 
 def main(argv):
+    from . import keys
+    keys.adopt_environment()
     parser = Parser(prog="ai-transcribe")
     commands = parser.add_subparsers(dest="command", required=True)
     provider = commands.add_parser("provider")

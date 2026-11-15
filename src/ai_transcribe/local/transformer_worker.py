@@ -283,6 +283,8 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path, model
 
 
 def main(argv=None):
+    from . import key_variables
+    key_variables.remove()  # before an engine loads or a child starts
     parser = argparse.ArgumentParser(description="Owned offline transformer worker")
     for name in ("request", "output", "model", "hub-cache", "manifest", "approved-hub"):
         parser.add_argument("--" + name, type=Path, required=name not in ("manifest", "approved-hub"))

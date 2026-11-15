@@ -112,6 +112,8 @@ def reconcile_bundle(source, *, bundle_dir=None, transport=None):
 
 
 def main(argv):
+    from . import keys
+    keys.adopt_environment()
     import signal
     from .provider_cli import Parser, _interrupt, exit_code
     from .domain import ErrorCode, Problem, ProviderFailure

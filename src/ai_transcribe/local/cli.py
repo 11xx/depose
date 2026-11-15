@@ -14,6 +14,8 @@ from .executable import executable_status, register_executable
 
 
 def main(argv: list[str]) -> int:
+    from .. import keys
+    keys.adopt_environment()
     parser = argparse.ArgumentParser(prog="ai-transcribe")
     groups = parser.add_subparsers(dest="group", required=True)
     local = groups.add_parser("local", help="Manage owned engine runtimes")
