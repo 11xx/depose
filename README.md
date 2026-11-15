@@ -222,15 +222,16 @@ ai-transcribe key forget openai
 ```
 
 Stores are `pass:ENTRY`, `secret-service`, `file` (the key unencrypted on this
-disk, never chosen implicitly) and `command ARGV...` (read-only). A backend
+disk, never chosen implicitly, written only by `key set`) and `command ARGV...`
+(read-only; its arguments are recorded and must not carry a secret). A backend
 with no recorded store uses the Secret Service item
 `service ai-transcribe provider BACKEND`, then the environment variable
 `AI_TRANSCRIBE_<BACKEND>_API_KEY`, meant for one-off use.
 
 A store is asked without a terminal and under a timeout; a store that stays
 silent or refuses produces `credential-unavailable` instead of a prompt.
-Planning and dispatch read the same sources, and no child process inherits a
-key. [Everyday usage](docs/usage-examples.md#keys) has the details.
+Planning and dispatch read the same sources, no child process inherits a key,
+and a provider response that could repeat the key is never retained. [Everyday usage](docs/usage-examples.md#keys) has the details.
 
 ## Transcribe and compare
 

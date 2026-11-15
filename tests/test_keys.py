@@ -650,19 +650,27 @@ def test_private_files_never_follow_a_planted_link(stores, capsys):
     assert keys.main(["set", "openai", "--store", "file"], stdin=io.StringIO(SENTINEL)) == 0
     assert victim.read_text() == "untouched\n"
     assert not (stores.key_files / "openai").is_symlink() and keys.resolve("openai").value == SENTINEL
+    recorded = stores.registry.read_bytes()
     for planted in (stores.key_files / "openrouter", stores.registry):
         planted.unlink(missing_ok=True)
         planted.symlink_to(victim)
         assert keys.main(["set", "openrouter", "--store", "file"], stdin=io.StringIO(SENTINEL)) != 0
         assert victim.read_text() == "untouched\n" and planted.is_symlink()
         planted.unlink()
-    assert stores.holding() == ["home/data/ai-transcribe/keys/openai"]
+    stores.registry.write_bytes(recorded)
+    assert stores.holding() == ["home/data/ai-transcribe/keys/openai"] and keys.resolve("openai").value == SENTINEL
     victim.write_text(SENTINEL + "\n")
     victim.chmod(0o600)
     (stores.key_files / "openai").unlink()
     (stores.key_files / "openai").symlink_to(victim)
-    with pytest.raises((keys.KeyUnavailable, ValueError)):
+    with pytest.raises(ValueError) as linked:  # the record is still there; its key file is now a link
         keys.resolve("openai")
+    assert "a link is refused" in str(linked.value)
+    stores.registry.unlink()
+    stores.registry.symlink_to(victim)
+    with pytest.raises(ValueError) as linked:
+        keys.read_registry()
+    assert "a link is refused" in str(linked.value)
     assert SENTINEL not in "".join(capsys.readouterr())
 
 

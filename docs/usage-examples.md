@@ -122,7 +122,20 @@ refused, and no later source is tried. Variables other tools read, such as
 
 The `file` store keeps the key unencrypted on this disk, for a machine with no
 keyring. It is used only when named, and `key list` marks it as unencrypted
-wherever it lists it. A key file readable by other users is refused.
+wherever it lists it. It holds only what `key set --store file` wrote: `key use`
+refuses it, and an existing key file is piped into `key set` instead.
+
+The data directory and its `keys` directory must be real directories of the
+user; they are tightened to mode 0700, and refused when that fails. The
+registry and a key file are opened without following a link and without
+waiting, and must be small regular files of the user, the key file with no
+access for others. A link, a FIFO or anything else in their place is refused
+at once, on reading and on writing.
+
+A `pass` entry is a relative name inside the password store: an absolute path,
+an empty component and a `.` or `..` component are refused. A `command` store
+is shown everywhere as `command:` and its program's name. Its arguments are
+recorded in the registry, which is not secret, so they must not carry one.
 
 ### The registry
 
@@ -146,8 +159,10 @@ store = "command"
 command = ["example-key-helper", "--print"]
 ```
 
-The registry never contains a key and is safe to print. A store name or
-command argument that looks like a key is refused, without being repeated.
+The registry never contains a key and is safe to print. A store name, entry
+name or command argument with anything key-shaped inside it is refused, without
+being repeated. A `file` record whose key file fails the checks above is
+refused when the registry is read; `key forget` removes such a record.
 
 ### The `key` commands
 
@@ -181,12 +196,14 @@ writes to the store already recorded; with none recorded it uses the Secret
 Service when one answers, and otherwise refuses and lists the stores to choose
 from. A key is never accepted as an argument.
 
-`key use BACKEND STORE` records the store of a key that already exists. It
-starts no process and reads no key.
+`key use BACKEND STORE` records the store of a key that already exists, in
+`pass`, the Secret Service or behind a command. It starts no process and reads
+no key. It refuses the `file` store.
 
 `key forget BACKEND` removes the record. For the `file` store it also deletes
-the key file; it deletes nothing from `pass`, the Secret Service or a
-command's store.
+the key file, when that is the private regular file `key set` wrote, and says
+so when it leaves anything else in place. It deletes nothing from `pass`, the
+Secret Service or a command's store.
 
 `key timeout SECONDS` sets how long a store may take to answer, above 0 and
 at most 60; the default is 5.
