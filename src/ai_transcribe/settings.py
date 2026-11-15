@@ -32,6 +32,21 @@ def shown_name(name) -> str:
     return name if plain else "(name withheld)"
 
 
+def parse_position(error: Exception) -> str:
+    """Where a parser stopped, as ` (line L, column C)`, or nothing.
+
+    A parser's own message quotes the text it tripped on, which in a file a person wrote may be a key;
+    only the numbers are taken from it.
+    """
+    line, column = getattr(error, "lineno", None), getattr(error, "colno", None)
+    if type(line) is not int or type(column) is not int:
+        found = re.search(r"\(at line (\d+), column (\d+)\)\Z", str(error))
+        if not found:
+            return ""
+        line, column = found.groups()
+    return f" (line {line}, column {column})"
+
+
 def settings_path() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ai-transcribe" / "settings.toml"
 
@@ -65,8 +80,10 @@ def read_settings(path: Path | None = None) -> dict:
             value = tomllib.load(stream)
     except FileNotFoundError:
         return {}
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ValueError(f"{path}: settings: {exc}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"{path}: settings: the file does not parse as TOML{parse_position(exc)}") from None
+    except OSError as exc:
+        raise ValueError(f"{path}: settings: {exc.strerror or type(exc).__name__}") from None
     if "keys" in value:
         # Refused before any other entry is read, and stated without the table's contents, which may be a key.
         raise ValueError(f"{path}: keys: settings hold nothing about keys; remove the table and run "

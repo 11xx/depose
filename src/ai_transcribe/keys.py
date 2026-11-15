@@ -325,8 +325,10 @@ def read_registry(*, verify: bool = True) -> Registry:
                         raise ValueError(f"stores.{backend}: {exc.problem.message}; `ai-transcribe key forget "
                                          f"{backend}` removes the record") from None
         return registry
-    except (tomllib.TOMLDecodeError, UnicodeError):
-        raise ValueError(f"{path}: not a key registry; the `ai-transcribe key` verbs write this file") from None
+    except (tomllib.TOMLDecodeError, UnicodeError) as exc:
+        from .settings import parse_position
+        raise ValueError(f"{path}: the file does not parse as TOML{parse_position(exc)}; "
+                         "the `ai-transcribe key` verbs write this file") from None
     except ValueError as exc:
         prefix = "" if str(exc).startswith(str(path.parent)) else f"{path}: "
         raise ValueError(f"{prefix}{exc}; the `ai-transcribe key` verbs write this file") from None

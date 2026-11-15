@@ -889,3 +889,32 @@ def test_a_store_child_cannot_open_the_terminal_its_parent_controls():
         os.close(master)
         os.close(slave)
     assert result.stdout.split() == ["has-terminal", "no-terminal"], result.stderr
+
+
+# --- a file that does not parse -------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    f"[{SENTINEL}]\nexample = 1\n\n[{SENTINEL}]\nexample = 2\n",
+    f'[cloud]\nmax_cost_usd = 1\n"{MASKED}" = 1\n"{MASKED}" = 2\n',
+    f"[cloud]\n{SENTINEL} = \n",
+    f"{SENTINEL}\n",
+], ids=range(4))
+def test_a_file_that_does_not_parse_is_reported_by_position_only(stores, capsys, tmp_path, text):
+    # Claim: no message is built from a parser's own words about a file a person wrote. Rejects repeating a
+    # decode error, which quotes the name it tripped on.
+    from ai_transcribe.settings import read_settings
+    stores.settings.write_text(text)
+    with pytest.raises(ValueError) as refused:
+        read_settings()
+    message = str(refused.value)
+    assert SENTINEL not in message and MASKED not in message
+    assert str(stores.settings) in message and "does not parse" in message and "line " in message
+    assert cli.main([str(tmp_path / "example.wav")]) == 2
+    stores.home.mkdir(parents=True, mode=0o700)
+    stores.registry.write_text(text)
+    stores.registry.chmod(0o600)
+    with pytest.raises(ValueError) as refused:
+        keys.read_registry()
+    assert cli.main(["key", "list"]) == 2
+    for output in (str(refused.value), *capsys.readouterr()):
+        assert SENTINEL not in output and MASKED not in output
