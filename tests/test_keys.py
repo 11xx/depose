@@ -152,7 +152,7 @@ def test_a_key_dispatch_finds_is_never_absent_in_a_plan(stores, configure):
     # Claim: planning and dispatch read one configuration. Rejects a plan-time check that knows fewer sources
     # than the resolver, which reports credential-absent for a key a request would be sent with.
     from ai_transcribe.provider import ProviderBounds, ProviderPolicy, ProviderQuery, _credentials, provider_list
-    assert _credentials(ProviderPolicy()) == dict.fromkeys(BACKENDS, False)
+    assert _credentials(ProviderPolicy()) == dict.fromkeys(BACKENDS, "credential-absent")
     with pytest.raises(keys.KeyUnavailable) as absent:
         keys.resolve("openai")
     assert absent.value.reason == "absent"
@@ -160,7 +160,8 @@ def test_a_key_dispatch_finds_is_never_absent_in_a_plan(stores, configure):
     assert keys.resolve("openai").value == SENTINEL
     # A default store that cannot be searched may hold any backend's key, so a plan calls none of them absent.
     others = configure is default_secret_service_unsearchable
-    assert _credentials(ProviderPolicy()) == {"openai": True, "openrouter": others, "elevenlabs": others}
+    unknown = None if others else "credential-absent"
+    assert _credentials(ProviderPolicy()) == {"openai": None, "openrouter": unknown, "elevenlabs": unknown}
     plan = provider_list(ProviderQuery(60), ProviderPolicy(), bounds=ProviderBounds(limit=100)).to_dict()
     absent = {route["id"].split(":")[0] for route in plan["data"]["routes"] if "credential-absent" in route["reasons"]}
     cloud = {route["id"].split(":")[0] for route in plan["data"]["routes"]} & set(BACKENDS)
@@ -809,3 +810,47 @@ def test_a_pass_entry_name_is_confined_to_the_password_store(stores, entry):
     with pytest.raises(ValueError):
         keys.resolve("openai")
     assert stores.called() == ""
+
+
+# --- planning and the default store ---------------------------------------------------------
+
+RECORDS = {"pass": f'store = "pass:{ENTRY}"', "secret-service": 'store = "secret-service"', "file": 'store = "file"',
+           "command": 'store = "command"\ncommand = ["example-missing-helper", "--print"]'}
+
+
+@pytest.mark.parametrize("store,reason", [("pass", "store-missing"), ("secret-service", "store-missing"),
+                                          ("command", "store-missing"), ("file", "store-empty")])
+def test_planning_reports_a_recorded_store_that_cannot_run_as_dispatch_would(stores, store, reason):
+    # Claim: a plan calls a key available only when its store can be asked. Rejects a plan that counts a
+    # recorded store whose helper is missing, or whose key file is, and one that then falls through.
+    from ai_transcribe.provider import ProviderBounds, ProviderPolicy, ProviderQuery, _credentials, provider_list
+    stores.secret("openai", "example-other-key")
+    os.environ["AI_TRANSCRIBE_OPENAI_API_KEY"] = "example-one-off-key"
+    stores.home.mkdir(parents=True, mode=0o700)
+    stores.registry.write_text(f"[stores.openai]\n{RECORDS[store]}\n")
+    stores.registry.chmod(0o600)
+    for tool in {"pass": ["pass"], "secret-service": ["secret-tool"]}.get(store, []):
+        (stores.bin / tool).unlink()
+    with pytest.raises(keys.KeyUnavailable) as dispatch:
+        keys.resolve("openai")
+    assert dispatch.value.reason == reason
+    assert not keys.configured("openai")
+    assert _credentials(ProviderPolicy())["openai"] == f"credential-{reason}"
+    with pytest.raises(keys.KeyUnavailable) as plan:
+        keys.check("openai")
+    assert plan.value.problem == dispatch.value.problem
+    listed = provider_list(ProviderQuery(60), ProviderPolicy(), bounds=ProviderBounds(limit=100)).to_dict()
+    reasons = {reason for route in listed["data"]["routes"] if route["id"].startswith("openai:") for reason in route["reasons"]}
+    assert f"credential-{reason}" in reasons and "credential-absent" not in reasons
+
+
+def test_a_failed_search_does_not_skip_the_default_store(stores):
+    # Claim: only a search that ran and found nothing means the default item is absent. Rejects taking a
+    # failing metadata helper as proof, and spending the one-off key while the store holds one.
+    stores.script("gdbus", "#!/bin/sh\nexit 1\n")
+    stores.secret("openai")
+    os.environ["AI_TRANSCRIBE_OPENAI_API_KEY"] = "example-one-off-key"
+    found = keys.resolve("openai")
+    assert found.source.kind == "secret-service" and found.value == SENTINEL and "secret-tool lookup" in stores.called()
+    (stores.data / ("ss-" + ITEM.format(backend="openai"))).unlink()
+    assert keys.resolve("openai").source.kind == "environment"

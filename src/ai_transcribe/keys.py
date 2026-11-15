@@ -429,9 +429,9 @@ def _first_line(output: str) -> str:
 
 
 def _search(backend: Backend, timeout: float) -> str:
-    """Whether the default Secret Service item exists: present, absent, unreachable or unknown.
+    """Whether the default Secret Service item exists: present, absent, unknown, or unreachable without secret-tool.
 
-    The search reads no secret and unlocks nothing.
+    The search reads no secret and unlocks nothing. Only a search that ran and found nothing means absent.
     """
     if _tool("secret-tool") is None:
         return "unreachable"
@@ -447,7 +447,7 @@ def _search(backend: Backend, timeout: float) -> str:
     except (_Timeout, OSError):
         return "unknown"
     if status != 0:
-        return "unreachable"  # a lookup over the same bus finds nothing either
+        return "unknown"  # a search that failed proves nothing about the item
     return "present" if "'/" in output else "absent"
 
 
@@ -481,13 +481,53 @@ def _backend(name: str) -> Backend:
 
 
 def source(backend: str, *, registry: Registry | None = None) -> Source | None:
-    """The source a key for the backend would come from, or None when none is configured."""
+    """The source a key for the backend would come from, or None when none is recorded or set."""
     found = next(_candidates(_backend(backend), registry or read_registry()), None)
     return found[0] if found else None
 
 
+def _absent(backend: Backend) -> KeyUnavailable:
+    return KeyUnavailable(backend.name, "absent",
+        f"No key is configured for {backend.name}; run `ai-transcribe key set {backend.name}`, or "
+        f"`ai-transcribe key use {backend.name} STORE` for a key a store already holds")
+
+
+def _missing(backend: Backend, where: Source) -> KeyUnavailable:
+    return KeyUnavailable(backend.name, "store-missing",
+        f"The key store for {backend.name} could not be started ({where})", where)
+
+
+def _askable(backend: Backend, where: Source, kept: Store | None) -> None:
+    """Raise what a lookup would raise when the store cannot even be asked; read no key and start no process."""
+    if kept is None:
+        return
+    if kept.kind == "file":
+        _file_key(backend, where, content=False)
+    elif kept.kind == "command":
+        if shutil.which(kept.command[0]) is None:
+            raise _missing(backend, where)
+    elif _tool({"pass": "pass", "secret-service": "secret-tool"}[kept.kind]) is None:
+        raise _missing(backend, where)
+
+
+def check(backend: str, *, registry: Registry | None = None) -> Source:
+    """The source a key would come from, when its store can be asked; else the problem dispatch would raise.
+
+    Planning asks this. It reads no key and starts no process that could prompt.
+    """
+    spec = _backend(backend)
+    for where, kept in _candidates(spec, registry or read_registry()):
+        _askable(spec, where, kept)
+        return where
+    raise _absent(spec)
+
+
 def configured(backend: str, *, registry: Registry | None = None) -> bool:
-    return source(backend, registry=registry) is not None
+    try:
+        check(backend, registry=registry)
+    except KeyUnavailable:
+        return False
+    return True
 
 
 def _run(backend: Backend, where: Source, argv, timeout: float, *, send: str | None = None) -> str:
@@ -499,8 +539,7 @@ def _run(backend: Backend, where: Source, argv, timeout: float, *, send: str | N
             f"The key store for {backend.name} did not answer within {timeout:g} seconds and may be locked "
             f"({where}); unlock it and retry", where) from None
     except OSError:
-        raise KeyUnavailable(backend.name, "store-missing",
-            f"The key store for {backend.name} could not be started ({where})", where) from None
+        raise _missing(backend, where) from None
     if status != 0:
         raise KeyUnavailable(backend.name, "store-refused",
             f"The key store for {backend.name} refused the {verb} with status {status} and may be locked"
@@ -533,9 +572,7 @@ def resolve(backend: str, *, registry: Registry | None = None) -> Key:
         except KeyUnavailable as exc:
             if where.certain or exc.reason == "store-timeout":
                 raise
-    raise KeyUnavailable(spec.name, "absent",
-        f"No key is configured for {spec.name}; run `ai-transcribe key set {spec.name}`, or "
-        f"`ai-transcribe key use {spec.name} STORE` for a key a store already holds")
+    raise _absent(spec)
 
 
 # --- writing a key ---------------------------------------------------------------------------

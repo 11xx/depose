@@ -154,12 +154,23 @@ def _check(dimension: str, passed: bool, reason: str) -> EligibilityCheck:
     return EligibilityCheck(dimension, passed, None if passed else reason)
 
 
-def _credentials(policy: ProviderPolicy) -> dict[str, bool]:
-    """Whether each backend has a key: the caller's observations, else the resolver's configured sources."""
+def _credentials(policy: ProviderPolicy) -> dict[str, str | None]:
+    """Why each backend has no usable key, or None when it has one.
+
+    The caller's observations decide when given. Otherwise the resolver is asked what dispatch would be
+    told: `credential-absent`, or `credential-` and the reason its store cannot be asked.
+    """
     if policy.credentials is not None:
-        return {backend: bool(policy.credentials.get(backend, False)) for backend in keys.BACKENDS}
-    registry = keys.read_registry()
-    return {backend: keys.configured(backend, registry=registry) for backend in keys.BACKENDS}
+        return {backend: None if policy.credentials.get(backend, False) else "credential-absent"
+                for backend in keys.BACKENDS}
+    registry, reasons = keys.read_registry(), {}
+    for backend in keys.BACKENDS:
+        try:
+            keys.check(backend, registry=registry)
+            reasons[backend] = None
+        except keys.KeyUnavailable as exc:
+            reasons[backend] = f"credential-{exc.reason}"
+    return reasons
 
 
 def _price(rate: float | None, description: str, local: bool, query: ProviderQuery,
@@ -218,7 +229,7 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
             _check("offline", not policy.offline, "offline-mode"),
             _check("installation", True, "engine-not-installed"),
             _check("verification", True, "model-not-verified"),
-            _check("credentials", credentials[row.backend], "credential-absent"),
+            _check("credentials", credentials[row.backend] is None, credentials[row.backend]),
             _check("input", supported, "input-unsupported"),
             *((_check("features", not unsupported, "feature-unsupported"),) if unsupported is not None else ()),
             _check("data-policy", policy.allow_cloud and (not policy.require_zdr or row.zdr is True), "data-policy-denied"),

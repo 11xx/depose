@@ -202,12 +202,21 @@ the store and repeat the command.
 
 ### Planning
 
-A plan asks only whether a source is configured. A recorded store counts as
-configured. The default Secret Service item is found by a search that reads no
-secret and unlocks nothing; when that search is impossible, a plan assumes the
-item may exist. The environment variable counts when set. A plan runs no
-lookup and reads no key, and it never reports `credential-absent` for a key
-that dispatch would find.
+A plan asks whether a key's store can be asked, and reads no key. A recorded
+store counts when the program it needs is on `PATH` (`pass`, `secret-tool`, or
+the command's own program), and the `file` store when its key file exists as a
+private regular file. Otherwise the plan reports what dispatch would: the
+route's reason is `credential-store-missing`, `credential-store-empty` or
+`credential-store-refused`, and the problem is the one a request would end
+with. A recorded store is final here too; nothing later is tried.
+
+With no recorded store, the default Secret Service item is found by a search
+that reads no secret and unlocks nothing. Only a search that ran and found
+nothing means the item is absent. When the search fails, times out or cannot
+be made, a plan assumes the item may exist, and dispatch tries the lookup
+under the timeout before it considers the environment variable. The variable
+counts when set. A backend with none of these has reason `credential-absent`.
+A plan never reports a key unavailable that dispatch would find.
 
 ### Where a key can be seen
 

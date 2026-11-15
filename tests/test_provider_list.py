@@ -177,7 +177,7 @@ def test_unknown_stale_and_future_prices_fail_closed(policy):
 
 def test_credential_presence_does_not_execute_configured_commands(policy, monkeypatch, tmp_path):
     from ai_transcribe import keys
-    assert keys.main(["use", "openai", "command", "example-credential-command"]) == 0
+    assert keys.main(["use", "openai", "command", "sh", "example-credential-command"]) == 0
     monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: pytest.fail("command executed"))
     monkeypatch.setattr("subprocess.Popen", lambda *args, **kwargs: pytest.fail("command executed"))
     policy = replace(policy, credentials=None)
