@@ -43,7 +43,7 @@ usd = 0.00003
 per = "second"
 last_day = "2026-04-30"
 observed_on = "2026-03-02"
-source = "https://example.invalid/launch"
+sources = ["https://example.invalid/launch"]
 
 [[cloud]]
 backend = "openrouter"
@@ -118,7 +118,8 @@ def test_a_data_file_becomes_rows_priced_per_1000_minutes_in_the_unit_its_source
     ('use_cases = { notes = 1 }', 'use_cases = { minutes = 1 }', "does not declare"),
     ('claims = ["relay"]', 'claims = ["absent"]', "not defined"),
     ('last_day = "2026-04-30"\n', '', "needs `last_day`"),
-    ('source = "https://example.invalid/launch"\n', '', "needs `source`"),
+    ('sources = ["https://example.invalid/launch"]\n', '', "needs `sources`"),
+    ('sources = ["https://example.invalid/launch"]', 'sources = []', "cites"),
     ('usd = 0.00003\nper = "second"', 'usd = 0.5\nper = "hour"', "undercuts"),
     ('sources = ["https://example.invalid/prices"]\n\n[cloud.price.promotion]', '\n[cloud.price.promotion]', "cites"),
     ('per = "minute"', 'per = "fortnight"', "per one of"),

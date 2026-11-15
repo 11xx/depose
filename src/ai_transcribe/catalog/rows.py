@@ -93,14 +93,15 @@ class Promotion:
 
     usd_per_1000min: float
     last_day: str
-    source: str
+    # The documents that state the rate and its last day.
+    sources: tuple[str, ...]
     observed_on: str
 
     def __post_init__(self):
         if date.fromisoformat(self.observed_on) > date.fromisoformat(self.last_day):
             raise ValueError("a promotion is observed no later than its last day")
-        if not self.source.startswith("https://"):
-            raise ValueError("a promotion cites the document that states its last day")
+        if not self.sources or not all(source.startswith("https://") for source in self.sources):
+            raise ValueError("a promotion cites the documents that state its rate and its last day")
         if not self.usd_per_1000min >= 0:
             raise ValueError("a promotion has a nonnegative rate")
 
@@ -180,7 +181,7 @@ class ModelCandidate:
         except (TypeError, ValueError):
             promoted = False
         if promoted:
-            return Rate(promotion.usd_per_1000min, promotion.observed_on, (*self.price_sources, promotion.source), promotion)
+            return Rate(promotion.usd_per_1000min, promotion.observed_on, promotion.sources, promotion)
         return Rate(self.usd_per_1000min, self.price_observed_on, self.price_sources, None)
 
     def supports_timing(self, detail: str, options: Mapping[str, object] | None = None) -> bool:

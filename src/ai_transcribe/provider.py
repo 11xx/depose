@@ -203,7 +203,8 @@ def cloud_price(row, query: ProviderQuery, policy: ProviderPolicy, snapshot: dic
     """A cloud row's price evidence, estimate and price check at the rate charged on the policy's date.
 
     A promotion is charged through its last day and the standard rate after it. The evidence of a row
-    with a promotion states both rates and whether the promotional one was applied.
+    with a promotion states both rates and whether the promotional one was applied; its sources and
+    observation date are those of the rate charged.
     """
     charged = row.rate_on(policy.scope()["as_of"])
 
@@ -215,7 +216,7 @@ def cloud_price(row, query: ProviderQuery, policy: ProviderPolicy, snapshot: dic
     if row.promotion is not None:
         evidence["standard_usd_per_minute"] = per_minute(row.usd_per_1000min)
         evidence["promotion"] = {"usd_per_minute": per_minute(row.promotion.usd_per_1000min),
-                                 "last_day": row.promotion.last_day, "source": row.promotion.source,
+                                 "last_day": row.promotion.last_day, "sources": list(row.promotion.sources),
                                  "applied": charged.promotion is not None}
     return evidence, cost, check
 

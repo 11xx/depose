@@ -12,8 +12,8 @@
 # Where OpenRouter lists several endpoints for a model, the rate is the highest listed.
 #
 # `[cloud.price.promotion]` is a lower rate charged through `last_day`, with the day it was
-# observed and the `source` that states its end. Estimates and the cost ceiling use it through
-# that day and the standard rate after it.
+# observed and the `sources` that state the rate and its end. Estimates and the cost ceiling use
+# it through that day and the standard rate after it.
 #
 # `claims` are what is known of a feature on a route beyond the route's request contract:
 # `qualified` by the row's retained timing request, which `establishes` the named facts;

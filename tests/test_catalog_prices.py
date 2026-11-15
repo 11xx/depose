@@ -13,7 +13,7 @@ from support.resolution import plan
 
 LAST_DAY = "2026-10-20"
 PROMOTED = replace(synthetic.OPENROUTER_STEADY, usd_per_1000min=6.0,
-                   promotion=Promotion(1.5, LAST_DAY, "https://example.invalid/launch", synthetic.OBSERVED_ON))
+                   promotion=Promotion(1.5, LAST_DAY, ("https://example.invalid/launch",), synthetic.OBSERVED_ON))
 ROUTE = f"{PROMOTED.backend}:{PROMOTED.model}"
 
 
@@ -35,10 +35,12 @@ def test_a_promotion_is_charged_against_the_ceiling_through_its_last_day_and_the
     last = rows(replace(policy, as_of=LAST_DAY), hour)[ROUTE]
     assert last["eligible"] and last["cost"]["estimated_usd"] == 0.09
     assert last["price_evidence"]["promotion"] == {"usd_per_minute": 0.0015, "last_day": LAST_DAY,
-                                                   "source": PROMOTED.promotion.source, "applied": True}
+                                                   "sources": list(PROMOTED.promotion.sources), "applied": True}
+    assert last["price_evidence"]["sources"] == list(PROMOTED.promotion.sources)
     after = rows(replace(policy, as_of="2026-10-21"), hour)[ROUTE]
     assert after["reasons"] == ["cost-ceiling-exceeded"] and after["cost"]["estimated_usd"] == 0.36
     assert not after["price_evidence"]["promotion"]["applied"]
+    assert after["price_evidence"]["sources"] == list(PROMOTED.price_sources)
     assert after["price_evidence"]["standard_usd_per_minute"] == after["price_evidence"]["usd_per_minute"] == 0.006
 
 

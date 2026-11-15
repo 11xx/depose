@@ -5,7 +5,7 @@ The file is TOML. Top-level tables hold what rows share by name (`media`, `shutd
 `special` name rows by route, `backend:model`.
 
 A price is `usd` per `per`, in the unit its source quotes, and is converted here to USD per
-1000 audio minutes. A row's price may carry a `promotion` with its own rate, last day, source
+1000 audio minutes. A row's price may carry a `promotion` with its own rate, last day, sources
 and observation date.
 """
 from __future__ import annotations
@@ -154,7 +154,7 @@ def _price(value, where):
     if "promotion" in table.rest:
         promotion = _Table(table.take("promotion"), f"{where} promotion")
         fields["promotion"] = Promotion(_usd_per_1000min(promotion), _day(promotion.take("last_day"), promotion.where),
-                                        promotion.take("source", kind=str),
+                                        promotion.strings("sources"),
                                         _day(promotion.take("observed_on"), promotion.where))
         promotion.done()
     table.done()

@@ -63,7 +63,7 @@ def test_every_priced_row_has_a_dated_price_and_its_sources():
         assert row.price_sources and all(source.startswith("https://") for source in row.price_sources), route
 
 
-def test_every_promotion_has_a_last_day_a_source_and_a_rate_below_the_standard_one():
+def test_every_promotion_has_a_last_day_its_sources_and_a_rate_below_the_standard_one():
     snapshot = date.fromisoformat(catalog.catalog_snapshot()["date"])
     for row in catalog.cloud_candidates():
         promotion = row.promotion
@@ -72,7 +72,7 @@ def test_every_promotion_has_a_last_day_a_source_and_a_rate_below_the_standard_o
         route = f"{row.backend}:{row.model}"
         assert date.fromisoformat(promotion.observed_on) <= snapshot, route
         assert date.fromisoformat(promotion.observed_on) <= date.fromisoformat(promotion.last_day), route
-        assert promotion.source.startswith("https://"), route
+        assert promotion.sources and all(source.startswith("https://") for source in promotion.sources), route
         assert 0 <= promotion.usd_per_1000min < row.usd_per_1000min, route
 
 
