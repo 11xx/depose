@@ -31,14 +31,16 @@ paths = [
 ]
 timeout = "2m"
 
-# The landing path: every test directly under tests/. Ten workers on eight
-# cores: eight finish about a second and a half later, twelve no sooner and
-# less evenly. `--landing-cases` runs a matrix that
-# names its landing cases on those cases alone. A skipped test fails the gate,
-# since nothing may pass with coverage owed.
+# The landing path: every test directly under tests/. One worker for each
+# logical core, and an idle worker takes tests from a busy one's queue, so the
+# run ends when the work does and not when the unluckiest queue drains. Fewer
+# workers use less CPU and finish later, by more the busier the host is.
+# `--landing-cases` runs a matrix that names its landing cases on those cases
+# alone. A skipped test fails the gate, since nothing may pass with coverage
+# owed.
 [gates.test]
 budget = "14500ms"
-command = "unshare --map-current-user --net uv run --offline --locked --exact pytest -q -n 10 -p no:cacheprovider --skips-fail --landing-cases tests --ignore=tests/publication"
+command = "unshare --map-current-user --net uv run --offline --locked --exact pytest -q -n 16 --dist worksteal -p no:cacheprovider --skips-fail --landing-cases tests --ignore=tests/publication"
 paths = [
     ".arc/",
     "src/",
