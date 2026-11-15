@@ -1,7 +1,8 @@
 # Cloud timing fixtures
 
-`openrouter-roster-2026-11-10.json` retains the 31 model IDs returned by the
+`openrouter-roster-2026-11-15.json` retains the 31 model IDs returned by the
 public transcription catalog, with its source URL and response digest.
+`openrouter-roster-2026-11-10.json` (31 IDs, the same response byte for byte),
 `openrouter-roster-2026-10-21.json` (28 IDs) and `openrouter-roster-2026-10-10.json`
 (25 IDs) are earlier snapshots in the same shape, and each roster contains the
 one before it. They test dated roster completeness without a network request.

@@ -5,7 +5,7 @@ The file is TOML. Top-level tables hold what rows share by name (`media`, `shutd
 `special` name rows by route, `backend:model`.
 
 A price is `usd` per `per`, in the unit its source quotes, and is converted here to USD per
-1000 audio minutes. A row's price may carry a `promotion` with its own rate, last day, sources
+1000 audio minutes, to the micro-dollar. A row's price may carry a `promotion` with its own rate, last day, sources
 and observation date.
 """
 from __future__ import annotations
@@ -23,6 +23,8 @@ SHIPPED = Path(__file__).with_name("catalog.toml")
 # How many of each price unit make 1000 audio minutes.
 UNITS_PER_1000MIN = {"second": Decimal(60000), "minute": Decimal(1000), "hour": Decimal(1000) / 60,
                      "1000-minutes": Decimal(1)}
+# A converted rate keeps the micro-dollar; a listing's rounding of its own unit ends below it.
+MICRO_USD = Decimal("0.000001")
 _REQUIRED = object()
 
 
@@ -77,7 +79,7 @@ def _usd_per_1000min(table):
     usd, per = table.take("usd", kind=(int, float)), table.take("per", kind=str)
     if per not in UNITS_PER_1000MIN or not usd >= 0:
         raise ValueError(f"{table.where} needs a nonnegative `usd` per one of {', '.join(UNITS_PER_1000MIN)}")
-    return float(Decimal(str(usd)) * UNITS_PER_1000MIN[per])
+    return float((Decimal(str(usd)) * UNITS_PER_1000MIN[per]).quantize(MICRO_USD))
 
 
 def _thaw(value):

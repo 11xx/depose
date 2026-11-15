@@ -20,7 +20,7 @@
 # `documented` by a statement read on a date; `unsupported`; or `unknown`.
 # `[cloud.advertised]` lists features a model page advertises that no retained request qualifies.
 
-snapshot_date = "2026-11-10"
+snapshot_date = "2026-11-15"
 use_cases = ["technical", "verbatim", "readable", "evidence", "medical"]
 use_case_aliases = { tech = "technical" }
 table_notes = [
@@ -150,7 +150,7 @@ model = "microsoft/mai-transcribe-2"
 label = "Microsoft MAI-Transcribe 2"
 aa_wer = "2.04%"
 speed_factor = 373.9
-note = "Lowest AA-WER, fastest, and cheapest MAI route; ZDR-eligible (Azure)."
+note = "Lowest AA-WER and fastest MAI route, at the MAI-Transcribe 1.5 price once its introductory rate ends; ZDR-eligible (Azure)."
 media = "openrouter-compressed"
 zdr = true
 capabilities = { language_hints = 1, diarization = true }
@@ -166,13 +166,24 @@ Sol). See docs/stt-technical-2026-10-22.md."""
 claims = ["chunk-speaker-labels"]
 
 [cloud.price]
-description = "2026-10-05: promotional $0.10/audio hour; ~$1.666667/1000 min"
+description = "$0.36/audio hour, $6/1000 min; introductory $0.10/audio hour, ~$1.666667/1000 min, through 2026-12-31"
+usd = 0.36
+per = "hour"
+observed_on = "2026-11-10"
+sources = [
+    "https://github.com/microsoft-foundry/model-releases/tree/main/models/microsoft-ai/mai-transcribe-2",
+    "https://microsoft.ai/models/mai-transcribe-2/",
+]
+
+[cloud.price.promotion]
 usd = 0.1
 per = "hour"
-observed_on = "2026-10-05"
+last_day = "2026-12-31"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
-    "https://microsoft.ai/models/mai-transcribe-2/",
+    "https://openrouter.ai/api/v1/models/microsoft/mai-transcribe-2/endpoints",
+    "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/mai-transcribe-2-highest-quality-transcription-at-the-fastest-speed-and-lowest-c/4550972",
 ]
 
 [cloud.structured_timing]
@@ -212,12 +223,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$0.003/min; $3/1000 min on OpenRouter and in AA benchmark"
-usd = 3.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$3/1000 min on Mistral; $3.3/1000 min on Mistral; estimates use the highest listed rate"
+usd = 0.000055
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/mistralai/voxtral-mini-transcribe/endpoints",
 ]
 
 [[cloud]]
@@ -250,15 +262,13 @@ See docs/stt-technical-2026-10-22.md."""
 claims = ["scribe-relayed", "scribe-clean-text"]
 
 [cloud.price]
-description = """\
-2026-10-10: promotional $0.00003055555555555/second; ~$1.833333/1000 min; 50% discount through \
-2026-10-19 08:00 PT; catalog budget estimate uses undiscounted ~$3.666667/1000 min"""
-usd = 0.22
-per = "hour"
-observed_on = "2026-10-10"
+description = "$0.0000611111111111/audio second on ElevenLabs; $3.666667/1000 min"
+usd = 0.0000611111111111
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
-    "https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/",
+    "https://openrouter.ai/api/v1/models/elevenlabs/scribe-v2/endpoints",
 ]
 
 [cloud.structured_timing]
@@ -293,9 +303,9 @@ docs/stt-technical-2026-10-22.md."""
 
 [cloud.price]
 description = "$0.0045/min; $4.50/1000 min"
-usd = 4.5
-per = "1000-minutes"
-observed_on = "2026-10-05"
+usd = 0.0045
+per = "minute"
+observed_on = "2026-11-15"
 sources = [
     "https://developers.openai.com/api/docs/pricing",
 ]
@@ -311,10 +321,10 @@ media = "openai"
 capabilities = { prompt = true, language_hints = 1, formatting_prompt = true }
 
 [cloud.price]
-description = "~$3/1000 min benchmark estimate; $1.25/$5 per 1M input/output tokens"
-usd = 3.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$1.25/$5 per 1M input/output tokens; OpenAI estimates $0.003/min for gpt-4o-mini-transcribe"
+usd = 0.003
+per = "minute"
+observed_on = "2026-11-15"
 sources = [
     "https://developers.openai.com/api/docs/pricing",
 ]
@@ -330,10 +340,10 @@ media = "openai"
 capabilities = { prompt = true, language_hints = 1, formatting_prompt = true }
 
 [cloud.price]
-description = "~$6/1000 min benchmark estimate; $2.50/$10 per 1M input/output tokens"
-usd = 6.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$2.50/$10 per 1M input/output tokens; OpenAI estimates $0.006/min"
+usd = 0.006
+per = "minute"
+observed_on = "2026-11-15"
 sources = [
     "https://developers.openai.com/api/docs/pricing",
 ]
@@ -352,12 +362,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$0.1998/1000 min on OpenRouter; $0.666667/1000 min on Groq"
-usd = 0.1998
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.1998/1000 min on DeepInfra; $0.666667/1000 min on PrimeIntellect, Groq; estimates use the highest listed rate"
+usd = 0.0000111111111111
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/openai/whisper-large-v3-turbo/endpoints",
 ]
 
 [[cloud]]
@@ -374,12 +385,10 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = """\
-$1.00/1000 min on Prime Intellect; $1.50 on Together; budget estimate uses the highest listed \
-rate"""
-usd = 1.5
-per = "1000-minutes"
-observed_on = "2026-11-10"
+description = "$1.000002/1000 min on PrimeIntellect; $1.5/1000 min on Together; estimates use the highest listed rate"
+usd = 0.000025
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/nvidia/parakeet-tdt-0.6b-v3/endpoints",
@@ -397,11 +406,11 @@ shutdown = "openai-whisper"
 
 [cloud.price]
 description = "$0.006/min"
-usd = 6.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+usd = 0.006
+per = "minute"
+observed_on = "2026-11-15"
 sources = [
-    "https://developers.openai.com/api/docs/models/whisper-1",
+    "https://developers.openai.com/api/docs/pricing",
 ]
 
 [[cloud]]
@@ -415,7 +424,10 @@ capabilities = { diarization = true }
 
 [cloud.price]
 description = "$2.50/$10 per 1M input/output tokens"
-observed_on = "2026-10-02"
+observed_on = "2026-11-15"
+sources = [
+    "https://developers.openai.com/api/docs/pricing",
+]
 
 [[cloud]]
 backend = "openrouter"
@@ -432,10 +444,10 @@ zdr = false
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$0.10/audio hour; ~$1.666667/1000 min"
-usd = 0.1
-per = "hour"
-observed_on = "2026-11-10"
+description = "$0.0000277777777778/audio second on xAI; $1.666667/1000 min"
+usd = 0.0000277777777778
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/x-ai/grok-stt-2.0/endpoints",
@@ -462,12 +474,10 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = """\
-$1.00/1000 min on Prime Intellect; $1.998 on DeepInfra; budget estimate uses the highest listed \
-rate"""
-usd = 1.998
-per = "1000-minutes"
-observed_on = "2026-11-10"
+description = "$1.000002/1000 min on PrimeIntellect; $1.998/1000 min on DeepInfra; estimates use the highest listed rate"
+usd = 0.0000333
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/nvidia/nemotron-3.5-transcribe/endpoints",
@@ -493,14 +503,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$1/1000 min on OpenRouter"
-usd = 1.0
-per = "1000-minutes"
-observed_on = "2026-11-10"
+description = "$0.0000166667/audio second on PrimeIntellect; $1.000002/1000 min"
+usd = 0.0000166667
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/moondream/parakeet-ultra/endpoints",
-    "https://huggingface.co/moondream/parakeet-ultra",
 ]
 
 [cloud.advertised]
@@ -523,10 +532,10 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$3.50/1000 min global; $3.85 regional; budget estimate uses the highest listed rate"
-usd = 3.850002
-per = "1000-minutes"
-observed_on = "2026-10-21"
+description = "$3.499998/1000 min on Mistral; $3.850002/1000 min on Mistral; estimates use the highest listed rate"
+usd = 0.0000641667
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/mistralai/voxtral-mini-transcribe-3-0/endpoints",
@@ -552,10 +561,10 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$4.00/1000 min global; $4.40 regional; budget estimate uses the highest listed rate"
-usd = 4.4
-per = "1000-minutes"
-observed_on = "2026-10-21"
+description = "$4.000002/1000 min on Mistral; $4.399998/1000 min on Mistral; estimates use the highest listed rate"
+usd = 0.0000733333
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/mistralai/voxtral-small-transcribe-3-0/endpoints",
@@ -580,13 +589,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$5/1000 min base; prompted requests have a separate tariff"
-usd = 5.0
-per = "1000-minutes"
-observed_on = "2026-10-21"
+description = "$0.0000833333/audio second on AssemblyAI; $4.999998/1000 min"
+usd = 0.0000833333
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
-    "https://openrouter.ai/assemblyai/universal-3-6-pro",
+    "https://openrouter.ai/api/v1/models/assemblyai/universal-3-6-pro/endpoints",
 ]
 
 [cloud.advertised]
@@ -620,15 +629,13 @@ implied. https://elevenlabs.io/blog/scribe-v2-medical-generally-available"""
 claims = ["scribe-relayed", "scribe-medical-text"]
 
 [cloud.price]
-description = """\
-2026-10-10: promotional $0.00003055555555555/second; ~$1.833333/1000 min; 50% discount through \
-2026-10-19 08:00 PT; catalog budget estimate uses undiscounted ~$3.666667/1000 min"""
-usd = 0.22
-per = "hour"
-observed_on = "2026-10-10"
+description = "$0.0000611111111111/audio second on ElevenLabs; $3.666667/1000 min"
+usd = 0.0000611111111111
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
-    "https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/",
+    "https://openrouter.ai/api/v1/models/elevenlabs/scribe-v2-medical/endpoints",
 ]
 
 [cloud.structured_timing]
@@ -650,8 +657,8 @@ label = "Microsoft MAI-Transcribe 1.5"
 aa_wer = "2.38%"
 speed_factor = 194.6
 note = """\
-Older MAI generation; MAI-Transcribe 2 is cheaper, faster and lower in AA-WER. ZDR-eligible \
-(Azure)."""
+Older MAI generation; MAI-Transcribe 2 is faster and lower in AA-WER at the same standard \
+price. ZDR-eligible (Azure)."""
 media = "openrouter-compressed"
 zdr = true
 capabilities = { language_hints = 1 }
@@ -662,12 +669,13 @@ boundary the other route mis-split, but homophoned product and person names ('Sa
 wait', 'tail scaled') and truncated a sentence."""
 
 [cloud.price]
-description = "$0.36/hour; $6/1000 min"
-usd = 6.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.36/audio hour on Azure; $6/1000 min"
+usd = 0.36
+per = "hour"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/microsoft/mai-transcribe-1.5/endpoints",
 ]
 
 [[cloud]]
@@ -686,12 +694,13 @@ zdr = false
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$2/$12 per 1M input/output tokens; ~$3/1000 min observed on 2026-10-02"
+description = "$2/$12 per 1M input/output tokens; ~$3/1000 min at the 25 input tokens per audio second billed on 2026-10-02"
 usd = 3.0
 per = "1000-minutes"
-observed_on = "2026-10-05"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/google/gemini-3.5-transcribe/endpoints",
 ]
 
 [[cloud]]
@@ -709,12 +718,13 @@ capabilities = { language_hints = 1 }
 language_hint_observation = "unhinted-french"
 
 [cloud.price]
-description = "$0.003/min; $3/1000 min on OpenRouter, $4/1000 min in AA benchmark"
-usd = 3.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.00005/audio second on DeepInfra; $3/1000 min"
+usd = 0.00005
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/mistralai/voxtral-small-24b-2507-stt/endpoints",
 ]
 
 [[cloud]]
@@ -732,12 +742,13 @@ capabilities = { language_hints = 1 }
 language_hint_observation = "unhinted-french"
 
 [cloud.price]
-description = "$1/1000 min on OpenRouter"
-usd = 1.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.0000166667/audio second on DeepInfra; $1.000002/1000 min"
+usd = 0.0000166667
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/mistralai/voxtral-mini-3b-2507/endpoints",
 ]
 
 [[cloud]]
@@ -753,12 +764,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$7.5/1000 min on OpenRouter"
-usd = 7.5
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.0000833333/audio second on AssemblyAI; $4.999998/1000 min"
+usd = 0.0000833333
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/assemblyai/universal-3-5-pro/endpoints",
 ]
 
 [[cloud]]
@@ -775,12 +787,13 @@ zdr = false
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$4.5/1000 min on OpenRouter"
-usd = 4.5
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.000075/audio second on OpenAI; $4.5/1000 min"
+usd = 0.000075
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/openai/gpt-transcribe/endpoints",
 ]
 
 [[cloud]]
@@ -795,12 +808,13 @@ zdr = false
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$2.50/$10 per 1M input/output tokens; ~$3/1000 min observed on 2026-10-02"
+description = "$2.50/$10 per 1M input/output tokens; ~$3/1000 min from requests billed on 2026-10-02"
 usd = 3.0
 per = "1000-minutes"
-observed_on = "2026-10-05"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/openai/gpt-4o-transcribe/endpoints",
 ]
 
 [[cloud]]
@@ -815,12 +829,13 @@ zdr = false
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$1.25/$5 per 1M input/output tokens; ~$1.50/1000 min observed on 2026-10-02"
+description = "$1.25/$5 per 1M input/output tokens; ~$1.50/1000 min from requests billed on 2026-10-02"
 usd = 1.5
 per = "1000-minutes"
-observed_on = "2026-10-05"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/openai/gpt-4o-mini-transcribe/endpoints",
 ]
 
 [[cloud]]
@@ -836,12 +851,13 @@ capabilities = { language_hints = 1 }
 shutdown = "openai-whisper"
 
 [cloud.price]
-description = "$6/1000 min on OpenRouter"
-usd = 6.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.0001/audio second on OpenAI; $6/1000 min"
+usd = 0.0001
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/openai/whisper-1/endpoints",
 ]
 
 [[cloud]]
@@ -858,12 +874,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$0.45-$1.85/1000 min by OpenRouter provider"
-usd = 0.45
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.45/1000 min on DeepInfra; $1.5/1000 min on Together; $1.85/1000 min on Groq; estimates use the highest listed rate"
+usd = 0.0000308333333333
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/openai/whisper-large-v3/endpoints",
 ]
 
 [[cloud]]
@@ -880,12 +897,13 @@ zdr = false
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$1.67/1000 min on OpenRouter"
-usd = 1.67
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.0000277777777778/audio second on xAI; $1.666667/1000 min"
+usd = 0.0000277777777778
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/x-ai/grok-stt-1.0/endpoints",
 ]
 
 [[cloud]]
@@ -900,12 +918,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$4.3/1000 min on OpenRouter"
-usd = 4.3
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.0000716666666667/audio second on Deepgram; $4.3/1000 min"
+usd = 0.0000716666666667
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/deepgram/nova-3/endpoints",
 ]
 
 [[cloud]]
@@ -922,12 +941,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$16/1000 min on OpenRouter"
-usd = 16.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.000266666666667/audio second on Google; $16/1000 min"
+usd = 0.000266666666667
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/google/chirp-3/endpoints",
 ]
 
 [[cloud]]
@@ -940,12 +960,13 @@ zdr = false
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$3/1000 min on OpenRouter"
-usd = 3.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.00005/audio second on Meta; $3/1000 min"
+usd = 0.00005
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/meta/muse-voice-transcribe-1.0/endpoints",
 ]
 
 [[cloud]]
@@ -958,12 +979,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$6/1000 min on OpenRouter"
-usd = 6.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.0001/audio second on Fish Audio; $6/1000 min"
+usd = 0.0001
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/fish-audio/transcribe-1/endpoints",
 ]
 
 [[cloud]]
@@ -978,12 +1000,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$6/1000 min on OpenRouter"
-usd = 6.0
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.0001/audio second on Fish Audio; $6/1000 min"
+usd = 0.0001
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/fish-audio/transcribe-1-pro/endpoints",
 ]
 
 [[cloud]]
@@ -996,12 +1019,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$0.45/1000 min on OpenRouter"
-usd = 0.45
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.0000075/audio second on PrimeIntellect, DeepInfra; $0.45/1000 min"
+usd = 0.0000075
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/qwen/qwen3-asr-1.7b/endpoints",
 ]
 
 [[cloud]]
@@ -1014,12 +1038,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$0.1998/1000 min on OpenRouter"
-usd = 0.1998
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.00000333/audio second on PrimeIntellect, DeepInfra; $0.1998/1000 min"
+usd = 0.00000333
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/qwen/qwen3-asr-0.6b/endpoints",
 ]
 
 [[cloud]]
@@ -1032,12 +1057,13 @@ zdr = true
 capabilities = { language_hints = 1 }
 
 [cloud.price]
-description = "$0.1998/1000 min on OpenRouter"
-usd = 0.1998
-per = "1000-minutes"
-observed_on = "2026-10-05"
+description = "$0.00000333/audio second on DeepInfra; $0.1998/1000 min"
+usd = 0.00000333
+per = "second"
+observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+    "https://openrouter.ai/api/v1/models/nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b/endpoints",
 ]
 
 [presets.balanced]
