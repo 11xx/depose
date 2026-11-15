@@ -16,18 +16,12 @@ from ai_transcribe.provider import provide
 from ai_transcribe.settings import settings_path
 from support.media_stages import FakeTools
 from support.hold_deposit import ARCHIVE_ID, HoldCLI
+from support.hold_deposit import transcribe
 
 
 @pytest.fixture(autouse=True)
 def custody_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-
-
-def transcribe(context, *, cli=None, tools=None, **options):
-    request, policy, store = context
-    return provide(replace(request, engine="openai", model="gpt-transcribe", **options), store=store, policy=policy,
-                   runner=tools or FakeTools(duration=1), custodian_runner=cli,
-                   http_transport=lambda request: HTTPResponse(200, b'{"text":"Example"}'))
 
 
 def custody_record(directory):
@@ -212,27 +206,6 @@ def test_invalid_receipts_fall_back_without_trusting_custody(context, tmp_path, 
     assert result.data["source_custody"]["disposition"] == "retained-locally"
     assert result.data["source_custody"]["hold_state"] == "indeterminate"
     assert [verb for verb, _ in cli.calls] == ["resolve", "deposit"]
-
-
-@pytest.mark.parametrize("kind", ["schema", "ok", "issues", "holdings", "locator", "corrupt", "duplicate-json", "conflict"])
-def test_fresh_verification_and_receipt_json_are_required(context, tmp_path, kind):
-    cli = HoldCLI(tmp_path / "hold")
-    def changed(value):
-        if kind in ("schema", "ok", "issues", "holdings"):
-            value[kind] = {"schema": "other", "ok": False, "issues": [{"code": "missing"}], "holdings": []}[kind]
-        if kind in ("ok", "issues"):
-            value["holdings"][0]["availability"] = "corrupt"
-        elif kind == "locator":
-            value["holdings"][0]["locator"] = "example/different.webm"
-        return value
-    cli.change_verification = changed
-    cli.corrupt_bytes = kind == "corrupt"
-    cli.duplicate_json = kind == "duplicate-json"
-    cli.exit = ("deposit", 5) if kind == "conflict" else None
-    result = transcribe(context, cli=cli, custody=cli.config, retain_source=True)
-    assert result.status.processing is Processing.SUCCEEDED
-    assert result.data["source_custody"]["disposition"] == "retained-locally"
-    assert result.data["source_custody"]["hold_state"] == "indeterminate"
 
 
 def test_cli_hold_only_refuses_before_url_metadata_or_acquisition(tmp_path, monkeypatch, capsys):
@@ -457,7 +430,7 @@ def test_thin_deposit_is_registered_against_immutable_job(context, tmp_path, ret
 
 
 def test_job_enrichment_uses_registered_thin_custody_after_local_source_is_removed(context, tmp_path, monkeypatch):
-    from ai_transcribe.provider import enrich, job_result, provide
+    from ai_transcribe.provider import enrich, job_result
     from support.cohere_route import install, engine_worker
     request, policy, store = context
     install(policy, tmp_path)

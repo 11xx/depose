@@ -2,11 +2,15 @@ import copy
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.mediahold import request_digest
+from ai_transcribe.provider import provide
+from support.media_stages import FakeTools
 
 
 ARCHIVE_ID = "00000000-0000-0000-0000-000000000001"
@@ -74,3 +78,10 @@ class HoldCLI:
             body = body.replace(b'"ok": true', b'"ok": true, "ok": true', 1)
         status = 5 if argv[1] == "verify" and not value["ok"] else 0
         return subprocess.CompletedProcess(argv, status, body, b"")
+
+
+def transcribe(context, *, cli=None, tools=None, **options):
+    request, policy, store = context
+    return provide(replace(request, engine="openai", model="gpt-transcribe", **options), store=store, policy=policy,
+                   runner=tools or FakeTools(duration=1), custodian_runner=cli,
+                   http_transport=lambda request: HTTPResponse(200, b'{"text":"Example"}'))

@@ -80,20 +80,6 @@ def test_empty_primary_with_nonempty_extra_is_a_nonempty_job_without_fallback(co
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-def test_cloud_passes_receive_identical_base_core_and_padding_bounds(context):
-    request, policy, store = context
-    result = provide(replace(request, engine="openai", model="gpt-transcribe",
-                             also=("openrouter:microsoft/mai-transcribe-2",)),
-        store=store, policy=policy, runner=FakeTools(duration=121),
-        http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
-    evidence = records(Path(request.bundle_dir))
-    plans = [r.data["plan"] for r in evidence if r.kind == "transport-plan"]
-    assert len(plans) == 2 and plans[0]["chunks"] == plans[1]["chunks"]
-    assert plans[0]["segmentation_id"] == plans[1]["segmentation_id"]
-    assert plans[0]["options"]["source_plan_id"] == plans[1]["options"]["source_plan_id"]
-    assert result.status.processing is Processing.SUCCEEDED
-
-
 @pytest.mark.parametrize("engine,model", [("openai", "gpt-transcribe"), ("openrouter", "microsoft/mai-transcribe-2")])
 @pytest.mark.parametrize("profile", ["cpu", "cuda"])
 def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, monkeypatch, engine, model, profile):

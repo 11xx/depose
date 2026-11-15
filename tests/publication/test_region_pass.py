@@ -342,3 +342,14 @@ def test_pending_job_uses_frozen_region_policy_without_reading_changed_settings(
     frozen = store.job_status(result.job_id).submission.request["region_policy_sources"]
     assert frozen["faster-whisper"]["mode"] == {"value": "observe", "source": "settings"}
     assert not any(r.get("state") == "not-selected" for _, rows in projections(Path(request.bundle_dir)) for r in rows)
+
+
+def test_off_never_dispatches_or_requests_region_pass(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    adapter = FakeAdapter([low(10)], failure=AssertionError("off dispatched detector"))
+    result = provide(replace(request, region_mode="off"), store=store, policy=policy,
+                     runner=FakeTools(duration=10), worker=fake_worker, region_adapter=adapter)
+    assert result.status.processing is Processing.SUCCEEDED and adapter.calls == []
+    assert not any(r.kind == "evidence-pass" and r.data["kind"] == "classify-regions"
+                   for r in records(Path(request.bundle_dir)))

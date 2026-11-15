@@ -37,3 +37,25 @@ def rewrite_projection(bundle, projection, transform):
     artifact.update(sha256=str(Sha256.of(body)), bytes=len(body))
     manifest_path.write_bytes(json_bytes(manifest))
     assert verify_bundle(bundle) == ()
+
+
+UNTIMED = "projection-00000000000000000000000000000005"
+
+
+def chunk_turns(rows):
+    first = rows[2]
+    first.update(text="First turn", speaker="A",
+                 labels=[{**rows[1]["labels"][0], "label": "singing"}])
+    second = {**first, "id": "record-0000000000000000000000000000000c", "text": "Second turn", "speaker": "B"}
+    rows.insert(3, second)
+    template = next(r for r in rows if r["kind"] == "review-flag")
+    template.update(utterance_id=second["id"], reason="marker-phrase: specific text")
+    rows.extend({**template, "id": f"record-{index:032x}", "utterance_id": u["id"],
+                 "reason": "region-conflict: speech; observations disagree"}
+                for index, u in enumerate((first, second), 64))
+    rows[0]["options"]["source_units"] = {u["id"]: {"window": "chunk-1"} for u in (first, second)}
+
+
+def snapshot(directory):
+    return {str(path.relative_to(directory)): path.read_bytes()
+            for path in directory.rglob("*") if path.is_file()}

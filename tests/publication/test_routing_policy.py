@@ -101,3 +101,25 @@ def test_cli_allow_fallback_recovers_disabled_policy(command, tmp_path, capsys):
     assert calls["worker"] and not calls["http"]
     effective = next(r for r in records(bundle) if r.kind == "route-plan").data["policy"]["routing_policy"]
     assert effective["fallback"] == {"value": True, "source": "request"}
+
+
+@pytest.mark.parametrize("selection", [{"backend": "openai"}, {"engine": "openai", "model": "gpt-transcribe"},
+                                       {"prefer": "cloud", "fallback": False}])
+def test_cloud_only_jobs_skip_local_asset_observation(context, monkeypatch, selection):
+    request, policy, store = context
+    one_cloud(monkeypatch)
+    monkeypatch.setattr("ai_transcribe.provider._local_routes", lambda *args: pytest.fail("local assets observed"))
+    result = provide(replace(request, **selection), store=store, policy=policy, runner=FakeTools(duration=1),
+                     worker=lambda *args, **kwargs: pytest.fail("local worker started"),
+                     http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_local_preferred_no_fallback_returns_asset_reason(context):
+    request, policy, store = context
+    result = provide(replace(request, fallback=False), store=store, policy=policy, runner=FakeTools(duration=1),
+                     http_transport=lambda payload: pytest.fail("cloud fallback disabled"))
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert result.problems[0].code is ErrorCode.ENGINE_NOT_INSTALLED
+    assert any(r.arguments.get("request_changes", {}).get("prefer") == "cloud" for r in result.problems[0].recovery)

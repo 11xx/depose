@@ -206,3 +206,107 @@ def test_complete_legacy_override_inherits_every_omitted_setting(context):
     assert frozen["cloud_retry_frozen"] is True and frozen["cloud_retry"] == options
     path.write_text('[cloud]\nrate_limit_chunk_fallback = true\nretry_rate_limit_max_attempts = 2')
     assert ProvideRequest.from_dict(frozen).to_dict()["cloud_retry"] == options
+
+
+@pytest.mark.landing_cases("502-<html>Proxy failure</html>")
+@pytest.mark.parametrize("body", [b"", b"<html>Proxy failure</html>", b'{}', b'{"error":"unavailable"}'])
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_unverified_gateway_body_does_not_retry(context, mocked_wait, body, status):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(status, body)
+    provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert len(calls) == 1 and not mocked_wait
+    directory = Path(request.bundle_dir)
+    record = next(r.data for r in records(directory) if r.kind == "cloud-request")
+    assert record["billing"] == "unverified" and not record["retry_scheduled"]
+    assert record["wait_reason"] == "billing-unverified" and record["http_status"] == status
+    outcome = next(r.data for r in records(directory) if r.kind == "provider-outcome")
+    assert outcome["actual_cost_usd"] is None
+    assert outcome["reserved_unconfirmed_cost_usd"] == pytest.approx(record["estimated_cost_usd"])
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.landing_cases("False")
+@pytest.mark.parametrize("override_job_limit", [True, False])
+def test_job_wait_limit_is_shared_across_chunks(context, mocked_wait, override_job_limit):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"}) if len(calls) % 2 else HTTPResponse(
+            200, b'{"text":"Example", "usage":{"cost":0.001}}')
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'[cloud]\nretry_job_max_wait_seconds = {60 if override_job_limit else 1}')
+    overrides = {"retry_job_max_wait_seconds": 1} if override_job_limit else {
+        key: value for key, value in DEFAULTS.items() if key != "retry_job_max_wait_seconds"}
+    request = cloud(request, cloud_retry={**overrides, "pacing_max_interval_seconds": 0})
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=121), http_transport=transport)
+    assert result.status.processing is Processing.FAILED and result.counts["utterances"] == 1
+    assert len(calls) == 3 and mocked_wait == [1]
+    directory = Path(request.bundle_dir)
+    inference = next(r.data for r in records(directory) if r.kind == "inference")
+    assert inference["requests"][-1]["wait_reason"] == "job-wait-limit"
+    outcome = next(r.data for r in records(directory) if r.kind == "provider-outcome")
+    assert outcome["retry_wait_seconds"] == 1
+    assert verify_bundle(directory) == ()
+
+
+def test_job_wait_limit_is_shared_across_fallback_routes(context, monkeypatch, mocked_wait):
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    calls = []
+    def transport(payload):
+        calls.append(json.loads(payload.body)["model"])
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
+    result = provide(replace(request, prefer="cloud", fallback=False, cloud_retry={"retry_job_max_wait_seconds": 1}),
+                     store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.UNAVAILABLE
+    assert calls == [models[0], models[0], models[1]] and mocked_wait == [1]
+    assert all(r.data["requests"][-1]["wait_reason"] == "job-wait-limit"
+               for r in records(Path(request.bundle_dir)) if r.kind == "inference")
+
+
+@pytest.mark.landing_cases("options0-3-attempt-limit")
+@pytest.mark.parametrize("options,expected,reason", [({}, 3, "attempt-limit"),
+    ({"retry_max_attempts": 1}, 1, "attempt-limit"), ({"retry_max_wait_seconds": 0}, 1, "total-wait-limit"),
+    ({"retry_job_max_wait_seconds": 0}, 1, "job-wait-limit")])
+def test_edge_retries_obey_attempt_and_wait_bounds(context, mocked_wait, options, expected, reason):
+    request, policy, store = context
+    result = provide(cloud(request, cloud_retry=options), store=store, policy=policy, runner=FakeTools(duration=1),
+        http_transport=lambda _: HTTPResponse(520, b"<html>Edge failure</html>", headers={"retry-after": "1"}))
+    assert result.status.processing is Processing.UNAVAILABLE
+    attempts = sorted((r.data for r in records(Path(request.bundle_dir)) if r.kind == "cloud-request"),
+                      key=lambda r: r["attempt_number"])
+    assert len(attempts) == expected and attempts[-1]["wait_reason"] == reason
+    assert sum(mocked_wait) == expected - 1
+
+
+@pytest.mark.landing_cases("response0")
+@pytest.mark.parametrize("response", [HTTPResponse(520, b'{"cost":0.003,"error":{}}'),
+    HTTPResponse(521, b'{"text":"Partial","error":{}}'), HTTPResponse(522, b"edge", truncated=True),
+    HTTPResponse(523, b"edge", interrupted=True)])
+def test_potentially_billed_or_incomplete_edge_error_never_retries(context, mocked_wait, response):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return response
+    result = provide(cloud(request), store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.FAILED and len(calls) == 1
+    assert not mocked_wait
+    assert verify_bundle(Path(request.bundle_dir)) == ()
+
+
+def test_direct_openai_edge_status_remains_unverified_without_retry(context, mocked_wait):
+    request, policy, store = context
+    calls = []
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(520, b"<html>Edge failure</html>")
+    provide(replace(request, engine="openai", model="gpt-transcribe"), store=store, policy=policy,
+            runner=FakeTools(duration=1), http_transport=transport)
+    assert len(calls) == 1 and not mocked_wait

@@ -8,3 +8,6 @@ def configure(text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     return path
+
+
+BASE = ("/srv/media/example.webm", "/srv/bundles/example")
