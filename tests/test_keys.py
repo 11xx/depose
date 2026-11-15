@@ -112,8 +112,24 @@ def stores(tmp_path, monkeypatch):
     return Stores(tmp_path, monkeypatch)
 
 
+@pytest.fixture
+def media_tools_in_process(monkeypatch):
+    """Answer `ffmpeg` and `ffprobe` in process, for a transcription whose claim is not about the children it starts."""
+    from ai_transcribe import everyday
+    from support.media_stages import FakeTools
+    monkeypatch.setattr(cli, "run_everyday", lambda args: everyday.run(args, runner=FakeTools(duration=1)))
+
+
 def mode(path):
     return stat.S_IMODE(path.stat().st_mode)
+
+
+def alive(pid):
+    """True while the process runs. One that has exited and waits for whoever adopted it to collect it is not alive."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
 
 
 def recorded_pass(stores):
@@ -216,9 +232,9 @@ def test_a_hanging_key_command_is_credential_unavailable_within_the_timeout_and_
     assert 0.2 <= elapsed < 2  # the store itself would answer after 3 seconds
     child = int((stores.root / "hang.pid").read_text())
     deadline = time.monotonic() + 0.5
-    while time.monotonic() < deadline and Path(f"/proc/{child}").exists():
+    while time.monotonic() < deadline and alive(child):
         time.sleep(0.01)
-    assert not Path(f"/proc/{child}").exists()
+    assert not alive(child)
 
 
 def test_a_store_child_has_no_terminal_and_no_display(stores, monkeypatch):
@@ -558,7 +574,7 @@ MASKED = SENTINEL[:6] + "..." + SENTINEL[-4:]
     lambda: httpx.Response(200, json={"text": f"An example {SENTINEL}", "usage": {"cost": 0.001}}),
     lambda: httpx.Response(500, headers={"x-request-id": SENTINEL}, json={"error": {"message": "example"}}),
 ], ids=["401-key", "401-masked", "403-masked", "200-key", "header-key"])
-def test_a_response_that_could_carry_the_key_is_never_retained(stores, tmp_path, monkeypatch, capfd, answer):
+def test_a_response_that_could_carry_the_key_is_never_retained(stores, media_tools_in_process, tmp_path, monkeypatch, capfd, answer):
     # Claim: no provider response puts a key, or a part of one, in evidence. Rejects retaining the body of an
     # authentication failure, where providers repeat a masked key, and any response that contains the key sent.
     from ai_transcribe.cloud import HTTPTransport
@@ -955,7 +971,7 @@ CHARGED = {"error": {"message": f"Example failure for {SENTINEL}"}, "model": f"e
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
 @pytest.mark.parametrize("status", [401, 520])
-def test_a_withheld_response_that_reports_a_charge_stops_dispatch(stores, tmp_path, monkeypatch, capfd, status):
+def test_a_withheld_response_that_reports_a_charge_stops_dispatch(stores, media_tools_in_process, tmp_path, monkeypatch, capfd, status):
     # Claim: billing is decided from the whole response before its body is dropped. Rejects reading a withheld
     # response as unbilled, which sends a second request, to another model or as a retry, after a charge.
     posts, waits, code = run_against(monkeypatch, tmp_path, [(status, {}, CHARGED)])
@@ -970,7 +986,7 @@ def test_a_withheld_response_that_reports_a_charge_stops_dispatch(stores, tmp_pa
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
-def test_a_withheld_rate_limit_is_retried_as_its_retry_after_asks(stores, tmp_path, monkeypatch, capfd):
+def test_a_withheld_rate_limit_is_retried_as_its_retry_after_asks(stores, media_tools_in_process, tmp_path, monkeypatch, capfd):
     # Claim: a retry is decided from the whole response too. Rejects dropping what a rate limit asked for
     # because its body repeated the key.
     limited = (429, {"retry-after": "3", f"x-ratelimit-{SUFFIX}": "1", "x-request-id": MASKED},
@@ -989,7 +1005,7 @@ def test_a_withheld_rate_limit_is_retried_as_its_retry_after_asks(stores, tmp_pa
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
-def test_a_key_in_any_wire_header_withholds_the_body(stores, tmp_path, monkeypatch, capfd):
+def test_a_key_in_any_wire_header_withholds_the_body(stores, media_tools_in_process, tmp_path, monkeypatch, capfd):
     # Claim: the key screen sees everything that came over the wire. Rejects screening only the headers the
     # tool retains, which keeps a body whose masked key the unretained header gives away.
     posts, waits, code = run_against(monkeypatch, tmp_path, [
@@ -1165,7 +1181,7 @@ EVERYWHERE_BODIES = {"plain": EVERYWHERE_BODY.replace("DUPLICATED", ""),
 @pytest.mark.landing_cases("key-first-401", "plain-429", "duplicated-500", "duplicated-200")
 @pytest.mark.parametrize("status", [401, 429, 500, 200])
 @pytest.mark.parametrize("body", EVERYWHERE_BODIES)
-def test_a_withheld_response_leaves_a_record_of_fixed_shape_in_the_tools_own_words(stores, tmp_path, monkeypatch, capfd,
+def test_a_withheld_response_leaves_a_record_of_fixed_shape_in_the_tools_own_words(stores, media_tools_in_process, tmp_path, monkeypatch, capfd,
                                                                                     status, body):
     # Claim: what survives a withheld response, in its record and in the pacer's memory, is computed by the tool
     # under the tool's names. Rejects any copy of what the provider sent: a header by name or value, a member
@@ -1252,7 +1268,7 @@ def test_the_same_decisions_come_out_whether_a_response_is_kept_or_withheld(shap
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
 @pytest.mark.landing_cases("200")
 @pytest.mark.parametrize("status", [200, 500])
-def test_a_null_beside_a_number_gives_the_same_charge_kept_or_withheld(stores, tmp_path, monkeypatch, capfd, status):
+def test_a_null_beside_a_number_gives_the_same_charge_kept_or_withheld(stores, media_tools_in_process, tmp_path, monkeypatch, capfd, status):
     # Rejects a recorded or printed charge that differs only because the response was withheld.
     body = {"text": "An example", "cost": 0.007, "usage": {"cost": None, "total_cost": 0.003}}
     costs, printed = [], []
