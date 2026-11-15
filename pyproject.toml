@@ -22,6 +22,8 @@ dev = [
   "numpy>=2.0",
   "opencc==1.4.2",
   "pytest>=8.0",
+  "pytest-xdist>=3.8.0",
+  "ruff>=0.17.5",
 ]
 
 [tool.pytest.ini_options]
