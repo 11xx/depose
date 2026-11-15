@@ -1,0 +1,52 @@
+"""A price lapses with its observation, and a promotion is charged through its last day and never ranked by."""
+from dataclasses import replace
+
+from ai_transcribe import catalog
+from ai_transcribe.catalog import presets
+from ai_transcribe.catalog.rows import Promotion
+from ai_transcribe.domain import ErrorCode
+from ai_transcribe.provider import ProviderQuery
+from ai_transcribe.resolution import first_refusal
+from support import catalog as synthetic
+from support.provider_list import rows
+from support.resolution import plan
+
+LAST_DAY = "2026-10-20"
+PROMOTED = replace(synthetic.OPENROUTER_STEADY, usd_per_1000min=6.0,
+                   promotion=Promotion(1.5, LAST_DAY, "https://example.invalid/launch", synthetic.OBSERVED_ON))
+ROUTE = f"{PROMOTED.backend}:{PROMOTED.model}"
+
+
+def test_a_price_past_its_age_limit_refuses_as_unverifiable_and_names_the_row_and_its_observation(policy):
+    cloud_only = replace(policy, prefer="cloud", fallback=False)
+    _, resolved = plan(replace(cloud_only, as_of="2026-11-04"), preset="cheap")
+    assert resolved.routes, "a price is usable on the last day of its age limit"
+    response, resolved = plan(replace(cloud_only, as_of="2026-11-05"), preset="cheap")
+    assert not resolved.routes and response.problems[0].code is ErrorCode.COST_UNVERIFIABLE
+    (route, _), problem = first_refusal(resolved), response.problems[0]
+    assert route in problem.message and f"observed on {synthetic.OBSERVED_ON}" in problem.message
+
+
+def test_a_promotion_is_charged_against_the_ceiling_through_its_last_day_and_the_standard_rate_after(policy, monkeypatch):
+    others = catalog.cloud_candidates()
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(
+        PROMOTED if row.model == PROMOTED.model else row for row in others))
+    hour = ProviderQuery(3600)
+    last = rows(replace(policy, as_of=LAST_DAY), hour)[ROUTE]
+    assert last["eligible"] and last["cost"]["estimated_usd"] == 0.09
+    assert last["price_evidence"]["promotion"] == {"usd_per_minute": 0.0015, "last_day": LAST_DAY,
+                                                   "source": PROMOTED.promotion.source, "applied": True}
+    after = rows(replace(policy, as_of="2026-10-21"), hour)[ROUTE]
+    assert after["reasons"] == ["cost-ceiling-exceeded"] and after["cost"]["estimated_usd"] == 0.36
+    assert not after["price_evidence"]["promotion"]["applied"]
+    assert after["price_evidence"]["standard_usd_per_minute"] == after["price_evidence"]["usd_per_minute"] == 0.006
+
+
+def test_routes_are_listed_by_standard_price_with_a_promotion_in_force_shown_beside_it(monkeypatch):
+    cheaper, dearer = synthetic.OPENROUTER_WAVE_OPEN, synthetic.OPENROUTER_WAVE_ONLY
+    assert PROMOTED.promotion.usd_per_1000min < cheaper.usd_per_1000min < PROMOTED.usd_per_1000min < dearer.usd_per_1000min
+    monkeypatch.setattr(presets, "CATALOG_CANDIDATES", (dearer, PROMOTED, cheaper))
+    monkeypatch.setattr(presets, "PRESETS", {"fast": synthetic.PRESETS["fast"]})
+    assert presets._listed_candidates()[-3:] == [cheaper, PROMOTED, dearer]
+    line = next(line for line in presets.format_presets().splitlines() if line.split()[:1] == [PROMOTED.model])
+    assert f"$6.00 ($1.50 to {LAST_DAY})" in line

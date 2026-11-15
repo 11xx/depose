@@ -27,7 +27,7 @@ from .engines import EngineResult
 from .jobs import AttemptOutcome
 from .providers import OPENAI_ENDPOINT, OPENROUTER_ENDPOINT, _openai_form_data
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
-from .provider import ProviderQuery, _price
+from .provider import ProviderQuery, cloud_price, unverifiable_price
 from .stage_tools import identity, invalid, json_object, published, record, run
 
 PRODUCER = Producer("ai-transcribe.cloud-engine", "1")
@@ -465,11 +465,10 @@ class CloudEngine:
             context.progress("chunk", route=route.id, chunk=index + 1, chunks=len(planned.plan.chunks))
             snapshot = catalog.catalog_snapshot()
             candidate = _candidate(route)
-            rate = float(Decimal(str(candidate.usd_per_1000min)) / 1000) if candidate.usd_per_1000min is not None else None
-            price, cost, check = _price(rate, candidate.price, False,
-                ProviderQuery(route.cost.duration_seconds), context.policy, snapshot, Sha256.of(json_bytes(snapshot)),
-                observed_on=candidate.price_observed_on, sources=candidate.price_sources)
-            request_estimate = float(Decimal(str(chunk.input_end - chunk.input_start)) * Decimal(str(rate)) / 60) if check.passed else None
+            price, cost, check = cloud_price(candidate, ProviderQuery(route.cost.duration_seconds), context.policy,
+                                             snapshot, Sha256.of(json_bytes(snapshot)))
+            request_estimate = (float(Decimal(str(chunk.input_end - chunk.input_start))
+                                      * Decimal(str(cost.usd_per_minute)) / 60) if check.passed else None)
             snapshot_ref = published(context.writer.add_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot"), "catalog")
             price_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
                 context.policy.scope(), Status(Processing.SUCCEEDED if check.passed else Processing.UNAVAILABLE),
@@ -481,7 +480,7 @@ class CloudEngine:
             if not check.passed or over_budget:
                 status = Processing.UNAVAILABLE
                 reason = check.reason if not check.passed else "cost-ceiling-exceeded"
-                message = "Cloud price cannot be verified" if reason == "cost-unverifiable" else "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available"
+                message = unverifiable_price(route.id, price) if reason == "cost-unverifiable" else "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available"
                 problem = Problem.make(ErrorCode(reason), message,
                     arguments={"route": route.id, "flag": "--max-cost", "max_cost_usd": context.policy.max_cost_usd,
                                "estimate": cost.to_dict(), "committed_usd": float(context.budget.committed_usd),

@@ -30,7 +30,7 @@ from .local.models import resolve_model
 from .local.preflight import preflight
 from .prepare import prepare_audio
 from .project import project, read_worker_output
-from .provider import ProviderPolicy, ProviderQuery, _observe, native_timing
+from .provider import ProviderPolicy, ProviderQuery, _observe, native_timing, unverifiable_price
 from .feature_requests import (FLAGS as FEATURE_FLAGS, PARAMETERS as FEATURE_PARAMETERS, canonical as canonical_features,
                                required as required_features, supports as feature_supported)
 from .resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, resolve_plan, first_refusal, with_routing_recovery
@@ -836,7 +836,8 @@ def _pipeline(request, policy, store, attempt, runner, worker, writer, work, aut
                         for code in ("cost-ceiling-exceeded", "cost-unverifiable"):
                             if code in skipped.eligibility_reasons and ErrorCode(code) not in {p.code for p in problems}:
                                 problems.append(Problem.make(ErrorCode(code),
-                                    "Cloud price cannot be verified" if code == "cost-unverifiable" else
+                                    unverifiable_price(skipped.route.id, skipped.route.price_evidence)
+                                    if code == "cost-unverifiable" else
                                     "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available",
                                     arguments={"route": skipped.route.id, "flag": "--max-cost", "max_cost_usd": policy.max_cost_usd,
                                                "estimate": skipped.route.cost.to_dict()}))

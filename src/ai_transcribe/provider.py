@@ -198,6 +198,38 @@ def _price(rate: float | None, description: str, local: bool, query: ProviderQue
     return evidence, cost, _check("price", within, reason)
 
 
+def cloud_price(row, query: ProviderQuery, policy: ProviderPolicy, snapshot: dict,
+                snapshot_digest: Sha256) -> tuple[dict, CostEstimate, EligibilityCheck]:
+    """A cloud row's price evidence, estimate and price check at the rate charged on the policy's date.
+
+    A promotion is charged through its last day and the standard rate after it. The evidence of a row
+    with a promotion states both rates and whether the promotional one was applied.
+    """
+    charged = row.rate_on(policy.scope()["as_of"])
+
+    def per_minute(usd_per_1000min):
+        return float(Decimal(str(usd_per_1000min)) / 1000) if usd_per_1000min is not None else None
+
+    evidence, cost, check = _price(per_minute(charged.usd_per_1000min), row.price, False, query, policy, snapshot,
+                                   snapshot_digest, observed_on=charged.observed_on, sources=charged.sources)
+    if row.promotion is not None:
+        evidence["standard_usd_per_minute"] = per_minute(row.usd_per_1000min)
+        evidence["promotion"] = {"usd_per_minute": per_minute(row.promotion.usd_per_1000min),
+                                 "last_day": row.promotion.last_day, "source": row.promotion.source,
+                                 "applied": charged.promotion is not None}
+    return evidence, cost, check
+
+
+def unverifiable_price(route_id: str, evidence: Mapping) -> str:
+    """What a caller is told when a route's price cannot be used for an estimate."""
+    if evidence.get("freshness") == "stale":
+        return (f"The price of {route_id} was observed on {evidence['observed_on']}, outside the age limit; "
+                "re-observe that catalog row or raise --price-max-age-days")
+    if evidence.get("freshness") == "unknown":
+        return f"{route_id} has no per-minute price in the catalog, so its cost cannot be estimated"
+    return f"The price of {route_id} cannot be verified"
+
+
 def _aligner_available(policy):
     from .passes import auxiliary_route
     try:
@@ -221,9 +253,7 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
                      and (not query.keywords or capabilities.keywords)
                      and (not query.diarization or capabilities.diarization)
                      and (capabilities.language_hints is None or len(query.languages) <= capabilities.language_hints))
-        rate = float(Decimal(str(row.usd_per_1000min)) / 1000) if row.usd_per_1000min is not None else None
-        evidence, cost, price = _price(rate, row.price, False, query, policy, snapshot, snapshot_digest,
-                                       observed_on=row.price_observed_on, sources=row.price_sources)
+        evidence, cost, price = cloud_price(row, query, policy, snapshot, snapshot_digest)
         unsupported = _unsupported_features(row, query)
         checks = (
             _check("offline", not policy.offline, "offline-mode"),

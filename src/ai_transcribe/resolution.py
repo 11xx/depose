@@ -12,7 +12,7 @@ from .domain import (
 from .feature_requests import preferred as preferred_features, supports
 from .settings import validate
 from .region_policy import effective_region_policies, route_region_policy
-from .provider import ProviderPolicy, ProviderQuery, RouteObservation, _observe
+from .provider import ProviderPolicy, ProviderQuery, RouteObservation, _observe, unverifiable_price
 
 
 LOCAL_UNAVAILABILITY = (
@@ -240,7 +240,8 @@ def route_refusal(route):
         if code in route.reasons:
             return Problem.make(ErrorCode(code),
                 "Cloud estimate exceeds --max-cost; raise --max-cost or use local" if code == "cost-ceiling-exceeded" else
-                "Cloud price cannot be verified" if code == "cost-unverifiable" else "Requested local assets are unavailable",
+                unverifiable_price(route.id, route.price_evidence) if code == "cost-unverifiable" else
+                "Requested local assets are unavailable",
                 arguments={"route": route.id, "estimate": route.cost.to_dict(), "max_cost_usd": route.cost.ceiling_usd})
     if any(reason.startswith("credential-") for reason in route.reasons):
         # The problem dispatch would raise, when the resolver has one; a caller's own observation has none.

@@ -149,10 +149,9 @@ def format_presets() -> str:
     rows: list[list[str]] = []
     for candidate in _listed_candidates():
         speed = f"{candidate.speed_factor:g}x" if candidate.speed_factor else "—"
-        price = (
-            f"${candidate.usd_per_1000min:.2f}"
-            if candidate.usd_per_1000min is not None else candidate.price
-        )
+        price = f"${candidate.usd_per_1000min:.2f}" if candidate.usd_per_1000min is not None else candidate.price
+        if candidate.promotion is not None:
+            price += f" (${candidate.promotion.usd_per_1000min:.2f} to {candidate.promotion.last_day})"
         zdr = "—" if candidate.zdr is None else ("yes" if candidate.zdr else "no")
         rows.append(
             [
@@ -167,7 +166,8 @@ def format_presets() -> str:
                 " ".join(roles.get(candidate.model, [])) or "—",
             ]
         )
-    lines.append("MODELS (preset models by WER, then catalog models by comparable price; WER=word error rate, speed=xRT, price=USD/1000min unless stated)")
+    lines.append("MODELS (preset models by WER, then catalog models by standard price; WER=word error rate, speed=xRT, "
+                 "price=USD/1000min unless stated, a promotion beside it with its last day)")
     lines.extend(_render_table(headers, rows))
     lines.extend(f"  {note}" for note in TABLE_NOTES)
     lines.append("")
