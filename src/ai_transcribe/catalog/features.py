@@ -12,17 +12,6 @@ FEATURES = ("speakers", "sound_events", "text_policy", "seed", "word_confidence"
             "timing", "language", "vocabulary", "prompt")
 MODES = ("require", "prefer", "optional")
 MAPPINGS = ("openrouter-structured/1", "openai-multipart/1", "local-native/1")
-SCRIBE_DOC = "https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/"
-# Features an OpenRouter model page advertises for a route with no retained request-shape
-# qualification, and the date the page was read.
-ADVERTISED = {
-    "mistralai/voxtral-mini-transcribe-3-0": ("2026-10-21", ("timing", "speakers", "vocabulary")),
-    "mistralai/voxtral-small-transcribe-3-0": ("2026-10-21", ("timing", "speakers", "vocabulary")),
-    "assemblyai/universal-3-6-pro": ("2026-10-21", ("timing", "prompt", "vocabulary")),
-    "x-ai/grok-stt-2.0": ("2026-11-10", ("timing", "speakers")),
-    "nvidia/nemotron-3.5-transcribe": ("2026-11-10", ("speakers", "prompt", "vocabulary")),
-    "moondream/parakeet-ultra": ("2026-11-10", ("timing",)),
-}
 
 
 @dataclass(frozen=True)
@@ -132,6 +121,50 @@ class FeatureSupport:
         return {**asdict(self), "available": self.status in AVAILABLE}
 
 
+@dataclass(frozen=True)
+class Claim:
+    """What the catalog records of one feature on one route beyond the route's request contract.
+
+    A `qualified` claim rests on the route's retained timing request and names what that request
+    establishes; it leaves a route without such a request as its contract describes it.
+    """
+
+    feature: str
+    status: Literal["qualified", "documented", "unsupported", "unknown"]
+    establishes: tuple[str, ...] = ()
+    statement: str = ""
+    sources: tuple[str, ...] = ()
+    observed_on: str | None = None
+    parameters: Mapping[str, Parameter] = field(default_factory=dict)
+    mapping: str | None = None
+    output_scope: str | None = None
+    affects: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    note: str = ""
+
+    def __post_init__(self):
+        if self.feature not in FEATURES or self.status not in ("qualified", "documented", "unsupported", "unknown"):
+            raise ValueError("unknown feature or claim status")
+        if (self.status == "qualified") != bool(self.establishes):
+            raise ValueError("a qualified claim, and no other, names what its request establishes")
+        if (self.status == "documented") != bool(self.statement or self.sources or self.observed_on):
+            raise ValueError("a documented claim, and no other, cites a statement, its sources and their date")
+
+
+@dataclass(frozen=True)
+class Advertised:
+    """Features a model page advertises for a route with no retained request-shape qualification."""
+
+    observed_on: str
+    features: tuple[str, ...]
+    source: str
+
+    def __post_init__(self):
+        date.fromisoformat(self.observed_on)
+        if not self.features or not set(self.features) <= set(FEATURES) or not self.source.startswith("https://"):
+            raise ValueError("an advertisement names known features and the page read")
+
+
 def _contract(name, transport, supported, **fields):
     return FeatureSupport(name, transport, "contract" if supported else "unsupported", **fields)
 
@@ -143,7 +176,7 @@ def _timing(transport, details):
 
 
 def cloud_support(candidate):
-    backend, model = candidate.backend, candidate.model
+    backend = candidate.backend
     result = {name: FeatureSupport(name, backend) for name in FEATURES}
     caps = candidate.capabilities
     for name, supported in (("prompt", caps.prompt), ("vocabulary", caps.keywords),
@@ -155,47 +188,27 @@ def cloud_support(candidate):
     result["timing"] = _timing(backend, details)
     timing = candidate.structured_timing
     if timing:
-        q = Qualified(backend, model, timing.requested_provider, timing.reported_model, timing.reported_provider,
+        q = Qualified(backend, candidate.model, timing.requested_provider, timing.reported_model, timing.reported_provider,
             timing.provider_options, timing.response_format, timing.granularities, ("native-timing",),
             timing.observed_on, timing.fixture, timing.fixture_sha256)
         result["timing"] = FeatureSupport("timing", backend, "qualified", qualifications=(q,),
             parameters={"detail": Parameter("enum", values=timing.granularities)},
             mapping="openrouter-structured/1", output_scope="word", affects=("words", "segments"))
-        if model == "microsoft/mai-transcribe-2":
-            result["speakers"] = FeatureSupport("speakers", backend, "qualified", qualifications=(
-                Qualified(**{**asdict(q), "establishes": ("labels-present", "chunk-scope")}),),
-                mapping="openrouter-structured/1", output_scope="chunk", affects=("segments", "words"))
-        elif model.startswith("elevenlabs/"):
-            result["word_confidence"] = FeatureSupport("word_confidence", backend, "qualified", qualifications=(
-                Qualified(**{**asdict(q), "establishes": ("native-confidence-shape",)}),),
-                mapping="openrouter-structured/1", output_scope="word", note="Native uncalibrated field; sidecar extraction is separate.")
-    if model.startswith("elevenlabs/"):
-        for name, params, statement in (
-            ("speakers", {"max_speakers": Parameter("int", 1, 32)}, "diarize and num_speakers are listed for this transport"),
-            ("sound_events", {}, "tag_audio_events is listed; a reliable event discriminator is unqualified"),
-            ("seed", {"value": Parameter("int", 0, 2147483647)}, "seed is a best-effort request control"),
-        ):
-            result[name] = FeatureSupport(name, backend, "documented",
-                Documented(backend, statement, (SCRIBE_DOC,), "2026-10-13"), parameters=params,
-                output_scope="chunk" if name == "speakers" else None,
-                affects=("text", "words", "segments"), note="Combined request shape and tariff need qualification.")
-        result["vocabulary"] = FeatureSupport("vocabulary", backend, "unsupported", note="Direct-only keyterms is not an OpenRouter control.")
-        result["text_policy"] = FeatureSupport("text_policy", backend,
-            note="Medical clean policy is unverified on this transport." if model.endswith("medical") else
-                 "Clean policy requires an effect fixture.",
-            parameters={"value": Parameter("enum", values=("verbatim", "clean"))}, conflicts=("sound_events",))
-        if not model.endswith("medical"):
-            result["text_policy"] = FeatureSupport("text_policy", backend, "documented",
-                Documented(backend, "no_verbatim is listed for this transport", (SCRIBE_DOC,), "2026-10-13"),
-                parameters={"value": Parameter("enum", values=("clean",))},
-                affects=("text", "words", "segments"), conflicts=("sound_events",),
-                note="Effect and combined tariff are unqualified.")
-    if backend == "openrouter" and model in ADVERTISED:
-        observed_on, names = ADVERTISED[model]
-        for name in names:
+    for claim in candidate.claims:
+        fields = dict(parameters=claim.parameters, mapping=claim.mapping, output_scope=claim.output_scope,
+                      affects=claim.affects, conflicts=claim.conflicts, note=claim.note)
+        if claim.status != "qualified":
+            documented = (Documented(backend, claim.statement, claim.sources, claim.observed_on)
+                          if claim.status == "documented" else None)
+            result[claim.feature] = FeatureSupport(claim.feature, backend, claim.status, documented, **fields)
+        elif timing:
+            result[claim.feature] = FeatureSupport(claim.feature, backend, "qualified", qualifications=(
+                Qualified(**{**asdict(q), "establishes": claim.establishes}),), **fields)
+    if candidate.advertised:
+        for name in candidate.advertised.features:
             result[name] = FeatureSupport(name, backend, "documented",
                 Documented(backend, f"The model page advertises {name}; no request-shape qualification is retained.",
-                           (f"https://openrouter.ai/{model}",), observed_on),
+                           (candidate.advertised.source,), candidate.advertised.observed_on),
                 note="Unavailable until the transport mapping, output shape and tariff are qualified.")
     return result
 

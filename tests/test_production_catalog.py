@@ -8,8 +8,10 @@ import support
 from ai_transcribe import catalog
 from dataclasses import replace
 
-from ai_transcribe.catalog import presets
-from ai_transcribe.cloud_timing import normalize
+from ai_transcribe.catalog import data, presets
+from ai_transcribe.catalog.features import support_matrix
+from ai_transcribe.cloud import _multipart
+from ai_transcribe.cloud_timing import normalize, structured_request
 from ai_transcribe.domain import Sha256
 from support.project import fixture
 
@@ -27,6 +29,27 @@ def test_the_shipped_catalog_is_the_one_under_test():
     assert not any(row.model.startswith("example") for row in catalog.cloud_candidates())
 
 
+def test_the_code_that_reads_the_catalog_names_no_model_the_data_file_defines():
+    code = {path.name: path.read_text() for path in data.SHIPPED.parent.glob("*.py")}
+    models = {row.model for row in catalog.cloud_candidates()} | {row.model for row in catalog.LOCAL_CANDIDATES}
+    models.add(catalog.ALIGNER_MODEL)
+    assert len(models) > 30 and code
+    assert not sorted((name, model) for name, text in code.items() for model in models if model in text)
+
+
+def test_the_support_matrix_and_the_default_requests_are_the_retained_ones():
+    features = support.FIXTURES / "features"
+    statuses = {route: {name: support["status"] for name, support in row.items()}
+                for route, row in support_matrix().items()}
+    assert statuses == json.loads((features / "support-matrix.json").read_bytes())
+    requests = {}
+    for row in catalog.cloud_candidates():
+        kind = "diarized" if row.capabilities.diarization else "verbose_word" if row.capabilities.timestamps else "json"
+        requests[f"{row.backend}:{row.model}"] = structured_request(row) if row.backend == "openrouter" else {
+            "kind": kind, "sha256": str(Sha256.of(_multipart(row.model, kind, b"fixture-audio", "ogg").body))}
+    assert requests == json.loads((features / "default-requests.json").read_bytes())
+
+
 def test_every_priced_row_has_a_dated_price_and_its_sources():
     snapshot = date.fromisoformat(catalog.catalog_snapshot()["date"])
     for row in catalog.cloud_candidates():
@@ -34,9 +57,23 @@ def test_every_priced_row_has_a_dated_price_and_its_sources():
         assert date.fromisoformat(row.price_observed_on) <= snapshot, route
         assert row.price, route
         if row.usd_per_1000min is None:
+            assert row.promotion is None, route
             continue
         assert row.usd_per_1000min > 0, route
         assert row.price_sources and all(source.startswith("https://") for source in row.price_sources), route
+
+
+def test_every_promotion_has_a_last_day_a_source_and_a_rate_below_the_standard_one():
+    snapshot = date.fromisoformat(catalog.catalog_snapshot()["date"])
+    for row in catalog.cloud_candidates():
+        promotion = row.promotion
+        if promotion is None:
+            continue
+        route = f"{row.backend}:{row.model}"
+        assert date.fromisoformat(promotion.observed_on) <= snapshot, route
+        assert date.fromisoformat(promotion.observed_on) <= date.fromisoformat(promotion.last_day), route
+        assert promotion.source.startswith("https://"), route
+        assert 0 <= promotion.usd_per_1000min < row.usd_per_1000min, route
 
 
 def test_route_ids_are_unique():

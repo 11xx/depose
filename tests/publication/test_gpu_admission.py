@@ -24,27 +24,27 @@ from support.provider_list import fake_installer
 
 @pytest.mark.production_catalog
 def test_compute_model_and_unknown_requirements_are_explicit():
-    cohere = catalog.gpu_memory_requirement("cohere-transcribe", "bfloat16")
-    assert (cohere.peak_mb, cohere.provenance, cohere.units) == (4919, "measured", "MiB")
-    assert "35 seconds" in cohere.basis and "RTX 3080" in cohere.basis
-    assert catalog.gpu_memory_requirement("large-v3", "int8_float16").peak_mb == 2300
-    assert catalog.gpu_memory_requirement("turbo", "float16").provenance == "estimated"
-    assert catalog.gpu_memory_requirement("unclassified-model", "float16").peak_mb >= 4200
-    assert catalog.gpu_memory_requirement("unclassified-model", "float16").provenance == "estimated"
-    assert catalog.catalog_snapshot()["local"][0]["gpu_memory"][0]["units"] == "MiB"
+    for row in catalog.LOCAL_CANDIDATES:
+        for memory in row.gpu_memory:
+            assert catalog.gpu_memory_requirement(row.model, memory.compute_type) is memory
+            assert memory.units == "MiB" and memory.provenance in ("measured", "estimated") and memory.basis
+    for memory in catalog.UNKNOWN_MEMORY:
+        unclassified = catalog.gpu_memory_requirement("unclassified-model", memory.compute_type)
+        assert unclassified is memory and memory.provenance == "estimated"
+        assert memory.peak_mb >= max(m.peak_mb for row in catalog.LOCAL_CANDIDATES for m in row.gpu_memory
+                                     if m.compute_type == memory.compute_type)
 
 
 @pytest.mark.production_catalog
 def test_alignment_memory_is_measured_only_within_the_sampled_window_and_estimated_beyond():
-    for seconds in (None, 0, 12.5, 35):
-        sampled = catalog.gpu_memory_requirement("qwen3-align", "bfloat16", input_seconds=seconds)
-        assert (sampled.peak_mb, sampled.provenance) == (2560, "measured")
-        assert all(term in sampled.basis for term in
-                   ("2394 MiB", "2026-10-13", "two stages", "0.2 seconds", "load and inference", "35 seconds"))
-        assert "not a guaranteed peak" in sampled.basis
-    beyond = catalog.gpu_memory_requirement("qwen3-align", "bfloat16", input_seconds=35.5)
-    assert beyond.provenance == "estimated" and beyond.peak_mb > 2560
-    assert catalog.aligner_memory_scaling(35.5)["fixed_mb"] + 1024 == 2560
+    measured, reference = catalog.ALIGNER_MEMORY[0], catalog.ALIGNER_REFERENCE_SECONDS
+    for seconds in (None, 0, reference / 2, reference):
+        sampled = catalog.gpu_memory_requirement(catalog.ALIGNER_MODEL, measured.compute_type, input_seconds=seconds)
+        assert sampled is measured and sampled.provenance == "measured"
+    beyond = catalog.gpu_memory_requirement(catalog.ALIGNER_MODEL, measured.compute_type, input_seconds=reference + .5)
+    assert beyond.provenance == "estimated" and beyond.peak_mb > measured.peak_mb
+    scaling = catalog.aligner_memory_scaling(reference + .5)
+    assert scaling["fixed_mb"] + scaling["variable_reference_mb"] == measured.peak_mb
 
 
 @pytest.mark.parametrize("free,compute,margin,status", [(4712, None, None, "admitted"),

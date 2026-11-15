@@ -1,87 +1,24 @@
 """Local and cloud transcription routes with deterministic catalog identity."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict
 import math
 from typing import Any
 
 from ..domain import Sha256, json_bytes
-from .presets import (CATALOG_CANDIDATES, PRESETS, PRESET_SNAPSHOT_DATE, SPECIAL_CANDIDATES,
-                     USE_CASES, USE_CASE_ALIASES, ModelCandidate)
-from .features import FeatureSupport, local_support
+from .presets import (_SHIPPED, CATALOG_CANDIDATES, PRESETS, PRESET_SNAPSHOT_DATE, SPECIAL_CANDIDATES,
+                     USE_CASES, USE_CASE_ALIASES)
+from .rows import GPUMemoryRequirement, LocalCandidate, LocalStageCandidate, ModelCandidate  # noqa: F401
 
 
-@dataclass(frozen=True)
-class GPUMemoryRequirement:
-    compute_type: str
-    peak_mb: int
-    provenance: str
-    basis: str
-    units: str = "MiB"
-
-
-LARGE_V3_MEMORY = (
-    GPUMemoryRequirement("float16", 4200, "measured", "Approximate 4.2 GB peak on RTX 3080; rounded upward in MiB"),
-    GPUMemoryRequirement("int8_float16", 2300, "measured", "Approximate 2.3 GB peak on RTX 3080; rounded upward in MiB"),
-)
-TURBO_MEMORY = (
-    GPUMemoryRequirement("float16", 3000, "estimated", "Conservative large-v3 scaling for fewer decoder layers"),
-    GPUMemoryRequirement("int8_float16", 1800, "estimated", "Conservative large-v3 scaling for fewer decoder layers"),
-)
-UNKNOWN_MEMORY = (
-    GPUMemoryRequirement("float16", 6000, "estimated", "Largest catalog Whisper peak plus headroom for unclassified manifests"),
-    GPUMemoryRequirement("int8_float16", 3500, "estimated", "Largest catalog Whisper peak plus headroom for unclassified manifests"),
-)
-COHERE_MEMORY = (GPUMemoryRequirement("bfloat16", 4919, "measured",
-    "Sampled peak above resident baseline on RTX 3080; batch one, BF16, at most 35 seconds of PCM"),)
-ALIGNER_REFERENCE_SECONDS = 35.0
-ALIGNER_MEASURED_MEMORY_MB = 2560
-ALIGNER_VARIABLE_MEMORY_MB = 1024
+UNKNOWN_MEMORY = _SHIPPED.unclassified_local_memory
+ALIGNER_MODEL = _SHIPPED.aligner.model
+ALIGNER_REFERENCE_SECONDS = _SHIPPED.aligner.reference_seconds
+ALIGNER_MEASURED_MEMORY_MB = _SHIPPED.aligner.memory.peak_mb
+ALIGNER_VARIABLE_MEMORY_MB = _SHIPPED.aligner.variable_memory_mb
 ALIGNER_FIXED_MEMORY_MB = ALIGNER_MEASURED_MEMORY_MB - ALIGNER_VARIABLE_MEMORY_MB
-ALIGNER_MEMORY = (GPUMemoryRequirement("bfloat16", ALIGNER_MEASURED_MEMORY_MB, "measured",
-    "2394 MiB peak above stage-start device baseline on RTX 3080, rounded up; two stages sampled "
-    "2026-10-13 every 0.2 seconds across worker load and inference; batch one, BF16, eager attention, "
-    "at most 35 seconds of PCM; sampled, not a guaranteed peak"),)
-
-
-@dataclass(frozen=True)
-class LocalStageCandidate:
-    engine: str
-    model: str
-    gpu_memory: tuple[GPUMemoryRequirement, ...]
-
-
-@dataclass(frozen=True)
-class LocalCandidate:
-    model: str
-    label: str
-    backend: str = "local"
-    engine: str = "faster-whisper"
-    usd_per_minute: float = 0.0
-    qualification: str = "unqualified"
-    segment_timing: str = "native"
-    word_timing: str = "native"
-    languages: tuple[str, ...] = ("en", "pt", "zh")
-    gpu_memory: tuple[GPUMemoryRequirement, ...] = LARGE_V3_MEMORY
-    stages: tuple[LocalStageCandidate, ...] = ()
-    auto_select: bool = True
-    features: dict[str, FeatureSupport] = field(default_factory=dict)
-
-    def __post_init__(self):
-        if not self.features:
-            object.__setattr__(self, "features", local_support(self))
-        if any(key != value.feature or value.transport != "local" for key, value in self.features.items()):
-            raise ValueError("local feature descriptors must match their key and transport")
-
-
-LOCAL_CANDIDATES = (
-    LocalCandidate("large-v3", "Whisper Large V3"),
-    LocalCandidate("turbo", "Whisper Large V3 Turbo", gpu_memory=TURBO_MEMORY),
-    LocalCandidate("cohere-transcribe", "Cohere Transcribe", engine="cohere-transcribe",
-                   segment_timing="unavailable", word_timing="unavailable", gpu_memory=COHERE_MEMORY,
-                   auto_select=False),
-
-)
+ALIGNER_MEMORY = (_SHIPPED.aligner.memory,)
+LOCAL_CANDIDATES = _SHIPPED.local
 
 
 def aligner_memory_scaling(input_seconds):
@@ -96,7 +33,7 @@ def aligner_memory_scaling(input_seconds):
 
 
 def gpu_memory_requirement(model: str, compute_type: str, *, input_seconds=None) -> GPUMemoryRequirement:
-    if model == "qwen3-align" and compute_type == "bfloat16":
+    if model == ALIGNER_MODEL and compute_type == ALIGNER_MEMORY[0].compute_type:
         scaling = aligner_memory_scaling(input_seconds)
         if scaling["input_seconds"] <= ALIGNER_REFERENCE_SECONDS:
             return ALIGNER_MEMORY[0]
@@ -104,8 +41,6 @@ def gpu_memory_requirement(model: str, compute_type: str, *, input_seconds=None)
             f"Batch one, eager attention, {scaling['input_seconds']:g} second input; "
             f"{ALIGNER_MEASURED_MEMORY_MB} MiB measured at {ALIGNER_REFERENCE_SECONDS:g} seconds with its "
             f"{ALIGNER_VARIABLE_MEMORY_MB} MiB variable allowance scaled quadratically; unqualified")
-    if model == "cohere-transcribe" and compute_type == "bfloat16":
-        return COHERE_MEMORY[0]
     requirements = next((row.gpu_memory for row in LOCAL_CANDIDATES if row.model == model), UNKNOWN_MEMORY)
     return next(row for row in requirements if row.compute_type == compute_type)
 

@@ -289,7 +289,8 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
     for key in sorted(models.keys() - assigned):
         manifest = models[key].get("manifest", {})
         if manifest.get("engine", "faster-whisper") == "faster-whisper":
-            selectors.append((catalog.LocalCandidate(key, key, languages=None), [("faster-whisper", key, key)]))
+            selectors.append((catalog.LocalCandidate(key, key, languages=None, gpu_memory=catalog.UNKNOWN_MEMORY),
+                                  [("faster-whisper", key, key)]))
     routes = []
     for candidate, selected in selectors:
         for profile in ("cuda", "cpu"):
