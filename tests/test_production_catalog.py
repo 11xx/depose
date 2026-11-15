@@ -6,8 +6,12 @@ import pytest
 
 import support
 from ai_transcribe import catalog
+from dataclasses import replace
+
 from ai_transcribe.catalog import presets
+from ai_transcribe.cloud_timing import normalize
 from ai_transcribe.domain import Sha256
+from support.project import fixture
 
 pytestmark = pytest.mark.production_catalog
 
@@ -90,3 +94,58 @@ def test_every_retained_qualification_fixture_still_matches_its_row():
         attempt = row.timing_qualification_attempt
         if attempt:
             assert attempt["fixture_sha256"] == str(Sha256.of((support.REPOSITORY / attempt["fixture"]).read_bytes()))
+
+
+def test_every_timing_qualification_matches_the_options_its_route_forwards():
+    # Rejects a catalog qualification whose route forwards another shape, which could never accept timing.
+    from ai_transcribe.cloud_timing import provider_options
+
+    qualified_rows = [row for row in catalog.cloud_candidates() if row.structured_timing]
+    assert qualified_rows
+    for row in qualified_rows:
+        assert provider_options(row) == dict(row.structured_timing.provider_options), row.model
+
+
+def test_every_retained_qualification_response_is_accepted_as_the_timing_its_row_claims():
+    for row in (row for row in catalog.cloud_candidates() if row.structured_timing):
+        qualification = row.structured_timing
+        live = json.loads((support.REPOSITORY / qualification.fixture).read_bytes())
+        assert live["generation"]["model"] == qualification.reported_model, row.model
+        assert live["generation"]["provider_name"] == qualification.reported_provider, row.model
+        plan, _ = fixture()
+        chunk = replace(plan.chunks[0], input_end=live["audio_seconds"], core_end=live["audio_seconds"])
+        identity = {"model": qualification.reported_model, "provider": qualification.reported_provider}
+        native, timing = normalize(row, live["response"], chunk, identity=identity)
+        assert timing.status == "accepted" and native, row.model
+        assert ("words" in native[0]) == ("word" in qualification.granularities), row.model
+
+
+def test_every_feature_qualification_matches_its_retained_request():
+    for row in catalog.cloud_candidates():
+        for feature in row.features.values():
+            assert feature.transport == row.backend
+            for qualification in feature.qualifications:
+                retained = (support.REPOSITORY / qualification.fixture).read_bytes()
+                assert str(Sha256.of(retained)) == qualification.fixture_sha256, row.model
+                value = json.loads(retained)
+                options = value.get("provider_options", value.get("request", {}).get("provider", {}).get("options", {}))
+                assert options == qualification.provider_options, row.model
+                assert qualification.matches(
+                    transport=row.backend, model=qualification.reported_model, provider=qualification.reported_provider,
+                    options=options, response_format=qualification.response_format,
+                    granularities=qualification.granularities), row.model
+            if feature.documented:
+                assert all(source.startswith("https://") for source in feature.documented.sources), row.model
+                date.fromisoformat(feature.documented.observed_on)
+
+
+def test_every_row_declares_a_usable_media_policy_and_local_rows_stay_free():
+    for row in catalog.cloud_candidates():
+        policy = row.media_policy
+        assert policy.max_chunk_bytes > 0 and policy.max_safe_chunk_seconds > 0, row.model
+        assert policy.safe_codec in policy.copy_codecs, row.model
+    preset_rows = {id(row) for preset in presets.PRESETS.values() for row in preset.candidates}
+    for row in presets.CATALOG_CANDIDATES:
+        assert id(row) not in preset_rows and presets.builtin_candidate(row.model) is row, row.model
+    for row in catalog.LOCAL_CANDIDATES:
+        assert row.backend == "local" and row.usd_per_minute == 0 and row.gpu_memory, row.model

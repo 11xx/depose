@@ -89,7 +89,7 @@ def test_explicit_unavailable_or_unverifiable_route_has_no_substitution(policy):
     assert not resolved.routes and response.problems[0].recovery[0].operation == "provider list"
 
 
-@pytest.mark.parametrize("preset", catalog.PRESETS)
+@pytest.mark.parametrize("preset", synthetic.PRESETS)
 def test_diarization_selects_priced_openrouter_routes_for_every_preset(policy, preset):
     response = resolve_plan(PlanRequest(ProviderQuery(600, diarization=True),
                             preset=preset, backend="openrouter"), policy)

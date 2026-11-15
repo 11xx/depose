@@ -31,16 +31,6 @@ def install_qualification(monkeypatch, granularities=('segment', 'word')):
     return candidate
 
 
-def test_every_timing_qualification_matches_the_options_its_route_forwards():
-    # Rejects a catalog qualification whose route forwards another shape, which could never accept timing.
-    from ai_transcribe.cloud_timing import provider_options
-
-    qualified_rows = [row for row in catalog.cloud_candidates() if row.structured_timing]
-    assert qualified_rows
-    for row in qualified_rows:
-        assert provider_options(row) == dict(row.structured_timing.provider_options), row.model
-
-
 @pytest.mark.parametrize('model', ['elevenlabs/scribe-v2', 'elevenlabs/scribe-v2-medical'])
 def test_live_scribe_fixtures_qualify_native_words_and_reject_supplier_substitution(model):
     from ai_transcribe.catalog.presets import builtin_candidate
