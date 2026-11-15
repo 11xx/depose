@@ -292,7 +292,7 @@ def openrouter_key(request):
 
 
 def test_keys_lists_sources_and_never_emits_a_key(stores, capsys):
-    # Claim: `keys` shows where a key comes from and whether it works, never the key. Rejects a listing that
+    # Claim: `key list` shows where a key comes from and whether it works, never the key. Rejects a listing that
     # prints the value, a part of it, or the label a provider derives from it.
     stores.pass_entry("example/openrouter-key")
     assert keys.main(["use", "openrouter", "pass:example/openrouter-key"]) == 0
@@ -300,14 +300,14 @@ def test_keys_lists_sources_and_never_emits_a_key(stores, capsys):
     assert keys.main(["set", "openai", "--store", "file"], stdin=io.StringIO("example-file-key")) == 0
     capsys.readouterr()
     transport = httpx.MockTransport(openrouter_key)
-    assert keys.main([], transport=transport) == 0
+    assert keys.main(["list"], transport=transport) == 0
     table = capsys.readouterr()
     assert "pass:example/openrouter-key" in table.out and "ACCEPTED" not in table.out
     assert "file (unencrypted on this disk)" in table.out and "example-file-key" not in table.out
-    assert keys.main(["--check"], transport=transport) == 0
+    assert keys.main(["list", "--check"], transport=transport) == 0
     checked = capsys.readouterr()
     assert "$8.50" in checked.out
-    assert keys.main(["--check", "--json"], transport=transport) == 0
+    assert keys.main(["list", "--check", "--json"], transport=transport) == 0
     document = capsys.readouterr()
     everything = "".join(part for output in (table, checked, document) for part in output)
     assert SENTINEL not in everything and SENTINEL[:14] not in everything and SENTINEL[-4:] not in everything
@@ -336,13 +336,44 @@ def test_live_check_reads_acceptance_and_credit(backend, answer, expected):
     assert SENTINEL not in repr(key)
 
 
+def test_the_bare_group_prints_its_verbs_and_asks_no_store(stores, capsys):
+    # Claim: `key` alone is help. Rejects a bare group that lists keys, and so asks every store for one.
+    recorded_pass(stores)
+    stores.secret("openrouter")
+    capsys.readouterr()
+    before = stores.called()
+    for arguments in (["key"], ["key", "--help"]):
+        assert cli.main(arguments) == 0
+        captured = capsys.readouterr()
+        assert captured.out.startswith("usage: ai-transcribe key VERB") and captured.err == ""
+        for verb in ("list", "set BACKEND", "use BACKEND STORE", "forget BACKEND", "timeout SECONDS"):
+            assert f"\n  {verb}" in captured.out
+        assert str(stores.registry) in captured.out and SENTINEL not in captured.out
+    assert stores.called() == before
+
+
+def test_keys_is_not_a_command_and_no_unknown_verb_asks_a_store(stores, capsys):
+    # Claim: the group has one spelling. Rejects `keys` kept as an alias, and a refusal that resolves a key
+    # or repeats a word that may be one.
+    recorded_pass(stores)
+    stores.secret("openrouter")
+    capsys.readouterr()
+    before = stores.called()
+    for arguments in (["keys"], ["keys", "list"], ["keys", "set", "openai"], ["key", "keys"], ["key", SENTINEL]):
+        assert cli.main(arguments) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and "ai-transcribe: invalid-request" in captured.err and SENTINEL not in captured.err
+    assert stores.called() == before
+    assert stores.holding() == ["store/pass-example_openai-key", "store/ss-" + ITEM.format(backend="openrouter")]
+
+
 class Terminal(io.StringIO):
     def isatty(self):
         return True
 
 
 def test_keys_set_writes_to_the_store_and_never_emits_or_accepts_a_key_argument(stores, capsys, monkeypatch):
-    # Claim: `keys set` takes a key from a hidden prompt or standard input and hands it to the store on standard
+    # Claim: `key set` takes a key from a hidden prompt or standard input and hands it to the store on standard
     # input. Rejects a key accepted or echoed as an argument, put in an environment, or printed back.
     for arguments in (["set", "openai", SENTINEL], ["set", SENTINEL], ["set", "openai", "--key", SENTINEL],
                       ["set", "openai", "--store", SENTINEL], ["set", "openai", "--store", f"pass:{SENTINEL}"],
@@ -358,7 +389,7 @@ def test_keys_set_writes_to_the_store_and_never_emits_or_accepts_a_key_argument(
     for backend in ("openrouter", "elevenlabs"):
         assert (stores.data / ("ss-" + ITEM.format(backend=backend))).read_text() == SENTINEL
     assert keys.main(["set", "openai"], stdin=io.StringIO(SENTINEL)) == 0  # the recorded store
-    assert keys.main([]) == 0
+    assert keys.main(["list"]) == 0
     captured = capsys.readouterr()
     assert captured.out.count("stored in") == 4 and captured.err.count("invalid-request") == 10
     assert SENTINEL not in captured.out + captured.err
@@ -447,7 +478,7 @@ def test_a_settings_file_with_a_keys_table_is_refused_without_its_values(stores,
     with pytest.raises(ValueError) as refused:
         read_settings()
     message = str(refused.value)
-    assert str(stores.settings) in message and "ai-transcribe keys set" in message and "ai-transcribe keys use" in message
+    assert str(stores.settings) in message and "ai-transcribe key set" in message and "ai-transcribe key use" in message
     assert cli.main([str(tmp_path / "example.wav")]) == 2
     for output in (message, *capsys.readouterr()):
         assert SENTINEL not in output and "entry-name" not in output and "echo" not in output
@@ -470,7 +501,7 @@ def test_a_registry_edited_to_hold_a_key_is_refused_without_the_value(stores, ca
         with pytest.raises(ValueError) as refused:
             read()
         assert SENTINEL not in str(refused.value) and str(stores.registry) in str(refused.value)
-    assert cli.main(["keys"]) == 2
+    assert cli.main(["key", "list"]) == 2
     captured = capsys.readouterr()
     assert "invalid-request" in captured.err and SENTINEL not in captured.out + captured.err
 

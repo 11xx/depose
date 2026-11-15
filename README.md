@@ -209,16 +209,16 @@ the backstop. See [local resources](docs/local-runtime.md#gpu-memory-admission).
 
 Cloud backends `openai`, `openrouter` and `elevenlabs` each take one API key.
 A key lives in a store. `settings.toml` holds nothing about keys; which store
-holds each key is recorded by the `keys` command in
+holds each key is recorded by the `key` commands in
 `$XDG_DATA_HOME/ai-transcribe/keys.toml`, a file that never contains a key.
 
 ```bash
-ai-transcribe keys                                   # each backend's store and whether its key resolves
-ai-transcribe keys --check --json                    # also ask each provider; remaining credit where reported
-ai-transcribe keys set openrouter                    # hidden prompt, or one line on standard input
-ai-transcribe keys set openai --store pass:example/openai-key
-ai-transcribe keys use elevenlabs pass:example/elevenlabs-key   # a key the store already holds
-ai-transcribe keys forget openai
+ai-transcribe key list                                   # each backend's store and whether its key resolves
+ai-transcribe key list --check --json                    # also ask each provider; remaining credit where reported
+ai-transcribe key set openrouter                         # hidden prompt, or one line on standard input
+ai-transcribe key set openai --store pass:example/openai-key
+ai-transcribe key use elevenlabs pass:example/elevenlabs-key   # a key the store already holds
+ai-transcribe key forget openai
 ```
 
 Stores are `pass:ENTRY`, `secret-service`, `file` (the key unencrypted on this

@@ -18,7 +18,7 @@ from .provider_cli import Parser, _interrupt
 
 def _parse_args(argv):
     parser = Parser(prog="ai-transcribe", description="Transcribe a URL or local media into retained evidence and readable exports.",
-        epilog="Commands: keys, provide, enrich, correct, reconcile, evidence cat, evidence verify, jobs status, provider list, convert, local, models.")
+        epilog="Commands: key, provide, enrich, correct, reconcile, evidence cat, evidence verify, jobs status, provider list, convert, local, models.")
     parser.add_argument("source", nargs="?", help="yt-dlp URL, local media, or local .info.json")
     parser.add_argument("--backend", choices=("auto", "local", "openai", "openrouter"), default="auto",
                         help="auto follows routing settings; an explicit backend restricts selection")
@@ -67,7 +67,7 @@ def _parse_args(argv):
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     keys.adopt_environment()
-    if argv and argv[0] == "keys":
+    if argv and argv[0] == "key":
         return keys.main(argv[1:])
     if argv and argv[0] == "features":
         from .features_cli import main as features_main

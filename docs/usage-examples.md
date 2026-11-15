@@ -113,7 +113,7 @@ refused, and no later source is tried. Variables other tools read, such as
 
 ### Stores
 
-| Store | Read | Written by `keys set` |
+| Store | Read | Written by `key set` |
 |---|---|---|
 | `pass:ENTRY` | first line of `pass show ENTRY` | `pass insert`, the key on standard input |
 | `secret-service` | the item `service ai-transcribe provider BACKEND`, through `secret-tool` | the same item |
@@ -121,7 +121,7 @@ refused, and no later source is tried. Variables other tools read, such as
 | `command ARGV...` | first line the command prints | never; the store is read-only |
 
 The `file` store keeps the key unencrypted on this disk, for a machine with no
-keyring. It is used only when named, and `keys` marks it as unencrypted
+keyring. It is used only when named, and `key list` marks it as unencrypted
 wherever it lists it. A key file readable by other users is refused.
 
 ### The registry
@@ -130,7 +130,7 @@ wherever it lists it. A key file readable by other users is refused.
 record of which store holds each key is ai-transcribe's own data, in
 `$XDG_DATA_HOME/ai-transcribe/keys.toml` (`XDG_DATA_HOME` defaults to
 `~/.local/share`), mode 0600, in a directory created with mode 0700. Only the
-`keys` command writes it:
+`key` commands write it:
 
 ```toml
 timeout_seconds = 5.0
@@ -149,42 +149,46 @@ command = ["example-key-helper", "--print"]
 The registry never contains a key and is safe to print. A store name or
 command argument that looks like a key is refused, without being repeated.
 
-### The `keys` command
+### The `key` commands
 
 ```bash
-ai-transcribe keys
-ai-transcribe keys --json
-ai-transcribe keys --check
-ai-transcribe keys set openrouter
-ai-transcribe keys set openai --store pass:example/openai-key
-printf '%s\n' "$EXAMPLE_KEY" | ai-transcribe keys set elevenlabs --store file
-ai-transcribe keys use openai pass:example/openai-key
-ai-transcribe keys use elevenlabs command example-key-helper --print
-ai-transcribe keys forget openai
-ai-transcribe keys timeout 3
+ai-transcribe key
+ai-transcribe key list
+ai-transcribe key list --json
+ai-transcribe key list --check
+ai-transcribe key set openrouter
+ai-transcribe key set openai --store pass:example/openai-key
+printf '%s\n' "$EXAMPLE_KEY" | ai-transcribe key set elevenlabs --store file
+ai-transcribe key use openai pass:example/openai-key
+ai-transcribe key use elevenlabs command example-key-helper --print
+ai-transcribe key forget openai
+ai-transcribe key timeout 3
 ```
 
-`keys` resolves every backend and prints its store and whether a key resolved.
+`ai-transcribe key` alone prints the verbs and the registry's location, and
+reads no store.
+
+`key list` resolves every backend and prints its store and whether a key resolved.
 `--json` prints one `ai-transcribe-keys/1` document with the same rows.
 `--check` also sends each resolved key to its provider's free account endpoint
 and reports whether the provider accepts it, with the remaining credit where
 the provider reports one. No form prints a key or part of one.
 
-`keys set BACKEND [--store STORE]` reads a key from a hidden prompt, or from
+`key set BACKEND [--store STORE]` reads a key from a hidden prompt, or from
 standard input when that is not a terminal, writes it to the store, confirms
 the store gives the same key back, and records the store. Without `--store` it
 writes to the store already recorded; with none recorded it uses the Secret
 Service when one answers, and otherwise refuses and lists the stores to choose
 from. A key is never accepted as an argument.
 
-`keys use BACKEND STORE` records the store of a key that already exists. It
+`key use BACKEND STORE` records the store of a key that already exists. It
 starts no process and reads no key.
 
-`keys forget BACKEND` removes the record. For the `file` store it also deletes
+`key forget BACKEND` removes the record. For the `file` store it also deletes
 the key file; it deletes nothing from `pass`, the Secret Service or a
 command's store.
 
-`keys timeout SECONDS` sets how long a store may take to answer, above 0 and
+`key timeout SECONDS` sets how long a store may take to answer, above 0 and
 at most 60; the default is 5.
 
 ### Stores never prompt

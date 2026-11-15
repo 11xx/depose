@@ -112,7 +112,7 @@ class KeyUnavailable(ProviderFailure):
 
 _KEY_PREFIX = re.compile(r"sk[-_][A-Za-z0-9_-]{16,}|xi-[A-Za-z0-9_-]{16,}")
 _KEY_TOKEN = re.compile(r"[A-Za-z0-9_+=-]{32,}")
-NOT_A_KEY = "this names where a key is kept and is never the key; give the key to `ai-transcribe keys set`"
+NOT_A_KEY = "this names where a key is kept and is never the key; give the key to `ai-transcribe key set`"
 
 
 def looks_like_key(text: str) -> bool:
@@ -189,11 +189,11 @@ def read_registry(path: Path | None = None) -> Registry:
     except FileNotFoundError:
         return Registry()
     except tomllib.TOMLDecodeError:
-        raise ValueError(f"{path}: not a key registry; `ai-transcribe keys` writes this file") from None
+        raise ValueError(f"{path}: not a key registry; the `ai-transcribe key` verbs write this file") from None
     except OSError as exc:
         raise ValueError(f"{path}: {exc.strerror or type(exc).__name__}") from None
     except ValueError as exc:
-        raise ValueError(f"{path}: {exc}; `ai-transcribe keys` writes this file") from None
+        raise ValueError(f"{path}: {exc}; the `ai-transcribe key` verbs write this file") from None
 
 
 def _write_private(path: Path, content: bytes) -> None:
@@ -218,7 +218,7 @@ def _write_private(path: Path, content: bytes) -> None:
 
 
 def write_registry(registry: Registry, path: Path | None = None) -> None:
-    lines = ["# Written by `ai-transcribe keys`. Records where each key is kept; it never holds a key.",
+    lines = ["# Written by the `ai-transcribe key` verbs. Records where each key is kept; it never holds a key.",
              f"timeout_seconds = {registry.timeout_seconds!r}"]
     for backend in BACKENDS:
         kept = registry.stores.get(backend)
@@ -387,7 +387,7 @@ def _read(backend: Backend, where: Source, kept: Store | None, timeout: float) -
             output = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             raise KeyUnavailable(backend.name, "store-empty",
-                f"The key file for {backend.name} is missing or unreadable; run `ai-transcribe keys set "
+                f"The key file for {backend.name} is missing or unreadable; run `ai-transcribe key set "
                 f"{backend.name}`", where) from None
     else:
         argv = {"pass": ("pass", "show", kept.entry), "command": kept.command,
@@ -410,8 +410,8 @@ def resolve(backend: str, *, registry: Registry | None = None) -> Key:
             if where.certain or exc.reason == "store-timeout":
                 raise
     raise KeyUnavailable(spec.name, "absent",
-        f"No key is configured for {spec.name}; run `ai-transcribe keys set {spec.name}`, or "
-        f"`ai-transcribe keys use {spec.name} STORE` for a key a store already holds")
+        f"No key is configured for {spec.name}; run `ai-transcribe key set {spec.name}`, or "
+        f"`ai-transcribe key use {spec.name} STORE` for a key a store already holds")
 
 
 # --- writing a key ---------------------------------------------------------------------------
@@ -490,7 +490,7 @@ def live(backend: str, key: Key, *, transport=None) -> dict:
         return {"accepted": None, "status": None, "credit": None, "error": type(exc).__name__}
 
 
-# --- the `keys` command ----------------------------------------------------------------------
+# --- the `key` command group ----------------------------------------------------------------------
 
 def report(*, check: bool = False, transport=None) -> dict:
     registry = read_registry()
@@ -548,7 +548,7 @@ def _read_key(backend: str, stdin) -> str:
         return getpass.getpass(f"Key for {backend}: ").strip()
     lines = stdin.read().strip().splitlines()
     if len(lines) > 1:
-        raise ValueError("keys set reads one key on one line")
+        raise ValueError("key set reads one key on one line")
     return lines[0].strip() if lines else ""
 
 
@@ -568,7 +568,7 @@ def _record(registry: Registry, backend: str, kept: Store | None) -> None:
 
 
 def _set(arguments, stdin) -> int:
-    usage = ("usage: ai-transcribe keys set BACKEND [--store STORE]; the key is read from a hidden prompt or "
+    usage = ("usage: ai-transcribe key set BACKEND [--store STORE]; the key is read from a hidden prompt or "
              "standard input, never from an argument")
     backend = _one_backend(arguments, usage)
     if len(arguments) not in (1, 3) or len(arguments) == 3 and arguments[1] != "--store":
@@ -578,7 +578,7 @@ def _set(arguments, stdin) -> int:
     if len(arguments) == 3:
         kept = Store("command") if arguments[2] == "command" else parse_store(arguments[2])
     if kept is not None and kept.kind == "command":
-        raise ValueError("keys set cannot write to a command store: a command only prints a key, and nothing says "
+        raise ValueError("key set cannot write to a command store: a command only prints a key, and nothing says "
                          "how to give it one. Put the key in its store yourself, or choose pass:ENTRY, "
                          "secret-service or file")
     if kept is None:
@@ -588,7 +588,7 @@ def _set(arguments, stdin) -> int:
         kept = Store("secret-service")
     value = _read_key(backend, stdin)
     if not value or any(character.isspace() for character in value):
-        raise ValueError("keys set read no key, or one containing whitespace")
+        raise ValueError("key set read no key, or one containing whitespace")
     where = _recorded(kept)
     _write(spec, kept, value, registry.timeout_seconds)
     if _read(spec, where, kept, registry.timeout_seconds) != value:
@@ -602,7 +602,7 @@ def _set(arguments, stdin) -> int:
 
 
 def _use(arguments) -> int:
-    usage = f"usage: ai-transcribe keys use BACKEND STORE; STORE is one of {STORES}"
+    usage = f"usage: ai-transcribe key use BACKEND STORE; STORE is one of {STORES}"
     backend = _one_backend(arguments, usage)
     if len(arguments) < 2:
         raise ValueError(usage)
@@ -616,9 +616,9 @@ def _use(arguments) -> int:
 
 
 def _forget(arguments) -> int:
-    backend = _one_backend(arguments, "usage: ai-transcribe keys forget BACKEND")
+    backend = _one_backend(arguments, "usage: ai-transcribe key forget BACKEND")
     if len(arguments) != 1:
-        raise ValueError("usage: ai-transcribe keys forget BACKEND")
+        raise ValueError("usage: ai-transcribe key forget BACKEND")
     registry = read_registry()
     kept = registry.stores.get(backend)
     if kept is None:
@@ -638,52 +638,63 @@ def _set_timeout(arguments) -> int:
     except ValueError:
         seconds = None
     if seconds is None:
-        raise ValueError(f"usage: ai-transcribe keys timeout SECONDS; above 0 and at most {TIMEOUT_MAX_SECONDS:g}")
+        raise ValueError(f"usage: ai-transcribe key timeout SECONDS; above 0 and at most {TIMEOUT_MAX_SECONDS:g}")
     write_registry(Registry(seconds, read_registry().stores))
     print(f"a key store is given {seconds:g} seconds to answer")
     return 0
 
 
-USAGE = f"""usage: ai-transcribe keys [--check] [--json]
-       ai-transcribe keys set BACKEND [--store STORE]
-       ai-transcribe keys use BACKEND STORE
-       ai-transcribe keys forget BACKEND
-       ai-transcribe keys timeout SECONDS
+VERBS = (
+    ("list [--check] [--json]", "List each backend's store and whether its key resolves; --check also asks each provider."),
+    ("set BACKEND [--store STORE]", "Take a key from a hidden prompt or standard input and put it in a store."),
+    ("use BACKEND STORE", "Point at a key a store already holds; nothing is read or asked for."),
+    ("forget BACKEND", "Remove the record, and the key itself only when the store is file."),
+    ("timeout SECONDS", "Set how long a store may take to answer."),
+)
 
-keys lists each backend's store and whether its key resolves; --check also asks each
-provider whether it accepts the key, and --json prints one document.
-keys set reads a key from a hidden prompt, or one line of standard input, writes it to
-the store and records the store. A key is never an argument.
-keys use records the store of a key that already exists and reads no key.
-keys forget removes the record, and the key only when the store is file.
-keys timeout sets how long a store may take to answer.
 
-STORE is one of {STORES}.
-The file store keeps the key {UNENCRYPTED}; a command store is read-only."""
+def help_text() -> str:
+    width = max(len(verb) for verb, _ in VERBS)
+    return "\n".join([
+        "usage: ai-transcribe key VERB ...", "",
+        *(f"  {verb.ljust(width)}  {line}" for verb, line in VERBS), "",
+        f"BACKEND  {', '.join(BACKENDS)}",
+        f"STORE    {STORES}", "",
+        f"The file store keeps the key {UNENCRYPTED}; a command store is read-only.",
+        "A key is never an argument, and no verb prints one.",
+        f"Stores are recorded in {registry_path()}, which never holds a key."])
+
+
+def _list(arguments, transport) -> int:
+    options = set(arguments)
+    if options - {"--json", "--check"} or len(options) != len(arguments):
+        raise ValueError("usage: ai-transcribe key list [--check] [--json]")
+    document = report(check="--check" in options, transport=transport)
+    if "--json" in options:
+        for row in document["backends"]:
+            del row["shown"]
+        print(json.dumps(document, ensure_ascii=False, sort_keys=True))
+    else:
+        print(_table_text(document))
+    return 0
 
 
 def main(argv, *, transport=None, stdin=None) -> int:
-    """`ai-transcribe keys`: list each backend's key store, or record, write and forget one."""
+    """`ai-transcribe key`: the group's help when bare, else list, set, use, forget or timeout."""
     adopt_environment()
     try:
-        if argv and argv[0] == "set":
-            return _set(argv[1:], stdin if stdin is not None else sys.stdin)
-        if argv and argv[0] in ("use", "forget", "timeout"):
-            return {"use": _use, "forget": _forget, "timeout": _set_timeout}[argv[0]](list(argv[1:]))
-        options = set(argv)
-        if options & {"-h", "--help"}:
-            print(USAGE)
+        if not argv or argv[0] in ("-h", "--help"):
+            print(help_text())
             return 0
-        if options - {"--json", "--check"} or len(options) != len(argv):
-            raise ValueError(USAGE)
-        document = report(check="--check" in options, transport=transport)
-        if "--json" in options:
-            for row in document["backends"]:
-                del row["shown"]
-            print(json.dumps(document, ensure_ascii=False, sort_keys=True))
-        else:
-            print(_table_text(document))
-        return 0
+        verb, arguments = argv[0], list(argv[1:])
+        if verb == "list":
+            return _list(arguments, transport)
+        if verb == "set":
+            return _set(arguments, stdin if stdin is not None else sys.stdin)
+        if verb in ("use", "forget", "timeout"):
+            return {"use": _use, "forget": _forget, "timeout": _set_timeout}[verb](arguments)
+        # The word is not repeated: it may be a key typed in a verb's place.
+        raise ValueError("unknown key verb; `ai-transcribe key` lists the verbs")
     except KeyUnavailable as exc:
         print(f"ai-transcribe: {exc.problem.code.value}: {exc.problem.message}", file=sys.stderr)
         return 1

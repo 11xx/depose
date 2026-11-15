@@ -57,7 +57,7 @@ def read_settings(path: Path | None = None) -> dict:
         if section == "keys":
             # Stated without the table's contents, which may be a key.
             raise ValueError(f"{path}: keys: settings hold nothing about keys; remove the table and run "
-                             "`ai-transcribe keys set BACKEND`, or `ai-transcribe keys use BACKEND STORE` "
+                             "`ai-transcribe key set BACKEND`, or `ai-transcribe key use BACKEND STORE` "
                              "for a key a store already holds")
         if section == "custody":
             from .custody import validate_settings

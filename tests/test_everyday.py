@@ -380,7 +380,7 @@ def test_concurrent_identical_commands_execute_one_job(command, tmp_path):
 
 def test_keys_and_preset_commands_do_not_acquire(command, capsys, monkeypatch):
     _, _, _, _, tools, calls = command
-    assert cli.main(["keys"]) == 0
+    assert cli.main(["key", "list"]) == 0
     assert "openai" in capsys.readouterr().out
     assert cli.main(["--list-presets"]) == 0
     assert "PRESETS" in capsys.readouterr().out
