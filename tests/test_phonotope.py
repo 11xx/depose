@@ -93,7 +93,7 @@ def test_generic_segmentation_bundle_options_do_not_claim_phonotope_identity(aud
     assert verify_bundle(writer.directory) == ()
 
 
-@pytest.mark.landing_cases("digest")
+@pytest.mark.landing_cases("digest", "clock", "producer-version", "verify-failure")
 @pytest.mark.parametrize("mode", ["digest", "clock", "signed-zero", "count", "producer-name", "producer-version", "unknown-field", "duplicate-field", "verify-failure",
                                   "missing-device", "device-mismatch", "missing-smoothing", "zero-smoothing", "conflict-duplicate",
                                   "conflict-missing-label", "conflict-kind", "conflict-extra", "success-no-track", "unknown-failure-code",
@@ -119,7 +119,7 @@ def test_invalid_identity_or_contract_refuses_dispatch(context, tmp_path, mode):
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-@pytest.mark.landing_cases("published-unsynced-verify-failure-invalid-request")
+@pytest.mark.landing_cases("published-unsynced-None", "published-unsynced-verify-failure-invalid-request", "published-unsynced-exit-mismatch-regions-failed")
 @pytest.mark.parametrize("mode,code", [
     ("published-unsynced", None),
     ("published-unsynced-verify-failure", ErrorCode.INVALID_REQUEST),

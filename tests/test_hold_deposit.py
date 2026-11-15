@@ -4,7 +4,7 @@ from support.hold_deposit import HoldCLI
 from support.hold_deposit import transcribe
 
 
-@pytest.mark.landing_cases("corrupt")
+@pytest.mark.landing_cases("schema", "ok", "locator", "corrupt", "duplicate-json", "conflict")
 @pytest.mark.parametrize("kind", ["schema", "ok", "issues", "holdings", "locator", "corrupt", "duplicate-json", "conflict"])
 def test_fresh_verification_and_receipt_json_are_required(context, tmp_path, kind):
     cli = HoldCLI(tmp_path / "hold")

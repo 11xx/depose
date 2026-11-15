@@ -220,7 +220,6 @@ def test_export_keeps_generation_confirmed_zero():
     assert request["cost_confirmation"] == "confirmed"
 
 
-@pytest.mark.landing_cases("microsoft/mai-transcribe-2-20260903-2")
 @pytest.mark.parametrize("served_model,words", [(DATED_MODEL, 2), ("microsoft/mai-transcribe-2-other", 0)])
 def test_dated_qualification_uses_lookup_identity(context, monkeypatch, served_model, words):
     candidate = qualified()
@@ -306,7 +305,7 @@ def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatc
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.landing_cases("failed")
+@pytest.mark.landing_cases("failed", "not-published")
 @pytest.mark.parametrize("lookup_result", ["failed", "not-published", "new-version", "invalid-timing"])
 def test_qualified_route_aligns_after_unusable_generation_timing(context, tmp_path, monkeypatch, lookup_result):
     from support.cohere_route import install, engine_worker
@@ -340,7 +339,6 @@ def test_qualified_route_aligns_after_unusable_generation_timing(context, tmp_pa
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.landing_cases("gen-cancel")
 @pytest.mark.parametrize("generation_id", [None, "gen-cancel"])
 def test_cancel_before_reconciliation_preserves_unconfirmed_zeros(context, tmp_path, monkeypatch, capsys,
                                                                  generation_id):

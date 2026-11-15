@@ -90,7 +90,8 @@ The checks a change must pass, with their commands and time budgets, are declare
 `suite` gate, which runs before publication over the whole tree: the landing tests
 again, then `tests/publication/` with the benchmark tooling tests, assertions about
 named catalog rows and breadth over single surfaces. A matrix marked `landing_cases`
-runs only the cases it names in the landing gate and every case in `suite`.
+names one case for each guarantee it guards; the landing gate runs those and `suite`
+runs every case.
 
 Each gate checks `uv.lock` and the environment itself and runs inside a network
 namespace with nothing reachable (`unshare --map-current-user --net`), so no test,

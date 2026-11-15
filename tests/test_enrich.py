@@ -64,7 +64,7 @@ def test_contribution_verifier_checks_consumed_digest_after_valid_closure_hashes
     assert any("Consumed evidence differs" in p.message for p in verify_bundle(destination))
 
 
-@pytest.mark.landing_cases("both-False")
+@pytest.mark.landing_cases("left-False", "both-False", "both-True")
 @pytest.mark.parametrize("aligned,legacy", [("left", False), ("right", False), ("both", False), ("both", True)])
 def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_path, monkeypatch, aligned, legacy):
     from ai_transcribe.cloud import HTTPResponse
@@ -129,7 +129,6 @@ def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_
     assert verify_bundle(destination) == ()
 
 
-@pytest.mark.landing_cases("False")
 @pytest.mark.parametrize("retain_pcm", [False, True])
 def test_later_alignment_binds_source_reuses_pcm_and_replays_job(context, tmp_path, monkeypatch, retain_pcm):
     request, policy, store = context

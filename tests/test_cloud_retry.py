@@ -229,7 +229,6 @@ def test_unverified_gateway_body_does_not_retry(context, mocked_wait, body, stat
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.landing_cases("False")
 @pytest.mark.parametrize("override_job_limit", [True, False])
 def test_job_wait_limit_is_shared_across_chunks(context, mocked_wait, override_job_limit):
     request, policy, store = context
@@ -270,7 +269,7 @@ def test_job_wait_limit_is_shared_across_fallback_routes(context, monkeypatch, m
                for r in records(Path(request.bundle_dir)) if r.kind == "inference")
 
 
-@pytest.mark.landing_cases("options0-3-attempt-limit")
+@pytest.mark.landing_cases("options0-3-attempt-limit", "options2-1-total-wait-limit", "options3-1-job-wait-limit")
 @pytest.mark.parametrize("options,expected,reason", [({}, 3, "attempt-limit"),
     ({"retry_max_attempts": 1}, 1, "attempt-limit"), ({"retry_max_wait_seconds": 0}, 1, "total-wait-limit"),
     ({"retry_job_max_wait_seconds": 0}, 1, "job-wait-limit")])
@@ -285,7 +284,7 @@ def test_edge_retries_obey_attempt_and_wait_bounds(context, mocked_wait, options
     assert sum(mocked_wait) == expected - 1
 
 
-@pytest.mark.landing_cases("response0")
+@pytest.mark.landing_cases("response0", "response1", "response2")
 @pytest.mark.parametrize("response", [HTTPResponse(520, b'{"cost":0.003,"error":{}}'),
     HTTPResponse(521, b'{"text":"Partial","error":{}}'), HTTPResponse(522, b"edge", truncated=True),
     HTTPResponse(523, b"edge", interrupted=True)])

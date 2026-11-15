@@ -263,7 +263,6 @@ def test_oom_load_failure_is_a_cost_guarded_cloud_fallback(context, tmp_path, ce
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-@pytest.mark.landing_cases("True")
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_bounded_or_interrupted_response_declares_gap(context, interrupted):
     request, policy, store = context
@@ -279,7 +278,6 @@ def test_bounded_or_interrupted_response_declares_gap(context, interrupted):
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.landing_cases("native1-engine-1")
 @pytest.mark.parametrize("native,origin,words", [
     ({"text":"Example", "segments":[{"text":"Example", "start":.25,"end":.75,"speaker":"A"}]}, "engine", 0),
     ({"text":"Example", "words":[{"word":"Example", "start":.25,"end":.75}]}, "engine", 1),

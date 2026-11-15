@@ -164,7 +164,6 @@ def test_pacing_cancellation_preserves_output_without_reserving_undispatched_chu
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-@pytest.mark.landing_cases("True")
 @pytest.mark.parametrize("after_429", [True, False])
 def test_pacing_refusal_after_success_retains_safe_rate_limit_eligibility(context, monkeypatch, after_429):
     request, policy, store = context
@@ -190,7 +189,6 @@ def test_pacing_refusal_after_success_retains_safe_rate_limit_eligibility(contex
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-@pytest.mark.landing_cases("4s-pacing-total-wait-limit")
 @pytest.mark.parametrize("reset,refusal", [("4s", "pacing-total-wait-limit"), ("30s", "pacing-wait-exceeds-cap")])
 def test_success_capacity_basis_replaces_rate_limit_continuation_eligibility(context, monkeypatch, reset, refusal):
     request, policy, store = context
