@@ -15,6 +15,7 @@ pytest_plugins = (
     "support.cloud_retry",
     "support.convert",
     "support.everyday",
+    "support.frame_parity",
     "support.hf_snapshot",
     "support.isolation",
     "support.landing",

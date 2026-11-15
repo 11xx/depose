@@ -1,3 +1,4 @@
+from ai_transcribe.everyday import _records
 import copy
 import json
 import shutil
@@ -85,3 +86,7 @@ def transcribe(context, *, cli=None, tools=None, **options):
     return provide(replace(request, engine="openai", model="gpt-transcribe", **options), store=store, policy=policy,
                    runner=tools or FakeTools(duration=1), custodian_runner=cli,
                    http_transport=lambda request: HTTPResponse(200, b'{"text":"Example"}'))
+
+
+def custody_record(directory):
+    return next(r for r in reversed(_records(directory)[1]) if r.kind == "source-custody")

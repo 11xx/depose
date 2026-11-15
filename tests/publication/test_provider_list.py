@@ -118,14 +118,6 @@ def test_paging_round_trip_and_scope_binding(policy):
     assert changed.problems[0].code is ErrorCode.SCOPE_ADVANCED
 
 
-def test_asset_changes_advance_scope_without_changing_catalog(policy, tmp_path):
-    first = provider_list(ProviderQuery(600), policy, bounds=ProviderBounds(2))
-    install_assets(policy, tmp_path)
-    second = provider_list(ProviderQuery(600), policy, bounds=ProviderBounds(2, first.data["next_cursor"]))
-    assert second.problems[0].code is ErrorCode.SCOPE_ADVANCED
-    assert rows(policy)["local:faster-whisper:cuda:large-v3"]["price_evidence"]["catalog_sha256"] == first.data["catalog_sha256"]
-
-
 @pytest.mark.parametrize("cursor", ["garbage", "x" * 513, base64.urlsafe_b64encode(json_bytes({"offset": -1})).decode()])
 def test_invalid_cursor_is_typed(policy, cursor):
     response = provider_list(ProviderQuery(600), policy, bounds=ProviderBounds(1, cursor))
@@ -136,11 +128,5 @@ def test_invalid_cursor_is_typed(policy, cursor):
 def test_bounds_refuse_unbounded_or_invalid_limits(limit):
     with pytest.raises(ValueError):
         ProviderBounds(limit)
-
-
-@pytest.mark.parametrize("duration", [-1, float("inf"), float("nan")])
-def test_invalid_duration_is_refused(duration):
-    with pytest.raises(ValueError):
-        ProviderQuery(duration)
 
 

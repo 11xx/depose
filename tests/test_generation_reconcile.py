@@ -220,3 +220,43 @@ def test_timed_in_job_phase_scales_with_the_job_unless_disabled(tmp_path):
         disabled = GenerationLookup(writer, transport, request_count=65, max_seconds=0, scaled=True)
         assert disabled.job_seconds == 0 and disabled.get("gen-example")[0]["state"] == "lookup-disabled"
         assert transport.events == []
+
+
+def test_settings_disable_only_in_job_lookups_and_hint_names_the_bundle(context, tmp_path, capsys):
+    from support.settings import configure
+    from ai_transcribe.everyday import _cost
+    configure('[cloud]\ngeneration_lookup_max_seconds = 0\n')
+    in_job = Transport(lookup=lambda _: pytest.fail("disabled in-job lookup dispatched"))
+    result, source = execute(context, in_job)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert in_job.events == [("transcription", "openrouter")]
+    lookup = next(r for r in records(source) if r.kind == "cloud-generation-lookup")
+    assert lookup.data["state"] == "lookup-disabled" and lookup.options["job_seconds"] == 0
+    _cost(records(source), reused=False, bundle=Path("/srv/media/Example bundle"))
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "Unconfirmed cost remains; run: ai-transcribe reconcile '/srv/media/Example bundle'")
+    assert cli.main([str(source), "--render-only", "--output-dir", str(tmp_path / "exports")]) == 0
+    assert capsys.readouterr().err.splitlines()[-1].endswith(f"ai-transcribe reconcile {source}")
+    later = Transport()
+    reconciled = reconcile_bundle(source, bundle_dir=tmp_path / "later", transport=later)
+    assert later.events == [("lookup", "gen-example")]
+    assert reconciled.data["actual_cost_usd"] == .001694444
+    _cost(records(tmp_path / "later"), reused=False)
+    assert "ai-transcribe reconcile" not in capsys.readouterr().err
+
+
+def test_reuse_names_latest_reconciliation_bundle(context, tmp_path, capsys):
+    from ai_transcribe.everyday import _cost
+    source = source_bundle(context)
+    first = tmp_path / "first"
+    reconcile_bundle(source, bundle_dir=first, transport=Transport(lookup=lambda _: HTTPResponse(401, b'{"error":{}}')))
+    latest = tmp_path / "latest"
+    reconcile_bundle(first, bundle_dir=latest, transport=Transport(lookup=lambda identifier: metadata(identifier, .002)))
+    _cost(records(latest), reused=True, bundle=latest)
+    stderr = capsys.readouterr().err
+    assert f"Latest reconciliation bundle: {latest}" in stderr
+    assert f"Latest reconciliation bundle: {first}" not in stderr
+    assert "Recorded job cost: unavailable" in stderr
+    assert "Confirmed cost subtotal: $0.003 (incomplete)" in stderr
+    assert "ai-transcribe reconcile" not in stderr
+    assert verify_bundle(latest) == ()

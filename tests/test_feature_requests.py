@@ -6,6 +6,8 @@ from ai_transcribe.provider import ProviderQuery
 from ai_transcribe.resolution import PlanRequest, resolve_plan
 from support.provider_list import install_assets
 from support.feature_requests import routes
+from ai_transcribe.domain import ErrorCode
+from ai_transcribe.resolution import RoutePlan
 
 
 @pytest.mark.parametrize("prefer", ["local", "cloud"])
@@ -34,3 +36,12 @@ def test_policy_still_excludes_a_preferred_feature_route(policy, monkeypatch, re
     assert "openrouter:" + mai.model not in routes(resolve_plan(PlanRequest(query, prefer="cloud"),
                                                                 replace(policy, **restriction)))
     assert "openrouter:" + mai.model not in routes(resolve_plan(PlanRequest(query, backend="openai"), policy))
+
+
+def test_required_feature_without_an_applying_route_exhausts_presets(policy):
+    response = resolve_plan(PlanRequest(ProviderQuery(60, features={"sound_events": "require"}), prefer="cloud"),
+                            policy)
+    resolved = RoutePlan.from_dict(response.data)
+    assert not resolved.routes and response.problems[0].code is ErrorCode.ROUTE_EXHAUSTED
+    scribe = next(e.route for e in resolved.skipped if e.route.id == "openrouter:elevenlabs/scribe-v2")
+    assert "feature-unsupported" in scribe.reasons and scribe.unsupported_features == ("sound_events",)

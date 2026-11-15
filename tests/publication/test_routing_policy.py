@@ -1,68 +1,18 @@
-from ai_transcribe.evidence import read_bytes
 from dataclasses import replace
 from pathlib import Path
 import httpx
 import pytest
 from ai_transcribe import cli
 from ai_transcribe.cloud import HTTPResponse, TransportUnavailable
-from ai_transcribe.domain import ErrorCode, EvidenceManifest, Processing
+from ai_transcribe.domain import ErrorCode, Processing
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide
 from ai_transcribe.settings import settings_path
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
-from support.provider_surface import fake_worker, records
+from support.provider_surface import records
 from support.everyday import transcript, current
 from support.routing_policy import one_cloud
-
-
-@pytest.mark.parametrize("trigger,code", [
-    ("credentials", ErrorCode.CREDENTIAL_UNAVAILABLE), ("ceiling", ErrorCode.COST_CEILING_EXCEEDED),
-    ("unknown-price", ErrorCode.COST_UNVERIFIABLE), ("stale-price", ErrorCode.COST_UNVERIFIABLE),
-    ("credential-runtime", ErrorCode.CREDENTIAL_UNAVAILABLE), ("network", ErrorCode.CLOUD_UNAVAILABLE),
-    ("provider", ErrorCode.CLOUD_UNAVAILABLE),
-])
-@pytest.mark.parametrize("fallback", [True, False])
-def test_cloud_preferred_refusal_and_fallback_evidence(context, tmp_path, monkeypatch, trigger, code, fallback):
-    request, policy, store = context
-    install_assets(policy, tmp_path, profile="cpu")
-    one_cloud(monkeypatch, rate=None if trigger == "unknown-price" else .0075)
-    request = replace(request, prefer="cloud", fallback=fallback, max_cost_usd=0 if trigger == "ceiling" else .2)
-    if trigger == "credentials":
-        policy = replace(policy, credentials={})
-    if trigger == "stale-price":
-        policy = replace(policy, as_of="2027-10-05")
-    calls = []
-    def transport(payload):
-        calls.append("cloud")
-        if trigger == "network":
-            raise httpx.ConnectError("example connection failure")
-        if trigger == "credential-runtime":
-            raise TransportUnavailable
-        return HTTPResponse(503, b'{"error":{"message":"unavailable"}}')
-    def worker(*args, **kwargs):
-        calls.append("local")
-        return fake_worker(*args, **kwargs)
-    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker, http_transport=transport)
-    assert result.status.processing is (Processing.SUCCEEDED if fallback else Processing.UNAVAILABLE), result.to_dict()
-    assert ("local" in calls) == fallback
-    if fallback:
-        assert not result.problems
-        transition = result.data["fallbacks"][-1]
-        assert transition["reason"]["code"] == code.value
-        assert transition["from_route"] == "openai:gpt-transcribe"
-        assert transition["to_route"].startswith("local:")
-        manifest = EvidenceManifest.from_bytes(read_bytes(Path(request.bundle_dir) / "manifest.json"))
-        assert manifest.fallbacks[-1].to_dict() == transition
-    else:
-        assert code in {p.code for p in result.problems}
-        problem = next(p for p in result.problems if p.code is code)
-        overrides = [r.arguments.get("request_changes", {}) for r in problem.recovery]
-        assert any(change.get("fallback") is True for change in overrides)
-        assert any(change.get("prefer") == "local" for change in overrides)
-    plans = [r for r in records(Path(request.bundle_dir)) if r.kind == "route-plan"]
-    assert plans[0].data["policy"]["routing_policy"]["fallback"] == {"value": fallback, "source": "request"}
-    assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
 @pytest.mark.parametrize("failure,code", [(TransportUnavailable, ErrorCode.CREDENTIAL_UNAVAILABLE),

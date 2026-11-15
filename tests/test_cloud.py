@@ -449,3 +449,61 @@ def test_transport_refuses_uploads_that_require_subminimum_children(context, mon
     assert "audio" not in rejected
     assert len(rejected["audio_sha256"]) == 64
     assert verify_bundle(directory) == ()
+
+
+@pytest.mark.landing_cases("422-openrouter")
+@pytest.mark.parametrize("backend", ["openai", "openrouter"])
+@pytest.mark.parametrize("status", [400, 401, 404, 413, 422, 500, 503])
+def test_http_error_bodies_are_retained_verbatim(context, status, backend):
+    request, policy, store = context
+    request = cloud_request(request) if backend == "openai" else replace(
+        request, engine="openrouter", model="microsoft/mai-transcribe-2")
+    body = b'  <error>Example upstream failure\x00\xff</error>\n'
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1),
+                     http_transport=lambda r: HTTPResponse(status, body))
+    assert result.status.processing is (Processing.UNAVAILABLE if status in (401, 404, 500, 503) else Processing.FAILED)
+    directory = Path(request.bundle_dir)
+    native = next(r for r in records(directory) if r.kind == "cloud-request")
+    if status == 401:  # an authentication failure's body is never retained
+        assert native.data["response"] is None and native.data["response_withheld"] == "credential"
+        assert native.data["response_bytes"] == len(body)
+    else:
+        assert read_bytes(directory / native.data["response"]["path"]) == body
+    assert store.job_status(result.job_id).attempts[-1].state is AttemptState.COMPLETED
+    assert verify_bundle(directory) == ()
+
+
+@pytest.mark.landing_cases("microsoft/mai-transcribe-2-ogg-10485760")
+@pytest.mark.parametrize("model,extension,cap", [
+    ("microsoft/mai-transcribe-2", "ogg", 10 * 1024 * 1024),
+    ("example/needs-hint-small", "ogg", 10 * 1024 * 1024),
+    ("example/wave-only", "wav", 7 * 1024 * 1024 // 2),
+    ("example/wave-open", "wav", 10 * 1024 * 1024),
+])
+def test_openrouter_uses_measured_catalog_contract(context, model, extension, cap):
+    request, policy, store = context
+    request = replace(request, engine="openrouter", model=model)
+    calls = []
+    def transport(payload):
+        data = json.loads(payload.body)
+        assert payload.backend == "openrouter" and payload.content_type == "application/json"
+        assert set(data) == {"model", "input_audio", "temperature"} | (
+            {"response_format", "timestamp_granularities", "provider"} if model == "microsoft/mai-transcribe-2" else set())
+        assert data["model"] == model and data["temperature"] == 0
+        assert data["input_audio"]["format"] == extension
+        assert len(base64.b64decode(data["input_audio"]["data"])) <= cap
+        calls.append(payload)
+        return HTTPResponse(200, b'{"text":"Example", "model":"reported-model", "usage":{"cost":0.003}}\n')
+    tools = TransportTools(duration=62)
+    result = provide(request, store=store, policy=policy, runner=tools, http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert len(calls) == 2
+    directory = Path(request.bundle_dir)
+    data = summary(directory)
+    assert data["inference"]["actual_cost_usd"] == .006
+    assert data["projection"]["timing_origins"] == ["chunk-only"]
+    plan_record = next(r for r in records(directory) if r.kind == "transport-plan")
+    assert all(a["max_upload_bytes"] == cap and a["format"] == extension for a in plan_record.data["adaptations"])
+    assert all("-f" not in argv and "asetpts=PTS-STARTPTS" in argv[argv.index("-af") + 1]
+               for argv in tools.argv if "-af" in argv and "atrim=" in argv[argv.index("-af") + 1])
+    assert verify_bundle(directory) == ()

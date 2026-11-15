@@ -5,6 +5,10 @@ from ai_transcribe.domain import IdKind, OpaqueId, Sha256, ProviderFailure, json
 from ai_transcribe.request_payload import assemble, recipe, validate, reconstruct_request
 from ai_transcribe.evidence import verify_bundle
 from support.evidence import writer
+import json
+from dataclasses import replace
+from pathlib import Path
+from ai_transcribe.evidence import read_bytes
 
 
 def plan_path():
@@ -52,3 +56,55 @@ def test_literal_historical_request_reconstruction_is_byte_preserving(tmp_path):
         output.finish()
     assert verify_bundle(output.directory) == ()
     assert reconstruct_request(output.directory, ref.path) == b'{"input_audio":{"data":"AA=="}}'
+
+
+@pytest.mark.landing_cases("openai:gpt-transcribe-full")
+@pytest.mark.parametrize("mode", ["digest", "full"])
+@pytest.mark.parametrize("route", ["openai:gpt-transcribe", "openrouter:microsoft/mai-transcribe-2"])
+def test_caller_retention_is_recorded_without_embedding_job_store_audio(context, route, mode):
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.provider import provide
+    from ai_transcribe.request_payload import reconstruct_snapshot
+    from ai_transcribe.domain import Processing
+    from support.cloud import TransportTools
+    from support.provider_surface import records
+
+    request, policy, store = context
+    engine, model = route.split(":", 1)
+    request = replace(request, engine=engine, model=model, request_retention=mode)
+    bodies = []
+    def transport(value):
+        bodies.append(value.body)
+        return HTTPResponse(200, b'{"text":"Example"}')
+    result = provide(request, store=store, policy=policy, runner=TransportTools(duration=1),
+                     http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED
+    directory = Path(request.bundle_dir)
+    snapshot = store.job_status(result.job_id)
+    assert snapshot.submission.request["request_retention"] == mode
+    policy_record, = [r.data for r in records(directory) if r.kind == "request-retention"]
+    assert policy_record["mode"] == mode
+    assert policy_record["job_store_payload_storage"] == "artifact-reference"
+    retained, = [r.data for r in records(directory) if r.kind == "cloud-request"]
+    assert retained["request_retention"] == mode
+    request_artifact = retained["request"]["path"]
+    manifest = json.loads(read_bytes(directory / "manifest.json"))
+    artifacts = [a for a in manifest["files"] if a["role"].startswith("http-request-")]
+    assert len(artifacts) == 1
+    artifact, = artifacts
+    assert artifact["path"] == request_artifact
+    assert artifact["role"] == ("http-request-body" if mode == "full" else "http-request-recipe")
+    child, = [a for a in snapshot.attempts if a.route == route]
+    assert "payload_base64" not in child.request
+    assert "payload_recipe" not in child.request
+    assert bodies[0] not in json_bytes(child.request)
+    if mode == "full":
+        Path(request.source).unlink()
+        assert read_bytes(directory / request_artifact) == bodies[0]
+        assert reconstruct_request(directory, request_artifact) == bodies[0]
+        assert reconstruct_snapshot(directory, child.request) == bodies[0]
+    else:
+        saved = json.loads(read_bytes(directory / request_artifact))
+        assert saved["payload_sha256"] == str(Sha256.of(bodies[0]))
+        assert saved["payload_bytes"] == len(bodies[0])
+    assert verify_bundle(directory) == ()

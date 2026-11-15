@@ -124,15 +124,6 @@ def test_unsupported_required_feature_is_typed_before_acquisition(command, capsy
     assert not tools.argv and not calls["worker"] and not calls["http"]
 
 
-def test_required_feature_without_an_applying_route_exhausts_presets(policy):
-    response = resolve_plan(PlanRequest(ProviderQuery(60, features={"sound_events": "require"}), prefer="cloud"),
-                            policy)
-    resolved = RoutePlan.from_dict(response.data)
-    assert not resolved.routes and response.problems[0].code is ErrorCode.ROUTE_EXHAUSTED
-    scribe = next(e.route for e in resolved.skipped if e.route.id == "openrouter:elevenlabs/scribe-v2")
-    assert "feature-unsupported" in scribe.reasons and scribe.unsupported_features == ("sound_events",)
-
-
 @pytest.mark.parametrize("prefer", ["local", "cloud"])
 def test_word_confidence_selects_scribe_or_local_faster_whisper(policy, tmp_path, prefer):
     # Rejects a word-confidence request that refuses every route, or that plans a route without native confidence.

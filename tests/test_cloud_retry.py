@@ -13,6 +13,7 @@ from ai_transcribe.surface import ProvideRequest, submit
 from support.media_stages import FakeTools
 from support.provider_surface import records
 from support.cloud_retry import cloud, two_clouds
+from ai_transcribe.provider import run
 
 
 pytestmark = pytest.mark.usefixtures("mocked_wait")
@@ -309,3 +310,41 @@ def test_direct_openai_edge_status_remains_unverified_without_retry(context, moc
     provide(replace(request, engine="openai", model="gpt-transcribe"), store=store, policy=policy,
             runner=FakeTools(duration=1), http_transport=transport)
     assert len(calls) == 1 and not mocked_wait
+
+
+def test_retry_after_above_cap_advances_to_next_cloud_without_sleep(context, monkeypatch, mocked_wait):
+    request, policy, store = context
+    models = two_clouds(monkeypatch)
+    calls = []
+    def transport(payload):
+        model = json.loads(payload.body)["model"]
+        calls.append(model)
+        return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "600"}) if model == models[0] else HTTPResponse(
+            200, b'{"text":"Example", "usage":{"cost":0.001}}')
+    result = provide(replace(request, prefer="cloud", fallback=False), store=store, policy=policy,
+                     runner=FakeTools(duration=1), http_transport=transport)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert calls == list(models) and not mocked_wait
+    data = next(r.data for r in records(Path(request.bundle_dir))
+                if r.kind == "cloud-request" and r.data["requested_model"] == models[0])
+    assert data["wait_reason"] == "retry-after-exceeds-cap" and not data["retry_scheduled"]
+
+
+def test_older_stored_submission_uses_frozen_builtin_defaults(context, monkeypatch):
+    request, policy, store = context
+    retained = cloud(request).to_dict()
+    retained.pop("cloud_retry_frozen")
+    for key in ("retry_rate_limit_max_attempts", "rate_limit_chunk_fallback", "pacing_wait_seconds_per_chunk"):
+        retained["cloud_retry"].pop(key)
+    receipt = store.submit(retained)
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[cloud]\nrate_limit_chunk_fallback = false\nretry_rate_limit_max_attempts = 12\npacing_wait_seconds_per_chunk = 20')
+    result = run(receipt.job_id, store=store, policy=policy, runner=FakeTools(duration=1),
+                 http_transport=lambda _: HTTPResponse(200, b'{"text":"Example"}'))
+    assert result.status.processing is Processing.SUCCEEDED
+    data = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "inference")
+    assert data["retry_policy"]["rate_limit_chunk_fallback"] is True
+    assert data["retry_policy"]["retry_rate_limit_max_attempts"] == 8
+    assert data["retry_policy"]["pacing_wait_seconds_per_chunk"] == 10
+    assert store.job_status(receipt.job_id).submission.request == retained

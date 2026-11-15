@@ -15,6 +15,9 @@ from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import summary, fake_worker
 from support import catalog as synthetic
+from ai_transcribe.domain import ProviderFailure
+from ai_transcribe.local.runtime import install_runtime
+from support.provider_surface import load_failure_worker
 
 
 def test_nonempty_bundle_refuses_before_acquisition_or_cloud(context):
@@ -263,3 +266,41 @@ def test_provide_and_job_result_under_symlinked_ancestor(context, tmp_path):
     assert verify_bundle(directory) == ()
     assert summary(directory)["source"]["title"] == "Example"
     assert main(["evidence", "verify", str(directory)]) == 0
+
+
+def test_explicit_model_does_not_expand_to_cloud_and_request_conflict_is_invalid(context, tmp_path):
+    request, policy, store = context
+    result = provide(replace(request, engine="faster-whisper", model="large-v3"), store=store,
+                     policy=policy, runner=FakeTools(duration=60))
+    assert result.status.processing is Processing.UNAVAILABLE and not result.data["fallbacks"]
+    submit(request, operation_key="conflict", store=store)
+    with pytest.raises(ProviderFailure) as error:
+        submit(replace(request, max_cost_usd=.3), operation_key="conflict", store=store)
+    assert error.value.problem.code is ErrorCode.OPERATION_KEY_CONFLICT
+
+
+@pytest.mark.landing_cases("cpu")
+@pytest.mark.parametrize("target", ["cuda", "cpu"])
+def test_resource_recoveries_are_executable_new_submissions(context, tmp_path, target):
+    from support.provider_list import fake_installer
+    request, policy, store = context
+    model = install_assets(policy, tmp_path, profile="cuda")
+    install_runtime("cpu", paths=policy.paths, installer=fake_installer)
+    request = replace(request, engine="faster-whisper", model="large-v3", profile="cuda")
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60),
+                     worker=load_failure_worker("CUDA failed with error out of memory"))
+    problem = result.problems[0]
+    recovery = next(r for r in problem.recovery if r.operation == "submit" and r.arguments["request_changes"].get("profile") == target)
+    assert recovery.arguments["bundle_dir"] == "fresh" and recovery.arguments["operation_key"] == "mint"
+    changed = replace(request, **recovery.arguments["request_changes"], bundle_dir=str(tmp_path / "retry-bundle"))
+    calls = []
+    def worker(*args, **options):
+        calls.append(options)
+        return fake_worker(*args, **options)
+    recovered = provide(changed, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker)
+    assert recovered.status.processing is Processing.SUCCEEDED, recovered.to_dict()
+    assert recovered.job_id != result.job_id
+    assert calls[0]["profile"] == target
+    assert calls[0]["compute_type"] == ("int8_float16" if target == "cuda" else "int8")
+    assert calls[0]["model_digest"] == model["manifest_digest"]
+    assert verify_bundle(Path(changed.bundle_dir)) == ()

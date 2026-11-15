@@ -15,7 +15,6 @@ from support.cohere_route import install, engine_worker
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.settings import settings_path
 from support.region_pass import FakeAdapter, register, projections
-from ai_transcribe.surface import submit, run
 
 
 def test_pass_precedes_dispatch_binds_inputs_and_is_reused_across_routes(context, tmp_path):
@@ -325,23 +324,6 @@ def test_changed_binary_is_refused_and_requires_reregistration(context, tmp_path
     assert result.status.processing is Processing.UNAVAILABLE and adapter.calls == []
     problem = next(p for p in result.problems if p.code is ErrorCode.EXECUTABLE_CHANGED)
     assert "Re-register" in problem.recovery[0].arguments["recovery"]
-
-
-def test_pending_job_uses_frozen_region_policy_without_reading_changed_settings(context, tmp_path):
-    request, policy, store = context
-    install_assets(policy, tmp_path, profile="cpu")
-    register(policy, tmp_path)
-    settings = settings_path()
-    settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text('[regions.faster-whisper]\nmode = "observe"')
-    submitted = submit(replace(request, region_mode=None), store=store)
-    settings.write_text('[regions]\nmode = "invalid"')
-    result = run(submitted.job_id, store=store, policy=policy, runner=FakeTools(duration=100),
-                 worker=fake_worker, region_adapter=FakeAdapter([low(100)]))
-    assert result.status.processing is Processing.SUCCEEDED
-    frozen = store.job_status(result.job_id).submission.request["region_policy_sources"]
-    assert frozen["faster-whisper"]["mode"] == {"value": "observe", "source": "settings"}
-    assert not any(r.get("state") == "not-selected" for _, rows in projections(Path(request.bundle_dir)) for r in rows)
 
 
 def test_off_never_dispatches_or_requests_region_pass(context, tmp_path):

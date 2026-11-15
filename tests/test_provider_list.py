@@ -4,6 +4,9 @@ import pytest
 from ai_transcribe.provider import ProviderQuery
 from support import catalog as synthetic
 from support.provider_list import rows
+from ai_transcribe.domain import ErrorCode
+from ai_transcribe.provider import ProviderBounds, provider_list
+from support.provider_list import install_assets
 
 
 def test_missing_assets_report_separate_reasons_and_zero_cost(policy):
@@ -74,3 +77,18 @@ def test_catalog_date_cannot_refresh_a_stale_individual_price(policy, monkeypatc
     assert mai['price_evidence']['freshness'] == 'stale'
     assert mai['price_evidence']['sources'] == list(synthetic.OPENROUTER_MAI_2.price_sources)
     assert 'cost-unverifiable' in mai['reasons']
+
+
+def test_asset_changes_advance_scope_without_changing_catalog(policy, tmp_path):
+    first = provider_list(ProviderQuery(600), policy, bounds=ProviderBounds(2))
+    install_assets(policy, tmp_path)
+    second = provider_list(ProviderQuery(600), policy, bounds=ProviderBounds(2, first.data["next_cursor"]))
+    assert second.problems[0].code is ErrorCode.SCOPE_ADVANCED
+    assert rows(policy)["local:faster-whisper:cuda:large-v3"]["price_evidence"]["catalog_sha256"] == first.data["catalog_sha256"]
+
+
+@pytest.mark.landing_cases("-1", "nan")
+@pytest.mark.parametrize("duration", [-1, float("inf"), float("nan")])
+def test_invalid_duration_is_refused(duration):
+    with pytest.raises(ValueError):
+        ProviderQuery(duration)

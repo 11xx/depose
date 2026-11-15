@@ -10,33 +10,12 @@ from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import ProviderPolicy
-from support.local_benchmark import manifest, no_gpu_sampler
+from support.local_benchmark import no_gpu_sampler
 from support.media_stages import FakeTools
 
 import cloud_benchmark as cloud
 import local_benchmark as bench
-from local_corpus import load_corpus
-
-
-def config(route="openai:gpt-transcribe", *, repeats=1, passes=()):
-    return {"profile": "cpu", "repeats": repeats,
-            "arms": [{"id": "cloud", "route": route, "passes": list(passes)}]}
-
-
-def corpus(tmp_path, *, duration=61.25):
-    path, clip = manifest(tmp_path)
-    clip["duration"] = duration
-    clip["reference_segments"] = [{"start": 0, "end": duration, "text": "Example"}]
-    manifest(tmp_path, [clip])
-    return load_corpus(path, repository=tmp_path / "repository")
-
-
-def run(tmp_path, settings=None, transport=None, **options):
-    recordings = options.pop("corpus", None) or corpus(tmp_path)
-    return bench.run_matrix(recordings, settings or config(), tmp_path / "results", budget_usd=.1,
-        runner=FakeTools(duration=61.25), sampler_factory=no_gpu_sampler,
-        http_transport=transport or (lambda r: HTTPResponse(200, b'{"text":"Example","usage":{"cost":0.001}}')),
-        **options)
+from support.cloud_benchmark import GenerationTransport, config, corpus, run, spend_rows
 
 
 @pytest.mark.parametrize("route", ["openai:gpt-transcribe", "openrouter:microsoft/mai-transcribe-2"])
@@ -197,27 +176,6 @@ def test_reported_overrun_stops_remaining_arms_and_is_persisted(tmp_path):
     assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".1")
 
 
-class GenerationTransport:
-    """Scribe responses whose generation lookups confirm a different charge than the POST usage."""
-
-    def __init__(self, posted=b'{"cost":0.001}', confirmed=.2, *, generation_ids=None):
-        self.posted, self.confirmed, self.generation_ids = posted, confirmed, generation_ids
-        self.calls, self.lookups = [], []
-
-    def __call__(self, request):
-        self.calls.append(request)
-        identifier = (self.generation_ids or {}).get(len(self.calls), f"gen-example-{len(self.calls)}")
-        body = {"text": "Example", "usage": json.loads(self.posted)} if self.posted else {"text": "Example"}
-        return HTTPResponse(200, json.dumps(body).encode(), headers={"x-generation-id": identifier})
-
-    def generation(self, identifier, *, timeout):
-        self.lookups.append(identifier)
-        if self.confirmed is None:
-            return HTTPResponse(404, b'{"error":{}}')
-        return HTTPResponse(200, json.dumps({"data": {"id": identifier, "api_type": "stt", "model": "example-model",
-            "provider_name": "example", "total_cost": self.confirmed}}).encode())
-
-
 def test_confirmed_generation_overrun_stops_the_next_repetition_before_its_post(tmp_path):
     """Benchmark spend charges confirmed generation costs, not the lower POST usage, before the next POST."""
     transport = GenerationTransport()
@@ -228,10 +186,6 @@ def test_confirmed_generation_overrun_stops_the_next_repetition_before_its_post(
     observed, = reports[0]["cloud"]["requests"]
     assert observed["provider_reported_cost_usd"] == .2 and observed["cost_source"] == "generation-total-cost"
     assert reports[0]["cloud"]["provider_reported_cost_usd"] == reports[0]["cloud"]["conservative_cost_usd"] == .2
-
-
-def spend_rows(tmp_path):
-    return [json.loads(line) for line in read_bytes(tmp_path / "spend.jsonl").decode("utf-8").splitlines()]
 
 
 @pytest.mark.parametrize("posted,confirmed", [(b'{"cost":0.05}', .001), (None, .002), (b'{"cost":0}', 0)])
@@ -245,17 +199,6 @@ def test_confirmed_generation_cost_replaces_the_posted_charge(tmp_path, posted, 
     observed, = report["cloud"]["requests"]
     assert observed["provider_reported_cost_usd"] == confirmed and observed["cost_confirmation"] == "confirmed"
     assert report["cloud"]["provider_reported_cost_usd"] == report["cloud"]["conservative_cost_usd"] == confirmed
-
-
-def test_unconfirmed_lookup_keeps_the_conservative_estimate(tmp_path, monkeypatch):
-    monkeypatch.setattr("ai_transcribe.cloud_generation.time.sleep", lambda _: None)
-    report, = run(tmp_path, config("openrouter:elevenlabs/scribe-v2"), GenerationTransport(b'{"cost":0}', None))
-    assert [r["state"] for r in spend_rows(tmp_path)] == ["dispatching", "completed"]
-    observed, = report["cloud"]["requests"]
-    assert observed["provider_reported_cost_usd"] is None and observed["cost_source"] == "estimate"
-    assert observed["cost_confirmation"] == "unconfirmed" and report["cloud"]["provider_reported_cost_usd"] is None
-    assert report["cloud"]["conservative_cost_usd"] == observed["estimate_usd"]
-    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(str(observed["estimate_usd"]))
 
 
 def test_reused_generation_id_is_charged_once_across_repetitions(tmp_path):
@@ -477,29 +420,6 @@ def test_each_retry_obeys_shared_spend_guard(tmp_path, monkeypatch, overrun):
     assert report["status"] == ("failed" if overrun else "complete")
     assert [r["status"] for r in report["cloud"]["http_status_history"]] == ([503] if overrun else [503, 200])
     assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".1" if overrun else ".003")
-
-
-def test_transport_upload_subdivision_stays_inside_reserved_cost(tmp_path, monkeypatch):
-    from ai_transcribe import catalog
-    from support.cloud import TransportTools
-
-    candidates = catalog.cloud_candidates()
-    model = "example/wave-only"
-    monkeypatch.setattr(catalog, "cloud_candidates", lambda: [replace(c,
-        media_policy=replace(c.media_policy, max_chunk_bytes=70000)) if c.model == model else c for c in candidates])
-    recordings = corpus(tmp_path, duration=4)
-    calls = []
-
-    def transport(request):
-        calls.append(request)
-        return HTTPResponse(200, b'{"text":"Example","cost":0.00025}')
-
-    report, = bench.run_matrix(recordings, config(f"openrouter:{model}"), tmp_path / "results", budget_usd=.0005,
-        runner=TransportTools(duration=4), sampler_factory=no_gpu_sampler, http_transport=transport)
-    assert len(calls) == 2 and report["qualification_eligible"]
-    assert report["cloud"]["dispatched_audio_seconds"] == 4
-    assert cloud.ledger_total(tmp_path / "spend.jsonl") == Decimal(".0005")
-    assert verify_bundle(tmp_path / "results/synthetic/media") == ()
 
 
 def test_unencodable_cloud_arm_retains_failure_without_dispatch(tmp_path, monkeypatch):
