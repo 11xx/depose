@@ -854,3 +854,30 @@ def test_a_failed_search_does_not_skip_the_default_store(stores):
     assert found.source.kind == "secret-service" and found.value == SENTINEL and "secret-tool lookup" in stores.called()
     (stores.data / ("ss-" + ITEM.format(backend="openai"))).unlink()
     assert keys.resolve("openai").source.kind == "environment"
+
+
+# --- no terminal ----------------------------------------------------------------------------
+
+def test_a_store_child_cannot_open_the_terminal_its_parent_controls():
+    # Claim: a store command runs in its own session. Rejects a child that inherits a controlling terminal,
+    # on which a passphrase prompt could appear and wait.
+    import fcntl
+    import pty
+    import sys
+    import termios
+    master, slave = pty.openpty()
+    probe = "if (: < /dev/tty) 2>/dev/null; then echo has-terminal; else echo no-terminal; fi"
+    code = ("import subprocess\nfrom ai_transcribe import keys\n"
+            f"print(subprocess.run(['/bin/sh', '-c', {probe!r}], capture_output=True, text=True).stdout.strip())\n"
+            f"print(keys._ask(['/bin/sh', '-c', {probe!r}], 5)[1].strip())\n")
+
+    def take_terminal():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    try:
+        result = subprocess.run([sys.executable, "-c", code], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                preexec_fn=take_terminal, text=True, timeout=30)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert result.stdout.split() == ["has-terminal", "no-terminal"], result.stderr
