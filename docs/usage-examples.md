@@ -98,62 +98,56 @@ the guard controls further dispatch rather than promising a final invoice.
 ## Keys
 
 Each cloud backend, `openai`, `openrouter` and `elevenlabs`, takes one API key.
-One resolver serves planning and dispatch. It takes a backend's key from the
-first source configured for it:
+A key lives in a store. One resolver serves planning and dispatch, and takes a
+backend's key from the first of:
 
-1. the store that the `keys` table of `settings.toml` names for the backend;
+1. the store recorded for the backend in the key registry;
 2. the Secret Service item with attributes `service ai-transcribe provider BACKEND`;
 3. the environment variable `AI_TRANSCRIBE_OPENAI_API_KEY`,
    `AI_TRANSCRIBE_OPENROUTER_API_KEY` or `AI_TRANSCRIBE_ELEVENLABS_API_KEY`,
    meant for one-off use.
 
-A configured source is final: when the store it names refuses or stays silent,
-the request is refused, and no later source is tried. Variables other tools
-read, such as `OPENAI_API_KEY`, are not consulted.
+A recorded store is final: when it refuses or stays silent, the request is
+refused, and no later source is tried. Variables other tools read, such as
+`OPENAI_API_KEY`, are not consulted.
 
-### The `keys` table
+### Stores
+
+| Store | Read | Written by `keys set` |
+|---|---|---|
+| `pass:ENTRY` | first line of `pass show ENTRY` | `pass insert`, the key on standard input |
+| `secret-service` | the item `service ai-transcribe provider BACKEND`, through `secret-tool` | the same item |
+| `file` | `$XDG_DATA_HOME/ai-transcribe/keys/BACKEND`, mode 0600 | the same file |
+| `command ARGV...` | first line the command prints | never; the store is read-only |
+
+The `file` store keeps the key unencrypted on this disk, for a machine with no
+keyring. It is used only when named, and `keys` marks it as unencrypted
+wherever it lists it. A key file readable by other users is refused.
+
+### The registry
+
+`settings.toml` holds nothing about keys; a `keys` table there is refused. The
+record of which store holds each key is ai-transcribe's own data, in
+`$XDG_DATA_HOME/ai-transcribe/keys.toml` (`XDG_DATA_HOME` defaults to
+`~/.local/share`), mode 0600, in a directory created with mode 0700. Only the
+`keys` command writes it:
 
 ```toml
-[keys]
-timeout_seconds = 5          # above 0, at most 60
+timeout_seconds = 5.0
 
-[keys.openai]
-command = ["pass", "show", "example/openai-key"]
-set_command = ["pass", "insert", "--echo", "--force", "example/openai-key"]
+[stores.openai]
+store = "pass:example/openai-key"
 
-[keys.elevenlabs]
-secret_service = { service = "example-service", account = "example-account" }
+[stores.openrouter]
+store = "secret-service"
+
+[stores.elevenlabs]
+store = "command"
+command = ["example-key-helper", "--print"]
 ```
 
-A backend names exactly one of:
-
-- `command`, an argument list run without a shell. The first line of its
-  standard output is the key. `set_command`, optional, receives a new key as
-  one line on standard input and is what `keys set` runs.
-- `secret_service`, the attributes of a Secret Service item, read and written
-  with `secret-tool`.
-
-The settings file never holds a key. A value that looks like one, or any
-other entry in the table, is refused with a message that names the entry and
-omits the value.
-
-### Stores never prompt
-
-A lookup command and `secret-tool` run with no terminal, standard input closed
-and the display variables removed, under `timeout_seconds`. At the deadline
-the command and its children are killed. A store that does not answer, exits
-with a failure or prints nothing yields `credential-unavailable`, naming the
-backend and the source; a silent store is reported as possibly locked. Unlock
-the store and repeat the command.
-
-### Planning
-
-A plan asks only whether a source is configured. A source named in settings
-counts as configured. The default Secret Service item is found by a search
-that reads no secret and unlocks nothing; when that search is impossible, a
-plan assumes the item may exist. The environment variable counts when set.
-A plan runs no lookup command and reads no key, and it never reports
-`credential-absent` for a key that dispatch would find.
+The registry never contains a key and is safe to print. A store name or
+command argument that looks like a key is refused, without being repeated.
 
 ### The `keys` command
 
@@ -162,30 +156,63 @@ ai-transcribe keys
 ai-transcribe keys --json
 ai-transcribe keys --check
 ai-transcribe keys set openrouter
-printf '%s\n' "$EXAMPLE_KEY" | ai-transcribe keys set openrouter
+ai-transcribe keys set openai --store pass:example/openai-key
+printf '%s\n' "$EXAMPLE_KEY" | ai-transcribe keys set elevenlabs --store file
+ai-transcribe keys use openai pass:example/openai-key
+ai-transcribe keys use elevenlabs command example-key-helper --print
+ai-transcribe keys forget openai
+ai-transcribe keys timeout 3
 ```
 
-`keys` resolves every backend and prints its source and whether a key
-resolved. `--json` prints one `ai-transcribe-keys/1` document with the same
-rows. `--check` also sends each resolved key to its provider's free account
-endpoint and reports whether the provider accepts it, with the remaining credit
-where the provider reports one. No form prints a key or part of one.
+`keys` resolves every backend and prints its store and whether a key resolved.
+`--json` prints one `ai-transcribe-keys/1` document with the same rows.
+`--check` also sends each resolved key to its provider's free account endpoint
+and reports whether the provider accepts it, with the remaining credit where
+the provider reports one. No form prints a key or part of one.
 
-`keys set BACKEND` reads a key from a hidden prompt, or from standard input
-when that is not a terminal, and writes it to the backend's store:
-`set_command` for a command source, the named Secret Service item, or the
-default item when settings name nothing. It then resolves the backend and
-confirms that the stored key is the one read. A key is never accepted as an
-argument.
+`keys set BACKEND [--store STORE]` reads a key from a hidden prompt, or from
+standard input when that is not a terminal, writes it to the store, confirms
+the store gives the same key back, and records the store. Without `--store` it
+writes to the store already recorded; with none recorded it uses the Secret
+Service when one answers, and otherwise refuses and lists the stores to choose
+from. A key is never accepted as an argument.
+
+`keys use BACKEND STORE` records the store of a key that already exists. It
+starts no process and reads no key.
+
+`keys forget BACKEND` removes the record. For the `file` store it also deletes
+the key file; it deletes nothing from `pass`, the Secret Service or a
+command's store.
+
+`keys timeout SECONDS` sets how long a store may take to answer, above 0 and
+at most 60; the default is 5.
+
+### Stores never prompt
+
+`pass`, `secret-tool` and a store command run with no terminal and with
+the display variables removed, under the timeout. At the deadline
+the command and its children are killed. A store that does not answer, exits
+with a failure or prints nothing yields `credential-unavailable`, naming the
+backend and the store; a silent store is reported as possibly locked. Unlock
+the store and repeat the command.
+
+### Planning
+
+A plan asks only whether a source is configured. A recorded store counts as
+configured. The default Secret Service item is found by a search that reads no
+secret and unlocks nothing; when that search is impossible, a plan assumes the
+item may exist. The environment variable counts when set. A plan runs no
+lookup and reads no key, and it never reports `credential-absent` for a key
+that dispatch would find.
 
 ### Where a key can be seen
 
-A key exists in the store, in the memory of the running process and in the
-authorization header of a provider request. It is absent from bundles, request
-recipes and retained request bodies, the job store, exports, and standard
-output and error. ai-transcribe removes the one-off variable from its own
-environment at startup, so ffmpeg, ffprobe, yt-dlp, local workers and every
-other child process start without it.
+A key exists in its store, in the memory of the running process and in the
+authorization header of a provider request. It is absent from the registry,
+settings, bundles, request recipes and retained request bodies, the job store,
+exports, and standard output and error. ai-transcribe removes the one-off
+variable from its own environment at startup, so ffmpeg, ffprobe, yt-dlp, local
+workers and every other child process start without it.
 
 ## Hints, timing and segmentation
 

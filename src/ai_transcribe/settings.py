@@ -55,12 +55,10 @@ def read_settings(path: Path | None = None) -> dict:
     result = {}
     for section, fields in value.items():
         if section == "keys":
-            from .keys import parse_table
-            try:
-                parse_table(fields)
-            except ValueError as exc:
-                raise ValueError(f"{path}: {exc}") from None
-            continue
+            # Stated without the table's contents, which may be a key.
+            raise ValueError(f"{path}: keys: settings hold nothing about keys; remove the table and run "
+                             "`ai-transcribe keys set BACKEND`, or `ai-transcribe keys use BACKEND STORE` "
+                             "for a key a store already holds")
         if section == "custody":
             from .custody import validate_settings
             try:

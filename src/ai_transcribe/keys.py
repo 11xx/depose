@@ -1,9 +1,11 @@
-"""One key resolver: where a backend's key comes from, whether one is configured, and the key.
+"""One key resolver: where a backend's key is kept, whether one is configured, and the key.
 
-Sources, first configured wins:
+A key lives in a store. The registry, a file this module owns under the data home, records
+which store holds each backend's key and never holds a key itself. Sources, first configured
+wins:
 
-1. what the `keys` table of settings.toml names for the backend, a lookup command or a
-   Secret Service entry;
+1. the store the registry records for the backend: `pass:ENTRY`, `secret-service`, `file`
+   or `command`;
 2. the Secret Service item `service ai-transcribe provider BACKEND`;
 3. the environment variable `AI_TRANSCRIBE_<BACKEND>_API_KEY`, for one-off use.
 
@@ -27,14 +29,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .domain import ErrorCode, Problem, ProviderFailure
-from .settings import settings_path
 
 SERVICE = "ai-transcribe"
 TIMEOUT_SECONDS = 5.0
 TIMEOUT_MAX_SECONDS = 60.0
 SCHEMA = "ai-transcribe-keys/1"
+STORES = "pass:ENTRY, secret-service, file, command ARGV..."
+UNENCRYPTED = "unencrypted on this disk"
 # A store child gets no terminal and no display to raise a passphrase prompt on.
 PROMPT_VARIABLES = ("GPG_TTY", "DISPLAY", "WAYLAND_DISPLAY", "SSH_ASKPASS", "SUDO_ASKPASS")
+# Store tools are found through `_tool`, never through the child's own PATH search.
+STORE_TOOLS = ("pass", "secret-tool")
 
 
 @dataclass(frozen=True)
@@ -47,21 +52,37 @@ class Backend:
         return f"AI_TRANSCRIBE_{self.name.upper()}_API_KEY"
 
     @property
-    def attributes(self) -> tuple[tuple[str, str], ...]:
-        return (("service", SERVICE), ("provider", self.name))
+    def attributes(self) -> tuple[str, ...]:
+        return ("service", SERVICE, "provider", self.name)
+
+
+@dataclass(frozen=True)
+class Store:
+    """A place a key is kept, as the registry records it and the command line names it."""
+    kind: str  # pass, secret-service, file or command
+    entry: str | None = None
+    command: tuple[str, ...] = ()
+
+    @property
+    def spec(self) -> str:
+        return f"pass:{self.entry}" if self.kind == "pass" else self.kind
 
 
 @dataclass(frozen=True)
 class Source:
     """Where a key comes from; printable, and never holds the key."""
-    kind: str  # command, secret-service or environment
+    kind: str  # pass, secret-service, file, command or environment
     detail: str
-    origin: str  # settings, default or environment
-    argv: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    origin: str  # registry, default or environment
     certain: bool = field(default=True, compare=False)
 
     def to_dict(self) -> dict:
-        return {"kind": self.kind, "detail": self.detail, "origin": self.origin}
+        return {"kind": self.kind, "detail": self.detail, "origin": self.origin, "encrypted": self.kind != "file"}
+
+    def __str__(self) -> str:
+        text = {"pass": f"pass:{self.detail}", "command": f"command: {self.detail}",
+                "environment": f"environment: {self.detail}", "file": f"file ({UNENCRYPTED})"}.get(self.kind, self.kind)
+        return f"{text} (default)" if self.origin == "default" else text
 
 
 @dataclass(frozen=True)
@@ -71,17 +92,9 @@ class Key:
 
 
 @dataclass(frozen=True)
-class Named:
-    """What settings name for one backend: a lookup command or a Secret Service entry."""
-    command: tuple[str, ...] | None = None
-    set_command: tuple[str, ...] | None = None
-    secret_service: tuple[tuple[str, str], ...] | None = None
-
-
-@dataclass(frozen=True)
-class Table:
+class Registry:
     timeout_seconds: float = TIMEOUT_SECONDS
-    named: dict = field(default_factory=dict)
+    stores: dict = field(default_factory=dict)
 
 
 class KeyUnavailable(ProviderFailure):
@@ -95,11 +108,11 @@ class KeyUnavailable(ProviderFailure):
         super().__init__(Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, message, arguments=arguments))
 
 
-# --- settings: the `keys` table -------------------------------------------------------------
+# --- the registry ---------------------------------------------------------------------------
 
 _KEY_PREFIX = re.compile(r"sk[-_][A-Za-z0-9_-]{16,}|xi-[A-Za-z0-9_-]{16,}")
 _KEY_TOKEN = re.compile(r"[A-Za-z0-9_+=-]{32,}")
-NO_KEY_HERE = "a settings file never holds a key; name a command or a Secret Service entry, then run `ai-transcribe keys set`"
+NOT_A_KEY = "this names where a key is kept and is never the key; give the key to `ai-transcribe keys set`"
 
 
 def looks_like_key(text: str) -> bool:
@@ -108,76 +121,114 @@ def looks_like_key(text: str) -> bool:
     return bool(_KEY_TOKEN.fullmatch(text)) and any(c.isdigit() for c in text) and any(c.isalpha() for c in text)
 
 
-def _name(text) -> str:
-    """A table key fit to print: a pasted key can sit on either side of an equals sign."""
-    return text if isinstance(text, str) and not looks_like_key(text) and len(text) <= 40 else "(withheld)"
+def data_directory() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "ai-transcribe"
 
 
-def _argv(where: str, value) -> tuple[str, ...]:
-    if isinstance(value, str):
-        raise ValueError(f"{where}: expected a list of arguments, not one string")
-    if not isinstance(value, list) or not value or any(not isinstance(item, str) or not item for item in value):
-        raise ValueError(f"{where}: expected a non-empty list of non-empty strings")
-    if any(looks_like_key(item) for item in value):
-        raise ValueError(f"{where}: an argument looks like a key; {NO_KEY_HERE}")
-    return tuple(value)
+def registry_path() -> Path:
+    return data_directory() / "keys.toml"
 
 
-def parse_table(value) -> Table:
-    """Validate the `keys` table. No message repeats a value that could be a key."""
-    if not isinstance(value, dict):
-        raise ValueError(f"keys: expected a table; {NO_KEY_HERE}")
-    timeout, named = TIMEOUT_SECONDS, {}
-    for name, fields in value.items():
-        where = f"keys.{_name(name)}"
-        if name == "timeout_seconds":
-            if type(fields) not in (int, float) or not math.isfinite(fields) or not 0 < fields <= TIMEOUT_MAX_SECONDS:
-                raise ValueError(f"{where}: expected seconds above 0 and at most {TIMEOUT_MAX_SECONDS:g}")
-            timeout = float(fields)
-            continue
-        if name not in BACKENDS:
-            raise ValueError(f"{where}: unknown backend; expected one of {', '.join(BACKENDS)}")
-        if not isinstance(fields, dict):
-            raise ValueError(f"{where}: {NO_KEY_HERE}")
-        for key, item in fields.items():
-            if key not in ("command", "set_command", "secret_service"):
-                raise ValueError(f"{where}.{_name(key)}: unknown key; {NO_KEY_HERE}")
-        command = _argv(f"{where}.command", fields["command"]) if "command" in fields else None
-        set_command = _argv(f"{where}.set_command", fields["set_command"]) if "set_command" in fields else None
-        entry = None
-        if "secret_service" in fields:
-            attributes = fields["secret_service"]
-            if (not isinstance(attributes, dict) or not attributes
-                    or any(not isinstance(item, str) or not item for item in attributes.values())):
-                raise ValueError(f"{where}.secret_service: expected a table of attribute names to non-empty strings")
-            if any(looks_like_key(text) for pair in attributes.items() for text in pair):
-                raise ValueError(f"{where}.secret_service: an attribute looks like a key; {NO_KEY_HERE}")
-            entry = tuple(sorted(attributes.items()))
-        if (command is None) == (entry is None):
-            raise ValueError(f"{where}: name exactly one of command and secret_service")
-        if set_command is not None and command is None:
-            raise ValueError(f"{where}.set_command: only a command source takes one; a Secret Service entry is written directly")
-        named[name] = Named(command, set_command, entry)
-    return Table(timeout, named)
+def key_file(backend: str) -> Path:
+    return data_directory() / "keys" / _backend(backend).name
 
 
-def read_table(path: Path | None = None) -> Table:
-    path = path or settings_path()
+def parse_store(spec, command=()) -> Store:
+    """A store from its name. No message repeats the name: a key pasted in its place must not be echoed."""
+    if not isinstance(spec, str):
+        raise ValueError(f"expected a store: {STORES}")
+    if spec != "command" and command:
+        raise ValueError("only the command store takes further arguments")
+    if spec in ("secret-service", "file"):
+        return Store(spec)
+    if spec == "command":
+        if (not isinstance(command, (list, tuple)) or not command
+                or any(not isinstance(item, str) or not item for item in command)):
+            raise ValueError("the command store takes the command that prints the key, as separate arguments")
+        if any(looks_like_key(item) for item in command):
+            raise ValueError(f"a command argument looks like a key; {NOT_A_KEY}")
+        return Store("command", command=tuple(command))
+    if spec.startswith("pass:"):
+        entry = spec[len("pass:"):]
+        if looks_like_key(entry) or looks_like_key(entry.rsplit("/", 1)[-1]):
+            raise ValueError(f"the pass entry looks like a key; {NOT_A_KEY}")
+        if not entry or entry.startswith("-") or any(c.isspace() or not c.isprintable() for c in entry):
+            raise ValueError("pass:ENTRY takes the entry's name in the password store")
+        return Store("pass", entry=entry)
+    raise ValueError(f"unknown store; expected one of {STORES}")
+
+
+def _timeout(value) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= TIMEOUT_MAX_SECONDS:
+        raise ValueError(f"timeout_seconds: expected seconds above 0 and at most {TIMEOUT_MAX_SECONDS:g}")
+    return float(value)
+
+
+def parse_registry(value) -> Registry:
+    if not isinstance(value, dict) or set(value) - {"timeout_seconds", "stores"}:
+        raise ValueError("unknown entry")
+    stores = value.get("stores", {})
+    if not isinstance(stores, dict) or set(stores) - BACKENDS.keys():
+        raise ValueError("stores: unknown backend")
+    recorded = {}
+    for backend, fields in stores.items():
+        if not isinstance(fields, dict) or set(fields) - {"store", "command"} or "store" not in fields:
+            raise ValueError(f"stores.{backend}: expected a store and, for a command store, its command")
+        try:
+            recorded[backend] = parse_store(fields["store"], fields.get("command", ()))
+        except ValueError as exc:
+            raise ValueError(f"stores.{backend}: {exc}") from None
+    return Registry(_timeout(value.get("timeout_seconds", TIMEOUT_SECONDS)), recorded)
+
+
+def read_registry(path: Path | None = None) -> Registry:
+    path = path or registry_path()
     try:
         with path.open("rb") as stream:
-            value = tomllib.load(stream)
+            return parse_registry(tomllib.load(stream))
     except FileNotFoundError:
-        return Table()
-    except tomllib.TOMLDecodeError as exc:
-        # The decoder's message is withheld: it describes text that may be a key.
-        place = re.search(r"at line \d+, column \d+", str(exc))
-        raise ValueError(f"{path}: settings: invalid TOML{' ' + place.group() if place else ''}") from None
+        return Registry()
+    except tomllib.TOMLDecodeError:
+        raise ValueError(f"{path}: not a key registry; `ai-transcribe keys` writes this file") from None
     except OSError as exc:
-        raise ValueError(f"{path}: settings: {exc.strerror or type(exc).__name__}") from None
-    try:
-        return parse_table(value.get("keys", {}))
+        raise ValueError(f"{path}: {exc.strerror or type(exc).__name__}") from None
     except ValueError as exc:
-        raise ValueError(f"{path}: {exc}") from None
+        raise ValueError(f"{path}: {exc}; `ai-transcribe keys` writes this file") from None
+
+
+def _write_private(path: Path, content: bytes) -> None:
+    """Replace the file atomically; it is readable by its owner only from the moment it exists."""
+    home = data_directory()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.parent != home:
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.parent.chmod(0o700)
+    scratch = path.with_name(f".{path.name}.{os.getpid()}")
+    descriptor = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(scratch, path)
+    except BaseException:
+        scratch.unlink(missing_ok=True)
+        raise
+
+
+def write_registry(registry: Registry, path: Path | None = None) -> None:
+    lines = ["# Written by `ai-transcribe keys`. Records where each key is kept; it never holds a key.",
+             f"timeout_seconds = {registry.timeout_seconds!r}"]
+    for backend in BACKENDS:
+        kept = registry.stores.get(backend)
+        if kept is not None:
+            lines += ["", f"[stores.{backend}]", f"store = {json.dumps(kept.spec)}"]
+            if kept.kind == "command":
+                lines.append("command = [" + ", ".join(json.dumps(item) for item in kept.command) + "]")
+    content = "\n".join(lines) + "\n"
+    parse_registry(tomllib.loads(content))
+    _write_private(path or registry_path(), content.encode())
 
 
 # --- the one-off environment variable -------------------------------------------------------
@@ -215,8 +266,14 @@ def _tool(name: str) -> str | None:
 def _ask(argv, timeout: float, *, send: str | None = None) -> tuple[int, str]:
     """Run a store command with no terminal, no prompt and a deadline; its whole process group dies at the deadline."""
     adopt_environment()
+    argv = list(argv)
+    if argv[0] in STORE_TOOLS:
+        found = _tool(argv[0])
+        if found is None:
+            raise FileNotFoundError(argv[0])
+        argv[0] = found
     environment = {name: value for name, value in os.environ.items() if name not in PROMPT_VARIABLES}
-    process = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL if send is None else subprocess.PIPE,
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL if send is None else subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
                                env=environment)
     try:
@@ -239,145 +296,136 @@ def _first_line(output: str) -> str:
     return output.strip().split("\n", 1)[0].strip()
 
 
-def _detail(attributes) -> str:
-    return " ".join(f"{name}={value}" for name, value in attributes)
+def _search(backend: Backend, timeout: float) -> str:
+    """Whether the default Secret Service item exists: present, absent, unreachable or unknown.
 
-
-def _lookup_argv(attributes) -> tuple[str, ...]:
-    return ("secret-tool", "lookup", *(text for pair in attributes for text in pair))
-
-
-def _default_item(backend: Backend, timeout: float) -> str:
-    """present, absent or unknown, from a search that reads no secret and unlocks nothing."""
+    The search reads no secret and unlocks nothing.
+    """
     if _tool("secret-tool") is None:
-        return "absent"
+        return "unreachable"
     gdbus = _tool("gdbus")
     if gdbus is None:
         return "unknown"
-    wanted = "{" + ", ".join(f"'{name}': '{value}'" for name, value in backend.attributes) + "}"
+    names = backend.attributes
+    wanted = "{" + ", ".join(f"'{name}': '{value}'" for name, value in zip(names[::2], names[1::2])) + "}"
     try:
         status, output = _ask((gdbus, "call", "--session", "--timeout", str(max(1, math.ceil(timeout))),
                                "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
                                "--method", "org.freedesktop.Secret.Service.SearchItems", wanted), timeout)
-    except _Timeout:
-        return "unknown"
-    except OSError:
+    except (_Timeout, OSError):
         return "unknown"
     if status != 0:
-        return "absent"  # no reachable Secret Service: a lookup over the same bus finds nothing either
+        return "unreachable"  # a lookup over the same bus finds nothing either
     return "present" if "'/" in output else "absent"
 
 
-def _candidates(backend: Backend, table: Table):
+def _recorded(kept: Store) -> Source:
+    detail = {"pass": kept.entry, "command": shlex.join(kept.command), "file": UNENCRYPTED}.get(kept.kind, "")
+    return Source(kept.kind, detail or f"service={SERVICE}", "registry")
+
+
+def _candidates(backend: Backend, registry: Registry):
     """Every source that could yield the backend's key, in order. A certain source is final."""
-    named = table.named.get(backend.name)
-    if named is not None:
-        if named.command is not None:
-            yield Source("command", shlex.join(named.command), "settings", named.command)
-        else:
-            yield Source("secret-service", _detail(named.secret_service), "settings",
-                         _lookup_argv(named.secret_service))
+    kept = registry.stores.get(backend.name)
+    if kept is not None:
+        yield _recorded(kept), kept
         return
-    state = _default_item(backend, table.timeout_seconds)
-    if state != "absent":
-        yield Source("secret-service", _detail(backend.attributes), "default", _lookup_argv(backend.attributes),
-                     certain=state == "present")
+    state = _search(backend, registry.timeout_seconds)
+    if state in ("present", "unknown"):
+        yield Source("secret-service", f"service={SERVICE}", "default", certain=state == "present"), Store("secret-service")
         if state == "present":
             return
     adopt_environment()
     if backend.name in _ONE_OFF:
-        yield Source("environment", backend.variable, "environment")
+        yield Source("environment", backend.variable, "environment"), None
 
 
 def _backend(name: str) -> Backend:
     try:
         return BACKENDS[name]
-    except KeyError:
+    except (KeyError, TypeError):
         raise ValueError(f"unknown key backend; expected one of {', '.join(BACKENDS)}") from None
 
 
-def source(backend: str, *, table: Table | None = None) -> Source | None:
+def source(backend: str, *, registry: Registry | None = None) -> Source | None:
     """The source a key for the backend would come from, or None when none is configured."""
-    return next(_candidates(_backend(backend), table or read_table()), None)
+    found = next(_candidates(_backend(backend), registry or read_registry()), None)
+    return found[0] if found else None
 
 
-def configured(backend: str, *, table: Table | None = None) -> bool:
-    return source(backend, table=table) is not None
+def configured(backend: str, *, registry: Registry | None = None) -> bool:
+    return source(backend, registry=registry) is not None
 
 
-def _read(backend: Backend, where: Source, timeout: float) -> str:
-    if where.kind == "environment":
-        return _ONE_OFF[backend.name]
+def _run(backend: Backend, where: Source, argv, timeout: float, *, send: str | None = None) -> str:
+    verb = "lookup" if send is None else "key"
     try:
-        status, output = _ask(where.argv, timeout)
+        status, output = _ask(argv, timeout, send=send)
     except _Timeout:
         raise KeyUnavailable(backend.name, "store-timeout",
             f"The key store for {backend.name} did not answer within {timeout:g} seconds and may be locked "
-            f"({where.kind}: {where.detail}); unlock it and retry", where) from None
+            f"({where}); unlock it and retry", where) from None
     except OSError:
         raise KeyUnavailable(backend.name, "store-missing",
-            f"The key store for {backend.name} could not be started ({where.kind}: {where.detail})", where) from None
+            f"The key store for {backend.name} could not be started ({where})", where) from None
     if status != 0:
         raise KeyUnavailable(backend.name, "store-refused",
-            f"The key store for {backend.name} refused the lookup with status {status} and may be locked or hold "
-            f"no such entry ({where.kind}: {where.detail})", where)
+            f"The key store for {backend.name} refused the {verb} with status {status} and may be locked"
+            f"{' or hold no such entry' if send is None else ''} ({where})", where)
+    return output
+
+
+def _read(backend: Backend, where: Source, kept: Store | None, timeout: float) -> str:
+    if kept is None:
+        return _ONE_OFF[backend.name]
+    if kept.kind == "file":
+        path = key_file(backend.name)
+        try:
+            if path.stat().st_mode & 0o077:
+                raise KeyUnavailable(backend.name, "store-refused",
+                    f"The key file for {backend.name} is readable by other users; it must have mode 0600", where)
+            output = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            raise KeyUnavailable(backend.name, "store-empty",
+                f"The key file for {backend.name} is missing or unreadable; run `ai-transcribe keys set "
+                f"{backend.name}`", where) from None
+    else:
+        argv = {"pass": ("pass", "show", kept.entry), "command": kept.command,
+                "secret-service": ("secret-tool", "lookup", *backend.attributes)}[kept.kind]
+        output = _run(backend, where, argv, timeout)
     value = _first_line(output)
     if not value:
         raise KeyUnavailable(backend.name, "store-empty",
-            f"The key store for {backend.name} answered with no key ({where.kind}: {where.detail})", where)
+            f"The key store for {backend.name} answered with no key ({where})", where)
     return value
 
 
-def resolve(backend: str, *, table: Table | None = None) -> Key:
+def resolve(backend: str, *, registry: Registry | None = None) -> Key:
     """The backend's key from its first configured source, or KeyUnavailable."""
-    spec, table = _backend(backend), table or read_table()
-    for where in _candidates(spec, table):
+    spec, registry = _backend(backend), registry or read_registry()
+    for where, kept in _candidates(spec, registry):
         try:
-            return Key(_read(spec, where, table.timeout_seconds), where)
+            return Key(_read(spec, where, kept, registry.timeout_seconds), where)
         except KeyUnavailable as exc:
             if where.certain or exc.reason == "store-timeout":
                 raise
     raise KeyUnavailable(spec.name, "absent",
-        f"No key is configured for {spec.name}; run `ai-transcribe keys set {spec.name}`")
+        f"No key is configured for {spec.name}; run `ai-transcribe keys set {spec.name}`, or "
+        f"`ai-transcribe keys use {spec.name} STORE` for a key a store already holds")
 
 
 # --- writing a key ---------------------------------------------------------------------------
 
-def destination(backend: str, *, table: Table | None = None) -> Source:
-    """Where `keys set` writes the backend's key: the store settings name, else the default item."""
-    spec, table = _backend(backend), table or read_table()
-    named = table.named.get(spec.name)
-    if named is not None and named.command is not None:
-        if named.set_command is None:
-            raise KeyUnavailable(spec.name, "store-read-only",
-                f"Settings name a lookup command for {spec.name} but no set_command to write its key with")
-        return Source("command", shlex.join(named.set_command), "settings", named.set_command)
-    attributes = named.secret_service if named is not None else spec.attributes
-    return Source("secret-service", _detail(attributes), "settings" if named is not None else "default",
-                  ("secret-tool", "store", "--label", f"ai-transcribe {spec.name} key",
-                   *(text for pair in attributes for text in pair)))
-
-
-def store(backend: str, value: str, *, table: Table | None = None) -> Source:
-    """Write the key to the backend's store on the store command's standard input."""
-    spec, table = _backend(backend), table or read_table()
-    where = destination(spec.name, table=table)
-    # A command reads one line; secret-tool keeps every byte it is sent, a newline included.
-    send = value + "\n" if where.kind == "command" else value
-    try:
-        status, _ = _ask(where.argv, table.timeout_seconds, send=send)
-    except _Timeout:
-        raise KeyUnavailable(spec.name, "store-timeout",
-            f"The key store for {spec.name} did not answer within {table.timeout_seconds:g} seconds and may be "
-            f"locked ({where.kind}: {where.detail}); unlock it and retry", where) from None
-    except OSError:
-        raise KeyUnavailable(spec.name, "store-missing",
-            f"The key store for {spec.name} could not be started ({where.kind}: {where.detail})", where) from None
-    if status != 0:
-        raise KeyUnavailable(spec.name, "store-refused",
-            f"The key store for {spec.name} refused the key with status {status} and may be locked "
-            f"({where.kind}: {where.detail})", where)
-    return where
+def _write(backend: Backend, kept: Store, value: str, timeout: float) -> None:
+    where = _recorded(kept)
+    if kept.kind == "file":
+        _write_private(key_file(backend.name), (value + "\n").encode())
+    elif kept.kind == "pass":
+        _run(backend, where, ("pass", "insert", "--echo", "--force", kept.entry), timeout, send=value + "\n")
+    else:
+        # secret-tool keeps every byte it is sent, a newline included.
+        _run(backend, where, ("secret-tool", "store", "--label", f"ai-transcribe {backend.name} key",
+                              *backend.attributes), timeout, send=value)
 
 
 # --- the live check --------------------------------------------------------------------------
@@ -445,21 +493,25 @@ def live(backend: str, key: Key, *, transport=None) -> dict:
 # --- the `keys` command ----------------------------------------------------------------------
 
 def report(*, check: bool = False, transport=None) -> dict:
-    table = read_table()
+    registry = read_registry()
     rows = []
     for name in BACKENDS:
-        row = {"backend": name, "source": None, "resolves": False, "reason": None, "problem": None, "live": None}
+        kept = registry.stores.get(name)
+        row = {"backend": name, "store": kept.spec if kept else None, "source": None, "resolves": False,
+               "reason": None, "problem": None, "live": None}
         try:
-            key = resolve(name, table=table)
+            key = resolve(name, registry=registry)
         except KeyUnavailable as exc:
-            where = exc.source or source(name, table=table)
-            row.update(source=where.to_dict() if where else None, reason=exc.reason, problem=exc.problem.to_dict())
+            where = exc.source or source(name, registry=registry)
+            row.update(source=where.to_dict() if where else None, shown=str(where) if where else "none",
+                       reason=exc.reason, problem=exc.problem.to_dict())
         else:
-            row.update(source=key.source.to_dict(), resolves=True)
+            row.update(source=key.source.to_dict(), shown=str(key.source), resolves=True)
             if check:
                 row["live"] = live(name, key, transport=transport)
         rows.append(row)
-    return {"schema": SCHEMA, "timeout_seconds": table.timeout_seconds, "checked": check, "backends": rows}
+    return {"schema": SCHEMA, "registry": str(registry_path()), "timeout_seconds": registry.timeout_seconds,
+            "checked": check, "backends": rows}
 
 
 def _credit(live_result) -> str:
@@ -472,12 +524,10 @@ def _credit(live_result) -> str:
 
 
 def _table_text(document: dict) -> str:
-    header = ["BACKEND", "SOURCE", "RESOLVES"] + (["ACCEPTED", "CREDIT"] if document["checked"] else [])
+    header = ["BACKEND", "STORE", "RESOLVES"] + (["ACCEPTED", "CREDIT"] if document["checked"] else [])
     lines = [header]
     for row in document["backends"]:
-        where = row["source"]
-        cells = [row["backend"], f"{where['kind']}: {where['detail']}" if where else "none",
-                 "yes" if row["resolves"] else "no"]
+        cells = [row["backend"], row["shown"], "yes" if row["resolves"] else "no"]
         if document["checked"]:
             result = row["live"]
             accepted = "-" if result is None else {True: "yes", False: "no", None: "unknown"}[result["accepted"]]
@@ -502,42 +552,124 @@ def _read_key(backend: str, stdin) -> str:
     return lines[0].strip() if lines else ""
 
 
+# Arguments are parsed by hand and never repeated: a parser's own error would echo a key passed as one.
+
+def _one_backend(arguments, usage: str) -> str:
+    if not arguments or arguments[0] not in BACKENDS:
+        raise ValueError(f"{usage}; BACKEND is one of {', '.join(BACKENDS)}")
+    return arguments[0]
+
+
+def _record(registry: Registry, backend: str, kept: Store | None) -> None:
+    stores = {name: value for name, value in registry.stores.items() if name != backend}
+    if kept is not None:
+        stores[backend] = kept
+    write_registry(Registry(registry.timeout_seconds, stores))
+
+
 def _set(arguments, stdin) -> int:
-    # Parsed by hand: a parser's own error would repeat a key passed as an argument.
-    if len(arguments) != 1 or arguments[0] not in BACKENDS:
-        raise ValueError(f"keys set takes one backend ({', '.join(BACKENDS)}) and nothing else; "
-                         "a key is read from a hidden prompt or standard input, never from an argument")
-    backend = arguments[0]
-    table = read_table()
-    where = destination(backend, table=table)
+    usage = ("usage: ai-transcribe keys set BACKEND [--store STORE]; the key is read from a hidden prompt or "
+             "standard input, never from an argument")
+    backend = _one_backend(arguments, usage)
+    if len(arguments) not in (1, 3) or len(arguments) == 3 and arguments[1] != "--store":
+        raise ValueError(usage)
+    spec, registry = BACKENDS[backend], read_registry()
+    kept = registry.stores.get(backend)
+    if len(arguments) == 3:
+        kept = Store("command") if arguments[2] == "command" else parse_store(arguments[2])
+    if kept is not None and kept.kind == "command":
+        raise ValueError("keys set cannot write to a command store: a command only prints a key, and nothing says "
+                         "how to give it one. Put the key in its store yourself, or choose pass:ENTRY, "
+                         "secret-service or file")
+    if kept is None:
+        if _search(spec, registry.timeout_seconds) not in ("present", "absent"):
+            raise ValueError(f"no store is recorded for {backend} and no Secret Service answers; choose one with "
+                             f"--store: pass:ENTRY, secret-service, or file (which keeps the key {UNENCRYPTED})")
+        kept = Store("secret-service")
     value = _read_key(backend, stdin)
     if not value or any(character.isspace() for character in value):
         raise ValueError("keys set read no key, or one containing whitespace")
-    store(backend, value, table=table)
-    found = resolve(backend, table=table)
-    if found.value != value:
+    where = _recorded(kept)
+    _write(spec, kept, value, registry.timeout_seconds)
+    if _read(spec, where, kept, registry.timeout_seconds) != value:
         raise KeyUnavailable(backend, "store-mismatch",
-            f"The store took the key for {backend}, but resolution reads a different one from "
-            f"{found.source.kind}: {found.source.detail}; check the keys table in settings", found.source)
-    print(f"{backend}: stored ({where.kind}: {where.detail}); resolves from {found.source.kind}: {found.source.detail}")
+            f"The store took the key for {backend} but gives back a different one ({where})", where)
+    _record(registry, backend, kept)
+    print(f"{backend}: stored in {where}")
+    if kept.kind == "file":
+        print(f"{backend}: the key is {UNENCRYPTED}, in {key_file(backend)}")
     return 0
 
 
-USAGE = """usage: ai-transcribe keys [--check] [--json]
-       ai-transcribe keys set BACKEND
+def _use(arguments) -> int:
+    usage = f"usage: ai-transcribe keys use BACKEND STORE; STORE is one of {STORES}"
+    backend = _one_backend(arguments, usage)
+    if len(arguments) < 2:
+        raise ValueError(usage)
+    command = arguments[2:]
+    kept = parse_store(arguments[1], command[1:] if command[:1] == ["--"] else command)
+    _record(read_registry(), backend, kept)
+    print(f"{backend}: recorded {_recorded(kept)}; no key was read")
+    if kept.kind == "file":
+        print(f"{backend}: the key is expected {UNENCRYPTED}, in {key_file(backend)}")
+    return 0
 
-keys lists each backend's key source and whether it resolves; --check also asks each
+
+def _forget(arguments) -> int:
+    backend = _one_backend(arguments, "usage: ai-transcribe keys forget BACKEND")
+    if len(arguments) != 1:
+        raise ValueError("usage: ai-transcribe keys forget BACKEND")
+    registry = read_registry()
+    kept = registry.stores.get(backend)
+    if kept is None:
+        print(f"{backend}: no store is recorded")
+        return 0
+    if kept.kind == "file":
+        key_file(backend).unlink(missing_ok=True)
+    _record(registry, backend, None)
+    print(f"{backend}: forgot {_recorded(kept)}; " + ("its key file is deleted" if kept.kind == "file" else
+          "the key itself is untouched: nothing is deleted from pass, the Secret Service or a command's store"))
+    return 0
+
+
+def _set_timeout(arguments) -> int:
+    try:
+        seconds = _timeout(float(arguments[0])) if len(arguments) == 1 else None
+    except ValueError:
+        seconds = None
+    if seconds is None:
+        raise ValueError(f"usage: ai-transcribe keys timeout SECONDS; above 0 and at most {TIMEOUT_MAX_SECONDS:g}")
+    write_registry(Registry(seconds, read_registry().stores))
+    print(f"a key store is given {seconds:g} seconds to answer")
+    return 0
+
+
+USAGE = f"""usage: ai-transcribe keys [--check] [--json]
+       ai-transcribe keys set BACKEND [--store STORE]
+       ai-transcribe keys use BACKEND STORE
+       ai-transcribe keys forget BACKEND
+       ai-transcribe keys timeout SECONDS
+
+keys lists each backend's store and whether its key resolves; --check also asks each
 provider whether it accepts the key, and --json prints one document.
-keys set reads a key from a hidden prompt, or one line of standard input, and writes
-it to the backend's store. A key is never an argument."""
+keys set reads a key from a hidden prompt, or one line of standard input, writes it to
+the store and records the store. A key is never an argument.
+keys use records the store of a key that already exists and reads no key.
+keys forget removes the record, and the key only when the store is file.
+keys timeout sets how long a store may take to answer.
+
+STORE is one of {STORES}.
+The file store keeps the key {UNENCRYPTED}; a command store is read-only."""
 
 
 def main(argv, *, transport=None, stdin=None) -> int:
-    """`ai-transcribe keys`: list each backend's key source, or `keys set BACKEND`."""
+    """`ai-transcribe keys`: list each backend's key store, or record, write and forget one."""
     adopt_environment()
     try:
         if argv and argv[0] == "set":
             return _set(argv[1:], stdin if stdin is not None else sys.stdin)
+        if argv and argv[0] in ("use", "forget", "timeout"):
+            return {"use": _use, "forget": _forget, "timeout": _set_timeout}[argv[0]](list(argv[1:]))
         options = set(argv)
         if options & {"-h", "--help"}:
             print(USAGE)
@@ -546,6 +678,8 @@ def main(argv, *, transport=None, stdin=None) -> int:
             raise ValueError(USAGE)
         document = report(check="--check" in options, transport=transport)
         if "--json" in options:
+            for row in document["backends"]:
+                del row["shown"]
             print(json.dumps(document, ensure_ascii=False, sort_keys=True))
         else:
             print(_table_text(document))
@@ -556,5 +690,8 @@ def main(argv, *, transport=None, stdin=None) -> int:
     except ValueError as exc:
         print(f"ai-transcribe: invalid-request: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"ai-transcribe: storage-failure: {exc.strerror or type(exc).__name__}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130

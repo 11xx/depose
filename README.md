@@ -208,33 +208,27 @@ the backstop. See [local resources](docs/local-runtime.md#gpu-memory-admission).
 ## Keys
 
 Cloud backends `openai`, `openrouter` and `elevenlabs` each take one API key.
-A key lives in a store, never in `settings.toml`, a command line or a file
-ai-transcribe writes. The first configured source for a backend supplies it:
-
-1. the store the `keys` table of `settings.toml` names for the backend;
-2. the Secret Service item `service ai-transcribe provider BACKEND`;
-3. the environment variable `AI_TRANSCRIBE_<BACKEND>_API_KEY`, for one-off use.
-
-```toml
-[keys]
-timeout_seconds = 5
-
-[keys.openai]
-command = ["pass", "show", "example/openai-key"]
-set_command = ["pass", "insert", "--echo", "--force", "example/openai-key"]
-
-[keys.elevenlabs]
-secret_service = { service = "example-service", account = "example-account" }
-```
+A key lives in a store. `settings.toml` holds nothing about keys; which store
+holds each key is recorded by the `keys` command in
+`$XDG_DATA_HOME/ai-transcribe/keys.toml`, a file that never contains a key.
 
 ```bash
-ai-transcribe keys                 # each backend's source and whether it resolves
-ai-transcribe keys --check --json  # also ask each provider; remaining credit where reported
-ai-transcribe keys set openrouter  # hidden prompt, or one line on standard input
+ai-transcribe keys                                   # each backend's store and whether its key resolves
+ai-transcribe keys --check --json                    # also ask each provider; remaining credit where reported
+ai-transcribe keys set openrouter                    # hidden prompt, or one line on standard input
+ai-transcribe keys set openai --store pass:example/openai-key
+ai-transcribe keys use elevenlabs pass:example/elevenlabs-key   # a key the store already holds
+ai-transcribe keys forget openai
 ```
 
-A store is asked without a terminal and under `timeout_seconds`; a store that
-stays silent or refuses produces `credential-unavailable` instead of a prompt.
+Stores are `pass:ENTRY`, `secret-service`, `file` (the key unencrypted on this
+disk, never chosen implicitly) and `command ARGV...` (read-only). A backend
+with no recorded store uses the Secret Service item
+`service ai-transcribe provider BACKEND`, then the environment variable
+`AI_TRANSCRIBE_<BACKEND>_API_KEY`, meant for one-off use.
+
+A store is asked without a terminal and under a timeout; a store that stays
+silent or refuses produces `credential-unavailable` instead of a prompt.
 Planning and dispatch read the same sources, and no child process inherits a
 key. [Everyday usage](docs/usage-examples.md#keys) has the details.
 

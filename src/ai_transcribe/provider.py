@@ -158,8 +158,8 @@ def _credentials(policy: ProviderPolicy) -> dict[str, bool]:
     """Whether each backend has a key: the caller's observations, else the resolver's configured sources."""
     if policy.credentials is not None:
         return {backend: bool(policy.credentials.get(backend, False)) for backend in keys.BACKENDS}
-    table = keys.read_table()
-    return {backend: keys.configured(backend, table=table) for backend in keys.BACKENDS}
+    registry = keys.read_registry()
+    return {backend: keys.configured(backend, registry=registry) for backend in keys.BACKENDS}
 
 
 def _price(rate: float | None, description: str, local: bool, query: ProviderQuery,

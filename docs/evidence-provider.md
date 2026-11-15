@@ -181,9 +181,9 @@ Borrowed verification also keys reuse on resolved blob identities and their
 complete stat facts, retaining the full hashing time separately from each
 observation time.
 
-Credential presence comes from the key resolver's configured sources: a store
-named in the `keys` settings table, the default Secret Service item, or the
-one-off environment variable. The observation returns no key, runs no lookup
+Credential presence comes from the key resolver's configured sources: the
+store recorded for the backend in the key registry, the default Secret Service
+item, or the one-off environment variable. The observation returns no key, runs no lookup
 command and unlocks nothing; a backend with no configured source yields
 `credential-absent`. Dispatch resolves the key from the same sources, so a
 route a plan calls keyless has no key at dispatch either. A caller may supply
