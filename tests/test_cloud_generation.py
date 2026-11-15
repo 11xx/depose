@@ -305,7 +305,7 @@ def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatc
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.landing_cases("failed", "not-published")
+@pytest.mark.landing_cases("failed")
 @pytest.mark.parametrize("lookup_result", ["failed", "not-published", "new-version", "invalid-timing"])
 def test_qualified_route_aligns_after_unusable_generation_timing(context, tmp_path, monkeypatch, lookup_result):
     from support.cohere_route import install, engine_worker
