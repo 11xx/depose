@@ -80,7 +80,7 @@ def test_off_and_absent_regions_preserve_fixed_planning(audio):
             (r.start, r.end, r.classification) for r in fixed.regions]
 
 
-@pytest.mark.landing_cases("35-observe", "35-gate")
+@pytest.mark.landing_cases("35-gate")
 @pytest.mark.parametrize("mode", ["observe", "gate"])
 @pytest.mark.parametrize("cap", [None, 35, 60])
 def test_unskipped_plans_match_fixed_cores_inputs_and_cap_reductions(audio, mode, cap):
