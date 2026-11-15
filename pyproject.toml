@@ -29,7 +29,8 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests", "war"]
-addopts = "-rs"
+# The summary names every failure, error and skip with its reason.
+addopts = "-rfEs"
 markers = [
   "production_catalog: run against the shipped catalog instead of the invented one",
   "owned_runtime: run against the runtime and models installed on the machine, with its real directories",

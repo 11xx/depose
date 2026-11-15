@@ -115,8 +115,8 @@ def test_an_owned_runtime_test_keeps_the_real_directories_and_its_settings_but_n
         smoke_setting, isolated_process):
     for name in PRIVATE_DIRECTORIES:
         assert os.environ.get(name) == REAL_ENVIRONMENT.get(name)
-    assert os.environ["AI_TRANSCRIBE_SMOKE_MODEL"] == "example-digest"
-    assert "AI_TRANSCRIBE_OPENROUTER_API_KEY" not in os.environ
+    assert os.environ.get("AI_TRANSCRIBE_SMOKE_MODEL") == "example-digest"
+    assert os.environ.get("AI_TRANSCRIBE_OPENROUTER_API_KEY") is None
     assert subprocess.run(["secret-tool", "--version"], capture_output=True, timeout=30).returncode == 97
     with pytest.raises(NetworkRefused):
         socket.getaddrinfo("example.invalid", 443)
@@ -124,4 +124,5 @@ def test_an_owned_runtime_test_keeps_the_real_directories_and_its_settings_but_n
 
 
 def test_any_other_test_loses_those_settings(smoke_setting):
-    assert "AI_TRANSCRIBE_SMOKE_MODEL" not in os.environ and "AI_TRANSCRIBE_OPENROUTER_API_KEY" not in os.environ
+    assert os.environ.get("AI_TRANSCRIBE_SMOKE_MODEL") is None
+    assert os.environ.get("AI_TRANSCRIBE_OPENROUTER_API_KEY") is None
