@@ -10,9 +10,11 @@ from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import Processing
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide
-from test_cloud_retry import mocked_wait, two_clouds
-from test_media_stages import FakeTools
-from test_provider_surface import context, records
+from support.cloud_retry import two_clouds
+from support.media_stages import FakeTools
+from support.provider_surface import records
+
+pytestmark = pytest.mark.usefixtures("mocked_wait")
 
 
 def request_options(request, **retry):
@@ -65,7 +67,7 @@ def test_remaining_chunks_change_route_with_exported_attribution(context, monkey
 
 def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context, monkeypatch, mocked_wait, tmp_path):
     from ai_transcribe.convert import convert
-    from test_provider_surface import summary
+    from support.provider_surface import summary
     request, policy, store = context
     models = two_clouds(monkeypatch)
     left = "An example telling you what it thinks"
@@ -165,7 +167,7 @@ def test_fallback_option_is_validated_and_cli_configurable(capsys):
 
 def test_continuation_preserves_completed_subdivisions_when_next_route_splits_again(context, monkeypatch, mocked_wait):
     from ai_transcribe import catalog
-    from test_cloud import TransportTools
+    from support.cloud import TransportTools
     request, policy, store = context
     models = two_clouds(monkeypatch)
     original = catalog.cloud_candidates()
@@ -322,7 +324,7 @@ def test_success_capacity_basis_replaces_rate_limit_continuation_eligibility(con
 def test_mixed_pass_summary_and_usage_preserve_all_supplier_identities(context, monkeypatch, tmp_path, same_backend):
     from ai_transcribe import catalog
     from ai_transcribe.everyday import render
-    from test_provider_surface import summary
+    from support.provider_surface import summary
     request, policy, store = context
     first = "microsoft/mai-transcribe-2"
     second = "mistralai/voxtral-mini-transcribe" if same_backend else "gpt-transcribe"

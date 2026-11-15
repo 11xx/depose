@@ -15,14 +15,10 @@ from ai_transcribe.local.admission import measure_gpu
 from ai_transcribe.local.assets import LocalError, write_json
 from ai_transcribe.local.runtime import install_runtime
 from ai_transcribe.provider import provide
-from test_media_stages import FakeTools
-from test_provider_list import fake_installer, install_assets
-from test_provider_surface import context, fake_worker, records
-
-
-def measured(free, *, index=0):
-    return {"device_selector": str(index), "device_index": index, "device_uuid": "GPU-example",
-            "free_mb": free, "total_mb": 10240, "reason": None}
+from support.media_stages import FakeTools
+from support.provider_list import fake_installer, install_assets
+from support.provider_surface import fake_worker, records
+from support.gpu_admission import measured
 
 
 @pytest.mark.parametrize("visible,expected", [(None, "0"), ("2,1", "2"), ("GPU-example", "GPU-example")])
@@ -254,8 +250,8 @@ def test_transformer_boundary_yield_offers_typed_cpu_and_cloud_recovery(context,
     """A Cohere worker that yields between chunks ends with typed recovery, never a bare FAILED job."""
     from ai_transcribe.local import gpu
     from ai_transcribe.local.runtime import install_runtime
-    from test_cohere_route import engine_worker, install
-    from test_local_assets import fake_installer
+    from support.cohere_route import engine_worker, install
+    from support.local_assets import fake_installer
     request, policy, store = context
     install(policy, tmp_path, profile="cuda")
     install_runtime("cpu", paths=policy.paths, engine="cohere-transcribe", installer=fake_installer)

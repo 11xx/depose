@@ -6,7 +6,6 @@ from ai_transcribe import catalog, everyday
 from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Processing, Status
 from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
 from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
-from test_provider_list import policy
 
 
 @pytest.mark.parametrize("candidate", [catalog.presets.OPENROUTER_VOXTRAL_SMALL,

@@ -10,7 +10,7 @@ from ai_transcribe.domain import (Classification, EvidenceRecord, IdKind, Opaque
                                  RegionLabel, SpeechMap, Status)
 from ai_transcribe.evidence import EvidenceWriter, verify_bundle
 from ai_transcribe.passes import select_layers
-from test_project import end, fixture, projection, segment, start
+from support.project import end, fixture, projection, segment, start
 
 
 def attributed_bundle(tmp_path):
@@ -136,7 +136,3 @@ def test_retained_version_five_conversion_verifies(tmp_path, format, name):
         assert read_bytes(output).decode("utf-8").count("*(lyrics)*") == 2
 
 
-
-def force_compact_maps(monkeypatch):
-    original = SpeechMap.to_dict
-    monkeypatch.setattr(SpeechMap, "to_dict", lambda value: pack(unpack(original(value)), threshold=1))

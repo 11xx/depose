@@ -12,82 +12,15 @@ from ai_transcribe.custody import deposit_bundle, resolve_source
 from ai_transcribe.domain import Processing, ProviderFailure, Sha256
 from ai_transcribe.everyday import _records
 from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.mediahold import request_digest
 from ai_transcribe.provider import provide
 from ai_transcribe.settings import settings_path
-from test_media_stages import FakeTools
-from test_provider_surface import context
-
-ARCHIVE_ID = "00000000-0000-0000-0000-000000000001"
+from support.media_stages import FakeTools
+from support.hold_deposit import ARCHIVE_ID, HoldCLI
 
 
 @pytest.fixture(autouse=True)
 def custody_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-
-
-class HoldCLI:
-    def __init__(self, root):
-        self.root = root
-        root.mkdir()
-        (root / "archive.json").write_text(json.dumps({"schema": "mediahold.archive/2", "archive_id": ARCHIVE_ID,
-            "case_sensitive": True, "created_at": "2026-01-01T00:00:00Z"}))
-        self.config = {"custodian": "mediahold", "root": str(root), "archive_id": ARCHIVE_ID}
-        self.calls = []
-        self.receipts = {}
-        self.shared = False
-        self.exit = None
-        self.change_receipt = lambda value: value
-        self.change_verification = lambda value: value
-        self.duplicate_json = False
-        self.corrupt_bytes = False
-
-    def __call__(self, argv, **options):
-        assert argv == ["mediahold", argv[1], "--root", str(self.root), "--request", "-", "--json"]
-        assert options["timeout"] == 30
-        request = json.loads(options["input"])
-        self.calls.append((argv[1], request))
-        if self.exit and argv[1] == self.exit[0]:
-            return subprocess.CompletedProcess(argv, self.exit[1], b"{}", b"fixture failure")
-        if argv[1] == "resolve":
-            value = {"schema": "mediahold.resolve/1", "items": [] if not request["subjects"] else [
-                {"subject": request["subjects"][0], "found": False, "captures": []}]}
-        elif argv[1] == "deposit":
-            [entry] = request["deposit"]
-            [declared] = entry["artifacts"]
-            digest = request_digest(request)
-            key = request["operation_key"]
-            if key in self.receipts:
-                assert self.receipts[key]["request_digest"] == digest, "replay conflicts with historical request"
-            else:
-                locator = f"ai-transcribe/sources/{declared['sha256']}/renditions/self/{declared['format_id'] or 'media'}/{declared['sha256']}{Path(declared['source_path']).suffix}"
-                held = self.root / locator
-                held.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(declared["source_path"], held)
-                if self.corrupt_bytes:
-                    held.write_bytes(b"corrupt holding")
-                artifact = {k: v for k, v in declared.items() if k != "source_path"}
-                artifact.update(derived_from=[], holding={"kind": "managed", "locator": locator, "name": None,
-                    "verified_at": "2026-01-01T00:00:00Z", **({"shared_with": "example/media/peer.webm"} if self.shared else {})})
-                self.receipts[key] = {"schema": "mediahold.receipt/1", "archive_id": ARCHIVE_ID, "operation_id": "operation-example",
-                    "caller_id": request["caller_id"], "operation_key": key, "request_digest": digest,
-                    "committed_at": "2026-01-01T00:00:00Z", "acquisitions": ["capture-example"], "profile_digest": None,
-                    "outcomes": [{"subject": request["subjects"][0], "status": "satisfied", "failures": [],
-                        "coverage": {"fulfilled": ["media"], "missing": [], "unknown": []}}], "artifacts": [artifact]}
-            value = self.change_receipt(copy.deepcopy(self.receipts[key]))
-        elif argv[1] == "verify":
-            artifacts = [r["artifacts"][0] for r in self.receipts.values()]
-            value = self.change_verification({"schema": "mediahold.verify/1", "ok": True, "issues": [], "holdings": [
-                {"artifact_id": a["artifact_id"], "capture_locator": "example/capture.json", "sha256": a["sha256"], "size": a["size"],
-                    **{k: a["holding"][k] for k in ("kind", "locator", "name")}, "availability": "present",
-                    "checked_at": "2026-01-01T00:00:00Z"} for a in artifacts]})
-        else:
-            pytest.fail("unexpected mediahold verb")
-        body = json.dumps({"schema": "mediahold.result/1", "ok": True, "result": value}).encode()
-        if self.duplicate_json and argv[1] == "deposit":
-            body = body.replace(b'"ok": true', b'"ok": true, "ok": true', 1)
-        status = 5 if argv[1] == "verify" and not value["ok"] else 0
-        return subprocess.CompletedProcess(argv, status, body, b"")
 
 
 def transcribe(context, *, cli=None, tools=None, **options):
@@ -525,7 +458,7 @@ def test_thin_deposit_is_registered_against_immutable_job(context, tmp_path, ret
 
 def test_job_enrichment_uses_registered_thin_custody_after_local_source_is_removed(context, tmp_path, monkeypatch):
     from ai_transcribe.provider import enrich, job_result, provide
-    from test_cohere_route import install, engine_worker
+    from support.cohere_route import install, engine_worker
     request, policy, store = context
     install(policy, tmp_path)
     calls = []

@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 
 import pytest
@@ -9,9 +8,8 @@ from ai_transcribe.evidence import EvidenceWriter, verify_bundle
 from ai_transcribe.acquire import acquire_local
 from ai_transcribe.prepare import prepare_audio
 from ai_transcribe.segment import plan_chunks, segment_audio
-from test_local_benchmark import FakeMedia, manifest
+from support.local_benchmark import FakeMedia, manifest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "war"))
 from local_corpus import load_corpus
 from local_slices import clip_annotations, planned_seconds, recording_windows, slice_reference
 

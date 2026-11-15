@@ -94,7 +94,7 @@ PHONOTOPE_BIN=/opt/phonotope/bin/phonotope uv run pytest -q
 To regenerate the fixture with an existing qualification environment:
 
 ```sh
-uv run python tests/frame_parity_fixture.py \
+PYTHONPATH=tests uv run python -m support.frame_parity_fixture \
   --phonotope /opt/phonotope/bin/phonotope \
   --qualification-directory /srv/source/phonotope/tools/qualify \
   --scratch .fixture-generation \

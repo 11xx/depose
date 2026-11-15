@@ -11,7 +11,7 @@ from ai_transcribe.domain import (
 )
 from ai_transcribe.jobs import (
     AttemptOutcome, AttemptRecord, AttemptState, DispatchGrant, JobSnapshot,
-    JobStore, LocalDispatchAuthority, default_job_directory,
+    JobStore, default_job_directory,
 )
 
 REQUEST = {"source": "example.wav", "options": {"language": "en", "allow_cloud": True}}

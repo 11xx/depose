@@ -20,7 +20,7 @@ from ai_transcribe.local.assets import MODEL_MANIFEST, LocalError, LocalPaths, r
 from ai_transcribe.local.launch import launch_worker
 from ai_transcribe.local.models import build_manifest, import_model
 from ai_transcribe.local.runtime import LOCKS, install_runtime, prune_runtimes, runtime_lock, verify_runtime
-from test_local_assets import asset_identity
+from support.local_assets import asset_identity
 
 
 @dataclasses.dataclass

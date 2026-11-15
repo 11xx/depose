@@ -3,7 +3,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 
-from phonotope_fixture import bundle, canonical, digest, summary
+from support.phonotope_fixture import bundle, canonical, digest, summary
 
 
 def historical_bundle(directory, descriptor, mode="music"):

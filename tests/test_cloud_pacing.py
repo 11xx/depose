@@ -10,9 +10,11 @@ from ai_transcribe.cloud_retry import DEFAULTS, attempt_limit
 from ai_transcribe.domain import Processing
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide
-from test_cloud_retry import cloud, mocked_wait
-from test_media_stages import FakeTools
-from test_provider_surface import context, records
+from support.cloud_retry import cloud
+from support.media_stages import FakeTools
+from support.provider_surface import records
+
+pytestmark = pytest.mark.usefixtures("mocked_wait")
 
 
 def test_route_pacing_learns_spacing_and_preserves_long_cooldown():

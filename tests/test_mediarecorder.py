@@ -19,8 +19,9 @@ from ai_transcribe.domain import ErrorCode, EvidenceRecord, IdKind, OpaqueId, Pr
 from ai_transcribe.evidence import EvidenceWriter, read_bytes, verify_bundle
 from ai_transcribe.prepare import _decode_reports, prepare_audio
 from ai_transcribe.stage_tools import subprocess_runner
+import support
 
-FIXTURES = Path(__file__).parent / "fixtures" / "mediarecorder"
+FIXTURES = support.FIXTURES / "mediarecorder"
 JITTERED = FIXTURES / "tone-bursts.webm"
 GAPPED = FIXTURES / "tone-bursts-gap.webm"
 FIRST_DELAYED_PACKET = 7
@@ -160,7 +161,7 @@ def test_rate_change_in_the_decoded_frames_is_refused():
 def test_gap_beyond_the_bound_exits_as_an_invalid_request(tmp_path, command_timeout):
     """Claim: a timestamp hole beyond the gap bound is refused, and the CLI exits 2 with the
     invalid-request code. Rejects exit 3, which reports an input refusal as a partial run."""
-    from test_provider_surface import subprocess_assets
+    from support.provider_surface import subprocess_assets
     env, _, _ = subprocess_assets(tmp_path, False)
     source = tmp_path / "hole.webm"
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(JITTERED), "-c", "copy",
@@ -177,7 +178,7 @@ def test_gap_beyond_the_bound_exits_as_an_invalid_request(tmp_path, command_time
 def test_mediarecorder_webm_reaches_transcription(tmp_path, command_timeout):
     """Claim: the everyday command transcribes browser MediaRecorder WebM with the local backend.
     Rejects refusing it at acquisition or at the sample clock."""
-    from test_provider_surface import subprocess_assets
+    from support.provider_surface import subprocess_assets
     env, _, _ = subprocess_assets(tmp_path, False)
     result = subprocess.run([sys.executable, "-m", "ai_transcribe", str(JITTERED), "--backend", "local",
                              "--output-dir", str(tmp_path / "output"), "--offline"],

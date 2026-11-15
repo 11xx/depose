@@ -12,9 +12,10 @@ from ai_transcribe.evidence import EvidenceWriter, verify_bundle
 from ai_transcribe.generation_reconcile import reconcile_bundle
 from ai_transcribe.everyday import _records, _route_report, render
 from ai_transcribe.provider_cli import exit_code
-from test_cloud import TransportTools
-from test_cloud_generation import Transport, execute, isolated_lookup_clock, metadata
-from test_provider_surface import context
+from support.cloud import TransportTools
+from support.cloud_generation import Transport, execute, metadata
+
+pytestmark = pytest.mark.usefixtures("isolated_lookup_clock")
 
 
 def records(directory):
@@ -153,7 +154,7 @@ def test_cancellation_does_not_confirm_zeros_in_unvisited_requests(context):
 
 
 def test_settings_disable_only_in_job_lookups_and_hint_names_the_bundle(context, tmp_path, capsys):
-    from test_settings import configure
+    from support.settings import configure
     from ai_transcribe.everyday import _cost
     configure('[cloud]\ngeneration_lookup_max_seconds = 0\n')
     in_job = Transport(lookup=lambda _: pytest.fail("disabled in-job lookup dispatched"))

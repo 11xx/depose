@@ -1,0 +1,19 @@
+import json
+
+
+from ai_transcribe.cloud import HTTPResponse
+
+
+class ConfirmedMai:
+    """Serves one recorded MAI body and confirms each generation as the qualified Azure supplier."""
+
+    def __init__(self, body):
+        self.body, self.calls = body, []
+
+    def __call__(self, payload):
+        self.calls.append(json.loads(payload.body))
+        return HTTPResponse(200, self.body, headers={"x-generation-id": "gen-example"})
+
+    def generation(self, identifier, *, timeout):
+        return HTTPResponse(200, json.dumps({"data": {"id": identifier, "api_type": "stt",
+            "model": "microsoft/mai-transcribe-2-20260903", "provider_name": "Azure"}}).encode())

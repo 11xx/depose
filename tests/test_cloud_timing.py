@@ -7,31 +7,18 @@ import pytest
 
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe import catalog
-from ai_transcribe.catalog.presets import OPENROUTER_MAI_2, StructuredTimingQualification
+from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.cloud_timing import TimingObservation, normalize
 from ai_transcribe.domain import Processing, SampleClock, Sha256, TimingOrigin
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import ProviderQuery, provide
 from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
-from test_media_stages import FakeTools
-from test_project import end, fixture, projection, start
-from test_provider_surface import context, records, summary
-
-FIXTURES = Path(__file__).parent / 'fixtures/cloud'
-
-
-def response(name):
-    return json.loads(read_bytes(FIXTURES / f'{name}.json'))
-
-
-def qualified(granularities=('segment', 'word')):
-    name = 'word-timing' if 'word' in granularities else 'segments-only'
-    qualification = StructuredTimingQualification(
-        OPENROUTER_MAI_2.model, 'azure', 'verbose_json', granularities,
-        OPENROUTER_MAI_2.model, 'Azure', '2026-10-05', f'tests/fixtures/cloud/{name}.json',
-        str(Sha256.of(read_bytes(FIXTURES / f'{name}.json'))), {'azure': {'diarization': {'enabled': True}}})
-    return replace(OPENROUTER_MAI_2, structured_timing=qualification)
+from support.media_stages import FakeTools
+from support.project import end, fixture, projection, start
+from support.provider_surface import records, summary
+from support.cloud_timing import FIXTURES, response, qualified
+import support
 
 
 def install_qualification(monkeypatch, granularities=('segment', 'word')):
@@ -59,7 +46,7 @@ def test_live_scribe_fixtures_qualify_native_words_and_reject_supplier_substitut
 
     candidate = builtin_candidate(model)
     qualification = candidate.structured_timing
-    path = Path(__file__).parents[1] / qualification.fixture
+    path = support.REPOSITORY / qualification.fixture
     retained = path.read_bytes()
     assert str(Sha256.of(retained)) == qualification.fixture_sha256
     live = json.loads(retained)
@@ -436,7 +423,6 @@ def test_live_qualification_refusal_replays_offline(context):
     assert timing.status == 'unavailable' and timing.reason == 'http-429'
     assert timing.qualification['observed_on'] == '2026-10-06'
     assert candidate.timing_qualification_attempt['observed_on'] == '2026-10-05'
-
 
 
 def test_timing_observation_reads_historical_provider_label_as_forwarded_options():

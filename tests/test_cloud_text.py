@@ -1,6 +1,5 @@
 import json
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
@@ -9,8 +8,9 @@ from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
 from ai_transcribe.cloud import _native
 from ai_transcribe.cloud_timing import normalize
 from ai_transcribe.domain import TimingOrigin
-from test_cloud_timing import qualified
-from test_project import end, fixture, projection, start
+from support.cloud_timing import qualified
+from support.project import end, fixture, projection, start
+import support
 
 
 def overlap_response():
@@ -106,7 +106,7 @@ def test_explicit_segment_owned_words_preserve_overlapping_turns(adapter):
 def test_word_boundary_jitter_preserves_text_order_and_original_word_intervals(adapter):
     plan, speech_map = fixture()
     interval = plan.chunks[0]
-    raw = json.loads(read_bytes(Path(__file__).parent / "fixtures/cloud/whisper-boundary-jitter.json"))
+    raw = json.loads(read_bytes(support.FIXTURES / "cloud/whisper-boundary-jitter.json"))
     observed = {}
     if adapter == "openai":
         native = _native(raw, interval, observed)

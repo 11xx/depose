@@ -5,60 +5,18 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.domain import (Classification, Coverage, CoverageState, ErrorCode, EvidenceRecord,
-                                 Processing, ResultKind, SpeechMap, TranscriptHeader)
+from ai_transcribe.domain import (Coverage, CoverageState, ErrorCode, Processing, ResultKind)
 from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.local.executable import register_executable
 from ai_transcribe.local.assets import LocalError
 from ai_transcribe.surface import provide, submit, run
-from test_media_stages import FakeTools
-from test_provider_surface import context, fake_worker, records
-from test_provider_list import install_assets
-from test_regions import low, vocal, region_map
-from test_cohere_route import install, engine_worker
+from support.media_stages import FakeTools
+from support.provider_surface import fake_worker, records
+from support.provider_list import install_assets
+from support.regions import low, vocal, region_map
+from support.cohere_route import install, engine_worker
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.settings import settings_path
-
-
-class FakeAdapter:
-    def __init__(self, cells, *, failure=None, mutate=False):
-        self.cells, self.failure, self.mutate = cells, failure, mutate
-        self.calls = []
-
-    def classify(self, reference, executable, *, work_directory, options, writer):
-        plans = [r for r in records(work_directory.parent / "bundle") if r.kind == "pass-plan"
-                 and r.data["kind"] == "classify-regions"]
-        assert len(plans) == 1
-        assert plans[0].data["reference_pcm"]["sha256"] == str(reference.content.sha256)
-        assert plans[0].data["clock"] == reference.clock.to_dict()
-        assert plans[0].data["provider"]["executable"] == executable.identity
-        assert all("sha256" in item and "bytes" in item for item in plans[0].data["inputs"])
-        assert options == {"device": "cpu", "threads": 1}
-        raw = executable.run([]).stdout
-        self.calls.append(raw)
-        output = writer.add_bytes(raw, extension="txt", role="region-provider-output")
-        if self.failure:
-            raise self.failure
-        if self.mutate:
-            reference.path.write_bytes(b"changed reference")
-        speech_map = region_map(reference, self.cells, writer=writer)
-        return replace(speech_map, references=(*speech_map.references, output))
-
-
-def register(policy, tmp_path):
-    binary = tmp_path / "example-detector"
-    binary.write_text('#!/bin/sh\nprintf "example-detector 1\\n"\n')
-    binary.chmod(0o755)
-    register_executable("phonotope", binary, paths=policy.paths)
-    return binary
-
-
-def projections(directory):
-    results = []
-    for path in (directory / "projections").glob("*.jsonl"):
-        rows = [json.loads(line) for line in read_bytes(path).decode("utf-8").splitlines()]
-        results.append((TranscriptHeader.from_dict(rows[0]), rows[1:]))
-    return results
+from support.region_pass import FakeAdapter, register, projections
 
 
 def test_pass_precedes_dispatch_binds_inputs_and_is_reused_across_routes(context, tmp_path):

@@ -8,7 +8,7 @@ from ai_transcribe.domain import (Classification, EvidenceRecord, IdKind, Opaque
                                  RegionLabel, SpeechRegion, Status)
 from ai_transcribe.evidence import EvidenceWriter
 from ai_transcribe.passes import select_layers
-from test_project import end, fixture, projection, start
+from support.project import end, fixture, projection, start
 
 
 def diarized_projection_and_export_cpu_seconds(tmp_path, segment_count):

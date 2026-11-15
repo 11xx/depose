@@ -13,8 +13,9 @@ from ai_transcribe.convert import (ConversionDescriptor, convert, descriptor_pat
                                   UntimedProjectionError, UnrepresentableTimingError, verify_conversion)
 from ai_transcribe.domain import ErrorCode, EvidenceManifest, Problem, ProviderFailure, Sha256, TimingOrigin, json_bytes
 from ai_transcribe.evidence import verify_bundle
+import support
 
-FIXTURE = Path(__file__).parent / "fixtures" / "conversion"
+FIXTURE = support.FIXTURES / "conversion"
 TIMED = "projection-00000000000000000000000000000004"
 UNTIMED = "projection-00000000000000000000000000000005"
 SYNTHESIZED = "projection-00000000000000000000000000000006"
@@ -561,7 +562,7 @@ def test_long_human_transcript_has_compact_trimmed_utterances(bundle, tmp_path, 
 def test_markdown_notes_only_failed_detectors_across_completed_cores(tmp_path, detector_failed):
     from ai_transcribe.domain import Classification, EvidenceRecord, Processing, ResultKind, Status
     from ai_transcribe.evidence import EvidenceWriter
-    from test_project import P, end, fixture, projection, segment, start
+    from support.project import P, end, fixture, projection, segment, start
 
     classifications = [Classification.UNCLASSIFIED] * 151 + [
         Classification.UNKNOWN if detector_failed else Classification.UNCLASSIFIED]

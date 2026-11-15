@@ -6,43 +6,20 @@ import pytest
 
 from ai_transcribe.convert import convert, read_projection, verify_conversion
 from ai_transcribe.correct import correct
-from ai_transcribe.corrections import SCHEMA, TOKENIZER, UNICODE_POLICY
-from ai_transcribe.domain import ErrorCode, EvidenceManifest, EvidenceRecord, Processing, ProviderFailure, ResultKind, Utterance
+from ai_transcribe.domain import ErrorCode, EvidenceRecord, Processing, ProviderFailure, ResultKind, Utterance
 from ai_transcribe.evidence import read_bytes, verify_bundle
 from ai_transcribe.everyday import render
 from ai_transcribe.provider import job_result, provide
-from test_cohere_route import engine_worker, install
-from test_media_stages import FakeTools
-from test_provider_list import install_assets
-from test_provider_surface import context, fake_worker
-from test_region_pass import FakeAdapter, register
-from test_regions import low, vocal
-
-RULE = {"id": "whisper-spelling", "languages": [], "match": "whispr", "case_policy": "ascii-insensitive",
-        "replacement": "Whisper", "reason": "literal spelling", "action": "apply"}
-
-
-def rules(*items):
-    return json.dumps({"schema": SCHEMA, "tokenizer": TOKENIZER, "unicode_policy": UNICODE_POLICY,
-                       "rules": list(items)}).encode()
+from support.cohere_route import engine_worker, install
+from support.media_stages import FakeTools
+from support.provider_surface import fake_worker
+from support.region_pass import FakeAdapter, register
+from support.regions import low, vocal
+from support.correct import RULE, rules, worker_with, transcribe, contribution
 
 
 def tree(directory):
     return {str(p.relative_to(directory)): p.read_bytes() for p in sorted(directory.rglob("*")) if p.is_file()}
-
-
-def worker_with(text=" whispr then", **options):
-    return lambda *args, **kwargs: fake_worker(*args, text=text, **options, **kwargs)
-
-
-def transcribe(context, tmp_path, *, worker=None, duration=121, adapter=None, install=True, **changes):
-    request, policy, store = context
-    if install:
-        install_assets(policy, tmp_path, profile="cpu")
-    request = replace(request, **changes)
-    provide(request, store=store, policy=policy, runner=FakeTools(duration=duration),
-            worker=worker or worker_with(), region_adapter=adapter)
-    return Path(request.bundle_dir)
 
 
 def offline(monkeypatch):
@@ -57,13 +34,6 @@ def offline(monkeypatch):
                    "ai_transcribe.keys._ask"):
         monkeypatch.setattr(target, refuse)
     return calls
-
-
-def contribution(directory):
-    """The bundle's own contribution: the latest in manifest order, as consumers select it."""
-    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
-    return [r for r in (EvidenceRecord.from_bytes(read_bytes(directory / a.path)) for a in manifest.records)
-            if r.kind == "contribution"][-1]
 
 
 def transformation(directory):

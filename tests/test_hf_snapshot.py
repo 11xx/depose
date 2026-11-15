@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import wave
@@ -9,51 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe.local.assets import LocalError, LocalPaths, MODEL_MANIFEST, digest, read_json, write_json
-from ai_transcribe.local.families import MODEL_PINS, REQUIRED
+from ai_transcribe.local.assets import LocalError, MODEL_MANIFEST, digest, read_json, write_json
 from ai_transcribe.local.licensing import apache_text, declaration, verify_declaration
-from ai_transcribe.local.models import RemoteFile, build_manifest, check_manifest
-from ai_transcribe.local.snapshot import borrow_snapshot
+from ai_transcribe.local.models import build_manifest, check_manifest
 from ai_transcribe.local.models import model_status, verify_model
-from test_local_assets import model_directory
-
-
-@pytest.fixture
-def snapshot(tmp_path):
-    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "owned", config=tmp_path / "config",
-                       hub=tmp_path / "hub")
-    engine = "cohere-transcribe"
-    repo, revision = MODEL_PINS[engine]
-    parent = paths.hub / ("models--" + repo.replace("/", "--"))
-    root = parent / "snapshots" / revision
-    root.mkdir(parents=True)
-    (parent / "blobs").mkdir()
-    content = {name: b"example bytes" for name in REQUIRED[engine]}
-    content.update({"config.json": b'{"auto_map":{"AutoModel":"modeling_cohere_asr.Model"}}',
-                    "tokenizer.json": b'{"model":{"type":"BPE"}}'})
-    for name, body in content.items():
-        blob = parent / "blobs" / hashlib.sha256(body).hexdigest()
-        blob.write_bytes(body)
-        (root / name).symlink_to(blob)
-    card = b"---\nlicense: apache-2.0\n---\nExample model\n"
-
-    class Fetcher:
-        metadata = {"repo": repo, "revision": revision, "license": "apache-2.0"}
-
-        def files(self, *args):
-            return [RemoteFile(name, len(body), hashlib.sha256(body).hexdigest())
-                    for name, body in {**content, "README.md": card}.items()]
-
-        def download(self, repo, revision, file, target):
-            assert file.path == "README.md"
-            target.write_bytes(card)
-
-    return paths, root, engine, repo, revision, Fetcher()
-
-
-def register(snapshot):
-    paths, root, engine, repo, revision, fetcher = snapshot
-    return borrow_snapshot(repo, revision, engine=engine, paths=paths, name="example-model", fetcher=fetcher)
+from support.local_assets import model_directory
+from support.hf_snapshot import register
 
 
 def test_registration_borrows_verified_bytes_and_separates_licence(snapshot):
@@ -125,7 +85,7 @@ def test_borrowed_observations_and_preflight_reuse_inventory_hashes(snapshot, mo
     from ai_transcribe.local.preflight import preflight
     from ai_transcribe.local.runtime import install_runtime
     from ai_transcribe.provider import ProviderPolicy, provider_list
-    from test_local_assets import fake_installer
+    from support.local_assets import fake_installer
     paths, root, *_ = snapshot
     model = register(snapshot)
     install_runtime("cpu", paths=paths, engine="cohere-transcribe", installer=fake_installer)

@@ -1,7 +1,4 @@
-from pathlib import Path
-import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'war'))
 from retention_inventory import inventory
 
 from ai_transcribe.domain import EvidenceManifest, IdKind, OpaqueId, Producer, Processing, Status

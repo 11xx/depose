@@ -9,9 +9,9 @@ from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide, submit
-from test_media_stages import FakeTools
-from test_provider_list import install_assets
-from test_provider_surface import context, fake_worker, records
+from support.media_stages import FakeTools
+from support.provider_list import install_assets
+from support.provider_surface import fake_worker, records
 
 
 def test_local_and_cloud_passes_share_acquisition_map_and_base_plan(context, tmp_path):
@@ -77,7 +77,7 @@ def test_also_shares_cumulative_job_cost_ceiling(context):
 
 
 def test_native_word_timing_selects_qualified_mai_without_alignment(context):
-    from test_cloud_generation import Transport, metadata
+    from support.cloud_generation import Transport, metadata
     request, policy, store = context
     calls = []
     class Replay(Transport):
@@ -123,11 +123,11 @@ def test_cloud_passes_receive_identical_base_core_and_padding_bounds(context):
 @pytest.mark.parametrize("engine,model", [("openai", "gpt-transcribe"), ("openrouter", "microsoft/mai-transcribe-2")])
 @pytest.mark.parametrize("profile", ["cpu", "cuda"])
 def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, monkeypatch, engine, model, profile):
-    from test_cohere_route import install, engine_worker
+    from support.cohere_route import install, engine_worker
     request, policy, store = context
     install(policy, tmp_path, profile)
     if profile == "cuda":
-        from test_gpu_admission import measured
+        from support.gpu_admission import measured
         monkeypatch.setattr("ai_transcribe.local.admission.measure_gpu", lambda: measured(8192))
     calls, uploads = [], []
     aligned_worker = engine_worker(policy, tmp_path, monkeypatch, calls)
@@ -164,7 +164,7 @@ def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, mon
 
 
 def test_chunk_request_defers_word_timing_without_loading_aligner(context, tmp_path, monkeypatch):
-    from test_cohere_route import install, engine_worker
+    from support.cohere_route import install, engine_worker
     request, policy, store = context
     install(policy, tmp_path)
     calls = []
@@ -183,7 +183,7 @@ def test_mai_with_twenty_nine_placements_and_one_null_unit_is_successful_partial
     from ai_transcribe.local import transformer_worker
     from ai_transcribe.local.models import verify_model
     from ai_transcribe.provider import enrich
-    from test_cohere_route import install
+    from support.cohere_route import install
     request, policy, store = context
     install(policy, tmp_path)
     words = [f"palavra{i}" for i in range(1, 30)] + ["é"]

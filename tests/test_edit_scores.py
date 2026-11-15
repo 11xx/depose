@@ -1,12 +1,9 @@
 import itertools
 import random
-import sys
 import tracemalloc
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "war"))
 import local_edit
 from local_scores import align, error_counts
 

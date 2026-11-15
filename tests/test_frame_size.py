@@ -14,10 +14,10 @@ from ai_transcribe.prepare import prepare_audio
 from ai_transcribe.region_policy import RegionPolicy
 from ai_transcribe.regions import RegionSegmenter
 from ai_transcribe.segment import bound_plan, plan_chunks, segment_audio
-from frame_parity_fixture import synthetic_bundle, write_documents
-from phonotope_fixture import summary, track
-from test_media_stages import FakeTools
-from test_regions import MapSegmenter, audio, low, selected
+from support.frame_parity_fixture import synthetic_bundle, write_documents
+from support.phonotope_fixture import summary, track
+from support.media_stages import FakeTools
+from support.regions import MapSegmenter, low, selected
 
 PRODUCER = Producer("example", "1")
 
@@ -98,7 +98,7 @@ def test_bound_plan_checks_the_referenced_region_record_digest(audio):
 
 def test_planning_rechecks_the_native_sidecar_digest(audio):
     reference, writer = audio
-    from test_regions import region_map
+    from support.regions import region_map
     detected_map = region_map(reference, [low(100)], writer=writer)
     detected = segment_audio(reference, writer, segmenter=MapSegmenter(detected_map))
     path = writer.directory / detected_map.options["vocal_evidence"]["reference"]["path"]

@@ -1,6 +1,5 @@
 import json
 import os
-from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 
@@ -10,10 +9,11 @@ from ai_transcribe.domain import Reference, SampleClock, Selection, Sha256
 from ai_transcribe.phonotope import _bundle, _map
 from ai_transcribe.region_policy import RegionPolicy
 from ai_transcribe.regions import RegionSegmenter, _frame_track, _skip_runs
-from frame_parity_fixture import replay_native, synthetic_bundle
-from phonotope_fixture import summary
+from support.frame_parity_fixture import replay_native, synthetic_bundle
+from support.phonotope_fixture import summary
+import support
 
-FIXTURE = json.loads((Path(__file__).parent / "fixtures/regions/frame-parity.json").read_text())
+FIXTURE = json.loads((support.FIXTURES / "regions/frame-parity.json").read_text())
 
 
 @pytest.fixture(params=FIXTURE["cases"], ids=lambda c: c["id"])

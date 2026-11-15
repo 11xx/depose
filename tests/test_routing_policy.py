@@ -12,10 +12,10 @@ from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import ProviderQuery, provide
 from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
 from ai_transcribe.settings import settings_path
-from test_media_stages import FakeTools
-from test_provider_list import install_assets, policy
-from test_provider_surface import context, fake_worker, records
-from test_everyday import command, transcript, current
+from support.media_stages import FakeTools
+from support.provider_list import install_assets
+from support.provider_surface import fake_worker, records
+from support.everyday import transcript, current
 
 
 def one_cloud(monkeypatch, rate=.0075):

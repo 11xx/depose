@@ -13,7 +13,7 @@ import zlib
 
 import numpy as np
 
-from phonotope_fixture import CPU_IDENTITY, LABELS, bundle, canonical, digest, disagreements, span, track
+from support.phonotope_fixture import CPU_IDENTITY, LABELS, bundle, canonical, digest, disagreements, span, track
 
 RATE = 16000
 POLICIES = [

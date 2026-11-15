@@ -6,7 +6,7 @@ from ai_transcribe import catalog
 from ai_transcribe.domain import ErrorCode, ProviderEnvelope, Sha256, json_bytes
 from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
 from ai_transcribe.resolution import PlanRequest, RoutePlan, cloud_fallback_allowed, first_refusal, resolve_plan
-from test_provider_list import install_assets, policy
+from support.provider_list import install_assets
 
 
 def plan(policy, *, query=None, preset=None, route=None):

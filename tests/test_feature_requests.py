@@ -12,13 +12,13 @@ from ai_transcribe.feature_requests import arguments
 from ai_transcribe.provider import ProviderBounds, ProviderQuery, provide, provider_list
 from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
 from ai_transcribe.surface import ProvideRequest, _request
-from test_everyday import command
-from test_media_stages import FakeTools
-from test_provider_list import install_assets, policy
-from test_cloud_turns import ConfirmedMai
-from test_provider_surface import context, records, summary
+from support.media_stages import FakeTools
+from support.provider_list import install_assets
+from support.cloud_turns import ConfirmedMai
+from support.provider_surface import records, summary
+import support
 
-FIXTURES = Path(__file__).parent / "fixtures/cloud"
+FIXTURES = support.FIXTURES / "cloud"
 BASE = ("example.wav", "example-bundle")
 
 

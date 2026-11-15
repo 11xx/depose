@@ -1,8 +1,6 @@
 import json
-import sys
 from dataclasses import replace
 from decimal import Decimal
-from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -12,10 +10,9 @@ from ai_transcribe.evidence import read_bytes
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import ProviderPolicy
-from test_local_benchmark import manifest, no_gpu_sampler
-from test_media_stages import FakeTools
+from support.local_benchmark import manifest, no_gpu_sampler
+from support.media_stages import FakeTools
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "war"))
 import cloud_benchmark as cloud
 import local_benchmark as bench
 from local_corpus import load_corpus
@@ -484,7 +481,7 @@ def test_each_retry_obeys_shared_spend_guard(tmp_path, monkeypatch, overrun):
 
 def test_transport_upload_subdivision_stays_inside_reserved_cost(tmp_path, monkeypatch):
     from ai_transcribe import catalog
-    from test_cloud import TransportTools
+    from support.cloud import TransportTools
 
     candidates = catalog.cloud_candidates()
     model = "assemblyai/universal-3-5-pro"
@@ -507,7 +504,7 @@ def test_transport_upload_subdivision_stays_inside_reserved_cost(tmp_path, monke
 
 def test_unencodable_cloud_arm_retains_failure_without_dispatch(tmp_path, monkeypatch):
     from ai_transcribe import catalog
-    from test_cloud import TransportTools
+    from support.cloud import TransportTools
 
     candidates = catalog.cloud_candidates()
     model = "assemblyai/universal-3-5-pro"
@@ -531,7 +528,8 @@ def test_persistent_ledger_cannot_overlap_result_artifacts(tmp_path):
 
 def test_cloud_region_reservation_matches_each_consumer_plan(tmp_path):
     from ai_transcribe.local.assets import LocalPaths
-    from test_benchmark_regions import Adapter, low, vocal, registered
+    from support.benchmark_regions import Adapter, registered
+    from support.regions import low, vocal
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     registered(paths, tmp_path)
@@ -549,7 +547,7 @@ def test_cloud_region_reservation_matches_each_consumer_plan(tmp_path):
 @pytest.mark.parametrize("failure", [None, "inference"])
 @pytest.mark.parametrize("native", [False, True])
 def test_cloud_plus_local_alignment_uses_existing_evidence_pass(tmp_path, monkeypatch, failure, native):
-    from test_cohere_route import install, engine_worker
+    from support.cohere_route import install, engine_worker
     from ai_transcribe.local.assets import LocalPaths
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")

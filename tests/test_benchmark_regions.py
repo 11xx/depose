@@ -7,27 +7,13 @@ from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import Classification, ErrorCode, Problem, ProviderFailure
 from ai_transcribe.local.assets import LocalError, LocalPaths
 from ai_transcribe.evidence import verify_bundle
-from test_local_benchmark import bench, manifest, load_corpus, no_gpu_sampler, owned, FakeMedia
-from test_region_pass import register
-from test_phonotope import executable as phonotope_executable, detection
-from test_regions import audio, low, vocal, region_map, MapSegmenter
+import local_benchmark as bench
+from support.local_benchmark import manifest, no_gpu_sampler, FakeMedia
+from local_corpus import load_corpus
+from support.phonotope import executable as phonotope_executable, detection
+from support.regions import low, vocal, region_map, MapSegmenter
 from local_scores import interval_audit
-
-
-class Adapter:
-    def __init__(self, cells, failure=None):
-        self.cells, self.failure, self.calls = cells, failure, []
-
-    def classify(self, reference, executable, *, work_directory, options, writer):
-        self.calls.append(reference.content.sha256)
-        if self.failure:
-            raise self.failure
-        return region_map(reference, self.cells, writer=writer)
-
-
-def registered(paths, tmp_path):
-    from types import SimpleNamespace
-    register(SimpleNamespace(paths=paths), tmp_path)
+from support.benchmark_regions import Adapter, registered
 
 
 @pytest.mark.parametrize("cells,options,floor", [
@@ -251,7 +237,7 @@ def test_retained_control_audit_uses_evidence_and_never_overwrites_reports(tmp_p
     import hashlib
     import control_audit
     if compact_maps:
-        from test_region_attribution import force_compact_maps
+        from support.region_attribution import force_compact_maps
         force_compact_maps(monkeypatch)
 
     paths, install = owned
@@ -288,7 +274,7 @@ def test_retained_control_audit_uses_evidence_and_never_overwrites_reports(tmp_p
 
 
 def test_whisper_unskipped_benchmark_arms_preserve_fixed_plan(tmp_path, owned):
-    from test_provider_surface import records
+    from support.provider_surface import records
 
     paths, install = owned
     install()
@@ -438,7 +424,7 @@ def test_stratum_totals_keep_failed_diagnostics_and_missing_audits_separate():
 
 def test_cohere_observe_and_gate_dispatch_passes_on_same_map(tmp_path, monkeypatch):
     from ai_transcribe.provider import ProviderPolicy
-    from test_cohere_route import install, engine_worker
+    from support.cohere_route import install, engine_worker
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     policy = ProviderPolicy(paths=paths, credentials={})
@@ -469,7 +455,7 @@ def test_cohere_observe_and_gate_dispatch_passes_on_same_map(tmp_path, monkeypat
 
 
 def test_selected_region_audits_follow_shifted_source_clock(tmp_path, owned):
-    from test_media_stages import FakeTools
+    from support.media_stages import FakeTools
 
     paths, install = owned
     install()
@@ -552,7 +538,7 @@ def test_control_floor_disables_only_trusted_vocal_presence_vetoes(audio, uncert
 def test_control_insertion_counts_use_verified_projections_instead_of_report_counts(tmp_path):
     import control_audit
     from ai_transcribe.evidence import _projection
-    from test_evidence import bundle
+    from support.evidence import bundle
 
     directory = tmp_path / "media"
     manifest = bundle(directory)

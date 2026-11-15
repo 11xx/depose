@@ -13,48 +13,12 @@ from ai_transcribe.domain import Processing, IdKind, OpaqueId
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.everyday import _cost, _route_report, render
 from ai_transcribe.provider import provide, run
-from test_cloud import TransportTools
-from test_cloud_timing import qualified, response
-from test_provider_surface import context, records, summary
+from support.cloud import TransportTools
+from support.cloud_timing import qualified, response
+from support.provider_surface import records, summary
+from support.cloud_generation import DATED_MODEL, metadata, Transport, execute
 
-DATED_MODEL = "microsoft/mai-transcribe-2-20260903"
-
-
-def metadata(generation_id, cost=.001694444, **fields):
-    return HTTPResponse(200, json.dumps({"data": {"id": generation_id, "api_type": "stt",
-        "model": DATED_MODEL, "provider_name": "Azure", "total_cost": cost,
-        "finish_reason": None, "cancelled": False,
-        "provider_responses": [{"provider_name": "Azure", "status": 200}], **fields}}).encode())
-
-
-@pytest.fixture(autouse=True)
-def isolated_lookup_clock(monkeypatch):
-    monkeypatch.setattr("ai_transcribe.cloud_generation._next_query", 0.0)
-    monkeypatch.setattr("ai_transcribe.cloud_generation.time.sleep", lambda _: None)
-
-
-class Transport:
-    def __init__(self, bodies=None, lookup=None):
-        self.events = []
-        self.bodies = iter(bodies or [HTTPResponse(200, b'{"text":"Example"}',
-                                                 headers={"X-Generation-ID": "gen-example"})])
-        self.lookup = lookup or metadata
-
-    def __call__(self, request):
-        self.events.append(("transcription", request.backend))
-        return next(self.bodies)
-
-    def generation(self, generation_id, *, timeout):
-        assert 0 < timeout <= 2
-        self.events.append(("lookup", generation_id))
-        return self.lookup(generation_id)
-
-
-def execute(context, transport, **options):
-    request, policy, store = context
-    result = provide(replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", **options),
-        store=store, policy=policy, runner=TransportTools(duration=1), http_transport=transport)
-    return result, Path(request.bundle_dir)
+pytestmark = pytest.mark.usefixtures("isolated_lookup_clock")
 
 
 def test_exact_cost_identity_usage_and_reuse(context, tmp_path, capsys):
@@ -226,7 +190,7 @@ def test_live_mai_fixture_replayed_without_diarization_is_not_qualified_timing(c
     # Rejects native timing accepted for a request shape the retained qualification never observed.
     from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
     from ai_transcribe.cloud_timing import normalize
-    from test_project import fixture
+    from support.project import fixture
 
     retained = response('mai-qualification-2026-10-06')
     request, _, _ = context
@@ -255,7 +219,7 @@ def test_live_mai_fixture_replayed_without_diarization_is_not_qualified_timing(c
     ('nonmonotonic-words', 'nonmonotonic-words'),
 ])
 def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatch, failure, reason):
-    from test_cohere_route import install, engine_worker
+    from support.cohere_route import install, engine_worker
     from ai_transcribe.local import transformer_worker
     retained = response('mai-qualification-2026-10-06')
     raw = retained['response']
@@ -396,7 +360,7 @@ def test_real_get_transport_uses_auth_query_and_bounds(monkeypatch):
 
 @pytest.mark.parametrize("lookup_result", ["failed", "not-published", "new-version", "invalid-timing"])
 def test_qualified_route_aligns_after_unusable_generation_timing(context, tmp_path, monkeypatch, lookup_result):
-    from test_cohere_route import install, engine_worker
+    from support.cohere_route import install, engine_worker
     candidate = qualified()
     candidate = replace(candidate, structured_timing=replace(candidate.structured_timing, reported_model=DATED_MODEL))
     original = catalog.cloud_candidates

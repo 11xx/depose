@@ -3,7 +3,23 @@ import os
 
 import pytest
 
+pytest.register_assert_rewrite("support")
+
 COMMAND_TIMEOUT = "AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT"
+
+# Support modules whose fixtures every test module may request by name.
+pytest_plugins = (
+    "support.cloud_generation",
+    "support.cloud_retry",
+    "support.everyday",
+    "support.hf_snapshot",
+    "support.local_assets",
+    "support.local_benchmark",
+    "support.provider_list",
+    "support.provider_surface",
+    "support.regions",
+    "support.transformer_worker",
+)
 
 
 @pytest.fixture(scope="session")

@@ -7,9 +7,9 @@ import pytest
 import zstandard as zstd
 
 from ai_transcribe import _archive as archive, _durability as disk
-from ai_transcribe.domain import EvidenceManifest, Producer, Sha256
-from ai_transcribe.evidence import EvidenceWriter, verify_bundle
-from test_evidence import bundle, writer
+from ai_transcribe.domain import EvidenceManifest, Sha256
+from ai_transcribe.evidence import verify_bundle
+from support.evidence import bundle, writer
 
 
 def test_archival_marker_preserves_literal_zstd_frames(tmp_path):

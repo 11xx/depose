@@ -8,9 +8,8 @@ import pytest
 from ai_transcribe.cloud import _multipart
 from ai_transcribe.domain import IdKind, OpaqueId, Sha256, ProviderFailure, json_bytes
 from ai_transcribe.request_payload import assemble, recipe, validate, reconstruct_request
-from ai_transcribe.evidence import EvidenceWriter, verify_bundle, read_bytes
-from test_evidence import writer
-from test_provider_surface import context
+from ai_transcribe.evidence import verify_bundle, read_bytes
+from support.evidence import writer
 
 
 @pytest.mark.parametrize("mode", ["digest", "full"])
@@ -20,8 +19,8 @@ def test_caller_retention_is_recorded_without_embedding_job_store_audio(context,
     from ai_transcribe.provider import provide
     from ai_transcribe.request_payload import reconstruct_snapshot
     from ai_transcribe.domain import Processing
-    from test_cloud import TransportTools
-    from test_provider_surface import records
+    from support.cloud import TransportTools
+    from support.provider_surface import records
 
     request, policy, store = context
     engine, model = route.split(":", 1)
@@ -170,16 +169,15 @@ def test_recipe_regenerates_from_moved_source_or_retained_bundle(context, tmp_pa
     from pathlib import Path
     from ai_transcribe.cloud import HTTPResponse
     from ai_transcribe.provider import provide
-    from ai_transcribe.request_payload import reconstruct_snapshot
     from ai_transcribe.domain import EvidenceManifest
-    from test_media_stages import FakeTools
+    from support.media_stages import FakeTools
 
     request, policy, store = context
     payloads = []
     def transport(payload):
         payloads.append(payload.body)
         return HTTPResponse(200, b'{"text":"Example transcript"}')
-    result = provide(replace(request, engine="openai", model="gpt-transcribe", retain_source=retain_source),
+    provide(replace(request, engine="openai", model="gpt-transcribe", retain_source=retain_source),
         store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     directory = Path(request.bundle_dir)
     moved = tmp_path / "moved.webm"

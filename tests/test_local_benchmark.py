@@ -1,10 +1,7 @@
 from ai_transcribe.evidence import read_bytes
 import copy
 import json
-import shlex
 import subprocess
-import sys
-import wave
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,17 +9,14 @@ import pytest
 
 from ai_transcribe.domain import SampleClock
 from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.local.assets import MODEL_MANIFEST, LocalPaths, write_json
-from ai_transcribe.local.models import build_manifest, import_model
-from ai_transcribe.local.runtime import install_runtime
-from test_provider_surface import context
+from ai_transcribe.local.assets import LocalPaths
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "war"))
 import benchmark as cloud
 import local_benchmark as bench
-from local_corpus import SCHEMA, load_corpus
+from local_corpus import load_corpus
 from local_resources import ResourceSampler, gpu_memory
 from local_scores import align, error_counts, normalize, score
+from support.local_benchmark import manifest, FakeMedia, no_gpu_sampler
 
 
 def word(text, start, end, timing="word"):
@@ -126,18 +120,6 @@ def test_source_clock_overlap_ownership_and_segment_fallback():
     assert words[-1]["timing"] == "segment"
 
 
-def manifest(tmp_path, clips=None):
-    source = tmp_path / "synthetic.webm"
-    source.write_bytes(b"synthetic audio")
-    clip = {"id": "synthetic", "path": source.name, "language": "en", "duration": 61.25,
-            "tags": ["technical"], "reference_segments": [{"start": 0, "end": 1, "text": "Example"}],
-            "word_boundaries": [{"start": 0, "end": 1,
-                                 "words": [{"start": .25, "end": .75, "text": "Example"}]}]}
-    path = tmp_path / "corpus.json"
-    path.write_text(json.dumps({"schema": SCHEMA, "recordings": clips or [clip]}))
-    return path, clip
-
-
 @pytest.mark.parametrize("defect", ["duration", "language", "tags", "id", "bounds", "words", "url", "duplicate"])
 def test_manifest_rejects_invalid_annotations(tmp_path, defect):
     path, clip = manifest(tmp_path)
@@ -221,86 +203,11 @@ def test_nvidia_query_uses_mib(monkeypatch):
     assert gpu_memory("fixture-smi")["0"]["used_bytes"] == 1024 ** 3
 
 
-class FakeMedia:
-    def __call__(self, argv):
-        stderr, stdout = b"", b""
-        if argv[1] == "-version":
-            stdout = b"fixture media tool 1"
-        elif argv[0] == "ffprobe":
-            stdout = json.dumps({"format": {"format_name": "webm", "duration": "61.25"},
-                                 "streams": [{"codec_type": "audio", "codec_name": "opus"}]}).encode()
-        else:
-            assert argv[0] == "ffmpeg"
-            with wave.open(argv[-1], "wb") as out:
-                out.setnchannels(1)
-                out.setsampwidth(2)
-                out.setframerate(16000)
-                out.writeframes(b"\0\0" * 980000)
-            stderr = b"[Parsed_ashowinfo_0 @ fixture] n:0 pts:0 pts_time:0 fmt:s16 rate:16000 nb_samples:980000\n"
-        return subprocess.CompletedProcess(argv, 0, stdout, stderr)
-
-
-FAKE_ENGINE = '''
-from types import SimpleNamespace
-class WhisperModel:
-    def __init__(self, path, device, compute_type, local_files_only, download_root):
-        assert local_files_only
-        self.model = SimpleNamespace(device=device, compute_type=compute_type)
-        self.feature_extractor = SimpleNamespace(sampling_rate=16000)
-        self.calls = 0
-    def transcribe(self, audio, **options):
-        assert options == {"language": "en", "vad_filter": False, "temperature": 0.0,
-                           "beam_size": 5, "condition_on_previous_text": False, "word_timestamps": True}
-        start = .25 if self.calls == 0 else 1.25
-        self.calls += 1
-        def segments():
-            if not SILENT:
-                yield {"text": " Example", "start": start, "end": start + .5,
-                       "words": [{"word": " Example", "start": start, "end": start + .5}],
-                       "no_speech_prob": .1}
-            if FAIL:
-                raise RuntimeError("synthetic failure")
-        return segments(), {"language": "en"}
-'''
-
-
-@pytest.fixture
-def owned(tmp_path):
-    paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
-    model = tmp_path / "model"
-    model.mkdir()
-    for name, body in {"model.bin": b"fake weights", "config.json": b"{}", "tokenizer.json": b'{"model":{}}',
-                       "preprocessor_config.json": b"{}", "vocabulary.json": b"[]"}.items():
-        (model / name).write_bytes(body)
-    write_json(model / MODEL_MANIFEST, build_manifest(model, repo="example/model", revision="a" * 40))
-    import_model(model, name="large-v3", paths=paths)
-    import_model(model, name="turbo", paths=paths)
-    def install(*, silent=False, fail=False):
-        def installer(root, lock, requirements):
-            site = root / "env/lib/python3.12/site-packages"
-            site.mkdir(parents=True)
-            (site / "faster_whisper.py").write_text(f"SILENT={silent!r}\nFAIL={fail!r}\n" + FAKE_ENGINE)
-            binary = root / "env/bin/python"
-            binary.parent.mkdir(parents=True)
-            bootstrap = f"import sys,runpy;sys.path.insert(0,{str(site)!r});runpy.run_module('ai_transcribe.local.worker',run_name='__main__')"
-            binary.write_text("#!/bin/sh\nshift 4\nexec " + shlex.quote(sys.executable) + " -I -B -c " +
-                              shlex.quote(bootstrap) + ' "$@"\n')
-            binary.chmod(0o700)
-            return {"python_path": "env/bin/python", "site_packages": site.relative_to(root).as_posix(),
-                    "python_version": lock["python"]["version"], "versions": lock["distributions"]}
-        install_runtime("cuda", paths=paths, installer=installer)
-    return paths, install
-
-
-def no_gpu_sampler(interval):
-    return ResourceSampler(interval, rss_reader=lambda: 1024 ** 2, gpu_reader=lambda: {})
-
-
 @pytest.mark.parametrize("model,compute,peak", [("large-v3", "float16", 4200),
     ("large-v3", "int8_float16", 2300), ("turbo", "float16", 3000)])
 def test_benchmark_admission_uses_catalog_model(tmp_path, owned, monkeypatch, model, compute, peak):
     from ai_transcribe.local import admission
-    from test_gpu_admission import measured
+    from support.gpu_admission import measured
 
     paths, install = owned
     install()
@@ -321,9 +228,9 @@ def test_benchmark_admission_uses_catalog_model(tmp_path, owned, monkeypatch, mo
 
 
 def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path, monkeypatch):
-    from test_cohere_route import install as install_stages, engine_worker
+    from support.cohere_route import install as install_stages, engine_worker
     from ai_transcribe.provider import ProviderPolicy
-    from test_media_stages import FakeTools
+    from support.media_stages import FakeTools
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     policy = ProviderPolicy(paths=paths, credentials={})
@@ -494,8 +401,8 @@ def test_cloud_benchmark_recognizes_successful_provider_manifest(tmp_path):
 
 @pytest.mark.parametrize("passes", [[], ["qwen3-align"]])
 def test_cohere_pass_is_optional_and_retains_text_on_alignment_failure(tmp_path, monkeypatch, passes):
-    from test_cohere_route import install, engine_worker
-    from test_media_stages import FakeTools
+    from support.cohere_route import install, engine_worker
+    from support.media_stages import FakeTools
     from ai_transcribe.provider import ProviderPolicy
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
@@ -522,16 +429,16 @@ def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(cont
     from dataclasses import replace
     from ai_transcribe.cloud import HTTPResponse
     from ai_transcribe.provider import provide
-    from test_cohere_route import install, engine_worker
-    from test_enrich import tree
-    from test_media_stages import FakeTools
+    from support.cohere_route import install, engine_worker
+    from support.enrich import tree
+    from support.media_stages import FakeTools
 
     request, policy, store = context
     adapter = None
     if compact_maps:
-        from test_region_attribution import force_compact_maps
-        from test_region_pass import register, FakeAdapter
-        from test_regions import vocal
+        from support.region_attribution import force_compact_maps
+        from support.region_pass import register, FakeAdapter
+        from support.regions import vocal
         force_compact_maps(monkeypatch)
         register(policy, tmp_path)
         adapter = FakeAdapter([vocal(61.25, singing=True)])
@@ -570,8 +477,6 @@ def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(cont
     assert report["passes"][0]["retained"]
     assert tree(source) == before
     assert verify_bundle(tmp_path / "results/synthetic/run-001/evidence") == ()
-
-
 
 
 @pytest.mark.parametrize("arm", [
@@ -615,8 +520,8 @@ def test_missing_retained_mapping_is_explicitly_skipped(tmp_path):
 
 
 def test_truncated_cohere_never_dispatches_alignment(tmp_path, monkeypatch):
-    from test_cohere_route import install, engine_worker
-    from test_media_stages import FakeTools
+    from support.cohere_route import install, engine_worker
+    from support.media_stages import FakeTools
     from ai_transcribe.provider import ProviderPolicy
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")

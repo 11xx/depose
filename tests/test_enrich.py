@@ -8,13 +8,11 @@ from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure, ResultKind
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import enrich, job_result, provide, run
-from test_cohere_route import install, engine_worker
-from test_media_stages import FakeTools
-from test_provider_surface import context, records
-
-
-def tree(directory):
-    return {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+from support.cohere_route import install, engine_worker
+from support.media_stages import FakeTools
+from support.provider_surface import records
+from support.enrich import tree
+import support
 
 
 @pytest.mark.parametrize("aligned,legacy", [("left", False), ("right", False), ("both", False), ("both", True)])
@@ -33,7 +31,7 @@ def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_
         original_project = surface.project
         def legacy_project(*args, **kwargs):
             projection = original_project(*args, **kwargs, text_ownership=False)
-            options = json.loads(read_bytes(Path(__file__).parent / "fixtures/enrich/legacy-header-options.json").decode("utf-8"))
+            options = json.loads(read_bytes(support.FIXTURES / "enrich/legacy-header-options.json").decode("utf-8"))
             return replace(projection, header=replace(projection.header, options=options))
         monkeypatch.setattr(surface, "project", legacy_project)
     responses = iter([left, right])
@@ -230,8 +228,8 @@ def test_language_only_contribution_does_not_decode_text(context, tmp_path, monk
     from types import SimpleNamespace
     from ai_transcribe.local import worker as whisper_worker
     from ai_transcribe.local.models import verify_model
-    from test_provider_list import install_assets
-    from test_provider_surface import fake_worker
+    from support.provider_list import install_assets
+    from support.provider_surface import fake_worker
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     original = provide(request, store=store, policy=policy, runner=FakeTools(duration=3), worker=fake_worker)

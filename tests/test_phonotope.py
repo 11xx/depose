@@ -2,7 +2,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import time
 from types import SimpleNamespace
 from dataclasses import replace
@@ -11,26 +10,18 @@ from pathlib import Path
 import pytest
 
 from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import Classification, CoverageState, ErrorCode, Processing, ResultKind, Selection, SpeechMap
+from ai_transcribe.domain import Classification, CoverageState, ErrorCode, Processing, ResultKind, Selection
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.convert import convert, verify_conversion
-from ai_transcribe.local.executable import PinnedExecutable, register_executable
+from ai_transcribe.local.executable import PinnedExecutable
 from ai_transcribe.region_pass import PhonotopeRegionsAdapter
 from ai_transcribe.surface import provide
-from test_media_stages import FakeTools
-from test_provider_list import install_assets
-from test_provider_surface import context, fake_worker, records
-from test_region_pass import projections
-from test_regions import audio
-from phonotope_fixture import bundle, CPU_IDENTITY
-
-
-def executable(tmp_path, paths, mode):
-    binary = tmp_path / "phonotope-example"
-    body = read_bytes(Path(__file__).with_name("phonotope_fixture.py")).decode("utf-8")
-    binary.write_text(f"#!{sys.executable}\n" + body + f"\nmain({mode!r})\n")
-    binary.chmod(0o755)
-    return register_executable("phonotope", binary, paths=paths)
+from support.media_stages import FakeTools
+from support.provider_list import install_assets
+from support.provider_surface import fake_worker, records
+from support.region_pass import projections
+from support.phonotope_fixture import bundle, CPU_IDENTITY
+from support.phonotope import executable, detection
 
 
 def native_executable(version_timeout):
@@ -42,11 +33,6 @@ def native_executable(version_timeout):
         return subprocess.run([str(binary), *arguments], check=True, capture_output=True, timeout=timeout)
 
     return SimpleNamespace(identity={"version": version}, run=run)
-
-
-def detection(directory):
-    record = next(r for r in records(directory) if r.kind == "segmentation" and r.options.get("schema") == "phonotope-regions/1")
-    return SpeechMap.from_dict(record.data["speech_map"])
 
 
 def retain_evidence_document(writer, body):
@@ -64,7 +50,7 @@ def test_sparse_native_spikes_do_not_select_whole_partition_cells(audio, tmp_pat
     from ai_transcribe.regions import RegionSegmenter
     from ai_transcribe.region_policy import RegionPolicy
     from ai_transcribe.segment import segment_audio
-    from test_regions import MapSegmenter
+    from support.regions import MapSegmenter
 
     reference, writer = audio
     paths = LocalPaths(data=tmp_path / "local", cache=tmp_path / "cache", config=tmp_path / "config")
@@ -483,7 +469,7 @@ def test_region_projections_lyrics_and_empty_vocal_reviews(context, tmp_path, mo
     assert result.status.processing is Processing.SUCCEEDED
     directory = Path(request.bundle_dir)
     rows = projections(directory)[0][1]
-    utterances = [r for r in rows if r["kind"] == "utterance"]
+    [r for r in rows if r["kind"] == "utterance"]
     from ai_transcribe.convert import read_projection
     _, recovered = read_projection(directory)
     assert any(l.label == "singing" for u in recovered if u.kind == "utterance" for l in u.labels) == (mode == "singing")
@@ -525,7 +511,7 @@ def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path, command_
     from ai_transcribe.local.assets import LocalPaths
 
     prepared, writer = audio
-    paths = LocalPaths(data=tmp_path / "local", cache=tmp_path / "cache", config=tmp_path / "config", hub=tmp_path / "hub")
+    LocalPaths(data=tmp_path / "local", cache=tmp_path / "cache", config=tmp_path / "config", hub=tmp_path / "hub")
     binary = Path(os.environ["PHONOTOPE_BIN"]).absolute()
     pinned = native_executable(command_timeout)
     result = PhonotopeRegionsAdapter().classify(prepared, pinned, work_directory=tmp_path,
@@ -712,7 +698,7 @@ def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_p
     from ai_transcribe.everyday import _records
     from ai_transcribe.enrich import enrich
     from ai_transcribe.surface import job_result
-    from historical_phonotope_fixture import HistoricalAdapter
+    from support.historical_phonotope_fixture import HistoricalAdapter
 
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -755,8 +741,8 @@ def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_p
 def test_historical_bundle_verifies_identity_and_member_binding(audio, tmp_path, damage):
     from ai_transcribe.domain import Sha256
     from ai_transcribe.segment import segment_audio
-    from test_regions import MapSegmenter
-    from historical_phonotope_fixture import HistoricalAdapter
+    from support.regions import MapSegmenter
+    from support.historical_phonotope_fixture import HistoricalAdapter
 
     reference, writer = audio
     speech_map = HistoricalAdapter().classify(reference, None, work_directory=tmp_path, options={}, writer=writer)
@@ -787,7 +773,7 @@ def test_historical_bundle_verifies_identity_and_member_binding(audio, tmp_path,
 
 def test_generic_segmentation_bundle_options_do_not_claim_phonotope_identity(audio):
     from ai_transcribe.segment import FixedSegmenter, segment_audio
-    from test_regions import MapSegmenter
+    from support.regions import MapSegmenter
 
     reference, writer = audio
     source = replace(FixedSegmenter().segment(reference), options={"bundle": {"opaque": "example"}})
@@ -840,7 +826,7 @@ def test_resolved_devices_and_null_cpu_identity_survive_ingestion(context, tmp_p
 @pytest.mark.parametrize("field", ["disagreement-kind", "requested-device", "smoothing-frames", "nullable-device"])
 def test_earlier_prerelease_shapes_are_incompatible(audio, tmp_path, field):
     from ai_transcribe.phonotope import EVIDENCE, retained_document
-    from historical_phonotope_fixture import historical_bundle
+    from support.historical_phonotope_fixture import historical_bundle
 
     reference, writer = audio
     directory = tmp_path / "prerelease"

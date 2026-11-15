@@ -10,9 +10,9 @@ from ai_transcribe.cloud import _multipart
 from ai_transcribe.cloud_timing import structured_request
 from ai_transcribe.domain import Sha256
 from ai_transcribe.provider import ProviderBounds, ProviderQuery, provider_list
-from test_provider_list import policy
+import support
 
-FIXTURES = Path(__file__).parent / 'fixtures/features'
+FIXTURES = support.FIXTURES / 'features'
 
 
 def test_default_wire_goldens_cover_every_cloud_candidate():

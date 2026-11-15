@@ -14,9 +14,8 @@ from ai_transcribe.prepare import prepare_audio
 from ai_transcribe.settings import read_settings, settings_path
 from ai_transcribe.surface import ProvideRequest, submit
 from ai_transcribe.jobs import JobStore
-from test_evidence import writer
-from test_media_stages import FakeTools
-from test_provider_surface import context
+from support.evidence import writer
+from support.media_stages import FakeTools
 
 CONFIG = {"custodian": "mediahold", "root": "/srv/media/archive",
           "archive_id": "00000000-0000-0000-0000-000000000001"}
@@ -27,7 +26,7 @@ def records(output):
 
 
 def acquisition(output, source, *, retain=False):
-    acquired = acquire_local(source, output, retain_source=retain, runner=FakeTools(duration=1))
+    acquire_local(source, output, retain_source=retain, runner=FakeTools(duration=1))
     return next(r for r in records(output) if r.kind == "acquisition")
 
 
@@ -182,7 +181,7 @@ def test_running_historical_snapshot_retains_prepared_audio_after_settings_chang
     from ai_transcribe.cloud import HTTPResponse
     from ai_transcribe.provider import run
     from ai_transcribe.domain import Processing
-    from test_provider_surface import records as bundle_records
+    from support.provider_surface import records as bundle_records
 
     request, policy, store = context
     snapshot = replace(request, engine="openai", model="gpt-transcribe").to_dict()

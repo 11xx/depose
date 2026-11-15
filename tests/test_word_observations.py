@@ -9,12 +9,13 @@ from ai_transcribe.convert import convert, verify_conversion
 from ai_transcribe.domain import Processing, Sha256, TimingOrigin
 from ai_transcribe.evidence import read_bytes, verify_bundle
 from ai_transcribe.provider import provide
-from test_media_stages import FakeTools
-from test_project import end, fixture, projection, start
-from test_provider_list import install_assets
-from test_provider_surface import context, fake_worker, records, summary
+from support.media_stages import FakeTools
+from support.project import end, fixture, projection, start
+from support.provider_list import install_assets
+from support.provider_surface import fake_worker, records, summary
+import support
 
-FIXTURES = Path(__file__).parent / "fixtures/cloud"
+FIXTURES = support.FIXTURES / "cloud"
 
 
 class Scribe:
@@ -192,7 +193,7 @@ def test_corrected_projection_carries_no_word_observations(context, tmp_path):
     # Rejects confidence carried onto corrected words, which their producer never scored.
     from ai_transcribe.convert import read_projection
     from ai_transcribe.correct import correct
-    from test_correct import RULE, contribution, rules, transcribe
+    from support.correct import RULE, contribution, rules, transcribe
     source = transcribe(context, tmp_path, worker=probability_worker(" whispr then"), duration=1,
                         features={"word_confidence": "require"})
     destination = Path(correct(source, rules(RULE), store=context[2]).data["bundle_dir"])

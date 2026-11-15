@@ -8,7 +8,6 @@ import pytest
 from ai_transcribe.domain import IdKind, OpaqueId, Processing, Sha256, Status, json_bytes
 from ai_transcribe.jobs import AttemptOutcome, AttemptRecord, JobStore, AttemptState
 from ai_transcribe.request_payload import assemble, reconstruct_snapshot
-from test_provider_surface import context
 
 
 def legacy_request(audio):
@@ -96,7 +95,7 @@ def test_compacted_cloud_jobs_resume_observe_and_replay_without_dispatch(context
     import httpx
     from ai_transcribe.cloud import HTTPRequest, HTTPResponse
     from ai_transcribe.provider import provide, job_status, run
-    from test_media_stages import FakeTools
+    from support.media_stages import FakeTools
 
     request, policy, store = context
     request = replace(request, engine="openrouter", model="microsoft/mai-transcribe-2")
@@ -127,7 +126,7 @@ def test_compacted_cloud_jobs_resume_observe_and_replay_without_dispatch(context
 
 
 def test_compacted_legacy_snapshot_can_read_verified_historical_body(tmp_path):
-    from test_evidence import writer
+    from support.evidence import writer
     request, body = legacy_request(b"Example audio")
     with writer(tmp_path / "bundle") as output:
         output.add_bytes(body, extension="bin", role="http-request-body")

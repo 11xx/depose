@@ -11,32 +11,19 @@ from ai_transcribe.catalog.presets import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse, OpenAIEngine, OpenRouterEngine
 from ai_transcribe.cloud_timing import normalize, structured_request
 from ai_transcribe.cloud_turns import DEFAULTS, assemble, policy, regroup
-from ai_transcribe.domain import Classification, ErrorCode, Processing
+from ai_transcribe.domain import Classification, Processing
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide, run
 from ai_transcribe.settings import settings_path
 from ai_transcribe.surface import ProvideRequest
-from test_cloud_timing import qualified
-from test_media_stages import FakeTools
-from test_project import end, fixture, projection, start
-from test_provider_surface import context, records, summary
+from support.cloud_timing import qualified
+from support.media_stages import FakeTools
+from support.project import end, fixture, projection, start
+from support.provider_surface import records, summary
+from support.cloud_turns import ConfirmedMai
+import support
 
-FIXTURES = Path(__file__).parent / "fixtures/cloud"
-
-
-class ConfirmedMai:
-    """Serves one recorded MAI body and confirms each generation as the qualified Azure supplier."""
-
-    def __init__(self, body):
-        self.body, self.calls = body, []
-
-    def __call__(self, payload):
-        self.calls.append(json.loads(payload.body))
-        return HTTPResponse(200, self.body, headers={"x-generation-id": "gen-example"})
-
-    def generation(self, identifier, *, timeout):
-        return HTTPResponse(200, json.dumps({"data": {"id": identifier, "api_type": "stt",
-            "model": "microsoft/mai-transcribe-2-20260903", "provider_name": "Azure"}}).encode())
+FIXTURES = support.FIXTURES / "cloud"
 
 
 def response(name="alternating-speakers"):

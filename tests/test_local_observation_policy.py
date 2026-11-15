@@ -4,7 +4,6 @@ import pytest
 
 from ai_transcribe.provider import ProviderPolicy, ProviderQuery
 from ai_transcribe.resolution import PlanRequest, resolve_plan
-from test_local_assets import paths
 
 
 @pytest.mark.parametrize("plan_request", [PlanRequest(ProviderQuery(1), backend="openai"),

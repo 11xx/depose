@@ -12,23 +12,18 @@ from ai_transcribe.evidence import read_bytes
 from ai_transcribe.feature_requests import arguments as feature_arguments
 from ai_transcribe.provider import ProviderPolicy, ProviderQuery, run
 from ai_transcribe.resolution import PlanRequest, RoutePlan, resolve_plan
-from ai_transcribe.settings import DEFAULTS, effective_policy, settings_path
+from ai_transcribe.settings import DEFAULTS, effective_policy
 from ai_transcribe.surface import ProvideRequest, _request, submit
 from ai_transcribe.jobs import JobStore
-from test_cloud_turns import ConfirmedMai
-from test_media_stages import FakeTools
-from test_provider_list import install_assets, policy
-from test_provider_surface import context, records
+from support.cloud_turns import ConfirmedMai
+from support.media_stages import FakeTools
+from support.provider_list import install_assets
+from support.provider_surface import records
+from support.settings import configure
+import support
 
-FIXTURES = Path(__file__).parent / "fixtures/cloud"
+FIXTURES = support.FIXTURES / "cloud"
 BASE = ("/srv/media/example.webm", "/srv/bundles/example")
-
-
-def configure(text):
-    path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    return path
 
 
 def test_absent_and_partial_settings_preserve_defaults():

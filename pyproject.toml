@@ -28,3 +28,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests", "war"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]

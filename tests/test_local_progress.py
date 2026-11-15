@@ -8,9 +8,9 @@ from dataclasses import replace
 from ai_transcribe import cli, everyday, surface
 from ai_transcribe.domain import Processing
 from ai_transcribe.evidence import read_bytes
-from test_media_stages import FakeTools
-from test_provider_list import install_assets
-from test_provider_surface import context, fake_worker
+from support.media_stages import FakeTools
+from support.provider_list import install_assets
+from support.provider_surface import fake_worker
 
 
 class TerminalStream(io.StringIO):

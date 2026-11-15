@@ -12,8 +12,9 @@ from ai_transcribe.domain import EvidenceManifest, ErrorCode, Processing, Sha256
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.jobs import AttemptState, DispatchGrant
 from ai_transcribe.provider import provide, run
-from test_media_stages import FakeTools
-from test_provider_surface import context, records, summary
+from support.media_stages import FakeTools
+from support.provider_surface import records, summary
+from support.cloud import TransportTools
 
 
 def cloud_request(request, model="gpt-transcribe"):
@@ -190,30 +191,6 @@ def test_price_is_rechecked_before_each_request(context, monkeypatch, change, co
     assert verify_bundle(Path(request.bundle_dir)) == ()
 
 
-class TransportTools(FakeTools):
-    def __call__(self, argv):
-        if argv[0] == "ffmpeg" and "-af" in argv and argv[argv.index("-af") + 1].startswith("atrim="):
-            import re
-            import subprocess
-            import wave
-            self.argv.append(argv)
-            start, end = map(int, re.search(r'start_sample=(\d+):end_sample=(\d+)', argv[argv.index("-af") + 1]).groups())
-            output = Path(argv[-1])
-            if output.suffix == ".wav":
-                with wave.open(argv[argv.index("-i") + 1], "rb") as source:
-                    source.setpos(start)
-                    audio = source.readframes(end - start)
-                with wave.open(str(output), "wb") as target:
-                    target.setnchannels(1)
-                    target.setsampwidth(2)
-                    target.setframerate(16000)
-                    target.writeframes(audio)
-            else:
-                output.write_bytes(f"encoded {start}:{end}".encode())
-            return subprocess.CompletedProcess(argv, 0, b"", b"example transport log")
-        return super().__call__(argv)
-
-
 @pytest.mark.parametrize("model,extension,cap", [
     ("microsoft/mai-transcribe-2", "ogg", 10 * 1024 * 1024),
     ("mistralai/voxtral-small-24b-2507-stt", "ogg", 10 * 1024 * 1024),
@@ -278,14 +255,14 @@ def test_upload_subdivision_retains_parent_intervals_and_projection_lineage(cont
 
 @pytest.mark.parametrize("reason", ["engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed"])
 def test_local_unavailability_executes_cloud_and_fills_summary(context, tmp_path, reason):
-    from test_provider_list import install_assets
+    from support.provider_list import install_assets
     from ai_transcribe.local.assets import LocalError
     request, policy, store = context
     if reason != "engine-not-installed":
         model = install_assets(policy, tmp_path, profile="cpu")
         if reason == "model-not-verified":
             from ai_transcribe.local.runtime import install_runtime
-            from test_provider_list import fake_installer
+            from support.provider_list import fake_installer
             install_runtime("cuda", paths=policy.paths, installer=fake_installer)
             (policy.paths.models / model["manifest_digest"] / "model.bin").write_bytes(b"corrupt")
     def worker(*args, **kwargs):
@@ -367,7 +344,7 @@ def test_cloud_word_ownership_keeps_token_separation(context):
             {"word":"Example", "start":1.1, "end":1.4},
             {"word":"Next", "start":1.5, "end":1.8}]}
         return HTTPResponse(200, json.dumps(raw).encode())
-    result = provide(cloud_request(request, "whisper-1"), store=store, policy=policy,
+    provide(cloud_request(request, "whisper-1"), store=store, policy=policy,
                      runner=TransportTools(duration=62), http_transport=transport)
     data = summary(Path(request.bundle_dir))
     rows = [json.loads(line) for line in read_bytes(Path(request.bundle_dir) / data["projection"]["file"]).splitlines()]
@@ -582,8 +559,8 @@ def test_transport_refuses_uploads_that_require_subminimum_children(context, mon
 
 @pytest.mark.parametrize("ceiling,expected", [(.2, Processing.SUCCEEDED), (0, Processing.UNAVAILABLE)])
 def test_oom_load_failure_is_a_cost_guarded_cloud_fallback(context, tmp_path, ceiling, expected):
-    from test_provider_list import install_assets
-    from test_provider_surface import load_failure_worker
+    from support.provider_list import install_assets
+    from support.provider_surface import load_failure_worker
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cuda")
     calls = []
@@ -605,8 +582,8 @@ def test_oom_load_failure_is_a_cost_guarded_cloud_fallback(context, tmp_path, ce
 
 
 def test_oom_after_chunk_start_is_an_inference_failure_without_cloud_fallback(context, tmp_path):
-    from test_provider_list import install_assets
-    from test_provider_surface import load_failure_worker
+    from support.provider_list import install_assets
+    from support.provider_surface import load_failure_worker
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cuda")
     result = provide(request, store=store, policy=policy, runner=TransportTools(duration=60),

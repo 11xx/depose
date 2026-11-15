@@ -15,8 +15,9 @@ from ai_transcribe.local.models import fetch_model, verify_manifest, verify_mode
 from ai_transcribe.local.runtime import install_runtime, verify_runtime
 from ai_transcribe.provider import ProviderPolicy, ProviderQuery, provider_list
 from ai_transcribe.resolution import PlanRequest, resolve_plan
-from test_hf_snapshot import register, snapshot
-from test_local_assets import FakeFetcher, REPO, REVISION, fake_installer, paths
+from support.hf_snapshot import register
+from support.local_assets import FakeFetcher, REPO, REVISION, fake_installer
+import support
 
 
 def records(paths):
@@ -24,7 +25,7 @@ def records(paths):
 
 
 def child(code, *args):
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    env = {**os.environ, "PYTHONPATH": str(support.REPOSITORY / "src")}
     return subprocess.Popen([sys.executable, "-B", "-c", code, *map(str, args)],
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 

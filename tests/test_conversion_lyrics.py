@@ -5,7 +5,7 @@ import pytest
 from ai_transcribe.convert import convert, verify_conversion
 from ai_transcribe.domain import EvidenceRecord, RegionLabel, SampleClock, Status, TimingOrigin
 from ai_transcribe.evidence import EvidenceWriter, read_bytes
-from test_project import P, end, fixture, projection, segment, start
+from support.project import P, end, fixture, projection, segment, start
 
 
 @pytest.mark.parametrize("format,marker", [("md", "*(lyrics)*"), ("srt", "[lyrics]"), ("vtt", "[lyrics]")])

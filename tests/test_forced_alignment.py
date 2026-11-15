@@ -7,7 +7,7 @@ import pytest
 from ai_transcribe.local import transformer_worker as worker
 from ai_transcribe.local.assets import write_json
 from ai_transcribe.local.runtime import load_lock
-from test_transformer_worker import job, model, records
+from support.transformer_worker import model, records
 
 
 def alignment_job(job, tmp_path, text="Example missing"):

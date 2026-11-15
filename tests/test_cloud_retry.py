@@ -12,24 +12,11 @@ from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide, run
 from ai_transcribe.settings import settings_path
 from ai_transcribe.surface import ProvideRequest, submit
-from test_media_stages import FakeTools
-from test_provider_surface import context, records
+from support.media_stages import FakeTools
+from support.provider_surface import records
+from support.cloud_retry import cloud, two_clouds
 
-
-@pytest.fixture(autouse=True)
-def mocked_wait(monkeypatch):
-    waits = []
-    clock = [0.0]
-    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
-    def sleep(seconds):
-        waits.append(seconds)
-        clock[0] += seconds
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", sleep)
-    return waits
-
-
-def cloud(request, **options):
-    return replace(request, engine="openrouter", model="microsoft/mai-transcribe-2", **options)
+pytestmark = pytest.mark.usefixtures("mocked_wait")
 
 
 @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
@@ -148,19 +135,10 @@ def test_invalid_retry_policy(key, value):
         retry_policy({key: value})
 
 
-def two_clouds(monkeypatch):
-    from ai_transcribe import catalog
-    models = ("microsoft/mai-transcribe-2", "mistralai/voxtral-mini-transcribe")
-    rows = tuple(next(row for row in catalog.cloud_candidates() if row.model == model) for model in models)
-    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
-        "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
-    return models
-
-
 @pytest.mark.parametrize("local", [True, False])
 def test_retries_then_next_cloud_then_allowed_local(context, tmp_path, monkeypatch, local):
-    from test_provider_list import install_assets
-    from test_provider_surface import fake_worker
+    from support.provider_list import install_assets
+    from support.provider_surface import fake_worker
     request, policy, store = context
     models = two_clouds(monkeypatch)
     install_assets(policy, tmp_path, profile="cpu")

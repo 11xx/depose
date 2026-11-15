@@ -3,6 +3,7 @@ from dataclasses import replace
 from ai_transcribe import catalog
 from ai_transcribe.catalog import presets
 from ai_transcribe.domain import Sha256, json_bytes
+import support
 
 
 # Routes admitted from a dated roster without a live probe: comparable price, the date it
@@ -77,11 +78,10 @@ def test_snapshot_changes_for_route_metadata_and_preset_order(monkeypatch):
 
 
 def test_dated_primary_price_evidence_and_failed_timing_attempt():
-    from pathlib import Path
     import json
 
     rows = {(row.backend, row.model): row for row in catalog.cloud_candidates()}
-    original_models = set(json.loads((Path(__file__).parent / 'fixtures/cloud/openrouter-roster-2026-10-10.json').read_text())['models'])
+    original_models = set(json.loads((support.FIXTURES / 'cloud/openrouter-roster-2026-10-10.json').read_text())['models'])
     mai = rows['openrouter', 'microsoft/mai-transcribe-2']
     assert mai.usd_per_1000min == 5 / 3
     assert 'promotional' in mai.price
@@ -99,14 +99,14 @@ def test_dated_primary_price_evidence_and_failed_timing_attempt():
     assert rows['openrouter', 'assemblyai/universal-3-5-pro'].usd_per_1000min == 7.5
     assert rows['openrouter', 'google/gemini-3.5-transcribe'].usd_per_1000min == 3
     attempt = mai.timing_qualification_attempt
-    fixture = Path(__file__).parents[1] / attempt['fixture']
+    fixture = support.REPOSITORY / attempt['fixture']
     assert attempt['fixture_sha256'] == str(Sha256.of(fixture.read_bytes()))
     raw = json.loads(fixture.read_bytes())
     assert raw['provenance'] == 'live-synthetic-speech' and raw['http_status'] == 429
     assert raw['estimated_cost_usd'] < .02 and raw['reported_cost_usd'] is None
     assert attempt['reason'] == 'http-429' and attempt['reported_provider'] is None
     qualification = mai.structured_timing
-    retained = Path(__file__).parents[1] / qualification.fixture
+    retained = support.REPOSITORY / qualification.fixture
     assert qualification.fixture_sha256 == str(Sha256.of(retained.read_bytes()))
     live = json.loads(retained.read_bytes())
     assert live['provenance'] == 'live-synthetic-speech' and live['http_status'] == 200
@@ -159,11 +159,10 @@ def test_scribe_routes_resolve_without_promising_unqualified_features():
 def test_catalog_covers_the_dated_openrouter_transcription_roster():
     """The catalog names every route of the latest roster; each roster keeps the routes of the one before."""
     import json
-    from pathlib import Path
 
     rosters = []
     for observed_on, count in (('2026-10-10', 25), ('2026-10-21', 28), ('2026-11-10', 31)):
-        roster = json.loads((Path(__file__).parent / f'fixtures/cloud/openrouter-roster-{observed_on}.json').read_text())
+        roster = json.loads((support.FIXTURES / f'cloud/openrouter-roster-{observed_on}.json').read_text())
         assert roster['observed_on'] == observed_on and len(set(roster['models'])) == count
         Sha256.parse(roster['source_sha256'])
         assert not rosters or set(rosters[-1]) <= set(roster['models'])

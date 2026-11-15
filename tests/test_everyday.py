@@ -17,41 +17,14 @@ from ai_transcribe.surface import ProvideRequest
 from ai_transcribe.domain import EvidenceManifest, OpaqueId, Processing, Sha256
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.inputs import output_directory
-from test_media_stages import FakeTools
-from test_provider_list import install_assets
-from test_provider_surface import context, fake_worker, records
-
-
-@pytest.fixture
-def command(context, tmp_path, monkeypatch):
-    request, policy, store = context
-    calls = {"worker": [], "http": []}
-    tools = FakeTools(duration=1)
-    def worker(*args, **options):
-        calls["worker"].append(options)
-        return fake_worker(*args, **options)
-    def transport(payload):
-        calls["http"].append(payload)
-        return HTTPResponse(200, b'{"text":"A different example","usage":{"cost":0.001}}')
-    def execute(args):
-        return everyday.run(args, store=store, policy=policy, runner=tools, worker=worker, http_transport=transport)
-    monkeypatch.setattr(cli, "run_everyday", execute)
-    argv = [request.source, "--output-dir", str(tmp_path / "output")]
-    return argv, request, policy, store, tools, calls
-
-
-def current(path):
-    entry = json.loads(read_bytes(path / "current.json"))
-    return entry, path / entry["bundle"]
+from support.media_stages import FakeTools
+from support.provider_list import install_assets
+from support.provider_surface import fake_worker, records
+from support.everyday import current, transcript
 
 
 def tree(path):
     return {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
-
-
-def transcript(capsys):
-    captured = capsys.readouterr()
-    return Path(captured.out.strip().splitlines()[-1]), captured.err
 
 
 def test_everyday_local_cli_writes_verified_familiar_exports(command, tmp_path, capsys):
@@ -389,7 +362,6 @@ def test_keys_and_preset_commands_do_not_acquire(command, capsys, monkeypatch):
 
 def test_url_acquisition_identity_is_retained_without_native_audio(command, capsys, monkeypatch):
     argv, request, policy, store, _, calls = command
-    from test_media_stages import audio_format
     metadata = {"id": "VIDEO_ID", "title": "Example recording", "upload_date": "20260102",
                 "uploader": "Example channel", "webpage_url": "https://example.invalid/watch/VIDEO_ID"}
     class URLTools(FakeTools):
@@ -431,7 +403,7 @@ def test_cached_corrupt_bundle_refuses_without_new_inference(command, tmp_path, 
 def test_everyday_subprocess_runs_owned_fake_engine_and_exports_without_gpu(tmp_path, command_timeout):
     import subprocess
     import sys
-    from test_provider_surface import subprocess_assets
+    from support.provider_surface import subprocess_assets
     env, source, info = subprocess_assets(tmp_path, False)
     command = [sys.executable, "-m", "ai_transcribe", str(source), "--info-json", str(info),
                "--model", "faster-whisper:large-v3", "--profile", "cpu", "--offline"]
@@ -686,7 +658,6 @@ def test_everyday_reports_unknown_cost_without_presenting_estimate_as_reported(c
     assert report["routes_tried"] == report["final_routes"] == ["openai:gpt-transcribe"]
 
 
-
 def test_everyday_reports_known_subtotal_when_a_chunk_cost_is_missing(context, tmp_path, monkeypatch, capsys):
     request, policy, store = context
     calls = []
@@ -923,7 +894,7 @@ def test_pcm_retention_change_reuses_job_and_retains_only_reference_pcm(command,
 
 
 def test_hold_only_flag_change_reuses_job_and_registers_custody(command, tmp_path, monkeypatch, capsys):
-    from test_hold_deposit import HoldCLI
+    from support.hold_deposit import HoldCLI
     from ai_transcribe.settings import settings_path
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     argv, _, _, store, _, calls = command
@@ -944,7 +915,7 @@ def test_hold_only_flag_change_reuses_job_and_registers_custody(command, tmp_pat
 
 @pytest.mark.parametrize("kind", ["deleted", "failed"])
 def test_optional_custody_failure_warns_without_breaking_paid_job_reuse(command, tmp_path, monkeypatch, capsys, kind):
-    from test_hold_deposit import HoldCLI
+    from support.hold_deposit import HoldCLI
     from ai_transcribe.custody import deposit_bundle, unregister_attachment
     from ai_transcribe.domain import ReferenceIntegrity
     argv, _, _, store, _, calls = command
