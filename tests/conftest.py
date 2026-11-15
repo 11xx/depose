@@ -5,7 +5,8 @@ import pytest
 
 pytest.register_assert_rewrite("support")
 
-COMMAND_TIMEOUT = "AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT"
+from support.isolation import COMMAND_TIMEOUT
+
 
 # Support modules whose fixtures every test module may request by name.
 pytest_plugins = (
@@ -13,6 +14,7 @@ pytest_plugins = (
     "support.cloud_retry",
     "support.everyday",
     "support.hf_snapshot",
+    "support.isolation",
     "support.local_assets",
     "support.local_benchmark",
     "support.provider_list",
@@ -33,12 +35,6 @@ def command_timeout():
     if not 0 < seconds < math.inf:
         raise pytest.UsageError(f"{COMMAND_TIMEOUT} must be a positive finite number of seconds, not {value!r}")
     return seconds
-
-
-@pytest.fixture(autouse=True)
-def isolated_settings(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings-config"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "settings-state"))
 
 
 @pytest.fixture(autouse=True)
