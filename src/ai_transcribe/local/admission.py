@@ -30,7 +30,7 @@ def admit_gpu(profile, model, compute_type, margin_mb, *, observer=None, input_s
         observer(observation)
     if observation["status"] == "refused":
         recovery = ("Select verified CPU assets, free GPU memory, or use cloud." if compute_type == "bfloat16" else
-                    "Select a smaller compute type, --device cpu, free GPU memory, or use cloud.")
+                    "Select a smaller compute type, --profile cpu, free GPU memory, or use cloud.")
         raise LocalError("local-resources-unavailable",
             f"CUDA device {observation['device_index']} ({observation['device_uuid']}): "
             f"required {observation['required_mb']} MB "
