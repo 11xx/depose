@@ -240,9 +240,14 @@ A plan never reports a key unavailable that dispatch would find.
 A key exists in its store, in the memory of the running process and in the
 authorization header of a provider request. A provider's answer is kept out of
 evidence when it could repeat the key: the body of an HTTP 401 or 403, and any
-response with the key anywhere in its headers or body, is recorded as its
-status, length and cost figures only. What the response decides, such as
-billing and whether to retry, is decided before its body is dropped. The key is absent from the registry,
+response with the whole key anywhere in its headers or body. Nothing is
+copied from such a response: its record holds the status, the length and what
+ai-transcribe computed from it, such as the billing treatment, the reported
+cost and the wait a rate limit asked for, and no header, name or text the
+provider sent. What the response decides is decided before it is dropped. Any
+other response keeps its body and its rate-limit and identifier headers, so a
+provider that put only part of a key in one of those would have that part
+retained. The key is absent from the registry,
 settings, bundles, request recipes and retained request bodies, the job store,
 exports, and standard output and error. ai-transcribe removes the one-off
 variable from its own environment at startup, so ffmpeg, ffprobe, yt-dlp, local

@@ -3,6 +3,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import struct
@@ -952,7 +953,7 @@ def test_a_withheld_response_that_reports_a_charge_stops_dispatch(stores, tmp_pa
     requests = cloud_requests(tmp_path / "output")
     assert [(data["http_status"], data["billing"], data["provider_reported_cost_usd"], data["retry_scheduled"])
             for data in requests] == [(status, "reported-charge", 0.003, False)]
-    assert requests[0]["response"] is None and requests[0]["usage"] == {"cost": 0.003}
+    assert requests[0]["response"] is None and requests[0].get("usage") is None
     captured = capfd.readouterr()
     assert "$0.003" in captured.err and MASKED not in captured.out + captured.err
     assert stores.holding() == [] and stores.holding(MASKED) == []
@@ -962,7 +963,8 @@ def test_a_withheld_response_that_reports_a_charge_stops_dispatch(stores, tmp_pa
 def test_a_withheld_rate_limit_is_retried_as_its_retry_after_asks(stores, tmp_path, monkeypatch, capfd):
     # Claim: a retry is decided from the whole response too. Rejects dropping what a rate limit asked for
     # because its body repeated the key.
-    limited = (429, {"retry-after": "3"}, {"error": {"message": f"Rate limited: {SENTINEL}", "code": 429}})
+    limited = (429, {"retry-after": "3", f"x-ratelimit-{SUFFIX}": "1", "x-request-id": MASKED},
+               {"error": {"message": f"Rate limited: {SENTINEL}", "code": 429}})
     posts, waits, code = run_against(monkeypatch, tmp_path, [
         limited, (200, {}, {"text": "An example", "usage": {"cost": 0.001}})])
     assert code == 0 and len(posts) == 2 and posts[0] == posts[1] and 3 in waits
@@ -970,6 +972,9 @@ def test_a_withheld_rate_limit_is_retried_as_its_retry_after_asks(stores, tmp_pa
     assert (first["billing"], first["wait_reason"], first["wait_seconds"], first["retry_scheduled"]) == (
         "documented-unbilled", "retry-after", 3, True)
     assert first["response"] is None and second["status"] == "succeeded"
+    # The headers that set the pace came with a withheld response: the next request's record shows none of them.
+    assert second["pacing"]["interval_seconds"] > 0 and second["pacing"]["learned_headers"] == {}
+    assert stores.holding(SUFFIX) == [] and stores.holding(MASKED) == []
     assert stores.holding() == [] and SENTINEL not in "".join(capfd.readouterr())
 
 
@@ -1067,3 +1072,168 @@ def test_a_file_that_does_not_parse_is_reported_by_position_only(stores, capsys,
     assert cli.main(["key", "list"]) == 2
     for output in (str(refused.value), *capsys.readouterr()):
         assert SENTINEL not in output and MASKED not in output
+
+
+# --- a withheld response keeps only what the tool computed -----------------------------------
+
+SUFFIX = SENTINEL[3:].lower()  # a key's tail, as a provider could use it for a name
+EVERYWHERE_HEADERS = {f"x-ratelimit-{SUFFIX}": "1", "x-request-id": MASKED, "x-generation-id": f"gen-{SUFFIX}",
+                      "x-debug-credential": SENTINEL, "retry-after": "2"}
+EVERYWHERE_BODY = ('{"error": {"message": "' + SENTINEL + '", "' + SUFFIX + '": 1, "code": "' + MASKED + '"}, '
+                   '"model": "' + MASKED + '", "provider": "' + SUFFIX + '", "language": "' + MASKED + '", '
+                   '"' + SUFFIX + '": {"' + MASKED + '": [1, {"' + SUFFIX + '": "' + SENTINEL + '"}]}, '
+                   'DUPLICATED'
+                   '"usage": {"cost": 0.003, "' + SUFFIX + '": 2, "detail": "' + MASKED + '"}}')
+DUPLICATED = '"note": "' + SENTINEL.replace("-", "\\u002d") + '", "note": null, '
+OWN_WORDS = re.compile(r"[a-z][a-z0-9-]*")  # an enumerated word of the tool's own, such as reported-charge
+
+
+def provider_strings(value, own=()):
+    """Every string in a recorded value that is neither one of the tool's enumerated words nor a tool-made value."""
+    if isinstance(value, str):
+        return [] if OWN_WORDS.fullmatch(value) or value in own else [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in provider_strings(item, own)]
+    if isinstance(value, list):
+        return [text for item in value for text in provider_strings(item, own)]
+    return []
+
+
+WITHHELD_RECORD = {"http_status", "response", "response_withheld", "response_bytes", "response_truncated",
+                   "response_interrupted", "response_headers", "retry_after_seconds", "billing",
+                   "provider_reported_cost_usd"}
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
+@pytest.mark.parametrize("status", [401, 429, 500, 200])
+@pytest.mark.parametrize("duplicated", [False, True])
+def test_a_withheld_response_leaves_a_record_of_fixed_shape_in_the_tools_own_words(stores, tmp_path, monkeypatch, capfd,
+                                                                                    status, duplicated):
+    # Claim: what survives a withheld response is computed by the tool, under the tool's names. Rejects any
+    # copy of what the provider sent: a header by name or value, a member name, a string.
+    from ai_transcribe.cloud import HTTPTransport
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", SENTINEL)
+    posts = []
+    # A body with two members of one name is not a response the tool reads a cost from, kept or withheld.
+    sent = EVERYWHERE_BODY.replace("DUPLICATED", DUPLICATED if duplicated else "")
+
+    def provider(request):
+        posts.append(json.loads(request.content)["model"])
+        clean = len(posts) > 1
+        return httpx.Response(200 if clean else status, headers={} if clean else EVERYWHERE_HEADERS, stream=httpx.ByteStream(
+            b'{"text": "An example", "usage": {"cost": 0.001}}' if clean else sent.encode()))
+    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport",
+                        lambda: HTTPTransport(transport=httpx.MockTransport(provider)))
+    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", lambda seconds: None)
+    cli.main([str(tone(tmp_path / "tone.wav")), "--prefer", "cloud", "--output-dir", str(tmp_path / "output")])
+    for part in (SENTINEL, MASKED, SUFFIX, SUFFIX.upper(), SENTINEL[3:]):
+        assert stores.holding(part) == []
+    captured = capfd.readouterr()
+    assert all(part not in captured.out + captured.err for part in (SENTINEL, MASKED, SUFFIX))
+    first = cloud_requests(tmp_path / "output")[0]
+    assert first["response_withheld"] == "credential" and first["response"] is None and first["response_headers"] == {}
+    assert first["provider_reported_cost_usd"] == (None if duplicated else 0.003) and first["retry_after_seconds"] == 2
+    assert not {"usage", "reported_model", "reported_provider", "language"} & {
+        name for name, value in first.items() if value is not None}
+    # Everything the response contributed to its request record sits under these names, in the tool's own words.
+    assert WITHHELD_RECORD <= set(first) and provider_strings({name: first[name] for name in WITHHELD_RECORD}) == []
+
+
+COST_SHAPES = [
+    {"cost": 0.007, "usage": {"cost": None, "total_cost": 0.003}},
+    {"cost": 0.007, "usage": {"cost": None, "total_cost": None}},
+    {"cost": None, "usage": {"cost": None, "total_cost": 0.003}},
+    {"cost": 0.007, "usage": {"total_cost": 0.003}},
+    {"cost": 0.007, "usage": {"cost": 0.002, "total_cost": 0.003}},
+    {"cost": 0.007, "usage": {"cost": "0.002", "total_cost": 0.003}},
+    {"cost": "0.007", "usage": {}},
+    {"cost": 0.007, "usage": None},
+    {"cost": 0.007, "usage": "example"},
+    {"cost": True}, {"cost": -1}, {"cost": 0}, {"usage": {"cost": 0}}, {},
+    {"usage": {"total_cost": 0.003}, "text": "An example"},
+    {"error": {"message": "example"}}, {"error": "example"},
+]
+
+
+@pytest.mark.parametrize("shape", COST_SHAPES, ids=range(len(COST_SHAPES)))
+def test_the_same_decisions_come_out_whether_a_response_is_kept_or_withheld(shape):
+    # Claim: withholding never changes a decision. Rejects computing the cost, the billing treatment or the
+    # rate-limit wait from a reduced copy of the response, which reads a null, a non-number or an absent
+    # member differently from the whole.
+    from dataclasses import replace
+    from ai_transcribe import cloud
+    for status, headers in ((200, {}), (401, {}), (429, {"retry-after": "7"}), (500, {}), (520, {})):
+        for backend in ("openrouter", "openai"):
+            kept = cloud.HTTPResponse(status, json.dumps(shape).encode(), headers=headers)
+            marked = replace(kept, credential=True)
+            assert cloud.computed(marked, backend, wall=0.0) == cloud.computed(kept, backend, wall=0.0)
+            decided = cloud.computed(marked, backend, wall=0.0)
+            assert decided.reported_cost_usd == cloud._reported_cost(shape)
+            assert decided.retry_after_seconds == (7 if status == 429 else None)
+            assert decided.billing == cloud.billing(kept, shape, backend)
+            assert provider_strings(decided.recorded(withheld_success=200 <= status < 300)) == []
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
+@pytest.mark.parametrize("status", [200, 500])
+def test_a_null_beside_a_number_gives_the_same_charge_kept_or_withheld(stores, tmp_path, monkeypatch, capfd, status):
+    # Rejects a recorded or printed charge that differs only because the response was withheld.
+    body = {"text": "An example", "cost": 0.007, "usage": {"cost": None, "total_cost": 0.003}}
+    costs, printed = [], []
+    for name, headers in (("kept", {}), ("withheld", {"x-debug-credential": SENTINEL})):
+        (tmp_path / name).mkdir()
+        run_against(monkeypatch, tmp_path / name, [(status, headers, body)], "--cloud-retry-max-attempts", "1",
+                    "--model", "openrouter:microsoft/mai-transcribe-2")
+        request = cloud_requests(tmp_path / name / "output")[0]
+        assert (request["response"] is None) == (name == "withheld")
+        costs.append(request["provider_reported_cost_usd"])
+        printed.append("$0.007" in capfd.readouterr().err)
+    assert costs == [0.007, 0.007] and printed == [True, True]
+
+
+def test_the_screen_sees_every_member_of_a_body():
+    # Claim: the key screen walks the whole body. Rejects a parse that keeps the last of two same-named
+    # members, skips names, or stops at a depth.
+    from ai_transcribe.cloud import carries
+    escaped = SENTINEL.replace("-", "\\u002d")
+    bodies = [
+        '{"note": "' + escaped + '", "note": null}',
+        '{"a": {"note": "' + escaped + '", "note": 1}, "a": null}',
+        '{"' + escaped + '": 1, "' + escaped + '": 2}',
+        '[[[{"deep": [{"' + escaped + '": null}]}]]]',
+        '{"a": ["' + escaped + '"], "a": []}',
+        "not json " + SENTINEL,
+        "[" * 5000 + '"' + SENTINEL + '"' + "]" * 5000,
+    ]
+    for body in bodies:
+        assert carries(SENTINEL, [], body.encode()), body[:60]
+    assert not carries(SENTINEL, [("x-request-id", MASKED)], b'{"note": "example", "note": null}')
+    assert carries(SENTINEL, [(f"x-ratelimit-{SENTINEL.lower()}", "1")], b"{}")
+
+
+def test_a_withheld_generation_answer_keeps_fixed_fields_only(tmp_path):
+    # Claim: the cost lookup keeps, of a withheld answer, the tool's own list of numeric fields. Rejects
+    # keeping a field because its name merely looks plain: a provider can make a name out of a key.
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.cloud_generation import WITHHELD_FIELDS, GenerationLookup
+    from ai_transcribe.domain import IdKind, OpaqueId, Producer
+    from ai_transcribe.evidence import EvidenceWriter
+    suffix = "abcdef0123456789" * 4
+    data = {"id": "gen-example", "api_type": "stt", "total_cost": 0.004, "upstream_inference_cost": 0.001, "latency": 12,
+            "generation_time": 34, "cancelled": False, suffix: 1, "model": MASKED, "provider_name": suffix,
+            "created_at": suffix, "request_id": MASKED, "provider_responses": [{"id": suffix, "status": 200}]}
+
+    class Lookup:
+        def generation(self, generation_id, *, timeout):
+            return HTTPResponse(200, json.dumps({"data": data}).encode(), credential=True,
+                                headers={"x-request-id": suffix, "retry-after": "2"})
+    with EvidenceWriter(tmp_path / "bundle", job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
+        found = GenerationLookup(writer, Lookup(), sleep=lambda seconds: None).get("gen-example")[0]
+    assert found["state"] == "available"
+    assert found["metadata"] == {"id": "gen-example", "api_type": "stt", "total_cost": 0.004,
+                                 "upstream_inference_cost": 0.001, "latency": 12, "generation_time": 34, "cancelled": False}
+    assert set(found["metadata"]) == {"id", "api_type", *WITHHELD_FIELDS}
+    attempt = found["attempts"][-1]
+    assert attempt["response"] is None and attempt["response_headers"] == {} and attempt["retry_after_seconds"] == 2
+    for part in (suffix, MASKED):
+        assert part not in json.dumps(found) and holding(tmp_path, part) == []

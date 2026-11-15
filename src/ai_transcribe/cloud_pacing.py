@@ -35,6 +35,8 @@ class RoutePace:
     rate_limit_eligible: bool = False
     cooldown_until: float = 0.0
     headers: dict = field(default_factory=dict)
+    # False when the headers came with a response whose content is withheld: they decide, and are not recorded.
+    headers_recordable: bool = True
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def delay(self, now, cap):
@@ -43,7 +45,7 @@ class RoutePace:
         spacing = self.last_accepted_dispatch + min(self.interval, cap) if self.last_accepted_dispatch is not None else 0.0
         return max(0.0, max(spacing, self.cooldown_until) - now)
 
-    def observe(self, status, headers, options, *, monotonic, wall):
+    def observe(self, status, headers, options, *, monotonic, wall, recordable=True):
         cap = options["pacing_max_interval_seconds"]
         if cap == 0:
             return
@@ -85,6 +87,7 @@ class RoutePace:
                 self.interval_basis = basis
                 self.rate_limit_eligible = False
                 self.headers = dict(headers)
+                self.headers_recordable = recordable
             self.cooldown_until = max(self.cooldown_until, monotonic + cooldown)
 
 

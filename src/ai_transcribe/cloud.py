@@ -28,7 +28,7 @@ from .jobs import AttemptOutcome
 from .providers import OPENAI_ENDPOINT, OPENROUTER_ENDPOINT, _openai_form_data
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
 from .provider import ProviderQuery, _price
-from .stage_tools import identity, invalid, published, record, run
+from .stage_tools import identity, invalid, json_object, published, record, run
 
 PRODUCER = Producer("ai-transcribe.cloud-engine", "1")
 RESPONSE_MAX_BYTES = 4 * 1024 * 1024
@@ -89,48 +89,77 @@ def withheld(response: HTTPResponse) -> bool:
     return response.credential or response.status in CREDENTIAL_STATUSES
 
 
+def _members(pairs):
+    """An object as the list of its members: both of two members with one name are kept."""
+    return pairs
+
+
 def _strings(value):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for name, item in value.items():
-            yield name
-            yield from _strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _strings(item)
+    """Every string of a parsed body: values, and member names, at any depth."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
 
 
 def carries(key: str, headers, body: bytes) -> bool:
-    """Whether the key appears in what came over the wire: any header's name or value, the body's bytes,
-    or a string of the body once its JSON escapes are decoded."""
+    """Whether the key appears in what came over the wire.
+
+    That is any header's name or value, the body's bytes, and every string of the body once its JSON
+    escapes are decoded: names as well as values, and each of two members that share a name. A body
+    that cannot be walked as JSON is screened as bytes.
+    """
     if any(key.lower() in name.lower() or key in value for name, value in headers):  # header names lose their case
         return True
     if key.encode() in body:
         return True
     try:
-        return any(key in text for text in _strings(json.loads(body)))
+        return any(key in text for text in _strings(json.loads(body, object_pairs_hook=_members)))
     except (ValueError, RecursionError):
         return False
 
 
-def billing_view(raw: dict) -> dict:
-    """What a withheld response says about money, and nothing else of it.
+@dataclass(frozen=True)
+class Computed:
+    """What the tool computed from a whole response. Nothing in it is a copy of what the provider sent."""
+    billing: str  # the failed-request treatment, one of cloud_retry.billing's words
+    reported_cost_usd: float | None
+    retry_after_seconds: float | None
 
-    The view decides billing and reported cost exactly as the whole response does. It holds numbers and
-    marks, never a string from the provider.
+    def recorded(self, *, withheld_success: bool) -> dict:
+        """The part of a withheld response's record that says what it decided, under the tool's own names."""
+        billing_word = self.billing
+        if withheld_success:  # a success whose bytes cannot be kept: charged when it said so, else unknown
+            billing_word = "reported-charge" if self.billing == "reported-charge" else "indeterminate"
+        return {"billing": billing_word, "provider_reported_cost_usd": self.reported_cost_usd,
+                "retry_after_seconds": self.retry_after_seconds}
+
+
+def parsed(response: HTTPResponse) -> dict | None:
+    """The whole body as a JSON object, or None when it is cut short or is not one."""
+    if response.truncated or response.interrupted or len(response.body) > RESPONSE_MAX_BYTES:
+        return None
+    try:
+        return json_object(response.body, "response")
+    except ProviderFailure:
+        return None
+
+
+def computed(response: HTTPResponse, backend: str, *, wall: float) -> Computed:
+    """Decide billing, the reported cost and the rate-limit wait from the whole response.
+
+    The result is the same whether the response is then kept or withheld.
     """
-    def amount(value):
-        return value if type(value) in (int, float) else None if value is None else True  # True: present, not a number
-    view = {name: True for name in ("text", "segments", "words", "choices") if raw.get(name)}
-    if isinstance(raw.get("error"), dict):
-        view["error"] = {}
-    if raw.get("cost") is not None:
-        view["cost"] = amount(raw["cost"])
-    if isinstance(raw.get("usage"), dict):
-        view["usage"] = {name: amount(value) for name, value in raw["usage"].items()
-                         if isinstance(name, str) and name in ("cost", "total_cost") and value is not None}
-    return view
+    from .cloud_pacing import _seconds
+    whole = parsed(response)
+    truncated = response.truncated or len(response.body) > RESPONSE_MAX_BYTES
+    retry_after = response.headers.get("retry-after")
+    return Computed(billing(replace(response, truncated=truncated), whole, backend),
+                    _reported_cost(whole) if whole is not None else None,
+                    _seconds(retry_after, wall) if retry_after is not None else None)
 
 
 def withheld_problem(response: HTTPResponse, **arguments) -> Problem:
@@ -194,7 +223,8 @@ class HTTPTransport:
     def received(secret, response, body, beyond=b"", **state):
         """The response as received, screened for the key before any header is dropped or byte cut off."""
         credential = carries(secret, response.headers.multi_items(), bytes(body) + beyond)
-        headers = {name: value for name, value in _response_headers(response.headers).items() if secret not in value}
+        headers = {name: value for name, value in _response_headers(response.headers).items()
+                   if secret.lower() not in name and secret not in value}
         return HTTPResponse(response.status_code, bytes(body), headers=headers, credential=credential, **state)
 
     def generation(self, generation_id, *, timeout):
@@ -357,7 +387,8 @@ class CloudEngine:
             delay = pace.delay(time.monotonic(), options["pacing_max_interval_seconds"])
             allowance = context.budget.pacing_chunks * options["pacing_wait_seconds_per_chunk"]
             request_data["pacing"] = {"interval_seconds": min(pace.interval, options["pacing_max_interval_seconds"]),
-                                      "learned_headers": pace.headers, "basis": pace.interval_basis, "wait_seconds": delay,
+                                      "learned_headers": pace.headers if pace.headers_recordable else {},
+                                      "basis": pace.interval_basis, "wait_seconds": delay,
                                       "rate_limit_eligible": pace.rate_limit_eligible,
                                       "planned_chunks": context.budget.pacing_chunks, "allowance_seconds": allowance,
                                       "cumulative_wait_seconds": context.budget.pacing_wait_seconds}
@@ -404,7 +435,7 @@ class CloudEngine:
                 raise
             mark_dispatched()
             pace.observe(response.status, _response_headers(response.headers), options,
-                         monotonic=time.monotonic(), wall=time.time())
+                         monotonic=time.monotonic(), wall=time.time(), recordable=not withheld(response))
             return response
 
     def request(self, route, audio, extension, context):
@@ -476,6 +507,7 @@ class CloudEngine:
             refs.append(request_ref)
             raw, response_ref, child, sent = None, None, None, False
             retryable = False
+            headers, withheld_cost = {}, None
             options = context.policy.cloud_retry
             def refuse(problem):
                 nonlocal unavailable
@@ -485,12 +517,14 @@ class CloudEngine:
                                       problems=(problem,))
 
             def execute(attempt):
-                nonlocal raw, response_ref, unavailable, sent, retryable
+                nonlocal raw, response_ref, unavailable, sent, retryable, headers, withheld_cost
                 sent = False
                 try:
                     response = self.paced_transport(route, request, context, request_data, refs)
                     sent = True
-                    request_data["response_headers"] = _response_headers(response.headers)
+                    # Decisions read the headers in memory; a withheld response records none of them.
+                    headers = _response_headers(response.headers)
+                    request_data["response_headers"] = {} if withheld(response) else headers
                 except TransportUnavailable as exc:
                     sent = False
                     if str(exc) in ("pacing-wait-exceeds-cap", "pacing-total-wait-limit"):
@@ -540,27 +574,27 @@ class CloudEngine:
                 if response.interrupted:
                     request_data["billing"] = "indeterminate"
                     raise httpx.ReadError("HTTP response interrupted")
-                # Every decision below is taken from the whole response, withheld or not.
-                whole = None
-                if not truncated:
-                    try:
-                        whole = json_object(body, "response")
-                    except ProviderFailure:
-                        pass
-                # What outlives this attempt of a withheld response is its money, never its text.
-                raw = billing_view(whole) if held and whole is not None else whole
+                # Every decision is taken from the whole response, withheld or not.
+                whole = parsed(response)
+                decided = computed(response, route.backend, wall=time.time())
+                if held:
+                    # A withheld response leaves what the tool computed, and no copy of what was sent.
+                    request_data.update(decided.recorded(withheld_success=200 <= response.status < 300))
+                    withheld_cost = decided.reported_cost_usd
+                else:
+                    raw = whole
                 if not 200 <= response.status < 300:
-                    treatment = billing(replace(response, truncated=truncated), whole, route.backend)
+                    treatment = decided.billing
                     request_data["billing"] = treatment
                     if response.status == 429 and treatment == "documented-unbilled":
                         pace = PACER.route(route.id)
                         with pace.lock:
-                            if pace.interval > 0 and pace.headers == request_data["response_headers"]:
+                            if pace.interval > 0 and pace.headers == headers:
                                 pace.rate_limit_eligible = True
                     retryable = (response.status in TRANSIENT and treatment == "documented-unbilled"
                                  or edge_retryable(response.status, treatment, route.backend))
                     if route.backend == "openrouter":
-                        request_data["timing"] = observation(candidate, raw or {}, identity={}, reason=f"http-{response.status}",
+                        request_data["timing"] = observation(candidate, {}, identity={}, reason=f"http-{response.status}",
                                                              options=request_data["provider_options"]).to_dict()
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
@@ -573,8 +607,6 @@ class CloudEngine:
                                           kept, (unavailable or problem,))
                 if held:
                     # A success whose bytes cannot be kept is no evidence; its charge still counts.
-                    reported = whole is not None and billing(response, whole, route.backend) == "reported-charge"
-                    request_data["billing"] = "reported-charge" if reported else "indeterminate"
                     return AttemptOutcome(Status(Processing.FAILED), (),
                                           (withheld_problem(response, attempt_id=str(attempt.id), route=route.id),))
                 if truncated:
@@ -605,6 +637,7 @@ class CloudEngine:
             waited = 0.0
             for number in range(1, max(options["retry_max_attempts"], options["retry_rate_limit_max_attempts"]) + 1):
                 raw, response_ref, child, sent, retryable = None, None, None, False, False
+                headers, withheld_cost = {}, None
                 attempt_problems = ()
                 cost_index = None
                 request_data = {**base_request_data, "route": route.id, "attempt_number": number,
@@ -624,7 +657,7 @@ class CloudEngine:
                     request_data.update(reported_model=raw.get("model"), reported_provider=raw.get("provider"), usage=raw.get("usage"),
                                         provider_reported_cost_usd=_reported_cost(raw), language=raw.get("language"))
                 if sent:
-                    actual = _reported_cost(raw) if raw is not None else None
+                    actual = _reported_cost(raw) if raw is not None else withheld_cost
                     cost_index = len(context.budget.reported_costs)
                     context.budget.reported_costs.append(actual)
                     context.budget.observe(request_estimate, actual)
@@ -644,7 +677,7 @@ class CloudEngine:
                 chosen_wait, wait_reason = 0.0, ("success" if status is Processing.SUCCEEDED else
                     "billing-" + request_data["billing"] if "billing" in request_data and not retryable else
                     "nontransient")
-                limit = attempt_limit(request_data.get("http_status"), request_data.get("response_headers", {}), options)
+                limit = attempt_limit(request_data.get("http_status"), headers, options)
                 request_data["attempt_limit"] = limit
                 if retryable and status not in (Processing.SUCCEEDED, Processing.CANCELLED):
                     if number >= limit:
@@ -659,7 +692,7 @@ class CloudEngine:
                             unavailable = problem
                         attempt_problems = (problem,)
                     else:
-                        chosen_wait, wait_reason = retry_wait(request_data.get("response_headers", {}), number, options)
+                        chosen_wait, wait_reason = retry_wait(headers, number, options)
                         if wait_reason != "retry-after-exceeds-cap" and (
                                 context.budget.retry_wait_seconds + chosen_wait > options.get("retry_job_max_wait_seconds", 60.0)):
                             chosen_wait, wait_reason = 0.0, "job-wait-limit"

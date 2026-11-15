@@ -298,7 +298,10 @@ ID cannot confirm a zero charge. Zero response usage, with or without an ID,
 remains unconfirmed unless generation metadata confirms the zero. Its
 unconfirmed reservation stays in the conservative total. Explicit positive
 response usage remains billing evidence. A transport failure with no response
-is labelled `response-unavailable`, since generation creation is unknown.
+is labelled `response-unavailable`, since generation creation is unknown. A
+response withheld because it could carry a credential records no header, so
+its request is labelled `response-withheld`: its positive reported cost stands
+and a zero or absent one stays at the estimate.
 
 `usage.json` and the CLI separate confirmed charges, the conservative estimated
 total, and reserved unconfirmed spend. They also report the count and reserved

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from ._archive import read_bytes
+from .cloud_pacing import _seconds
 from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderFailure, Status, json_bytes
 from .stage_tools import json_object, published, record
 from .settings import validate
@@ -26,6 +27,10 @@ INTERVAL = .25
 GENERATION_FIELDS = {"id", "api_type", "model", "provider_name", "total_cost", "latency",
                      "generation_time", "created_at", "request_id", "upstream_id", "finish_reason",
                      "native_finish_reason", "cancelled", "upstream_inference_cost"}
+# Of a withheld answer the lookup keeps these fields and no other, each a number or a boolean it checked.
+# `total_cost` decides the reconciled charge; the rest are exported beside it.
+WITHHELD_FIELDS = {"total_cost": (int, float), "upstream_inference_cost": (int, float), "latency": (int, float),
+                   "generation_time": (int, float), "cancelled": (bool,)}
 _lock = threading.Lock()
 _next_query = 0.0
 
@@ -144,16 +149,19 @@ class GenerationLookup:
                                      elapsed_seconds=max(0.0, self.clock() - started))
                         body = response.body[:MAX_BYTES]
                         held = withheld(response)
+                        # Decisions read the headers in memory; a withheld answer records none of them.
+                        headers = {k.lower(): v for k, v in response.headers.items()
+                                   if k.lower() in {"retry-after", "x-request-id"}}
                         if held:
-                            entry.update(response=None, response_withheld="credential", response_bytes=len(body))
+                            asked = _seconds(headers["retry-after"], time.time()) if "retry-after" in headers else None
+                            entry.update(response=None, response_withheld="credential", response_bytes=len(body),
+                                         response_headers={}, retry_after_seconds=asked)
                         else:
                             ref = published(self.writer.add_bytes(body, extension="bin",
                                             role="generation-response-body"), "generation-response")
                             refs.append(ref)
-                            entry.update(response=ref.to_dict())
-                        entry.update(response_headers={
-                            k.lower(): v for k, v in response.headers.items()
-                            if k.lower() in {"retry-after", "x-request-id"}},
+                            entry.update(response=ref.to_dict(), response_headers=headers)
+                        entry.update(
                             response_truncated=response.truncated or len(response.body) > MAX_BYTES,
                             response_interrupted=response.interrupted)
                         attempts.append(entry)
@@ -166,11 +174,10 @@ class GenerationLookup:
                             if (isinstance(data, dict) and data.get("id") == generation_id
                                     and data.get("api_type") == "stt"):
                                 if held:
-                                    # The lookup's numbers decide cost as they would have; none of its text is kept.
+                                    # The identity is the lookup's own; the rest is the fixed list, each value checked.
                                     data = {"id": generation_id, "api_type": "stt", **{
-                                        name: value for name, value in data.items()
-                                        if isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name)
-                                        and (value is None or type(value) in (int, float, bool))}}
+                                        name: data[name] for name, kinds in WITHHELD_FIELDS.items()
+                                        if type(data.get(name)) in kinds and math.isfinite(data[name])}}
                                 metadata, state = data, "available"
                                 break
                             state = "invalid-generation-response"
@@ -179,7 +186,7 @@ class GenerationLookup:
                         if response.status not in {404, 429, 500, 502, 503, 504}:
                             break
                         delay = float(number)
-                        retry_after = entry["response_headers"].get("retry-after")
+                        retry_after = headers.get("retry-after")
                         if response.status == 429 and retry_after:
                             try:
                                 from email.utils import parsedate_to_datetime
@@ -273,9 +280,10 @@ def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds, 
                             0.0, (available - dispatched).total_seconds())
                 seen.add(generation_id)
             else:
-                state = "no-generation-created" if data.get("http_status") is not None else "response-unavailable"
+                state = ("response-withheld" if data.get("response_withheld") else
+                         "no-generation-created" if data.get("http_status") is not None else "response-unavailable")
                 data["generation"] = {"state": state, "generation_id": None, "unconfirmed": True}
-                if state == "no-generation-created" and actual == 0:
+                if state in ("no-generation-created", "response-withheld") and actual == 0:
                     actual, source = None, "estimate"
         data.update(provider_reported_cost_usd=actual, cost_source=source,
                     cost_confirmation="confirmed" if actual is not None else "unconfirmed")
