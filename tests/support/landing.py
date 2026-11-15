@@ -1,8 +1,11 @@
 """`--landing-cases`: a matrix that names its landing cases runs on those cases alone.
 
-`@pytest.mark.landing_cases("id", ...)` on a parametrized test names the cases that witness its claim
-on the landing path. Without the option every case runs. A name no case has fails every case of that
-test, so a renamed case cannot take its witness off the landing path unnoticed.
+`@pytest.mark.landing_cases("id", ...)` on a parametrized test names the cases that witness its claims
+on the landing path, one for each guarantee the matrix guards. Without the option every case runs.
+
+A mark that cannot name a case (no arguments, a keyword, anything but a non-empty string) is refused when
+its module is collected, in every run. A name no case has fails every case of that test. Either way a
+mark cannot take a witness off the landing path unnoticed.
 """
 import pytest
 
@@ -17,6 +20,16 @@ def pytest_addoption(parser):
 def pytest_configure(config):
     config.addinivalue_line("markers", "landing_cases(*ids): the cases of this matrix that run on the landing path; "
                                        "`--landing-cases` deselects its others")
+
+
+def pytest_generate_tests(metafunc):
+    marks = list(metafunc.definition.iter_markers("landing_cases"))
+    for mark in marks:
+        if mark.kwargs or not mark.args or not all(isinstance(case, str) and case for case in mark.args):
+            raise pytest.UsageError(f"{metafunc.definition.nodeid}: landing_cases takes one or more case ids as "
+                                    f"non-empty strings, not {mark.args!r} {mark.kwargs!r}")
+    if len(marks) > 1:
+        raise pytest.UsageError(f"{metafunc.definition.nodeid}: landing_cases is given once, with every case it names")
 
 
 def pytest_collection_modifyitems(config, items):
