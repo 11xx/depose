@@ -30,7 +30,7 @@ def test_every_case(case):
     "test_empty_mark.py": MATRIX.format(mark=""),
     "test_blank_mark.py": MATRIX.format(mark='""'),
     "test_number_mark.py": MATRIX.format(mark="2"),
-    "test_keyword_mark.py": MATRIX.format(mark='case="second"'),
+    "test_keyword_mark.py": MATRIX.format(mark='"second", case="first"'),
 }
 MALFORMED = ("test_empty_mark.py", "test_blank_mark.py", "test_number_mark.py", "test_keyword_mark.py")
 
