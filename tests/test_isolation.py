@@ -100,3 +100,28 @@ def test_a_child_process_cannot_reach_the_network(tmp_path, monkeypatch, command
                     "the gates run inside `unshare --map-current-user --net`")
     assert outcomes == {"listener": "OSError", "address": "OSError", "datagram": "OSError", "lookup": "gaierror",
                         "unix": "reached"}
+
+
+@pytest.fixture(scope="module")
+def smoke_setting():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("AI_TRANSCRIBE_SMOKE_MODEL", "example-digest")
+        patch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "example-key")
+        yield
+
+
+@pytest.mark.owned_runtime
+def test_an_owned_runtime_test_keeps_the_real_directories_and_its_settings_but_no_credentials(
+        smoke_setting, isolated_process):
+    for name in PRIVATE_DIRECTORIES:
+        assert os.environ.get(name) == REAL_ENVIRONMENT.get(name)
+    assert os.environ["AI_TRANSCRIBE_SMOKE_MODEL"] == "example-digest"
+    assert "AI_TRANSCRIBE_OPENROUTER_API_KEY" not in os.environ
+    assert subprocess.run(["secret-tool", "--version"], capture_output=True, timeout=30).returncode == 97
+    with pytest.raises(NetworkRefused):
+        socket.getaddrinfo("example.invalid", 443)
+    isolated_process.refused.clear()
+
+
+def test_any_other_test_loses_those_settings(smoke_setting):
+    assert "AI_TRANSCRIBE_SMOKE_MODEL" not in os.environ and "AI_TRANSCRIBE_OPENROUTER_API_KEY" not in os.environ

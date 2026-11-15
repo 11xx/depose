@@ -43,22 +43,26 @@ def refused_key_stores(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def isolated_process(tmp_path_factory, monkeypatch, refused_key_stores):
+def isolated_process(request, tmp_path_factory, monkeypatch, refused_key_stores):
     """Give the test a private home, XDG roots and temporary directory, no credentials, and no network.
 
     A child process inherits the directories and the missing credentials. The refusal here covers this
     process, and a refused attempt fails the test even when the code under test recovers from it. A child
     is refused by the network namespace the gates run in, which `test_isolation` witnesses.
+
+    A test marked `owned_runtime` exercises what is installed on the machine, so it keeps the real
+    directories and its `AI_TRANSCRIBE_*` settings; it still gets no credentials, key stores or network.
     """
+    owned_runtime = request.node.get_closest_marker("owned_runtime") is not None
     root = tmp_path_factory.mktemp("isolated")
-    for name, leaf in PRIVATE_DIRECTORIES.items():
+    for name, leaf in {} if owned_runtime else PRIVATE_DIRECTORIES.items():
         (root / leaf).mkdir()
         monkeypatch.setenv(name, str(root / leaf))
     monkeypatch.setattr(tempfile, "tempdir", None)
     credentials = {name for config in PROVIDERS.values() for name in (*config.env_names, config.command_env_name)}
     for name in list(os.environ):
         if name in credentials or name == "DBUS_SESSION_BUS_ADDRESS" or (
-                name.startswith("AI_TRANSCRIBE_") and name != COMMAND_TIMEOUT):
+                name.startswith("AI_TRANSCRIBE_") and name != COMMAND_TIMEOUT and not owned_runtime):
             monkeypatch.delenv(name)
     monkeypatch.setenv("PATH", f"{refused_key_stores}{os.pathsep}{os.environ['PATH']}")
 

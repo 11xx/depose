@@ -32,6 +32,7 @@ pythonpath = ["tests", "war"]
 addopts = "-rs"
 markers = [
   "production_catalog: run against the shipped catalog instead of the invented one",
+  "owned_runtime: run against the runtime and models installed on the machine, with its real directories",
 ]
 
 # Lint for defects only: syntax errors, undefined names, unused imports and variables.

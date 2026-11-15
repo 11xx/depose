@@ -8,6 +8,7 @@ from ai_transcribe.local.assets import write_json
 from ai_transcribe.local.launch import launch_worker
 
 
+@pytest.mark.owned_runtime
 @pytest.mark.skipif(os.environ.get("AI_TRANSCRIBE_LOCAL_SMOKE") != "1",
                     reason="set AI_TRANSCRIBE_LOCAL_SMOKE=1 to use owned runtime and real hardware")
 def test_real_owned_worker_smoke(tmp_path):
