@@ -1,13 +1,24 @@
 """Process-local minimum spacing and server cooldowns for cloud routes."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
+import os
 import re
 import threading
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 
 from .cloud_retry import wait
+
+_MARK_KEY = os.urandom(32)
+
+
+def _mark(headers) -> bytes:
+    """A keyed digest of a set of headers: it tells two sets apart and gives back nothing of either."""
+    canonical = "\0".join(f"{name}\0{value}" for name, value in sorted(headers.items()))
+    return hmac.new(_MARK_KEY, canonical.encode("utf-8", "surrogateescape"), hashlib.sha256).digest()
 
 
 def _seconds(value, now):
@@ -37,6 +48,7 @@ class RoutePace:
     # The headers the interval was learned from, when their response was retained; empty otherwise.
     headers: dict = field(default_factory=dict)
     learned: int = 0  # how many observations have set the interval; names the one it currently rests on
+    mark: bytes | None = None  # the mark of the headers the interval was learned from, retained or not
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def delay(self, now, cap):
@@ -48,7 +60,8 @@ class RoutePace:
     def observe(self, status, headers, options, *, monotonic, wall, retained=True):
         """Learn the pace a response asks for. Returns `learned` when the interval rests on this response.
 
-        Of a response that is not retained the pace keeps the numbers computed here and none of its headers.
+        Of a response that is not retained the pace keeps the numbers computed here and the mark of its
+        headers, and none of the headers.
         """
         cap = options["pacing_max_interval_seconds"]
         if cap == 0:
@@ -91,12 +104,13 @@ class RoutePace:
                 self.interval_basis = basis
                 self.rate_limit_eligible = False
                 self.headers = dict(headers) if retained else {}
+                self.mark = _mark(headers)
                 self.learned += 1
                 self.cooldown_until = max(self.cooldown_until, monotonic + cooldown)
                 return self.learned
             self.cooldown_until = max(self.cooldown_until, monotonic + cooldown)
-        # A retained response that repeats the headers the interval was learned from rests on the same observation.
-        return self.learned if retained and self.headers and self.headers == headers else None
+        # A response that repeats the headers the interval was learned from rests on the same observation.
+        return self.learned if self.mark == _mark(headers) else None
 
 
 class RoutePacer:

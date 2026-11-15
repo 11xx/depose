@@ -666,7 +666,9 @@ no `x-generation-id`: the cost of such a request is the one its response reporte
 `generation.state` is `response-withheld`. No member name the provider chose and no string it sent is
 recorded: `reported_model`, `reported_provider`, `language` and `usage` are absent. The pacer keeps the
 pace it computed from a withheld response and none of its headers, in memory as in the record: a later
-request's `pacing.learned_headers` is `{}` when its pace was learned from one. A
+request's `pacing.learned_headers` is `{}` when its pace was learned from one. To recognise a response
+that repeats the headers a pace was learned from, the pacer holds a digest of them keyed with a value
+drawn at random in each process, so a withheld rate limit paces exactly as a retained one. A
 withheld success fails its attempt, with `billing: "reported-charge"` when it reported a cost and
 `"indeterminate"` otherwise.
 

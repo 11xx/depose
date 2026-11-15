@@ -221,3 +221,90 @@ def test_known_undispatched_failures_leave_timestamps_and_pacing_clock_untouched
     assert pace.last_dispatch == pace.last_accepted_dispatch == 1
     outcome = next(r.data for r in records(Path(request.bundle_dir)) if r.kind == "provider-outcome")
     assert outcome["estimated_cost_usd"] == outcome["reserved_unconfirmed_cost_usd"] == 0
+
+
+REPEATED = {"x-ratelimit-reset": "1000000008", "x-ratelimit-remaining": "1", "retry-after": "0"}
+LIMITED = {"retry-after": "2"}
+# Each series is the answer to the nth request as (status, headers), then clean successes; the second member
+# names the answers that are once kept and once withheld.
+SERIES = {
+    "a rate limit repeats the headers the pace was learned from": ({1: (200, REPEATED), 2: (429, REPEATED)}, {2}),
+    "a rate limit replaces the pace and is then repeated": ({2: (429, LIMITED), 3: (429, LIMITED)}, {2}),
+    "a rate limit arrives before any other response": ({1: (429, LIMITED), 3: (429, LIMITED)}, {1}),
+    "a later rate limit repeats the headers of a withheld one": ({1: (429, REPEATED), 2: (429, REPEATED)}, {1}),
+    "two rate limits with the same headers": ({1: (429, REPEATED), 2: (429, REPEATED)}, {1, 2}),
+    "a success between two rate limits with the same headers": ({1: (429, REPEATED), 3: (429, REPEATED)}, {1, 3}),
+    "every rate limit of a series": ({1: (200, REPEATED), 2: (429, REPEATED), 4: (429, LIMITED), 5: (429, LIMITED)},
+                                     {2, 4, 5}),
+}
+
+
+@pytest.mark.parametrize("name", SERIES)
+def test_a_series_of_responses_paces_the_same_kept_or_withheld(context, monkeypatch, name):
+    # Claim: withholding a response changes no pacing decision. Rejects a job whose requests, waits, routes or
+    # transcript differ because a response in the series carried the key in a header the tool does not keep.
+    import json
+    import re
+    import httpx
+    from ai_transcribe import cloud as adapter
+    from ai_transcribe._archive import read_bytes
+    from ai_transcribe.cloud_pacing import RoutePacer
+    from test_cloud_retry import two_clouds
+    request, policy, store = context
+    two_clouds(monkeypatch)
+    answers, withholdable = SERIES[name]
+    placeholder = "sk-example-PACING-0123456789abcdefghij"
+    monkeypatch.setattr(adapter.keys, "resolve", lambda backend: type("Key", (), {"value": placeholder})())
+
+    observed = RoutePace.observe
+
+    def job(held):
+        clock, waits, calls, rested = [0.0], [], [], []
+        monkeypatch.setattr(adapter, "PACER", RoutePacer())
+
+        def observe(pace, status, *arguments, **options):  # whether the pace rests on each response, as it is told
+            learned = observed(pace, status, *arguments, **options)
+            rested.append((status, learned is not None and learned == pace.learned))
+            return learned
+        monkeypatch.setattr(RoutePace, "observe", observe)
+        monkeypatch.setattr(adapter.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(adapter.time, "time", lambda: 1000000000.0 + clock[0])
+
+        def sleep(delay):
+            waits.append(delay)
+            clock[0] += delay
+        monkeypatch.setattr(adapter.time, "sleep", sleep)
+
+        def provider(payload):
+            calls.append(json.loads(payload.content)["model"])
+            status, headers = answers.get(len(calls), (200, {}))
+            if held and len(calls) in withholdable:
+                headers = {**headers, "x-debug-credential": placeholder}
+            return httpx.Response(status, headers=headers, stream=httpx.ByteStream(
+                b'{"error":{}}' if status == 429 else b'{"text":"Example %d","cost":0.001}' % len(calls)))
+        directory = Path(request.bundle_dir).with_name("held" if held else "kept")
+        result = provide(replace(request, prefer="cloud", fallback=False, region_seconds=60, bundle_dir=str(directory),
+                                 cloud_retry={"pacing_wait_seconds_per_chunk": 3}),
+                         store=store, policy=policy, runner=FakeTools(duration=180),
+                         http_transport=adapter.HTTPTransport(transport=httpx.MockTransport(provider)))
+        found = records(directory)
+        requests = sorted((r.data for r in found if r.kind == "cloud-request"),
+                          key=lambda r: (r["dispatched_at_utc"] is None, r["dispatch_job_offset_seconds"] or 0, r["attempt_number"]))
+        decided = [(r["route"], r["attempt_number"], r.get("http_status"), r.get("billing"), r["retry_scheduled"],
+                    r["wait_seconds"], r["wait_reason"], r.get("pacing_refusal"),
+                    {k: v for k, v in r["pacing"].items() if k != "learned_headers"}) for r in requests]
+        withheld = [r.get("response_withheld") for r in requests]
+        state = [(route, {k: v for k, v in vars(pace).items() if k not in ("lock", "headers", "mark")})
+                 for route, pace in sorted(adapter.PACER.routes.items())]
+        assert placeholder not in repr([vars(pace) for pace in adapter.PACER.routes.values()])
+        transcript = [text for path in sorted((directory / "projections").glob("*.jsonl"))
+                      for text in re.findall(rb"Example \d+", read_bytes(path))]
+        assert len(transcript) >= result.counts["utterances"] > 0
+        return (calls, waits, decided, rested, state, result.status.processing, transcript,
+                [(f["from_route"], f["to_route"], f["reason"]["code"], f["reason"]["recovery"][0]["arguments"].get("reason"))
+                 for f in result.data["fallbacks"]]), withheld
+
+    kept, kept_withheld = job(False)
+    held, held_withheld = job(True)
+    assert not any(kept_withheld) and any(held_withheld)
+    assert held == kept

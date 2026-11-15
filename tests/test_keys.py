@@ -1127,7 +1127,7 @@ RECORD_FORMS = [re.compile(form) for form in (
     r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?\+00:00")]
 PACE_STATE = {"interval": float, "last_dispatch": float, "last_accepted_dispatch": (float, type(None)),
               "interval_basis": dict, "rate_limit_eligible": bool, "cooldown_until": float, "headers": dict,
-              "learned": int}
+              "learned": int, "mark": (bytes, type(None))}
 PACE_BASIS = {"reason": str, "retry_after_seconds": float, "accepted_to_response_seconds": float,
               "reset_seconds": float, "capacity": float}
 PACE_REASONS = {"retry-after", "retry-after-from-accepted-dispatch", "request-reset-capacity"}
