@@ -48,8 +48,11 @@ it does not contain acquired media or transcript bodies.
 
 ## Route catalog
 
-`ai_transcribe.catalog` owns local routes and the cloud catalog and presets in
-`ai_transcribe.catalog.presets`. Cloud presets and the CLI's
+`ai_transcribe.catalog` reads every route from one data file, `catalog.toml`
+in that package: cloud rows, local rows, presets, special modes, use cases and
+what is known of each feature on a route. `catalog.data` validates the file
+into the typed rows of `catalog.rows`; no code in the package names a model, a
+price or a date. Cloud presets and the CLI's
 model table describe cloud routes. The local catalog contains faster-whisper
 `large-v3` and `turbo`, priced at zero USD and explicitly `unqualified`.
 Their native segment and word timing capabilities and English, Portuguese and
@@ -98,7 +101,14 @@ Listing checks prepared audio input and requested timing, hint count, prompt,
 keyword and diarization support. It does not acquire or prepare media.
 
 Cloud price observations carry independent dates and primary sources; the
-catalog snapshot date does not refresh them. Roster shutdown announcements
+catalog snapshot date does not refresh them. A price is written in the unit its
+source quotes and has a standard rate and, where one applies, a promotion with
+its own rate, last day, sources and observation date. The rate charged on the
+policy's `as_of` date is the promotion's through its last day and the standard
+rate after it; that rate, with its own observation date, decides the estimate,
+the ceiling check and freshness. Price evidence for a row with a promotion
+states both rates and whether the promotion was applied. Listings order routes
+by the standard rate. Roster shutdown announcements
 include announcement, shutdown and observation dates, service and source.
 Listing and resolution retain these as route metadata and warnings, including
 skipped routes. A shutdown warning does not itself change route eligibility.

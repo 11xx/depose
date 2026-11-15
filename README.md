@@ -57,6 +57,17 @@ Nemotron 3.5 Transcribe and Parakeet Ultra, and where the leading routes stand
 against MAI-Transcribe 2.
 The [technical comparison](docs/stt-technical-2026-10-22.md) records why
 MAI-Transcribe 2 is the technical model.
+
+The catalog is one data file, `src/ai_transcribe/catalog/catalog.toml`: every
+route, its price with the day and sources it was read from, its media policy
+and what is known of each feature on it. A price has a standard rate and, where
+one applies, a promotion with its last day. Estimates and the cost ceiling use
+the rate charged on the day of the request; `--list-presets` orders routes by
+the standard rate and prints a promotion beside it. A price is usable for
+`--price-max-age-days` (90 by default) after its observation, and a route whose
+price has lapsed is refused as `cost-unverifiable`, naming the route and the
+observation date. The [November 15 prices](docs/stt-prices-2026-11-15.md)
+record every rate as read on that date.
 Whisper-1 carries an announced OpenAI API shutdown
 date of 2027-02-26 in route-resolution warnings.
 
@@ -88,8 +99,8 @@ For checkout development, use `uv sync` and `uv run ai-transcribe`.
 The checks a change must pass, with their commands and time budgets, are declared in
 `.arc/gates.toml`: a lint gate, the landing tests directly under `tests/`, and the
 `suite` gate, which runs before publication over the whole tree: the landing tests
-again, then `tests/publication/` with the benchmark tooling tests, assertions about
-named catalog rows and breadth over single surfaces. A matrix marked `landing_cases`
+again, then `tests/publication/` with the benchmark tooling tests and breadth over
+single surfaces. The shipped catalog is held to invariants over whatever rows it has. A matrix marked `landing_cases`
 names one case for each guarantee it guards; the landing gate runs those and `suite`
 runs every case.
 
