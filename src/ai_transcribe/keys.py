@@ -19,12 +19,15 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tomllib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -182,43 +185,150 @@ def parse_registry(value) -> Registry:
     return Registry(_timeout(value.get("timeout_seconds", TIMEOUT_SECONDS)), recorded)
 
 
-def read_registry(path: Path | None = None) -> Registry:
-    path = path or registry_path()
+# --- private files --------------------------------------------------------------------------
+
+PRIVATE_BYTES = 64 * 1024
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _verified(descriptor: int, shown: Path) -> int:
+    """The directory descriptor, once it is the user's own with mode 0700; it is tightened when looser."""
     try:
-        with path.open("rb") as stream:
-            return parse_registry(tomllib.load(stream))
-    except FileNotFoundError:
-        return Registry()
-    except tomllib.TOMLDecodeError:
-        raise ValueError(f"{path}: not a key registry; the `ai-transcribe key` verbs write this file") from None
-    except OSError as exc:
-        raise ValueError(f"{path}: {exc.strerror or type(exc).__name__}") from None
-    except ValueError as exc:
-        raise ValueError(f"{path}: {exc}; the `ai-transcribe key` verbs write this file") from None
+        status = os.fstat(descriptor)
+        if status.st_uid != os.geteuid():
+            raise ValueError(f"{shown}: the directory belongs to another user")
+        if stat.S_IMODE(status.st_mode) != 0o700:
+            os.fchmod(descriptor, 0o700)
+    except OSError:
+        os.close(descriptor)
+        raise ValueError(f"{shown}: the directory cannot be made private (mode 0700)") from None
+    except ValueError:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
-def _write_private(path: Path, content: bytes) -> None:
-    """Replace the file atomically; it is readable by its owner only from the moment it exists."""
+@contextmanager
+def _private_directory(*, key_files: bool, create: bool):
+    """A descriptor for the data directory, or its `keys` directory: verified, never reached through a link.
+
+    Yields None when the directory does not exist and is not to be created.
+    """
     home = data_directory()
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.parent != home:
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        path.parent.chmod(0o700)
-    scratch = path.with_name(f".{path.name}.{os.getpid()}")
-    descriptor = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    opened = []
+    try:
+        try:
+            if create:
+                home.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.mkdir(home, 0o700)
+                except FileExistsError:
+                    pass
+            opened.append(_verified(os.open(home, _DIRECTORY), home))
+            if key_files:
+                if create:
+                    try:
+                        os.mkdir("keys", 0o700, dir_fd=opened[0])
+                    except FileExistsError:
+                        pass
+                opened.append(_verified(os.open("keys", _DIRECTORY, dir_fd=opened[0]), home / "keys"))
+        except FileNotFoundError:
+            yield None
+            return
+        except OSError:
+            raise ValueError(f"{home / 'keys' if opened else home}: not a real directory; a link is refused") from None
+        yield opened[-1]
+    finally:
+        for descriptor in opened:
+            os.close(descriptor)
+
+
+def _read_private(directory: int, name: str, shown: Path, *, private: bool, content: bool = True) -> bytes | None:
+    """A small regular file's bytes, or None when it is absent.
+
+    The open neither follows a link nor waits, so a link, a FIFO or a device is refused at once.
+    """
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ValueError(f"{shown}: not a regular file; a link is refused") from None
+    try:
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid():
+            raise ValueError(f"{shown}: not a regular file of this user")
+        if private and stat.S_IMODE(status.st_mode) & 0o077:
+            raise ValueError(f"{shown}: readable by other users; it must have mode 0600")
+        if status.st_size > PRIVATE_BYTES:
+            raise ValueError(f"{shown}: larger than {PRIVATE_BYTES} bytes")
+        if not content:
+            return b""
+        blocks = []
+        while block := os.read(descriptor, PRIVATE_BYTES + 1 - sum(map(len, blocks))):
+            blocks.append(block)
+        if sum(map(len, blocks)) > PRIVATE_BYTES:
+            raise ValueError(f"{shown}: larger than {PRIVATE_BYTES} bytes")
+        return b"".join(blocks)
+    except OSError as exc:
+        raise ValueError(f"{shown}: {exc.strerror or type(exc).__name__}") from None
+    finally:
+        os.close(descriptor)
+
+
+def _write_private(directory: int, name: str, shown: Path, content: bytes) -> None:
+    """Replace a regular file atomically, through a scratch file that is private from the moment it exists."""
+    try:
+        if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+            raise ValueError(f"{shown}: exists and is not a regular file")
+    except FileNotFoundError:
+        pass
+    scratch = f".{name}.{secrets.token_hex(16)}"
+    descriptor = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=directory)
     try:
         with os.fdopen(descriptor, "wb") as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(scratch, path)
+        os.rename(scratch, name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
     except BaseException:
-        scratch.unlink(missing_ok=True)
+        try:
+            os.unlink(scratch, dir_fd=directory)
+        except OSError:
+            pass
         raise
 
 
-def write_registry(registry: Registry, path: Path | None = None) -> None:
+def read_registry(*, verify: bool = True) -> Registry:
+    """The registry. With `verify`, a `file` record whose key file is not a private regular file is refused.
+
+    The verbs that repair a record read without it.
+    """
+    path = registry_path()
+    try:
+        with _private_directory(key_files=False, create=False) as directory:
+            content = None if directory is None else _read_private(directory, path.name, path, private=False)
+        registry = Registry() if content is None else parse_registry(tomllib.loads(content.decode("utf-8")))
+        for backend, kept in registry.stores.items() if verify else ():
+            if kept.kind == "file":
+                try:
+                    _file_key(BACKENDS[backend], _recorded(kept), content=False)
+                except KeyUnavailable as exc:
+                    if exc.reason != "store-empty":
+                        raise ValueError(f"stores.{backend}: {exc.problem.message}; `ai-transcribe key forget "
+                                         f"{backend}` removes the record") from None
+        return registry
+    except (tomllib.TOMLDecodeError, UnicodeError):
+        raise ValueError(f"{path}: not a key registry; the `ai-transcribe key` verbs write this file") from None
+    except ValueError as exc:
+        prefix = "" if str(exc).startswith(str(path.parent)) else f"{path}: "
+        raise ValueError(f"{prefix}{exc}; the `ai-transcribe key` verbs write this file") from None
+
+
+def write_registry(registry: Registry) -> None:
     lines = ["# Written by the `ai-transcribe key` verbs. Records where each key is kept; it never holds a key.",
              f"timeout_seconds = {registry.timeout_seconds!r}"]
     for backend in BACKENDS:
@@ -229,7 +339,26 @@ def write_registry(registry: Registry, path: Path | None = None) -> None:
                 lines.append("command = [" + ", ".join(json.dumps(item) for item in kept.command) + "]")
     content = "\n".join(lines) + "\n"
     parse_registry(tomllib.loads(content))
-    _write_private(path or registry_path(), content.encode())
+    path = registry_path()
+    with _private_directory(key_files=False, create=True) as directory:
+        _write_private(directory, path.name, path, content.encode())
+
+
+def _file_key(backend: Backend, where: Source, *, content: bool = True) -> str:
+    """The file store's key, or with `content` off only the proof that a private regular file holds one."""
+    path = key_file(backend.name)
+    try:
+        with _private_directory(key_files=True, create=False) as directory:
+            found = None if directory is None else _read_private(directory, path.name, path, private=True, content=content)
+        text = None if found is None else found.decode("utf-8")
+    except (ValueError, UnicodeError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError) else f"{path}: not text"
+        raise KeyUnavailable(backend.name, "store-refused",
+            f"The key file for {backend.name} is refused: {reason}", where) from None
+    if text is None:
+        raise KeyUnavailable(backend.name, "store-empty",
+            f"The key file for {backend.name} is missing; run `ai-transcribe key set {backend.name} --store file`", where)
+    return text
 
 
 # --- the one-off environment variable -------------------------------------------------------
@@ -378,16 +507,7 @@ def _read(backend: Backend, where: Source, kept: Store | None, timeout: float) -
     if kept is None:
         return _ONE_OFF[backend.name]
     if kept.kind == "file":
-        path = key_file(backend.name)
-        try:
-            if path.stat().st_mode & 0o077:
-                raise KeyUnavailable(backend.name, "store-refused",
-                    f"The key file for {backend.name} is readable by other users; it must have mode 0600", where)
-            output = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            raise KeyUnavailable(backend.name, "store-empty",
-                f"The key file for {backend.name} is missing or unreadable; run `ai-transcribe key set "
-                f"{backend.name}`", where) from None
+        output = _file_key(backend, where)
     else:
         argv = {"pass": ("pass", "show", kept.entry), "command": kept.command,
                 "secret-service": ("secret-tool", "lookup", *backend.attributes)}[kept.kind]
@@ -418,7 +538,9 @@ def resolve(backend: str, *, registry: Registry | None = None) -> Key:
 def _write(backend: Backend, kept: Store, value: str, timeout: float) -> None:
     where = _recorded(kept)
     if kept.kind == "file":
-        _write_private(key_file(backend.name), (value + "\n").encode())
+        path = key_file(backend.name)
+        with _private_directory(key_files=True, create=True) as directory:
+            _write_private(directory, path.name, path, (value + "\n").encode())
     elif kept.kind == "pass":
         _run(backend, where, ("pass", "insert", "--echo", "--force", kept.entry), timeout, send=value + "\n")
     else:
@@ -569,7 +691,7 @@ def _set(arguments, stdin) -> int:
     backend = _one_backend(arguments, usage)
     if len(arguments) not in (1, 3) or len(arguments) == 3 and arguments[1] != "--store":
         raise ValueError(usage)
-    spec, registry = BACKENDS[backend], read_registry()
+    spec, registry = BACKENDS[backend], read_registry(verify=False)
     kept = registry.stores.get(backend)
     if len(arguments) == 3:
         kept = Store("command") if arguments[2] == "command" else parse_store(arguments[2])
@@ -604,7 +726,7 @@ def _use(arguments) -> int:
         raise ValueError(usage)
     command = arguments[2:]
     kept = parse_store(arguments[1], command[1:] if command[:1] == ["--"] else command)
-    _record(read_registry(), backend, kept)
+    _record(read_registry(verify=False), backend, kept)
     print(f"{backend}: recorded {_recorded(kept)}; no key was read")
     if kept.kind == "file":
         print(f"{backend}: the key is expected {UNENCRYPTED}, in {key_file(backend)}")
@@ -615,16 +737,26 @@ def _forget(arguments) -> int:
     backend = _one_backend(arguments, "usage: ai-transcribe key forget BACKEND")
     if len(arguments) != 1:
         raise ValueError("usage: ai-transcribe key forget BACKEND")
-    registry = read_registry()
+    registry = read_registry(verify=False)
     kept = registry.stores.get(backend)
     if kept is None:
         print(f"{backend}: no store is recorded")
         return 0
+    outcome = "the key itself is untouched: nothing is deleted from pass, the Secret Service or a command's store"
     if kept.kind == "file":
-        key_file(backend).unlink(missing_ok=True)
+        # Only a private regular file in the verified directory is the tool's to delete.
+        path = key_file(backend)
+        try:
+            with _private_directory(key_files=True, create=False) as directory:
+                found = directory is not None and _read_private(directory, path.name, path, private=True,
+                                                                content=False) is not None
+                if found:
+                    os.unlink(path.name, dir_fd=directory)
+            outcome = "its key file is deleted" if found else "it had no key file"
+        except ValueError as exc:
+            outcome = f"its key file fails the checks and is left in place ({exc})"
     _record(registry, backend, None)
-    print(f"{backend}: forgot {_recorded(kept)}; " + ("its key file is deleted" if kept.kind == "file" else
-          "the key itself is untouched: nothing is deleted from pass, the Secret Service or a command's store"))
+    print(f"{backend}: forgot {_recorded(kept)}; {outcome}")
     return 0
 
 
@@ -635,7 +767,7 @@ def _set_timeout(arguments) -> int:
         seconds = None
     if seconds is None:
         raise ValueError(f"usage: ai-transcribe key timeout SECONDS; above 0 and at most {TIMEOUT_MAX_SECONDS:g}")
-    write_registry(Registry(seconds, read_registry().stores))
+    write_registry(Registry(seconds, read_registry(verify=False).stores))
     print(f"a key store is given {seconds:g} seconds to answer")
     return 0
 

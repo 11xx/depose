@@ -431,9 +431,9 @@ def test_the_registry_is_private_owned_data_that_never_holds_a_key(stores, capsy
     out = capsys.readouterr().out
     assert "unencrypted on this disk" in out and SENTINEL not in out
     (stores.key_files / "openai").chmod(0o644)
-    with pytest.raises(keys.KeyUnavailable) as exposed:
+    with pytest.raises(ValueError) as exposed:  # a key file other users can read is not trusted
         keys.resolve("openai")
-    assert exposed.value.reason == "store-refused"
+    assert "readable by other users" in str(exposed.value) and "ai-transcribe key forget openai" in str(exposed.value)
 
 
 def test_keys_set_without_a_store_or_a_secret_service_refuses_and_writes_nothing(stores, capsys):
@@ -634,3 +634,90 @@ def test_a_worker_started_directly_gives_its_children_no_key(module, tmp_path, m
     assert worker.main(["--request", "example", "--output", "example", "--model", "example", "--hub-cache", "example",
                         "--model-manifest-digest", "example", "--device", "cpu", "--compute-type", "int8"]) == 0
     assert "PATH=" in (tmp_path / "child.env").read_text() and SENTINEL not in (tmp_path / "child.env").read_text()
+
+
+# --- private files --------------------------------------------------------------------------
+
+def test_private_files_never_follow_a_planted_link(stores, capsys):
+    # Claim: the key file and the registry are written and read as regular files in directories the user
+    # owns. Rejects a write through a planted scratch link, and a read or rename that follows a link.
+    victim = stores.root / "victim"
+    victim.write_text("untouched\n")
+    stores.home.mkdir(parents=True)
+    stores.key_files.mkdir()
+    (stores.key_files / f".openai.{os.getpid()}").symlink_to(victim)
+    assert keys.main(["set", "openai", "--store", "file"], stdin=io.StringIO(SENTINEL)) == 0
+    assert victim.read_text() == "untouched\n"
+    assert not (stores.key_files / "openai").is_symlink() and keys.resolve("openai").value == SENTINEL
+    for planted in (stores.key_files / "openrouter", stores.registry):
+        planted.unlink(missing_ok=True)
+        planted.symlink_to(victim)
+        assert keys.main(["set", "openrouter", "--store", "file"], stdin=io.StringIO(SENTINEL)) != 0
+        assert victim.read_text() == "untouched\n" and planted.is_symlink()
+        planted.unlink()
+    assert stores.holding() == ["home/data/ai-transcribe/keys/openai"]
+    victim.write_text(SENTINEL + "\n")
+    victim.chmod(0o600)
+    (stores.key_files / "openai").unlink()
+    (stores.key_files / "openai").symlink_to(victim)
+    with pytest.raises((keys.KeyUnavailable, ValueError)):
+        keys.resolve("openai")
+    assert SENTINEL not in "".join(capsys.readouterr())
+
+
+def test_the_key_directories_are_verified_and_tightened(stores):
+    # Claim: the data directory and its keys directory are real directories with mode 0700 before any key
+    # I/O. Rejects trusting a directory that already exists, a looser mode left in place, and a linked directory.
+    stores.home.mkdir(parents=True)
+    stores.key_files.mkdir()
+    stores.home.chmod(0o755)
+    stores.key_files.chmod(0o755)
+    assert keys.main(["set", "openai", "--store", "file"], stdin=io.StringIO(SENTINEL)) == 0
+    assert mode(stores.home) == 0o700 and mode(stores.key_files) == 0o700
+    elsewhere = stores.root / "elsewhere"
+    elsewhere.mkdir()
+    (stores.key_files / "openai").unlink()
+    stores.key_files.rmdir()
+    stores.key_files.symlink_to(elsewhere, target_is_directory=True)
+    assert keys.main(["set", "openai", "--store", "file"], stdin=io.StringIO(SENTINEL)) != 0
+    assert list(elsewhere.iterdir()) == [] and stores.holding() == []
+
+
+def promptly(function, release, seconds=1.0):
+    """The function's result or exception; fails when it has not returned within the limit."""
+    import threading
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(function())
+        except Exception as exc:
+            outcome.append(exc)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    blocked = thread.is_alive()
+    if blocked:  # let the reader go
+        os.close(os.open(release, os.O_WRONLY | os.O_NONBLOCK))
+        thread.join(seconds)
+    assert not blocked, "the read blocked"
+    return outcome[0]
+
+
+@pytest.mark.parametrize("place", ["key file", "registry"])
+def test_a_fifo_where_a_file_should_be_is_refused_at_once(stores, place):
+    # Claim: the registry and a key file are read without blocking. Rejects an open that waits on a FIFO,
+    # which no store timeout bounds.
+    stores.home.mkdir(parents=True, mode=0o700)
+    stores.key_files.mkdir(mode=0o700)
+    fifo = stores.key_files / "openai" if place == "key file" else stores.registry
+    if place == "key file":
+        stores.registry.write_text('[stores.openai]\nstore = "file"\n')
+        stores.registry.chmod(0o600)
+    os.mkfifo(fifo, 0o600)
+    for read in (lambda: keys.resolve("openai"), lambda: keys.configured("openai"), keys.read_registry):
+        assert isinstance(promptly(read, fifo), (ValueError, keys.KeyUnavailable))
+    stores.registry.unlink()
+    stores.registry.write_bytes(b"#" * (1 << 20))
+    stores.registry.chmod(0o600)
+    assert isinstance(promptly(keys.read_registry, fifo), ValueError)  # a registry is small
