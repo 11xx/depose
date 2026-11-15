@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import shutil
@@ -10,10 +11,11 @@ from types import SimpleNamespace
 import pytest
 
 import support
-from ai_transcribe.auth import MissingCredentialError, PROVIDERS, resolve_api_key
+from ai_transcribe import keys
 from ai_transcribe.local.assets import LocalError, LocalPaths
 from ai_transcribe.local.preflight import preflight
-from support.isolation import KEY_STORE_COMMANDS, OWNED_RUNTIME_INPUTS, PRIVATE_DIRECTORIES, NetworkRefused
+from support.isolation import (KEY_STORE_COMMANDS, KEY_VARIABLES, NO_SESSION_BUS, OWNED_RUNTIME_INPUTS, PRIVATE_DIRECTORIES,
+                               NetworkRefused)
 from support.provider_list import install_assets
 
 REAL_ENVIRONMENT = dict(os.environ)
@@ -36,12 +38,17 @@ def test_a_child_process_inherits_the_private_directories(isolated_process):
 
 
 def test_no_credential_or_key_store_is_reachable():
-    for config in PROVIDERS.values():
-        assert not any(name in os.environ for name in (*config.env_names, config.command_env_name))
+    for name in (*(backend.variable for backend in keys.BACKENDS.values()), *KEY_VARIABLES):
+        assert os.environ.get(name) is None
+    assert os.environ["DBUS_SESSION_BUS_ADDRESS"] == NO_SESSION_BUS
+    assert keys.data_directory().is_relative_to(Path(os.environ["XDG_DATA_HOME"])) and not keys.registry_path().exists()
     for name in KEY_STORE_COMMANDS:
+        assert keys._tool(name) is None
         assert subprocess.run([name, "--version"], capture_output=True, timeout=30).returncode == 97
-    with pytest.raises(MissingCredentialError):
-        resolve_api_key("openrouter")
+    for backend in keys.BACKENDS:
+        assert keys.source(backend) is None
+        with pytest.raises(keys.KeyUnavailable):
+            keys.resolve(backend)
 
 
 @pytest.mark.parametrize("attempt", [
@@ -118,12 +125,9 @@ OWNED_RUNTIME_TESTS = {
 @pytest.fixture(scope="module")
 def machine(tmp_path_factory):
     """A machine this module owns, standing where the real one stands for the tests that use it: an installed
-    runtime, an imported model and a hub cache; a credential in every place a key could be read from; the
+    runtime, an imported model and a hub cache; a key in a file store the registry records, in one-off variables and in a Hugging Face token; the
     settings a smoke test is given."""
     home = tmp_path_factory.mktemp("machine")
-    for name in (".authinfo", ".netrc"):
-        (home / name).write_text("machine openrouter.ai login example password example-key\n")
-        (home / name).chmod(0o600)
     hub = home / ".cache/huggingface/hub"
     hub.mkdir(parents=True)
     (hub.parent / "token").write_text("example-token\n")
@@ -136,9 +140,11 @@ def machine(tmp_path_factory):
         patch.setenv("HOME", str(home))
         patch.setenv("HF_HOME", str(hub.parent))
         model = install_assets(SimpleNamespace(paths=paths), home, profile="cpu")["manifest_digest"]
+        assert keys.main(["set", "openrouter", "--store", "file"], stdin=io.StringIO("example-key")) == 0
+        assert keys.resolve("openrouter").value == "example-key"
         for name, value in {**SMOKE_INPUTS, "AI_TRANSCRIBE_SMOKE_MODEL": model, "AI_TRANSCRIBE_NO_FALLBACK": "1",
-                            "AI_TRANSCRIBE_OPENROUTER_API_KEY": "example-key",
-                            "AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD": "printf example-key"}.items():
+                            "AI_TRANSCRIBE_OPENROUTER_API_KEY": "example-key", "OPENROUTER_API_KEY": "example-key",
+                            "PASSWORD_STORE_DIR": str(home / ".password-store")}.items():
             patch.setenv(name, value)
         yield SimpleNamespace(home=home, paths=paths, model=model)
 
@@ -163,12 +169,13 @@ def test_an_owned_runtime_test_reaches_no_credential_the_machine_holds(machine, 
               for path in (isolated_process.root / leaf).rglob("*") if path.is_symlink()}
     assert linked == {"data/ai-transcribe/local", "cache/ai-transcribe/models"}
     assert os.environ.get("HF_HOME") is None and os.environ.get("HF_HUB_CACHE") == str(machine.paths.hub)
-    for name in ("AI_TRANSCRIBE_OPENROUTER_API_KEY", "AI_TRANSCRIBE_OPENROUTER_API_KEY_CMD", "AI_TRANSCRIBE_NO_FALLBACK"):
+    for name in ("AI_TRANSCRIBE_OPENROUTER_API_KEY", "OPENROUTER_API_KEY", "PASSWORD_STORE_DIR", "AI_TRANSCRIBE_NO_FALLBACK"):
         assert os.environ.get(name) is None
     for name in KEY_STORE_COMMANDS:
         assert subprocess.run([name, "--version"], capture_output=True, timeout=30).returncode == 97
-    with pytest.raises(MissingCredentialError):
-        resolve_api_key("openrouter")
+    assert keys.source("openrouter") is None
+    with pytest.raises(keys.KeyUnavailable):
+        keys.resolve("openrouter")
     with pytest.raises(NetworkRefused):
         socket.getaddrinfo("example.invalid", 443)
     isolated_process.refused.clear()
@@ -180,8 +187,9 @@ def test_any_other_test_reaches_nothing_of_the_machine(machine, isolated_process
     assert not [path for leaf in PRIVATE_DIRECTORIES.values() for path in (isolated_process.root / leaf).iterdir()]
     with pytest.raises(LocalError):
         preflight("cpu", machine.model)
-    with pytest.raises(MissingCredentialError):
-        resolve_api_key("openrouter")
+    assert keys.source("openrouter") is None
+    with pytest.raises(keys.KeyUnavailable):
+        keys.resolve("openrouter")
 
 
 def test_only_the_hardware_smoke_test_and_the_tests_of_the_marker_are_owned_runtime(request):

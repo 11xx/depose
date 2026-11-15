@@ -1,4 +1,4 @@
-"""The process every test runs in: private directories, no credentials, no key stores, no network."""
+"""The process every test runs in: private directories, no key, no key store, no network."""
 import os
 import socket
 import tempfile
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.auth import PROVIDERS
+from ai_transcribe import keys
 
 COMMAND_TIMEOUT = "AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT"
 PRIVATE_DIRECTORIES = {
@@ -18,7 +18,10 @@ PRIVATE_DIRECTORIES = {
     "XDG_STATE_HOME": "state",
     "TMPDIR": "tmp",
 }
-KEY_STORE_COMMANDS = ("secret-tool", "gpg", "pass")
+KEY_STORE_COMMANDS = ("secret-tool", "gpg", "pass", "gdbus")
+# Variables a key or a key store's location can arrive in, beside each backend's own one-off variable.
+KEY_VARIABLES = ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "ELEVENLABS_API_KEY", "PASSWORD_STORE_DIR", "GNUPGHOME")
+NO_SESSION_BUS = "unix:path=/nonexistent/ai-transcribe-test-bus"
 # Variables that place the Hugging Face home, where a token is kept beside the hub cache.
 HUB_LOCATIONS = ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE")
 # What the hardware smoke test is given from the session's environment.
@@ -61,9 +64,13 @@ def installed_runtime(environment):
 
 @pytest.fixture(autouse=True)
 def isolated_process(request, tmp_path_factory, monkeypatch, refused_key_stores):
-    """Give the test a private home, XDG roots and temporary directory, no credentials, and no network.
+    """Give the test a private home, XDG roots and temporary directory, no key, no key store, and no network.
 
-    A child process inherits the directories and the missing credentials. The refusal here covers this
+    No variable carries a key or a key store's location; the key registry and key files resolve inside the
+    private data home; the resolver finds no store tool; no session bus answers; and `pass`, `secret-tool`,
+    `gdbus` and `gpg` on `PATH` are commands that fail. A test of the stores puts its own fakes in front.
+
+    A child process inherits the directories and the missing keys. The network refusal here covers this
     process, and a refused attempt fails the test even when the code under test recovers from it. A child
     is refused by the network namespace the gates run in, which `test_isolation` witnesses.
 
@@ -71,7 +78,7 @@ def isolated_process(request, tmp_path_factory, monkeypatch, refused_key_stores)
     temporary directory are as private as any test's; inside them two links lead to the machine's owned
     runtimes and its imported models, `HF_HUB_CACHE` names the machine's hub cache, and the variables in
     `OWNED_RUNTIME_INPUTS` are kept. Nothing else of the machine is in reach: no configuration, no
-    credential file, no Hugging Face home, no key store, no network.
+    key registry or key file, no Hugging Face home, no key store, no network.
     """
     owned_runtime = request.node.get_closest_marker("owned_runtime") is not None
     links, hub = installed_runtime(os.environ) if owned_runtime else ({}, None)
@@ -87,13 +94,16 @@ def isolated_process(request, tmp_path_factory, monkeypatch, refused_key_stores)
         (root / link).symlink_to(target)
     if owned_runtime:
         monkeypatch.setenv("HF_HUB_CACHE", str(hub))
-    credentials = {name for config in PROVIDERS.values() for name in (*config.env_names, config.command_env_name)}
+    credentials = {backend.variable for backend in keys.BACKENDS.values()} | set(KEY_VARIABLES)
     for name in list(os.environ):
-        if name in credentials or name == "DBUS_SESSION_BUS_ADDRESS" or (
+        if name in credentials or (
                 name.startswith("AI_TRANSCRIBE_") and name != COMMAND_TIMEOUT
                 and not (owned_runtime and name in OWNED_RUNTIME_INPUTS)):
             monkeypatch.delenv(name)
     monkeypatch.setenv("PATH", f"{refused_key_stores}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", NO_SESSION_BUS)
+    monkeypatch.setattr(keys, "_tool", lambda name: None)
+    keys.forget_environment()
 
     isolation = Isolation(root)
 
@@ -112,5 +122,6 @@ def isolated_process(request, tmp_path_factory, monkeypatch, refused_key_stores)
         monkeypatch.setattr(socket.socket, method.__name__, guarded(method))
     monkeypatch.setattr(socket, "getaddrinfo", lambda host, *args, **kwargs: refuse(f"lookup of {host!r}"))
     yield isolation
+    keys.forget_environment()
     if isolation.refused:
         pytest.fail(f"the test reached for the network: {'; '.join(isolation.refused)}", pytrace=False)

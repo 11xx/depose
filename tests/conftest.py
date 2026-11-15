@@ -41,20 +41,6 @@ def command_timeout():
 
 
 @pytest.fixture(autouse=True)
-def isolated_key_stores(tmp_path, monkeypatch):
-    """No test reaches a real key store or registry: no store tool is found, no session bus answers, no key is carried over."""
-    from ai_transcribe import keys
-    monkeypatch.setattr(keys, "_tool", lambda name: None)
-    monkeypatch.setattr(keys, "data_directory", lambda: tmp_path / "keys-data")
-    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/ai-transcribe-test-bus")
-    for backend in keys.BACKENDS.values():
-        monkeypatch.delenv(backend.variable, raising=False)
-    keys.forget_environment()
-    yield
-    keys.forget_environment()
-
-
-@pytest.fixture(autouse=True)
 def isolated_gpu_admission(monkeypatch):
     monkeypatch.setattr("ai_transcribe.local.admission.measure_gpu", lambda: {
         "device_selector": "0", "device_index": None, "device_uuid": None,

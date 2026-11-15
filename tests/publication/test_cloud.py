@@ -28,7 +28,11 @@ def test_http_error_bodies_are_retained_verbatim(context, status, backend):
     assert result.status.processing is (Processing.UNAVAILABLE if status in (401, 404, 500, 503) else Processing.FAILED)
     directory = Path(request.bundle_dir)
     native = next(r for r in records(directory) if r.kind == "cloud-request")
-    assert read_bytes(directory / native.data["response"]["path"]) == body
+    if status == 401:  # an authentication failure's body is never retained
+        assert native.data["response"] is None and native.data["response_withheld"] == "credential"
+        assert native.data["response_bytes"] == len(body)
+    else:
+        assert read_bytes(directory / native.data["response"]["path"]) == body
     assert store.job_status(result.job_id).attempts[-1].state is AttemptState.COMPLETED
     assert verify_bundle(directory) == ()
 

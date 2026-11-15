@@ -20,12 +20,10 @@ def test_cost_refusal_keeps_evidence_without_remote_dispatch(command, capsys):
     assert verify_bundle(bundle) == ()
 
 
-def test_auth_and_preset_commands_do_not_acquire(command, capsys, monkeypatch):
+def test_keys_and_preset_commands_do_not_acquire(command, capsys, monkeypatch):
     _, _, _, _, tools, calls = command
-    monkeypatch.setattr(cli, "try_resolve_api_key", lambda *args: None)
-    assert cli.main(["--check-auth"]) == 1
-    assert "openai: missing" in capsys.readouterr().out
-    assert cli.main(["--backend", "local", "--check-auth"]) == 0
+    assert cli.main(["key", "list"]) == 0
+    assert "openai" in capsys.readouterr().out
     assert cli.main(["--list-presets"]) == 0
     assert "PRESETS" in capsys.readouterr().out
     assert not tools.argv and not calls["http"]
