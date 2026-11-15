@@ -37,14 +37,17 @@ def holding(root: Path, value: str) -> list[str]:
 
 
 class Stores:
-    """Fake `pass`, `secret-tool` and `gdbus` on a private PATH, backed by files; every call is logged."""
+    """Fake `pass`, `secret-tool` and `gdbus` on a private PATH, backed by files; every call is logged.
+
+    `ffmpeg` and `ffprobe` are links to the real tools until `log_tools` puts them behind logging commands.
+    """
 
     def __init__(self, root: Path, monkeypatch):
         self.root, self.bin, self.data = root, root / "bin", root / "store"
         self.calls, self.environments = root / "calls.log", root / "environments.log"
         self.bin.mkdir()
         self.data.mkdir()
-        prelude = f'#!/bin/sh\necho "$0 $*" >> "{self.calls}"\nenv >> "{self.environments}"\n'
+        prelude = self.prelude = f'#!/bin/sh\necho "$0 $*" >> "{self.calls}"\nenv >> "{self.environments}"\n'
         self.script("pass", prelude + f"""for name; do :; done
 name=$(echo "$name" | tr / _)
 case "$1" in
@@ -63,10 +66,9 @@ if [ -f "{self.data}/ss-$name" ]; then echo "([objectpath '/org/freedesktop/secr
 else echo "(@ao [], @ao [])"; fi
 """)
         self.script("hang", prelude + f'sleep 3 &\necho $! > "{root}/hang.pid"\nwait\n')
-        for tool in ("ffmpeg", "ffprobe"):
-            real = shutil.which(tool)
-            if real:
-                self.script(tool, prelude + f'exec "{real}" "$@"\n')
+        self.tools = {tool: real for tool in ("ffmpeg", "ffprobe") if (real := shutil.which(tool))}
+        for tool, real in self.tools.items():
+            (self.bin / tool).symlink_to(real)
         monkeypatch.setenv("PATH", f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin")
         monkeypatch.setattr(keys, "_tool", lambda name: shutil.which(name, path=str(self.bin)))
         self.home = Path(os.environ["XDG_DATA_HOME"]) / "ai-transcribe"
@@ -74,6 +76,12 @@ else echo "(@ao [], @ao [])"; fi
         self.registry, self.key_files = self.home / "keys.toml", self.home / "keys"
         self.settings = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-transcribe" / "settings.toml"
         self.settings.parent.mkdir(parents=True)
+
+    def log_tools(self):
+        """Log every `ffmpeg` and `ffprobe` call and the environment it is given."""
+        for tool, real in self.tools.items():
+            (self.bin / tool).unlink()
+            self.script(tool, self.prelude + f'exec "{real}" "$@"\n')
 
     def script(self, name, text):
         path = self.bin / name
@@ -239,6 +247,7 @@ def test_a_key_used_for_a_whole_transcription_reaches_no_file_output_or_child(st
     # Claim: a key never leaks. Rejects a run that leaves the one-off variable in the environment its
     # children inherit, or writes the key into a bundle, the job store, a recipe or a log line.
     from ai_transcribe.cloud import HTTPTransport
+    stores.log_tools()
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", SENTINEL)
     sent = []
 
@@ -541,6 +550,7 @@ MASKED = SENTINEL[:6] + "..." + SENTINEL[-4:]
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
+@pytest.mark.landing_cases("401-masked", "200-key")
 @pytest.mark.parametrize("answer", [
     lambda: httpx.Response(401, json={"error": {"message": f"Incorrect API key provided: {SENTINEL}"}}),
     lambda: httpx.Response(401, json={"error": {"message": f"Incorrect API key provided: {MASKED}"}}),
@@ -1152,6 +1162,7 @@ EVERYWHERE_BODIES = {"plain": EVERYWHERE_BODY.replace("DUPLICATED", ""),
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
+@pytest.mark.landing_cases("key-first-401", "plain-429", "duplicated-500", "duplicated-200")
 @pytest.mark.parametrize("status", [401, 429, 500, 200])
 @pytest.mark.parametrize("body", EVERYWHERE_BODIES)
 def test_a_withheld_response_leaves_a_record_of_fixed_shape_in_the_tools_own_words(stores, tmp_path, monkeypatch, capfd,
@@ -1239,6 +1250,7 @@ def test_the_same_decisions_come_out_whether_a_response_is_kept_or_withheld(shap
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
+@pytest.mark.landing_cases("200")
 @pytest.mark.parametrize("status", [200, 500])
 def test_a_null_beside_a_number_gives_the_same_charge_kept_or_withheld(stores, tmp_path, monkeypatch, capfd, status):
     # Rejects a recorded or printed charge that differs only because the response was withheld.

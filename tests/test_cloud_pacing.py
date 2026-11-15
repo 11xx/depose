@@ -207,6 +207,8 @@ SERIES = {
 }
 
 
+@pytest.mark.landing_cases("a rate limit repeats the headers the pace was learned from",
+                           "a later rate limit repeats the headers of a withheld one", "every rate limit of a series")
 @pytest.mark.parametrize("name", SERIES)
 def test_a_series_of_responses_paces_the_same_kept_or_withheld(context, monkeypatch, name):
     # Claim: withholding a response changes no pacing decision. Rejects a job whose requests, waits, routes or
