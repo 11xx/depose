@@ -11,3 +11,6 @@ build/
 war/runs/
 war/bench-*.toml
 war/*.local.toml
+
+# Local environment files can hold keys.
+.env
