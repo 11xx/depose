@@ -387,7 +387,7 @@ class CloudEngine:
             delay = pace.delay(time.monotonic(), options["pacing_max_interval_seconds"])
             allowance = context.budget.pacing_chunks * options["pacing_wait_seconds_per_chunk"]
             request_data["pacing"] = {"interval_seconds": min(pace.interval, options["pacing_max_interval_seconds"]),
-                                      "learned_headers": pace.headers if pace.headers_recordable else {},
+                                      "learned_headers": pace.headers,
                                       "basis": pace.interval_basis, "wait_seconds": delay,
                                       "rate_limit_eligible": pace.rate_limit_eligible,
                                       "planned_chunks": context.budget.pacing_chunks, "allowance_seconds": allowance,
@@ -434,9 +434,9 @@ class CloudEngine:
                 mark_dispatched()
                 raise
             mark_dispatched()
-            pace.observe(response.status, _response_headers(response.headers), options,
-                         monotonic=time.monotonic(), wall=time.time(), recordable=not withheld(response))
-            return response
+            learned = pace.observe(response.status, _response_headers(response.headers), options,
+                                   monotonic=time.monotonic(), wall=time.time(), retained=not withheld(response))
+            return response, learned
 
     def request(self, route, audio, extension, context):
         raise NotImplementedError
@@ -520,7 +520,7 @@ class CloudEngine:
                 nonlocal raw, response_ref, unavailable, sent, retryable, headers, withheld_cost
                 sent = False
                 try:
-                    response = self.paced_transport(route, request, context, request_data, refs)
+                    response, learned = self.paced_transport(route, request, context, request_data, refs)
                     sent = True
                     # Decisions read the headers in memory; a withheld response records none of them.
                     headers = _response_headers(response.headers)
@@ -589,7 +589,7 @@ class CloudEngine:
                     if response.status == 429 and treatment == "documented-unbilled":
                         pace = PACER.route(route.id)
                         with pace.lock:
-                            if pace.interval > 0 and pace.headers == headers:
+                            if pace.interval > 0 and pace.learned == learned:
                                 pace.rate_limit_eligible = True
                     retryable = (response.status in TRANSIENT and treatment == "documented-unbilled"
                                  or edge_retryable(response.status, treatment, route.backend))

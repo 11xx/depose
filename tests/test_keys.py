@@ -1078,52 +1078,98 @@ def test_a_file_that_does_not_parse_is_reported_by_position_only(stores, capsys,
 
 SUFFIX = SENTINEL[3:].lower()  # a key's tail, as a provider could use it for a name
 EVERYWHERE_HEADERS = {f"x-ratelimit-{SUFFIX}": "1", "x-request-id": MASKED, "x-generation-id": f"gen-{SUFFIX}",
-                      "x-debug-credential": SENTINEL, "retry-after": "2"}
+                      "x-debug-credential": SENTINEL, "retry-after": "2",
+                      "x-ratelimit-reset": "4", "x-ratelimit-remaining": "2"}  # a pace to learn at any status
 EVERYWHERE_BODY = ('{"error": {"message": "' + SENTINEL + '", "' + SUFFIX + '": 1, "code": "' + MASKED + '"}, '
                    '"model": "' + MASKED + '", "provider": "' + SUFFIX + '", "language": "' + MASKED + '", '
                    '"' + SUFFIX + '": {"' + MASKED + '": [1, {"' + SUFFIX + '": "' + SENTINEL + '"}]}, '
                    'DUPLICATED'
                    '"usage": {"cost": 0.003, "' + SUFFIX + '": 2, "detail": "' + MASKED + '"}}')
 DUPLICATED = '"note": "' + SENTINEL.replace("-", "\\u002d") + '", "note": null, '
-OWN_WORDS = re.compile(r"[a-z][a-z0-9-]*")  # an enumerated word of the tool's own, such as reported-charge
+BILLING_WORDS = {"reported-charge", "output-present", "unverified", "documented-unbilled", "indeterminate"}
+# The request record of a withheld response, complete: every name at the top, every name below it, and every
+# string the tool writes there, as a literal or as the form of a value the tool makes.
+RECORD_FIELDS = {
+    "attempt_id", "attempt_limit", "attempt_number", "attempt_state", "authority", "billing", "cloud_text_legacy",
+    "cumulative_job_wait_seconds", "cumulative_wait_seconds", "dispatch_job_offset_seconds", "dispatched_at_utc",
+    "estimated_cost_usd", "http_status", "interval", "pacing", "payload_sha256", "problems", "provider_options",
+    "provider_reported_cost_usd", "request", "request_retention", "request_sha256", "requested_model", "response",
+    "response_bytes", "response_headers", "response_interrupted", "response_truncated", "response_withheld",
+    "retried", "retry_after_seconds", "retry_policy", "retry_scheduled", "route", "status", "wait_reason",
+    "wait_seconds", "wait_state"}
+NESTED_NAMES = {
+    "interval": {"core_end", "core_start", "id", "input_end", "input_start", "parent_id", "region_id"},
+    "pacing": {"allowance_seconds", "basis", "cumulative_wait_seconds", "interval_seconds", "learned_headers",
+               "planned_chunks", "rate_limit_eligible", "wait_seconds"},
+    "problems": {"code", "field", "message", "recovery", "remaining_capabilities", "arguments", "operation",
+                 "capabilities", "http_status", "route", "attempt_id", "bytes"},
+    "provider_options": {"azure", "diarization", "enabled"},
+    "request": {"path"},
+    "retry_policy": {
+        "generation_lookup_max_seconds", "pacing_max_interval_seconds", "pacing_wait_seconds_per_chunk",
+        "rate_limit_chunk_fallback", "retry_base_seconds", "retry_job_max_wait_seconds", "retry_max_attempts",
+        "retry_max_wait_seconds", "retry_rate_limit_max_attempts", "retry_wait_cap_seconds"},
+    "timing": {"basis", "provider_options", "azure", "diarization", "enabled", "qualification", "fixture",
+               "fixture_sha256", "granularities", "observed_on", "reported_model", "reported_provider",
+               "requested_model", "requested_provider", "response_format", "reason", "status"},
+}
+ROUTE = "microsoft/mai-transcribe-2"
+RECORD_WORDS = {
+    ROUTE, f"openrouter:{ROUTE}", f"{ROUTE}-20260903", "Azure", "azure", "2026-10-06", "chunk-1", "chunk-only",
+    "completed", "credential", "credential-unavailable", "cloud-unavailable", "route-exhausted", "digest", "failed", "not-scheduled",
+    "scheduled", "provider list", "standalone-local", "unavailable", "verbose_json", "segment", "word", "retry-after",
+    "tests/fixtures/cloud/mai-qualification-2026-10-06.json",
+    "HTTP response body was withheld because it could carry a credential",
+    *BILLING_WORDS, *(f"billing-{word}" for word in BILLING_WORDS),
+    *(f"{form}{status}" for form in ("http-", "Cloud transcription returned HTTP ") for status in (401, 429, 500))}
+RECORD_FORMS = [re.compile(form) for form in (
+    r"[0-9a-f]{64}", r"(attempt|record)-[0-9a-f]{32}", r"files/sha256-[0-9a-f]{64}\.json",
+    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?\+00:00")]
+PACE_STATE = {"interval": float, "last_dispatch": float, "last_accepted_dispatch": (float, type(None)),
+              "interval_basis": dict, "rate_limit_eligible": bool, "cooldown_until": float, "headers": dict,
+              "learned": int}
+PACE_BASIS = {"reason": str, "retry_after_seconds": float, "accepted_to_response_seconds": float,
+              "reset_seconds": float, "capacity": float}
+PACE_REASONS = {"retry-after", "retry-after-from-accepted-dispatch", "request-reset-capacity"}
 
 
-def provider_strings(value, own=()):
-    """Every string in a recorded value that is neither one of the tool's enumerated words nor a tool-made value."""
-    if isinstance(value, str):
-        return [] if OWN_WORDS.fullmatch(value) or value in own else [value]
+def foreign(value, names, where="record"):
+    """Every name below the top that is not listed, and every string that is not a tool word or tool-made form."""
     if isinstance(value, dict):
-        return [text for item in value.values() for text in provider_strings(item, own)]
+        return [f"{where}: name {name!r}" for name in value if name not in names] + [
+            found for name, item in value.items() for found in foreign(item, names, f"{where}.{name}")]
     if isinstance(value, list):
-        return [text for item in value for text in provider_strings(item, own)]
+        return [found for item in value for found in foreign(item, names, where)]
+    if isinstance(value, str) and value not in RECORD_WORDS and not any(form.fullmatch(value) for form in RECORD_FORMS):
+        return [f"{where}: string {value!r}"]
     return []
 
 
-WITHHELD_RECORD = {"http_status", "response", "response_withheld", "response_bytes", "response_truncated",
-                   "response_interrupted", "response_headers", "retry_after_seconds", "billing",
-                   "provider_reported_cost_usd"}
+EVERYWHERE_BODIES = {"plain": EVERYWHERE_BODY.replace("DUPLICATED", ""),
+                     # Two members of one name: not a response the tool reads a cost from, kept or withheld.
+                     "duplicated": EVERYWHERE_BODY.replace("DUPLICATED", DUPLICATED),
+                     "key-first": '{"' + SENTINEL + '": 1, ' + EVERYWHERE_BODY.replace("DUPLICATED", "")[1:]}
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")
 @pytest.mark.parametrize("status", [401, 429, 500, 200])
-@pytest.mark.parametrize("duplicated", [False, True])
+@pytest.mark.parametrize("body", EVERYWHERE_BODIES)
 def test_a_withheld_response_leaves_a_record_of_fixed_shape_in_the_tools_own_words(stores, tmp_path, monkeypatch, capfd,
-                                                                                    status, duplicated):
-    # Claim: what survives a withheld response is computed by the tool, under the tool's names. Rejects any
-    # copy of what the provider sent: a header by name or value, a member name, a string.
-    from ai_transcribe.cloud import HTTPTransport
+                                                                                    status, body):
+    # Claim: what survives a withheld response, in its record and in the pacer's memory, is computed by the tool
+    # under the tool's names. Rejects any copy of what the provider sent: a header by name or value, a member
+    # name, a string; and any field beyond the fixed ones.
+    from ai_transcribe import cloud
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", SENTINEL)
-    posts = []
-    # A body with two members of one name is not a response the tool reads a cost from, kept or withheld.
-    sent = EVERYWHERE_BODY.replace("DUPLICATED", DUPLICATED if duplicated else "")
+    posts, sent = [], EVERYWHERE_BODIES[body].encode()
 
     def provider(request):
         posts.append(json.loads(request.content)["model"])
         clean = len(posts) > 1
         return httpx.Response(200 if clean else status, headers={} if clean else EVERYWHERE_HEADERS, stream=httpx.ByteStream(
-            b'{"text": "An example", "usage": {"cost": 0.001}}' if clean else sent.encode()))
+            b'{"text": "An example", "usage": {"cost": 0.001}}' if clean else sent))
     monkeypatch.setattr("ai_transcribe.surface.HTTPTransport",
-                        lambda: HTTPTransport(transport=httpx.MockTransport(provider)))
+                        lambda: cloud.HTTPTransport(transport=httpx.MockTransport(provider)))
     monkeypatch.setattr("ai_transcribe.cloud.time.sleep", lambda seconds: None)
     cli.main([str(tone(tmp_path / "tone.wav")), "--prefer", "cloud", "--output-dir", str(tmp_path / "output")])
     for part in (SENTINEL, MASKED, SUFFIX, SUFFIX.upper(), SENTINEL[3:]):
@@ -1131,12 +1177,28 @@ def test_a_withheld_response_leaves_a_record_of_fixed_shape_in_the_tools_own_wor
     captured = capfd.readouterr()
     assert all(part not in captured.out + captured.err for part in (SENTINEL, MASKED, SUFFIX))
     first = cloud_requests(tmp_path / "output")[0]
-    assert first["response_withheld"] == "credential" and first["response"] is None and first["response_headers"] == {}
-    assert first["provider_reported_cost_usd"] == (None if duplicated else 0.003) and first["retry_after_seconds"] == 2
-    assert not {"usage", "reported_model", "reported_provider", "language"} & {
-        name for name, value in first.items() if value is not None}
-    # Everything the response contributed to its request record sits under these names, in the tool's own words.
-    assert WITHHELD_RECORD <= set(first) and provider_strings({name: first[name] for name in WITHHELD_RECORD}) == []
+    # What the response contributed: these fields, each of this type or one of these words.
+    assert {name: first[name] for name in ("http_status", "response", "response_withheld", "response_bytes",
+                                           "response_truncated", "response_interrupted", "response_headers")} == {
+        "http_status": status, "response": None, "response_withheld": "credential", "response_bytes": len(sent),
+        "response_truncated": False, "response_interrupted": False, "response_headers": {}}
+    assert first["retry_after_seconds"] == 2.0 and type(first["retry_after_seconds"]) is float
+    assert first["billing"] in BILLING_WORDS
+    assert first["provider_reported_cost_usd"] == (None if body == "duplicated" else 0.003)
+    # The whole record: no field beyond the fixed ones, no name or string below them that is not the tool's.
+    assert set(first) - {"timing", "wait_elapsed_seconds"} == RECORD_FIELDS
+    assert [found for name, value in first.items()
+            for found in foreign(value, NESTED_NAMES.get(name, set()), name)] == []
+    # The pacer's memory after the job: numbers and the tool's words, and none of the headers it learned from.
+    paces = list(cloud.PACER.routes.values())
+    assert paces and any(pace.learned for pace in paces)
+    for pace in paces:
+        state = {name: value for name, value in vars(pace).items() if name != "lock"}
+        assert set(state) == set(PACE_STATE) and all(isinstance(state[name], PACE_STATE[name]) for name in state)
+        assert pace.headers == {}
+        assert all(isinstance(value, PACE_BASIS[name]) for name, value in pace.interval_basis.items())
+        assert pace.interval_basis.get("reason", "retry-after") in PACE_REASONS
+        assert all(part not in repr(state) for part in (SENTINEL, MASKED, SUFFIX))
 
 
 COST_SHAPES = [
@@ -1171,7 +1233,9 @@ def test_the_same_decisions_come_out_whether_a_response_is_kept_or_withheld(shap
             assert decided.reported_cost_usd == cloud._reported_cost(shape)
             assert decided.retry_after_seconds == (7 if status == 429 else None)
             assert decided.billing == cloud.billing(kept, shape, backend)
-            assert provider_strings(decided.recorded(withheld_success=200 <= status < 300)) == []
+            recorded = decided.recorded(withheld_success=200 <= status < 300)
+            assert set(recorded) == {"billing", "provider_reported_cost_usd", "retry_after_seconds"}
+            assert recorded["billing"] in BILLING_WORDS
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="needs ffmpeg and ffprobe")

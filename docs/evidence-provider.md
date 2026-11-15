@@ -664,8 +664,9 @@ own and every value one the tool computed:
 No header is recorded, by name or by value, so the record has no `x-request-id`, no rate-limit header and
 no `x-generation-id`: the cost of such a request is the one its response reported, or the estimate, and its
 `generation.state` is `response-withheld`. No member name the provider chose and no string it sent is
-recorded: `reported_model`, `reported_provider`, `language` and `usage` are absent. The headers a later
-request's `pacing.learned_headers` would show are `{}` when they were learned from a withheld response. A
+recorded: `reported_model`, `reported_provider`, `language` and `usage` are absent. The pacer keeps the
+pace it computed from a withheld response and none of its headers, in memory as in the record: a later
+request's `pacing.learned_headers` is `{}` when its pace was learned from one. A
 withheld success fails its attempt, with `billing: "reported-charge"` when it reported a cost and
 `"indeterminate"` otherwise.
 

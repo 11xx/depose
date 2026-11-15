@@ -34,9 +34,9 @@ class RoutePace:
     interval_basis: dict = field(default_factory=dict)
     rate_limit_eligible: bool = False
     cooldown_until: float = 0.0
+    # The headers the interval was learned from, when their response was retained; empty otherwise.
     headers: dict = field(default_factory=dict)
-    # False when the headers came with a response whose content is withheld: they decide, and are not recorded.
-    headers_recordable: bool = True
+    learned: int = 0  # how many observations have set the interval; names the one it currently rests on
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def delay(self, now, cap):
@@ -45,10 +45,14 @@ class RoutePace:
         spacing = self.last_accepted_dispatch + min(self.interval, cap) if self.last_accepted_dispatch is not None else 0.0
         return max(0.0, max(spacing, self.cooldown_until) - now)
 
-    def observe(self, status, headers, options, *, monotonic, wall, recordable=True):
+    def observe(self, status, headers, options, *, monotonic, wall, retained=True):
+        """Learn the pace a response asks for. Returns `learned` when the interval rests on this response.
+
+        Of a response that is not retained the pace keeps the numbers computed here and none of its headers.
+        """
         cap = options["pacing_max_interval_seconds"]
         if cap == 0:
-            return
+            return None
         interval, cooldown = 0.0, 0.0
         basis = {}
         if 200 <= status < 300:
@@ -86,9 +90,13 @@ class RoutePace:
                 self.interval = min(cap, interval)
                 self.interval_basis = basis
                 self.rate_limit_eligible = False
-                self.headers = dict(headers)
-                self.headers_recordable = recordable
+                self.headers = dict(headers) if retained else {}
+                self.learned += 1
+                self.cooldown_until = max(self.cooldown_until, monotonic + cooldown)
+                return self.learned
             self.cooldown_until = max(self.cooldown_until, monotonic + cooldown)
+        # A retained response that repeats the headers the interval was learned from rests on the same observation.
+        return self.learned if retained and self.headers and self.headers == headers else None
 
 
 class RoutePacer:
