@@ -193,7 +193,7 @@ def format_presets() -> str:
     lines.append("  --timestamps segment        filters to routes with native segment timing")
     lines.append("  --timestamps word           filters to routes with native words or local alignment; "
                  f"cloud routes need a verified local:{ALIGNER_MODEL}")
-    lines.append("  --diarize, --speakers       selects eligible speaker routes under the cost ceiling; labels are chunk-local")
+    lines.append("  --speakers                  selects eligible speaker routes under the cost ceiling; labels are chunk-local")
     lines.append("  --speakers prefer|optional  orders speaker routes first within a kind, or exposes labels where supplied")
     lines.append("")
 

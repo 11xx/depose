@@ -268,5 +268,3 @@ def test_retry_after_above_cap_advances_to_next_cloud_without_sleep(context, mon
     data = next(r.data for r in records(Path(request["output.bundle_dir"]))
                 if r.kind == "cloud-request" and r.data["requested_model"] == models[0])
     assert data["wait_reason"] == "retry-after-exceeds-cap" and not data["retry_scheduled"]
-
-

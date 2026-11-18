@@ -27,5 +27,3 @@ def test_invalid_partition_or_changed_pcm_refuses_inference(context, tmp_path, m
                      runner=FakeTools(duration=30), worker=forbidden, region_adapter=adapter)
     assert result.status.processing is Processing.FAILED
     assert any(p.code is ErrorCode.INVALID_REQUEST for p in result.problems)
-
-

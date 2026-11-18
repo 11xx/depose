@@ -1,4 +1,5 @@
 import json
+from fractions import Fraction
 from pathlib import Path
 import pytest
 from ai_transcribe import commands
@@ -19,6 +20,16 @@ def test_explicit_extra_unsupported_flags_refuse_before_job_or_dispatch(context,
     assert error.value.problem.code is ErrorCode.INVALID_REQUEST
     assert flag in error.value.problem.message
     assert "mai-transcribe-2" in error.value.problem.message
+
+
+def test_plan_quotes_at_least_the_sum_of_the_passes_it_would_charge(context, capsys):
+    request, policy, _ = context
+    argv = [request["source.location"], "--model", "openai:gpt-transcribe", "--also", "openai:example-timed", "--json"]
+    # One sample past two seconds at 48 kHz gives the two estimates different last decimal places.
+    assert commands.plan_command(argv, policy=policy, runner=FakeTools(duration=96001 / 48000)) == 0
+    result = json.loads(capsys.readouterr().out)
+    amounts = [Fraction(str(entry["routes"][0]["estimated_usd"])) for entry in result["plan"]["passes"]]
+    assert len(amounts) == 2 and Fraction(str(result["cost"]["estimated_usd"])) >= sum(amounts)
 
 
 def test_also_shares_cumulative_job_cost_ceiling(context, capsys):

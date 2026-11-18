@@ -1,14 +1,15 @@
 """The engine: one request in, one result out, whichever command or program asked."""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import replace
-from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import everyday
-from .domain import ErrorCode, Problem
+from .domain import ErrorCode, Problem, cost_upper_bound
 from .evidence import _projection
 from .everyday import Outcome
 from .jobs import JobStore
@@ -136,15 +137,19 @@ def plan(request: Request, *, policy: ProviderPolicy | None = None, runner=None)
     document = _plan_document(plans, str(plan_digest(plans)))
     planned = bool(plans) and all(entry["routes"] for entry in document["passes"])
     estimates = list(charged_routes.values())
-    total = sum((Decimal(str(value)) for value in estimates), Decimal(0)) if estimates and None not in estimates else None
-    if total is not None and total > Decimal(str(policy.max_cost_usd)):
+    total = None
+    if estimates and None not in estimates:
+        total = cost_upper_bound(sum(Fraction(str(value)) for value in estimates))
+    if total is not None and total > policy.max_cost_usd:
+        if not math.isfinite(total):
+            total = None
         problems.append(Problem.make(ErrorCode.COST_CEILING_EXCEEDED, "Combined cloud passes exceed --max-cost",
-                                     arguments={"estimated_usd": float(total), "max_cost_usd": policy.max_cost_usd}))
+                                     arguments={"estimated_usd": total, "max_cost_usd": policy.max_cost_usd}))
         planned = False
     first = document["passes"][0]["routes"] if plans else ()
     status = "refused" if any(problem.code in REFUSALS for problem in problems) else "planned" if planned else "unavailable"
     return Result("plan", status, route=first[0]["route"] if first else None, problems=tuple(problems), request_sha256=request.digest(),
-                  cost=Cost(float(total) if total is not None else None), plan=document)
+                  cost=Cost(total), plan=document)
 
 
 def _plan_document(plans, digest) -> dict:

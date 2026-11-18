@@ -213,7 +213,7 @@ ffmpeg -i /srv/media/recording.webm -f wav - | ai-transcribe run - --json
 
 `run` transcribes its request and `plan` dispatches nothing: it reports the
 routes each pass would take in order, the ones it would not with the reason,
-and the estimated cost. Both take `--setup NAME`, `--request FILE|-`,
+and the estimated cost. A multi-pass estimate rounds up to cover the sum of its quoted passes. Both take `--setup NAME`, `--request FILE|-`,
 `--set KEY=VALUE`, every flag of the table and `--json`. A source of `-` reads
 audio from standard input into a private temporary file that is removed when
 the call ends, and `--request -` reads the request document from standard
