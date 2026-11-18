@@ -6,7 +6,6 @@ import json
 import math
 import time
 from dataclasses import dataclass, field, replace
-from decimal import Decimal
 from datetime import datetime, timezone
 
 import httpx
@@ -27,7 +26,7 @@ from .engines import EngineResult
 from .jobs import AttemptOutcome
 from .providers import OPENAI_ENDPOINT, OPENROUTER_ENDPOINT, _openai_form_data
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
-from .provider import ProviderQuery, cloud_price, unverifiable_price
+from .provider import ProviderQuery, cloud_price, estimate_usd, unverifiable_price
 from .stage_tools import identity, invalid, json_object, published, record, run
 
 PRODUCER = Producer("ai-transcribe.cloud-engine", "1")
@@ -467,8 +466,7 @@ class CloudEngine:
             candidate = _candidate(route)
             price, cost, check = cloud_price(candidate, ProviderQuery(route.cost.duration_seconds), context.policy,
                                              snapshot, Sha256.of(json_bytes(snapshot)))
-            request_estimate = (float(Decimal(str(chunk.input_end - chunk.input_start))
-                                      * Decimal(str(cost.usd_per_minute)) / 60) if check.passed else None)
+            request_estimate = estimate_usd(chunk.input_end - chunk.input_start, cost.usd_per_minute) if check.passed else None
             snapshot_ref = published(context.writer.add_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot"), "catalog")
             price_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
                 context.policy.scope(), Status(Processing.SUCCEEDED if check.passed else Processing.UNAVAILABLE),
@@ -844,7 +842,7 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
             plan.options, Status(Processing.SUCCEEDED), plan.references, {"plan": plan.to_dict()}))
         seconds = sum(c.input_end - c.input_start for c in remaining)
         next_route = replace(next_route, cost=replace(next_route.cost, duration_seconds=seconds,
-            estimated_usd=float(Decimal(str(seconds)) * Decimal(str(next_route.cost.usd_per_minute)) / 60)))
+            estimated_usd=estimate_usd(seconds, next_route.cost.usd_per_minute)))
         failure = result.problems[-1] if result.problems else result.unavailable
         on_fallback(route, next_route, failure, price_ref)
         next_context = replace(context, planned=PlannedAudio(plan, plan_ref), price_ref=price_ref)

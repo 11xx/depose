@@ -5,7 +5,7 @@ import httpx
 import pytest
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.cloud_retry import DEFAULTS, policy as retry_policy, wait
-from ai_transcribe.domain import Processing
+from ai_transcribe.domain import ErrorCode, Processing
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.provider import provide
 from ai_transcribe.settings import settings_path
@@ -134,6 +134,27 @@ def test_cli_retry_overrides(capsys):
 @pytest.mark.parametrize("value", ["600", "Thu, 01 Jan 1970 00:10:00 GMT"])
 def test_retry_after_above_cap_is_not_shortened(value):
     assert wait({"retry-after": value}, 1, DEFAULTS, now=0) == (0, "retry-after-exceeds-cap")
+
+
+def test_rounding_cannot_admit_an_over_budget_retry(context, monkeypatch):
+    from ai_transcribe import catalog
+
+    request, policy, store = context
+    candidates = catalog.cloud_candidates()
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(
+        replace(row, usd_per_1000min=5.0) if row.model == "microsoft/mai-transcribe-2" else row
+        for row in candidates))
+    calls = []
+
+    def transport(payload):
+        calls.append(payload)
+        return HTTPResponse(503, b'{"error":{}}', headers={"retry-after": "1"})
+
+    # Two one-second attempts cost 10/60000 USD, just above the ceiling.
+    result = provide(cloud(request, max_cost_usd=0.00016666666666666666),
+                     store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    assert len(calls) == 1
+    assert ErrorCode.COST_CEILING_EXCEEDED in {problem.code for problem in result.problems}
 
 
 @pytest.mark.parametrize("status", [429, 500, 502, 503, 504, 520, 521, 522, 523, 524])

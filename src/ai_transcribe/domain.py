@@ -9,6 +9,7 @@ import secrets
 import types
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
 from enum import Enum
+from fractions import Fraction
 from functools import cache
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
@@ -391,6 +392,15 @@ class Artifact(Wire):
 class Gap(Wire):
     path: str
     problem: Problem
+
+
+def cost_upper_bound(amount: Fraction) -> float:
+    """Round up if the float's wire decimal would understate the exact cost."""
+    try:
+        value = float(amount)
+    except OverflowError:
+        return math.inf
+    return math.nextafter(value, math.inf) if Fraction(str(value)) < amount else value
 
 
 @dataclass(frozen=True)

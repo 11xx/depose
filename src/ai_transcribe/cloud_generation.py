@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
+from fractions import Fraction
 
 from ._archive import read_bytes
 from .cloud_pacing import _seconds
@@ -304,11 +305,11 @@ def _dispatch_order(request):
 
 
 def _update_budget(budget):
-    estimates = [Decimal(str(data["estimated_cost_usd"])) for _, data, _ in budget.requests]
+    estimates = [Fraction(str(data["estimated_cost_usd"])) for _, data, _ in budget.requests]
     budget.unconfirmed_usd = sum((estimate for estimate, actual in zip(estimates, budget.reported_costs)
-                                 if actual is None), Decimal(0))
-    budget.committed_usd = sum((estimate if actual is None else Decimal(str(actual))
-                               for estimate, actual in zip(estimates, budget.reported_costs)), Decimal(0))
+                                 if actual is None), Fraction(0))
+    budget.committed_usd = sum((estimate if actual is None else Fraction(str(actual))
+                               for estimate, actual in zip(estimates, budget.reported_costs)), Fraction(0))
 
 
 def cost_report(budget):

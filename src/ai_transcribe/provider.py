@@ -6,14 +6,15 @@ import json
 import math
 from dataclasses import asdict, dataclass, replace
 from datetime import date
-from decimal import Decimal
+from fractions import Fraction
 from typing import Literal, Mapping
 
 from . import catalog
 from . import keys
 from .domain import (
     ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope,
-    ProviderFailure, Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none, json_bytes,
+    ProviderFailure, Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none,
+    cost_upper_bound, json_bytes,
 )
 from .cloud_timing import provider_options
 from .feature_requests import canonical as canonical_features, required as required_features, supports
@@ -173,6 +174,10 @@ def _credentials(policy: ProviderPolicy) -> dict[str, str | None]:
     return reasons
 
 
+def estimate_usd(duration_seconds: float, usd_per_minute: float) -> float:
+    return cost_upper_bound(Fraction(str(duration_seconds)) * Fraction(str(usd_per_minute)) / 60)
+
+
 def _price(rate: float | None, description: str, local: bool, query: ProviderQuery,
            policy: ProviderPolicy, snapshot: dict, snapshot_digest: Sha256, *,
            observed_on: str | None = None, sources: tuple[str, ...] = ()) -> tuple[dict, CostEstimate, EligibilityCheck]:
@@ -184,8 +189,7 @@ def _price(rate: float | None, description: str, local: bool, query: ProviderQue
         fresh = False
     known = rate is not None and math.isfinite(rate) and rate >= 0
     verifiable = known and (local or fresh)
-    amount = Decimal(str(rate)) * Decimal(str(query.duration_seconds)) / 60 if verifiable else None
-    estimate = float(amount) if amount is not None else None
+    estimate = estimate_usd(query.duration_seconds, rate) if verifiable else None
     if estimate is not None and not math.isfinite(estimate):
         estimate, verifiable = None, False
     cost = CostEstimate(query.duration_seconds, rate if verifiable else None, estimate, policy.max_cost_usd)
@@ -193,7 +197,7 @@ def _price(rate: float | None, description: str, local: bool, query: ProviderQue
                 "sources": list(sources),
                 "usd_per_minute": rate, "freshness": "invariant" if local else
                 ("unknown" if not known else "fresh" if fresh else "stale")}
-    within = verifiable and amount <= Decimal(str(policy.max_cost_usd))
+    within = verifiable and estimate <= policy.max_cost_usd
     reason = "cost-ceiling-exceeded" if verifiable else "cost-unverifiable"
     return evidence, cost, _check("price", within, reason)
 
@@ -209,7 +213,7 @@ def cloud_price(row, query: ProviderQuery, policy: ProviderPolicy, snapshot: dic
     charged = row.rate_on(policy.scope()["as_of"])
 
     def per_minute(usd_per_1000min):
-        return float(Decimal(str(usd_per_1000min)) / 1000) if usd_per_1000min is not None else None
+        return cost_upper_bound(Fraction(str(usd_per_1000min)) / 1000) if usd_per_1000min is not None else None
 
     evidence, cost, check = _price(per_minute(charged.usd_per_1000min), row.price, False, query, policy, snapshot,
                                    snapshot_digest, observed_on=charged.observed_on, sources=charged.sources)

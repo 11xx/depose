@@ -1,7 +1,14 @@
 """A catalog data file is read into typed rows, and one that does not hold together is refused."""
+from dataclasses import replace
+from decimal import Decimal
+
 import pytest
 
 from ai_transcribe.catalog.data import parse
+from ai_transcribe.domain import ErrorCode
+from ai_transcribe.provider import ProviderQuery
+from ai_transcribe.resolution import first_refusal
+from support.resolution import plan
 
 DOCUMENT = '''
 snapshot_date = "2026-03-02"
@@ -111,6 +118,28 @@ def test_a_data_file_becomes_rows_priced_per_1000_minutes_in_the_unit_its_source
     assert catalog.local[0].gpu_memory[0].peak_mb == 100 and catalog.aligner.memory.peak_mb == 100
 
 
+def test_listed_rate_cannot_round_below_a_callers_ceiling(policy, monkeypatch):
+    from ai_transcribe import catalog
+
+    document = DOCUMENT.replace("usd = 0.004\nper = \"minute\"", "usd = 0.000010000004\nper = \"second\"")
+    row, = parse(document).listed
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: (row,))
+    route, hour = f"{row.backend}:{row.model}", ProviderQuery(3600)
+    policy = replace(policy, as_of="2026-03-02").with_overrides(prefer="cloud", max_cost_usd=0.036)
+    _, resolved = plan(policy, route=route, query=hour)
+    assert not resolved.routes
+    refused_route, problem = first_refusal(resolved)
+    assert refused_route == route and problem.code is ErrorCode.COST_CEILING_EXCEEDED
+    _, resolved = plan(policy.with_overrides(max_cost_usd=0.037), route=route, query=hour)
+    assert Decimal(str(resolved.routes[0].route.cost.estimated_usd)) >= Decimal("0.0360000144")
+
+
+@pytest.mark.parametrize("source_rate", ["1e-400", "0.0000100000000000000000000000001"])
+def test_positive_source_rates_round_up_from_the_exact_toml_decimal(source_rate):
+    row, = parse(DOCUMENT.replace("usd = 0.004", f"usd = {source_rate}")).listed
+    assert row.usd_per_1000min == (0.000001 if source_rate == "1e-400" else 0.010001)
+
+
 @pytest.mark.parametrize("was,becomes,refusal", [
     ('routes = ["openrouter:example/hourly"]', 'routes = ["openrouter:example/absent"]', "not a cloud row"),
     ('timestamps = "openrouter:example/hourly"', 'timestamps = "openai:example/hourly"', "not a cloud row"),
@@ -123,6 +152,9 @@ def test_a_data_file_becomes_rows_priced_per_1000_minutes_in_the_unit_its_source
     ('usd = 0.00003\nper = "second"', 'usd = 0.5\nper = "hour"', "undercuts"),
     ('sources = ["https://example.invalid/prices"]\n\n[cloud.price.promotion]', '\n[cloud.price.promotion]', "cites"),
     ('per = "minute"', 'per = "fortnight"', "per one of"),
+    ("usd = 0.004", "usd = 0", "positive"),
+    ("usd = 0.004", "usd = -1", "positive"),
+    ("usd = 0.004", "usd = inf", "finite"),
     ('label = "Example Outside"', 'label = "Example Outside"\nprice_usd = 3', "unknown keys"),
 ])
 def test_a_data_file_that_does_not_hold_together_is_refused(was, becomes, refusal):

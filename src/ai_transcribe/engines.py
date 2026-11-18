@@ -4,6 +4,8 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass, field
 from decimal import Decimal
+from fractions import Fraction
+import math
 import time
 from pathlib import Path
 from typing import Callable, Protocol
@@ -33,8 +35,8 @@ def reporting(progress: Callable[..., None] | None) -> Callable[..., None]:
 
 @dataclass
 class CloudBudget:
-    committed_usd: Decimal = Decimal(0)
-    unconfirmed_usd: Decimal = Decimal(0)
+    committed_usd: Fraction = Fraction(0)
+    unconfirmed_usd: Fraction = Fraction(0)
     retry_wait_seconds: float = 0.0
     pacing_wait_seconds: float = 0.0
     pacing_chunks: int = 0
@@ -51,19 +53,19 @@ class CloudBudget:
         return float(sum(Decimal(str(c)) for c in self.reported_costs))
 
     def exceeds(self, estimate, ceiling):
-        return self.committed_usd + Decimal(str(estimate)) > Decimal(str(ceiling))
+        return not math.isfinite(estimate) or self.committed_usd + Fraction(str(estimate)) > Fraction(str(ceiling))
 
     def commit(self, estimate):
-        self.committed_usd += Decimal(str(estimate))
+        self.committed_usd += Fraction(str(estimate))
 
     def refund(self, estimate):
-        self.committed_usd -= Decimal(str(estimate))
+        self.committed_usd -= Fraction(str(estimate))
 
     def observe(self, estimate, actual):
         if actual is None:
-            self.unconfirmed_usd += Decimal(str(estimate))
+            self.unconfirmed_usd += Fraction(str(estimate))
         if actual is not None and actual > estimate:
-            self.commit(Decimal(str(actual)) - Decimal(str(estimate)))
+            self.committed_usd += Fraction(str(actual)) - Fraction(str(estimate))
 
 
 @dataclass(frozen=True)

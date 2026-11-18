@@ -1,10 +1,13 @@
 """A price lapses with its observation, and a promotion is charged through its last day and never ranked by."""
 from dataclasses import replace
 
+import pytest
+
 from ai_transcribe import catalog
 from ai_transcribe.catalog import presets
 from ai_transcribe.catalog.rows import Promotion
 from ai_transcribe.domain import ErrorCode
+from ai_transcribe.engines import CloudBudget
 from ai_transcribe.provider import ProviderQuery
 from ai_transcribe.resolution import first_refusal
 from support import catalog as synthetic
@@ -52,3 +55,23 @@ def test_routes_are_listed_by_standard_price_with_a_promotion_in_force_shown_bes
     assert presets._listed_candidates()[-3:] == [cheaper, PROMOTED, dearer]
     line = next(line for line in presets.format_presets().splitlines() if line.split()[:1] == [PROMOTED.model])
     assert f"$6.00 ($1.50 to {LAST_DAY})" in line
+
+
+@pytest.mark.parametrize("standard_on,promotion_on,fresh", [
+    ("2026-03-31", "2026-03-01", False),
+    ("2026-03-01", "2026-03-31", True),
+])
+def test_an_active_promotion_uses_its_own_observation(policy, monkeypatch, standard_on, promotion_on, fresh):
+    row = replace(PROMOTED, price_observed_on=standard_on,
+                  promotion=replace(PROMOTED.promotion, last_day="2026-04-30", observed_on=promotion_on))
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: (row,))
+    quoted = rows(replace(policy, as_of="2026-04-01"), ProviderQuery(3600))[ROUTE]
+    assert quoted["eligible"] is fresh
+    assert quoted["reasons"] == ([] if fresh else ["cost-unverifiable"])
+    assert quoted["price_evidence"]["observed_on"] == promotion_on
+
+
+def test_a_positive_request_cannot_disappear_against_a_fully_committed_ceiling():
+    budget = CloudBudget()
+    budget.commit(0.1)
+    assert budget.exceeds(1e-40, 0.1)

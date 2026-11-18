@@ -4,27 +4,28 @@ The file is TOML. Top-level tables hold what rows share by name (`media`, `shutd
 `hint_observations`, `claims`); `[[cloud]]` and `[[local]]` hold one row each; `presets` and
 `special` name rows by route, `backend:model`.
 
-A price is `usd` per `per`, in the unit its source quotes, and is converted here to USD per
-1000 audio minutes, to the micro-dollar. A row's price may carry a `promotion` with its own rate, last day, sources
-and observation date.
+A price is `usd` per `per`, in the unit its source quotes. It is converted to USD per 1000
+audio minutes and rounded up to the micro-dollar. A row's price may carry a `promotion`
+with its own rate, last day, sources and observation date.
 """
 from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
+import math
 from pathlib import Path
 import tomllib
 
+from ..domain import cost_upper_bound
 from .features import FEATURES, Advertised, Claim, Parameter
 from .rows import (Aligner, Catalog, GPUMemoryRequirement, LocalCandidate, MediaPolicy, ModelCandidate,
                    ModelCapabilities, Preset, Promotion, ShutdownAnnouncement, StructuredTimingQualification)
 
 SHIPPED = Path(__file__).with_name("catalog.toml")
 # How many of each price unit make 1000 audio minutes.
-UNITS_PER_1000MIN = {"second": Decimal(60000), "minute": Decimal(1000), "hour": Decimal(1000) / 60,
-                     "1000-minutes": Decimal(1)}
-# A converted rate keeps the micro-dollar; a listing's rounding of its own unit ends below it.
-MICRO_USD = Decimal("0.000001")
+UNITS_PER_1000MIN = {"second": 60000, "minute": 1000, "hour": Fraction(1000, 60), "1000-minutes": 1}
+MICROS_PER_USD = 1_000_000
 _REQUIRED = object()
 
 
@@ -75,18 +76,30 @@ def _day(value, where):
     return value
 
 
-def _usd_per_1000min(table):
-    usd, per = table.take("usd", kind=(int, float)), table.take("per", kind=str)
-    if per not in UNITS_PER_1000MIN or not usd >= 0:
-        raise ValueError(f"{table.where} needs a nonnegative `usd` per one of {', '.join(UNITS_PER_1000MIN)}")
-    return float((Decimal(str(usd)) * UNITS_PER_1000MIN[per]).quantize(MICRO_USD))
+def _usd_per_1000min(table, *, allow_zero=False):
+    usd = Decimal(table.take("usd", kind=(int, Decimal)))
+    per = table.take("per", kind=str)
+    if (per not in UNITS_PER_1000MIN or not usd.is_finite() or usd.adjusted() > 308
+            or usd < 0 or (not allow_zero and usd == 0)):
+        sign = "nonnegative" if allow_zero else "positive"
+        raise ValueError(f"{table.where} needs a finite, {sign} `usd` per one of {', '.join(UNITS_PER_1000MIN)}")
+    # Even in the smallest price unit, a positive rate below this threshold rounds to one micro-dollar.
+    if 0 < usd < Decimal("1e-12"):
+        return 1 / MICROS_PER_USD
+    micros = math.ceil(Fraction(usd) * UNITS_PER_1000MIN[per] * MICROS_PER_USD)
+    rate = cost_upper_bound(Fraction(micros, MICROS_PER_USD))
+    if not math.isfinite(rate):
+        raise ValueError(f"{table.where} needs a finite normalized rate")
+    return rate
 
 
-def _thaw(value):
-    """Lists as tuples, so a row built from data equals one built in code."""
+def _thaw(value, *, sequence=tuple):
+    """Restore ordinary JSON numbers and the row's expected sequence type."""
     if isinstance(value, dict):
-        return {key: _thaw(item) for key, item in value.items()}
-    return tuple(_thaw(item) for item in value) if isinstance(value, list) else value
+        return {key: _thaw(item, sequence=sequence) for key, item in value.items()}
+    if isinstance(value, list):
+        return sequence(_thaw(item, sequence=sequence) for item in value)
+    return float(value) if isinstance(value, Decimal) else value
 
 
 def _memory(rows, where):
@@ -155,7 +168,8 @@ def _price(value, where):
               "usd_per_1000min": _usd_per_1000min(table) if "usd" in table.rest else None}
     if "promotion" in table.rest:
         promotion = _Table(table.take("promotion"), f"{where} promotion")
-        fields["promotion"] = Promotion(_usd_per_1000min(promotion), _day(promotion.take("last_day"), promotion.where),
+        fields["promotion"] = Promotion(_usd_per_1000min(promotion, allow_zero=True),
+                                        _day(promotion.take("last_day"), promotion.where),
                                         promotion.strings("sources"),
                                         _day(promotion.take("observed_on"), promotion.where))
         promotion.done()
@@ -173,7 +187,7 @@ def _timing(value, where):
         table.take("response_format", kind=str), table.strings("granularities"),
         table.take("reported_model", kind=str), table.take("reported_provider", kind=str),
         _day(table.take("observed_on"), where), table.take("fixture", kind=str), table.take("fixture_sha256", kind=str),
-        table.take("provider_options", {}, dict))
+        _thaw(table.take("provider_options", {}, dict), sequence=list))
     table.done()
     return qualification
 
@@ -195,7 +209,7 @@ def _cloud(value, shared):
         advertised = Advertised(_day(page.take("observed_on"), page.where), page.strings("features"),
                                 page.take("source", kind=str))
         page.done()
-    speed_factor = table.take("speed_factor", None, (int, float))
+    speed_factor = table.take("speed_factor", None, (int, Decimal))
     hint_observation = table.named("language_hint_observation", shared["hint_observations"], None)
     row = ModelCandidate(
         backend, model, table.take("label", kind=str), aa_wer=table.take("aa_wer", "unranked", str),
@@ -230,7 +244,7 @@ def _local(value):
 
 def _aligner(value):
     table = _Table(value, "aligner")
-    aligner = Aligner(table.take("model", kind=str), float(table.take("reference_seconds", kind=(int, float))),
+    aligner = Aligner(table.take("model", kind=str), float(table.take("reference_seconds", kind=(int, Decimal))),
                       table.take("variable_memory_mb", kind=int),
                       _memory([table.take("memory", kind=dict)], "aligner")[0])
     table.done()
@@ -247,7 +261,7 @@ def _unique(rows, key, what):
 
 def parse(text: str) -> Catalog:
     """The catalog a data file declares."""
-    top = _Table(tomllib.loads(text), "the catalog")
+    top = _Table(tomllib.loads(text, parse_float=Decimal), "the catalog")
     shared = {
         "media": {name: _media(value, f"media.{name}") for name, value in top.take("media", kind=dict).items()},
         "shutdowns": {name: _shutdown(value, f"shutdowns.{name}")
