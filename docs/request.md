@@ -29,11 +29,15 @@ as its `request` record, and a job that is resumed runs the request it was submi
 | `cli` | What the bare command uses. | nothing |
 | `evidence` | A bundle for a program that reads evidence. | nothing |
 | `notes` | The user's own speech, kept as notes. | `routing.zdr = true` |
-| `dictation` | The user's own speech, typed where the cursor is. | `routing.zdr = true`, `routing.fallback = false` |
+| `dictation` | The user's own speech, typed where the cursor is. | `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false` |
 
 `ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
 request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;
 `provide` uses `evidence`.
+
+`ai-transcribe settings --json` prints the settings file path and the request resolved from its
+top-level values with any inspection overrides. Its envelope carries these as `data.file` and
+`data.request`. Use `--set` for retry and pacing overrides.
 
 ## Fields
 

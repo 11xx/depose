@@ -37,6 +37,10 @@ as its `request` record, and a job that is resumed runs the request it was submi
 request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;
 `provide` uses `evidence`.
 
+`ai-transcribe settings --json` prints the settings file path and the request resolved from its
+top-level values with any inspection overrides. Its envelope carries these as `data.file` and
+`data.request`. Use `--set` for retry and pacing overrides.
+
 ## Fields
 
 A field that is unset has no value. On a command line a boolean flag also has a `--no-` form, a

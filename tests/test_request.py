@@ -147,6 +147,22 @@ def test_dictation_does_not_fall_back_after_a_cost_refusal_and_notes_does(policy
         "cli": (False, True), "evidence": (False, True), "notes": (True, True), "dictation": (True, False)}
 
 
+def test_bare_dictation_plans_zdr_cloud_without_local_fallback(capsys, policy, source, tmp_path, monkeypatch):
+    """Eligible cloud routes work without a local runtime, and a named setup or call can override the default."""
+    preset = replace(catalog.PRESETS["balanced"], candidates=(OPENROUTER_RELAY, OPENROUTER_CHEAPEST))
+    monkeypatch.setitem(catalog.PRESETS, "balanced", preset)
+    argv = [source, "--setup", "dictation"]
+    code, result = planned(capsys, argv, policy)
+    assert (code, result["status"]) == (0, "planned")
+    assert [item["route"] for item in result["plan"]["passes"][0]["routes"]] == ["openrouter:example/cheapest"]
+    install_assets(policy, tmp_path)
+    code, result = planned(capsys, argv, policy)
+    assert (code, result["route"]) == (0, "openrouter:example/cheapest")
+    configure('[setups.dictation.routing]\nprefer = "local"\n')
+    assert planned(capsys, argv, policy)[1]["route"].startswith("local:")
+    assert planned(capsys, [*argv, "--prefer", "cloud"], policy)[1]["route"] == "openrouter:example/cheapest"
+
+
 PROVENANCE = ("policy_sources", "routing_policy", "feature_sources", "region_policy_sources", "cloud_retry_frozen",
               "cloud_text_frozen", "features_frozen")
 
@@ -312,9 +328,43 @@ def test_standard_input_carries_the_audio_or_the_request_and_not_both(capsys):
     assert problem["field"] == "--request" and "standard input" in problem["message"]
 
 
+@pytest.mark.parametrize("command", [commands.plan_command, commands.run_command], ids=["plan", "run"])
+@pytest.mark.parametrize("arrival", ["document", "set", "setup"])
+def test_stdin_conflict_uses_the_resolved_source(command, arrival, capsys):
+    """Refuse double use before asking the audio stream for any bytes."""
+    class Guard:
+        def read(self, *args):
+            pytest.fail("audio read after stdin was claimed for the document")
+
+    argv = ["--request", "-", "--json"]
+    document = '{"source":{"location":"-"}}' if arrival == "document" else "{}"
+    if arrival == "set":
+        argv += ["--set", "source.location=-"]
+    elif arrival == "setup":
+        configure('[setups.input.source]\nlocation = "-"\n')
+        argv += ["--setup", "input"]
+    assert command(argv, stdin=io.StringIO(document), audio=Guard()) == 2
+    problem, = json.loads(capsys.readouterr().out)["problems"]
+    assert problem["field"] == "--request" and "standard input" in problem["message"]
+
+
+def test_a_prefix_is_an_unknown_option(capsys, policy, source, tmp_path):
+    install_assets(policy, tmp_path)
+    code, result = planned(capsys, [source, "--offlin"], policy)
+    assert code == 2
+    problem, = result["problems"]
+    assert (problem["code"], problem["field"]) == ("unknown-key", "--offlin")
+
+
 def test_plan_reads_audio_from_standard_input_and_leaves_no_copy(capsys, policy, tmp_path):
     install_assets(policy, tmp_path)
-    code, result = planned(capsys, ["-"], policy, audio=io.BytesIO(b"example audio"))
+
+    class BoundedAudio(io.BytesIO):
+        def read(self, length=-1):
+            assert 0 < length <= 64 * 1024, "audio reads must be bounded"
+            return super().read(length)
+
+    code, result = planned(capsys, ["-"], policy, audio=BoundedAudio(b"example audio"))
     assert code == 0 and result["status"] == "planned" and result["route"].startswith("local:")
     assert result["cost"] == {"estimated_usd": 0.0, "reported_usd": None} and not result["bundle"] and result["text"] is None
     assert not list(Path(support.FIXTURES.parents[1]).glob("standard-input")) and not [
@@ -343,6 +393,21 @@ def test_run_returns_the_result_document_and_the_text_is_rendered_from_it(contex
     text, account = render(result)
     assert text == "Example\n" and f"Route: {result.route} (reported model large-v3)" in account
     assert f"Bundle: {result.bundle.path}" in account and "Cost: estimated $0.000000; reported $0.000000" in account
+
+
+def test_settings_inspects_effective_values_without_a_source(capsys):
+    from ai_transcribe.cli import main
+
+    path = configure(CURRENT_SETTINGS)
+    code = main(["settings", "--json", "--max-cost", "0.1", "--set", "cloud.retry_max_attempts=4"])
+    envelope = json.loads(capsys.readouterr().out)
+    assert code == 0, envelope
+    assert (envelope["operation"], envelope["status"]["processing"]) == ("settings", "succeeded")
+    data = envelope["data"]
+    assert data["file"] == str(path)
+    assert data["request"]["cloud"]["max_cost_usd"] == 0.1 and data["request"]["cloud"]["retry_max_attempts"] == 4
+    assert data["request"]["regions"]["cloud"]["mode"] == "gate" and data["request"]["features"]["speakers"] == "prefer"
+    assert not set(keys_of(data)) & set(PROVENANCE)
 
 
 def test_what_a_person_sees_is_rendered_from_the_result_document_alone():

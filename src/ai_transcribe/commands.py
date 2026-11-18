@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import signal
 import sys
 import tempfile
@@ -11,10 +12,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import setups
-from .domain import ErrorCode, Problem, ProviderFailure
+from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Status
 from .request import SCHEMA, TABLE, Request, add_flags, assignments, flag_values, flatten, refusal, unknown_key
 from .result import Result, refused, render
-from .settings import shown_name
+from .settings import settings_path, shown_name
 from .stage_tools import invalid
 
 # What a call says beside the request's own fields.
@@ -27,6 +28,9 @@ SETUP_VERBS = (
 
 class Parser(argparse.ArgumentParser):
     """A parser whose every refusal is a named problem."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
 
     def error(self, message):
         raise invalid("arguments", message)
@@ -58,11 +62,12 @@ def parse(parser: Parser, argv) -> argparse.Namespace:
 def call_request(arguments: argparse.Namespace, *, default_setup: str, stdin=None) -> Request:
     """The request a command line resolves to: its document, then its flags, then `--set`, over the setup."""
     flags = flag_values(arguments)
+    overrides = assignments(arguments.set)
     document = {}
     if arguments.request is not None:
         if arguments.request == "-":
-            if flags.get("source.location") == "-":
-                raise refusal("--request", "--request -: standard input cannot carry both the request and the audio")
+            if {**flags, **overrides}.get("source.location") == "-":
+                raise _stdin_conflict()
             text = (stdin or sys.stdin).read()
         else:
             try:
@@ -73,8 +78,14 @@ def call_request(arguments: argparse.Namespace, *, default_setup: str, stdin=Non
             document = flatten(json.loads(text), "request document")
         except ValueError:
             raise refusal("--request", "--request: the document does not parse as JSON") from None
-    return setups.resolve(setup=arguments.setup or default_setup,
-                          call={**document, **flags, **assignments(arguments.set)})
+    request = setups.resolve(setup=arguments.setup or default_setup, call={**document, **flags, **overrides})
+    if arguments.request == "-" and request["source.location"] == "-":
+        raise _stdin_conflict()
+    return request
+
+
+def _stdin_conflict():
+    return refusal("--request", "--request -: standard input cannot carry both the request and the audio")
 
 
 @contextmanager
@@ -85,7 +96,8 @@ def spooled_source(request: Request, stdin=None):
         return
     with tempfile.TemporaryDirectory(prefix="ai-transcribe-stdin-") as directory:
         path = Path(directory) / "standard-input"
-        path.write_bytes((stdin or sys.stdin.buffer).read())
+        with path.open("wb") as stream:
+            shutil.copyfileobj(stdin or sys.stdin.buffer, stream, length=64 * 1024)
         yield request.with_values({"source.location": str(path)})
 
 
@@ -193,6 +205,27 @@ def setup_command(argv) -> int:
 
 
 SETUP_VERBS_BY_NAME = tuple((verb.split()[0], verb) for verb, _ in SETUP_VERBS)
+
+
+def settings_command(argv) -> int:
+    """Inspect the effective request built from the settings file without selecting a setup."""
+    parser = Parser(prog="ai-transcribe settings", description=settings_command.__doc__)
+    add_flags(parser, only={key for key in TABLE if key.startswith(("routing.", "cloud.", "local.", "regions."))})
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument("--json", action="store_true", help="Print the settings envelope")
+    try:
+        args = parse(parser, argv)
+        request = setups.resolve(call={**flag_values(args), **assignments(args.set)})
+    except ProviderFailure as exc:
+        result = refused("settings", exc.problem)
+        envelope = ProviderEnvelope("settings", status=Status(Processing.FAILED), problems=result.problems)
+        code = result.exit_code
+    else:
+        envelope = ProviderEnvelope("settings", status=Status(Processing.SUCCEEDED),
+                                    data={"file": str(settings_path()), **request.stored()})
+        code = 0
+    print(envelope.to_bytes().decode(), end="")
+    return code
 
 
 def request_text(request: Request) -> str:

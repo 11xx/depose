@@ -182,13 +182,18 @@ A setup is request fields under a name. Four are built in:
 | `cli` | The bare command | nothing |
 | `evidence` | `provide`, for a program that reads evidence | nothing |
 | `notes` | The user's own speech, kept as notes | `routing.zdr = true` |
-| `dictation` | The user's own speech, typed where the cursor is | `routing.zdr = true`, `routing.fallback = false` |
+| `dictation` | The user's own speech, typed where the cursor is | `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false` |
 
 `[setups.NAME]` in the settings file is laid over the built-in setup of that
 name, or defines a setup of the operator's own, as `lecture` above.
 `ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME`
 prints the whole request one resolves to; `--json` prints it as a request
 document.
+
+`ai-transcribe settings --json` inspects the file path and resolved
+top-level values under `data.file` and `data.request`. It accepts request
+overrides for inspection, including `--max-cost`, region flags and `--set`.
+Use `setup show NAME --json` to include a named setup.
 
 `routing.cloud = false` (`--no-cloud`) leaves no route that sends audio off the
 machine, and `routing.zdr = true` (`--zdr`) leaves only cloud routes with zero
@@ -212,7 +217,8 @@ and the estimated cost. Both take `--setup NAME`, `--request FILE|-`,
 `--set KEY=VALUE`, every flag of the table and `--json`. A source of `-` reads
 audio from standard input into a private temporary file that is removed when
 the call ends, and `--request -` reads the request document from standard
-input; one call cannot do both.
+input. The resolved source and request document may claim stdin only once.
+Use exact option names.
 
 Each call returns one result document, `ai-transcribe-result/1`. `--json`
 prints it; without `--json` the text goes to standard output and an account

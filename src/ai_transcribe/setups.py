@@ -12,7 +12,7 @@ BUILT_IN: dict[str, dict] = {
     "cli": {},
     "evidence": {},
     "notes": {"routing.zdr": True},
-    "dictation": {"routing.zdr": True, "routing.fallback": False},
+    "dictation": {"routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False},
 }
 SUMMARIES = {
     "cli": "What the bare command uses.",

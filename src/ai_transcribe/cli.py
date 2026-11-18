@@ -20,7 +20,7 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
         return commands.run_command(argv, stdin=stdin, audio=audio, **seams)
     parser = commands.request_parser("ai-transcribe", "Transcribe a URL or local media into retained evidence and readable exports.")
     parser.epilog = ("Commands: run, plan, setup, key, provide, enrich, correct, reconcile, evidence cat, evidence verify, "
-                     "jobs status, provider list, convert, custody, features, local, models.")
+                     "jobs status, provider list, convert, custody, features, settings, local, models.")
     parser.add_argument("--render-only", action="store_true",
                         help="Export an existing source, directory or bundle without network or inference")
     parser.add_argument("--list-presets", action="store_true", help="Print the catalog's presets and use cases")
@@ -61,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     if command in ("run", "plan", "setup"):
         from . import commands
         return {"run": commands.run_command, "plan": commands.plan_command, "setup": commands.setup_command}[command](argv[1:])
+    if command == "settings":
+        from .commands import settings_command
+        return settings_command(argv[1:])
     if command == "features":
         from .features_cli import main as features_main
         return features_main(argv[1:])
