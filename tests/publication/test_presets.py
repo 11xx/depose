@@ -62,3 +62,9 @@ def test_catalog_models_are_listed_and_resolvable_but_never_preset() -> None:
     assert listed[: len(preset_models)] == [c.model for c in _unique_preset_candidates()]
     catalog_prices = [c.usd_per_1000min for c in _listed_candidates()[len(preset_models):]]
     assert catalog_prices == sorted(catalog_prices)
+
+
+def test_assemblyai_wav_uploads_fit_below_the_observed_accepted_boundary():
+    row = builtin_candidate("assemblyai/universal-3-5-pro")
+    assert row is not None and row.media_policy.safe_extension == "wav"
+    assert row.media_policy.max_chunk_bytes < 3_744_078

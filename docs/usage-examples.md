@@ -291,9 +291,9 @@ speakers that are missing or unconfirmed leave the transcript partial. Rich
 projections retain the timing actually accepted. `--diarize` plans the preset's
 speaker-capable candidates, then other catalog routes that declare diarization,
 and applies the backend, credential, data-policy and verified cost-ceiling checks
-to each. A route without a verifiable price, such as the token-priced OpenAI
-diarize model, is skipped in favor of priced ones; the request refuses only when
-no candidate stays eligible. An explicit `--model` or `--for` plans only its own
+to each. MAI-Transcribe 2 supplies qualified cloud speaker labels through Azure.
+The request refuses when no candidate stays eligible. An explicit `--model` or
+`--for` plans only its own
 route, which must declare diarization. `--diarize` cannot be combined with word
 timing.
 

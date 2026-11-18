@@ -122,6 +122,6 @@ Primary references:
   and its [model card](https://huggingface.co/moondream/parakeet-ultra)
 - MAI-Transcribe 2 pricing: [model page](https://microsoft.ai/models/mai-transcribe-2/),
   [launch post](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/mai-transcribe-2-highest-quality-transcription-at-the-fastest-speed-and-lowest-c/4550972)
-  and [Foundry release notes](https://github.com/microsoft-foundry/model-releases/tree/main/models/microsoft-ai/mai-transcribe-2)
+  and [Foundry notebook](https://github.com/microsoft-foundry/model-releases/blob/main/4-models/mai-transcribe-2/mai-transcribe-2.ipynb)
 - [Scribe v3 announcement](https://elevenlabs.io/blog/scribe-v3) and
   [model reference](https://elevenlabs.io/docs/overview/models)

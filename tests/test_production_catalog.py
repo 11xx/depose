@@ -1,19 +1,21 @@
 """What must hold of every row of the shipped catalog, whatever its rows are."""
+import ast
 import json
+from dataclasses import replace
 from datetime import date
 
 import pytest
 
 import support
 from ai_transcribe import catalog
-from dataclasses import replace
-
 from ai_transcribe.catalog import data, presets
 from ai_transcribe.catalog.features import support_matrix
 from ai_transcribe.cloud import _multipart
 from ai_transcribe.cloud_timing import normalize, structured_request
 from ai_transcribe.domain import Sha256
+from ai_transcribe.provider import ProviderQuery
 from support.project import fixture
+from support.provider_list import rows
 
 pytestmark = pytest.mark.production_catalog
 
@@ -35,6 +37,32 @@ def test_the_code_that_reads_the_catalog_names_no_model_the_data_file_defines():
     models.add(catalog.ALIGNER_MODEL)
     assert len(models) > 30 and code
     assert not sorted((name, model) for name, text in code.items() for model in models if model in text)
+    family_prefixes = {model.split("/")[0] + "/" for model in models if "/" in model}
+
+    def constant_string(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = constant_string(node.left), constant_string(node.right)
+            if left is not None and right is not None:
+                return left + right
+        return None
+
+    assert not sorted((name, value) for name, source in code.items() for node in ast.walk(ast.parse(source))
+                      if (value := constant_string(node)) in models | family_prefixes)
+
+
+def test_token_tariffs_do_not_refresh_the_openrouter_duration_estimates(policy):
+    estimates = {f"openrouter:{row.model}" for row in catalog.cloud_candidates()
+                 if row.backend == "openrouter" and "per 1M input/output tokens" in row.price}
+    assert len(estimates) == 3
+    last_day = replace(policy, price_max_age_days=90, as_of="2026-12-31")
+    fresh, stale = (rows(last_day, ProviderQuery(60)),
+                    rows(replace(last_day, as_of="2027-01-01"), ProviderQuery(60)))
+    assert {route: fresh[route]["price_evidence"]["freshness"] for route in estimates} == dict.fromkeys(estimates, "fresh")
+    assert {route: (stale[route]["price_evidence"]["observed_on"], stale[route]["reasons"],
+                    stale[route]["cost"]["estimated_usd"]) for route in estimates} == dict.fromkeys(
+                        estimates, ("2026-10-02", ["cost-unverifiable"], None))
 
 
 def test_the_support_matrix_and_the_default_requests_are_the_retained_ones():
@@ -96,7 +124,6 @@ def test_every_preset_and_designation_names_a_row_that_exists():
     assert set(catalog.use_case_routes().values()) <= set(routes)
     assert set(presets.USE_CASE_ALIASES.values()) <= set(presets.USE_CASES)
     assert presets.SPECIAL_CANDIDATES["timestamps"].supports_timing("word")
-    assert presets.SPECIAL_CANDIDATES["diarized"].capabilities.diarization
     assert all(presets.builtin_candidate(row.model) is not None for row in routes.values())
 
 

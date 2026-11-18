@@ -604,12 +604,12 @@ OpenRouter supplier is `confirmed` only when the route's speakers qualification
 matches the reported model and provider, forwarded options, response format and
 granularities; until then labels stay hidden. A generation lookup inside the job
 re-projects them once confirmed; `reconcile` records metadata and cost only.
-Direct OpenAI diarization has `direct` identity. A response without labels never
-fails its attempt: the speakers layer records the omission instead.
+Retained direct OpenAI diarization evidence has `direct` identity. A response
+without labels completes its attempt and the speakers layer records the omission.
 
 OpenAI requests use the catalog's form contract. Timestamp-capable routes ask
 for native timestamps; an explicit segment request asks for segment timing.
-Diarization-capable routes ask for diarized JSON. Plain routes ask for JSON.
+Plain routes ask for JSON. Retained direct diarization requests used diarized JSON.
 A word timing request can plan an explicit local alignment pass over cloud
 text. Qualified cloud output without accepted words uses that alignment fallback
 after generation lookup, including model substitution and missing lookup identity.

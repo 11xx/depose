@@ -1,8 +1,8 @@
 # Catalog prices
 
-Observation date: 2026-11-15. Every cloud row's price was read on this date,
-except the standard rate of MAI-Transcribe 2, read on 2026-11-10. The public
-transcription catalog lists the same 31 routes as the
+The public tariffs and OpenAI's published duration estimates were read on
+2026-11-15. Three OpenRouter duration estimates use billing observations from
+2026-10-02. The public OpenRouter transcription catalog lists the same 31 routes as the
 [2026-11-10 roster](stt-roster-2026-11-10.md), in a byte-identical response.
 
 ## Standard rate and promotion
@@ -19,8 +19,8 @@ MAI-Transcribe 2 is the one row with a promotion.
 | Standard | 0.36 | 6.00 | from 2027-01-01 |
 | Introductory | 0.10 | 1.67 | through 2026-12-31 |
 
-OpenRouter lists the introductory rate. The standard rate is from Microsoft's
-Foundry release notes and the last day from its launch post. At the standard
+Microsoft's Foundry notebook states both rates per hour of audio, and its launch
+post gives the promotion's last day. Both rates were observed on 2026-11-15. At the standard
 rate MAI-Transcribe 2 costs the same as MAI-Transcribe 1.5, and one hour of
 audio costs $0.36 against the default $0.20 job ceiling, where the introductory
 rate costs $0.10.
@@ -38,8 +38,10 @@ rate costs $0.10.
 Where OpenRouter lists several endpoints for a model the catalog rate is the
 highest, since a request is not pinned to an endpoint. Every other rate is
 unchanged. OpenRouter lists most rates per audio second, rounded; the catalog
-keeps the listed figure and converts it, so a rate such as $5.00 per 1,000
-minutes is held as 4.999998.
+converts the listed figure to USD per 1,000 minutes and rounds upward to the
+next micro-dollar when needed. For example, a listed $0.0000716666666667 per
+audio second is held as $4.300001 per 1,000 minutes. Duration estimates are
+rounded upward as needed for the cost ceiling.
 
 ## Rates per 1,000 minutes
 
@@ -49,7 +51,6 @@ minutes is held as 4.999998.
 | `openai:gpt-4o-transcribe` | 6.00 | OpenAI's per-minute estimate; billed per token |
 | `openai:gpt-4o-mini-transcribe-2025-12-15` | 3.00 | OpenAI's per-minute estimate; billed per token |
 | `openai:whisper-1` | 6.00 | |
-| `openai:gpt-4o-transcribe-diarize` | none | billed per token; never estimated |
 | `openrouter:nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b` | 0.20 | DeepInfra |
 | `openrouter:qwen/qwen3-asr-0.6b` | 0.20 | Prime Intellect, DeepInfra |
 | `openrouter:qwen/qwen3-asr-1.7b` | 0.45 | Prime Intellect, DeepInfra |
@@ -84,8 +85,9 @@ minutes is held as 4.999998.
 
 The three token-billed OpenRouter rows list $2/$12 (Gemini 3.5 Transcribe),
 $2.50/$10 (GPT-4o Transcribe) and $1.25/$5 (GPT-4o Mini Transcribe) per million
-input and output tokens. Their per-minute rates are estimates from requests
-billed on 2026-10-02 at those token rates.
+input and output tokens on 2026-11-15. Their per-minute rates come from
+requests billed on 2026-10-02 at those token rates. The age limit for those
+estimates counts from 2026-10-02.
 
 ZDR eligibility, benchmark figures and feature observations keep their earlier
 dates; this observation covers prices alone.
@@ -94,14 +96,16 @@ dates; this observation covers prices alone.
 
 A price is usable for 90 days after its observation unless
 `--price-max-age-days` says otherwise. The prices read on this date are usable
-through 2027-02-13, and MAI-Transcribe 2's standard rate through 2027-02-08. A
-route past its limit is refused as `cost-unverifiable` with the route and its
-observation date.
+through 2027-02-13, subject to the promotion ending on 2026-12-31.
+The three billing-derived estimates are usable through 2026-12-31.
+A route past its limit is refused as `cost-unverifiable` with the route and
+its observation date.
 
 Primary references:
 
 - [OpenRouter transcription catalog](https://openrouter.ai/api/v1/models?output_modalities=transcription)
   and each model's endpoint listing, `https://openrouter.ai/api/v1/models/<id>/endpoints`
 - [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
-- MAI-Transcribe 2: [launch post](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/mai-transcribe-2-highest-quality-transcription-at-the-fastest-speed-and-lowest-c/4550972)
-  and [Foundry release notes](https://github.com/microsoft-foundry/model-releases/tree/main/models/microsoft-ai/mai-transcribe-2)
+- MAI-Transcribe 2 [model page](https://microsoft.ai/models/mai-transcribe-2/),
+  [launch post](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/mai-transcribe-2-highest-quality-transcription-at-the-fastest-speed-and-lowest-c/4550972)
+  and [Foundry notebook](https://github.com/microsoft-foundry/model-releases/blob/main/4-models/mai-transcribe-2/mai-transcribe-2.ipynb)

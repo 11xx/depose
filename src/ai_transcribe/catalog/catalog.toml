@@ -7,7 +7,8 @@
 #
 # A price is `usd` per `per` (second, minute, hour or 1000-minutes) as its source quotes it.
 # It is the standard rate: the rate routes are ranked and listed by. `observed_on` is the day
-# the sources were read, and a price is usable for a limited number of days after it. A row
+# the rate was observed. A duration estimate from token billing uses the date of the billing
+# observation. A price is usable for a limited number of days after its observation. A row
 # with no `usd` bills in a way that has no per-minute figure and is never estimated.
 # Where OpenRouter lists several endpoints for a model, the rate is the highest listed.
 #
@@ -169,9 +170,9 @@ claims = ["chunk-speaker-labels"]
 description = "$0.36/audio hour, $6/1000 min; introductory $0.10/audio hour, ~$1.666667/1000 min, through 2026-12-31"
 usd = 0.36
 per = "hour"
-observed_on = "2026-11-10"
+observed_on = "2026-11-15"
 sources = [
-    "https://github.com/microsoft-foundry/model-releases/tree/main/models/microsoft-ai/mai-transcribe-2",
+    "https://github.com/microsoft-foundry/model-releases/blob/main/4-models/mai-transcribe-2/mai-transcribe-2.ipynb",
     "https://microsoft.ai/models/mai-transcribe-2/",
 ]
 
@@ -183,6 +184,7 @@ observed_on = "2026-11-15"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/microsoft/mai-transcribe-2/endpoints",
+    "https://microsoft.ai/models/mai-transcribe-2/",
     "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/mai-transcribe-2-highest-quality-transcription-at-the-fastest-speed-and-lowest-c/4550972",
 ]
 
@@ -408,22 +410,6 @@ shutdown = "openai-whisper"
 description = "$0.006/min"
 usd = 0.006
 per = "minute"
-observed_on = "2026-11-15"
-sources = [
-    "https://developers.openai.com/api/docs/pricing",
-]
-
-[[cloud]]
-backend = "openai"
-model = "gpt-4o-transcribe-diarize"
-label = "OpenAI GPT-4o Transcribe Diarize"
-aa_wer = "4o-family"
-note = "Used only when speaker diarization is requested."
-media = "openai"
-capabilities = { diarization = true }
-
-[cloud.price]
-description = "$2.50/$10 per 1M input/output tokens"
 observed_on = "2026-11-15"
 sources = [
     "https://developers.openai.com/api/docs/pricing",
@@ -697,7 +683,7 @@ capabilities = { language_hints = 1 }
 description = "$2/$12 per 1M input/output tokens; ~$3/1000 min at the 25 input tokens per audio second billed on 2026-10-02"
 usd = 3.0
 per = "1000-minutes"
-observed_on = "2026-11-15"
+observed_on = "2026-10-02"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/google/gemini-3.5-transcribe/endpoints",
@@ -811,7 +797,7 @@ capabilities = { language_hints = 1 }
 description = "$2.50/$10 per 1M input/output tokens; ~$3/1000 min from requests billed on 2026-10-02"
 usd = 3.0
 per = "1000-minutes"
-observed_on = "2026-11-15"
+observed_on = "2026-10-02"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/openai/gpt-4o-transcribe/endpoints",
@@ -832,7 +818,7 @@ capabilities = { language_hints = 1 }
 description = "$1.25/$5 per 1M input/output tokens; ~$1.50/1000 min from requests billed on 2026-10-02"
 usd = 1.5
 per = "1000-minutes"
-observed_on = "2026-11-15"
+observed_on = "2026-10-02"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/openai/gpt-4o-mini-transcribe/endpoints",
@@ -1107,7 +1093,6 @@ routes = [
 
 [special]
 timestamps = "openai:whisper-1"
-diarized = "openai:gpt-4o-transcribe-diarize"
 
 [[local]]
 model = "large-v3"

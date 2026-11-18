@@ -59,15 +59,16 @@ The [technical comparison](docs/stt-technical-2026-10-22.md) records why
 MAI-Transcribe 2 is the technical model.
 
 The catalog is one data file, `src/ai_transcribe/catalog/catalog.toml`: every
-route, its price with the day and sources it was read from, its media policy
+route, its price with the observation date and sources, its media policy
 and what is known of each feature on it. A price has a standard rate and, where
 one applies, a promotion with its last day. Estimates and the cost ceiling use
-the rate charged on the day of the request; `--list-presets` orders routes by
-the standard rate and prints a promotion beside it. A price is usable for
+the rate charged on the day of the request, rounding conversions and estimates
+upward as needed. `--list-presets` orders routes by the standard rate and prints
+a promotion beside it. A price is usable for
 `--price-max-age-days` (90 by default) after its observation, and a route whose
 price has lapsed is refused as `cost-unverifiable`, naming the route and the
-observation date. The [November 15 prices](docs/stt-prices-2026-11-15.md)
-record every rate as read on that date.
+observation date. Duration estimates derived from token billing retain the
+billing observation date. See the [November 15 prices](docs/stt-prices-2026-11-15.md).
 Whisper-1 carries an announced OpenAI API shutdown
 date of 2027-02-26 in route-resolution warnings.
 
