@@ -184,23 +184,26 @@ def _invalid(field: str, reason: str) -> Problem:
 
 def verify_bundle(directory: Path, *, phonotope_contracts: dict | None = None) -> tuple[Problem, ...]:
     """Return closure problems without trusting paths or following symlinks."""
+    _, _, problems = _verified_bundle(directory, phonotope_contracts=phonotope_contracts)
+    return problems
+
+
+def _verified_bundle(directory: Path, *, phonotope_contracts: dict | None = None):
+    """Return the manifest and digest from the same read used to verify closure."""
     try:
-        directory = Path(directory).absolute()
-        parent = disk.open_directory(directory.parent.resolve())
-        try:
-            root = os.open(directory.name, disk._DIRECTORY_FLAGS, dir_fd=parent)
-        finally:
-            os.close(parent)
+        root = archive.open_bundle(directory)
     except OSError:
-        return (_invalid("$", "Bundle root is missing or is not a contained directory"),)
+        return None, None, (_invalid("$", "Bundle root is missing or is not a contained directory"),)
     try:
         try:
-            manifest = EvidenceManifest.from_bytes(archive.read_manifest(root))
+            body = archive.read_manifest(root)
+            manifest = EvidenceManifest.from_bytes(body)
         except SchemaError as exc:
-            return (_invalid(f"manifest{exc.field}", exc.reason),)
+            return None, None, (_invalid(f"manifest{exc.field}", exc.reason),)
         except OSError:
-            return (_invalid("manifest.json", "Manifest is missing, unreadable or exceeds the logical size limit"),)
-        return _verify(root, manifest, require_manifest=True, phonotope_contracts=phonotope_contracts)
+            return None, None, (_invalid("manifest.json", "Manifest is missing, unreadable or exceeds the logical size limit"),)
+        problems = _verify(root, manifest, require_manifest=True, phonotope_contracts=phonotope_contracts)
+        return manifest, Sha256.of(body) if not problems else None, problems
     finally:
         os.close(root)
 

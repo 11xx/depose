@@ -23,7 +23,7 @@ from .convert import convert, descriptor_path
 from .cloud import route_suppliers
 from .cloud_generation import export_request
 from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Problem, Processing,
-                     ProviderEnvelope, ProviderFailure, Recovery, Sha256, json_bytes)
+                     ProviderEnvelope, ProviderFailure, Recovery, SchemaError, Sha256, json_bytes)
 from .request import Request
 from .engines import reporting
 from .evidence import _artifact_path, _verify
@@ -167,17 +167,36 @@ def _artifact_bytes(bundle, manifest, path):
     return body
 
 
-def _records(bundle):
+def _result_records(bundle, envelope):
+    """Read only the bundle identified by a verified transcription result."""
+    data = envelope.data or {}
+    if not (data.get("manifest_sha256") and any(handle.path == "manifest.json" for handle in envelope.handles)):
+        return None
+    if data.get("bundle_dir") != str(bundle) or data.get("content_job_id") != str(envelope.job_id):
+        raise _bundle_invalid("Result bundle handle disagrees with the job")
+    try:
+        return _records(bundle, expected=(str(envelope.job_id), data.get("bundle_id"), data["manifest_sha256"]))
+    except (OSError, SchemaError) as exc:
+        raise _bundle_invalid("Verified result bundle is no longer readable") from exc
+
+
+def _bundle_invalid(message):
+    return ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, message, field="manifest.json"))
+
+
+def _records(bundle, *, expected=None):
     root = archive.open_bundle(bundle)
     try:
         body = archive.read_manifest(root)
         manifest = EvidenceManifest.from_bytes(body)
+        if expected is not None and (str(manifest.job_id), str(manifest.id), str(Sha256.of(body))) != expected:
+            raise _bundle_invalid("Result bundle differs from the verified manifest")
         problems = _verify(root, manifest, require_manifest=True)
         if problems:
             raise ProviderFailure(problems[0])
         records = [EvidenceRecord.from_bytes(_artifact_bytes(bundle, manifest, item.path)) for item in manifest.records]
         if archive.read_manifest(root) != body:
-            raise ProviderFailure(Problem.make(ErrorCode.BUNDLE_INVALID, "Bundle changed during export", field="manifest.json"))
+            raise _bundle_invalid("Bundle changed during export")
         return manifest, records
     finally:
         os.close(root)
@@ -323,6 +342,10 @@ def _reports(bundle, manifest, records, summary, passes, primary, export):
 
 def render(bundle, directory, *, promote=False):
     manifest, records = _records(bundle)
+    return _render(bundle, directory, manifest, records, promote=promote)
+
+
+def _render(bundle, directory, manifest, records, *, promote):
     inventory = next((r for r in records if r.kind == "transcription-passes"), None)
     summary = next((r for r in records if r.kind == "transcription-summary"), None)
     if summary is None:
@@ -674,16 +697,17 @@ def _run(request, signature, directory, store, policy, runner, worker, http_tran
             result = run_job(entry["job_id"], store=store, policy=policy, runner=runner,
                              worker=worker, http_transport=http_transport, progress=progress)
         transcript, evidence = None, ()
-        if (bundle / "manifest.json").exists():
+        verified = _result_records(bundle, result)
+        if verified is not None:
             progress("export")
-            transcript = render(bundle, directory, promote=request["output.primary"])
-            manifest, evidence = _records(bundle)
+            manifest, evidence = verified
+            transcript = _render(bundle, directory, manifest, evidence, promote=request["output.primary"])
             from .custody import load_custody_evidence
             warnings = []
             attachments = load_custody_evidence(bundle, manifest, store.custody_locations(manifest.job_id), warnings=warnings)
             notes.extend(f"Custody warning: {warning['message']} ({warning['bundle_dir']})" for warning in warnings)
             evidence.extend(e for _, _, e in attachments)
-        return Outcome(result, request, bundle if (bundle / "manifest.json").exists() else None, transcript, reused,
+        return Outcome(result, request, bundle if verified is not None else None, transcript, reused,
                        submitted, tuple(notes), tuple(evidence))
 
 

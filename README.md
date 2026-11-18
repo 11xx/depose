@@ -220,6 +220,12 @@ the call ends, and `--request -` reads the request document from standard
 input. The resolved source and request document may claim stdin only once.
 Use exact option names.
 
+`--for` selects the primary pass. Each `--also` names an independent pass over
+the same audio. The plan estimates the first eligible route in each pass,
+counting any shared route once. A total above the shared `--max-cost` makes the
+plan unavailable. Execution applies the same ceiling to accumulated charges
+and reservations before each cloud dispatch.
+
 Each call returns one result document, `ai-transcribe-result/1`. `--json`
 prints it; without `--json` the text goes to standard output and an account
 rendered from the same document to standard error.
@@ -230,11 +236,11 @@ rendered from the same document to standard error.
 | `status` | `succeeded`, `planned`, `failed`, `refused`, `partial`, `unavailable` or `cancelled` |
 | `text` | The primary pass's transcript text |
 | `layers` | The evidence layers the bundle has: `text`, `timing`, `speakers` and the like |
-| `route`, `reported_model` | The route the primary pass ran on and the model the provider reported |
+| `route`, `reported_model` | The primary pass's route and the model observed for that route. Cloud identity is null when absent or ambiguous. |
 | `cost` | `estimated_usd` from planning and `reported_usd` from the provider |
 | `timings` | Seconds per stage, and `total` |
 | `problems` | Each problem with its code, message and recovery |
-| `bundle` | `path`, `job_id`, `bundle_id` and `manifest_sha256` of the evidence written |
+| `bundle` | `path`, `job_id`, `bundle_id` and `manifest_sha256` of the job's verified evidence |
 | `request_sha256` | Digest of the resolved request |
 | `plan` | `sha256` of the plan and, per pass, its `routes` and `skipped` routes |
 

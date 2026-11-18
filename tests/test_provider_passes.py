@@ -1,5 +1,7 @@
+import json
 from pathlib import Path
 import pytest
+from ai_transcribe import commands
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
 from ai_transcribe.evidence import verify_bundle
@@ -19,8 +21,23 @@ def test_explicit_extra_unsupported_flags_refuse_before_job_or_dispatch(context,
     assert "mai-transcribe-2" in error.value.problem.message
 
 
-def test_also_shares_cumulative_job_cost_ceiling(context):
+def test_also_shares_cumulative_job_cost_ceiling(context, capsys):
+    """No successful preflight or second upload when individually affordable passes exceed one ceiling."""
     request, policy, store = context
+    argv = [request["source.location"], "--model", "openai:gpt-transcribe", "--also", "openai:example-timed",
+            "--max-cost", "0.009", "--json"]
+    code = commands.plan_command(argv, policy=policy, runner=FakeTools(duration=60))
+    plan = json.loads(capsys.readouterr().out)
+    assert (code, plan["status"], plan["cost"]["estimated_usd"]) == (4, "unavailable", .0105)
+    assert [problem["code"] for problem in plan["problems"]] == ["cost-ceiling-exceeded"]
+    assert commands.plan_command([*argv, "--max-cost", "0.0105"], policy=policy, runner=FakeTools(duration=60)) == 0
+    capsys.readouterr()
+    duplicate = [request["source.location"], "--prefer", "cloud", "--preset", "balanced",
+                 "--also", "openrouter:microsoft/mai-transcribe-2", "--max-cost", "0.002", "--json"]
+    assert commands.plan_command(duplicate, policy=policy, runner=FakeTools(duration=60)) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert len(plan["plan"]["passes"]) == 1
+    assert plan["cost"]["estimated_usd"] == plan["plan"]["passes"][0]["routes"][0]["estimated_usd"]
     calls = []
     result = provide(request.with_values({"routing.model": "openai:gpt-transcribe", "routing.also": ("openai:example-timed",), "cloud.max_cost_usd": .009}),
         store=store, policy=policy, runner=FakeTools(duration=60),

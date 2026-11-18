@@ -8,7 +8,8 @@ import pytest
 
 import support
 from ai_transcribe import catalog, commands, engine, reference, setups
-from ai_transcribe.domain import ErrorCode, EvidenceRecord, Problem, Processing, ProviderFailure, ResultKind, Status
+from ai_transcribe.cloud import HTTPResponse
+from ai_transcribe.domain import ErrorCode, EvidenceManifest, EvidenceRecord, Problem, Processing, ProviderFailure, ResultKind, Status
 from ai_transcribe.evidence import read_bytes, verify_bundle
 from ai_transcribe.provider_cli import provide_request
 from ai_transcribe.request import FIELDS, SCHEMA, TABLE, Request, assignments
@@ -393,6 +394,84 @@ def test_run_returns_the_result_document_and_the_text_is_rendered_from_it(contex
     text, account = render(result)
     assert text == "Example\n" and f"Route: {result.route} (reported model large-v3)" in account
     assert f"Bundle: {result.bundle.path}" in account and "Cost: estimated $0.000000; reported $0.000000" in account
+
+
+def run_json(capsys, context, *options, worker=None, transport=None, duration=1):
+    request, policy, store = context
+    argv = [request["source.location"], "--bundle-dir", request["output.bundle_dir"], "--regions", "off",
+            "--json", *options]
+    code = commands.run_command(argv, policy=policy, store=store, runner=FakeTools(duration=duration),
+                                worker=worker, http_transport=transport)
+    return code, json.loads(capsys.readouterr().out)
+
+
+def assert_no_bundle_evidence(result):
+    assert all(result[key] is None for key in ("bundle", "text", "route", "reported_model", "plan"))
+    assert result["layers"] == []
+    assert result["cost"] == {"estimated_usd": None, "reported_usd": None}
+
+
+def test_a_conflicting_destination_discloses_no_other_jobs_evidence(context, tmp_path, capsys):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    code, first = run_json(capsys, context, worker=fake_worker)
+    assert (code, first["text"]) == (0, "Example")
+    other = tmp_path / "unrelated.wav"
+    other.write_bytes(b"other example audio")
+    code, second = run_json(capsys, (request.with_values({"source.location": str(other)}), policy, store),
+                            worker=fake_worker)
+    assert code == 1 and "publication-conflict" in [item["code"] for item in second["problems"]]
+    assert_no_bundle_evidence(second)
+
+
+def test_a_manifest_changed_after_verification_discloses_no_evidence(context, tmp_path, capsys, monkeypatch):
+    _, policy, _ = context
+    install_assets(policy, tmp_path, profile="cpu")
+    execute = engine.execute
+
+    def replaced(*args, **kwargs):
+        outcome = execute(*args, **kwargs)
+        path = outcome.bundle / "manifest.json"
+        manifest = EvidenceManifest.from_bytes(read_bytes(path))
+        path.write_bytes(replace(manifest, producer=replace(manifest.producer, version="example")).to_bytes())
+        assert verify_bundle(outcome.bundle) == ()
+        return outcome
+
+    monkeypatch.setattr(engine, "execute", replaced)
+    code, result = run_json(capsys, context, worker=fake_worker)
+    assert code == 1 and [p["code"] for p in result["problems"]] == ["bundle-invalid"]
+    assert_no_bundle_evidence(result)
+
+
+def test_cloud_result_reports_only_observed_primary_identity(context, capsys):
+    """The selected model and another pass's reported model cannot stand in for a missing primary observation."""
+    request, _, _ = context
+    primary = "openai:gpt-transcribe"
+    replies = iter([b'{"text":"Primary"}', b'{"text":"Extra","model":"example-extra-served"}'])
+    code, first = run_json(capsys, context, "--model", primary, "--also", "openai:example-plain",
+                           "--operation-key", "example", transport=lambda _: HTTPResponse(200, next(replies)))
+    assert (code, first["route"], first["text"], first["reported_model"]) == (0, primary, "Primary", None)
+    code, reused = run_json(capsys, context, "--model", primary, "--also", "openai:example-plain",
+                            "--operation-key", "example", transport=lambda _: pytest.fail("job redispatched"))
+    assert (code, reused["reported_model"], reused["bundle"]) == (0, None, first["bundle"])
+    assert len([p for p in records(Path(request["output.bundle_dir"])) if p.kind == "inference"]) == 2
+
+
+def test_explicit_extra_pass_is_independent_of_the_primary_use_case(context, capsys):
+    request, policy, _ = context
+    primary, extra = "openrouter:microsoft/mai-transcribe-2", "openai:example-plain"
+    options = ["--for", "technical", "--backend", "openrouter", "--also", extra]
+    code, plan = planned(capsys, [request["source.location"], *options], policy)
+    assert code == 0 and [p["routes"][0]["route"] for p in plan["plan"]["passes"]] == [primary, extra]
+    replies = iter([b'{"text":"Primary","model":"example-primary-served"}', b'{"text":"Extra","model":"example-extra-served"}'])
+    code, result = run_json(capsys, context, *options, transport=lambda _: HTTPResponse(200, next(replies)))
+    assert (code, result["route"], result["text"], result["reported_model"]) == (0, primary, "Primary", "example-primary-served")
+    retained = {f"records/{r.id}.json": r for r in records(Path(request["output.bundle_dir"]))}
+    inventory = next(r for r in retained.values() if r.kind == "transcription-passes")
+    assert [p["route"] for p in inventory.data["passes"]] == [primary, extra]
+    assert len({p["projection_id"] for p in inventory.data["passes"]}) == 2
+    assert [retained[p["inference"]["path"]].data["reported_models"] for p in inventory.data["passes"]] == [
+        ["example-primary-served"], ["example-extra-served"]]
 
 
 def test_settings_inspects_effective_values_without_a_source(capsys):

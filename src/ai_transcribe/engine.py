@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import everyday
+from .domain import ErrorCode, Problem
 from .evidence import _projection
 from .everyday import Outcome
 from .jobs import JobStore
@@ -15,7 +17,7 @@ from .request import Request
 from .resolution import resolve_plan
 from .result import REFUSALS, Bundle, Cost, Result, status_word
 from .stage_tools import invalid, json_object, run as run_tool, subprocess_runner
-from .surface import admit, pass_routes, plan_digest, provide
+from .surface import admit, pass_selections, plan_digest, provide
 
 # Progress events that mark the start of a stage; `chunk` reports progress inside one.
 _WITHIN_STAGE = ("chunk",)
@@ -61,7 +63,7 @@ def execute(request: Request, *, store: JobStore | None = None, progress=None, *
         request = admit(request)
         envelope = provide(request, store=store, progress=timer, **seams)
         bundle = Path(request["output.bundle_dir"])
-        outcome = Outcome(envelope, request, bundle if (bundle / "manifest.json").exists() else None)
+        outcome = Outcome(envelope, request, bundle)
     return replace(outcome, timings=timer.timings())
 
 
@@ -72,7 +74,10 @@ def result(operation: str, outcome: Outcome) -> Result:
     status = status_word(envelope.status, envelope.problems)
     if outcome.bundle is None:
         return Result(operation, status, **common)
-    manifest, records = everyday._records(outcome.bundle)
+    verified = everyday._result_records(outcome.bundle, envelope)
+    if verified is None:
+        return Result(operation, status, **common)
+    manifest, records = verified
     data = envelope.data or {}
     bundle = Bundle(str(outcome.bundle), str(manifest.job_id), str(manifest.id), data.get("manifest_sha256"))
     cost = everyday._cost_outcome(records)
@@ -86,9 +91,14 @@ def result(operation: str, outcome: Outcome) -> Result:
         text = " ".join(row.text.strip() for row in rows if row.kind == "utterance" and row.text.strip())
         inference = primary["inference"] and next(
             (r for r in records if f"records/{r.id}.json" == primary["inference"]["path"]), None)
-        if inference:
-            reported = next((item["reported_model"] for item in inference.data.get("requests", ())
-                             if item.get("reported_model")), inference.data.get("model"))
+        if inference and route and route.startswith("local:"):
+            reported = inference.data.get("model")
+        elif inference and route:
+            observed = {item["reported_model"] for item in inference.data.get("requests", ())
+                        if item.get("route") == route and item.get("status") == "succeeded"
+                        and isinstance(item.get("reported_model"), str) and item["reported_model"].strip()}
+            if len(observed) == 1:
+                reported = observed.pop()
     layers = next((r.data["layers"] for r in records if r.kind == "evidence-layers"), {})
     plans = [r.data for r in records if r.kind == "route-plan"]
     return Result(operation, status, text=text, route=route, reported_model=reported,
@@ -112,18 +122,29 @@ def plan(request: Request, *, policy: ProviderPolicy | None = None, runner=None)
     policy = replace(policy, as_of=policy.scope()["as_of"])
     duration = source_duration(request, runner or subprocess_runner)
     plans, problems = [], []
-    for route in pass_routes(policy, duration):
-        resolved = resolve_plan(policy, duration, route=route)
+    charged_routes = {}
+    for route, pass_policy in pass_selections(policy, duration):
+        if route in charged_routes:
+            continue
+        resolved = resolve_plan(pass_policy, duration, route=route)
         problems.extend(resolved.problems)
         if resolved.data is not None:
             plans.append(resolved.data)
+            if resolved.data["routes"]:
+                chosen = resolved.data["routes"][0]["route"]
+                charged_routes[chosen["id"]] = chosen["cost"]["estimated_usd"]
     document = _plan_document(plans, str(plan_digest(plans)))
     planned = bool(plans) and all(entry["routes"] for entry in document["passes"])
-    estimates = [entry["routes"][0]["estimated_usd"] for entry in document["passes"] if entry["routes"]]
+    estimates = list(charged_routes.values())
+    total = sum((Decimal(str(value)) for value in estimates), Decimal(0)) if estimates and None not in estimates else None
+    if total is not None and total > Decimal(str(policy.max_cost_usd)):
+        problems.append(Problem.make(ErrorCode.COST_CEILING_EXCEEDED, "Combined cloud passes exceed --max-cost",
+                                     arguments={"estimated_usd": float(total), "max_cost_usd": policy.max_cost_usd}))
+        planned = False
     first = document["passes"][0]["routes"] if plans else ()
     status = "refused" if any(problem.code in REFUSALS for problem in problems) else "planned" if planned else "unavailable"
     return Result("plan", status, route=first[0]["route"] if first else None, problems=tuple(problems), request_sha256=request.digest(),
-                  cost=Cost(sum(estimates) if estimates and None not in estimates else None), plan=document)
+                  cost=Cost(float(total) if total is not None else None), plan=document)
 
 
 def _plan_document(plans, digest) -> dict:

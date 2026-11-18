@@ -216,6 +216,7 @@ def test_success_capacity_basis_replaces_rate_limit_continuation_eligibility(con
 @pytest.mark.landing_cases("524")
 @pytest.mark.parametrize("status", [429, 520, 521, 522, 523, 524])
 def test_remaining_chunks_change_route_with_exported_attribution(context, monkeypatch, mocked_wait, tmp_path, capsys, status):
+    from ai_transcribe import engine
     from ai_transcribe.everyday import _cost, _route_report
     from ai_transcribe.convert import convert
     request, policy, store = context
@@ -226,12 +227,18 @@ def test_remaining_chunks_change_route_with_exported_attribution(context, monkey
         calls.append(model)
         if model == models[0] and len(calls) > 1:
             return HTTPResponse(status, b'<html>Edge failure</html>' if status >= 520 else b'{"error":{}}', headers={"retry-after": "1"})
-        return HTTPResponse(200, json.dumps({"text": "First" if model == models[0] else "Remaining", "cost": .001}).encode())
+        response = {"text": "First", "cost": .001} if model == models[0] else {
+            "text": "Remaining", "cost": .001, "model": "example-continuation-served"}
+        return HTTPResponse(200, json.dumps(response).encode())
     request = request_options(request)
-    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    outcome = engine.execute(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
+    result = outcome.envelope
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
     assert calls == [models[0]] * 4 + [models[1]] * 2
     assert len(result.data["fallbacks"]) == 1
+    # The continuation's served model belongs to the continuation route.
+    document = engine.result("run", outcome)
+    assert document.route == f"openrouter:{models[0]}" and document.reported_model is None
     directory = Path(request["output.bundle_dir"])
     retained = records(directory)
     continuation = next(r for r in retained if r.kind == "cloud-continuation")

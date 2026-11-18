@@ -10,10 +10,10 @@ from urllib.parse import urlparse
 from ._archive import read_bytes
 from . import catalog
 from .acquire import SuppliedProvenance, acquire_local, acquire_url
-from .domain import (ContextCurrency, ErrorCode, EvidenceManifest, EvidenceRecord, Fallback,
+from .domain import (ContextCurrency, ErrorCode, EvidenceRecord, Fallback,
     IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
     ReferenceIntegrity, ResultKind, Selection, Sha256, Status, json_bytes, EngineLimits)
-from .evidence import EvidenceWriter, verify_bundle
+from .evidence import EvidenceWriter, _verified_bundle
 from . import keys
 from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, continue_rate_limited
 from .cloud_generation import reconcile, enrich_result, cost_report
@@ -214,13 +214,12 @@ def job_result(job_id, *, store: JobStore | None = None):
     if not any(handle.path == "manifest.json" for handle in envelope.handles):
         return replace(envelope, operation="job result")
     phonotope_contracts = {}
-    problems = verify_bundle(directory, phonotope_contracts=phonotope_contracts)
+    manifest, digest, problems = _verified_bundle(directory, phonotope_contracts=phonotope_contracts)
     if problems:
         integrity = (ReferenceIntegrity.MISSING if all("missing" in p.message.lower() for p in problems)
                      else ReferenceIntegrity.CORRUPT)
         return replace(envelope, operation="job result", status=replace(envelope.status, reference_integrity=integrity),
                        problems=(*envelope.problems, *problems))
-    manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     submission = store.job_status(envelope.job_id).submission.request
     expected_job = submission.get("source_job_id", str(envelope.job_id))
     if str(manifest.job_id) != expected_job:
@@ -257,7 +256,7 @@ def job_result(job_id, *, store: JobStore | None = None):
                 counts["words"] += len(row.words)
     return replace(envelope, operation="job result", status=manifest.status, counts=counts,
                    data={**envelope.data, "bundle_id": str(manifest.id),
-                         "manifest_sha256": str(Sha256.of(read_bytes(directory / "manifest.json"))),
+                         "manifest_sha256": str(digest),
                          "artifacts": [item.to_dict() for item in artifacts],
                          "content_job_id": str(manifest.job_id),
                          "phonotope_contracts": phonotope_contracts,
@@ -317,18 +316,24 @@ def provide(request: Request, *, wait=True, bundle_dir=None, operation_key=None,
     return replace(result, operation="provide", receipt=submitted.receipt)
 
 
-def pass_routes(policy, duration_seconds):
-    """The route each pass of the request names, in order: the request's own, then each of `routing.also`.
+def pass_selections(policy, duration_seconds):
+    """The route and policy for each pass, starting with the primary.
 
     None stands for a pass whose route planning chooses.
     """
     request = policy.request
-    routes = [_route(policy, duration_seconds, request["routing.for"], *named_route(request))]
+    primary = _route(policy, duration_seconds, request["routing.for"], *named_route(request))
+    yield primary, policy
+    if not request["routing.also"]:
+        return
+    seen = {primary}
+    extra = policy.with_values({"routing.for": None, "routing.backend": "auto", "routing.model": None,
+                                "routing.profile": None, "routing.compute_type": None})
     for spec in dict.fromkeys(request["routing.also"]):
-        route = _route(policy, duration_seconds, None, *route_selector(spec))
-        if route not in routes:
-            routes.append(route)
-    return routes
+        route = _route(extra, duration_seconds, None, *route_selector(spec))
+        if route not in seen:
+            seen.add(route)
+            yield route, extra
 
 
 def _route(policy, duration_seconds, use_case, engine, model, profile):
@@ -468,14 +473,14 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
         shared_planned = planned
         shared_segmentation = segmentation
         duration = acquired.facts.duration
-        selections = pass_routes(policy, duration)
+        selections = list(pass_selections(policy, duration))
         passes = []
         region_results, region_maps, region_plans = {}, {}, {}
         primary = None
         confidence_mode = (policy.features or {}).get("word_confidence", {}).get("mode")
         confidence_chunks = {}
         completed_routes = set()
-        for selection in selections:
+        for selection, pass_policy in selections:
             if selection in completed_routes:
                 continue
             if primary is not None and status.processing is Processing.CANCELLED:
@@ -486,13 +491,13 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
             text_entry = None
             language_pass, window_languages = None, None
             status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
-            resolved = resolve_plan(policy, duration, route=selection)
+            resolved = resolve_plan(pass_policy, duration, route=selection)
             if resolved.data is None:
                 raise ProviderFailure(resolved.problems[0])
             plans.append(resolved.data)
             route_plan = RoutePlan.from_dict(resolved.data)
-            execution_policy = policy.with_values({"routing.prefer": route_plan.policy["prefer"],
-                                                   "routing.fallback": route_plan.policy["fallback"]})
+            execution_policy = pass_policy.with_values({"routing.prefer": route_plan.policy["prefer"],
+                                                        "routing.fallback": route_plan.policy["fallback"]})
             snapshot = published(writer.add_bytes(json_bytes(catalog.catalog_snapshot()), extension="json", role="catalog-snapshot"), "catalog")
             route_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
                 policy.scope(), resolved.status, (snapshot,), route_plan.to_dict()))
