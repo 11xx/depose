@@ -19,12 +19,13 @@ from . import _durability as disk
 from . import _archive as archive
 from . import cloud_retry
 from . import keys
+from . import legacy_request
 from .convert import convert, descriptor_path
 from .cloud import route_suppliers
 from .cloud_generation import export_request
 from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Problem, Processing,
                      ProviderEnvelope, ProviderFailure, Recovery, SchemaError, Sha256, json_bytes)
-from .request import Request
+from .request import REGION_ENGINES, Request
 from .engines import reporting
 from .evidence import _artifact_path, _verify
 from .inputs import _safe_name, inspect_source, offline_source_id, output_directory
@@ -55,18 +56,74 @@ class Outcome:
     timings: dict = field(default_factory=dict)
 
 
-def _signature(request):
-    """The digest a transcript directory reuses a finished job under: the request and the bytes of its source."""
+def _signature_fields(request):
     document = {group: fields for group, fields in request.document().items() if group not in _UNSIGNED}
     del document["evidence"]["reference_pcm"]
     for name in cloud_retry.OPTIONS:
         del document["cloud"][name]
-    source = document["source"]
-    if not source["location"].startswith(("https://", "http://")):
-        source["sha256"] = str(observe(Path(source["location"])).sha256)
-    if source["info_json"]:
-        source["info_sha256"] = str(observe(Path(source["info_json"])).sha256)
+    return document
+
+
+def _source_hashes(request):
+    source, info = request["source.location"], request["source.info_json"]
+    hashes = {}
+    if not source.startswith(("https://", "http://")):
+        hashes["source_sha256"] = str(observe(Path(source)).sha256)
+    if info:
+        hashes["info_sha256"] = str(observe(Path(info)).sha256)
+    return hashes
+
+
+def _signature(request, hashes=None):
+    """The digest a transcript directory reuses a job under: the request and the bytes of its source."""
+    hashes = _source_hashes(request) if hashes is None else hashes
+    document = _signature_fields(request)
+    document["source"].update({("sha256" if key == "source_sha256" else key): value for key, value in hashes.items()})
     return str(Sha256.of(json_bytes(document)))
+
+
+def _same_transcription(left, right):
+    before, now = (_signature_fields(request) for request in (left, right))
+    for document in (before, now):
+        del document["regions"], document["routing"]["model"], document["routing"]["profile"]
+    return (before == now and named_route(left) == named_route(right)
+            and all(left.region_policy(engine) == right.region_policy(engine) for engine in REGION_ENGINES))
+
+
+def _checkpoint_match(entry, snapshot, request, hashes, directory, store):
+    saved = snapshot.submission.request
+    same_source = saved.get("source") == request["source.location"] and saved.get("info_json") == request["source.info_json"]
+    if "schema" in saved or not same_source:
+        return False
+    try:
+        old_request = legacy_request.translate(saved)
+        equivalent = _same_transcription(old_request, request)
+    except (ValueError, TypeError, KeyError, AttributeError, ProviderFailure):
+        equivalent = None
+    if equivalent is False:
+        return False
+    if equivalent and legacy_request.signature(saved, hashes) == entry["request_sha256"]:
+        return True
+
+    # A verified acquisition can distinguish changed inputs from an unrecognized signature.
+    bundle = _bundle_path(directory, entry)
+    verified = _result_records(bundle, job_result(entry["job_id"], store=store))
+    if verified is not None and hashes:
+        manifest, records = verified
+        acquisition = next((r for r in records if r.kind == "acquisition" and r.options.get("source_type") == "local"), None)
+        if acquisition is not None:
+            previous = {"source_sha256": acquisition.data["observation"]["content"]["sha256"]}
+            supplied = acquisition.data.get("provenance")
+            if supplied:
+                info_digest = next((item.sha256 for item in manifest.files
+                                    if item.path == supplied["info_json"]["path"]), None)
+                if info_digest is not None:
+                    previous["info_sha256"] = str(info_digest)
+            if any(hashes.get(key) != value for key, value in previous.items()):
+                return False
+    raise ProviderFailure(Problem.make(ErrorCode.JOB_OUTDATED,
+        "Cannot establish whether the checkpoint job can be reused; inspect it or use --force to submit a new job",
+        arguments={"job_id": entry["job_id"], "flag": "--force"}))
 
 
 def _v1_guard(directory):
@@ -642,20 +699,25 @@ def transcribe(request: Request, *, store=None, policy=None, runner=None, worker
                                           cookies_from_browser=request["source.cookies_from_browser"])
     directory = output_directory(Path(request["output.dir"] or transcripts_directory()), metadata).absolute()
     request = request.with_values({"source.location": source, "source.info_json": info})
-    signature = _signature(request)
+    hashes = _source_hashes(request)
     if store is None:
         with JobStore() as owned:
-            return _run(request, signature, directory, owned, policy, runner, worker, http_transport, progress)
-    return _run(request, signature, directory, store, policy, runner, worker, http_transport, progress)
+            return _run(request, hashes, directory, owned, policy, runner, worker, http_transport, progress)
+    return _run(request, hashes, directory, store, policy, runner, worker, http_transport, progress)
 
 
-def _run(request, signature, directory, store, policy, runner, worker, http_transport, progress):
+def _run(request, hashes, directory, store, policy, runner, worker, http_transport, progress):
     progress = reporting(progress)
     notes, submitted = [], False
+    signature = _signature(request, hashes)
     with _lock(directory):
         entry = _current(directory)
-        reused = (entry is not None and not request["output.force"] and store.has_job(OpaqueId.parse(entry["job_id"]))
-                  and entry["request_sha256"] == signature)
+        reused = False
+        if entry is not None and not request["output.force"]:
+            job_id = OpaqueId.parse(entry["job_id"])
+            if store.has_job(job_id):
+                reused = entry["request_sha256"] == signature or _checkpoint_match(
+                    entry, store.job_status(job_id), request, hashes, directory, store)
         if reused:
             bundle = _bundle_path(directory, entry)
             result = job_result(entry["job_id"], store=store)

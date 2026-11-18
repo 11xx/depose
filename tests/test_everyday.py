@@ -8,6 +8,8 @@ from ai_transcribe.setups import resolve
 from support.everyday import run_with
 from support.everyday import current, transcript
 import json
+import tarfile
+import wave
 from ai_transcribe.inputs import output_directory
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -89,6 +91,86 @@ def test_unattempted_submission_resumes_safely_from_output_index(command, tmp_pa
     path, _ = transcript(capsys)
     assert current(path.parent)[0]["job_id"] == str(submitted.job_id)
     assert len(calls["worker"]) == 1 and verify_bundle(bundle) == ()
+
+
+def test_finished_checkpoint_job_reuses_verified_evidence_before_dispatch(context, tmp_path, monkeypatch, capsys):
+    """Replay a finished checkpoint job, but dispatch anew for changed media or a changed request."""
+    from shutil import move
+    from ai_transcribe.domain import IdKind, json_bytes
+    from ai_transcribe.inputs import inspect_source
+    from ai_transcribe.jobs import AttemptOutcome
+    from ai_transcribe.provider import job_status
+    from support import FIXTURES
+
+    _, policy, store = context
+    captured = tmp_path / "checkpoint"
+    with tarfile.open(FIXTURES / "checkpoint-6c685d7.tar.gz") as archive:
+        archive.extractall(captured, filter="data")
+    snapshot = json.loads((captured / "snapshot.json").read_text())
+    index, saved, signed = (snapshot[key] for key in ("current", "submission", "signature_input"))
+    assert str(Sha256.of(json_bytes(signed))) == index["request_sha256"]
+    job_id = OpaqueId.parse(index["job_id"])
+    source = tmp_path / "input" / "example.wav"
+    source.parent.mkdir()
+    with wave.open(str(source), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\0\0" * 16000)
+    assert str(Sha256.of(source.read_bytes())) == signed["source_sha256"]
+
+    tools = FakeTools(duration=1)
+    output = tmp_path / "output"
+    _, _, metadata = inspect_source(str(source), None, tools)
+    directory = output_directory(output, metadata)
+    bundle = directory / index["bundle"]
+    bundle.parent.mkdir(parents=True)
+    move(captured / "evidence", bundle)
+    assert verify_bundle(bundle) == ()
+    # Relocate the checkpoint inputs without changing the immutable evidence.
+    saved.update(source=str(source), bundle_dir=str(bundle))
+    signed["source"] = str(source)
+    index["request_sha256"] = str(Sha256.of(json_bytes(signed)))
+    index_path = directory / "current.json"
+    index_path.write_bytes(json_bytes(index))
+    mint = OpaqueId.mint
+    with monkeypatch.context() as patch:
+        patch.setattr(OpaqueId, "mint", lambda kind: job_id if kind is IdKind.JOB else mint(kind))
+        receipt = store.submit(saved)
+    assert receipt.job_id == job_id
+    store.dispatch(job_id, route="provider-pipeline", request=saved,
+                   executor=lambda _: AttemptOutcome.from_dict(snapshot["outcome"]))
+
+    run_with(monkeypatch, store=store, policy=policy, runner=tools,
+             http_transport=lambda _: pytest.fail("unexpected cloud dispatch"))
+    argv = [str(source), "--output-dir", str(output)]
+    with monkeypatch.context() as patch:
+        patch.setattr(everyday, "run_job", lambda *args, **kwargs: pytest.fail("checkpoint job redispatched"))
+        assert cli.main(argv) == 0
+        rendered, report = transcript(capsys)
+        assert current(rendered.parent)[0] == index
+        assert "Task cost: $0 (reused job)" in report and "Example" in rendered.read_text()
+
+        index_path.write_bytes(json_bytes({**index, "request_sha256": "0" * 64}))
+        assert cli.main(argv) == 2
+        assert "job-outdated" in capsys.readouterr().err
+
+    dispatched = []
+
+    def observe_dispatch(identifier, *, store, **options):
+        assert identifier != str(job_id)
+        dispatched.append(identifier)
+        return job_status(identifier, store=store)
+
+    monkeypatch.setattr(everyday, "run_job", observe_dispatch)
+    cli.main([*argv, "--chunk-seconds", "2"])
+    assert json.loads(index_path.read_text())["job_id"] == dispatched[-1]
+
+    index_path.write_bytes(json_bytes(index))
+    with source.open("r+b") as audio:
+        audio.seek(44)
+        audio.write(b"\x01")
+    cli.main(argv)
+    assert json.loads(index_path.read_text())["job_id"] == dispatched[-1]
+    assert len(set(dispatched)) == 2
 
 
 def test_local_worker_that_exits_without_output_reports_its_typed_problem(context, tmp_path, monkeypatch, capsys):

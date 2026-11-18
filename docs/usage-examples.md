@@ -438,8 +438,13 @@ ai-transcribe --render-only /path/to/evidence/manifest.json
 ```
 
 A request matching the current job reuses its result without inference. Local
-media and sidecar byte digests participate in the match. Failed or indeterminate
-jobs are observed, never automatically resent; `--force` submits a separate job.
+media and sidecar byte digests participate in the match. A URL matches by its
+retained source location. Completed checkpoint
+jobs can be reused when the recorded options and source match and the bundle
+verifies. An unrecognized checkpoint for the same apparent inputs returns
+`job-outdated` so the caller can inspect it before using `--force`.
+Failed or indeterminate jobs are observed without dispatch. `--force` submits
+a separate job.
 If the output directory names a job absent from the store, the request submits
 a separate job regardless of whether its options match the recorded request.
 Changing request options also creates a separate job. Prior bundles and exports

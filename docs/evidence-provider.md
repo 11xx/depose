@@ -1475,8 +1475,8 @@ value, and nothing about where a value came from. The job store keeps it as
 `{"schema": "ai-transcribe-request/1", "request": {...}}` beside the bundle
 directory, and running the job reads that request and resolves nothing again,
 so a settings file edited after submission changes nothing about the job.
-A job stored without that schema is refused with `job-outdated`, which says to
-submit it again; the entry stays in the store.
+An unattempted job with a pre-schema request is refused with `job-outdated`.
+Its entry remains available for inspection.
 
 A bundle written from a request holds one record of kind `request`. Its
 `options.schema` is `ai-transcribe-request/1` and its data is the request
@@ -1490,6 +1490,11 @@ Transcript-directory reuse compares the request without its `output` and
 `custody` groups, `evidence.reference_pcm` and the fields that retry and pace
 cloud requests, together with the digest of the source. [Cloud
 resilience](cloud-resilience.md) defines the retry and pacing fields.
+For a pre-schema job, reuse also requires recognizable frozen request values,
+a matching transcript index signature and a verified result bound to the job.
+An unrecognized checkpoint with the same apparent inputs is reported as
+`job-outdated`. Inspect the job before choosing to submit separately with
+`--force`.
 
 Region fields apply per engine family. A field under `regions.cohere-transcribe`,
 `regions.faster-whisper` or `regions.cloud` applies to that family's routes;
