@@ -157,3 +157,57 @@ def test_bridge_limit_keeps_low_edges_and_counts_reference_samples(extra_sample)
     if extra_sample:
         expected.insert(1, (3 * rate, 5 * rate + extra_sample))
     assert [(run["start"], run["end"]) for run in skipped] == expected
+
+
+def test_native_vocal_rows_and_score_statistics_use_clipped_sample_coverage(tmp_path):
+    from types import SimpleNamespace
+    from ai_transcribe.regions import _score_statistics, _vocal_rows
+    from support.phonotope_fixture import track
+
+    root = tmp_path / "bundle"
+    root.mkdir()
+    columns = [{"label": name, "kind": "sigmoid-uncalibrated"} for name in ("speech", "singing")]
+    scores = [(0, 0.25), (0.5, 0), (0, 0.125), (0.75, 0)]
+    metadata = track(root, "vocal.track", columns, scores)
+    evidence = {"frame_grid": {"origin_samples": 0, "hop_samples": 4}, "samples": 13, "track": metadata,
+                "trusted_spans": [{"start": 4, "end": 8}, {"start": 12, "end": 13}]}
+
+    def detection(relative, *, directory=root, explicit=None):
+        vocal = {**evidence, "reference": {"path": relative}}
+        return SimpleNamespace(speech_map=SimpleNamespace(options={"vocal_evidence": vocal}),
+                               directory=directory, vocal_path=explicit)
+
+    observed = [(0, 0, 4, .25, False), (1, 4, 8, .5, True),
+                (2, 8, 12, .125, False), (3, 12, 13, .75, True)]
+    retained = detection("vocal.track")
+    assert list(_vocal_rows(retained)) == observed
+    explicit = detection("unused.track", directory=None, explicit=root / "vocal.track")
+    assert list(_vocal_rows(explicit)) == observed
+    with pytest.raises((ValueError, TypeError)) as missing:
+        list(_vocal_rows(detection("vocal.track", directory=None)))
+    assert type(missing.value) is ValueError and "requires an observed track" in str(missing.value)
+    (root / "inner").mkdir()
+    separate = tmp_path / "separate"
+    separate.mkdir()
+    track(separate, "vocal.track", columns, scores)
+    (root / "linked").symlink_to(separate, target_is_directory=True)
+    for name in (str(root / "vocal.track"), "inner/../vocal.track", "linked/vocal.track"):
+        with pytest.raises(ValueError, match="must stay inside its bundle"):
+            list(_vocal_rows(detection(name)))
+
+    scored = detection("vocal.track")
+    scored.speech_map.options["vocal_evidence"]["trusted_spans"] = [{"start": 0, "end": 13}]
+    for windows, expected in (
+        ([(1, 7), (11, 12)], [([0, 2], .25, .5, .375, 6), ([2, 3], .125, .125, .125, 1)]),
+        ([(8, 9)], [([2, 3], .125, .125, .125, 1)]),
+    ):
+        skipped = [{"start": left, "end": right} for left, right in windows]
+        _score_statistics(scored, skipped)
+        actual = []
+        for row in skipped:
+            stats = row["vocal_score_statistics"]
+            assert row["vocal_score"] == stats["maximum"]
+            actual.append((row["frame_range"], stats["minimum"], stats["maximum"], stats["mean"], stats["samples"]))
+        assert actual == expected
+    absent = SimpleNamespace(speech_map=SimpleNamespace(options={}))
+    assert _score_statistics(absent, []) is None

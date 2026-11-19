@@ -597,3 +597,99 @@ def test_partition_reserves_minimum_tail_and_retains_sample_boundaries():
             list(partition_samples(start, end, cap, minimum))
         assert type(refusal.value) is ProviderFailure
         assert refusal.value.problem.field == "engine_limits"
+
+
+def test_sample_clock_options_and_worker_request_preserve_reference_identity(tmp_path):
+    from types import SimpleNamespace
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.pipeline.runner import Runner
+    from ai_transcribe.segment import FixedSegmenter, plan_chunks_stage, segment_audio_stage
+    from ai_transcribe.stage_tools import observe
+    from ai_transcribe.domain import Reference, SampleClock
+
+    path = tmp_path / "reference.wav"
+    path.write_bytes(b"example reference")
+    reference = SimpleNamespace(path=path, content=observe(path), samples=8, sample_rate=4,
+                                duration=2, clock=SampleClock(-1, 0.25),
+                                record=Reference(f"records/{OpaqueId.mint(IdKind.RECORD)}.json"))
+    execution = Runner(MemorySink())
+    fixed = FixedSegmenter(region_seconds=1, min_region_seconds=0.25)
+    segmentation = execution.run(segment_audio_stage(reference, segmenter=fixed))
+    plan = execution.run(plan_chunks_stage(reference, segmentation, limits=EngineLimits(PRODUCER), padding_seconds=0))
+    worker = plan.worker_request(reference)
+    assert [(c.core_start, c.core_end) for c in worker.chunks] == [(0, 1), (1, 2)]
+    assert plan.plan.options["padding_samples"] == 0 and plan.plan.options["min_region_samples"] == 1
+
+    for option in (True, "wrong", float("nan"), -0.25, 1e308):
+        with pytest.raises((ProviderFailure, TypeError, ValueError, OverflowError)) as refusal:
+            execution.run(plan_chunks_stage(reference, segmentation, limits=EngineLimits(PRODUCER),
+                                            padding_seconds=option))
+        assert type(refusal.value) is ProviderFailure and refusal.value.problem.field == "padding_seconds"
+    with pytest.raises(ProviderFailure) as small:
+        FixedSegmenter(region_seconds=1, min_region_seconds=0).segment(reference)
+    assert small.value.problem.field == "min_region_seconds"
+
+    other = tmp_path / "other.wav"
+    other.write_bytes(b"different reference")
+    for changes in ({"content": observe(other), "path": other}, {"samples": 7}, {"sample_rate": 8}):
+        conflicting = SimpleNamespace(**{**vars(reference), **changes})
+        with pytest.raises(ProviderFailure) as refusal:
+            plan.worker_request(conflicting)
+        assert refusal.value.problem.field == "reference_pcm"
+
+    class FractionalSegmenter:
+        def segment(self, value):
+            current = fixed.segment(value)
+            first, second = current.regions
+            return replace(current, regions=(replace(first, end=0.875), replace(second, start=0.875)))
+
+    with pytest.raises(ProviderFailure) as misaligned:
+        execution.run(segment_audio_stage(reference, segmenter=FractionalSegmenter()))
+    assert misaligned.value.problem.field == "segmentation"
+
+    path.write_bytes(b"replacement contents")
+    with pytest.raises(ProviderFailure) as changed:
+        plan.worker_request(reference)
+    assert changed.value.problem.field == "reference_pcm"
+
+
+def test_plan_vocal_track_uses_only_its_bound_retained_segmentation(tmp_path):
+    from types import SimpleNamespace
+    from ai_transcribe.domain import Artifact, Status
+    from ai_transcribe.segment import _plan_vocal_track
+
+    segmentation_id = OpaqueId.mint(IdKind.SEGMENTATION)
+    path = f"records/{segmentation_id}.json"
+    other_path = f"records/{OpaqueId.mint(IdKind.SEGMENTATION)}.json"
+    (tmp_path / "records").mkdir()
+    speech_map = SpeechMap(segmentation_id, 1, PRODUCER, (), (
+        SpeechRegion(OpaqueId.mint(IdKind.RECORD), 0, 1, Classification.UNCLASSIFIED, Selection.SELECTED, "fixture"),),
+        {"vocal_track": {"path": "example"}})
+    record = EvidenceRecord(segmentation_id, "segmentation", PRODUCER, {}, Status(), (),
+                            {"speech_map": speech_map.to_dict()})
+
+    def read(options, value=record, *, listed=True, wrong_size=False, wrong_digest=False):
+        name = options.get("vocal_track_reference", {}).get("path", path)
+        payload = value.to_bytes()
+        (tmp_path / name).write_bytes(payload)
+        artifact = Artifact(name, Sha256.of(b"different" if wrong_digest else payload),
+                            len(payload) + int(wrong_size), "segmentation")
+        wire = SimpleNamespace(options=options, segmentation_id=segmentation_id)
+        writer = SimpleNamespace(directory=tmp_path, manifest=SimpleNamespace(records=(artifact,) if listed else ()))
+        return _plan_vocal_track(wire, writer)
+
+    fresh = {"vocal_track_reference": {"path": path}}
+    assert read(fresh) == read({"vocal_track": True}) == {"path": "example"}
+    assert read({}) is None
+    for options, value, faults in (
+        (fresh, record, {"listed": False}),
+        ({"vocal_track_reference": {"path": other_path}}, record, {}),
+        (fresh, record, {"wrong_size": True}),
+        (fresh, record, {"wrong_digest": True}),
+        (fresh, replace(record, kind="other"), {}),
+        (fresh, replace(record, data={"speech_map": replace(
+            speech_map, id=OpaqueId.mint(IdKind.SEGMENTATION)).to_dict()}), {}),
+    ):
+        with pytest.raises((ProviderFailure, AttributeError)) as refusal:
+            read(options, value, **faults)
+        assert type(refusal.value) is ProviderFailure and refusal.value.problem.field == "segmentation"
