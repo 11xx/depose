@@ -49,6 +49,8 @@ class CloudBudget:
     public_upload_routes: set[str] = field(default_factory=set)
     upload_size_unknown: bool = False
     upload_estimate: Fraction = Fraction(0)
+    dispatch_guard: Callable | None = None
+    dispatch_costs: dict[int, Callable] = field(default_factory=dict)
 
     @property
     def actual_cost_usd(self):

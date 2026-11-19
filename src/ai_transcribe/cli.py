@@ -19,7 +19,7 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
     if "--json" in argv:
         return commands.run_command(argv, stdin=stdin, audio=audio, surface="bare", **seams)
     parser = commands.request_parser("ai-transcribe", "Transcribe a URL or local media into retained evidence and readable exports.")
-    parser.epilog = ("Commands: run, plan, usage, setup, key, evidence, dictionary, provide, enrich, correct, reconcile, "
+    parser.epilog = ("Commands: run, plan, serve, replay, usage, setup, key, evidence, dictionary, provide, enrich, correct, reconcile, "
                      "jobs status, provider list, convert, custody, features, settings, local, model, models.")
     parser.add_argument("--render-only", action="store_true",
                         help="Export an existing source, directory or bundle without network or inference")
@@ -70,6 +70,9 @@ def main(argv: list[str] | None = None) -> int:
     if command in ("run", "plan", "setup"):
         from . import commands
         return {"run": commands.run_command, "plan": commands.plan_command, "setup": commands.setup_command}[command](argv[1:])
+    if command in ("serve", "replay"):
+        from . import dictation
+        return {"serve": dictation.serve_main, "replay": dictation.replay_main}[command](argv[1:])
     if command == "usage":
         from .usage_report import main as usage_main
         return usage_main(argv[1:])

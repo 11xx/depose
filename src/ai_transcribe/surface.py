@@ -29,7 +29,7 @@ from .engines import CloudBudget, EngineContext, reporting
 from .jobs import AttemptOutcome, JobStore
 from .local.admission import admit_gpu
 from .local.assets import LocalError, LocalPaths, canonical_bytes
-from .local.launch import launch_worker
+from .local.launch import WarmWorker, launch_worker
 from .local.failures import COMPUTE_TYPES, load_problem
 from .local.families import compute_types
 from .local.licensing import apache_text
@@ -520,7 +520,8 @@ class RunValues:
 
 
 def execute_private(request, work, *, authority=None, policy=None, runner=subprocess_runner, worker=launch_worker,
-                    http_transport=None, region_adapter=None, custodian_runner=None, progress=None, measurement=None):
+                    http_transport=None, region_adapter=None, custodian_runner=None, progress=None, measurement=None,
+                    dispatch_guard=None):
     keys.adopt_environment()
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"])
@@ -532,11 +533,11 @@ def execute_private(request, work, *, authority=None, policy=None, runner=subpro
         return RunValues(AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(exc.problem,)))
     with inference_transport(http_transport, HTTPTransport) as transport:
         return pipeline_runner.run(_pipeline(request, policy, sink.job_id, work, runner, worker,
-            pipeline_runner.observations, work, transport, region_adapter, custodian_runner, reporting(progress), measurement))
+            pipeline_runner.observations, work, transport, region_adapter, custodian_runner, reporting(progress), measurement, dispatch_guard))
 
 
 def _pipeline(request, policy, job_id, recovery, runner, worker, observations, work, http_transport,
-              region_adapter, custodian_runner, progress, measurement=None):
+              region_adapter, custodian_runner, progress, measurement=None, dispatch_guard=None):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
@@ -550,7 +551,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         {"mode": request["evidence.requests"], "payload_storage": "bundle",
          "representation": "body" if request["evidence.requests"] == "full" else "audio-free-recipe",
          "job_store_payload_storage": "artifact-reference"}))))
-    cloud_budget = CloudBudget()
+    cloud_budget = CloudBudget(dispatch_guard=dispatch_guard)
     if measurement:
         measurement.budget = cloud_budget
     lookup_transport = http_transport
@@ -820,6 +821,10 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                         local_failure = failure
                     previous = route.id
                     references.append(inference_ref)
+                    if execution_policy.cloud_route_order and failure.code in (
+                            ErrorCode.COST_CEILING_EXCEEDED, ErrorCode.COST_UNVERIFIABLE):
+                        problems.append(failure)
+                        break
                     continue
                 problems.extend(result.problems)
                 text_entry, text_pass = yield from record_pass(observations, "transcribe", route.id, planned, segmentation,
@@ -1193,7 +1198,7 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
         if model_acquisition is not None:
             refs.append((yield from publish_bytes(canonical_bytes(model_acquisition), extension="json",
                                                    role="model-acquisition", field="model-acquisition")))
-        if worker is launch_worker:
+        if worker is launch_worker or isinstance(worker, WarmWorker):
             options = {"log_path": worker_log, "model_name": route.model,
                        "gpu_memory_margin_mb": policy.gpu_memory_margin_mb,
                        "admission_observer": observe_admission}

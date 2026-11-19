@@ -29,6 +29,8 @@ described in the [personal dictionary guide](personal-dictionary.md).
 names a source. A key outside the request and settings schemas is refused with exit 2.
 A layer that sets a common `regions` field replaces what an earlier layer set for one
 engine under `regions.ENGINE`.
+The [local dictation service](dictation-service.md) reads its spending limits from
+`[service]` in settings and its optional worker expiry from `[setups.NAME.service]`.
 
 A bundle keeps the resolved fields as its `request` record, and a job runs the request it was
 submitted with. Stored requests may omit the default `output.retention = evidence` and an

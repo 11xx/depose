@@ -187,13 +187,18 @@ def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False)
         cloud = tuple(key for key in dict.fromkeys(identifiers) if key in by_id
                       and backend in ("auto", by_id[key].backend)
                       and (not layer_pool or not ranked[key].explicit_only))
+        if policy.cloud_route_order:
+            cloud = tuple(key for key in policy.cloud_route_order if key in by_id
+                          and backend in ("auto", by_id[key].backend))
         prefer = preferred_features(policy.features)
         if prefer:
             # Routes honoring more preferred features lead their kind; kinds keep their order.
             def honored(identifier):
                 row = _candidate(by_id[identifier], policy.catalog_view)
                 return -sum(supports(row, name, spec, timing=policy.timing) for name, spec in prefer.items())
-            local, cloud = tuple(sorted(local, key=honored)), tuple(sorted(cloud, key=honored))
+            local = tuple(sorted(local, key=honored))
+            if not policy.cloud_route_order:
+                cloud = tuple(sorted(cloud, key=honored))
         preferred, alternative = (local, cloud) if policy.prefer == "local" else (cloud, local)
         selected = preferred + (alternative if policy.fallback else ())
         disabled = set(alternative) if not policy.fallback else set()
@@ -202,6 +207,8 @@ def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False)
     for identifier in selected:
         observed = by_id[identifier]
         if not observed.eligible:
+            if policy.cloud_route_order and not explicit and _cost_only_refusal(observed):
+                break
             continue
         kind = "local" if observed.backend == "local" else "cloud"
         if explicit or kind == policy.prefer and not counts[kind]:
@@ -250,6 +257,10 @@ def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False)
                                       ReferenceIntegrity.UNKNOWN, ContextCurrency.CURRENT),
         counts={"selected": len(ordered), "skipped": len(skipped)}, problems=problems, data=plan.to_dict(),
     )
+
+
+def _cost_only_refusal(route):
+    return bool(route.reasons) and set(route.reasons) <= {"cost-ceiling-exceeded", "cost-unverifiable"}
 
 
 def _candidate(route, view):

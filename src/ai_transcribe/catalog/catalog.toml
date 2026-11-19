@@ -23,6 +23,7 @@
 
 snapshot_date = "2026-11-19"
 dynamic_media = "openrouter-wav-small"
+dictation_routes = ["openrouter:microsoft/mai-transcribe-2", "openrouter:elevenlabs/scribe-v2"]
 use_cases = ["technical", "verbatim", "readable", "evidence", "medical"]
 use_case_aliases = { tech = "technical" }
 table_notes = [
@@ -43,6 +44,16 @@ safe_bytes_per_second = 8000
 # reject M4A through OpenRouter.
 [media.openrouter-compressed]
 copy_codecs = ["flac", "mp3", "opus", "vorbis"]
+max_chunk_bytes = 10485760
+safe_codec = "opus"
+safe_extension = "ogg"
+safe_segment_format = "ogg"
+safe_codec_args = ["-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k"]
+safe_bytes_per_second = 4000
+
+# These routes accept PCM WAV; short raw uploads can be compacted directly to Opus.
+[media.openrouter-compressed-wav]
+copy_codecs = ["flac", "mp3", "opus", "vorbis", "pcm_s16le"]
 max_chunk_bytes = 10485760
 safe_codec = "opus"
 safe_extension = "ogg"
@@ -190,7 +201,7 @@ label = "Microsoft MAI-Transcribe 2"
 aa_wer = "2.04%"
 speed_factor = 373.9
 note = "Lowest AA-WER and fastest MAI route, at the MAI-Transcribe 1.5 price once its introductory rate ends; ZDR-eligible (Azure)."
-media = "openrouter-compressed"
+media = "openrouter-compressed-wav"
 zdr = true
 capabilities = { language_hints = 1, diarization = true }
 use_cases = { technical = 2, verbatim = 2 }
@@ -285,7 +296,7 @@ Portuguese. Native segment/word timing is qualified with ElevenLabs generation i
 Audio-event tags are disabled for speech-only projections; diarization and event tracks are not \
 exposed. Entity detection and keyterms are not accepted OpenRouter options. ZDR-eligible \
 (ElevenLabs)."""
-media = "openrouter-compressed"
+media = "openrouter-compressed-wav"
 zdr = true
 capabilities = { language_hints = 1 }
 use_cases = { evidence = 2, technical = 1 }

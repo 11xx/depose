@@ -53,6 +53,7 @@ class ProviderPolicy:
     paths: LocalPaths | None = None
     credentials: Mapping[str, bool] | None = None
     catalog_view: catalog.CatalogView | None = None
+    cloud_route_order: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.request, Request):

@@ -309,3 +309,4 @@ class Catalog:
     # Lines printed under the model table.
     table_notes: tuple[str, ...]
     dynamic_media: MediaPolicy | None = None
+    dictation_routes: tuple[str, ...] = ()

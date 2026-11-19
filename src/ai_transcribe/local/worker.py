@@ -8,9 +8,12 @@ import importlib.metadata
 import json
 import math
 import os
+import select
 import signal
+import sys
 import time
 import wave
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -193,9 +196,16 @@ class RecordWriter:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
+def _load_model(model_path, device, compute_type, hub_cache):
+    engine = load_engine()
+    return engine, engine.WhisperModel(str(model_path), device=device, compute_type=compute_type,
+                                       local_files_only=True, download_root=str(hub_cache))
+
+
 def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
                model_manifest_digest: str, hub_cache: Path, device: str, compute_type: str,
-               verification_dir: Path | None = None, gpu_memory_margin_mb: int = 512) -> int:
+               verification_dir: Path | None = None, gpu_memory_margin_mb: int = 512,
+               model_loader=_load_model) -> int:
     """Stream native objects and explicit outcomes; never overwrite an attempt."""
     with output_path.open("x", encoding="utf-8") as stream:
         writer = RecordWriter(stream)
@@ -232,9 +242,7 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
                         decoding=request.decoding, mode=request.mode)
             stage = "load"
             load_started = time.perf_counter()
-            engine = load_engine()
-            model = engine.WhisperModel(str(model_path), device=device, compute_type=compute_type,
-                                        local_files_only=True, download_root=str(hub_cache))
+            engine, model = model_loader(model_path, device, compute_type, hub_cache)
             load_seconds = time.perf_counter() - load_started
             load_started = None
             writer.emit("loaded", load_wall_seconds=load_seconds, versions=_versions(engine),
@@ -297,12 +305,35 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
     return {"complete": 0, "partial": 3, "interrupted": 130}[status]
 
 
+def _serve_attempts(args, options):
+    # The parent passes paths only. Each attempt still verifies its runtime input and writes its own stream.
+    loader = lru_cache(maxsize=1)(_load_model)
+    with os.fdopen(args.control_fd, "w", encoding="ascii", buffering=1) as responses:
+        while select.select([sys.stdin], [], [], args.warm_seconds)[0]:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            request, output, scratch = json.loads(line)
+            token = verification_scratch.set(Path(scratch) if scratch else None)
+            try:
+                code = run_worker(Path(request), Path(output), model_loader=loader, **options)
+                # Mark the idle state before acknowledging the completed attempt.
+                if code:
+                    loader.cache_clear()
+                print(code, file=responses, flush=True)
+            finally:
+                verification_scratch.reset(token)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     from . import key_variables
     key_variables.remove()  # before an engine loads or a child starts
     parser = argparse.ArgumentParser(description="Owned offline faster-whisper worker")
-    parser.add_argument("--request", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--request", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--control-fd", type=int)
+    parser.add_argument("--warm-seconds", type=int)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--model-manifest-digest", required=True)
     parser.add_argument("--hub-cache", type=Path, required=True)
@@ -312,13 +343,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--compute-type", required=True)
     args = parser.parse_args(argv)
+    if args.control_fd is None:
+        if args.request is None or args.output is None or args.warm_seconds is not None:
+            parser.error("--request and --output are required for one attempt")
+    elif args.request is not None or args.output is not None or args.device != "cpu" or not args.warm_seconds:
+        parser.error("warm workers require CPU, a control descriptor and an idle expiry")
     token = verification_scratch.set(args.verification_scratch)
     previous = {signum: signal.signal(signum, _interrupt) for signum in (signal.SIGINT, signal.SIGTERM)}
     try:
-        return run_worker(args.request, args.output, model_path=args.model,
-                          model_manifest_digest=args.model_manifest_digest,
-                          hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type,
-                          verification_dir=args.verification_dir, gpu_memory_margin_mb=args.gpu_memory_margin_mb)
+        options = dict(model_path=args.model, model_manifest_digest=args.model_manifest_digest,
+                       hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type,
+                       verification_dir=args.verification_dir, gpu_memory_margin_mb=args.gpu_memory_margin_mb)
+        if args.control_fd is not None:
+            return _serve_attempts(args, options)
+        return run_worker(args.request, args.output, **options)
     finally:
         verification_scratch.reset(token)
         for signum, handler in previous.items():

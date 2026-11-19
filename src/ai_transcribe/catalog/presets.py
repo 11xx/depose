@@ -10,6 +10,7 @@ from .rows import (MediaPolicy, ModelCandidate, ModelCapabilities, Preset, Promo
 
 _SHIPPED = shipped()
 PRESET_SNAPSHOT_DATE = _SHIPPED.snapshot_date
+DICTATION_ROUTES = _SHIPPED.dictation_routes
 # Each use case designates one catalog model, the candidate with its unique highest
 # positive leaning; --for selects that model the way an explicit --model does.
 USE_CASES = _SHIPPED.use_cases

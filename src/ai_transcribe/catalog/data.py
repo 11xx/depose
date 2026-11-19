@@ -302,6 +302,10 @@ def parse(text: str) -> Catalog:
             raise ValueError(f"{where} names {route}, which is not a cloud row")
         return routes[route]
 
+    dictation_routes = top.strings("dictation_routes", [])
+    if len(set(dictation_routes)) != len(dictation_routes) or any(
+            named(route, "dictation_routes").zdr is not True for route in dictation_routes):
+        raise ValueError("dictation_routes must name distinct ZDR routes")
     presets = {}
     for name, value in top.take("presets", kind=dict).items():
         table = _Table(value, f"preset {name}")
@@ -323,7 +327,8 @@ def parse(text: str) -> Catalog:
         local=tuple(_unique([_local(row) for row in top.take("local", kind=list)],
                             lambda row: (row.engine, row.model), "local row").values()),
         unclassified_local_memory=_memory(top.take("unclassified_local_memory", kind=list), "unclassified local"),
-        aligner=_aligner(top.take("aligner")), table_notes=top.strings("table_notes", []), dynamic_media=dynamic_media)
+        aligner=_aligner(top.take("aligner")), table_notes=top.strings("table_notes", []), dynamic_media=dynamic_media,
+        dictation_routes=dictation_routes)
     top.done()
     return catalog
 

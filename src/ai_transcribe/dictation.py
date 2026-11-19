@@ -1,0 +1,301 @@
+"""Socket-activated dictation and explicit replay through the transcription engine."""
+from __future__ import annotations
+
+import argparse
+import io
+import ipaddress
+import os
+import re
+import select
+import signal
+import socket
+import sys
+from contextlib import ExitStack, nullcontext
+from http.server import HTTPServer
+from pathlib import Path
+
+from . import _durability, catalog, engine, settings, setups
+from .adapters.cloud import CLOUD
+from .catalog.presets import DICTATION_ROUTES
+from .cloud import HTTPTransport, inference_transport
+from .dictation_http import Handler
+from .dictation_state import DailyExposure, Recovery, _private
+from .domain import ErrorCode, Problem, ProviderFailure
+from .local.launch import WarmWorker
+from .provider import ProviderPolicy
+from .request import EVIDENCE_OPTIONS, RETENTION, refusal
+from .surface import route_selector
+
+_TOKEN = re.compile(rb"[A-Za-z0-9._~+/=-]{32,256}")
+
+
+def resolve(form, ceiling):
+    configured = settings.read()
+    model = form.get("model", "dictation")
+    setup = model if model in setups.names(configured) else "dictation"
+    fields = configured.setups.get(setup, {})
+    retention = form.get("retention", fields.get(RETENTION, setups.BUILT_IN.get(setup, {}).get(RETENTION)))
+    pinned = model if model != setup else fields.get("routing.model")
+    if pinned:
+        backend, name, _ = route_selector(pinned)
+        if backend in CLOUD:
+            row = catalog.read_view().candidate(backend, name)
+            if row is None or row.zdr is not True:
+                raise refusal("model", "Cloud dictation requires a ZDR-qualified route")
+    cost = fields.get("cloud.max_cost_usd", configured.values.get("cloud.max_cost_usd", ceiling))
+    overrides = {
+        **EVIDENCE_OPTIONS,
+        "source.location": "-", "source.info_json": None, "source.observations": None,
+        "source.cookies_from_browser": None, "source.observations_sha256": None,
+        "routing.model": pinned, "routing.also": (), "routing.for": None,
+        "routing.prefer": "cloud", "routing.fallback": False, "routing.zdr": True,
+        "routing.backend": fields.get("routing.backend", "auto") if model == setup else "auto",
+        "routing.profile": fields.get("routing.profile") if model == setup else None,
+        "routing.compute_type": fields.get("routing.compute_type") if model == setup else None,
+        "layers": (), "readings": None, "custody.retain_source": False, "custody.hold_only": False,
+        "cloud.max_cost_usd": min(ceiling, cost), "cloud.mai_diarization": False,
+        RETENTION: "none" if retention == "none" else "receipt",
+    }
+    if "prompt" in form:
+        overrides["hints.prompt"] = form["prompt"]
+    if "language" in form:
+        overrides["hints.languages"] = (form["language"],) if form["language"] else ()
+    if setup != "notes":
+        overrides["regions.mode"] = "off"
+        overrides["regions.requires_regions"] = False
+    request = setups.resolve(setup=setup, call=overrides, settings=configured)
+    order = DICTATION_ROUTES if not pinned and setup in ("dictation", "notes") else ()
+    return request, ProviderPolicy(request, cloud_route_order=order), configured.warm_seconds.get(setup, 0)
+
+
+def _failure(code):
+    if code in (ErrorCode.COST_UNVERIFIABLE, ErrorCode.COST_CEILING_EXCEEDED):
+        return 402
+    if code in (ErrorCode.INVALID_REQUEST, ErrorCode.ROUTE_EXHAUSTED):
+        return 422
+    if code is ErrorCode.STORAGE_FAILURE:
+        return 503
+    return 502
+
+
+class Dictation:
+    def __init__(self, *, request_usd, daily_usd, transport, recovery=None):
+        self.request_usd = request_usd
+        self.exposure = DailyExposure(daily_usd)
+        self.transport = transport
+        self.recovery = recovery or Recovery()
+        self.warm = None
+        self.warm_setup = None
+
+    def close(self):
+        if self.warm is not None:
+            self.warm.close()
+        self.warm = self.warm_setup = None
+
+    def warm_worker(self, request, seconds):
+        setup = (request.setup, request["routing.model"], seconds)
+        if self.warm_setup != setup:
+            self.close()
+        if not seconds or request[RETENTION] == "none" or not request["routing.model"]:
+            self.close()
+            return None
+        if self.warm is None:
+            self.warm, self.warm_setup = WarmWorker(seconds), setup
+        return self.warm
+
+    def execute(self, request, policy, audio, recording, *, surface, worker=None):
+        def guard(estimate):
+            if request[RETENTION] == "none":
+                # A cloud response can report a charge despite a zero quote. A write-free request
+                # cannot reserve or record that possible exposure.
+                raise ProviderFailure(Problem.make(ErrorCode.COST_UNVERIFIABLE,
+                                                   "Cloud dispatch cannot be accounted for with retention none"))
+            settle = self.exposure.reserve(estimate)
+            if recording is not None:
+                try:
+                    recording.mark_exposed()
+                except OSError:
+                    settle(0, unsent=True)
+                    raise
+            return settle
+
+        outcome = engine.execute(request, audio=io.BytesIO(audio), policy=policy, surface=surface,
+                                 http_transport=self.transport, dispatch_guard=guard, worker=worker)
+        return engine.result(surface, outcome)
+
+    def transcribe(self, form, audio, reply, *, secret):
+        try:
+            if any(secret in field for field in form.values()):
+                raise ValueError("Local bearer in request fields")
+            request, policy, warm_seconds = resolve(form, self.request_usd)
+        except (ValueError, ProviderFailure, TypeError):
+            reply(422, {"error": "Invalid dictation options"})
+            return
+        retained = self.recovery.publish(form, audio) if request[RETENTION] == "receipt" else nullcontext()
+        with ExitStack() as stack:
+            try:
+                recording = stack.enter_context(retained)
+            except (OSError, ValueError):
+                reply(503, {"error": "Recovery storage is unavailable"})
+                return
+            try:
+                worker = self.warm_worker(request, warm_seconds)
+                result = self.execute(request, policy, audio, recording, surface="serve", worker=worker)
+                code = result.problems[0].code if result.problems else ErrorCode.ROUTE_EXHAUSTED
+                if result.status == "succeeded":
+                    text = result.text or ""
+                    if secret not in text:
+                        reply(200, {"text": text})
+                        if recording:
+                            recording.delivered()
+                        return
+                    code = ErrorCode.ROUTE_EXHAUSTED
+            except (ValueError, TypeError, ProviderFailure):
+                code = ErrorCode.STORAGE_FAILURE
+            error = {"error": code.value}
+            if recording:
+                error["recovery_id"] = recording.identifier
+            reply(_failure(code), error)
+
+
+class Server(HTTPServer):
+    def __init__(self, listener, token, service):
+        super().__init__(listener.getsockname(), Handler, bind_and_activate=False)
+        self.socket.close()
+        self.socket = listener
+        self.token = token
+        self.service = service
+
+    def transcribe(self, form, audio, reply):
+        self.service.transcribe(form, audio, reply, secret=self.token.decode("ascii"))
+
+    def handle_error(self, request, client_address):
+        # Tracebacks and upstream errors may contain media, request fields or credentials.
+        pass
+
+
+def listen_fd(fd):
+    listener = socket.socket(fileno=fd)
+    try:
+        if (listener.family not in (socket.AF_INET, socket.AF_INET6)
+                or listener.type != socket.SOCK_STREAM
+                or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+                or not ipaddress.ip_address(listener.getsockname()[0]).is_loopback):
+            raise ValueError("Expected a loopback TCP listening socket")
+        os.set_inheritable(fd, False)
+        listener.setblocking(True)
+        return listener
+    except BaseException:
+        listener.close()
+        raise
+
+
+def activated_listener():
+    pid, count = os.environ.pop("LISTEN_PID", ""), os.environ.pop("LISTEN_FDS", "")
+    os.environ.pop("LISTEN_FDNAMES", None)
+    if pid != str(os.getpid()) or count != "1":
+        raise ValueError("Expected one systemd listening descriptor")
+    return listen_fd(3)
+
+
+def serve(listener, token, service, *, idle_seconds, stopping):
+    try:
+        with Server(listener, token, service) as server, inference_transport(service.transport, HTTPTransport):
+            while not stopping() and select.select([server], [], [], idle_seconds)[0]:
+                server.handle_request()
+    finally:
+        service.close()
+
+
+def _token_path():
+    if directory := os.environ.get("CREDENTIALS_DIRECTORY"):
+        return Path(directory) / "dictation-token"
+    root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    return root / "ai-transcribe" / "dictation-token"
+
+
+def _read_token():
+    path = _token_path()
+    directory = _durability.open_directory(path.parent)
+    try:
+        with os.fdopen(_durability.open_regular(directory, path.name), "rb") as stream:
+            _private(stream.fileno())
+            token = stream.read(258).removesuffix(b"\n")
+    finally:
+        os.close(directory)
+    if not _TOKEN.fullmatch(token):
+        raise ValueError("Invalid local bearer")
+    return token
+
+
+def _service(recovery=None):
+    limits = settings.read().service_limits
+    return Dictation(request_usd=limits.get("request_usd", 0.02), daily_usd=limits.get("daily_usd", 0.20),
+                     transport=HTTPTransport(trust_env=False), recovery=recovery)
+
+
+def serve_main(argv):
+    parser = argparse.ArgumentParser(prog="ai-transcribe serve", description="Socket-activated dictation")
+    parser.add_argument("--idle-seconds", type=float, default=30, help="Exit after this many seconds without a request")
+    parser.add_argument("--units", action="store_true", help="Print the directory containing the packaged user units")
+    args = parser.parse_args(argv)
+    if args.units:
+        print(Path(__file__).with_name("systemd"))
+        return 0
+
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+        raise KeyboardInterrupt
+
+    try:
+        if not 0 < args.idle_seconds <= 3600:
+            raise ValueError("Invalid service limits")
+        token = _read_token()
+        service = _service()
+        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            serve(activated_listener(), token, service, idle_seconds=args.idle_seconds, stopping=lambda: stopping)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, ValueError, ProviderFailure):
+        print("ai-transcribe serve: check socket activation, local bearer and service limits", file=sys.stderr)
+        return 1
+    return 0
+
+
+def replay_main(argv):
+    parser = argparse.ArgumentParser(prog="ai-transcribe replay", description="List or replay undelivered dictation")
+    parser.add_argument("id", nargs="?", help="Recovery identifier; omit to list recordings")
+    parser.add_argument("--accept-possible-charge", action="store_true",
+                        help="Replay even if an earlier attempt may already have incurred a charge")
+    args = parser.parse_args(argv)
+    recovery = Recovery()
+    try:
+        if args.id is None:
+            for identifier in recovery.list():
+                print(identifier)
+            return 0
+        service = _service(recovery)
+        with recovery.open(args.id) as recording:
+            form, audio, exposed = recording.read()
+            if exposed and not args.accept_possible_charge:
+                print("ai-transcribe replay: prior cloud exposure is possible; use --accept-possible-charge",
+                      file=sys.stderr)
+                return 1
+            request, policy, _ = resolve(form, service.request_usd)
+            result = service.execute(request, policy, audio, recording, surface="replay")
+            if result.status != "succeeded":
+                print("ai-transcribe replay: transcription failed; recording retained", file=sys.stderr)
+                return 1
+            print(result.text or "", flush=True)
+            recording.delivered()
+    except (OSError, ValueError, TypeError, KeyError, ProviderFailure):
+        print("ai-transcribe replay: recovery could not complete", file=sys.stderr)
+        return 1
+    return 0

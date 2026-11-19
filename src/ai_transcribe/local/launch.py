@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import subprocess
 import tempfile
 import threading
+import time
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
@@ -67,7 +69,7 @@ def following(output_path: Path, observe, *, interval: float = 0.1):
 def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_digest: str,
                   compute_type: str, paths: LocalPaths | None = None, log_path: Path | None = None,
                   model_name: str | None = None, gpu_memory_margin_mb: int | None = None,
-                  admission_observer=None, engine: str = "faster-whisper") -> int:
+                  admission_observer=None, engine: str = "faster-whisper", warm=None) -> int:
     """Run one verified attempt in the owned interpreter and a fresh hub cache."""
     paths = paths or LocalPaths()
     try:
@@ -105,6 +107,11 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                 command.extend(["--engine", engine, "--manifest",
                                 assets.model.get("manifest_path", str(assets.model_path / "model-manifest.json")),
                                 "--approved-hub", str(paths.hub.resolve())])
+            if warm is not None and engine == "faster-whisper" and profile == "cpu":
+                admit_gpu(profile, model_name or model_digest, compute_type,
+                          gpu_memory_margin_mb if gpu_memory_margin_mb is not None else
+                          TABLE["local.gpu_memory_margin_mb"].default, observer=admission_observer)
+                return warm.run(command, assets.runtime, lease, request_path, output_path, scratch)
             try:
                 streams = {}
                 if log_path is not None:
@@ -133,3 +140,73 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                     process.kill()
                     process.wait()
                 return 130
+
+
+class WarmWorker:
+    """Reuse one verified CPU worker while its setup remains active."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.process = self.response = self.cache = self.identity = None
+        self.last_finished = 0.0
+
+    def __call__(self, *args, **kwargs):
+        return launch_worker(*args, **kwargs, warm=self)
+
+    def close(self):
+        if self.process is not None:
+            with suppress(OSError):
+                self.process.stdin.close()
+            try:
+                self.process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+            self.response.close()
+            self.cache.cleanup()
+            self.process = self.response = self.cache = self.identity = None
+
+    def run(self, command, runtime, lease, request, output, scratch):
+        # The fresh preflight ran above. The command suffix contains model/runtime/device identity.
+        for option in ("--request", "--output", "--verification-scratch"):
+            if option in command:
+                index = command.index(option)
+                del command[index:index + 2]
+        hub = command.index("--hub-cache") + 1
+        identity = (*command[:hub], *command[hub + 1:])
+        if self.process is not None and (self.identity != identity or self.process.poll() is not None
+                or time.monotonic() - self.last_finished >= self.seconds):
+            self.close()
+        if self.process is None:
+            self._start(command, hub, runtime, lease, identity)
+        try:
+            self.process.stdin.write(json.dumps([str(request), str(output), str(scratch) if scratch else None]) + "\n")
+            self.process.stdin.flush()
+            if not select.select([self.response], [], [], 120)[0]:
+                raise OSError("Warm worker timed out")
+            code = int(self.response.readline())
+            self.last_finished = time.monotonic()
+            return code
+        except (OSError, ValueError):
+            self.close()
+            return 3
+        except KeyboardInterrupt:
+            self.close()
+            return 130
+
+    def _start(self, command, hub, runtime, lease, identity):
+        with ExitStack() as stack:
+            cache = tempfile.TemporaryDirectory(prefix="ai-transcribe-warm-")
+            stack.callback(cache.cleanup)
+            read, write = os.pipe()
+            response = stack.enter_context(os.fdopen(read, "r", encoding="ascii"))
+            command[hub] = cache.name
+            command.extend(["--warm-seconds", str(self.seconds), "--control-fd", str(write)])
+            try:
+                process = subprocess.Popen(command, env=worker_environment(runtime, Path(cache.name)),
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True, pass_fds=(lease, write), text=True)
+            finally:
+                os.close(write)
+            self.process, self.response, self.cache, self.identity = process, response, cache, identity
+            stack.pop_all()

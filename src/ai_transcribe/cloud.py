@@ -183,8 +183,9 @@ class _InferenceSession:
 class HTTPTransport:
     """Sends requests under the backend's key. A backend's store is asked once; its key, or its refusal, is kept in memory."""
 
-    def __init__(self, *, transport=None):
+    def __init__(self, *, transport=None, trust_env=True):
         self.transport = transport
+        self.trust_env = trust_env
         self._keys = {}
         self._session = ContextVar("inference_session", default=None)
 
@@ -204,7 +205,7 @@ class HTTPTransport:
 
     def client(self, timeout):
         options = {} if self.transport is None else {"transport": self.transport}
-        return httpx.Client(timeout=timeout, follow_redirects=False, **options)
+        return httpx.Client(timeout=timeout, follow_redirects=False, trust_env=self.trust_env, **options)
 
     @contextmanager
     def session(self):
@@ -297,8 +298,11 @@ def inference_transport(injected, factory):
     """Own the default client or a supplied HTTPTransport. Scripted callables are borrowed."""
     transport = injected if injected is not None else factory()
     if isinstance(transport, HTTPTransport):
-        with transport.session():
+        if transport._session.get() is not None:
             yield transport
+        else:
+            with transport.session():
+                yield transport
     else:
         yield transport
 
@@ -341,6 +345,20 @@ def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view, term_
                        "estimate": cost.to_dict(), "committed_usd": committed, "request_estimate_usd": estimate})
     retry_estimate = reservation if remaining else estimate
     return estimate, retry_estimate, price_ref, problem, corroborated_model(route.id, price) is not None
+
+
+def guarded_estimate(route, context, upload_seconds):
+    view = catalog.read_view()
+    row = view.candidate(route.backend, route.model)
+    policy = replace(context.policy, as_of=datetime.now().date().isoformat())
+    if row is None or policy.require_zdr and row.zdr is not True:
+        raise ProviderFailure(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "Cloud route no longer satisfies data policy"))
+    price, cost, check = cloud_price(row, Audio(upload_seconds), policy, view.snapshot, view.digest,
+                                     upload_seconds=upload_seconds)
+    if not check.passed:
+        raise ProviderFailure(Problem.make(ErrorCode(check.reason), "Cloud dispatch price is outside policy"))
+    billable = price.get("tariff", {}).get("request_billable_seconds", upload_seconds)
+    return estimate_usd(billable, cost.usd_per_minute)
 
 
 def transport_plan(route, context):
@@ -459,7 +477,7 @@ class CloudEngine:
         self.transport = transport
         self.sleep = sleep or time.sleep
 
-    def paced_transport(self, route, request, context, request_data, refs, *, public_price):
+    def paced_transport(self, route, request, context, request_data, refs, *, public_price, upload_seconds):
         options = context.policy.cloud_retry
         pace = PACER.route(route.id)
         with pace.lock:
@@ -497,6 +515,19 @@ class CloudEngine:
                     request_data["pacing_wait"] = data
                     refs.append((yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-pacing-wait",
                         PRODUCER, options, Status(state), (scheduled,), data))))
+            settle = None
+            if guard := context.budget.dispatch_guard:
+                try:
+                    estimate = guarded_estimate(route, context, upload_seconds)
+                    estimate = max(estimate, request_data["estimated_cost_usd"])
+                    if context.budget.exceeds(estimate, context.policy.max_cost_usd):
+                        raise ProviderFailure(Problem.make(ErrorCode.COST_CEILING_EXCEEDED,
+                                                          "Cloud dispatch exceeds the request ceiling"))
+                    settle = guard(estimate)
+                    request_data["estimated_cost_usd"] = estimate
+                except OSError as exc:
+                    raise ProviderFailure(Problem.make(ErrorCode.COST_UNVERIFIABLE,
+                                                       "Daily exposure could not be recorded")) from exc
             dispatched = time.monotonic()
             dispatch_data = {"dispatch_job_offset_seconds": max(0.0, dispatched - context.budget.started_monotonic),
                              "dispatched_at_utc": datetime.fromtimestamp(time.time(), timezone.utc).isoformat()}
@@ -513,6 +544,8 @@ class CloudEngine:
                 response = self.transport(request)
             except (TransportUnavailable, httpx.ConnectError, httpx.ConnectTimeout):
                 context.budget.refund(request_data["estimated_cost_usd"])
+                if settle:
+                    settle(0, unsent=True)
                 raise
             except BaseException:
                 mark_dispatched()
@@ -525,7 +558,7 @@ class CloudEngine:
                 context.budget.upload_size_unknown = True
             learned = pace.observe(response.status, _response_headers(response.headers), options,
                                    monotonic=time.monotonic(), wall=time.time(), retained=not withheld(response))
-            return response, learned
+            return response, learned, settle
 
     def native(self, candidate, raw, chunk, request_data, context=None):
         route = f"{candidate.backend}:{candidate.model}" if candidate is not None else self.adapter.backend
@@ -598,15 +631,18 @@ class CloudEngine:
                                       problems=(problem,))
 
             def execute(attempt):
-                nonlocal reading, raw, response_ref, response_body, unavailable, sent, retryable, headers, withheld_cost
+                nonlocal reading, raw, response_ref, response_body, unavailable, sent, retryable, headers, withheld_cost, settle
                 sent = False
                 try:
-                    response, learned = yield from self.paced_transport(
-                        route, request, context, request_data, refs, public_price=public_price)
+                    response, learned, settle = yield from self.paced_transport(
+                        route, request, context, request_data, refs, public_price=public_price,
+                        upload_seconds=upload_seconds if upload_seconds is not None else chunk.input_end - chunk.input_start)
                     sent = True
                     # Decisions read the headers in memory; a withheld response records none of them.
                     headers = _response_headers(response.headers)
                     request_data["response_headers"] = {} if withheld(response) else headers
+                except ProviderFailure as exc:
+                    return refuse(exc.problem)
                 except TransportUnavailable as exc:
                     sent = False
                     if str(exc) in ("pacing-wait-exceeds-cap", "pacing-total-wait-limit"):
@@ -657,6 +693,8 @@ class CloudEngine:
                 # Every decision is taken from the whole response, withheld or not.
                 whole = parsed(response)
                 decided = _response_costs(response, whole, route.backend, wall=time.time())
+                if settle:
+                    settle(decided.reported_cost_usd)
                 if held:
                     # A withheld response leaves what the tool computed, and no copy of what was sent.
                     request_data.update(decided.recorded(withheld_success=200 <= response.status < 300))
@@ -675,6 +713,11 @@ class CloudEngine:
                                  or edge_retryable(response.status, treatment, route.backend)
                                  or treatment == "unverified" and getattr(
                                      self.adapter, "retry_unverified", lambda _: False)(response.status))
+                    if context.budget.dispatch_guard and treatment != "documented-unbilled":
+                        retryable = False
+                        if response.status in TRANSIENT or response.status in (401, 403, 404):
+                            return AttemptOutcome(Status(Processing.FAILED), kept, (
+                                Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Cloud dispatch outcome is uncertain"),))
                     request_data.update(self.adapter.refusal(candidate, response.status, request.provider_options))
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
@@ -731,7 +774,7 @@ class CloudEngine:
                 raw, response_ref, child, sent, retryable = None, None, None, False, False
                 headers, withheld_cost = {}, None
                 attempt_problems = ()
-                cost_index = None
+                cost_index, settle = None, None
                 request_data = {**base_request_data, "route": route.id, "attempt_number": number,
                                 "estimated_cost_usd": request_estimate,
                                 "retry_policy": options, "dispatch_job_offset_seconds": None, "dispatched_at_utc": None}
@@ -753,7 +796,9 @@ class CloudEngine:
                     actual = _reported_cost(raw, route.backend) if raw is not None else withheld_cost
                     cost_index = len(context.budget.reported_costs)
                     context.budget.reported_costs.append(actual)
-                    context.budget.observe(request_estimate, actual)
+                    context.budget.observe(request_data["estimated_cost_usd"], actual)
+                    if settle:
+                        context.budget.dispatch_costs[cost_index] = settle
                 raw = reading = None
                 if child:
                     request_data.update(attempt_id=str(child.id), attempt_state=child.state.value,
@@ -905,9 +950,11 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
         dispatched = requests[-2] if last.get("pacing_refusal") and len(requests) > 1 else last
         eligible_pacing = last.get("pacing_refusal") and last.get("pacing", {}).get("rate_limit_eligible", False)
         eligible_dispatch = (dispatched.get("http_status") == 429 and dispatched.get("billing") == "documented-unbilled"
-                             or edge_retryable(dispatched.get("http_status"), dispatched.get("billing"), data.get("backend")))
+                             or not context.budget.dispatch_guard and
+                             edge_retryable(dispatched.get("http_status"), dispatched.get("billing"), data.get("backend")))
         return (current.status in (Processing.FAILED, Processing.UNAVAILABLE)
-                and (eligible_dispatch or eligible_pacing) and not last.get("retry_scheduled"))
+                and (eligible_dispatch or eligible_pacing) and not last.get("retry_scheduled")
+                and (not context.policy.cloud_route_order or last.get("wait_reason") != "cost-ceiling-exceeded"))
 
     def completed(current):
         return {r["chunk"]["id"] for r in current.rows if r["record"] == "chunk-end" and r["status"] == "complete"}
@@ -956,7 +1003,7 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
         price_refusal = (result.unavailable is not None and result.unavailable.code in
                          (ErrorCode.COST_CEILING_EXCEEDED, ErrorCode.COST_UNVERIFIABLE)
                          and not inference_data(result).get("requests"))
-        if not exhausted(result) and not price_refusal:
+        if not exhausted(result) and (not price_refusal or context.policy.cloud_route_order):
             break
     chunk_routes.update({r["chunk"]["id"]: route.id for r in result.rows if r.get("chunk")})
     chunks = (*completed_chunks, *(replace(c, parent_id=None) for c in result.planned.plan.chunks))

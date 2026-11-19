@@ -1,6 +1,7 @@
 """The settings file: request fields the user sets for every call, and named setups."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
@@ -46,6 +47,8 @@ class Settings:
     values: dict
     setups: dict
     dictionary_recipients: dict = field(default_factory=dict)
+    warm_seconds: dict = field(default_factory=dict)
+    service_limits: dict = field(default_factory=dict)
 
 
 def read(path: Path | None = None) -> Settings:
@@ -70,10 +73,14 @@ def read(path: Path | None = None) -> Settings:
         raise refusal("keys", f"{path}: keys: settings hold nothing about keys; remove the table and run "
                               "`ai-transcribe key set BACKEND`, or `ai-transcribe key use BACKEND STORE` "
                               "for a key a store already holds")
+    limits = document.pop("service", {})
+    if not isinstance(limits, dict) or limits.keys() - {"request_usd", "daily_usd"} or any(
+            type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in limits.values()):
+        raise refusal("service", "Service limits accept nonnegative request_usd and daily_usd")
     named = document.pop("setups", {})
     if not isinstance(named, dict):
         raise refusal("setups", f"{path}: setups: expected a table of named setups")
-    setups, allowed = {}, {}
+    setups, allowed, warm_seconds = {}, {}, {}
     for name, fields in named.items():
         if shown_name(name) != name:
             raise unknown_key("setups.(name withheld)", str(path))
@@ -86,5 +93,13 @@ def read(path: Path | None = None) -> Settings:
                 allowed[name] = recipients(config["recipients"])
             except ValueError as exc:
                 raise refusal("dictionary.recipients", str(exc)) from None
+        if isinstance(fields, dict) and "service" in fields:
+            fields = dict(fields)
+            service = fields.pop("service")
+            seconds = service.get("warm_seconds") if isinstance(service, dict) and set(service) == {"warm_seconds"} else None
+            if type(seconds) is not int or not 0 <= seconds <= 3600:
+                raise refusal("service.warm_seconds", "Setup service.warm_seconds must be an integer from 0 to 3600")
+            warm_seconds[name] = seconds
         setups[name] = flatten(fields, f"{path}: [setups.{name}]")
-    return Settings(flatten(document, str(path)), setups, allowed)
+    return Settings(flatten(document, str(path)), setups, dictionary_recipients=allowed,
+                    warm_seconds=warm_seconds, service_limits=limits)

@@ -286,6 +286,8 @@ def _reconcile_requests(budget, transport, *, cached=None, max_seconds, scaled):
                     actual, source = None, "estimate"
         data.update(provider_reported_cost_usd=actual, cost_source=source,
                     cost_confirmation="confirmed" if actual is not None else "unconfirmed")
+        if settle := budget.dispatch_costs.get(index):
+            settle(actual)
         budget.reported_costs[index] = actual
         enriched = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-request",
             PRODUCER, {}, Status(Processing.SUCCEEDED), tuple(refs), data))

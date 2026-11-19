@@ -1,0 +1,13 @@
+[Unit]
+Description=Local ai-transcribe dictation
+Requires=ai-transcribe.socket
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/ai-transcribe serve
+UMask=0077
+RuntimeDirectory=ai-transcribe-dictation
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=%t/ai-transcribe-dictation
+NoNewPrivileges=yes
+KillMode=control-group

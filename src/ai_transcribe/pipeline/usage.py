@@ -50,7 +50,7 @@ class StageTimer:
 class Call:
     def __init__(self, request, surface, progress, setup):
         self.request = request
-        self.surface = surface if surface in ("run", "bare", "everyday", "provide", "job run") else "run"
+        self.surface = surface if surface in ("run", "bare", "everyday", "provide", "job run", "serve", "replay") else "run"
         self.setup = setup or request.setup
         self.timer = StageTimer(progress)
         self.budget = None
