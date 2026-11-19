@@ -765,3 +765,37 @@ def test_review_omissions_and_repeated_windows_use_observed_evidence():
     flags = _text_reviews((utterance,), units, ReviewPolicy(), repeated_windows=("chunk-1",))
     assert len(flags) == 1
     assert flags[0].utterance_id == utterance.id and flags[0].reason.startswith("repetition-loop:")
+
+
+def test_source_interval_sets_merge_exactly_and_never_emit_empty_gaps():
+    from ai_transcribe.project import _Intervals
+
+    observed = _Intervals(((3, 4), (None, None), (-1, 0), (-2, -1), (-1.8, -1.4),
+                           (1, 2), (2.5, 2.5), (7, 6)))
+    assert observed.spans == [(-2, 0), (1, 2), (3, 4)]
+    assert list(observed.intersections(0, 3)) == [(1, 2)]
+    assert list(observed.intersections(4, 7)) == []
+    assert list(observed.intersections(-1, 3.5)) == [(-1, 0), (1, 2), (3, 3.5)]
+    assert list(observed.gaps(-2, 4)) == [(0, 1), (2, 3)]
+    assert list(observed.gaps(-3, 5)) == [(-3, -2), (0, 1), (2, 3), (4, 5)]
+
+
+def test_review_policy_limits_numeric_thresholds_and_preserves_default_markers():
+    from ai_transcribe.domain import IdKind, OpaqueId, TimingOrigin, Utterance
+    from ai_transcribe.project import ReviewPolicy, _text_reviews
+
+    for probability in (0, 1):
+        policy = ReviewPolicy(no_speech_threshold=probability, repetition_min_repeats=2, repetition_max_words=1)
+        assert policy.no_speech_threshold == probability
+    for changes in (
+        {"no_speech_threshold": -0.5}, {"no_speech_threshold": 1.5}, {"no_speech_threshold": float("nan")},
+        {"low_logprob_threshold": float("inf")}, {"repetition_min_repeats": 2.5}, {"repetition_min_repeats": 1},
+        {"repetition_max_words": 1.5}, {"repetition_max_words": 0}, {"marker_phrases": ("  ",)},
+    ):
+        with pytest.raises(ValueError, match="invalid review thresholds"):
+            ReviewPolicy(**changes)
+    for phrase in ("thank you for watching", "thanks for watching", "please subscribe"):
+        utterance = Utterance(OpaqueId.mint(IdKind.RECORD), phrase, 0, 1, TimingOrigin.ENGINE, (), ())
+        flags = _text_reviews((utterance,), {str(utterance.id): {"window": "example"}}, ReviewPolicy())
+        assert len(flags) == 1
+        assert flags[0].utterance_id == utterance.id and flags[0].reason.startswith("marker-phrase:")
