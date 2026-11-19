@@ -5,8 +5,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from decimal import Decimal
-from fractions import Fraction
+from decimal import Decimal, DecimalException
 from html.parser import HTMLParser
 from time import monotonic
 
@@ -20,6 +19,8 @@ _MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}/[a-zA-Z0-9][a-zA-Z0-9._-]{
 _AMOUNT = r"[0-9]{1,12}(?:\.[0-9]{1,30})?"
 _LIMIT = 4 * 1024 * 1024
 _MAX_ENDPOINTS = 100
+# These model families publish separate tariffs for options the adapter never sends.
+_UNUSED_TARIFFS = {"assemblyai": "Audio Seconds (Prompted)", "elevenlabs": "Keyterms Audio Seconds"}
 
 
 class PriceUnavailable(ValueError):
@@ -91,44 +92,66 @@ def _read(url: str, media_type: str) -> bytes:
         raise PriceUnavailable("public metadata could not be read within the network limits") from None
 
 
-class _PageText(HTMLParser):
+class _StructuredPage(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.parts = []
-        self.hidden = None
+        self.documents = []
+        self.parts = None
 
     def handle_starttag(self, tag, attrs):
-        if self.hidden is None and tag in ("script", "style", "template"):
-            self.hidden = tag
+        if tag == "script" and ("type", "application/ld+json") in attrs:
+            self.parts = []
 
     def handle_endtag(self, tag):
-        if self.hidden == tag:
-            self.hidden = None
+        if tag == "script" and self.parts is not None:
+            self.documents.append(json.loads("".join(self.parts), parse_float=Decimal,
+                                             object_pairs_hook=_unique_object, parse_constant=_invalid_constant))
+            self.parts = None
 
     def handle_data(self, data):
-        if self.hidden is None:
+        if self.parts is not None:
             self.parts.append(data)
 
 
-def _confirm_audio_second(body: bytes, model: str, prices: dict[str, str]):
-    page = _PageText()
+def _confirm_audio_second(body: bytes, page_url: str, prices: dict[str, str]):
+    page = _StructuredPage()
     page.feed(body.decode("utf-8"))
     page.close()
-    parts = [part.strip() for part in page.parts]
-    visible = " ".join(" ".join(parts).split())
-    # The model summary quotes the starting rate. The provider table labels its
-    # common price column Audio /sec. A token chart elsewhere is a different tariff.
-    summary = re.findall(rf"\bModalities\s+Price\s+(?:from\s+)?\$\s*({_AMOUNT})\s*/\s*second\s+Released\b",
-                         visible, re.IGNORECASE)
-    model_heading = rf"(?<![\w./-]){re.escape(model)}(?![\w./-])"
-    if (not re.search(model_heading, visible) or len(summary) != 1
-            or not re.search(r"\bAudio\s*/\s*sec\b", visible, re.IGNORECASE)):
+    models = [item for item in page.documents if isinstance(item, dict)
+              and item.get("@type") == "SoftwareApplication" and item.get("url") == page_url]
+    if len(models) != 1 or models[0].get("@context") != "https://schema.org":
+        raise PriceUnavailable("model page does not corroborate an exact-ID audio-second tariff")
+    offers = models[0].get("offers")
+    if not isinstance(offers, list) or not 1 <= len(offers) <= 2:
+        raise PriceUnavailable("model page does not corroborate an unambiguous audio-second offer")
+    vendor = page_url.removeprefix(f"{ORIGIN}/").split("/", 1)[0]
+    rates = {}
+    for offer in offers:
+        name, amount = _audio_offer(offer)
+        if name in rates or name not in ("Audio Seconds", _UNUSED_TARIFFS.get(vendor)):
+            raise PriceUnavailable("model page does not corroborate an unambiguous audio-second offer")
+        rates[name] = amount
+    if "Audio Seconds" not in rates:
         raise PriceUnavailable("model page does not corroborate an audio-second tariff")
-    shown = Decimal(summary[0])
-    cheapest = min(map(Decimal, prices.values()))
-    # The page rounds for display, while the endpoint API supplies rate precision.
-    if shown <= 0 or abs(Fraction(shown) - Fraction(cheapest)) > Fraction(10) ** shown.as_tuple().exponent / 2:
+    # The page publishes the starting rate. Admission uses the highest endpoint rate.
+    if rates["Audio Seconds"] != min(map(Decimal, prices.values())):
         raise PriceUnavailable("model page and endpoint prices disagree")
+
+
+def _audio_offer(offer):
+    if not isinstance(offer, dict):
+        raise PriceUnavailable("model page does not corroborate an audio-second tariff")
+    spec = offer.get("priceSpecification")
+    if (offer.get("@type") != "Offer" or offer.get("priceCurrency") != "USD"
+            or set(offer) != {"@type", "priceCurrency", "priceSpecification"}
+            or not isinstance(spec, dict) or set(spec) != {"@type", "name", "priceCurrency", "unitText", "price"}
+            or spec["@type"] != "UnitPriceSpecification" or not isinstance(spec["name"], str)
+            or spec["priceCurrency"] != "USD" or spec["unitText"] != "per second"):
+        raise PriceUnavailable("model page does not corroborate an audio-second tariff")
+    amount = spec["price"]
+    if type(amount) not in (Decimal, int) or amount <= 0:
+        raise PriceUnavailable("model page does not corroborate a positive audio-second tariff")
+    return spec["name"], amount
 
 
 def _endpoint_prices(body: bytes, model: str) -> dict[str, str]:
@@ -144,6 +167,8 @@ def _endpoint_prices(body: bytes, model: str) -> dict[str, str]:
     result = {}
     for endpoint in endpoints:
         tag, price = endpoint["tag"], endpoint["pricing"]
+        if endpoint.get("model_id", model) != model:
+            raise NotTranscription("public metadata returned a different endpoint model ID")
         if (not isinstance(tag, str) or not tag or tag in result
                 or set(price) - {"prompt", "completion", "discount"}):
             raise PriceUnavailable("endpoint price includes unknown or conflicting billing fields")
@@ -161,9 +186,9 @@ def quote(model: str) -> PublicPrice:
     observed_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="microseconds")
     try:
         prices = _endpoint_prices(_read(endpoint_url, "application/json"), model)
-        _confirm_audio_second(_read(page_url, "text/html"), model, prices)
+        _confirm_audio_second(_read(page_url, "text/html"), page_url, prices)
         return PublicPrice(observed_at, "second", prices)
     except PriceUnavailable:
         raise
-    except (KeyError, TypeError, ValueError, RecursionError):
+    except (KeyError, TypeError, ValueError, RecursionError, DecimalException):
         raise PriceUnavailable("public price metadata is malformed or incomplete") from None

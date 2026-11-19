@@ -248,6 +248,32 @@ def _candidate(route, context):
     return view.candidate(route.backend, route.model)
 
 
+def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view):
+    view = pinned_view if pinned_view is not None else catalog.read_view()
+    snapshot = view.snapshot
+    candidate = view.candidate(route.backend, route.model)
+    price, cost, check = cloud_price(candidate, Audio(route.cost.duration_seconds), context.policy, snapshot, view.digest)
+    estimate = estimate_usd(chunk.input_end - chunk.input_start, cost.usd_per_minute) if check.passed else None
+    committed = float(context.budget.committed_usd)
+    over_budget = check.passed and (context.budget.exceeds(estimate, context.policy.max_cost_usd)
+        or first_chunk and context.budget.exceeds(cost.estimated_usd, context.policy.max_cost_usd))
+    snapshot_ref = published(context.writer.add_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot"), "catalog")
+    price_data = {**price, "estimate": cost.to_dict(), "committed_usd": committed, "request_estimate_usd": estimate}
+    price_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
+        context.policy.scope(), Status(Processing.SUCCEEDED if check.passed and not over_budget else Processing.UNAVAILABLE),
+        (snapshot_ref,), price_data))
+    refs.extend((snapshot_ref, price_ref))
+    problem = None
+    if not check.passed or over_budget:
+        reason = check.reason if not check.passed else "cost-ceiling-exceeded"
+        message = (unverifiable_price(route.id, price) if reason == "cost-unverifiable"
+                   else "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available")
+        problem = Problem.make(ErrorCode(reason), message,
+            arguments={"route": route.id, "flag": "--max-cost", "max_cost_usd": context.policy.max_cost_usd,
+                       "estimate": cost.to_dict(), "committed_usd": committed, "request_estimate_usd": estimate})
+    return estimate, price_ref, problem
+
+
 def _multipart(model, response_kind, audio, extension, *, languages=(), prompt=None, keywords=()):
     fields = _openai_form_data(model=model, response_kind=response_kind, language=languages, prompt=prompt, keywords=keywords)
     boundary = "ai-transcribe-" + str(Sha256.of(json_bytes(fields) + audio))
@@ -461,30 +487,14 @@ class CloudEngine:
         requests = []
         status, unavailable, problems = Processing.SUCCEEDED, None, []
         started_at = time.time()
+        candidate = _candidate(route, context)
+        pinned_view = context.policy.catalog_view if candidate.explicit_only else None
         for index, (chunk, adaptation) in enumerate(zip(planned.plan.chunks, adaptations)):
             context.progress("chunk", route=route.id, chunk=index + 1, chunks=len(planned.plan.chunks))
-            view = context.policy.catalog_view or catalog.read_view()
-            snapshot = view.snapshot
-            candidate = view.candidate(route.backend, route.model)
-            price, cost, check = cloud_price(candidate, Audio(route.cost.duration_seconds), context.policy,
-                                             snapshot, view.digest)
-            request_estimate = estimate_usd(chunk.input_end - chunk.input_start, cost.usd_per_minute) if check.passed else None
-            snapshot_ref = published(context.writer.add_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot"), "catalog")
-            price_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
-                context.policy.scope(), Status(Processing.SUCCEEDED if check.passed else Processing.UNAVAILABLE),
-                (snapshot_ref,), {**price, "estimate": cost.to_dict(), "committed_usd": float(context.budget.committed_usd),
-                               "request_estimate_usd": request_estimate}))
-            refs.extend((snapshot_ref, price_ref))
-            over_budget = check.passed and (context.budget.exceeds(request_estimate, context.policy.max_cost_usd)
-                or index == 0 and context.budget.exceeds(cost.estimated_usd, context.policy.max_cost_usd))
-            if not check.passed or over_budget:
+            request_estimate, price_ref, problem = _admit_price(
+                route, context, chunk, refs, first_chunk=index == 0, pinned_view=pinned_view)
+            if problem is not None:
                 status = Processing.UNAVAILABLE
-                reason = check.reason if not check.passed else "cost-ceiling-exceeded"
-                message = unverifiable_price(route.id, price) if reason == "cost-unverifiable" else "Cloud estimate exceeds --max-cost; raise --max-cost or make the local route available"
-                problem = Problem.make(ErrorCode(reason), message,
-                    arguments={"route": route.id, "flag": "--max-cost", "max_cost_usd": context.policy.max_cost_usd,
-                               "estimate": cost.to_dict(), "committed_usd": float(context.budget.committed_usd),
-                               "request_estimate_usd": request_estimate})
                 if not any(row.get("status") == "complete" for row in rows):
                     unavailable = problem
                 else:
@@ -625,7 +635,7 @@ class CloudEngine:
             request_data = {"requested_model": route.model,
                             "provider_options": (json_object(request.body, "request").get("provider", {}).get("options", {})
                                                  if route.backend == "openrouter" else {}),
-                            "estimated_cost_usd": request_estimate, "interval": chunk.to_dict(),
+                            "interval": chunk.to_dict(),
                             "payload_sha256": str(Sha256.of(request.body)), "request": request_ref.to_dict(),
                             "request_retention": context.request_retention}
             rows.append({"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
@@ -634,11 +644,22 @@ class CloudEngine:
             base_request_data = dict(request_data)
             waited = 0.0
             for number in range(1, max(options["retry_max_attempts"], options["retry_rate_limit_max_attempts"]) + 1):
+                if number > 1 and pinned_view is None:
+                    request_estimate, price_ref, problem = _admit_price(
+                        route, context, chunk, refs, first_chunk=False, pinned_view=None)
+                    if problem is not None:
+                        status = Processing.UNAVAILABLE
+                        if not any(row.get("status") == "complete" for row in rows):
+                            unavailable = problem
+                        else:
+                            problems.append(problem)
+                        break
                 raw, response_ref, child, sent, retryable = None, None, None, False, False
                 headers, withheld_cost = {}, None
                 attempt_problems = ()
                 cost_index = None
                 request_data = {**base_request_data, "route": route.id, "attempt_number": number,
+                                "estimated_cost_usd": request_estimate,
                                 "retry_policy": options, "dispatch_job_offset_seconds": None, "dispatched_at_utc": None}
                 try:
                     child = context.store.dispatch(context.attempt.job_id, route=route.id,

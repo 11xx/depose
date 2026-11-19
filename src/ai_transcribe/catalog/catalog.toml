@@ -22,7 +22,7 @@
 # `[cloud.advertised]` lists features a model page advertises that no retained request qualifies.
 
 snapshot_date = "2026-11-15"
-dynamic_media = "openrouter-wav"
+dynamic_media = "openrouter-wav-small"
 use_cases = ["technical", "verbatim", "readable", "evidence", "medical"]
 use_case_aliases = { tech = "technical" }
 table_notes = [

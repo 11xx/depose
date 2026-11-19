@@ -53,12 +53,12 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    keys.adopt_environment()
     argv = sys.argv[1:] if argv is None else argv
     command = argv[0] if argv else None
     if command == "model":
         from .catalog.refresh import main as model_main
         return model_main(argv[1:])
-    keys.adopt_environment()
     if command == "key":
         return keys.main(argv[1:])
     if command in ("run", "plan", "setup"):

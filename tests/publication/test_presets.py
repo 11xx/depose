@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+import base64
+from dataclasses import replace
+from datetime import date
+import json
+
+import pytest
+
+from ai_transcribe.catalog import openrouter
 from ai_transcribe.catalog.presets import (
     CATALOG_CANDIDATES,
     PRESETS,
@@ -11,7 +19,10 @@ from ai_transcribe.catalog.presets import (
     builtin_candidate,
     format_presets,
 )
-import pytest
+from ai_transcribe.cloud import HTTPResponse
+from ai_transcribe.domain import Processing
+from ai_transcribe.provider import provide
+from support.cloud import TransportTools
 
 # How the shipped catalog is listed, whatever its rows are.
 pytestmark = pytest.mark.production_catalog
@@ -68,3 +79,38 @@ def test_assemblyai_wav_uploads_fit_below_the_observed_accepted_boundary():
     row = builtin_candidate("assemblyai/universal-3-6-pro")
     assert row is not None and row.media_policy.safe_extension == "wav"
     assert row.media_policy.max_chunk_bytes < 3_744_078
+
+
+@pytest.mark.parametrize("model,curated", [
+    ("assemblyai/universal-3-5-pro", False),
+    ("assemblyai/universal-3-6-pro", True),
+])
+def test_actual_assemblyai_requests_split_wav_below_the_measured_limit(context, monkeypatch, model, curated):
+    assert (builtin_candidate(model) is not None) == curated
+    request, policy, store = context
+    policy = replace(policy, as_of=date.today().isoformat())
+    request = request.with_values({"routing.model": f"openrouter:{model}", "audio.chunk_seconds": 150,
+                                   "regions.mode": "off"})
+    metadata_models = []
+
+    def quote(exact_model):
+        metadata_models.append(exact_model)
+        return openrouter.PublicPrice(f"{policy.as_of}T12:00:00+00:00", "second", {"assemblyai": "0.0000833333"})
+
+    monkeypatch.setattr(openrouter, "quote", quote)
+    uploads = []
+
+    def send(request):
+        payload = json.loads(request.body)
+        assert payload["model"] == model
+        audio = payload["input_audio"]
+        assert audio["format"] == "wav"
+        wav = base64.b64decode(audio["data"], validate=True)
+        assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE"
+        uploads.append(len(wav))
+        return HTTPResponse(200, b'{"text":"Example"}')
+
+    result = provide(request, policy=policy, store=store, runner=TransportTools(duration=150), http_transport=send)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert metadata_models == ([] if curated else [model])
+    assert len(uploads) > 1 and max(uploads) < 3_744_078

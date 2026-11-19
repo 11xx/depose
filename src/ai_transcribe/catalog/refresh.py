@@ -13,6 +13,7 @@ from . import openrouter
 from .. import _durability as disk
 from ..domain import json_bytes
 from ..jobs import default_job_directory
+from ..keys import adopt_environment
 
 _FILE = "openrouter-prices.json"
 
@@ -102,6 +103,7 @@ def _refresh():
 
 
 def main(argv):
+    adopt_environment()
     parser = argparse.ArgumentParser(prog="ai-transcribe model", description="Transcription models and public prices.")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("refresh", help="Verify public OpenRouter duration prices and update local state")

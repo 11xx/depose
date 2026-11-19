@@ -83,18 +83,16 @@ def test_everyday_settings_ceiling_flag_and_reuse(command, tmp_path, capsys):
 
 
 def test_runtime_price_refusal_falls_back_before_remote_dispatch(context, tmp_path, monkeypatch):
-    from ai_transcribe import cloud
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     one_cloud(monkeypatch)
     candidate = catalog.cloud_candidates()[0]
-    calls = []
-    def price(route):
-        calls.append(route)
-        return candidate if len(calls) == 1 else replace(candidate, usd_per_1000min=None)
-    monkeypatch.setattr(cloud, "_candidate", price)
+    def progress(stage, **details):
+        if stage == "chunk":
+            monkeypatch.setattr(catalog, "cloud_candidates", lambda: (replace(candidate, usd_per_1000min=None),))
     result = provide(request.with_values({"routing.prefer": "cloud"}), store=store, policy=policy, runner=FakeTools(duration=60),
-                     worker=fake_worker, http_transport=lambda payload: pytest.fail("unverifiable cost dispatched"))
+                     worker=fake_worker, progress=progress,
+                     http_transport=lambda payload: pytest.fail("unverifiable cost dispatched"))
     assert result.status.processing is Processing.SUCCEEDED
     assert result.data["fallbacks"][-1]["reason"]["code"] == "cost-unverifiable"
     assert result.data["fallbacks"][-1]["to_route"].startswith("local:")

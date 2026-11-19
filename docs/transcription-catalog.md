@@ -46,13 +46,14 @@ An exact `namespace/model` or `openrouter:namespace/model` can be used as the
 primary `--model` or an additional `--also` pass. For IDs outside the curated
 catalog, ai-transcribe reads the exact model's OpenRouter endpoint listing and
 model page. It requires matching audio-transcription metadata and a model page
-that corroborates the per-audio-second unit. It estimates using the highest
+whose exact-ID JSON-LD offer corroborates the starting price in USD per audio
+second. It estimates using the highest
 published endpoint rate, rounded upward, and records the quote and sources
 with its plan and evidence. The same estimate governs dispatch and retries,
 within the cost ceiling shared by all passes.
 
-These IDs are explicit-only. They request plain text with conservative
-mono WAV uploads and chunk timing. An explicit request for hints, structured
+These IDs are explicit-only. They request plain text with mono WAV uploads
+capped at 3.5 MiB per chunk and use chunk timing. An explicit request for hints, structured
 features or ZDR needs a curated route with that support. Offline and
 cloud-disabled requests make no public metadata lookup. Token tariffs,
 discounts without a verifiable standard duration rate, and pages without a
@@ -75,12 +76,16 @@ credentials. An atomic file under `$XDG_STATE_HOME/ai-transcribe` (default
 A failed lookup keeps the prior observation. If fetches overlap, the newer
 observation wins per model and the other verified prices are preserved.
 
-Refresh covers corroborated standard duration prices. Direct-provider rates
+Refresh covers corroborated standard duration prices. Separately labeled
+AssemblyAI prompted and ElevenLabs keyterm audio rates apply to options the
+OpenRouter adapter does not send. Direct-provider rates
 and rows with manually sourced promotions retain their sources and dates.
 Public token prices cannot renew a duration estimate derived from billing.
 Comparisons use standard rates. Planned and dispatched costs use the
-documented promotional rate through its last day when applicable. Provider
-billing remains a separate observation.
+documented promotional rate through its last day when applicable. Before each
+curated upload attempt, the cost guard reads the current local catalog and
+overlay, checks the job's cost ceiling, and records the price and catalog
+digest used for that decision. Provider billing remains a separate observation.
 
 Stale public duration prices can be re-observed with `model refresh`. For
 manually dated rates, consult the original pricing or billing source. The

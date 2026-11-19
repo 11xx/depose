@@ -217,6 +217,8 @@ def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
     with a promotion states both rates and whether the promotional one was applied; its sources and
     observation date are those of the rate charged.
     """
+    if row is None:
+        return _price(None, "Route missing from the current catalog", False, query, policy, snapshot, snapshot_digest)
     charged = row.rate_on(policy.scope()["as_of"])
 
     def per_minute(usd_per_1000min):
