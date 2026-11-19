@@ -157,8 +157,10 @@ class OpenRouterAdapter:
         timed, basis, _ = timing_units(response, chunk, shape)
         if basis is TimingOrigin.CHUNK_ONLY:
             return False
-        if any(other.id != chunk.id and other.input_start < chunk.input_end and chunk.input_start < other.input_end
-               for other in plan.chunks):
+        # A continuation omits the prior route's completed windows from its plan.
+        if "continuation_from_route" in plan.options or any(
+                other.id != chunk.id and other.input_start < chunk.input_end and chunk.input_start < other.input_end
+                for other in plan.chunks):
             return True
         if [s["text"] for s in timed] != [s["text"] for s in reading.segments]:
             return True
