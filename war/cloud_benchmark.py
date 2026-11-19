@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 import uuid
 from contextlib import contextmanager
 from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 
@@ -332,7 +334,8 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
         (plan.record,), {"route": route.to_dict(), "run_id": spend.run_id}))
     stages = [stage_identity(asset) for asset in assets]
     measured = MeasuredInference(sampler_factory, settings.get("sample_interval_seconds", .5))
-    with JobStore(directory / "jobs") as store:
+    with (JobStore(directory / "jobs") as store,
+          TemporaryDirectory(prefix=".responses-", dir=directory) as response_work):
         receipt = store.submit({"route": route.id, "recording": clip["id"], "run_id": spend.run_id})
         requests = []
         result = None
@@ -343,7 +346,8 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
             transport, requests, finish = spend.arm_transport(clip, variant, plan, store, parent,
                 job_started_monotonic=budget.started_monotonic)
             context = EngineContext(policy, directory, plan, reference,
-                route_ref, route_ref, runner, budget=budget, languages=(LANGUAGES[clip["language"]],))
+                route_ref, route_ref, runner, budget=budget, languages=(LANGUAGES[clip["language"]],),
+                response_work=Path(response_work))
             pipeline = Runner(EvidenceSink(writer, store=store, attempt=parent))
             try:
                 engine = (OpenAIEngine if route.backend == "openai" else OpenRouterEngine)(transport)

@@ -392,6 +392,7 @@ def test_benchmark_uses_generation_identity_to_project_qualified_scribe_words(tm
     assert observed['reported_provider'] == qualification.reported_provider
     assert observed['timing_observation']['status'] == 'accepted'
     assert report['words'] and all(word['timing'] == 'word' for word in report['words'])
+    assert not list((tmp_path / "results").rglob(".responses-*"))
 
 
 @pytest.mark.parametrize("overrun", [False, True])

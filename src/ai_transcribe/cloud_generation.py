@@ -326,7 +326,9 @@ def cost_report(budget):
 def enrich_result(result, context):
     from dataclasses import replace
     from . import catalog
-    from .cloud import route_suppliers
+    from .cloud import RESPONSE_MAX_BYTES, route_suppliers
+    from .domain import Sha256
+    from .stage_tools import json_object
     data = result.observation.data if result.observation else {}
     requests, refs, native = [], [result.evidence], {}
     chunks = {c.id: c for c in result.planned.plan.chunks}
@@ -340,14 +342,24 @@ def enrich_result(result, context):
         if (identifier in complete and request.get("status") == "succeeded"
                 and request.get("identity_source") == "generation-lookup"
                 and result.chunk_routes.get(identifier, request["route"]) == request["route"]):
-            raw = result.responses[request["attempt_id"]]
+            source = result.response_sources.get(request["attempt_id"])
+            if source is None:
+                raise OSError("Generation response is unavailable in job scratch")
+            if source.reference.to_dict() != request["response"]:
+                raise ValueError("Generation response reference differs from the attempt")
+            with source.path.open("rb") as stream:
+                body = stream.read(RESPONSE_MAX_BYTES + 1)
+            if (len(body) > RESPONSE_MAX_BYTES or len(body) != request["response_bytes"]
+                    or Sha256.of(body) != source.sha256):
+                raise ValueError("Generation response bytes differ from the attempt")
             view = context.policy.catalog_view or catalog.read_view()
             backend, model = request["route"].split(":", 1)
             candidate = view.candidate(backend, model)
-            reading = cloud_adapter(backend).read(request["route"], raw, candidate=candidate,
+            reading = cloud_adapter(backend).read(request["route"], json_object(body, "response"), candidate=candidate,
                 interval=chunks[identifier], request_data=request, context=context)
             request.update(reading.evidence)
             native[identifier] = reading.segment_rows(chunks[identifier])
+            del body, reading
         requests.append(request)
     rows = []
     for row in result.rows:
@@ -372,7 +384,7 @@ def enrich_result(result, context):
     observation = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-inference",
         PRODUCER, {}, Status(result.status), tuple(dict.fromkeys(refs)), enriched)
     ref = yield from record_to(observation)
-    return replace(result, evidence=ref, rows=tuple(rows), observation=observation, responses={})
+    return replace(result, evidence=ref, rows=tuple(rows), observation=observation, response_sources={})
 
 
 class GenerationLookup(GenerationLookupStage):

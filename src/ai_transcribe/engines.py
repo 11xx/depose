@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .domain import EvidenceRecord, Problem, Processing, Reference
+from .domain import EvidenceRecord, Problem, Processing, Reference, Sha256
 from .prepare import PreparedAudio
 from .provider import ProviderPolicy, RouteObservation
 from .segment import PlannedAudio
@@ -89,6 +89,14 @@ class EngineContext:
     language_ref: Reference | None = None
     request_retention: str = "digest"
     progress: Callable[..., None] = quiet
+    response_work: Path | None = None
+
+
+@dataclass(frozen=True)
+class ResponseSource:
+    path: Path
+    reference: Reference
+    sha256: Sha256
 
 
 @dataclass(frozen=True)
@@ -101,7 +109,7 @@ class EngineResult:
     problems: tuple[Problem, ...] = ()
     chunk_routes: dict[str, str] = field(default_factory=dict)
     observation: EvidenceRecord | None = None
-    responses: dict[str, dict] = field(default_factory=dict)
+    response_sources: dict[str, ResponseSource] = field(default_factory=dict)
 
 
 class Engine(Protocol):

@@ -27,6 +27,12 @@ Media and native tracks use paths for streaming access. Producers supply the
 metadata, clock, route, request and inference observations that later stages
 need.
 
+Successful cloud attempts eligible for generation lookup keep a private
+scratch copy of their retained response bytes. Reconciliation can verify the
+copy against the attempt and interpret one body at a time with the qualified
+supplier identity. A withheld response never enters scratch. The job removes
+its scratch on exit, and the original retained response remains in the bundle.
+
 A stage can yield a publication or dispatch checkpoint before it continues.
 The runner passes the checkpoint to the evidence sink and resumes the stage
 with its acknowledgement or failure. Subsequent passes can use the acknowledged

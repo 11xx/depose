@@ -13,7 +13,7 @@ import httpx
 
 from .pipeline.effects import Dispatch, LatestDispatch, publish_bytes, record_to
 from ._archive import read_bytes
-from .adapters.cloud import CLOUD, cloud_adapter
+from .adapters.cloud import CLOUD, cloud_adapter, generation_route
 from .adapters.contract import AudioPayload, HTTPRequest as HTTPRequest
 from .adapters.openai import OPENAI, multipart as _multipart, native as _native  # noqa: F401
 from .adapters.openrouter import BACKEND as GENERATION_BACKEND, OPENROUTER
@@ -25,7 +25,7 @@ from . import keys
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
                      PlanInterval, Problem, Processing, Producer, ProviderFailure,
                      Sha256, Status, json_bytes)
-from .engines import EngineResult
+from .engines import EngineResult, ResponseSource
 from .jobs import AttemptOutcome
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
 from .provider import Audio, cloud_price, estimate_usd, unverifiable_price
@@ -474,7 +474,7 @@ class CloudEngine:
         rows = [{"record": "audio", "sample_rate": planned.plan.sample_rate}]
         refs = [context.route_ref, context.price_ref, planned.record]
         requests = []
-        responses = {}
+        response_sources = {}
         status, unavailable, problems = Processing.SUCCEEDED, None, []
         started_at = time.time()
         candidate = _candidate(route, context)
@@ -515,7 +515,7 @@ class CloudEngine:
                                       problems=(problem,))
 
             def execute(attempt):
-                nonlocal reading, raw, response_ref, unavailable, sent, retryable, headers, withheld_cost
+                nonlocal reading, raw, response_ref, response_body, unavailable, sent, retryable, headers, withheld_cost
                 sent = False
                 try:
                     response, learned = yield from self.paced_transport(route, request, context, request_data, refs)
@@ -616,6 +616,8 @@ class CloudEngine:
                         ErrorCode.INVALID_REQUEST, "Cloud response is invalid", arguments={"route": route.id})
                     return AttemptOutcome(Status(Processing.FAILED), (response_ref,), (problem,))
                 rows.extend(reading.segment_rows(chunk))
+                if generation_route(route.id) and headers.get("x-generation-id"):
+                    response_body = body
                 return AttemptOutcome(Status(Processing.SUCCEEDED), (response_ref,))
 
             request_data = {"requested_model": route.model,
@@ -639,7 +641,7 @@ class CloudEngine:
                         else:
                             problems.append(problem)
                         break
-                reading = None
+                reading = response_body = None
                 raw, response_ref, child, sent, retryable = None, None, None, False, False
                 headers, withheld_cost = {}, None
                 attempt_problems = ()
@@ -666,6 +668,7 @@ class CloudEngine:
                     cost_index = len(context.budget.reported_costs)
                     context.budget.reported_costs.append(actual)
                     context.budget.observe(request_estimate, actual)
+                raw = reading = None
                 if child:
                     request_data.update(attempt_id=str(child.id), attempt_state=child.state.value,
                                         request_sha256=str(child.request_sha256),
@@ -676,9 +679,17 @@ class CloudEngine:
                         attempt_state=latest.state.value if latest else None,
                         request_sha256=str(latest.request_sha256) if latest else None,
                         authority=latest.grant.authority if latest and latest.grant else None)
-                if (raw is not None and status is Processing.SUCCEEDED
-                        and request_data["response_headers"].get("x-generation-id")):
-                    responses[request_data["attempt_id"]] = raw
+                if response_body is not None and child and status is Processing.SUCCEEDED:
+                    path = (context.response_work or context.work) / f"response-{child.id}.json"
+                    try:
+                        with path.open("xb") as stream:
+                            stream.write(response_body)
+                    except OSError:
+                        # A missing source is a reconciliation error if the lookup qualifies it.
+                        pass
+                    else:
+                        response_sources[str(child.id)] = ResponseSource(path, response_ref, Sha256.of(response_body))
+                response_body = None
                 request_data["status"] = status.value
                 request_data["problems"] = [p.to_dict() for p in attempt_problems]
                 chosen_wait, wait_reason = 0.0, ("success" if status is Processing.SUCCEEDED else
@@ -777,7 +788,7 @@ class CloudEngine:
             {}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data)
         evidence = yield from record_to(observation)
         return EngineResult(planned, evidence, tuple(rows), status, unavailable, tuple(problems),
-                            observation=observation, responses=responses)
+                            observation=observation, response_sources=response_sources)
 
 
 class OpenAIEngine(CloudEngine):
@@ -891,6 +902,6 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
                 "pacing_allowance_seconds": context.budget.pacing_chunks * context.policy.cloud_retry["pacing_wait_seconds_per_chunk"],
                       "problems": [p.to_dict() for p in problems]})
     evidence = yield from record_to(observation)
-    responses = {key: raw for _, item in history for key, raw in item.responses.items()}
+    response_sources = {key: source for _, item in history for key, source in item.response_sources.items()}
     return EngineResult(PlannedAudio(plan, plan_ref), evidence, rows, state, problems=problems,
-                        chunk_routes=chunk_routes, observation=observation, responses=responses)
+                        chunk_routes=chunk_routes, observation=observation, response_sources=response_sources)
