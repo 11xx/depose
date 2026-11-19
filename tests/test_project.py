@@ -650,6 +650,23 @@ def test_torn_final_record_does_not_claim_completion(tmp_path):
     assert len(read_worker_output(path)) == 1
 
 
+def test_worker_output_refuses_corruption_before_claiming_completion(tmp_path):
+    path = tmp_path / "worker.jsonl"
+    complete = b'{"schema":"ai-transcribe-worker-output/1","record":"chunk-end","status":"complete"}'
+    for content in (
+        b'{"record":\n',
+        b'{"record":\r' + complete,
+        b'{"schema":"different-worker-output/1","record":"chunk-end"}',
+    ):
+        path.write_bytes(content)
+        with pytest.raises(ProviderFailure) as refused:
+            read_worker_output(path)
+        assert refused.value.problem.field == "worker_output"
+    path.write_bytes(complete)
+    row, = read_worker_output(path)
+    assert row["status"] == "complete"
+
+
 def test_region_labels_do_not_include_a_region_at_the_exclusive_end():
     from dataclasses import replace
 

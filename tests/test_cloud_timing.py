@@ -222,6 +222,51 @@ def test_contradictions_retain_valid_segments_or_chunk_text(change, reason):
         assert native[0]['segment_timing_origin'] == 'cloud-segment'
 
 
+@pytest.mark.parametrize("change,reason,basis", [
+    ({"segments": ["Hello lake."]}, "invalid-segments-text", TimingOrigin.CHUNK_ONLY),
+    ({"words": []}, "missing-or-invalid-words", TimingOrigin.CLOUD_SEGMENT),
+    ({"words": [{"word": " ", "start": 0, "end": 1}]}, "invalid-words-text", TimingOrigin.CLOUD_SEGMENT),
+    ({"words": [{"word": "Hello", "start": 0, "end": "1"}]}, "out-of-range-words", TimingOrigin.CLOUD_SEGMENT),
+    ({"words": [{"word": "Hello", "start": 0, "end": 1},
+                {"word": "lake.", "start": .5, "end": .9}]}, "nonmonotonic-words", TimingOrigin.CLOUD_SEGMENT),
+    ({"words": [{"word": "Hello", "start": .1, "end": .4},
+                {"word": "lake.", "start": .05, "end": .9}]}, "nonmonotonic-words", TimingOrigin.CLOUD_SEGMENT),
+    ({"provider": "Another provider"}, "reported-provider-conflict", TimingOrigin.CHUNK_ONLY),
+])
+def test_invalid_supplier_timing_keeps_text_without_claiming_untrusted_words(change, reason, basis):
+    plan, _ = fixture()
+    raw = response("word-timing")
+    native, timing = normalize(qualified(), {**raw, **change}, plan.chunks[0], identity=raw)
+    assert (timing.status, timing.reason, timing.basis) == ("degraded", reason, basis)
+    row, = native
+    assert row["text"] == raw["text"] and row["words"] == []
+
+
+def test_blank_segments_cannot_supply_required_timing():
+    plan, _ = fixture()
+    raw = response("word-timing")
+    native, timing = normalize(qualified(), {**raw, "segments": [{"text": " "}]}, plan.chunks[0], identity=raw)
+    assert timing.status == "degraded" and timing.reason == "missing-or-invalid-segments"
+    assert timing.basis is TimingOrigin.CHUNK_ONLY and native == []
+
+
+def test_word_qualification_accepts_point_words_with_or_without_segment_evidence():
+    plan, _ = fixture()
+    raw = response("word-timing")
+    raw["words"][0]["end"] = raw["words"][0]["start"]
+    candidate = qualified(("word",))
+    native, timing = normalize(candidate, raw, plan.chunks[0], identity=raw)
+    assert timing.status == "accepted"
+    assert native[0]["segment_timing_origin"] == TimingOrigin.CLOUD_SEGMENT.value
+    assert native[0]["words"] == raw["words"]
+
+    for segments in (None, []):
+        native, timing = normalize(candidate, {**raw, "segments": segments}, plan.chunks[0], identity=raw)
+        assert timing.status == "accepted"
+        assert native[0]["segment_timing_origin"] == TimingOrigin.CLOUD_WORD_DERIVED.value
+        assert native[0]["words"] == raw["words"]
+
+
 def test_qualified_word_midpoints_use_source_clock_and_overlap_ownership():
     plan, speech_map = fixture(clock=SampleClock(-2, .02))
     a, b = plan.chunks

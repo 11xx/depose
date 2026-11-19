@@ -451,19 +451,20 @@ def test_transport_refuses_uploads_that_require_subminimum_children(context, mon
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.landing_cases("422-openrouter")
+@pytest.mark.landing_cases("401-openrouter", "403-openrouter", "422-openrouter")
 @pytest.mark.parametrize("backend", ["openai", "openrouter"])
-@pytest.mark.parametrize("status", [400, 401, 404, 413, 422, 500, 503])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 500, 503])
 def test_http_error_bodies_are_retained_verbatim(context, status, backend):
     request, policy, store = context
     request = cloud_request(request) if backend == "openai" else request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2"})
     body = b'  <error>Example upstream failure\x00\xff</error>\n'
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=1),
                      http_transport=lambda r: HTTPResponse(status, body))
-    assert result.status.processing is (Processing.UNAVAILABLE if status in (401, 404, 500, 503) else Processing.FAILED)
+    assert result.status.processing is (Processing.UNAVAILABLE if status in (401, 403, 404, 500, 503) else Processing.FAILED)
     directory = Path(request["output.bundle_dir"])
     native = next(r for r in records(directory) if r.kind == "cloud-request")
-    if status == 401:  # an authentication failure's body is never retained
+    if status in (401, 403):
+        assert any(p.code is ErrorCode.CREDENTIAL_UNAVAILABLE for p in result.problems)
         assert native.data["response"] is None and native.data["response_withheld"] == "credential"
         assert native.data["response_bytes"] == len(body)
     else:

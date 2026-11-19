@@ -42,8 +42,8 @@ def test_corrupt_source_refuses_before_job_or_inference(context, tmp_path, monke
     assert error.value.problem.code is ErrorCode.BUNDLE_INVALID
 
 
-def test_contribution_verifier_checks_consumed_digest_after_valid_closure_hashes(context, tmp_path, monkeypatch):
-    from ai_transcribe.domain import Sha256
+def test_contribution_verifier_checks_source_binding_after_valid_closure_hashes(context, tmp_path, monkeypatch):
+    from ai_transcribe.domain import IdKind, OpaqueId, Sha256, json_bytes
     request, policy, store = context
     install(policy, tmp_path)
     request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
@@ -54,14 +54,27 @@ def test_contribution_verifier_checks_consumed_digest_after_valid_closure_hashes
     destination = Path(result.data["bundle_dir"])
     contribution = next(r for r in records(destination) if r.kind == "contribution")
     member = destination / f"records/{contribution.id}.json"
-    data = json.loads(read_bytes(member))
-    data["data"]["consumed"][0]["sha256"] = "0" * 64
-    member.write_text(json.dumps(data))
-    manifest = json.loads(read_bytes(destination / "manifest.json"))
+    original = read_bytes(member)
+    manifest_path = destination / "manifest.json"
+    manifest = json.loads(read_bytes(manifest_path))
     artifact = next(a for a in manifest["records"] if a["path"] == f"records/{contribution.id}.json")
-    artifact.update(sha256=str(Sha256.of(read_bytes(member))), bytes=member.stat().st_size)
-    (destination / "manifest.json").write_text(json.dumps(manifest))
-    assert any("Consumed evidence differs" in p.message for p in verify_bundle(destination))
+    assert verify_bundle(destination) == ()
+    for field, value, message in (
+        ("manifest_sha256", "0" * 64, "Source manifest digest differs"),
+        ("bundle_id", str(OpaqueId.mint(IdKind.BUNDLE)), "Source manifest identities differ"),
+        ("job_id", str(OpaqueId.mint(IdKind.JOB)), "Source manifest identities differ"),
+        ("consumed", "0" * 64, "Consumed evidence differs"),
+    ):
+        document = json.loads(original)
+        if field == "consumed":
+            document["data"]["consumed"][0]["sha256"] = value
+        else:
+            document["data"]["source"][field] = value
+        body = json_bytes(document)
+        member.write_bytes(body)
+        artifact.update(sha256=str(Sha256.of(body)), bytes=len(body))
+        manifest_path.write_bytes(json_bytes(manifest))
+        assert any(message in problem.message for problem in verify_bundle(destination)), field
 
 
 @pytest.mark.landing_cases("left-False", "both-False", "both-True")

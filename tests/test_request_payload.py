@@ -1,5 +1,6 @@
 import base64
 import pytest
+from ai_transcribe import ogg_serial
 from ai_transcribe.cloud import _multipart
 from ai_transcribe.domain import IdKind, OpaqueId, Sha256, ProviderFailure, json_bytes
 from ai_transcribe.request_payload import assemble, recipe, validate, reconstruct_request
@@ -56,6 +57,41 @@ def test_recipe_only_retains_serial_for_a_complete_ogg_header(length, serial):
     saved = recipe(body, "application/json", plan=plan_path(), chunk_id="chunk-1")
     assert saved["regeneration"].get("ogg_serial") == serial
     assert assemble(saved, audio) == body
+
+
+def test_regenerated_ogg_recovers_exact_request_bytes():
+    # Two pages with the same packet boundaries and different stream serials.
+    # The final page has no segments and ends at the fixed header boundary.
+    recorded = bytes.fromhex(
+        "4f676753000200000000000000007856341200000000e3080a7f0203026162636465"
+        "4f676753000400000000000000007856341201000000d700c64d00"
+    )
+    regenerated = bytes.fromhex(
+        "4f67675300020000000000000000f0debc9a00000000ebe8c3100203026162636465"
+        "4f67675300040000000000000000f0debc9a010000004d1c32c500"
+    )
+    body = json_bytes({"input_audio": {"data": base64.b64encode(recorded).decode(), "format": "ogg"}})
+    saved = recipe(body, "application/json", plan=plan_path(), chunk_id="chunk-1")
+    restored = ogg_serial.restore(regenerated, saved["regeneration"]["ogg_serial"])
+    assert restored == recorded
+    assert assemble(saved, restored) == body
+
+
+def test_regenerated_ogg_refuses_invalid_pages():
+    header = b"OggS\0" + bytes(21)
+    wrong_format = b"RIFF\0" + bytes(22)
+    body = json_bytes({"input_audio": {"data": base64.b64encode(wrong_format).decode(), "format": "ogg"}})
+    saved = recipe(body, "application/json", plan=plan_path(), chunk_id="chunk-1")
+    assert "ogg_serial" not in saved["regeneration"]
+
+    for audio, reason in (
+        (wrong_format, "Invalid regenerated Ogg page"),
+        (header, "Invalid regenerated Ogg page"),
+        (header + b"\x01", "Truncated regenerated Ogg page"),
+        (header + b"\x01\x02x", "Truncated regenerated Ogg page"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            ogg_serial.restore(audio, 7)
 
 
 def test_literal_historical_request_reconstruction_is_byte_preserving(tmp_path):

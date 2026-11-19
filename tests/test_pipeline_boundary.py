@@ -163,8 +163,10 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
                              digest, None, None, None, "native", "native", None,
                              "unqualified", {}, CostEstimate(0, 0, 0, None), ())
     acquisition = {"source": "synthetic registration"}
-    assets = SimpleNamespace(model={"manifest": {}, "acquisition": acquisition},
-                             runtime={"record": {"identity_digest": digest}})
+    model_verification = {"verified": True, "manifest_digest": digest}
+    runtime_verification = {"verified": True, "identity_digest": digest}
+    assets = SimpleNamespace(model={"manifest": {}, "acquisition": acquisition, "verification": model_verification},
+                             runtime={"record": {"identity_digest": digest}, "verification": runtime_verification})
     monkeypatch.setattr("ai_transcribe.surface.preflight", lambda *args, **kwargs: assets)
     windows = {"chunk-1": {"language": "pt"}}
     progress = []
@@ -188,6 +190,7 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
         assert options["compute_type"] == "float32"
         options["log_path"].write_text("synthetic worker diagnostic")
         rows = [{"record": "loaded", "device": "cpu", "compute_type": "float32",
+                 "versions": {"faster-whisper": "1.0"},
                  "model_manifest_digest": digest}]
         for index, chunk in enumerate(document["chunks"][:window_count]):
             rows.append({"record": "chunk-start", "chunk": {"id": chunk["id"]}})
@@ -218,8 +221,22 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
     assert rows[-1]["status"] == terminal
     evidence = execution.observations.records[ref.path]
     assert evidence.status.processing is expected and evidence.status.result_kind is ResultKind.PARTIAL
-    assert evidence.data["model_acquisition"] == acquisition
-    assert evidence.data["loaded_model_manifest_digest"] == digest
-    assert evidence.data["device"] == "cpu" and evidence.data["compute_type"] == "float32"
+    assert evidence.options == {"requested_device": "cpu", "requested_compute_type": "float32"}
+    data = evidence.data
+    assert {field: data[field] for field in (
+        "engine", "engine_version", "model", "model_repo", "model_revision", "model_storage_kind",
+        "model_acquisition", "model_verification", "runtime_verification", "model_manifest_digest",
+        "loaded_model_manifest_digest", "device", "compute_type", "route_kind",
+        "estimated_cost_usd", "actual_cost_usd",
+    )} == {
+        "engine": "faster-whisper", "engine_version": "1.0", "model": "example", "model_repo": None,
+        "model_revision": None, "model_storage_kind": "owned", "model_acquisition": acquisition,
+        "model_verification": model_verification, "runtime_verification": runtime_verification,
+        "model_manifest_digest": digest, "loaded_model_manifest_digest": digest, "device": "cpu",
+        "compute_type": "float32", "route_kind": "local", "estimated_cost_usd": 0, "actual_cost_usd": 0,
+    }
+    assert data["decoding"] == json.loads((work / "request.json").read_bytes())["decoding"]
+    assert data["started_at"] <= data["finished_at"]
+    assert all(data[field] is None for field in ("gpu_admission", "load_error", "problem", "language", "fallback_reason"))
     retained = {execution.observations.artifacts[ref.path].role for ref in evidence.references}
     assert {"worker-request", "worker-output", "worker-log", "model-acquisition"} <= retained
