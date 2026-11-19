@@ -799,3 +799,97 @@ def test_review_policy_limits_numeric_thresholds_and_preserves_default_markers()
         flags = _text_reviews((utterance,), {str(utterance.id): {"window": "example"}}, ReviewPolicy())
         assert len(flags) == 1
         assert flags[0].utterance_id == utterance.id and flags[0].reason.startswith("marker-phrase:")
+
+
+def test_projection_refuses_unqualified_worker_clocks_and_chunk_lifecycles():
+    from ai_transcribe.domain import ErrorCode
+    from ai_transcribe.project import project
+
+    plan, speech_map = fixture([Classification.SPEECH])
+    [chunk] = plan.chunks
+    audio = {"record": "audio", "sample_rate": 100}
+    begin, item, finish = start(chunk), segment(chunk), end(chunk)
+    job = OpaqueId.mint(IdKind.JOB)
+
+    def read(rows, *, selected=plan, mapped=speech_map):
+        return project(tuple(rows), selected, mapped, job_id=job, references=())
+
+    valid = (audio, {"record": "loaded"}, begin, item, finish)
+    assert read(valid).completed_windows == (chunk.id,)
+
+    def reject(rows, field, message, **options):
+        with pytest.raises((ProviderFailure, ValueError, TypeError, KeyError)) as raised:
+            read(rows, **options)
+        error = raised.value
+        assert type(error) is ProviderFailure
+        assert error.problem.code is ErrorCode.INVALID_REQUEST
+        assert error.problem.field == field and error.problem.message == message
+
+    for value in (True, 100., 0, -1):
+        reject(({**audio, "sample_rate": value}, begin, finish),
+               "worker_output", "Worker sampling rate must be positive")
+    for rows in ((begin, finish), (audio, begin, begin, finish),
+                 (audio, {**begin, "bounds": {**begin["bounds"], "core_end": 1}}, finish),
+                 (audio, {**begin, "sample_start": 1}, finish), (audio, {**begin, "sample_end": 199}, finish)):
+        reject(rows, "worker_output", "Worker bounds must agree with recorded plan and sample clock")
+    reject((audio, {**begin, "chunk": {"id": "unplanned"}}), "worker_output", "Worker chunk is absent from the plan")
+    for rows in ((audio, item), (audio, finish), (audio, begin, finish, item), (audio, begin, finish, finish)):
+        reject(rows, "worker_output", "Worker records require an active chunk")
+
+    reject(valid, "projection", "Plan and map lineage or duration disagree",
+           selected=replace(plan, segmentation_id=OpaqueId.mint(IdKind.SEGMENTATION)))
+    reject((), "projection", "Plan and map lineage or duration disagree", selected=replace(plan, samples=201))
+    reject((), "projection", "Executable cores must belong to selected map regions",
+           selected=replace(plan, chunks=(replace(chunk, region_id=OpaqueId.mint(IdKind.RECORD)),)))
+    region = speech_map.regions[0]
+    reject((), "projection", "Executable cores must belong to selected map regions",
+           mapped=replace(speech_map, regions=(replace(region, selection=Selection.NOT_SELECTED),)))
+    reject((), "projection", "Selected chunk cores must partition their map region",
+           selected=replace(plan, chunks=(replace(chunk, core_start=1),)))
+    reject((), "projection", "Selected region is missing executable cores", selected=replace(plan, chunks=()))
+
+
+def test_projected_words_preserve_owned_fragments_metadata_and_exact_supplier_bounds():
+    from ai_transcribe.project import project
+
+    plan, speech_map = fixture([Classification.SPEECH, Classification.NON_SPEECH], clock=SampleClock(-2, .02))
+    first, second = plan.chunks
+    audio = {"record": "audio", "sample_rate": 100}
+    timed = {"word": "owned", "start": 1, "end": 1.5, "text_fragment": " allocated", "probability": .8}
+    borrowed = {"word": "overlap", "start": 1.8, "end": 2.2, "text_fragment": " discarded", "probability": .95}
+    missing = {"word": "ending", "start": None, "end": None, "text_fragment": " retained"}
+    provenance = {"fragment_indices": [2, 3], "provider_span_input_seconds": [1, 2.2],
+                  "text_timing_basis": "example-native", "speaker_scope": "chunk-local",
+                  "speaker_id": "speaker-a", "verbatim_fragments": True}
+    row = segment(first, " allocated discarded retained", words=[timed, borrowed, missing],
+                  speaker="c0:speaker-a", **provenance)
+    row["segment_index"] = 4
+    point = {"word": "point", "start": 1, "end": 1, "confidence": .75}
+    later = segment(second, "point", words=[point], word_timing_origin="native-cloud-word")
+    later["native"]["_source_index"] = 9
+    unowned = segment(first, "discarded", words=[borrowed])
+    reference = Reference("records/source.json")
+    result = project((audio, start(first), row, unowned, end(first), start(second), later, end(second)),
+                     plan, speech_map, job_id=OpaqueId.mint(IdKind.JOB), references=(reference,))
+    owned, boundary = result.utterances
+    assert (owned.text, owned.start, owned.end, owned.timing_origin, owned.speaker) == (
+        " allocated retained", 0, 1, TimingOrigin.ENGINE, "c0:speaker-a",
+    )
+    assert [(w.text, w.start, w.end, w.timing_origin) for w in owned.words] == [
+        ("owned", 0, 1, TimingOrigin.ENGINE), ("ending", None, None, TimingOrigin.UNTIMED),
+    ]
+    assert (boundary.text, boundary.start, boundary.end, boundary.timing_origin) == ("point", 2, 2, TimingOrigin.CLOUD_WORD_DERIVED)
+    assert owned.region_ids == (speech_map.regions[0].id,) and boundary.region_ids == (speech_map.regions[1].id,)
+    assert owned.references == boundary.references == (reference,)
+    assert result.word_confidence == ((str(owned.id), 0, first.id, "probability", .8),
+                                      (str(boundary.id), 0, second.id, "confidence", .75))
+    assert result.header.options["source_units"] == {
+        str(owned.id): {"window": first.id, "segment_index": 4, **provenance},
+        str(boundary.id): {"window": second.id, "segment_index": 9},
+    }
+    assert result.header.options["speaker_scope"] == "chunk-local"
+    assert result.header.options["verbatim_fragments"] is True
+    assert result.completed_windows == (first.id, second.id) and result.empty_windows == ()
+    assert {(f.reason.partition(":")[0], f.utterance_id) for f in result.flags} >= {
+        ("alignment-unmatched-unit", owned.id), ("text-in-non-vocal-region", boundary.id),
+    }

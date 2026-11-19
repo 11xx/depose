@@ -168,3 +168,29 @@ def test_middle_chunk_uses_only_text_retained_after_previous_boundary():
 def test_text_ownership_only_strips_leading_zeros_from_ascii_numbers():
     assert tokens("0007 00abc 00١", "en") == [("7", 0, 4), ("00abc", 5, 10), ("00١", 11, 14)]
     assert tokens("zero", None) == [("zero", 0, 4)]
+
+
+def test_overlap_keeps_independent_repetition_and_trims_only_qualified_context():
+    from ai_transcribe.chunk_overlap import own_chunk_text
+
+    cases = (
+        ("a a gamma 1 a a gamma 1 a a gamma 1 delta a a gamma 1 echo 1 a",
+         "delta a a gamma 1 echo 1 a a a gamma 1 a a gamma 1 a a gamma 1", "delta a a gamma 1 echo 1 a"),
+        ("north beta 1 north beta 1 beta", "north beta 1 beta next", None),
+        ("hill hill hill delta north a hill hill", "delta north a hill hill hill", "delta north a hill hill"),
+        ("echo echo a echo echo 1 echo", "a echo echo 1 echo finish echo echo echo", None),
+        ("戊戊甲的戊", "戊甲的戊止", "戊甲的戊"),
+        ("起戊的乙乙戊", "戊的乙乙戊的乙乙戊", None),
+        ("prior echo delta 1", "echo delta 1 echo delta", "echo delta 1"),
+        ("alpha a the is it a beta intervening alpha a the is it a beta", "alpha a the is it a beta ending",
+         "alpha a the is it a beta"),
+        ("a the of 1 前 a the of 1 甲乙丙", "a the of 1 甲乙丙丁", None),
+    )
+    for left, right, removed in cases:
+        cuts, (decision,) = own_chunk_text(chunks(), {"a": left, "b": right})
+        if removed is None:
+            assert cuts == {} and decision["reason"] == "repetitive-context"
+        else:
+            cut = cuts.get("b", 0)
+            assert decision["reason"] == "bounded-local-alignment"
+            assert right[:cut].rstrip() == removed
