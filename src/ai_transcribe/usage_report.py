@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from math import isfinite
 
+from . import keys
 from .pipeline.usage import read_ledger
 from .result import EXIT_CODES, STAGES
 
@@ -180,6 +181,7 @@ def _human(document):
 
 
 def main(argv):
+    keys.adopt_environment()
     parser = argparse.ArgumentParser(prog="ai-transcribe usage", description="Report persisted transcription usage.")
     parser.add_argument("--by", choices=DIMENSIONS, default="route", help="Group by route (default), observed model, setup or caller tag")
     parser.add_argument("--since", type=_bound, help="Inclusive ISO date or timestamp (UTC if no offset)")

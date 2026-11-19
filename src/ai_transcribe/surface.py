@@ -483,7 +483,7 @@ def execute_private(request, work, *, authority=None, policy=None, runner=subpro
 
 
 def _pipeline(request, policy, job_id, recovery, runner, worker, observations, work, http_transport,
-              region_adapter, custodian_runner, progress, measurement):
+              region_adapter, custodian_runner, progress, measurement=None):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
