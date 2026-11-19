@@ -1392,7 +1392,8 @@ def test_pipeline_fallback_keeps_typed_cause_and_only_eligible_profiles(media, m
         request = resolve(call={"source.location": str(source), "routing.prefer": prefer, "routing.fallback": fallback,
                                 "routing.preset": "cheap", "regions.mode": "off", "hints.languages": ("en",)})
         paths = LocalPaths(data=directory / "data", cache=directory / "cache", config=directory / "config")
-        policy = ProviderPolicy(request, as_of="2026-10-05", paths=paths, credentials={"openai": True})
+        policy = ProviderPolicy(request, as_of="2026-10-05", paths=paths,
+                                credentials={"openai": label != "only-failed-local"})
         sink = MemorySink()
         sink.start(request.stored())
         execution = Runner(sink)
@@ -1417,6 +1418,8 @@ def test_pipeline_fallback_keeps_typed_cause_and_only_eligible_profiles(media, m
                 raise LocalError("engine-not-installed", "Synthetic runtime lock failure", "Restore the lock")
             if label == "no-cloud-escalation":
                 return cuda, unavailable
+            if label == "only-failed-local":
+                return (cuda,)
             return cuda, cpu, other, unavailable
 
         monkeypatch.setattr(provider, "_local_routes", local_routes)
@@ -1457,6 +1460,11 @@ def test_pipeline_fallback_keeps_typed_cause_and_only_eligible_profiles(media, m
     assert len(local) == 1 and local[0][0] == local_id and local[0][1] is not None
     assert local[0][1].code is ErrorCode.CREDENTIAL_UNAVAILABLE
     assert local[0][2:] == (("cuda", "cpu"), "cheap")
+
+    problem = Problem.make(ErrorCode.ENGINE_NOT_INSTALLED, "Synthetic runtime unavailable")
+    result, local, dispatches, _, fallbacks = run("only-failed-local", "local", True, problem)
+    assert result.problems == (problem,) and fallbacks == () and not dispatches
+    assert [identifier for identifier, *_ in local] == [local_id]
 
     result, local, dispatches, _, fallbacks = run("observation-refused", "local", False, None)
     assert result.status.processing is Processing.FAILED and local == dispatches == []
@@ -1678,6 +1686,8 @@ def test_detector_selection_binds_sample_partition_and_each_qualifying_supplier(
 
 
 def test_production_pipeline_reuses_only_matching_region_maps_and_abstains_without_cores(media, monkeypatch):
+    from dataclasses import replace
+
     from ai_transcribe import provider, surface
     from ai_transcribe.domain import CoverageState, EvidenceRecord, Status
     from ai_transcribe.pipeline.effects import record_to
@@ -1695,12 +1705,17 @@ def test_production_pipeline_reuses_only_matching_region_maps_and_abstains_witho
     for label, selected, follow, expected in (
         ("different-policy", [vocal(2), low(7), vocal(10)], True, Processing.SUCCEEDED),
         ("all-omitted", [low(10)], False, Processing.SUCCEEDED),
+        ("all-omitted-composed", [low(10)], False, Processing.SUCCEEDED),
         ("detector-refused", None, False, Processing.SUCCEEDED),
     ):
         folder = temporary / label
         folder.mkdir()
-        call = {"source.location": str(source), "routing.model": local_id,
-                "hints.languages": ("en",), "regions.mode": "gate", "regions.padding_seconds": 0,
+        composed = label == "all-omitted-composed"
+        selected_local = local if not composed else replace(
+            local, id="local:cohere-transcribe:cpu:cohere-transcribe", engine="cohere-transcribe", model="cohere-transcribe")
+        monkeypatch.setattr(provider, "_local_routes", lambda *_: (selected_local,))
+        call = {"source.location": str(source), "routing.model": selected_local.id,
+                "hints.languages": () if composed else ("en",), "regions.mode": "gate", "regions.padding_seconds": 0,
                 "regions.min_skip_seconds": 2, "features.speakers": "prefer"}
         if follow:
             call.update({"routing.also": ("openai:gpt-transcribe",), "regions.cloud.mode": "observe"})
@@ -1730,7 +1745,7 @@ def test_production_pipeline_reuses_only_matching_region_maps_and_abstains_witho
 
         def infer(route, policy, worker, work, planned, prepared, route_ref, price_ref, reason, **options):
             assert route.id == local_id
-            if label == "all-omitted":
+            if label.startswith("all-omitted"):
                 pytest.fail("No selected source core should start inference")
             native.append([(chunk.core_start, chunk.core_end) for chunk in planned.plan.chunks])
             ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", Producer("test", "1"),
@@ -1742,6 +1757,8 @@ def test_production_pipeline_reuses_only_matching_region_maps_and_abstains_witho
             return HTTPResponse(200, b'{"text":"Full observed window."}')
 
         monkeypatch.setattr(surface, "_infer_stage", infer)
+        monkeypatch.setattr(surface, "identify_language_stage",
+                            lambda *_a, **_k: pytest.fail("No selected source core should start language detection"))
         result = runner.run(surface._pipeline(request, policy, sink.job_id, folder / "recovery",
             TransportTools(duration=10), lambda *_: pytest.fail("Unexpected worker launch"), runner.observations,
             folder, transport, SimpleNamespace(observe=observe), None, lambda *_, **__: None))
@@ -1757,14 +1774,14 @@ def test_production_pipeline_reuses_only_matching_region_maps_and_abstains_witho
         [layers] = [record for record in output_records if record.kind == "evidence-layers"]
         speakers = layers.data["layers"]["speakers"]
         if not follow:
-            assert speakers["reason"] == ("text-unavailable" if label == "all-omitted" else "route-unsupported")
+            assert speakers["reason"] == ("text-unavailable" if label.startswith("all-omitted") else "route-unsupported")
         if follow:
             assert native == [[(0, 2), (7, 10)]] and cloud_calls == ["openai"]
             assert projections[0].header.segmentation_id != projections[1].header.segmentation_id
             assert [row.text for row in projections[1].rows if getattr(row, "kind", None) == "utterance"] == [
                 "Full observed window."]
             assert all(getattr(row, "state", None) is not CoverageState.NOT_SELECTED for row in projections[1].rows)
-        elif label == "all-omitted":
+        elif label.startswith("all-omitted"):
             assert native == cloud_calls == []
             [abstention] = [record for record in output_records if record.kind == "transcription-abstention"]
             assert abstention.data == {"reason": "no selected cores"}
@@ -2069,3 +2086,173 @@ def test_partial_cloud_continuation_preserves_completed_work_without_crossing_to
     assert not any(record.kind == "cloud-continuation-plan" for record in values)
     [passes] = [record for record in values if record.kind == "transcription-passes"]
     assert [entry["status"]["result_kind"] for entry in passes.data["passes"]] == ["partial"]
+
+
+def test_pipeline_aligns_only_qualified_text_and_preserves_language_pass_authority(media, monkeypatch):
+    from dataclasses import replace
+
+    from ai_transcribe import catalog, provider, surface
+    from ai_transcribe.adapters.openrouter import OPENROUTER
+    from ai_transcribe.domain import EvidenceRecord, Status
+    from ai_transcribe.engines import EngineResult
+    from ai_transcribe.passes import record_pass
+    from ai_transcribe.pipeline.effects import record_to
+    from ai_transcribe.pipeline.retention import MemorySink
+    from support.cloud_timing import qualified
+
+    source, work = media
+    local_id = "local:faster-whisper:cpu:large-v3"
+    local = RouteObservation(local_id, "local", "faster-whisper", "large-v3", "cpu",
+        str(Sha256.of(b"synthetic model")), None, None, None, "native", "native", ("en",),
+        "unqualified", {}, CostEstimate(1, 0, 0), ())
+    monkeypatch.setattr(provider, "_local_routes", lambda *_: (local,))
+    monkeypatch.setattr(provider, "_aligner_available", lambda _: True)
+
+    for label, cloud, hinted, shape, state, expected in (
+        ("local-identify", False, False, "text", Processing.SUCCEEDED, ("identify", "align")),
+        ("local-hint", False, True, "text", Processing.SUCCEEDED, ("align",)),
+        ("local-empty", False, True, "blank", Processing.SUCCEEDED, ()),
+        ("local-timed", False, True, "words", Processing.SUCCEEDED, ()),
+        ("local-failure", False, True, "text", Processing.FAILED, ()),
+        ("cloud-identify", True, False, "text", Processing.SUCCEEDED, ("identify", "align")),
+        ("cloud-failure", True, True, "text", Processing.FAILED, ()),
+        ("cloud-enriched-empty", True, True, "enriched-empty", Processing.SUCCEEDED, ()),
+    ):
+        directory = work / label
+        directory.mkdir()
+        candidate = qualified(("word",)) if shape == "enriched-empty" else None
+        route_id = "openai:gpt-transcribe" if cloud else local_id
+        if candidate:
+            route_id = f"openrouter:{candidate.model}"
+        request = resolve(call={"source.location": str(source), "routing.model": route_id,
+            "regions.mode": "off", "features.timestamps": "word", "hints.languages": ("en",) if hinted else (),
+            "audio.chunk_seconds": 2})
+        policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openai": True, "openrouter": True},
+            catalog_view=catalog.CatalogView((candidate,)) if candidate else None,
+            paths=LocalPaths(data=directory / "data", cache=directory / "cache", config=directory / "config"))
+        sink = MemorySink()
+        sink.start(request.stored())
+        execution = Runner(sink)
+        activities, identifies = [], []
+        raw = {"text": "Qualified text.", "segments": [{"text": " "}],
+               "words": [{"word": "Qualified", "start": .1, "end": .2},
+                         {"word": "text.", "start": .2, "end": .3}]}
+
+        def stage(planned, route_ref, price_ref):
+            chunk = planned.plan.chunks[0]
+            sample_rate = planned.plan.sample_rate
+            reference = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference",
+                Producer("fixture", "1"), {}, Status(state), (planned.record, route_ref, price_ref),
+                {"route_kind": "cloud" if cloud else "local"}))
+            native = {"text": "" if shape == "blank" else "Recorded text.", "start": .1, "end": .3}
+            if shape == "words":
+                native["words"] = [{"word": "Recorded", "start": .1, "end": .2},
+                                   {"word": "text.", "start": .2, "end": .3}]
+            rows = [{"record": "audio", "sample_rate": sample_rate},
+                    {"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
+                     "sample_start": 0, "sample_end": round(chunk.input_end * sample_rate)},
+                    {"record": "segment", "chunk": {"id": chunk.id}, "native": native},
+                    {"record": "chunk-end", "chunk": {"id": chunk.id}, "status": "complete"}]
+            if state is Processing.FAILED and cloud:
+                second = planned.plan.chunks[1]
+                rows.extend((
+                    {"record": "chunk-start", "chunk": {"id": second.id}, "bounds": second.worker_chunk(),
+                     "sample_start": round(second.input_start * sample_rate),
+                     "sample_end": round(second.input_end * sample_rate)},
+                    {"record": "chunk-end", "chunk": {"id": second.id}, "status": "partial"},
+                ))
+            if candidate:
+                initial = OPENROUTER.read(route_id, raw, candidate=candidate, interval=chunk, request_data={})
+                assert initial.segment_rows(chunk) == []
+                rows.pop(2)
+            return reference, tuple(rows)
+
+        def infer(route, policy, worker, work, planned, prepared, route_ref, price_ref, reason, **options):
+            assert not cloud and route.id == local_id
+            reference, rows = yield from stage(planned, route_ref, price_ref)
+            return None, reference, rows, state
+
+        class Script:
+            def infer(self, route, context, reason):
+                assert cloud and route.id == route_id
+                reference, rows = yield from stage(context.planned, context.route_ref, context.price_ref)
+                return EngineResult(context.planned, reference, rows, state)
+
+        def identify(observations, planned, segmentation, prepared, **options):
+            activities.append("identify")
+            entry, reference = yield from record_pass(observations, "identify-language", "local:language-probe",
+                planned, segmentation, status=Status(Processing.SUCCEEDED), consumed=(prepared.record,))
+            windows = {planned.plan.chunks[0].id: {"language": "en", "probability": .9, "source": reference.to_dict()}}
+            identifies.append(reference)
+            return windows, entry, reference, ()
+
+        def align(observations, planned, segmentation, prepared, rows, *, profile=None, language=(), window_languages=None,
+                  text_ref, **options):
+            activities.append("align")
+            assert profile == (None if cloud else "cpu")
+            assert language == (("en",) if hinted else ())
+            assert bool(window_languages) is not hinted
+            entry, reference = yield from record_pass(observations, "align", "local:alignment",
+                planned, segmentation, status=Status(Processing.SUCCEEDED), consumed=(prepared.record, text_ref))
+            return rows, entry, reference, ()
+
+        def enrich(result, context):
+            if candidate:
+                chunk = result.planned.plan.chunks[0]
+                qualification = candidate.structured_timing
+                reading = OPENROUTER.read(route_id, raw, candidate=candidate, interval=chunk,
+                    request_data={"identity_source": "generation-lookup", "reported_model": qualification.reported_model,
+                                  "reported_provider": qualification.reported_provider})
+                assert reading.evidence["timing"]["status"] == "accepted"
+                [row] = reading.segment_rows(chunk)
+                evidence = replace(execution.observations.records[result.evidence.path],
+                    id=OpaqueId.mint(IdKind.RECORD), kind="cloud-generation-inference", references=(result.evidence,))
+                reference = yield from record_to(evidence)
+                result = replace(result, rows=(*result.rows[:-1], row, result.rows[-1]), evidence=reference,
+                                 observation=evidence)
+            return result
+
+        monkeypatch.setattr(surface, "enrich_result", enrich)
+        monkeypatch.setattr(surface, "_infer_stage", infer)
+        monkeypatch.setattr(surface, "cloud_engine", lambda *_: Script())
+        monkeypatch.setattr(surface, "identify_language_stage", identify)
+        monkeypatch.setattr(surface, "align_stage", align)
+        try:
+            outcome = execution.run(surface._pipeline(request, policy, sink.job_id, directory / "recovery",
+                TransportTools(duration=4 if cloud and state is Processing.FAILED else 1),
+                lambda *_: pytest.fail("Unexpected worker launch"), execution.observations,
+                directory, lambda _: pytest.fail("Unexpected provider dispatch"), None, None, lambda *_, **__: None))
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Qualified pipeline passes did not preserve alignment authority: {error}")
+        assert outcome.status.processing is state, (label, outcome.problems)
+        assert tuple(activities) == expected, label
+        if shape == "enriched-empty":
+            assert outcome.status.result_kind is ResultKind.NONEMPTY
+        records = tuple(execution.observations.records.values())
+        [passes] = [record for record in records if record.kind == "transcription-passes"]
+        [reading] = [item for item in passes.data["passes"] if item["kind"] == "transcribe"]
+        if state is Processing.FAILED:
+            assert reading["status"]["result_kind"] == "partial"
+        if "identify" in expected:
+            [identified] = identifies
+            for selection in (record for record in records if record.kind == "layer-selection"):
+                for row in selection.data["units"]:
+                    if row["language_basis"] == "identified":
+                        assert row["language"] == identified.to_dict()
+            last = [record for record in records if record.kind == "layer-selection"][-1]
+            assert last.data["units"] and last.data["units"][0]["language"] == identified.to_dict()
+
+
+def test_generation_failure_record_distinguishes_optional_refusal_from_cancellation():
+    from ai_transcribe import surface
+    from ai_transcribe.pipeline.retention import MemorySink
+
+    sink = MemorySink()
+    sink.start(resolve(call={"source.location": "synthetic.wav"}).stored())
+    execution = Runner(sink)
+    for error, state, cancelled in ((ValueError("unusable response"), Processing.UNAVAILABLE, False),
+                                    (KeyboardInterrupt(), Processing.CANCELLED, True)):
+        execution.run(surface._generation_error(error))
+        record = list(execution.observations.records.values())[-1]
+        assert record.kind == "cloud-generation-error" and record.status.processing is state
+        assert record.data == {"failure_type": type(error).__name__, "user_cancel": cancelled}
