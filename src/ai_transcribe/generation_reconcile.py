@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import _durability as disk
 from . import _archive as archive
-from .cloud import HTTPTransport
+from .cloud import HTTPTransport, inference_transport
 from .cloud_generation import PRODUCER, _cost, cost_report, reconcile
 from .domain import (EvidenceManifest, EvidenceRecord, IdKind, OpaqueId, Processing, ProviderEnvelope,
                      Reference, ResultKind, Sha256, Status)
@@ -76,8 +76,8 @@ def reconcile_bundle(source, *, bundle_dir=None, transport=None):
                    str(OpaqueId.mint(IdKind.BUNDLE))).resolve()
     if destination == directory or destination.is_relative_to(directory):
         raise invalid("bundle_dir", "Reconciliation storage must be outside the source bundle")
-    transport = transport if transport is not None else HTTPTransport()
-    with EvidenceWriter(destination, job_id=manifest.job_id, producer=PRODUCER, status=manifest.status) as writer:
+    with (EvidenceWriter(destination, job_id=manifest.job_id, producer=PRODUCER, status=manifest.status) as writer,
+          inference_transport(transport, HTTPTransport) as transport):
         _copy_source(directory, manifest, writer)
         if _manifest_bytes(directory) != body:
             raise invalid("source", "Source manifest changed during reconciliation import")

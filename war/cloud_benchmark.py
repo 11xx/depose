@@ -13,7 +13,7 @@ from decimal import Decimal
 import httpx
 
 from ai_transcribe import catalog
-from ai_transcribe.cloud import _response_headers, HTTPTransport, OpenAIEngine, OpenRouterEngine, TransportUnavailable, _reported_cost
+from ai_transcribe.cloud import _response_headers, HTTPTransport, OpenAIEngine, OpenRouterEngine, TransportUnavailable, _reported_cost, inference_transport
 from ai_transcribe.cloud_timing import normalize, observation
 from ai_transcribe.cloud_generation import enrich_result, reconcile
 from ai_transcribe.evidence import read_bytes
@@ -369,7 +369,8 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
             finally:
                 finish()
 
-        with sampler_factory(settings.get("sample_interval_seconds", .5)) as sampler:
+        with (sampler_factory(settings.get("sample_interval_seconds", .5)) as sampler,
+              inference_transport(spend.transport, HTTPTransport)):
             started = time.perf_counter()
             store.dispatch(receipt.job_id, route=route.id, request={"route": route.id}, executor=execute)
             partial = partial_windows(result.rows) or result.status is not Processing.SUCCEEDED

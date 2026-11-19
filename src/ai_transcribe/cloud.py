@@ -5,6 +5,8 @@ import base64
 import json
 import math
 import time
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
@@ -178,35 +180,70 @@ class KeyRefused(TransportUnavailable):
         self.problem = problem
 
 
+@dataclass
+class _InferenceSession:
+    stack: ExitStack
+    keys: dict = field(default_factory=dict)
+    client: httpx.Client | None = None
+
+
 class HTTPTransport:
     """Sends requests under the backend's key. A backend's store is asked once; its key, or its refusal, is kept in memory."""
 
     def __init__(self, *, transport=None):
         self.transport = transport
         self._keys = {}
+        self._session = ContextVar("inference_session", default=None)
 
     def key(self, backend):
-        if backend not in self._keys:
+        session = self._session.get()
+        cache = session.keys if session is not None else self._keys
+        if backend not in cache:
             try:
-                self._keys[backend] = keys.resolve(backend).value
+                cache[backend] = keys.resolve(backend).value
             except keys.KeyUnavailable as exc:
-                self._keys[backend] = KeyRefused(exc.problem)
+                cache[backend] = KeyRefused(exc.problem)
             except (ValueError, OSError):
-                self._keys[backend] = TransportUnavailable()
-        if isinstance(self._keys[backend], TransportUnavailable):
-            raise self._keys[backend]
-        return self._keys[backend]
+                cache[backend] = TransportUnavailable()
+        if isinstance(cache[backend], TransportUnavailable):
+            raise cache[backend]
+        return cache[backend]
 
     def client(self, timeout):
         options = {} if self.transport is None else {"transport": self.transport}
         return httpx.Client(timeout=timeout, follow_redirects=False, **options)
 
+    @contextmanager
+    def session(self):
+        """Own one lazily opened client for this run."""
+        with ExitStack() as stack:
+            token = self._session.set(_InferenceSession(stack))
+            try:
+                yield self
+            finally:
+                self._session.reset(token)
+
+    @contextmanager
+    def connection(self, timeout):
+        session = self._session.get()
+        if session is None:
+            with self.client(timeout) as client:
+                yield client
+            return
+        if session.client is None:
+            session.client = session.stack.enter_context(self.client(timeout))
+        try:
+            yield session.client
+        finally:
+            session.client.cookies.clear()
+
     def __call__(self, request: HTTPRequest) -> HTTPResponse:
         secret = self.key(request.backend)
         headers = {"Content-Type": request.content_type, "Accept-Encoding": "identity",
                    "Authorization": f"Bearer {secret}"}
-        with self.client(httpx.Timeout(120, connect=30)) as client:
-            with client.stream("POST", request.url, headers=headers, content=request.body) as response:
+        timeout = httpx.Timeout(120, connect=30)
+        with self.connection(timeout) as client:
+            with client.stream("POST", request.url, headers=headers, content=request.body, timeout=timeout) as response:
                 body = bytearray()
                 try:
                     for block in response.iter_raw():
@@ -231,9 +268,9 @@ class HTTPTransport:
         secret = self.key("openrouter")
         headers = {"Accept-Encoding": "identity", "Authorization": f"Bearer {secret}"}
         deadline = time.monotonic() + timeout
-        with self.client(httpx.Timeout(timeout)) as client:
+        with self.connection(httpx.Timeout(timeout)) as client:
             with client.stream("GET", "https://openrouter.ai/api/v1/generation",
-                               params={"id": generation_id}, headers=headers) as response:
+                               params={"id": generation_id}, headers=headers, timeout=timeout) as response:
                 body = bytearray()
                 for block in response.iter_raw():
                     remaining = MAX_BYTES - len(body)
@@ -241,6 +278,17 @@ class HTTPTransport:
                     if len(block) > remaining or time.monotonic() >= deadline:
                         return self.received(secret, response, body, block[remaining:], truncated=True)
                 return self.received(secret, response, body)
+
+
+@contextmanager
+def inference_transport(injected, factory):
+    """Own the default client or a supplied HTTPTransport. Scripted callables are borrowed."""
+    transport = injected if injected is not None else factory()
+    if isinstance(transport, HTTPTransport):
+        with transport.session():
+            yield transport
+    else:
+        yield transport
 
 
 def _candidate(route, context):

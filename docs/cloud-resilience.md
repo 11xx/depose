@@ -9,6 +9,13 @@ separate: the HTTP transport uses a 120-second timeout and a 30-second connect
 timeout. HTTP timeouts bound individual network operations, not an overall chunk or job
 deadline. Retry and pacing sleeps use separate allowances.
 
+An inference run opens its HTTP client at first dispatch and closes it when
+the run exits. It shares the client across chunks, retries, continuation
+routes and generation lookups. Each operation uses its own timeout and
+backend credential. Response cookies are discarded. A standalone
+reconciliation owns a separate client, and local-only work opens none.
+Public catalog metadata uses an anonymous client.
+
 ```toml
 [cloud]
 retry_max_attempts = 3

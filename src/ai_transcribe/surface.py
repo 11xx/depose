@@ -16,7 +16,7 @@ from .domain import (ContextCurrency, ErrorCode, EvidenceRecord, Fallback,
     ReferenceIntegrity, ResultKind, Selection, Sha256, Status, json_bytes, EngineLimits)
 from .evidence import EvidenceWriter, _verified_bundle
 from . import keys
-from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, continue_rate_limited
+from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, continue_rate_limited, inference_transport
 from .cloud_generation import reconcile, enrich_result, cost_report
 from .engines import CloudBudget, EngineContext, LocalEngine, reporting
 from .jobs import AttemptOutcome, JobStore
@@ -397,9 +397,10 @@ def _execute(request, bundle_dir, policy, store, attempt, runner, worker, author
              custodian_runner, progress):
     try:
         with EvidenceWriter(Path(bundle_dir), job_id=attempt.job_id, producer=PRODUCER) as writer:
-            with tempfile.TemporaryDirectory(prefix=".provider-", dir=writer.directory.parent) as work:
+            with (tempfile.TemporaryDirectory(prefix=".provider-", dir=writer.directory.parent) as work,
+                  inference_transport(http_transport, HTTPTransport) as transport):
                 outcome = _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, writer, Path(work), authority,
-                                    http_transport, region_adapter, custodian_runner, progress)
+                                    transport, region_adapter, custodian_runner, progress)
                 if outcome.status.processing is Processing.SUCCEEDED:
                     import shutil
                     shutil.rmtree(_recovery_directory(bundle_dir, attempt), ignore_errors=True)
@@ -427,7 +428,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
          "representation": "body" if request["evidence.requests"] == "full" else "audio-free-recipe",
          "job_store_payload_storage": "artifact-reference"})))
     cloud_budget = CloudBudget()
-    lookup_transport = http_transport if http_transport is not None else HTTPTransport()
+    lookup_transport = http_transport
     cloud_outputs = []
     source_custody = custody_ref = None
     download_work = None
