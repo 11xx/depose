@@ -416,3 +416,48 @@ def test_resource_failure_respects_cloud_recovery_policy(context, tmp_path, offl
     assert all(r.arguments["requested_compute_type"] == "int8_float16" for r in problem.recovery)
     assert not any(r.operation == "submit" for r in problem.recovery)
     assert problem.recovery[0].operation == "manual"
+
+
+def test_price_evidence_uses_snapshot_date_and_refuses_unbounded_estimates():
+    from fractions import Fraction
+    from ai_transcribe.domain import Sha256
+    from ai_transcribe.provider import Audio, ProviderPolicy, _price
+    from ai_transcribe.setups import resolve
+
+    digest = Sha256.of(b"catalog snapshot")
+    policy = ProviderPolicy(resolve(call={"cloud.max_cost_usd": .1, "cloud.price_max_age_days": 2}),
+                            as_of="2026-09-03")
+    sources = ("https://example.invalid/tariffs",)
+
+    def quote(rate, *, date=None, seconds=60, local=False, reservation=None):
+        try:
+            return _price(rate, "qualified unit rate", local, Audio(seconds), policy,
+                          {"date": "2026-09-01"}, digest, observed_on=date, sources=sources,
+                          reservation=reservation)
+        except (TypeError, ValueError, OverflowError) as error:
+            pytest.fail(f"An unqualified rate did not retain a typed price refusal: {error}")
+
+    evidence, cost, check = quote(.1)
+    assert evidence == {"observed_on": "2026-09-01", "catalog_sha256": str(digest),
+                        "description": "qualified unit rate", "sources": list(sources),
+                        "usd_per_minute": .1, "freshness": "fresh"}
+    assert (cost.duration_seconds, cost.usd_per_minute, cost.estimated_usd, cost.ceiling_usd) == (60, .1, .1, .1)
+    assert check.passed and check.reason is None
+
+    for rate in (None, -.5, float("inf"), float("-inf"), float("nan")):
+        evidence, cost, check = quote(rate)
+        assert evidence["freshness"] == "unknown"
+        assert cost.usd_per_minute is None and cost.estimated_usd is None
+        assert not check.passed and check.reason == "cost-unverifiable"
+
+    for date, freshness in (("2026-09-03", "fresh"), ("2026-09-04", "stale"), ("2026-08-31", "stale")):
+        evidence, cost, check = quote(.1, date=date)
+        assert evidence["observed_on"] == date and evidence["freshness"] == freshness
+        assert check.passed is (freshness == "fresh")
+    _, cost, check = quote(.15)
+    assert cost.estimated_usd == .15 and check.reason == "cost-ceiling-exceeded"
+    _, cost, check = quote(.1, reservation=Fraction(10**400))
+    assert cost.usd_per_minute is None and cost.estimated_usd is None
+    assert check.reason == "cost-unverifiable"
+    evidence, _, check = quote(0, date="unspecified", local=True)
+    assert evidence["freshness"] == "invariant" and check.passed

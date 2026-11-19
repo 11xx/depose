@@ -582,3 +582,129 @@ def test_pipeline_records_source_authority_and_only_preserved_recovery_directori
     assert outcome.status.processing is Processing.SUCCEEDED and len(requests) == 1
     acquisition = next(r for r in records if r.kind == "provider-acquisition")
     assert acquisition.data["format_id"] is None and acquisition.data["supplier_asserted"] is True
+
+
+def test_cloud_attempt_history_preserves_retry_limits_and_cancellation(media, monkeypatch):
+    import httpx
+
+    from ai_transcribe.pipeline.retention import MemorySink
+
+    source, temporary = media
+    transient = HTTPResponse(429, b'{"error":{"message":"busy"}}', headers={"retry-after": "2"})
+    bad = HTTPResponse(429, b'{"text":"partial"}', headers={"retry-after": "2"})
+    accepted = HTTPResponse(200, b'{"text":"Example"}')
+    lost = httpx.ConnectError("synthetic connection unavailable")
+
+    def run(label, responses, *, cancel=False, interrupt=None, options=None):
+        directory = temporary / label
+        directory.mkdir()
+        values = {"source.location": str(source), "routing.model": "openrouter:example/steady",
+                  "regions.mode": "off", "evidence.requests": "full", "routing.fallback": False,
+                  "cloud.retry_max_attempts": 2, "cloud.retry_rate_limit_max_attempts": 2,
+                  "cloud.pacing_max_interval_seconds": 0, "cloud.retry_base_seconds": 0}
+        request = resolve(call={**values, **(options or {})})
+        policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openrouter": True},
+                                paths=LocalPaths(data=directory / "data", cache=directory / "cache",
+                                                 config=directory / "config"))
+        calls, sleeps = [], []
+
+        class InterruptibleSink(MemorySink):
+            def dispatch(self, effect, execute):
+                if interrupt == "before-dispatch":
+                    raise KeyboardInterrupt
+                if interrupt == "after-registration":
+                    self.latest = self._attempt(effect.route, effect.request, self.parent.id)
+                    raise KeyboardInterrupt
+                attempt = super().dispatch(effect, execute)
+                if interrupt == "after-outcome":
+                    raise KeyboardInterrupt
+                return attempt
+
+        sink = InterruptibleSink()
+        runner = Runner(sink)
+        sink.start(request.stored())
+
+        def transport(payload):
+            calls.append(payload)
+            assert len(calls) <= len(responses)
+            response = responses[len(calls) - 1]
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if cancel:
+                raise KeyboardInterrupt
+
+        def worker(*args, **kwargs):
+            pytest.fail("A direct request cannot dispatch a local fallback")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("ai_transcribe.cloud.time.sleep", sleep)
+            try:
+                result = runner.run(_pipeline(request, policy, sink.job_id, directory / "recovery",
+                                    TransportTools(duration=.25), worker, runner.observations, directory, transport,
+                                    None, None, lambda *args, **kwargs: None))
+            except (AttributeError, KeyError, TypeError) as error:
+                pytest.fail(f"Cloud retry history lost its typed attempt state: {error}")
+        records = runner.observations.records.values()
+        attempts = [record.data for record in records if record.kind == "cloud-request"]
+        waits = [record.data for record in records if record.kind == "cloud-retry-wait"]
+        assert len(calls) == len(responses)
+        count = max(1, len(responses))
+        assert len(attempts) == count
+        assert [item["attempt_number"] for item in attempts] == list(range(1, count + 1))
+        assert [item["retried"] for item in attempts] == [index != 0 for index in range(count)]
+        assert len({item["attempt_id"] for item in attempts}) == count
+        return result, attempts, waits, sleeps
+
+    result, (first, second), [wait], sleeps = run("recovers", [transient, accepted])
+    assert result.status.processing is Processing.SUCCEEDED
+    assert first["billing"] == "documented-unbilled" and first["response_headers"] == {"retry-after": "2"}
+    assert first["problems"][0]["code"] == "cloud-unavailable"
+    assert first["wait_reason"] == "retry-after" and sleeps == [2]
+    assert first["retry_scheduled"] and first["wait_state"] == "completed"
+    assert wait["attempt_id"] == first["attempt_id"] and wait["wait_state"] == "scheduled"
+    assert first["cumulative_wait_seconds"] == second["cumulative_wait_seconds"] == 2
+    assert second["wait_reason"] == "success" and not second["retry_scheduled"]
+
+    _, exhausted, _, sleeps = run("exhausted", [transient, transient])
+    assert sleeps == [2]
+    assert exhausted[1]["wait_reason"] == "attempt-limit"
+    assert exhausted[1]["wait_seconds"] == 0 and not exhausted[1]["retry_scheduled"]
+
+    for option, reason in (("retry_wait_cap_seconds", "retry-after-exceeds-cap"),
+                           ("retry_max_wait_seconds", "total-wait-limit"),
+                           ("retry_job_max_wait_seconds", "job-wait-limit")):
+        _, [bounded], waits, sleeps = run(option, [transient], options={f"cloud.{option}": 1})
+        assert bounded["wait_reason"] == reason and bounded["wait_seconds"] == 0
+        assert not bounded["retry_scheduled"] and sleeps == waits == []
+
+    _, [unsafe], waits, sleeps = run("possibly-billed", [bad])
+    assert unsafe["billing"] == "output-present"
+    assert unsafe["wait_reason"] == "billing-output-present" and not unsafe["retry_scheduled"]
+    assert sleeps == waits == []
+
+    _, [unavailable, recovered], _, sleeps = run("connect", [lost, accepted])
+    assert unavailable["billing"] == "not-dispatched" and unavailable["failure_type"] == "ConnectError"
+    assert unavailable["retry_scheduled"] and sleeps == [0]
+    assert recovered["status"] == "succeeded"
+
+    result, [cancelled], [wait], sleeps = run("cancel", [transient], cancel=True)
+    assert result.status.processing is Processing.CANCELLED
+    assert cancelled["status"] == "cancelled" and cancelled["wait_state"] == "cancelled"
+    assert not cancelled["retry_scheduled"] and cancelled["problems"] == []
+    assert cancelled["dispatch_failure"]["problems"]
+    assert wait["attempt_id"] == cancelled["attempt_id"] and sleeps == [2]
+
+    for label, responses in (("before-dispatch", []), ("after-registration", []), ("after-outcome", [transient])):
+        result, [cancelled], waits, sleeps = run(label, responses, interrupt=label)
+        assert result.status.processing is Processing.CANCELLED
+        assert cancelled["status"] == "cancelled" and cancelled["wait_state"] == "not-scheduled"
+        assert cancelled["wait_seconds"] == 0 and not cancelled["retry_scheduled"]
+        assert sleeps == waits == []
+        assert cancelled["wait_reason"] == "nontransient"
+        assert bool(cancelled["attempt_id"]) is (label != "before-dispatch")
+        assert bool(cancelled["request_sha256"]) is (label != "before-dispatch")
+        assert bool(cancelled["authority"]) is bool(responses)
