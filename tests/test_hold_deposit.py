@@ -507,3 +507,15 @@ def test_enrichment_frozen_attachment_still_refuses_changes(context, tmp_path):
     result = run(submitted.job_id, store=context[2], policy=context[1], runner=FakeTools(duration=1),
                  worker=lambda *a, **k: pytest.fail("changed frozen attachment reached inference"))
     assert result.status.processing is Processing.FAILED
+
+
+@pytest.mark.parametrize("only_hold", [False, True])
+def test_held_nonopus_preserves_prepared_audio_only_for_keep_fallback_policy(context, tmp_path, only_hold):
+    cli = HoldCLI(tmp_path / "hold")
+    result = transcribe(context, cli=cli, custody=cli.config, retain_source=True,
+                        hold_only=only_hold, tools=FakeTools(codec="aac", duration=1))
+    assert result.status.processing is Processing.SUCCEEDED
+    manifest, records = _records(Path(context[0]["output.bundle_dir"]))
+    assert "acquired-media" not in {a.role for a in manifest.files}
+    assert ("retained-audio" in {a.role for a in manifest.files}) is not only_hold
+    assert next(r for r in records if r.kind == "preparation").options["retain_source"] is not only_hold

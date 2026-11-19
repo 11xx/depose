@@ -368,3 +368,36 @@ def test_empty_primary_with_nonempty_extra_is_a_nonempty_job_without_fallback(co
     assert result.status.result_kind is ResultKind.NONEMPTY
     assert not result.data["fallbacks"]
     assert verify_bundle(Path(request["output.bundle_dir"])) == ()
+
+
+@pytest.mark.parametrize("completed", [0, 1])
+def test_boundary_yield_retains_partial_bundle_and_never_resubmits_audio(context, tmp_path, monkeypatch, completed):
+    import json
+    from ai_transcribe.evidence import read_bytes
+    request, policy, store = context
+    install_assets(policy, tmp_path)
+    monkeypatch.setattr(admission, "measure_gpu", lambda: measured(8192))
+    def yielded(request_path, output_path, **options):
+        fake_worker(request_path, output_path, **options)
+        rows = [json.loads(line) for line in read_bytes(output_path).splitlines()]
+        chunks = json.loads(read_bytes(request_path))["chunks"]
+        keep = {c["id"] for c in chunks[:completed]}
+        rows = [r for r in rows if r["record"] != "terminal" and
+                ("chunk" not in r or r["chunk"]["id"] in keep)]
+        rows.append({"schema": "ai-transcribe-worker-output/1", "record": "terminal", "status": "partial",
+            "stage": "between-chunks", "completed_chunks": completed,
+            "error": {"code": "local-resources-unavailable", "detail": "CUDA chunk boundary: free 127 MiB below 512 MiB"}})
+        output_path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
+        return 3
+    result = provide(request.with_values({"routing.prefer": "local", "routing.fallback": True, "audio.chunk_seconds": 2}), store=store, policy=policy,
+        runner=FakeTools(duration=6), worker=yielded,
+        http_transport=lambda *a, **k: pytest.fail("yielded audio was resubmitted"))
+    assert result.status.processing is Processing.FAILED
+    assert any(p.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE for p in result.problems)
+    assert result.data["fallbacks"] == []
+    directory = Path(request["output.bundle_dir"])
+    assert verify_bundle(directory) == ()
+    projections = list((directory / "projections").glob("*.jsonl"))
+    utterances = [json.loads(line) for path in projections for line in read_bytes(path).splitlines()
+                  if json.loads(line).get("kind") == "utterance"]
+    assert len(utterances) == completed

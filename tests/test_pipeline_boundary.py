@@ -12,7 +12,6 @@ from ai_transcribe.domain import (
     Artifact, CostEstimate, EngineLimits, ErrorCode, IdKind, OpaqueId, Problem, Processing,
     Producer, ProviderFailure, Reference, ResultKind, Sha256, json_bytes,
 )
-from ai_transcribe.engines import quiet
 from ai_transcribe.local.assets import LocalPaths
 from ai_transcribe.pipeline.effects import Bytes, File, Finish, Integrity, Projection, Record, SavedFile
 from ai_transcribe.pipeline.runner import Runner
@@ -111,6 +110,7 @@ def test_production_pipeline_routes_values_and_admits_only_after_request_publica
     policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openai": True},
                             paths=LocalPaths(data=work / "data", cache=work / "cache", config=work / "config"))
     events = []
+    progress = []
     execution = Runner(RecordingSink(events, refuse="http-request-body" if refuse else None))
 
     def transport(request):
@@ -122,7 +122,7 @@ def test_production_pipeline_routes_values_and_admits_only_after_request_publica
 
     outcome = execution.run(_pipeline(request, policy, OpaqueId.mint(IdKind.JOB), work / "recovery",
                                       TransportTools(duration=1), worker, execution.observations, work, transport,
-                                      None, None, quiet))
+                                      None, None, lambda phase, **details: progress.append(phase)))
     assert events[-3:] == ["provider-outcome", "transcription-summary", "finish"]
     assert "ffprobe-observation" in events
     assert "source-custody" in events
@@ -133,6 +133,7 @@ def test_production_pipeline_routes_values_and_admits_only_after_request_publica
         assert "admit" not in events and "provider" not in events
     else:
         assert outcome.status.processing is Processing.SUCCEEDED
+        assert progress.count("reconcile") == 1
         start = events.index("http-request-body")
         assert events[start:start + 6] == ["http-request-body", "admit", "provider", "http-response-body",
                                           "attempt-outcome", "cloud-request"]
@@ -184,7 +185,8 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
         assert document["mode"] == "identify-language"
         assert options["compute_type"] == "float32"
         options["log_path"].write_text("synthetic worker diagnostic")
-        rows = []
+        rows = [{"record": "loaded", "device": "cpu", "compute_type": "float32",
+                 "model_manifest_digest": digest}]
         for index, chunk in enumerate(document["chunks"][:window_count]):
             rows.append({"record": "chunk-start", "chunk": {"id": chunk["id"]}})
             status = "complete" if index < completed else "partial"
@@ -214,5 +216,7 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
     evidence = execution.observations.records[ref.path]
     assert evidence.status.processing is expected and evidence.status.result_kind is ResultKind.PARTIAL
     assert evidence.data["model_acquisition"] == acquisition
+    assert evidence.data["loaded_model_manifest_digest"] == digest
+    assert evidence.data["device"] == "cpu" and evidence.data["compute_type"] == "float32"
     retained = {execution.observations.artifacts[ref.path].role for ref in evidence.references}
     assert {"worker-request", "worker-output", "worker-log", "model-acquisition"} <= retained
