@@ -55,6 +55,19 @@ def execute(request: Request, *, store: JobStore | None = None, progress=None, s
     return replace(outcome, reading=reading, envelope=envelope, timings=timings)
 
 
+def _simple_utterances(request, projection, languages, digest):
+    if not request.dictionary_rules or digest is None:
+        return projection.utterances
+    from .corrections import correct_text
+    rows = []
+    for row in projection.utterances:
+        identifier = str(row.id)
+        reading = correct_text(row.text, request.dictionary_rules, projection_sha256=str(digest),
+                               utterance_id=identifier, language=(languages or {}).get(identifier))
+        rows.append(replace(row, text=reading["text"]))
+    return tuple(rows)
+
+
 def _private(request, call, audio, seams):
     try:
         with scoped(request) as work, spooled_source(request, audio) as spooled:
@@ -93,13 +106,15 @@ def _private_result(request, values, cost):
     if route is None and data.get("backend") and data.get("model"):
         route = f"{data['backend']}:{data['model']}"
     reported = reported_model(data, route)
-    text = projection_text(projection.header, projection.utterances) if projection else None
+    utterances = (_simple_utterances(request, projection, values.correction_languages, values.projection_sha256)
+                  if projection else ())
+    text = projection_text(projection.header, utterances) if projection else None
     if not text and status.processing is Processing.FAILED:
         status = replace(status, result_kind=ResultKind.NONE)
     return Result("run", status_word(status, problems), problems=problems, request_sha256=request.digest(), text=text,
                   route=route, reported_model=reported, layers=values.layers, plan=plan,
                   cost=cost,
-                  segments=segments(projection.utterances) if projection else None,
+                  segments=segments(utterances) if projection else None,
                   language=values.language,
                   duration_seconds=values.duration, partial=_partial(status, text),
                   layer_observations=values.layer_observations)
@@ -154,7 +169,7 @@ def result(operation: str, outcome: Outcome) -> Result:
                   layers=tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
                   cost=outcome.call_cost or (Cost(cost.data.get("estimated_cost_usd"), cost.data.get("actual_cost_usd"))
                                              if cost else Cost()),
-                  bundle=bundle, plan=plan,
+                  bundle=bundle, plan=plan, dictionary_correction=data.get("dictionary_correction"),
                   **common)
 
 

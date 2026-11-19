@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import settings as settings_file
-from .request import EVIDENCE_OPTIONS, RETENTION, Request, TABLE, refusal
+from .request import DICTIONARY_TERMS, EVIDENCE_OPTIONS, RETENTION, Request, TABLE, refusal
 
 # A setup is request fields and nothing else. The settings file's `[setups.NAME]` is laid over
 # the built-in setup of the same name, and may define a setup of its own.
@@ -41,7 +41,13 @@ def resolve(*, setup: str | None = None, call: Mapping | None = None, settings=N
     retention = next((layer[RETENTION] for layer in reversed(layers) if RETENTION in layer), "evidence")
     if retention in ("none", "receipt"):
         layers[0] = {key: value for key, value in settings.values.items() if key not in EVIDENCE_OPTIONS}
-    return Request.over(*layers, setup=setup)
+    if any(layer.get(DICTIONARY_TERMS) for layer in layers):
+        raise refusal(DICTIONARY_TERMS, "Personal terms are resolved from the dictionary and the named setup")
+    request = Request.over(*layers, setup=setup)
+    if request["source.location"] is not None:
+        from .dictionary import resolve as personal_dictionary
+        return personal_dictionary(request, settings.dictionary_recipients.get(setup, ()))
+    return request
 
 
 def names(settings=None) -> tuple[str, ...]:

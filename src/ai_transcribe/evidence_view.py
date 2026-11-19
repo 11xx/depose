@@ -334,7 +334,9 @@ def _reading(artifact, header, rows, records, attempts, pass_entry, contribution
         "cost": _reading_cost(data, inference, supplied),
         "contribution": {"record": _ref(contribution),
                          "input_readings": [item["path"] for item in contribution.data["consumed"]
-                                            if item["path"].startswith("projections/")]} if contribution else None,
+                                            if item["path"].startswith("projections/")],
+                         **({"correction": contribution.data["correction"], "source": contribution.data["source"]}
+                            if "correction" in contribution.data else {})} if contribution else None,
         "utterances": utterances,
         **({"text": projection_text(header, projection.utterances)} if options.get("verbatim_fragments") else {}),
         **({"audio_events": audio_events} if audio_events else {}),

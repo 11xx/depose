@@ -388,6 +388,10 @@ def _provide(request, wait, bundle_dir, operation_key, store, call, options):
             return _provide(request, wait, bundle_dir, operation_key, owned, call, options)
     submitted = submit(request, bundle_dir=bundle_dir, operation_key=operation_key, store=store)
     result = run(submitted.job_id, store=store, _usage=call, **options) if wait else submitted
+    if wait and request.dictionary_rules and (result.data or {}).get("bundle_dir"):
+        from .correct import dictionary_contribution
+        result = dictionary_contribution(result, result.data["bundle_dir"], request.dictionary_rules, store,
+                                         authority=options.get("authority"))
     return replace(result, operation="provide", receipt=submitted.receipt)
 
 
@@ -508,6 +512,8 @@ class RunValues:
     language: str | None = None
     layer_plan: dict | None = None
     layer_observations: dict | None = None
+    correction_languages: dict | None = None
+    projection_sha256: Sha256 | None = None
 
 
 def execute_private(request, work, *, authority=None, policy=None, runner=subprocess_runner, worker=launch_worker,
@@ -1106,10 +1112,18 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
     inference = observations.records.get(inference_ref.path) if inference_ref else None
     language = reading_language(inference.data if inference else {}, projection.header if projection else None,
                                 observations.records)
+    correction_languages = None
+    if request.dictionary_rules and projection and projection.header.options.get("layer_selection"):
+        from .correct import utterance_languages
+        binding = projection.header.options["layer_selection"]["path"]
+        correction_languages = utterance_languages(observations.records.__getitem__,
+            lambda record: {item["window"]: item["language"] for item in record.data.get("language_observations", ())},
+            observations.records[binding].data["units"])
     return RunValues(AttemptOutcome(result_status, problems=tuple(problems)), projection, inference,
         tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
         tuple(plans), bool(original_formats), acquired.facts.duration if acquired else None, language,
-        layer_plan=layer_decision, layer_observations=layer_observation)
+        layer_plan=layer_decision, layer_observations=layer_observation, correction_languages=correction_languages,
+        projection_sha256=observations.artifacts[projection_ref.path].sha256 if projection_ref else None)
 
 
 def _reconcile_safely(budget, transport, *, max_seconds, scaled=False):
@@ -1243,7 +1257,8 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
     loaded = reading.evidence["loaded"] if reading else {}
     language = reading.language if reading else None
     observed_languages = None
-    if ("language" in dict(policy.request["layers"]) and adapter.native_language and not languages
+    if (("language" in dict(policy.request["layers"]) or policy.request.dictionary_rules)
+            and adapter.native_language and not languages
             and mode is None):
         native = {row["chunk"]["id"]: row["native"].get("language") for row in rows
                   if row["record"] == "chunk-info"}

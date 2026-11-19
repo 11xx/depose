@@ -705,10 +705,18 @@ def _transcribe(request, call, store, policy, runner, worker, http_transport):
     directory = output_directory(Path(request["output.dir"] or transcripts_directory()), metadata).absolute()
     request = request.with_values({"source.location": source, "source.info_json": info})
     hashes = _source_hashes(request)
+    def transcribe_in(store):
+        outcome = _run(request, hashes, directory, store, policy, runner, worker, http_transport, call)
+        if not request.dictionary_rules or outcome.bundle is None:
+            return outcome
+        from .correct import dictionary_contribution
+        return replace(outcome, envelope=dictionary_contribution(outcome.envelope, outcome.bundle,
+                                                                 request.dictionary_rules, store))
+
     if store is None:
         with JobStore() as owned:
-            return _run(request, hashes, directory, owned, policy, runner, worker, http_transport, call)
-    return _run(request, hashes, directory, store, policy, runner, worker, http_transport, call)
+            return transcribe_in(owned)
+    return transcribe_in(store)
 
 
 def _run(request, hashes, directory, store, policy, runner, worker, http_transport, call):
@@ -783,6 +791,10 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
 
 
 def report(outcome: Outcome) -> None:
+    correction = (outcome.envelope.data or {}).get("dictionary_correction")
+    if correction:
+        target = correction["bundle"]["path"] if "bundle" in correction else correction["state"]
+        print(f"Dictionary correction: {target}", file=sys.stderr)
     """Print what the bare command prints of a run: the transcript's path, then the routes and the cost."""
     if outcome.submitted:
         print(f"Job: {outcome.envelope.job_id}", file=sys.stderr)

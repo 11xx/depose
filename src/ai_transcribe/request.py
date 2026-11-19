@@ -20,8 +20,9 @@ SCHEMA = "ai-transcribe-request/1"
 MODES = ("off", "optional", "prefer", "require")
 REGION_ENGINES = ("faster-whisper", "cohere-transcribe", "cloud")
 LAYERS = ("text", "segments", "words", "speakers", "confidence", "events", "language", "regions")
+DICTIONARY_TERMS = "hints.dictionary_terms"
 PLANNING_FIELDS = {"layers": (), "readings": None,
-                   "source.observations": None, "source.observations_sha256": None}
+                   "source.observations": None, "source.observations_sha256": None, DICTIONARY_TERMS: ()}
 
 
 def layer_specs(value):
@@ -83,6 +84,8 @@ class Field:
             return " or ".join((", ".join(self.choices[:-1]), self.choices[-1])) if len(self.choices) > 1 else self.choices[0]
         if self.kind == "list":
             return "a list of text"
+        if self.kind == "route-terms":
+            return "an object mapping exact routes to lists of terms"
         if self.kind == "layers":
             return "a table of layer modes and route pins"
         if self.kind == "readings":
@@ -109,6 +112,14 @@ class Field:
             if self.default is not None:
                 raise refusal(self.key, expected)
             return None
+        if self.kind == "route-terms":
+            if value == ():
+                return ()
+            from .dictionary import route_terms
+            try:
+                return route_terms(value)
+            except (ValueError, TypeError):
+                raise refusal(self.key, expected) from None
         if self.kind == "layers":
             try:
                 return layer_specs(value)
@@ -270,6 +281,7 @@ FIELDS: tuple[Field, ...] = (
 
     Field("hints.languages", "list", (), "Languages spoken in the audio, as codes a route accepts", flag="--language"),
     Field("hints.keywords", "list", (), "Terms the audio is expected to contain", flag="--keyword"),
+    Field(DICTIONARY_TERMS, "route-terms", (), "Personal terms resolved for exact recipients by the setup"),
     Field("hints.prompt", "text", None, "Free text describing the audio to a route that takes a prompt", flag="--prompt"),
 
     Field("audio.chunk_seconds", "number", 60.0, "Width of the fixed regions the audio is cut into", minimum=2,
@@ -380,9 +392,9 @@ def assignments(items, where="--set") -> dict:
 
 class Request(Mapping):
     """Every field of the table with its value, and nothing about where a value came from."""
-    __slots__ = ("_values", "_setup")
+    __slots__ = ("_values", "_setup", "_dictionary_rules")
 
-    def __init__(self, values: Mapping, *, setup: str | None = None):
+    def __init__(self, values: Mapping, *, setup: str | None = None, dictionary_rules=None):
         if values.keys() != TABLE.keys():
             missing = sorted(TABLE.keys() - values.keys())
             raise refusal("request", f"request: incomplete, without {missing[0]}" if missing
@@ -392,6 +404,7 @@ class Request(Mapping):
             self._values["routing.zdr"] = True
         _check(self._values)
         self._setup = setup
+        self._dictionary_rules = dictionary_rules
 
     @property
     def setup(self) -> str | None:
@@ -440,12 +453,24 @@ class Request(Mapping):
 
     def with_values(self, changes: Mapping) -> Request:
         """This request with `changes` laid over it as one more layer."""
-        return Request.over(self._values, changes, setup=self.setup)
+        request = Request.over(self._values, changes, setup=self.setup)
+        request._dictionary_rules = self._dictionary_rules
+        return request
+
+    @property
+    def dictionary_rules(self):
+        """Call-local correction rules, independent of the audio job's identity."""
+        return self._dictionary_rules
+
+    def with_dictionary(self, terms, rules):
+        return Request({**self._values, DICTIONARY_TERMS: terms}, setup=self.setup, dictionary_rules=rules)
 
     def document(self) -> dict:
         """The request as a nested document, which is what is stored and digested."""
         document = {}
         for key, value in self._values.items():
+            if key == DICTIONARY_TERMS and not value:
+                continue
             *tables, name = key.split(".")
             table = document
             for part in tables:
@@ -453,6 +478,8 @@ class Request(Mapping):
             if key == "layers":
                 value = {layer: {"mode": mode, **({"route": pin} if pin else {})}
                          for layer, (mode, pin) in value}
+            if key == DICTIONARY_TERMS:
+                value = {route: list(terms) for route, terms in value}
             table[name] = list(value) if isinstance(value, tuple) else value
         return document
 
@@ -472,7 +499,7 @@ class Request(Mapping):
             if self[key] == default:
                 group, separator, name = key.partition(".")
                 if separator:
-                    del document[group][name]
+                    document[group].pop(name, None)
                 else:
                     del document[key]
         return document

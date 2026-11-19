@@ -90,6 +90,7 @@ class Result(Wire):
     requested_route: str | None = None
     reused: bool = False
     layer_observations: dict[str, Any] | None = absent_when_none()
+    dictionary_correction: dict[str, Any] | None = absent_when_none()
 
     @property
     def exit_code(self) -> int:
@@ -201,4 +202,8 @@ def render(result: Result) -> tuple[str, str]:
         lines.append("Timings: " + ", ".join(f"{stage} {result.timings[stage]:.2f}s" for stage in stages))
     if result.bundle:
         lines.append(f"Bundle: {result.bundle.path}")
+    if result.dictionary_correction:
+        correction = result.dictionary_correction
+        lines.append(f"Dictionary correction: {correction['bundle']['path']}" if "bundle" in correction
+                     else f"Dictionary correction: {correction['state']}")
     return (result.text + "\n" if result.text else ""), "\n".join(lines) + "\n"

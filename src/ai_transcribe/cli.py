@@ -19,7 +19,7 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
     if "--json" in argv:
         return commands.run_command(argv, stdin=stdin, audio=audio, surface="bare", **seams)
     parser = commands.request_parser("ai-transcribe", "Transcribe a URL or local media into retained evidence and readable exports.")
-    parser.epilog = ("Commands: run, plan, usage, setup, key, evidence, provide, enrich, correct, reconcile, "
+    parser.epilog = ("Commands: run, plan, usage, setup, key, evidence, dictionary, provide, enrich, correct, reconcile, "
                      "jobs status, provider list, convert, custody, features, settings, local, model, models.")
     parser.add_argument("--render-only", action="store_true",
                         help="Export an existing source, directory or bundle without network or inference")
@@ -62,6 +62,9 @@ def main(argv: list[str] | None = None) -> int:
     if command == "model":
         from .catalog.refresh import main as model_main
         return model_main(argv[1:])
+    if command == "dictionary":
+        from .dictionary_cli import main as dictionary_main
+        return dictionary_main(argv[1:])
     if command == "key":
         return keys.main(argv[1:])
     if command in ("run", "plan", "setup"):

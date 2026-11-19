@@ -14,9 +14,12 @@ Each layer is laid over the one before it, so the last one that sets a field dec
 4. `[setups.NAME]` in the settings file, which may also define a setup of the user's own;
 5. the call: a request document given with `--request FILE|-`, then the flags, then `--set KEY=VALUE`.
 
-The settings file and a request document hold the same tables of keys, the first as TOML and the
-second as JSON. A key that is not in the table is refused by name with exit 2, wherever it is
-written. A layer that sets a common `regions` field replaces what an earlier layer set for one
+The settings file holds request keys as TOML and a request document holds them as
+JSON. The setup-only `[setups.NAME.dictionary]` table authorizes recipients as
+described in the [personal dictionary guide](personal-dictionary.md).
+`hints.dictionary_terms` is resolved for storage and dispatch when a new call
+names a source. A key outside the request and settings schemas is refused with exit 2.
+A layer that sets a common `regions` field replaces what an earlier layer set for one
 engine under `regions.ENGINE`.
 
 A bundle keeps the resolved fields as its `request` record, and a job runs the request it was
@@ -189,6 +192,7 @@ a list as `KEY=a,b`.
 |---|---|---|---|---|
 | `hints.languages` | a list of text | none | `--language` | Languages spoken in the audio, as codes a route accepts |
 | `hints.keywords` | a list of text | none | `--keyword` | Terms the audio is expected to contain |
+| `hints.dictionary_terms` | an object mapping exact routes to lists of terms | none |  | Personal terms resolved for exact recipients by the setup |
 | `hints.prompt` | text | unset | `--prompt` | Free text describing the audio to a route that takes a prompt |
 
 ### `audio`

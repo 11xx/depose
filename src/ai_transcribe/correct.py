@@ -67,19 +67,28 @@ def completeness(header, coverage, read):
         r.selection is Selection.NOT_SELECTED for r in speech_map.regions), "coverage": counts}
 
 
-def _window_languages(read, inventory, path, basis):
-    supplier = EvidenceRecord.from_bytes(read(path))
+def _window_languages(record_at, worker_languages, path, basis):
+    supplier = record_at(path)
     if basis == "identified":
-        referenced = (EvidenceRecord.from_bytes(read(r.path)) for r in supplier.references if r.path.startswith("records/"))
+        referenced = (record_at(r.path) for r in supplier.references if r.path.startswith("records/"))
         observed = next((r for r in referenced if r.kind == "language-identification"), None)
         return {w["window"]: w["language"] for w in observed.data["windows"]} if observed else {}
     inference = supplier if supplier.kind == "inference" else (
-        EvidenceRecord.from_bytes(read(supplier.data["inference"]["path"])) if supplier.data.get("inference") else None)
-    raw = next((r for r in inference.references if r.path in inventory
-                and inventory[r.path].role == "worker-output"), None) if inference else None
-    if raw is None:
+        record_at(supplier.data["inference"]["path"]) if supplier.data.get("inference") else None)
+    if inference is None:
         return {}
+    if inference.data.get("route_kind") != "local":
+        return {interval["id"]: row.get("language") for row in inference.data.get("requests", ())
+                if row.get("status") == "succeeded" and (interval := row.get("interval")) and "id" in interval}
+    return worker_languages(inference) if basis == "native" else {}
+
+
+def _stored_worker_languages(read, inventory, inference):
+    raw = next((r for r in inference.references if r.path in inventory
+                and inventory[r.path].role == "worker-output"), None)
     languages = {}
+    if raw is None:
+        return languages
     for line in read(raw.path).splitlines(keepends=True):
         try:
             row = json.loads(line)
@@ -92,15 +101,16 @@ def _window_languages(read, inventory, path, basis):
     return languages
 
 
-def _languages(read, inventory, units):
-    """Attributable language per utterance: identified or native window observations, never supplier hints."""
+def utterance_languages(record_at, worker_languages, units):
+    """Use identified or producer-observed window languages, never caller hints."""
     cache, languages = {}, {}
     for unit in units:
-        supplier, basis, window = unit.get("language"), unit.get("language_basis"), (unit.get("source") or {}).get("window")
-        if supplier and basis in ("identified", "native") and window is not None:
+        basis, window = unit.get("language_basis"), (unit.get("source") or {}).get("window")
+        supplier = unit["language"] if basis in ("identified", "native") else unit["text"]
+        if supplier and window is not None:
             key = (supplier["path"], basis)
             if key not in cache:
-                cache[key] = _window_languages(read, inventory, supplier["path"], basis)
+                cache[key] = _window_languages(record_at, worker_languages, *key)
             languages[unit["utterance_id"]] = cache[key].get(window)
     return languages
 
@@ -136,7 +146,9 @@ def _corrected_words(utterance, edits):
 def _apply(header, rows, rules, read, inventory, projection_sha256):
     """Correct each utterance once; refuse rule sets that overlap, cascade or cannot name the edited word."""
     prior = EvidenceRecord.from_bytes(read(header.options["layer_selection"]["path"]))
-    languages = _languages(read, inventory, prior.data["units"])
+    languages = utterance_languages(lambda path: EvidenceRecord.from_bytes(read(path)),
+                                    lambda inference: _stored_worker_languages(read, inventory, inference),
+                                    prior.data["units"])
     corrected, entries, edits, candidates, owners = {}, [], [], [], {}
     for row in rows:
         if not isinstance(row, Utterance):
@@ -159,14 +171,18 @@ def _apply(header, rows, rules, read, inventory, projection_sha256):
     return prior, corrected, owners, {"utterances": entries, "edits": edits, "candidates": candidates}
 
 
-def correct(source, rules, *, projection=None, bundle_dir=None, operation_key=None, wait=True, store=None, authority=None):
+def correct(source, rules, *, projection=None, bundle_dir=None, operation_key=None, wait=True, store=None, authority=None, manifest_sha256=None, only_matches=False):
     """Submit and run an explicit correction of a verified projection; source evidence is never modified."""
     if store is None:
         with JobStore() as owned:
             return correct(source, rules, projection=projection, bundle_dir=bundle_dir, operation_key=operation_key,
-                           wait=wait, store=owned, authority=authority)
+                           wait=wait, store=owned, authority=authority, manifest_sha256=manifest_sha256,
+                           only_matches=only_matches)
     document, parsed = _document(rules)
     directory, manifest, records = _source(source, store)
+    source_digest = str(Sha256.of(read_bytes(directory / "manifest.json")))
+    if manifest_sha256 is not None and source_digest != str(manifest_sha256):
+        raise invalid("manifest_sha256", "Source manifest differs from the requested digest")
     selected = _selected(manifest, records, projection)
     read = lambda path: _artifact_bytes(directory, manifest, path)
     header, rows = _projection(read(selected.path))
@@ -174,9 +190,11 @@ def correct(source, rules, *, projection=None, bundle_dir=None, operation_key=No
         raise invalid("projection", "Corrections require a projection with a recorded layer selection")
     completeness(header, [r for r in rows if r.kind == "coverage"], read)
     inventory = {a.path: a for a in (*manifest.files, *manifest.records, *manifest.projections)}
-    _apply(header, hydrate(header, rows, read), parsed, read, inventory, str(selected.sha256))
+    _, _, _, changes = _apply(header, hydrate(header, rows, read), parsed, read, inventory, str(selected.sha256))
+    if only_matches and not (changes["edits"] or changes["candidates"]):
+        return None
     request = {"operation": "correct", "source": str(directory), "source_job_id": str(manifest.job_id),
-               "source_bundle_id": str(manifest.id), "source_manifest_sha256": str(Sha256.of(read_bytes(directory / "manifest.json"))),
+               "source_bundle_id": str(manifest.id), "source_manifest_sha256": source_digest,
                "projection": selected.to_dict(), "rules": document.decode("utf-8"),
                "rule_document_sha256": str(Sha256.of(document)), "rules_sha256": str(Sha256.of(parsed.to_bytes()))}
     digest = str(Sha256.of(json_bytes(request)))
@@ -189,6 +207,38 @@ def correct(source, rules, *, projection=None, bundle_dir=None, operation_key=No
     result = run_job(receipt.job_id, store=store, authority=authority) if wait else (
         ProviderEnvelope("submit", receipt.job_id, receipt, store.job_status(receipt.job_id).status))
     return replace(result, operation="correct", receipt=receipt)
+
+
+def dictionary_contribution(envelope, bundle, rules, store, *, authority=None):
+    """Attach an optional local contribution to the original job result."""
+    from .result import Bundle, status_word
+
+    if envelope.status is None or envelope.status.processing is not Processing.SUCCEEDED:
+        return envelope
+    original = envelope.data or {}
+    digest = original.get("manifest_sha256")
+    if not digest:
+        return envelope
+    try:
+        contribution = correct(bundle, rules, store=store, authority=authority,
+                               manifest_sha256=digest, only_matches=True)
+    except ProviderFailure as exc:
+        binding = {"state": "unavailable", "problems": [exc.problem.to_dict()]}
+    except OSError:
+        binding = {"state": "unavailable", "problems": [
+            Problem.make(ErrorCode.STORAGE_FAILURE, "Dictionary correction storage could not be used").to_dict()]}
+    else:
+        if contribution is None:
+            return envelope
+        data = contribution.data or {}
+        binding = {"state": status_word(contribution.status, contribution.problems)}
+        if "corrected_projection_id" in data:
+            binding.update(bundle=Bundle(data["bundle_dir"], data["content_job_id"], data["bundle_id"],
+                                        data["manifest_sha256"]).to_dict(),
+                           projection_id=data["corrected_projection_id"])
+        if contribution.problems:
+            binding["problems"] = [problem.to_dict() for problem in contribution.problems]
+    return replace(envelope, data={**original, "dictionary_correction": binding})
 
 
 def run_correction(identifier, snapshot, *, store, authority):

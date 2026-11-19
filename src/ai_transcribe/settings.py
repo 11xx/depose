@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _PLAIN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
@@ -45,6 +45,7 @@ class Settings:
     """What the settings file holds: request fields at its top level, and named setups of request fields."""
     values: dict
     setups: dict
+    dictionary_recipients: dict = field(default_factory=dict)
 
 
 def read(path: Path | None = None) -> Settings:
@@ -72,9 +73,18 @@ def read(path: Path | None = None) -> Settings:
     named = document.pop("setups", {})
     if not isinstance(named, dict):
         raise refusal("setups", f"{path}: setups: expected a table of named setups")
-    setups = {}
+    setups, allowed = {}, {}
     for name, fields in named.items():
         if shown_name(name) != name:
             raise unknown_key("setups.(name withheld)", str(path))
+        if isinstance(fields, dict) and "dictionary" in fields:
+            from .dictionary import recipients
+            config = fields.pop("dictionary")
+            if not isinstance(config, dict) or set(config) != {"recipients"}:
+                raise refusal("dictionary", "A setup dictionary table takes only recipients")
+            try:
+                allowed[name] = recipients(config["recipients"])
+            except ValueError as exc:
+                raise refusal("dictionary.recipients", str(exc)) from None
         setups[name] = flatten(fields, f"{path}: [setups.{name}]")
-    return Settings(flatten(document, str(path)), setups)
+    return Settings(flatten(document, str(path)), setups, allowed)

@@ -527,7 +527,9 @@ class CloudEngine:
             return response, learned
 
     def request(self, route, audio, extension, context):
-        return self.adapter.request(_candidate(route, context), AudioPayload(audio, extension), context)
+        from .dictionary import options
+        candidate = _candidate(route, context)
+        return self.adapter.request(candidate, AudioPayload(audio, extension), options(candidate, context))
 
     def native(self, candidate, raw, chunk, request_data, context=None):
         route = f"{candidate.backend}:{candidate.model}" if candidate is not None else self.adapter.backend

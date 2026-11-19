@@ -82,7 +82,10 @@ def main(argv, *, prog="ai-transcribe"):
     enrichment.add_argument("--json", action="store_true")
     correction = commands.add_parser("correct", help="Publish a literal-rule correction of a complete projection")
     correction.add_argument("source", help="Job handle or evidence bundle")
-    correction.add_argument("--rules", type=Path, required=True, help="ai-transcribe-correction-rules/1 JSON document")
+    rule_source = correction.add_mutually_exclusive_group(required=True)
+    rule_source.add_argument("--rules", type=Path, help="ai-transcribe-correction-rules/1 JSON document")
+    rule_source.add_argument("--dictionary", action="store_true", help="Use the personal dictionary")
+    correction.add_argument("--setup", help="Scope for dictionary rules (default: evidence)")
     correction.add_argument("--projection", help="Projection ID; defaults to the primary or latest contribution")
     correction.add_argument("--bundle-dir")
     correction.add_argument("--operation-key")
@@ -106,7 +109,14 @@ def main(argv, *, prog="ai-transcribe"):
                                     source_path=args.source_path)
                 elif args.command == "correct":
                     from .correct import correct
-                    result = correct(args.source, args.rules, projection=args.projection, bundle_dir=args.bundle_dir,
+                    if args.dictionary:
+                        from .dictionary import correction_rules
+                        rules = correction_rules(args.setup or "evidence")
+                    elif args.setup:
+                        raise invalid("setup", "--setup requires --dictionary")
+                    else:
+                        rules = args.rules
+                    result = correct(args.source, rules, projection=args.projection, bundle_dir=args.bundle_dir,
                                      operation_key=args.operation_key)
                 elif args.operation == "compact":
                     from .jobs import JobStore

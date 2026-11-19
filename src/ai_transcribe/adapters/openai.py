@@ -10,6 +10,7 @@ from .multipart import multipart_request
 from .response import observations, speaker_evidence
 
 OPENAI_ENDPOINT = "https://api.openai.com/v1/audio/transcriptions"
+_KEYWORD_MODEL = "gpt-transcribe"
 
 
 def _openai_form_data(
@@ -39,7 +40,7 @@ def _openai_form_data(
     else:
         data["response_format"] = "json"
 
-    if model == "gpt-transcribe":
+    if model == _KEYWORD_MODEL:
         if language:
             data["languages[]"] = list(language)
         if keywords:
@@ -112,6 +113,14 @@ class OpenAIAdapter:
             return "mp3"
         if "m4a" in facts.container.split(",") and facts.codec == "aac":
             return "m4a"
+        return None
+
+    def dictionary_control(self, candidate):
+        # These controls share the direct route's per-minute audio tariff.
+        if candidate.model == _KEYWORD_MODEL and candidate.capabilities.keywords:
+            return "keywords"
+        if candidate.capabilities.prompt:
+            return "prompt"
         return None
 
     def request(self, candidate, source, options):

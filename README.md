@@ -303,6 +303,14 @@ prints the transcript's path and the cost report; `ai-transcribe provide
 SOURCE --bundle-dir DIR` is `run` over the `evidence` setup that prints the
 job's envelope. Both take the same flags, `--setup`, `--request` and `--set`.
 
+## Personal dictionary
+
+Use `ai-transcribe dictionary add TERM` to keep a term for future calls.
+A setup can authorize specific routes to receive vocabulary. The dictionary
+can also correct explicit mishearings locally, including in the `notes` setup.
+See the [personal dictionary guide](docs/personal-dictionary.md) for the
+file format, recipient policy and verified correction contributions.
+
 ## Usage report
 
 ```bash
