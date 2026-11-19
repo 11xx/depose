@@ -153,24 +153,24 @@ def test_stat_changes_rehash_even_when_snapshot_bytes_match(snapshot, monkeypatc
     assert len(calls) == len(model["manifest"]["files"])
 
 
-@pytest.mark.parametrize("command", [["local", "status", "--verify"], ["models", "verify"],
-                                      ["models", "verify", "example-model"]])
+@pytest.mark.parametrize("command", [["local", "runtime", "status", "--verify"], ["local", "model", "verify"],
+                                      ["local", "model", "verify", "example-model"]])
 def test_explicit_borrowed_verification_bypasses_and_invalidates_cache(snapshot, monkeypatch, capsys, command):
-    from ai_transcribe.local.cli import main
+    from ai_transcribe.cli import main
     paths, root, *_ = snapshot
     register(snapshot)
     verify_model("example-model", paths=paths, force=False)
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
     monkeypatch.setattr("ai_transcribe.local.snapshot.file_digest", lambda path: "0" * 64)
-    assert main(["local", "status"]) == 0
+    assert main(["local", "runtime", "status"]) == 0
     assert json.loads(capsys.readouterr().out)["models"][0]["verified"]
-    assert main(command) == (0 if command[0] == "local" else 1)
+    assert main(command) == (0 if command[1] == "runtime" else 1)
     output = capsys.readouterr()
-    if len(command) == 3 and command[1] == "verify":
+    if len(command) == 4 and command[1] == "model":
         assert json.loads(output.err)["error"]["code"] == "model-not-verified"
     else:
         value = json.loads(output.out)
-        assert not (value["models"] if command[0] == "local" else value)[0]["verified"]
+        assert not (value["models"] if command[1] == "runtime" else value)[0]["verified"]
     assert not model_status(paths)[0]["verified"]
 
 

@@ -707,12 +707,11 @@ def report_custody(records):
         print(line, file=sys.stderr)
 
 
-def main(argv, *, prog="ai-transcribe custody"):
+def main(argv, *, prog="ai-transcribe evidence custody"):
     from . import keys
     keys.adopt_environment()
     from .domain import Processing, ProviderEnvelope, Status
-    from .commands import Parser
-    from .result import envelope_exit_code
+    from .commands import Parser, emit_envelope
 
     parser = Parser(prog=prog)
     commands = parser.add_subparsers(dest="command")
@@ -753,5 +752,4 @@ def main(argv, *, prog="ai-transcribe custody"):
         result = ProviderEnvelope(operation, status=Status(Processing.FAILED), problems=(exc.problem,))
     except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         result = ProviderEnvelope(operation, status=Status(Processing.FAILED), problems=(invalid("custody", str(exc)).problem,))
-    print(result.to_bytes().decode(), end="")
-    return envelope_exit_code(result)
+    return emit_envelope(result, "--json" in argv)

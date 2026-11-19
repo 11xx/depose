@@ -92,6 +92,7 @@ class Result(Wire):
     layer_observations: dict[str, Any] | None = absent_when_none()
     dictionary_correction: dict[str, Any] | None = absent_when_none()
 
+    coverage: dict[str, Any] | None = absent_when_none()
     export_path: str | None = absent_when_none()
     execution: dict[str, Any] | None = absent_when_none()
     diagnostics: tuple[str, ...] | None = absent_when_none()
@@ -212,22 +213,30 @@ def render(result: Result) -> tuple[str, str]:
         lines.append("Cost: " + "; ".join(f"{name} ${amount:.6f}" for name, amount in (("estimated", estimated), ("reported", reported))
                                          if amount is not None))
     if result.execution:
-        from .everyday import cost_lines
+        from .everyday import cost_lines, reconcile_hint
 
         for fallback in result.execution["fallbacks"]:
             label = "Recorded fallback" if result.reused else "Fallback decision"
             lines.append(f"{label}: {fallback['from']} -> {fallback['to']} ({fallback['reason']})")
-        lines.extend(cost_lines(result.execution, reused=result.reused, bundle=result.bundle.path))
+        lines.extend(cost_lines(result.execution, reused=result.reused, bundle=result.bundle.path if result.bundle else None,
+                                include_hint=False))
     elif result.operation == "run" and not result.route and estimated == reported == 0:
         lines.append("Task cost: $0 (no inference ran)")
+    if result.coverage:
+        covered = sum(end - start for start, end in result.coverage.get("covered", ()))
+        missing = sum(end - start for start, end in result.coverage.get("missing", ()))
+        lines.append(f"Coverage: {covered:g}s covered, {missing:g}s missing")
     if result.timings:
         stages = sorted(result.timings, key=lambda stage: STAGES.index(stage) if stage in STAGES else len(STAGES) - 1)
         lines.append("Timings: " + ", ".join(f"{stage} {result.timings[stage]:.2f}s" for stage in stages))
     if result.bundle:
+        lines.append(f"Job: {result.bundle.job_id}")
         lines.append(f"Bundle: {result.bundle.path}")
     if result.dictionary_correction:
         correction = result.dictionary_correction
         lines.append(f"Dictionary correction: {correction['bundle']['path']}" if "bundle" in correction
                      else f"Dictionary correction: {correction['state']}")
+    if result.execution:
+        lines.extend(reconcile_hint(result.execution, result.bundle.path if result.bundle else None))
     output = result.export_path or result.text
     return (output + "\n" if output else ""), "\n".join(lines) + "\n"

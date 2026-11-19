@@ -69,7 +69,7 @@ def test_explicit_unavailable_or_unverifiable_route_has_no_substitution(policy):
     skipped = next(entry for entry in resolved.skipped if entry.route.id == resolved.route)
     assert skipped.reason == "ineligible" and skipped.eligibility_reasons == ("cost-unverifiable",)
     response, resolved = plan(policy, route="local:faster-whisper:cuda:large-v3")
-    assert not resolved.routes and response.problems[0].recovery[0].operation == "provider list"
+    assert not resolved.routes and response.problems[0].recovery[0].operation == "model list"
 
 
 def test_required_speakers_with_local_preference_and_no_fallback_offers_both_recoveries(policy, tmp_path):

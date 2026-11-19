@@ -96,7 +96,7 @@ Mapping and codec-set iteration order do not affect the digest; route metadata
 and preset candidate order do. Installed assets and credentials are separate
 observations and do not change catalog identity.
 
-## Provider listing
+## Model listing
 
 ```python
 from ai_transcribe.provider import ProviderBounds, ProviderPolicy, provider_list
@@ -113,7 +113,7 @@ counts state total, returned, omitted and eligible routes. The page also retains
 the policy the request states. Limits are 1..100;
 each cursor binds the duration, the request, the catalog and observed route state.
 Asset, credential, price or policy changes refuse continuation with
-`scope-advanced`, naming `provider list` as recovery. Invalid cursors receive
+`scope-advanced`, naming `model list` as recovery. Invalid cursors receive
 `invalid-request`. Restarting observes the current scope.
 
 Every route carries engine/model identity, native versus chunk-only segment
@@ -222,7 +222,7 @@ verifies its model before engine import using the same persistent record,
 rehashing whenever stat facts differ. Inference evidence records runtime and
 model verification as `full-sha256` or `stat-matched-record`, with `hashed_at`,
 `hash_method` and `observed_at`. Planning skips local asset observation when
-the request permits only cloud routes; provider listing
+the request permits only cloud routes; model listing
 observes all routes.
 Borrowed verification also keys reuse on resolved blob identities and their
 complete stat facts, retaining the full hashing time separately from each
@@ -534,19 +534,21 @@ integrity independently of processing. Envelopes carry a manifest handle and
 bundle directory, never transcript bodies. Reading the projection is explicit.
 
 ```bash
-ai-transcribe provide /path/to/media.webm --bundle-dir /path/to/bundle \
-  --info-json /path/to/media.info.json --engine faster-whisper --model large-v3 \
+ai-transcribe run --setup evidence /path/to/media.webm --bundle-dir /path/to/bundle \
+  --info-json /path/to/media.info.json --model faster-whisper:large-v3 \
   --offline --json
-ai-transcribe provide 'https://example.invalid/media' --bundle-dir /path/to/bundle \
+ai-transcribe run --setup evidence 'https://example.invalid/media' --bundle-dir /path/to/bundle \
   --preset balanced --max-cost 0.20 --price-max-age-days 90 --json
-ai-transcribe provide /path/to/media.webm --bundle-dir /path/to/retry-bundle \
-  --engine faster-whisper --model large-v3 --profile cuda \
+ai-transcribe run --setup evidence /path/to/media.webm --bundle-dir /path/to/retry-bundle \
+  --model faster-whisper:large-v3 --profile cuda \
   --compute-type int8_float16 --offline --json
-ai-transcribe jobs status JOB_ID --json
-ai-transcribe provider list --json
+ai-transcribe evidence view JOB_ID --status
+ai-transcribe model list --json
 ```
 
-The command surface prints one JSON envelope. `provider list` also accepts
+The command surface prints one JSON document with `--json`. `run` emits an
+`ai-transcribe-result/1` result, and `model list` emits the bounded
+`ai-transcribe-provider/1` route inventory. `model list` also accepts
 duration, offline, cost, price-age, page limit and cursor options. Exit codes
 are 0 for complete, 1 for failed, 2 for invalid, 3 for partial, 4 for unavailable,
 and 130 for interrupted. Media refused before its chunk plan exists, during
@@ -903,13 +905,13 @@ assert verify_conversion("/path/to/bundle", "/path/to/exports/transcript.md") ==
 ```
 
 ```bash
-ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
+ai-transcribe evidence export /path/to/bundle --projection PROJECTION_ID \
   --format md --output /path/to/exports/transcript.md --json
-ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
+ai-transcribe evidence export /path/to/bundle --projection PROJECTION_ID \
   --format segments-jsonl --output /path/to/exports/segments.jsonl
-ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
+ai-transcribe evidence export /path/to/bundle --projection PROJECTION_ID \
   --format vtt --output /path/to/exports/transcript.vtt
-ai-transcribe convert /path/to/bundle --projection PROJECTION_ID \
+ai-transcribe evidence export /path/to/bundle --projection PROJECTION_ID \
   --format srt --output /path/to/exports/transcript.srt
 ```
 
@@ -1017,7 +1019,7 @@ typed code, field and recovery operation where recovery is possible.
 projection and publishes a contribution with a separately identified corrected
 projection. It uses no provider, credential or network, and it refuses a
 selected window that failed, was truncated or never ran.
-`ai-transcribe correct JOB_ID --rules RULES.json` is the command form.
+`ai-transcribe evidence correct JOB_ID --rules RULES.json` is the command form.
 [Transcript corrections](transcript-corrections.md) defines the rules, the
 completeness check, the transformation record, the normalized exports and the
 guarantees about timed words and confidence.
@@ -1487,7 +1489,7 @@ job snapshot, independently of outcome status.
 only divergent spans and nearby reference words. The CLI equivalent is:
 
 ```bash
-ai-transcribe convert /path/to/bundle --projection PRIMARY_PROJECTION_ID \
+ai-transcribe evidence export /path/to/bundle --projection PRIMARY_PROJECTION_ID \
   --compare OTHER_PROJECTION_ID --format diff-md --output /path/to/transcript.diff.md
 ```
 
@@ -1659,8 +1661,8 @@ result = enrich("/srv/media/evidence", align=True, language="pt")
 ```
 
 ```bash
-ai-transcribe enrich JOB_ID --align --language pt --json
-ai-transcribe enrich /srv/media/evidence --identify-language --profile cpu --json
+ai-transcribe evidence enrich JOB_ID --align --language pt --json
+ai-transcribe evidence enrich /srv/media/evidence --identify-language --profile cpu --json
 ```
 
 `enrich` accepts a verified source job or bundle and explicit alignment and/or
@@ -1730,10 +1732,10 @@ and ordering are independent catalog choices.
 
 ## Feature discovery
 
-`ai-transcribe features --json` reports a closed feature vocabulary per catalog
-route; `--model openrouter:elevenlabs/scribe-v2` selects one route. Discovery reads
-only the catalog and never accesses credentials, models, audio or a provider.
-`provider list --json` includes the same descriptors alongside eligibility.
+`ai-transcribe model compare --json` reports a closed feature vocabulary per catalog
+route. `model show openrouter:elevenlabs/scribe-v2 --json` returns one catalog entry.
+These commands read local catalog observations without checking credentials or dispatching inference.
+`model list --json` includes the same descriptors alongside eligibility.
 
 A `qualified` descriptor binds a retained fixture hash to the exact transport,
 requested and reported model, supplier, options, response format and timestamp

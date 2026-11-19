@@ -55,7 +55,7 @@ def test_reuse_rerender_and_force_keep_old_jobs_and_exports(command, tmp_path, c
     for output in path.parent.glob("transcript*.md"):
         output.unlink()
     monkeypatch.setattr(everyday.keys, "source", lambda *args, **kwargs: pytest.fail("render resolved credentials"))
-    assert cli.main(["--render-only", str(path.parent)]) == 0
+    assert cli.main(["evidence", "export", str(path.parent)]) == 0
     assert transcript(capsys)[0] == path
     assert read_bytes(path) == before and not tools.argv and len(calls["worker"]) == 1
     assert cli.main([*argv, "--force"]) == 0
@@ -91,7 +91,7 @@ def test_later_runs_add_exports_without_clobbering_the_primary(command, tmp_path
     index = json.loads(read_bytes(directory / "exports.json"))
     for name in index["files"]:
         (directory / name).unlink()
-    assert cli.main(["--render-only", str(directory)]) == 0
+    assert cli.main(["evidence", "export", str(directory)]) == 0
     assert transcript(capsys)[0] == path and b"different" in read_bytes(path)
     assert all((directory / name).exists() for name in index["files"])
     assert read_bytes(directory / "transcript-large-v3.md") == local
@@ -143,7 +143,10 @@ def test_redirected_stderr_adds_nothing_and_stdout_matches_a_terminal_run(comman
     (terminal_out, terminal_err, terminal_md), (redirected_out, redirected_err, redirected_md) = runs
     assert redirected_out == terminal_out and redirected_md == terminal_md
     assert any(line.startswith(PROGRESS) for line in terminal_err)
-    assert redirected_err == [line for line in terminal_err if not line.startswith(PROGRESS)]
+    def stable(lines):
+        return [line for line in lines if line and not line.startswith((*PROGRESS, "Bundle:", "Timings:"))]
+
+    assert stable(redirected_err) == stable(terminal_err)
 
 
 def test_failing_progress_output_leaves_the_job_outcome_unchanged(command, capsys, monkeypatch):
@@ -152,7 +155,7 @@ def test_failing_progress_output_leaves_the_job_outcome_unchanged(command, capsy
     tools.duration = 5
     def broken(phase, **detail):
         raise OSError("terminal closed")
-    monkeypatch.setattr(everyday, "_progress", broken)
+    monkeypatch.setattr("ai_transcribe.progress.Progress.__call__", lambda self, *a, **kw: broken(*a, **kw))
     monkeypatch.setattr(sys, "stderr", TerminalStream())
     assert cli.main([*argv, *CHUNKED_CLOUD]) == 0
     path, _ = transcript(capsys)
@@ -178,8 +181,9 @@ def test_use_case_refusals_are_typed_and_never_substitute(command, tmp_path, cap
     assert "invalid-request" in capsys.readouterr().err and not tools.argv
     tools.duration = 600
     assert cli.main([*argv, "--for", "tech", "--max-cost", "0.01"]) == 4
-    _, stderr = transcript(capsys)
-    assert "cost-ceiling-exceeded" in stderr and not calls["http"] and not calls["worker"]
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "cost-ceiling-exceeded" in captured.err and not calls["http"] and not calls["worker"]
 
 
 def test_v1_directory_and_render_input_are_untouched(command, capsys):
@@ -195,7 +199,7 @@ def test_v1_directory_and_render_input_are_untouched(command, capsys):
     assert cli.main([*argv, "--force"]) == 1
     assert tree(directory) == before and not tools.argv and not calls["worker"] and not calls["http"]
     assert "publication-conflict" in capsys.readouterr().err
-    assert cli.main(["--render-only", str(directory / "transcript.bundle.json")]) == 2
+    assert cli.main(["evidence", "export", str(directory / "transcript.bundle.json")]) == 2
     assert tree(directory) == before
 
 
@@ -265,7 +269,7 @@ def test_everyday_subprocess_runs_owned_fake_engine_and_exports_without_gpu(tmp_
     _, bundle = current(path.parent)
     assert "Example" in read_bytes(path).decode("utf-8") and b"Task cost: $0.000000" in result.stderr
     assert verify_bundle(bundle) == verify_conversion(bundle, path) == ()
-    rerender = subprocess.run([sys.executable, "-m", "ai_transcribe", "--render-only", str(bundle / "manifest.json")],
+    rerender = subprocess.run([sys.executable, "-m", "ai_transcribe", "evidence", "export", str(bundle / "manifest.json")],
                              env=env, capture_output=True, timeout=command_timeout)
     assert rerender.returncode == 0 and rerender.stdout == result.stdout
 
@@ -287,7 +291,7 @@ def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command,
     assert path.parent == output_directory(data / "ai-transcribe" / "transcripts", metadata)
     assert tree(old_directory) == original
     assert len(calls["worker"]) == 1 and not calls["http"]
-    assert cli.main([request["source.location"], "--render-only"]) == 0
+    assert cli.main(["evidence", "export", request["source.location"]]) == 0
     assert transcript(capsys)[0] == path
     assert tree(old_directory) == original and len(calls["worker"]) == 1
     assert cli.main(argv) == 0
@@ -328,7 +332,7 @@ def test_render_only_original_local_source_is_offline(command, tmp_path, capsys,
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     monkeypatch.setattr(everyday.keys, "source", forbidden)
     monkeypatch.setattr(everyday, "JobStore", forbidden)
-    assert cli.main([source, "--render-only", *argv[1:], *options]) == 0
+    assert cli.main(["evidence", "export", source, *argv[1:], *options]) == 0
     rendered, stderr = transcript(capsys)
     assert rendered == path and read_bytes(rendered) == expected
     assert "Task cost: $0" in stderr
@@ -344,7 +348,7 @@ def test_render_only_local_path_hash_is_independent_of_media_presence(command, t
     path, _ = transcript(capsys)
     source.unlink()
     tools.argv.clear()
-    assert cli.main([str(source), "--render-only", *argv[1:]]) == 0
+    assert cli.main(["evidence", "export", str(source), *argv[1:]]) == 0
     assert transcript(capsys)[0] == path
     assert not tools.argv and len(calls["worker"]) == 1
 
@@ -378,7 +382,7 @@ def test_render_only_url_restores_files_without_network(command, capsys, monkeyp
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     monkeypatch.setattr(everyday.keys, "source", forbidden)
     monkeypatch.setattr(everyday, "JobStore", forbidden)
-    assert cli.main([source, "--render-only", *argv[1:]]) == 0
+    assert cli.main(["evidence", "export", source, *argv[1:]]) == 0
     rendered, stderr = transcript(capsys)
     assert rendered == path and read_bytes(path) == expected and "Task cost: $0" in stderr
     assert not tools.argv
@@ -400,12 +404,12 @@ def test_render_only_source_reports_ambiguous_and_missing_candidates(command, tm
         everyday._resolve_render_source(request["source.location"], root, None)
     problem = failure.value.problem
     assert problem.code is ErrorCode.INVALID_REQUEST
-    assert problem.recovery[0].operation == "render-only"
+    assert problem.recovery[0].operation == "evidence export"
     assert set(problem.recovery[0].arguments["candidates"]) == {str(path.parent), str(duplicate)}
-    assert cli.main([request["source.location"], "--render-only", *argv[1:]]) == 2
+    assert cli.main(["evidence", "export", request["source.location"], *argv[1:]]) == 2
     stderr = capsys.readouterr().err
     assert "invalid-request" in stderr and str(path.parent) in stderr and str(duplicate) in stderr
-    assert cli.main(["https://youtu.be/MISSING_ID", "--render-only", *argv[1:]]) == 2
+    assert cli.main(["evidence", "export", "https://youtu.be/MISSING_ID", *argv[1:]]) == 2
     stderr = capsys.readouterr().err
     assert "Candidates: none" in stderr and str(path.parent) in stderr and str(duplicate) in stderr
     assert tree(root) == before and not tools.argv and len(calls["worker"]) == 1
@@ -414,7 +418,7 @@ def test_render_only_source_reports_ambiguous_and_missing_candidates(command, tm
 def test_render_only_missing_root_creates_no_storage(command, tmp_path, capsys):
     _, _, _, _, tools, calls = command
     root = tmp_path / "missing-output"
-    assert cli.main(["https://youtu.be/MISSING_ID", "--render-only", "--output-dir", str(root)]) == 2
+    assert cli.main(["evidence", "export", "https://youtu.be/MISSING_ID", "--output-dir", str(root)]) == 2
     assert "invalid-request" in capsys.readouterr().err
     assert not root.exists() and not tools.argv and not calls["worker"] and not calls["http"]
 

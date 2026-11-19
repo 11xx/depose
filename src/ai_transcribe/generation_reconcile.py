@@ -111,12 +111,11 @@ def reconcile_bundle(source, *, bundle_dir=None, transport=None):
               "outcome": outcome_ref.to_dict(), **cost_report(budget), "actual_cost_usd": outcome_data["actual_cost_usd"]})
 
 
-def main(argv, *, prog="ai-transcribe reconcile"):
+def main(argv, *, prog="ai-transcribe evidence reconcile"):
     from . import keys
     keys.adopt_environment()
-    from .commands import Parser, interruptible
+    from .commands import Parser, emit_envelope, interruptible
     from .domain import ErrorCode, Problem, ProviderFailure
-    from .result import envelope_exit_code
     parser = Parser(prog=prog, description="Look up unresolved generations from local evidence without transcription.")
     parser.add_argument("bundle")
     parser.add_argument("--bundle-dir", type=Path, help="Publish a separate reconciliation bundle")
@@ -132,5 +131,4 @@ def main(argv, *, prog="ai-transcribe reconcile"):
             ErrorCode.INVALID_REQUEST, "Reconciliation requires readable local evidence and writable separate storage"),))
     except KeyboardInterrupt:
         result = ProviderEnvelope("reconcile", status=Status(Processing.CANCELLED))
-    print(result.to_bytes().decode(), end="")
-    return envelope_exit_code(result)
+    return emit_envelope(result, "--json" in argv)

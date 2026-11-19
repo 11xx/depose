@@ -116,7 +116,7 @@ def load_config(path: Path) -> dict[str, Any]:
 
 def build_plan(config: dict[str, Any], args: argparse.Namespace) -> list[PlanItem]:
     settings = config.get("settings", {})
-    command = shlex.split(str(settings.get("command") or "uv run ai-transcribe"))
+    command = shlex.split(str(settings.get("command") or "uv run ai-transcribe run"))
     output_root = resolve_path(settings.get("output_root") or "war/runs")
     default_profile = args.profile or str(settings.get("profile") or "balanced-best")
     default_timestamps = str(settings.get("default_timestamps") or "chunk")

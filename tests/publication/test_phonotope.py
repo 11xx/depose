@@ -124,7 +124,7 @@ def test_unsupported_contract_is_unavailable_with_recovery(context, tmp_path, mo
     assert result.status.processing is (Processing.UNAVAILABLE if required else Processing.SUCCEEDED)
     problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_UNAVAILABLE)
     assert "Unsupported phonotope contract" in problem.message and "/2; expected" in problem.message
-    assert [r.operation for r in problem.recovery] == ["local register", "submit"]
+    assert [r.operation for r in problem.recovery] == ["local runtime register", "submit"]
     assert "compatible phonotope executable" in problem.recovery[0].arguments["recovery"]
     assert [(c["core_start"], c["core_end"]) for c in chunks] == ([] if required else [(0, 60), (60, 100)])
     layer = next(r.data["layers"]["regions"] for r in records(Path(request["output.bundle_dir"])) if r.kind == "evidence-layers")

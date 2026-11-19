@@ -283,7 +283,7 @@ def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False)
     problems = () if ordered else (
         Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No requested route is eligible",
                      arguments={"selection": {"route": route, "preset": preset, "backend": backend, "use_case": use_case}},
-                     remaining_capabilities=("provider list", "local status", "models verify")),
+                     remaining_capabilities=("model list", "local runtime status", "local model verify")),
     )
     if explicit and not ordered and (dynamic or by_id[route].price_evidence["freshness"] == "stale"
                                      or "tariff" in by_id[route].price_evidence):

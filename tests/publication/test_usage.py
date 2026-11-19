@@ -251,7 +251,7 @@ def test_everyday_reuse_and_render_only(context, ledger, tmp_path, capsys):
     result = engine.result("run", second)
     assert result.reused and first.bundle == second.bundle and result.cost.reported_usd == 0
     assert result.text == "Synthetic text." and len(posted) == 1
-    assert cli.main(["--render-only", str(second.bundle), "--output-dir", request["output.dir"]]) == 0
+    assert cli.main(["evidence", "export", str(second.bundle), "--output-dir", request["output.dir"]]) == 0
     capsys.readouterr()
     initial, cached = rows(ledger)
     assert (initial["surface"], cached["surface"], cached["reused"]) == ("everyday", "run", True)

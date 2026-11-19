@@ -182,7 +182,10 @@ def _human(document):
 
 def main(argv):
     keys.adopt_environment()
-    parser = argparse.ArgumentParser(prog="ai-transcribe usage", description="Report persisted transcription usage.")
+    from .commands import Parser, emit, respond
+
+    parser = Parser(prog="ai-transcribe usage", description="Report persisted transcription usage.",
+                    epilog="Use --by to group rows or --json for the default report.")
     parser.add_argument("--by", choices=DIMENSIONS, default="route", help="Group by route (default), observed model, setup or caller tag")
     parser.add_argument("--since", type=_bound, help="Inclusive ISO date or timestamp (UTC if no offset)")
     parser.add_argument("--until", type=_bound, help="Exclusive ISO date or timestamp (UTC if no offset)")
@@ -191,9 +194,19 @@ def main(argv):
     parser.add_argument("--setup", help="Select a setup name")
     parser.add_argument("--caller", help="Select a caller tag")
     parser.add_argument("--json", action="store_true", help="Print the ai-transcribe-usage/1 report")
-    args = parser.parse_args(argv)
-    if args.since is not None and args.until is not None and args.until <= args.since:
-        parser.error("--until must follow --since")
+    if not argv:
+        parser.print_help()
+        return 0
+
+    def arguments():
+        args = parser.parse_args(argv)
+        if args.since is not None and args.until is not None and args.until <= args.since:
+            parser.error("--until must follow --since")
+        return args
+
+    args = respond("usage", arguments)
+    if not hasattr(args, "by"):
+        return emit(args, "--json" in argv)
     try:
         document = report(args.by, args.since, args.until, {key: getattr(args, key) for key in DIMENSIONS})
     except OSError:

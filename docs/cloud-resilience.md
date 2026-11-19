@@ -261,7 +261,7 @@ request's ID that returns 404 until that allowance runs out, oldest dispatch
 first, so metadata published seconds after the transcription still confirms the
 identity; failed requests' IDs keep three attempts. A configured zero disables
 that phase as well. Remaining confirmations can be retrieved with
-`ai-transcribe reconcile` after the transcript is available. Network operations have a timeout of at
+`ai-transcribe evidence reconcile` after the transcript is available. Network operations have a timeout of at
 most two seconds, clipped to the remaining scheduling allowance; an operation
 already in progress can finish beyond that allowance. Responses are capped at
 256 KiB. Lookups are serialized across jobs in the process, with at least
@@ -313,8 +313,8 @@ cost is unconfirmed. Confirmed lookup charges replace their reservations only
 after dispatches have stopped, including a confirmed zero for a failed request.
 Estimates govern admission during transcription; reconciliation cannot
 retroactively make a refused retry executable.
-The CLI cost report ends with a one-line `ai-transcribe reconcile` hint when
-an unresolved request has a generation ID, including reused jobs and render-only
+The CLI cost report ends with a one-line `ai-transcribe evidence reconcile` hint when
+an unresolved request has a generation ID, including reused jobs and regenerated
 exports. The hint names the retained bundle; requests without a generation ID
 require billing evidence from another source. Reusing a reconciliation contribution
 also reports the bundle containing its latest cost outcome.
@@ -322,9 +322,9 @@ also reports the bundle containing its latest cost outcome.
 ### Later reconciliation
 
 ```sh
-ai-transcribe reconcile /srv/media/evidence \
+ai-transcribe evidence reconcile /srv/media/evidence \
   --bundle-dir /srv/media/reconciled-evidence --json
-ai-transcribe /srv/media/reconciled-evidence --render-only \
+ai-transcribe evidence export /srv/media/reconciled-evidence \
   --output-dir /srv/media/exports
 ```
 

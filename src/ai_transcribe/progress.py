@@ -17,7 +17,10 @@ class Progress:
 
     def finish(self):
         if self.width:
-            print(file=self.stream, flush=True)
+            try:
+                print(file=self.stream, flush=True)
+            except OSError:
+                pass
             self.width = 0
 
     def __call__(self, phase, **detail):

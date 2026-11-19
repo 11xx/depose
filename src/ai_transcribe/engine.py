@@ -100,7 +100,8 @@ def _private_result(request, values, cost):
         plan["layer_plan"] = values.layer_plan
     if plan is not None:
         plan.update(retention=request[RETENTION], processing="raw" if values.original_media else "staged",
-                    require_zdr=request["routing.zdr"], max_cost_usd=request["cloud.max_cost_usd"])
+                    require_zdr=request["routing.zdr"], max_cost_usd=request["cloud.max_cost_usd"],
+                    fallback=request["routing.fallback"])
     data = inference.data if inference else {}
     route = projection.header.options.get("route") if projection else None
     if route is None and data.get("backend") and data.get("model"):
@@ -117,7 +118,7 @@ def _private_result(request, values, cost):
                   segments=segments(utterances) if projection else None,
                   language=values.language,
                   duration_seconds=values.duration, partial=_partial(status, text),
-                  layer_observations=values.layer_observations)
+                  layer_observations=values.layer_observations, execution=values.execution)
 
 
 def _partial(status, text):
@@ -136,7 +137,7 @@ def result(operation: str, outcome: Outcome) -> Result:
     status = status_word(envelope.status, envelope.problems)
     if outcome.bundle is None:
         return Result(operation, status, duration_seconds=outcome.call_duration, cost=outcome.call_cost or Cost(), **common)
-    verified = everyday._result_records(outcome.bundle, envelope)
+    verified = outcome.verified or everyday._result_records(outcome.bundle, envelope)
     if verified is None:
         return Result(operation, status, duration_seconds=outcome.call_duration,
                       cost=outcome.call_cost if outcome.call_duration is not None and outcome.call_cost else Cost(),
@@ -157,6 +158,9 @@ def result(operation: str, outcome: Outcome) -> Result:
         language = reading_language(inference, header, {f"records/{r.id}.json": r for r in records})
     layers = next((r.data["layers"] for r in records if r.kind == "evidence-layers"), {})
     report = everyday.run_report(outcome.records or records)
+    retained_coverage = next((r.data.get("coverage") for r in records if r.kind == "transcription-summary"), None)
+    coverage = ({key: retained_coverage[key] for key in ("counts", "covered", "missing") if key in retained_coverage}
+                if isinstance(retained_coverage, dict) else None)
     plans = [r.data for r in records if r.kind == "route-plan" and "route" in r.data]
     plan = _plan_document(plans, cost.data.get("plan_sha256") if cost else None) if plans else None
     decision = next((r.data for r in records if r.kind == "layer-plan"), None)
@@ -168,7 +172,7 @@ def result(operation: str, outcome: Outcome) -> Result:
         plan.update(fallback=outcome.request["routing.fallback"], max_cost_usd=outcome.request["cloud.max_cost_usd"])
     export_path = str(outcome.transcript) if outcome.transcript and (text or status == "succeeded") else None
     return Result(operation, status, text=text, route=route, reported_model=reported,
-                  export_path=export_path, execution=report, diagnostics=outcome.notes or None,
+                  export_path=export_path, execution=report, diagnostics=outcome.notes or None, coverage=coverage,
                   segments=intervals, language=language, duration_seconds=duration,
                   partial=_partial(envelope.status, text),
                   layers=tuple(name for name, layer in layers.items() if layer.get("state") == "available"),

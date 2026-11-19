@@ -483,7 +483,7 @@ def test_corrupt_embedded_assets_require_intact_registration_without_retry(conte
     problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_UNAVAILABLE)
     assert "asset-integrity" in problem.message
     assert "Register an intact phonotope executable" in problem.recovery[0].arguments["recovery"]
-    assert [r.operation for r in problem.recovery] == ["local register", "submit"]
+    assert [r.operation for r in problem.recovery] == ["local runtime register", "submit"]
     assert not any(p.code in (ErrorCode.INVALID_REQUEST, ErrorCode.REGIONS_FAILED) for p in result.problems)
     assert [(c["core_start"], c["core_end"]) for c in chunks] == ([] if required else [(0, 60), (60, 100)])
     assert verify_bundle(Path(request["output.bundle_dir"])) == ()

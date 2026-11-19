@@ -9,8 +9,8 @@ from ai_transcribe.evidence import verify_bundle, read_bytes
 
 @pytest.mark.parametrize("mode", ["digest", "full"])
 def test_the_retention_flag_sets_what_a_bundle_keeps_of_each_cloud_request(mode):
-    from ai_transcribe.provider_cli import provide_request
-    request = provide_request(["example.wav", "--bundle-dir", "example-bundle", "--request-retention", mode])
+    from ai_transcribe.commands import parse_run_request
+    request = parse_run_request(["--setup", "evidence", "example.wav", "--bundle-dir", "example-bundle", "--request-retention", mode])
     assert request["evidence.requests"] == mode
 
 

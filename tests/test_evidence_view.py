@@ -85,9 +85,8 @@ def test_stdin_evidence_result_binds_separate_readings_and_acquisition(context, 
 def test_read_checks_entire_closure_before_publishing_member(bundle, capsysbinary):
     """Reject a path outside the inventory or disclosure of intact bytes from a broken closure."""
     path = f"projections/{TIMED}.jsonl"
-    for operation in ("read", "cat"):
-        assert main(["evidence", operation, str(bundle), path]) == 0
-        assert capsysbinary.readouterr().out == read_bytes(bundle / path)
+    assert main(["evidence", "read", str(bundle), path]) == 0
+    assert capsysbinary.readouterr().out == read_bytes(bundle / path)
     assert main(["evidence", "read", str(bundle), path, "--manifest-sha256", "0" * 64]) == 1
     mismatch = capsysbinary.readouterr()
     assert mismatch.out == b"" and b"bundle-invalid" in mismatch.err
@@ -163,20 +162,20 @@ def test_export_uses_the_selected_verified_projection(bundle, tmp_path, capsysbi
     assert output.read_bytes().startswith(b"WEBVTT")
 
 
-def test_nested_mutations_preserve_legacy_refusals(bundle, tmp_path, capsys):
-    """Refused delegated mutations return their usual envelope without touching the source."""
+def test_grouped_mutations_refuse_without_touching_the_source(bundle, tmp_path, capsys):
     before = snapshot(bundle)
     for arguments in (["correct", str(bundle), "--rules", str(tmp_path / "absent.json")],
                       ["enrich", str(bundle)],
                       ["reconcile", str(bundle)],
                       ["custody", "unregister", "invalid-job", str(bundle)]):
-        code = main(arguments)
-        legacy = json.loads(capsys.readouterr().out)
-        assert code in (1, 2) and legacy["problems"]
+        code = main(["evidence", *arguments, "--json"])
+        result = json.loads(capsys.readouterr().out)
+        assert code in (1, 2) and result["problems"]
         assert main(["evidence", *arguments]) == code
-        assert json.loads(capsys.readouterr().out) == legacy
+        shown = capsys.readouterr()
+        assert not shown.out
+        assert result["problems"][0]["code"] in shown.err
     assert snapshot(bundle) == before
-
 
 def test_empty_bundle_has_no_invented_default_reading(tmp_path, capsysbinary):
     """An empty, verified closure with no projection still has its recorded status and identity."""

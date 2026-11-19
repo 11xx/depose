@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import signal
 import sys
 import threading
@@ -10,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import setups
-from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Status
+from .domain import ErrorCode, Problem, ProviderEnvelope, ProviderFailure
 from .pipeline.scratch import scoped, spooled_source
 from .request import SCHEMA, TABLE, Request, add_flags, assignments, flag_values, flatten, refusal, unknown_key
 from .result import Result, refused, render
@@ -32,6 +33,10 @@ class Parser(argparse.ArgumentParser):
         super().__init__(*args, allow_abbrev=False, **kwargs)
 
     def error(self, message):
+        if message.startswith("unrecognized arguments:"):
+            message = "Unsupported arguments; see this command's --help"
+        message = re.sub(r"(invalid choice|invalid [^:]+ value): .+?(?= \(choose from|$)",
+                         r"\1", message)
         raise invalid("arguments", message)
 
 
@@ -147,6 +152,32 @@ def emit_envelope(result: ProviderEnvelope, as_json: bool) -> int:
     return envelope_exit_code(result)
 
 
+def warn_explicit_language_hints(request):
+    from .catalog import presets
+    from .surface import named_route, route_selector
+    engine, model, _ = named_route(request)
+    selectors = [(engine, model)] if engine else []
+    selectors.extend(route_selector(spec)[:2] for spec in request["routing.also"])
+    for engine, model in dict.fromkeys(selectors):
+        candidate = presets.builtin_candidate(model)
+        if (candidate and candidate.backend == engine and candidate.auto_requires_language_hint
+                and not any(hint.strip() for hint in request["hints.languages"])):
+            print(f"{engine}:{model}: language-hint-required: unhinted output may translate the speech", file=sys.stderr)
+
+
+def parse_run_request(argv, *, prog="ai-transcribe run", stdin=None):
+    parser = request_parser(prog, "Transcribe a source as the request says.")
+    if prog == "ai-transcribe":
+        from .cli import COMMANDS
+        parser.epilog = "Commands: " + ", ".join(COMMANDS) + ". Use COMMAND --help for details."
+    arguments = parse(parser, argv)
+    if prog == "ai-transcribe":
+        source = flag_values(arguments).get("source.location")
+        if source and source != "-" and not any(mark in source for mark in ("/", ".")) and not Path(source).exists():
+            raise invalid("arguments", "Unknown command or source; use --help or qualify a local path with ./")
+    return call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
+
+
 def run_command(argv, *, stdin=None, audio=None, prog="ai-transcribe run", **seams) -> int:
     """Read a request, execute it, and render its result."""
     from .progress import Progress
@@ -155,17 +186,10 @@ def run_command(argv, *, stdin=None, audio=None, prog="ai-transcribe run", **sea
     progress = None if as_json else Progress(sys.stderr)
 
     def action():
-        parser = request_parser(prog, "Transcribe a source as the request says.")
-        if prog == "ai-transcribe":
-            from .cli import COMMANDS
-            parser.epilog = "Commands: " + ", ".join(COMMANDS) + ". Use COMMAND --help for details."
-        arguments = parse(parser, argv)
         from . import engine
-        request = call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
-        if prog == "ai-transcribe":
-            source = flag_values(arguments).get("source.location")
-            if source and source != "-" and not any(mark in source for mark in ("/", ".")) and not Path(source).exists():
-                raise invalid("arguments", "Unknown command or source; use --help or qualify a local path with ./")
+        request = parse_run_request(argv, prog=prog, stdin=stdin)
+        if not as_json:
+            warn_explicit_language_hints(request)
         return engine.result("run", engine.execute(request, audio=audio, progress=progress, **seams))
 
     try:
@@ -239,28 +263,6 @@ def setup_command(argv) -> int:
 
     result = respond(operation, action)
     return result if isinstance(result, int) else emit(result, as_json)
-
-
-def settings_command(argv) -> int:
-    """Inspect the effective request built from the settings file without selecting a setup."""
-    parser = Parser(prog="ai-transcribe settings", description=settings_command.__doc__)
-    add_flags(parser, only={key for key in TABLE if key == "output.retention"
-                           or key.startswith(("routing.", "cloud.", "local.", "regions."))})
-    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
-    parser.add_argument("--json", action="store_true", help="Print the settings envelope")
-    try:
-        args = parse(parser, argv)
-        request = setups.resolve(call={**flag_values(args), **assignments(args.set)})
-    except ProviderFailure as exc:
-        result = refused("settings", exc.problem)
-        envelope = ProviderEnvelope("settings", status=Status(Processing.FAILED), problems=result.problems)
-        code = result.exit_code
-    else:
-        envelope = ProviderEnvelope("settings", status=Status(Processing.SUCCEEDED),
-                                    data={"file": str(settings_path()), **request.stored()})
-        code = 0
-    print(envelope.to_bytes().decode(), end="")
-    return code
 
 
 def request_text(request: Request) -> str:

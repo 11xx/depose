@@ -1,6 +1,6 @@
 # Transcription routes and prices
 
-`ai-transcribe --list-presets` shows the curated cloud routes, their standard
+`ai-transcribe model compare` shows the curated cloud routes, their standard
 prices and any dated promotions. Presets use their configured route order and
 each use case selects its designated model. Local faster-whisper and Cohere
 transcription and the local alignment stage have their own runtime contracts.

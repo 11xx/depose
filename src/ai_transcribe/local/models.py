@@ -233,7 +233,7 @@ def fetch_model(repo: str, revision: str, *, paths: LocalPaths | None = None,
                 name: str | None = None, fetcher: ModelFetcher | None = None,
                 engine: str = "faster-whisper") -> dict:
     paths = paths or LocalPaths()
-    recovery = f"ai-transcribe models fetch --engine {engine} --repo {repo} --revision {revision}"
+    recovery = f"ai-transcribe local model fetch --engine {engine} --repo {repo} --revision {revision}"
     try:
         _provenance(repo, revision)
         revision = revision.lower()
@@ -283,7 +283,7 @@ def import_model(directory: Path, *, paths: LocalPaths | None = None, name: str 
                                           engine=manifest["engine"])
             return _publish(stage, manifest, paths, name, "supplier-asserted")
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc
+        raise LocalError("model-not-verified", str(exc), "ai-transcribe local model import DIR") from exc
 
 
 def resolve_model(selector: str, paths: LocalPaths) -> str:
@@ -299,7 +299,7 @@ def resolve_model(selector: str, paths: LocalPaths) -> str:
         return result
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("model-not-verified", f"no pinned manifest for {selector}",
-                         "ai-transcribe models import DIR --name NAME") from exc
+                         "ai-transcribe local model import DIR --name NAME") from exc
 
 
 def verify_model(selector: str, *, paths: LocalPaths | None = None, force: bool = True) -> dict:
@@ -317,7 +317,7 @@ def verify_model(selector: str, *, paths: LocalPaths | None = None, force: bool 
         return {"manifest_digest": model_digest, "path": str(root), "manifest": manifest,
                 "acquisition": _acquisition(root), "verification": observation}
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc
+        raise LocalError("model-not-verified", str(exc), "ai-transcribe local model import DIR") from exc
 
 
 def model_status(paths: LocalPaths, *, force: bool = False) -> list[dict]:

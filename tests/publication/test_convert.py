@@ -15,7 +15,7 @@ from support.convert import UNTIMED, chunk_turns, snapshot
 @pytest.mark.parametrize("format", OUTPUTS)
 def test_cli_subprocess_acceptance(bundle, tmp_path, command_timeout, format):
     output = tmp_path / OUTPUTS[format]
-    command = [sys.executable, "-m", "ai_transcribe", "convert", str(bundle), "--projection", TIMED,
+    command = [sys.executable, "-m", "ai_transcribe", "evidence", "export", str(bundle), "--projection", TIMED,
                "--format", format, "--output", str(output)]
     process = subprocess.run([*command, "--json"], capture_output=True, timeout=command_timeout)
     assert process.returncode == 0, process.stderr.decode()
@@ -76,7 +76,7 @@ def test_markdown_notes_only_failed_detectors_across_completed_cores(tmp_path, d
 
 
 def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path, command_timeout):
-    command = [sys.executable, "-m", "ai_transcribe", "convert", str(bundle), "--json"]
+    command = [sys.executable, "-m", "ai_transcribe", "evidence", "export", str(bundle), "--json"]
     invalid = subprocess.run(command, capture_output=True, timeout=command_timeout)
     assert invalid.returncode == 2
     assert json.loads(invalid.stdout)["problems"][0]["code"] == "invalid-request"
@@ -90,7 +90,7 @@ def test_cli_typed_invalid_argument_and_bundle_errors(bundle, tmp_path, command_
 @pytest.mark.parametrize("format", ["vtt", "srt"])
 def test_cli_untimed_refusal_is_a_typed_problem(bundle, tmp_path, command_timeout, format):
     output = tmp_path / OUTPUTS[format]
-    process = subprocess.run([sys.executable, "-m", "ai_transcribe", "convert", str(bundle),
+    process = subprocess.run([sys.executable, "-m", "ai_transcribe", "evidence", "export", str(bundle),
         "--projection", UNTIMED, "--format", format, "--output", str(output), "--json"], capture_output=True,
         timeout=command_timeout)
     assert process.returncode == 2
@@ -109,7 +109,7 @@ def test_invalid_output_paths_are_typed_requests(bundle, output):
 
 
 def test_cli_invalid_output_path_is_a_typed_problem(bundle, command_timeout):
-    process = subprocess.run([sys.executable, "-m", "ai_transcribe", "convert", str(bundle),
+    process = subprocess.run([sys.executable, "-m", "ai_transcribe", "evidence", "export", str(bundle),
         "--projection", TIMED, "--format", "md", "--output", ".", "--json"], capture_output=True,
         timeout=command_timeout)
     assert process.returncode == 2

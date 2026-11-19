@@ -113,8 +113,8 @@ Retained evidence preserves the underlying observations in either mode.
 | `dictation` | The user's own speech, typed where the cursor is. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off`, `regions.requires_regions = false` |
 
 `ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
-request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;
-`provide` uses `evidence`. Cloud dispatches under `notes` and `dictation` require
+request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named.
+Select `--setup evidence` for evidence consumers. Cloud dispatches under `notes` and `dictation` require
 zero data retention, including when an override sets `routing.zdr` to false. Their built-in
 cloud order is MAI-Transcribe 2 followed by OpenRouter Scribe v2. The `cli` and `evidence`
 cloud order is MAI-Transcribe 2, Grok STT 2.0, then OpenRouter Scribe v2. An explicit preset
@@ -124,9 +124,8 @@ model selector. Both protected setups default
 to `receipt`. Set `--retention none` or put `retention = "none"` under
 `[setups.dictation.output]` for write-free dictation. Select `evidence` to keep a job and bundle.
 
-`ai-transcribe settings --json` prints the settings file path and the request resolved from its
-top-level values with any inspection overrides. Its envelope carries these as `data.file` and
-`data.request`. Use `--set` for retry and pacing overrides.
+`ai-transcribe setup show --json` prints the settings file path and the effective request in
+`file` and `request` when no setup name is given. Use `--set` for retry and pacing overrides.
 
 ## Fields
 

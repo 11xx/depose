@@ -11,7 +11,7 @@ from ai_transcribe import catalog, commands, engine, reference, setups
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import ErrorCode, EvidenceManifest, EvidenceRecord, Problem, Processing, ProviderFailure, ResultKind, Status
 from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.provider_cli import provide_request
+from ai_transcribe.commands import parse_run_request
 from ai_transcribe.request import FIELDS, SCHEMA, TABLE, Request, assignments
 from ai_transcribe.resolution import RoutePlan, resolve_plan
 from ai_transcribe.result import Bundle, Cost, Result, render, status_word
@@ -385,7 +385,7 @@ def test_run_returns_the_result_document_and_the_text_is_rendered_from_it(contex
     assert code == 0 == result.exit_code and set(document) == {
         "schema", "operation", "status", "text", "layers", "route", "reported_model", "cost", "timings", "problems",
         "bundle", "request_sha256", "plan", "segments", "duration_seconds", "language", "partial",
-        "requested_route", "reused", "provider_inference_seconds", "execution"}
+        "requested_route", "reused", "provider_inference_seconds", "execution", "coverage"}
     assert (result.schema, result.operation, result.status, result.text) == ("ai-transcribe-result/1", "run", "succeeded", "Example")
     assert result.duration_seconds == 1 and result.language == "en" and not result.partial
     assert [segment.text.strip() for segment in result.segments] == ["Example"]
@@ -483,11 +483,11 @@ def test_settings_inspects_effective_values_without_a_source(capsys):
     from ai_transcribe.cli import main
 
     path = configure(CURRENT_SETTINGS)
-    code = main(["settings", "--json", "--max-cost", "0.1", "--set", "cloud.retry_max_attempts=4"])
+    code = main(["setup", "show", "--json", "--max-cost", "0.1", "--set", "cloud.retry_max_attempts=4"])
     envelope = json.loads(capsys.readouterr().out)
     assert code == 0, envelope
-    assert (envelope["operation"], envelope["status"]["processing"]) == ("settings", "succeeded")
-    data = envelope["data"]
+    assert envelope["schema"] == "ai-transcribe-request/1"
+    data = envelope
     assert data["file"] == str(path)
     assert data["request"]["cloud"]["max_cost_usd"] == 0.1 and data["request"]["cloud"]["retry_max_attempts"] == 4
     assert data["request"]["regions"]["cloud"]["mode"] == "gate" and data["request"]["features"]["speakers"] == "prefer"
@@ -504,7 +504,8 @@ def test_what_a_person_sees_is_rendered_from_the_result_document_alone():
     assert account.splitlines() == [
         "ai-transcribe: cost-ceiling-exceeded: Cloud estimate exceeds the ceiling", "Status: partial",
         "Route: openrouter:example/steady (reported model example/steady-20260101)", "Layers: text, timing",
-        "Cost: estimated $0.012000", "Timings: transcribe 1.50s, total 2.00s", "Bundle: /srv/bundles/example"]
+        "Cost: estimated $0.012000", "Timings: transcribe 1.50s, total 2.00s",
+        "Job: job-" + "0" * 32, "Bundle: /srv/bundles/example"]
 
 
 @pytest.mark.parametrize("status,problems,word,code", [
@@ -522,15 +523,15 @@ def test_a_status_has_one_word_and_one_exit_code(status, problems, word, code):
     assert status_word(status, problems) == word and Result("run", word).exit_code == code
 
 
-def test_provide_translates_its_flags_into_a_request_over_the_evidence_setup(monkeypatch, source, tmp_path):
+def test_run_translates_flags_over_the_evidence_setup(monkeypatch, source, tmp_path):
     monkeypatch.setitem(setups.BUILT_IN, "evidence", {"cloud.max_cost_usd": 0.07})
-    request = provide_request([source, "--bundle-dir", str(tmp_path / "bundle"), "--engine", "openai", "--model", "gpt-transcribe",
+    request = parse_run_request(["--setup", "evidence", source, "--bundle-dir", str(tmp_path / "bundle"), "--model", "openai:gpt-transcribe",
                                "--timestamps", "segment", "--no-fallback", "--set", "cloud.retry_max_attempts=2", "--json"])
     assert request == resolve(setup="evidence", call={
         "source.location": source, "output.bundle_dir": str(tmp_path / "bundle"), "routing.model": "openai:gpt-transcribe",
         "features.timestamps": "segment", "routing.fallback": False, "cloud.retry_max_attempts": 2})
     assert request["cloud.max_cost_usd"] == 0.07
-    for argv in ([source], [source, "--bundle-dir", "x", "--engine", "openai"],
+    for argv in ([source, "--bundle-dir", "x", "--engine", "openai"],
                  [source, "--bundle-dir", "x", "--cloud-retry-max-attempts", "2"]):
         with pytest.raises(ProviderFailure):
-            provide_request(argv)
+            parse_run_request(argv)

@@ -35,17 +35,17 @@ both runtime and model observations. Cached observations do not establish
 hardware readiness or authorize dispatch.
 
 ```bash
-ai-transcribe local install faster-whisper --profile cuda
-ai-transcribe local install faster-whisper --profile cpu
-ai-transcribe local status
-ai-transcribe local status --verify
-ai-transcribe local prune
-ai-transcribe local prune --yes
-ai-transcribe models fetch --engine faster-whisper --repo example/whisper-model \
+ai-transcribe local runtime install faster-whisper --profile cuda
+ai-transcribe local runtime install faster-whisper --profile cpu
+ai-transcribe local runtime status
+ai-transcribe local runtime status --verify
+ai-transcribe local runtime prune
+ai-transcribe local runtime prune --yes
+ai-transcribe local model fetch --engine faster-whisper --repo example/whisper-model \
   --revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --name example-model
-ai-transcribe models import /path/to/converted-model --name example-model
-ai-transcribe models verify example-model
-ai-transcribe models verify
+ai-transcribe local model import /path/to/converted-model --name example-model
+ai-transcribe local model verify example-model
+ai-transcribe local model verify
 ```
 
 `local install` explicitly downloads Python and wheels, using `uv` to install
@@ -123,8 +123,8 @@ lock identity without requiring manual deletion.
 An external provider is registered explicitly by absolute executable path:
 
 ```bash
-ai-transcribe local register phonotope /srv/tools/phonotope
-ai-transcribe local status --verify
+ai-transcribe local runtime register phonotope /srv/tools/phonotope
+ai-transcribe local runtime status --verify
 ```
 
 Registration pins the resolved regular file, SHA-256, reported `--version`
@@ -635,12 +635,12 @@ ASR and alignment workers run as separate processes, serially.
 Install both runtime families explicitly and register the two pinned models:
 
 ```bash
-ai-transcribe local install cohere-transcribe --profile cuda
-ai-transcribe local install qwen3-align --profile cuda
-ai-transcribe models borrow --engine cohere-transcribe \
+ai-transcribe local runtime install cohere-transcribe --profile cuda
+ai-transcribe local runtime install qwen3-align --profile cuda
+ai-transcribe local model borrow --engine cohere-transcribe \
   --repo CohereLabs/cohere-transcribe-03-2026 \
   --revision b1eacc2686a3d08ceaae5f24a88b1d519620bc09 --name cohere-transcribe
-ai-transcribe models fetch --engine qwen3-align \
+ai-transcribe local model fetch --engine qwen3-align \
   --repo Qwen/Qwen3-ForcedAligner-0.6B-hf \
   --revision c07281df297b9905d24a508279258cccf987a064 --name qwen3-align
 ```

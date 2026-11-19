@@ -7,8 +7,8 @@ import tempfile
 from pathlib import Path
 
 from . import keys
-from .commands import Parser
-from .domain import ErrorCode, ProviderFailure, Sha256, json_bytes
+from .commands import Parser, emit_envelope, interruptible
+from .domain import ErrorCode, Processing, ProviderEnvelope, ProviderFailure, Sha256, Status, json_bytes
 from .evidence import inspect_bundle
 from .stage_tools import invalid
 
@@ -24,15 +24,62 @@ OPERATIONS = {
 def _delegate(operation, argv):
     prog = f"ai-transcribe evidence {operation}"
     if operation in ("correct", "enrich"):
-        from .provider_cli import main
-        return main([operation, *argv], prog="ai-transcribe evidence")
+        return _contribute(operation, argv, prog)
     if operation == "export":
-        from .convert_cli import main
+        from .export_cli import main
     elif operation == "reconcile":
         from .generation_reconcile import main
     else:
         from .custody import main
     return main(argv, prog=prog)
+
+
+def _contribute(operation, argv, prog):
+    parser = Parser(prog=prog, description=OPERATIONS[operation])
+    parser.add_argument("source", help="Job handle or evidence bundle")
+    parser.add_argument("--projection", help="Projection ID; defaults to the primary or latest contribution")
+    parser.add_argument("--bundle-dir", help="Separate destination for the contribution")
+    parser.add_argument("--operation-key")
+    parser.add_argument("--json", action="store_true", help="Print the contribution envelope")
+    if operation == "correct":
+        rules = parser.add_mutually_exclusive_group(required=True)
+        rules.add_argument("--rules", type=Path, help="ai-transcribe-correction-rules/1 JSON document")
+        rules.add_argument("--dictionary", action="store_true", help="Use the personal dictionary")
+        parser.add_argument("--setup", help="Scope for dictionary rules (default: evidence)")
+    else:
+        parser.add_argument("--source-path", help="Candidate source media; SHA-256 must match acquisition")
+        parser.add_argument("--align", action="store_true")
+        parser.add_argument("--identify-language", action="store_true")
+        parser.add_argument("--language")
+        parser.add_argument("--route")
+        parser.add_argument("--profile", choices=("cpu", "cuda"))
+
+    try:
+        with interruptible():
+            args = parser.parse_args(argv)
+            common = dict(projection=args.projection, bundle_dir=args.bundle_dir, operation_key=args.operation_key)
+            if operation == "correct":
+                from .correct import correct
+                from .dictionary import correction_rules
+
+                if args.setup and not args.dictionary:
+                    raise invalid("setup", "--setup requires --dictionary")
+                rules = correction_rules(args.setup or "evidence") if args.dictionary else args.rules
+                result = correct(args.source, rules, **common)
+            else:
+                from .enrich import enrich
+
+                result = enrich(args.source, align=args.align, identify_language=args.identify_language,
+                                language=args.language, route=args.route, profile=args.profile,
+                                source_path=args.source_path, **common)
+    except ProviderFailure as exc:
+        result = ProviderEnvelope(operation, status=Status(Processing.FAILED), problems=(exc.problem,))
+    except (OSError, ValueError, TypeError):
+        problem = invalid(operation, "Contribution requires readable evidence and valid options").problem
+        result = ProviderEnvelope(operation, status=Status(Processing.FAILED), problems=(problem,))
+    except KeyboardInterrupt:
+        result = ProviderEnvelope(operation, status=Status(Processing.CANCELLED))
+    return emit_envelope(result, "--json" in argv)
 
 
 def _job_result(job):
@@ -41,8 +88,6 @@ def _job_result(job):
 
     with JobStore(create=False) as store:
         result = job_result(job, store=store)
-    if result.problems:
-        raise ProviderFailure(result.problems[0])
     return result
 
 
@@ -52,6 +97,8 @@ def bundle_argument(value):
         job = _job_result(value)
         digest = (job.data or {}).get("manifest_sha256")
         if not digest:
+            if job.problems:
+                raise ProviderFailure(job.problems[0])
             raise invalid("bundle", "Job has no verified retained bundle")
         return Path(job.data["bundle_dir"]), Sha256.parse(digest)
     return Path(value), None
@@ -106,10 +153,8 @@ def main(argv):
     view = _path_parser(commands, "view", "Print the verified consumer document for a bundle or job")
     view.add_argument("--status", action="store_true", help="Print retained job status and attempt counts")
     read = _path_parser(commands, "read", "Write one verified member's logical bytes")
-    cat = _path_parser(commands, "cat", "Alias for read")
-    for command in (read, cat):
-        command.add_argument("path", help="Logical bundle-relative member path or manifest.json")
-    for command in (verify, view, read, cat):
+    read.add_argument("path", help="Logical bundle-relative member path or manifest.json")
+    for command in (verify, view, read):
         command.add_argument("--manifest-sha256", type=_digest, help="Require this logical manifest digest")
     synthesis = _path_parser(commands, "synthesize", "Publish a supplied external synthesis")
     synthesis.add_argument("--input", type=Path, required=True, help="ai-transcribe-synthesis/1 JSON document")
@@ -130,7 +175,7 @@ def main(argv):
                 result = job_status(args.bundle, store=store)
             sys.stdout.buffer.write(result.to_bytes())
             return envelope_exit_code(result)
-        elif args.operation in ("read", "cat"):
+        elif args.operation == "read":
             with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as spool:
                 bundle, pin = _bound_bundle(args)
                 inspect_bundle(bundle, member=(args.path, spool), manifest_sha256=pin)

@@ -160,7 +160,7 @@ def identify_language_stage(observations, planned, segmentation, prepared, *, po
             problems = (failure or Problem.make(ErrorCode.LANGUAGE_REQUIRED,
                         "Language identification is incomplete", arguments={"operation": "enrich"}),)
     except LocalError as exc:
-        problems = (Problem.make(ErrorCode(exc.code), exc.detail, arguments={"operation": "local status"}),)
+        problems = (Problem.make(ErrorCode(exc.code), exc.detail, arguments={"operation": "local runtime status"}),)
     detected = [{"window": row["chunk"]["id"], "sample_start": row["sample_start"],
                      "sample_end": row["sample_end"], **row["native"]}
                     for row in rows if row["record"] == "language-identification"]

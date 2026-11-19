@@ -174,4 +174,4 @@ def borrow_snapshot(repo: str, revision: str, *, engine: str, paths: LocalPaths 
         return verify_borrowed(destination, manifest, model_digest, paths)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("model-not-verified", str(exc),
-                         "Restore the complete pinned Hugging Face snapshot, then run ai-transcribe models borrow again.") from exc
+                         "Restore the complete pinned Hugging Face snapshot, then run ai-transcribe local model borrow again.") from exc

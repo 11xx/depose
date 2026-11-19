@@ -197,7 +197,7 @@ def test_custody_cli_deposit_reports_contribution_and_shared_bytes(context, tmp_
     settings.write_text(f'[custody]\ncustodian = "mediahold"\nroot = "{cli.root}"\narchive_id = "{ARCHIVE_ID}"\n')
     monkeypatch.setattr("ai_transcribe.mediahold.subprocess.run", cli)
     destination = tmp_path / "custody-evidence"
-    assert main(["custody", "deposit", context[0]["output.bundle_dir"], "--bundle-dir", str(destination), "--json"]) == 0
+    assert main(["evidence", "custody", "deposit", context[0]["output.bundle_dir"], "--bundle-dir", str(destination), "--json"]) == 0
     envelope = json.loads(capsys.readouterr().out)
     assert envelope["data"]["bundle_dir"] == str(destination)
     assert envelope["data"]["source_custody"]["disposition"] == "held"
@@ -351,7 +351,7 @@ def test_pcm_encoder_refusal_preserves_completed_source_custody(context, tmp_pat
 
 
 def test_pcm_only_encoder_refusal_fails_custody_without_changing_original_job(context):
-    from ai_transcribe.provider_cli import exit_code
+    from ai_transcribe.result import envelope_exit_code as exit_code
     original = transcribe(context, tools=FakeTools(codec="aac", duration=1))
     assert original.status.processing is Processing.SUCCEEDED
     snapshot = context[2].job_status(original.job_id)
@@ -453,7 +453,7 @@ def test_unregister_cli_requires_confirmation_and_preserves_evidence(context, tm
     else:
         (directory.parent / "unused").mkdir()
         requested = directory.parent / "unused" / ".." / directory.name
-    args = ["custody", "unregister", str(deposited.job_id), str(requested), "--json"]
+    args = ["evidence", "custody", "unregister", str(deposited.job_id), str(requested), "--json"]
     assert main(args) != 0
     refusal = json.loads(capsys.readouterr().out)
     assert refusal["operation"] == "custody unregister"
@@ -463,7 +463,7 @@ def test_unregister_cli_requires_confirmation_and_preserves_evidence(context, tm
     assert main([*args, "--confirm"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["data"] == {"unregistered": 1, "bundle_dir": str(directory.resolve())}
-    assert main(["custody", "unregister", str(deposited.job_id), str(directory)]) == 0
+    assert main(["evidence", "custody", "unregister", str(deposited.job_id), str(directory), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["unregistered"] == 0
     with JobStore(create=False) as store:
         assert store.custody_locations(deposited.job_id) == ()

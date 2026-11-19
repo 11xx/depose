@@ -58,7 +58,7 @@ def test_descriptors_refuse_unattributed_or_cross_transport_qualification():
 
 def test_discovery_does_not_resolve_credentials_or_dispatch(monkeypatch, capsys, policy):
     monkeypatch.setattr('ai_transcribe.keys.resolve', lambda *a, **k: pytest.fail('credential access'))
-    assert cli.main(['features', '--model', 'openrouter:elevenlabs/scribe-v2', '--json']) == 0
+    assert cli.main(['model', 'show', 'openrouter:elevenlabs/scribe-v2', '--json']) == 0
     result = json.loads(capsys.readouterr().out)
     assert result['schema'] == 'ai-transcribe-feature-catalog/1'
     assert not result['routes']['openrouter:elevenlabs/scribe-v2']['speakers']['available']

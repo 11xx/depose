@@ -36,10 +36,10 @@ def main(argv):
             else:
                 dictionary.update(args.term)
     except ProviderFailure as exc:
-        print(f"ai-transcribe: {exc.problem.message}", file=sys.stderr)
+        print(f"ai-transcribe: {exc.problem.code.value}: {exc.problem.message}", file=sys.stderr)
         return 2
     except ValueError as exc:
-        print(f"ai-transcribe: {exc}", file=sys.stderr)
+        print(f"ai-transcribe: invalid-request: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130

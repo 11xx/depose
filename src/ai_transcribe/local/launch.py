@@ -76,7 +76,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
         _, lock_digest, _ = load_lock(profile, engine=engine)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("engine-not-installed", str(exc),
-                         f"ai-transcribe local install {engine} --profile {profile}") from exc
+                         f"ai-transcribe local runtime install {engine} --profile {profile}") from exc
     root = paths.runtimes / engine / lock_digest
     with runtime_lock(root) as lease:
         assets = preflight(profile, model_digest, paths=paths, engine=engine)
@@ -129,7 +129,7 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                                            start_new_session=True, pass_fds=(lease,), **streams)
             except OSError as exc:
                 raise LocalError("engine-not-installed", f"worker cannot start: {exc}",
-                                 f"ai-transcribe local install {engine} --profile {profile}") from exc
+                                 f"ai-transcribe local runtime install {engine} --profile {profile}") from exc
             try:
                 return process.wait()
             except KeyboardInterrupt:

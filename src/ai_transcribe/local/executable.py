@@ -89,7 +89,7 @@ def register_executable(name: str, path: Path, *, paths: LocalPaths | None = Non
 
 def verify_executable(name: str, *, paths: LocalPaths | None = None, force=False) -> PinnedExecutable:
     paths = paths or LocalPaths()
-    recovery = "Re-register the executable with ai-transcribe local register and submit a fresh request."
+    recovery = "Re-register the executable with ai-transcribe local runtime register and submit a fresh request."
     try:
         _name(name)
         identity = read_json(contained(paths.executables, f"{name}.json"))

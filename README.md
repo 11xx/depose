@@ -56,7 +56,7 @@ route, its price with the observation date and sources, its media policy
 and what is known of each feature on it. A price has a standard rate and, where
 one applies, a promotion with its last day. Estimates and the cost ceiling use
 the rate charged on the day of the request, rounding conversions and estimates
-upward as needed. `--list-presets` compares standard rates and prints a
+upward as needed. `model compare` compares standard rates and prints a
 promotion beside its standard rate. A price is usable for
 `--price-max-age-days` (90 by default) after its observation, and a route whose
 price has lapsed is refused as `cost-unverifiable`, naming the route and the
@@ -75,7 +75,7 @@ date of 2027-02-26 in route-resolution warnings.
 `--for <use case>` selects the one catalog model that use case designates, the
 way `--model` selects one: `--for evidence` selects Scribe v2, `--for medical`
 Scribe v2 Medical, `--for technical` (alias `tech`) or `--for verbatim`
-MAI-Transcribe 2, and `--for readable` GPT Transcribe. `--list-presets` names
+MAI-Transcribe 2, and `--for readable` GPT Transcribe. `model compare` names
 each designation. A finished historical job can reuse its verified evidence under
 the built-in cloud order when the request and source still match. Presets, `--sort` and local/cloud preference do not apply to it.
 Backend, credential, data-policy, budget and capability checks still do, and an
@@ -137,13 +137,13 @@ and include their pinned Python and engine libraries.
 Model installation is explicit:
 
 ```bash
-ai-transcribe local install faster-whisper --profile cuda
-ai-transcribe models fetch --engine faster-whisper --repo example/whisper-model \
+ai-transcribe local runtime install faster-whisper --profile cuda
+ai-transcribe local model fetch --engine faster-whisper --repo example/whisper-model \
   --revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --name large-v3
-ai-transcribe models verify large-v3
-ai-transcribe models fetch --engine faster-whisper --repo example/whisper-turbo \
+ai-transcribe local model verify large-v3
+ai-transcribe local model fetch --engine faster-whisper --repo example/whisper-turbo \
   --revision bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --name turbo
-ai-transcribe models verify turbo
+ai-transcribe local model verify turbo
 ```
 
 Use compatible converted large-v3 and large-v3-turbo repositories and immutable
@@ -194,7 +194,7 @@ A setup is request fields under a name. Four are built in:
 | Setup | For | Sets |
 |---|---|---|
 | `cli` | The bare command | nothing |
-| `evidence` | `provide`, for a program that reads evidence | nothing |
+| `evidence` | `run --setup evidence`, for a program that reads evidence | nothing |
 | `notes` | The user's own speech, kept as notes | `output.retention = receipt`, `routing.zdr = true` |
 | `dictation` | The user's own speech, typed where the cursor is | `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false` |
 
@@ -204,10 +204,10 @@ name, or defines a setup of the operator's own, as `lecture` above.
 prints the whole request one resolves to; `--json` prints it as a request
 document.
 
-`ai-transcribe settings --json` inspects the file path and resolved
-top-level values under `data.file` and `data.request`. It accepts request
-overrides for inspection, including `--max-cost`, region flags and `--set`.
-Use `setup show NAME --json` to include a named setup.
+`ai-transcribe setup show --json` prints the settings file path and resolved
+top-level values under `file` and `request`. It accepts request overrides
+for inspection, including `--max-cost`, region flags and `--set`.
+Pass a setup name to include its values.
 
 `routing.cloud = false` (`--no-cloud`) leaves no route that sends audio off the
 machine, and `routing.zdr = true` (`--zdr`) leaves only cloud routes with zero
@@ -302,10 +302,24 @@ Without it, `run` writes a transcript directory under `output.dir` with the
 bundle and the readable exports, and reuses a finished job for the same
 request and source.
 
-The bare command, `ai-transcribe SOURCE`, is `run` over the `cli` setup that
-prints the transcript's path and the cost report; `ai-transcribe provide
-SOURCE --bundle-dir DIR` is `run` over the `evidence` setup that prints the
-job's envelope. Both take the same flags, `--setup`, `--request` and `--set`.
+The bare command, `ai-transcribe SOURCE`, is equivalent to `run` over the
+`cli` setup. Human stdout contains the transcript text or its export path
+when available. A refusal prints no transcript path. Use `--json` for one
+result document. Routing, progress and the cost account go to human stderr.
+A terminal updates each route's chunk progress on one line. Redirected
+stderr keeps fallback decisions and the final account as plain lines.
+
+Use `ai-transcribe --help` to discover the command tree.
+
+| Command | Purpose |
+|---|---|
+| `run`, `plan` | Execute a request or inspect its plan without dispatch |
+| `evidence verify/read/view/export/correct/enrich/reconcile/custody` | Read and publish verified evidence and contributions |
+| `model list/show/compare/refresh` | Inspect route eligibility, capabilities and prices |
+| `setup list/show`, `key list/set/use`, `dictionary list/add/remove/check` | Inspect and manage request defaults and local inputs |
+| `usage` | Report usage by route, model, setup or caller |
+| `local runtime`, `local model` | Manage runtime and model manifests |
+| `serve`, `replay` | Serve dictation and recover undelivered dictation |
 
 ## Personal dictionary
 
@@ -335,7 +349,7 @@ covers the whole call, including retries, additional transcription passes,
 refusal or cancellation after request resolution, and running an existing
 transcription job from verified evidence, including a historical run that ended in cancellation.
 Queuing a job, planning, inspecting and rendering an existing bundle
-with `--render-only` add no transcription usage. Retention `none` exposes
+with `evidence export` add no transcription usage. Retention `none` exposes
 measurements in the result and writes no ledger. A hard kill or storage
 failure can prevent the append.
 
@@ -383,7 +397,7 @@ with `mode = "gate"` and `requires_regions = true` under
 produce that qualification evidence.
 The [region policy reference](docs/evidence-provider.md#requests-jobs-and-bundles)
 describes thresholds and provider registration.
-Register a region executable with `ai-transcribe local register phonotope
+Register a region executable with `ai-transcribe local runtime register phonotope
 /opt/phonotope/bin/phonotope`. The shared `classify-regions` pass verifies the
 prepared audio identity and clock and retains the complete detector bundle.
 Energy-only evidence observes sound without establishing vocal absence.
@@ -456,7 +470,7 @@ and a provider response that could repeat the key is never retained. [Everyday u
 ```bash
 ai-transcribe 'https://example.invalid/watch/VIDEO_ID'
 ai-transcribe /path/to/audio.webm --language en --also openai:gpt-transcribe
-ai-transcribe 'https://example.invalid/watch/VIDEO_ID' --render-only
+ai-transcribe evidence export 'https://example.invalid/watch/VIDEO_ID'
 ```
 
 Outputs live under
@@ -492,29 +506,28 @@ digests and audio-free regeneration recipes. `--request-retention full` explicit
 retains complete request bodies, including upload audio, for audits. The choice
 is recorded per job and bundle; changing it creates a separate job.
 
-## Use the provider
+## Read and export evidence
 
 ```bash
-ai-transcribe provide /path/to/audio.webm --bundle-dir /path/to/evidence \
-  --engine faster-whisper --model large-v3 --offline --json
-ai-transcribe jobs status JOB_ID --json
+ai-transcribe run --setup evidence /path/to/audio.webm --bundle-dir /path/to/evidence \
+  --model faster-whisper:large-v3 --offline --json
+ai-transcribe evidence view JOB_ID
+ai-transcribe evidence view JOB_ID --status
 ai-transcribe model list --json
-# Compatibility entry point
-ai-transcribe provider list --json
-ai-transcribe convert /path/to/evidence --projection PROJECTION_ID \
+ai-transcribe evidence export /path/to/evidence --projection PROJECTION_ID \
   --format vtt --output /path/to/transcript.vtt
 ```
 
 The Python library exposes the same durable submissions, job handles and verified
 results. [Provider documentation](docs/evidence-provider.md) describes evidence,
 receipts, status axes and conversion descriptors. Command options are available
-through `--help`; `--list-presets` prints the cloud catalog and selection order.
+through `--help`; `model compare` prints the cloud catalog and selection order.
 
 ## Correct spellings
 
 ```bash
-ai-transcribe correct JOB_ID --rules /path/to/rules.json
-ai-transcribe --render-only /path/to/correction
+ai-transcribe evidence correct JOB_ID --rules /path/to/rules.json
+ai-transcribe evidence export /path/to/correction
 ```
 
 `correct` applies a literal one-token rule document to a complete, verified
@@ -550,7 +563,7 @@ To add local alignment to an existing cloud job:
 ```bash
 ai-transcribe /srv/media/recording.webm \
   --model openrouter:microsoft/mai-transcribe-2 --timestamps chunk
-ai-transcribe enrich JOB_ID --align --language pt
+ai-transcribe evidence enrich JOB_ID --align --language pt
 ```
 
 The job handle is printed during transcription. Enrichment aligns every window,
@@ -567,7 +580,7 @@ Runtime and model installation remain explicit; transcription performs neither.
 Convert a contribution's selected projection:
 
 ```bash
-ai-transcribe convert /srv/media/contribution --format vtt \
+ai-transcribe evidence export /srv/media/contribution --format vtt \
   --output /srv/media/exports/transcript.vtt
 ```
 
@@ -585,11 +598,11 @@ per window before Cohere recognition. Cohere ASR uses 35-second inputs; its
 alignment pass follows the aligner's own limit. Missing assets and unsupported
 identified languages have explicit outcomes.
 
-Inspect dated route feature evidence without credentials or inference:
+Inspect dated route feature evidence without credentials or inference.
 
 ```sh
-ai-transcribe features --model openrouter:elevenlabs/scribe-v2
-ai-transcribe features --json
+ai-transcribe model show openrouter:elevenlabs/scribe-v2
+ai-transcribe model compare --json
 ```
 
 Qualified descriptors bind exact retained request shapes. Contract descriptors

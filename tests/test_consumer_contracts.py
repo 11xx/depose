@@ -8,13 +8,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ai_transcribe._archive import read_bytes
 from support.provider_surface import subprocess_assets
 
 
-def run(arguments, env, timeout):
+def run(arguments, env, timeout, *, request=None):
     return subprocess.run([sys.executable, "-m", "ai_transcribe", *arguments], env=env, capture_output=True,
-                          text=True, timeout=timeout)
+                          text=True, timeout=timeout, input=None if request is None else json.dumps(request))
 
 
 def number(value):
@@ -51,39 +50,41 @@ def test_tray_sees_exit_two_for_a_permanent_refusal(tmp_path, command_timeout):
     assert not result.stdout.strip() and not (tmp_path / "notes").exists()
 
 
-def provider_document(stdout):
-    """One JSON document in the shape ytev's reader requires before it uses any of it."""
-    document = json.loads(stdout)
-    assert isinstance(document, dict)
-    assert document["schema"] == "ai-transcribe-provider/1" and document["operation"] == "provide"
-    assert {"job_id", "receipt", "handles", "counts", "problems", "status"} <= set(document)
-    status = document["status"]
-    assert isinstance(status, dict) and {"processing", "reference_integrity", "context_currency"} <= set(status)
-    assert all(isinstance(status[axis], str) for axis in ("processing", "reference_integrity", "context_currency"))
-    assert isinstance(document["counts"], dict) and isinstance(document["problems"], list)
-    for problem in document["problems"]:
-        assert isinstance(problem, dict) and isinstance(problem.get("code"), str) and isinstance(problem.get("message"), str)
-    return document
+def ytev_run(env, media, info, bundle, timeout):
+    request = {"source": {"location": str(media), "info_json": str(info)},
+               "output": {"bundle_dir": str(bundle), "retention": "evidence", "caller_tag": "ytev"},
+               "custody": {"retain_source": True}, "routing": {"offline": True}}
+    return run(["run", "--setup", "evidence", "--request", "-", "--json"], env, timeout, request=request)
 
 
-def test_ytev_reads_one_provider_document_from_provide(tmp_path, command_timeout):
-    """ytev also holds the document to the bundle: the same job id and the same status as its manifest."""
+def test_ytev_binds_result_to_verified_evidence_view(tmp_path, command_timeout):
     env, media, info = subprocess_assets(tmp_path, False)
     bundle = tmp_path / "bundle"
-    result = run(["provide", str(media), "--bundle-dir", str(bundle), "--info-json", str(info), "--json"],
-                 env, command_timeout)
+    result = ytev_run(env, media, info, bundle, command_timeout)
     assert result.returncode == 0, result.stderr
-    document = provider_document(result.stdout)
-    assert document["status"]["processing"] == "succeeded" and not document["problems"]
-    assert isinstance(document["job_id"], str) and isinstance(document["handles"], (dict, list))
-    manifest = json.loads(read_bytes(bundle / "manifest.json"))
-    assert manifest["job_id"] == document["job_id"] and manifest["status"] == document["status"]
+    assert not result.stderr
+    document = json.loads(result.stdout)
+    assert document["schema"] == "ai-transcribe-result/1" and document["operation"] == "run"
+    assert document["status"] == "succeeded" and not document["problems"]
+    handle = document["bundle"]
+    assert handle["path"] == str(bundle)
+    viewed = run(["evidence", "view", handle["path"], "--manifest-sha256", handle["manifest_sha256"]],
+                 env, command_timeout)
+    assert viewed.returncode == 0, viewed.stderr
+    view = json.loads(viewed.stdout)
+    assert view["schema"] == "ai-transcribe-view/1"
+    assert {key: handle[key] for key in ("job_id", "bundle_id", "manifest_sha256")} == {
+        key: view["bundle"][key] for key in ("job_id", "bundle_id", "manifest_sha256")}
+    utterances = view["utterances"]
+    assert utterances and all(isinstance(row["text"], str) for row in utterances)
 
 
-def test_ytev_reads_typed_problems_from_a_refused_provide(tmp_path, command_timeout):
+def test_ytev_reads_typed_problems_from_a_refused_run(tmp_path, command_timeout):
     env, _, info = subprocess_assets(tmp_path, False)
-    result = run(["provide", str(tmp_path / "missing.wav"), "--bundle-dir", str(tmp_path / "bundle"),
-                  "--info-json", str(info), "--json"], env, command_timeout)
+    result = ytev_run(env, tmp_path / "missing.wav", info, tmp_path / "bundle", command_timeout)
     assert result.returncode == 2, result.stderr
-    document = provider_document(result.stdout)
-    assert document["problems"] and document["status"]["processing"] != "succeeded"
+    document = json.loads(result.stdout)
+    assert document["schema"] == "ai-transcribe-result/1"
+    assert document["status"] == "refused" and document["text"] is None
+    assert document["cost"] == {"reported_usd": 0.0, "estimated_usd": 0.0}
+    assert document["problems"][0]["code"] == "invalid-request"

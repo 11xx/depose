@@ -124,8 +124,8 @@ def default_sigint():
 def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, interrupt, fail, load_fail, expected):
     env, source, info = subprocess_assets(tmp_path, interrupt is not None, fail=fail, load_fail=load_fail)
     directory = tmp_path / "bundle"
-    command = [sys.executable, "-m", "ai_transcribe", "provide", str(source), "--bundle-dir", str(directory),
-               "--engine", "faster-whisper", "--model", "large-v3", "--info-json", str(info), "--offline", "--json"]
+    command = [sys.executable, "-m", "ai_transcribe", "run", "--setup", "evidence", str(source), "--bundle-dir", str(directory),
+               "--model", "faster-whisper:large-v3", "--info-json", str(info), "--offline", "--json"]
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                preexec_fn=default_sigint)
     try:
@@ -147,10 +147,10 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, i
             process.kill()
             process.wait()
     assert process.returncode == expected, stderr.decode() + stdout.decode()
-    envelope = json.loads(stdout)
-    assert envelope["schema"] == "ai-transcribe-provider/1"
-    assert envelope["counts"]["utterances"] == envelope["counts"]["words"] == (0 if load_fail else 1)
-    assert " Example" not in stdout.decode()
+    result = json.loads(stdout)
+    assert result["schema"] == "ai-transcribe-result/1"
+    assert result["status"] == {0: "succeeded", 3: "partial", 4: "unavailable", 130: "cancelled"}[expected]
+    assert not stderr
     assert verify_bundle(directory) == ()
     data = summary(directory)
     assert data["source"]["platform"] == "youtube"
@@ -158,14 +158,21 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, i
     assert data["retained_audio"]["derivation"] == "transcode"
     assert data["projection"]["timing_origins"] == ([] if load_fail else ["engine"])
     assert data["inference"]["device"] == (None if load_fail else "cpu")
-    assert any(artifact["role"] == "worker-log" for artifact in envelope["data"]["artifacts"])
-    assert envelope["status"]["processing"] == {0: "succeeded", 3: "failed", 4: "unavailable", 130: "cancelled"}[expected]
-    status = subprocess.run([sys.executable, "-m", "ai_transcribe", "jobs", "status", envelope["job_id"], "--json"],
+    manifest = json.loads(read_bytes(directory / "manifest.json"))
+    assert any(artifact["role"] == "worker-log" for artifact in manifest["files"])
+    if not load_fail:
+        assert "Example" in result["text"]
+    status = subprocess.run([sys.executable, "-m", "ai_transcribe", "evidence", "view", manifest["job_id"], "--status"],
                             env=env, capture_output=True, timeout=command_timeout)
-    assert json.loads(status.stdout)["status"] == envelope["status"]
-    listed = subprocess.run([sys.executable, "-m", "ai_transcribe", "provider", "list", "--json"], env=env,
+    assert json.loads(status.stdout)["status"] == manifest["status"]
+    view = subprocess.run([sys.executable, "-m", "ai_transcribe", "evidence", "view", manifest["job_id"]],
+                          env=env, capture_output=True, timeout=command_timeout)
+    view = json.loads(view.stdout)
+    utterances = view["utterances"]
+    assert len(utterances) == sum(len(utterance["words"]) for utterance in utterances) == (0 if load_fail else 1)
+    listed = subprocess.run([sys.executable, "-m", "ai_transcribe", "model", "list", "--json"], env=env,
                             capture_output=True, timeout=command_timeout)
-    assert listed.returncode == 0 and json.loads(listed.stdout)["operation"] == "provider list"
+    assert listed.returncode == 0 and json.loads(listed.stdout)["operation"] == "model list"
     before = read_bytes(directory / "manifest.json")
     conflict = subprocess.run(command, env=env, capture_output=True, timeout=command_timeout)
     assert conflict.returncode == 1
@@ -174,11 +181,11 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, i
 
 
 def test_cli_invalid_arguments_use_json_envelope(tmp_path, command_timeout):
-    command = [sys.executable, "-m", "ai_transcribe", "provide", "example.wav", "--bundle-dir", str(tmp_path / "bundle"),
+    command = [sys.executable, "-m", "ai_transcribe", "run", "--setup", "evidence", "example.wav", "--bundle-dir", str(tmp_path / "bundle"),
                "--engine", "faster-whisper", "--json"]
     process = subprocess.run(command, capture_output=True, timeout=command_timeout)
     assert process.returncode == 2
-    assert json.loads(process.stdout)["problems"][0]["code"] == "invalid-request"
+    assert json.loads(process.stdout)["problems"][0]["code"] == "unknown-key"
     assert not (tmp_path / "bundle").exists()
 
 
@@ -269,17 +276,16 @@ def test_invalid_profile_compute_selections_are_typed(context, changes):
 
 
 def test_provide_accepts_local_resource_recovery_options():
-    from ai_transcribe.provider_cli import provide_request
-    request = provide_request(["example.wav", "--bundle-dir", "example-bundle", "--engine", "faster-whisper",
-                               "--model", "large-v3", "--profile", "cuda", "--compute-type", "int8_float16", "--json"])
+    from ai_transcribe.commands import parse_run_request
+    request = parse_run_request(["--setup", "evidence", "example.wav", "--bundle-dir", "example-bundle", "--model", "faster-whisper:large-v3", "--profile", "cuda", "--compute-type", "int8_float16", "--json"])
     assert (request["routing.model"], request["routing.profile"], request["routing.compute_type"]) == (
         "faster-whisper:large-v3", "cuda", "int8_float16")
 
 
 @pytest.mark.parametrize('value,canonical', [('evidence', 'evidence'), ('medical', 'medical'), ('tech', 'technical')])
 def test_a_job_keeps_the_canonical_name_of_its_use_case(value, canonical):
-    from ai_transcribe.provider_cli import provide_request
-    request = provide_request(['example.wav', '--bundle-dir', 'example-bundle', '--for', value, '--json'])
+    from ai_transcribe.commands import parse_run_request
+    request = parse_run_request(["--setup", "evidence", 'example.wav', '--bundle-dir', 'example-bundle', '--for', value, '--json'])
     assert admit(request)["routing.for"] == canonical
 
 

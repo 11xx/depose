@@ -232,7 +232,7 @@ def run_worker(request_path: Path, output_path: Path, *, model_path: Path,
                 observation = verify_manifest(model_path, read_json(model_path / MODEL_MANIFEST), model_manifest_digest,
                                               use_cache=True, verification_dir=verification_dir)
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise LocalError("model-not-verified", str(exc), "ai-transcribe models import DIR") from exc
+                raise LocalError("model-not-verified", str(exc), "ai-transcribe local model import DIR") from exc
             writer.emit("model-verified", storage_kind="owned", verification=observation)
             request = WorkerRequest.from_dict(read_json(request_path))
             if not request.audio_path.is_file():

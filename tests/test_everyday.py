@@ -38,7 +38,7 @@ def test_keys_and_preset_commands_do_not_acquire(command, capsys, monkeypatch):
     _, _, _, _, tools, calls = command
     assert cli.main(["key", "list"]) == 0
     assert "openai" in capsys.readouterr().out
-    assert cli.main(["--list-presets"]) == 0
+    assert cli.main(["model", "compare"]) == 0
     assert "PRESETS" in capsys.readouterr().out
     assert not tools.argv and not calls["http"]
 
@@ -303,8 +303,12 @@ def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_p
     monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
     run_with(monkeypatch, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert cli.main([request["source.location"], "--output-dir", str(tmp_path / "output"), "--model", "openrouter:microsoft/mai-transcribe-2"]) != 0
-    output, stderr = transcript(capsys)
-    entry, bundle = current(output.parent)
+    captured = capsys.readouterr()
+    assert not captured.out
+    stderr = captured.err
+    index, = (tmp_path / "output").rglob("current.json")
+    entry, bundle = current(index.parent)
+    output = index.parent / "transcript.md"
     assert len(calls) == 1 and store.job_status(OpaqueId.parse(entry["job_id"])).status.processing is Processing.CANCELLED
     evidence = records(bundle)
     inference = next(r for r in evidence if r.kind == "inference")

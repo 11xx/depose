@@ -296,7 +296,7 @@ def test_requirement_refuses_with_recovery_before_inference(context, tmp_path, m
                      store=store, policy=policy, runner=FakeTools(duration=10), worker=forbidden)
     assert result.status.processing is Processing.UNAVAILABLE
     problem = next(p for p in result.problems if p.code is ErrorCode.REGIONS_UNAVAILABLE)
-    assert any(r.operation == "local register" for r in problem.recovery)
+    assert any(r.operation == "local runtime register" for r in problem.recovery)
     assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 

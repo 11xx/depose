@@ -1,6 +1,6 @@
 [settings]
 # The runner defaults to dry-run. Pass --run to execute.
-command = "uv run ai-transcribe"
+command = "uv run ai-transcribe run"
 output_root = "war/runs"
 profile = "balanced-best"
 max_new_passes = 4

@@ -179,7 +179,7 @@ labels and states; a positive vocal observation stays selected.
 Register a regular executable by absolute path:
 
 ```sh
-ai-transcribe local register phonotope /opt/phonotope/bin/phonotope
+ai-transcribe local runtime register phonotope /opt/phonotope/bin/phonotope
 ```
 
 The opt-in integration test runs CPU detection and verifies synthetic bundles
@@ -385,7 +385,7 @@ ai-transcribe /srv/media/recording.webm \
   --model openrouter:microsoft/mai-transcribe-2 --language pt --timestamps word
 ai-transcribe /srv/media/recording.webm \
   --model openrouter:microsoft/mai-transcribe-2 --timestamps chunk
-ai-transcribe enrich JOB_ID --align --language pt
+ai-transcribe evidence enrich JOB_ID --align --language pt
 ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
 ```
 

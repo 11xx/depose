@@ -82,11 +82,11 @@ def test_compaction_cli_is_explicit_and_reports_physical_reclamation(tmp_path, c
                        executor=lambda attempt: AttemptOutcome(Status(Processing.SUCCEEDED)))
     with JobStore(directory) as store:
         assert "payload_base64" in store.job_status(receipt.job_id).attempts[0].request
-    assert main(["jobs", "compact", "--store-dir", str(directory), "--vacuum", "--json"]) == 0
+    assert main(["evidence", "custody", "compact", "--store-dir", str(directory), "--vacuum", "--json"]) == 0
     envelope = json.loads(capsys.readouterr().out)
     assert envelope["data"]["attempts_compacted"] == 1
     assert envelope["data"]["database_bytes_reclaimed"] > 0
-    assert main(["jobs", "status", str(receipt.job_id), "--json"]) == 0
+    assert main(["evidence", "view", str(receipt.job_id), "--status"]) == 0
     assert json.loads(capsys.readouterr().out)["status"]["processing"] == "succeeded"
 
 
@@ -164,7 +164,7 @@ def test_compaction_cli_refuses_nonexistent_or_uninitialized_store(tmp_path, cap
             pass
     before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     directories = {p.relative_to(tmp_path) for p in tmp_path.rglob("*") if p.is_dir()}
-    assert main(["jobs", "compact", "--store-dir", str(directory), "--vacuum", "--json"]) == 1
+    assert main(["evidence", "custody", "compact", "--store-dir", str(directory), "--vacuum", "--json"]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["status"]["processing"] == "failed" and result["problems"]
     assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before

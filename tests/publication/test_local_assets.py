@@ -59,7 +59,7 @@ def test_failed_download_publishes_nothing(paths, failure):
     with pytest.raises(LocalError) as error:
         fetch_model(REPO, REVISION, paths=paths, name="example-model", fetcher=BrokenFetcher())
     assert error.value.code == "model-not-verified"
-    assert "models fetch" in error.value.recovery
+    assert "local model fetch" in error.value.recovery
     assert list(paths.models.iterdir()) == []
     assert not paths.names.exists()
 
@@ -197,7 +197,7 @@ def test_runtime_corruption_refuses_preflight_and_install_repairs(paths):
     Path(installed["python"]).write_bytes(b"corrupt executable")
     with pytest.raises(LocalError, match="engine-not-installed") as error:
         verify_runtime("cpu", paths=paths)
-    assert "local install faster-whisper --profile cpu" in error.value.recovery
+    assert "local runtime install faster-whisper --profile cpu" in error.value.recovery
     assert not runtime_status(paths)[0]["verified"]
     install_runtime("cpu", paths=paths, installer=fake_installer)
     assert runtime_status(paths)[0]["verified"]
@@ -222,7 +222,7 @@ def test_packaged_worker_drift_refuses_assets_and_reinstall_repairs(paths, monke
     with pytest.raises(LocalError, match="packaged worker") as error:
         preflight("cpu", model["manifest_digest"], paths=paths)
     assert error.value.code == "engine-not-installed"
-    assert "local install" in error.value.recovery
+    assert "local runtime install" in error.value.recovery
     assert not runtime_status(paths)[0]["verified"]
     repaired = install_runtime("cpu", paths=paths, installer=fake_installer)
     assert repaired["path"] == installed["path"]
@@ -336,15 +336,15 @@ def test_explicit_cli_verification_bypasses_successful_cache(paths, monkeypatch,
     assert runtime_status(paths)[0]["verified"] and model_status(paths)[0]["verified"]
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
     monkeypatch.setattr("ai_transcribe.local.assets.file_digest", lambda path: "0" * 64)
-    assert main(["local", "status"]) == 0
+    assert main(["local", "runtime", "status"]) == 0
     cached = json.loads(capsys.readouterr().out)
     assert cached["runtimes"][0]["verified"] and cached["models"][0]["verified"]
-    assert main(["local", "status", "--verify"]) == 0
+    assert main(["local", "runtime", "status", "--verify"]) == 0
     fresh = json.loads(capsys.readouterr().out)
     assert not fresh["runtimes"][0]["verified"] and not fresh["models"][0]["verified"]
-    assert main(["models", "verify"]) == 1
+    assert main(["local", "model", "verify"]) == 1
     assert not json.loads(capsys.readouterr().out)[0]["verified"]
-    assert main(["local", "status"]) == 0
+    assert main(["local", "runtime", "status"]) == 0
     refreshed = json.loads(capsys.readouterr().out)
     assert not refreshed["runtimes"][0]["verified"] and not refreshed["models"][0]["verified"]
 
@@ -373,21 +373,21 @@ def test_inventory_changed_during_hash_is_never_cached_as_verified(paths, monkey
 def test_asset_cli_dispatch_leaves_transcription_path_unused(paths, monkeypatch, capsys):
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
     monkeypatch.setattr("ai_transcribe.cli.bare", lambda argv: pytest.fail("transcription dispatched"))
-    assert main(["local", "status"]) == 0
+    assert main(["local", "runtime", "status"]) == 0
     assert json.loads(capsys.readouterr().out) == {"models": [], "runtimes": [], "executables": []}
-    assert main(["models", "verify", "example-model"]) == 1
+    assert main(["local", "model", "verify", "example-model"]) == 1
     assert json.loads(capsys.readouterr().err)["error"]["code"] == "model-not-verified"
 
 
 def test_cli_import_and_verify(paths, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
     root = model_directory(tmp_path)
-    assert main(["models", "import", str(root), "--name", "example-model"]) == 0
+    assert main(["local", "model", "import", str(root), "--name", "example-model"]) == 0
     model = json.loads(capsys.readouterr().out)
-    assert main(["models", "verify", "example-model"]) == 0
+    assert main(["local", "model", "verify", "example-model"]) == 0
     assert asset_identity(json.loads(capsys.readouterr().out)) == model
     (Path(model["path"]) / "model.bin").unlink()
-    assert main(["models", "verify"]) == 1
+    assert main(["local", "model", "verify"]) == 1
     assert not json.loads(capsys.readouterr().out)[0]["verified"]
 
 
@@ -396,7 +396,7 @@ def test_cli_install_summary_and_full_identity(paths, monkeypatch, capsys, profi
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
     monkeypatch.setattr("ai_transcribe.local.cli.install_runtime",
                         lambda profile, paths, engine: install_runtime(profile, paths=paths, engine=engine, installer=fake_installer))
-    arguments = ["local", "install", "faster-whisper", "--profile", profile]
+    arguments = ["local", "runtime", "install", "faster-whisper", "--profile", profile]
     assert main(arguments) == 0
     summary = json.loads(capsys.readouterr().out)
     _, lock_digest, _ = load_lock(profile)
@@ -506,15 +506,15 @@ def test_cli_prune_requires_yes_and_reports_in_use(paths, monkeypatch, capsys):
     monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
     root = paths.runtimes / "faster-whisper" / ("b" * 64)
     root.mkdir(parents=True)
-    assert main(["local", "prune"]) == 0
+    assert main(["local", "runtime", "prune"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["dry_run"] and not result["runtimes"][0]["removed"]
     assert root.is_dir()
     with runtime_lock(root):
-        assert main(["local", "prune", "--yes"]) == 1
+        assert main(["local", "runtime", "prune", "--yes"]) == 1
         assert json.loads(capsys.readouterr().err)["error"]["code"] == "runtime-in-use"
         assert root.is_dir()
-    assert main(["local", "prune", "--yes"]) == 0
+    assert main(["local", "runtime", "prune", "--yes"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert not result["dry_run"] and result["runtimes"][0]["removed"]
     assert not root.exists()

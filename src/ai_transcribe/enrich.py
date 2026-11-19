@@ -70,7 +70,7 @@ def _route(policy, engine, selector, profile):
     try:
         return auxiliary_route(policy, engine, profile=profile, model=model).to_dict()
     except LocalError as exc:
-        problem = Problem.make(ErrorCode(exc.code), exc.detail, arguments={"engine": engine, "operation": "local status"})
+        problem = Problem.make(ErrorCode(exc.code), exc.detail, arguments={"engine": engine, "operation": "local runtime status"})
         return {"engine": engine, "selector": selector, "profile": profile, "unavailable": problem.to_dict()}
 
 

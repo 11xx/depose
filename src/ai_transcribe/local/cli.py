@@ -49,18 +49,8 @@ def main(argv: list[str]) -> int:
     importing.add_argument("--name")
     verify = commands.add_parser("verify")
     verify.add_argument("model", nargs="?", help="Pinned manifest digest or friendly name; omitted verifies all")
-    legacy_runtime = ("register", "install", "status", "prune")
-    if argv[:1] == ["models"]:
-        argv = ["model", *argv[1:]]
-    elif argv[:1] == ["local"]:
-        argv = argv[1:]
-        if argv and argv[0] in legacy_runtime:
-            argv = ["runtime", *argv]
-
-    def parse_local():
-        return parser.parse_args(argv)
-
-    args = respond("local", parse_local)
+    commands.add_parser("list", help="List local model manifests and verification state")
+    args = respond("local", lambda: parser.parse_args(argv))
     if not hasattr(args, "group"):
         return emit(args, "--json" in argv)
     if args.group is None:
@@ -86,6 +76,8 @@ def main(argv: list[str]) -> int:
             else:
                 result = {"runtimes": runtime_status(paths, force=args.verify), "models": model_status(paths, force=args.verify),
                           "executables": executable_status(paths, force=args.verify)}
+        elif args.command == "list":
+            result = model_status(paths)
         elif args.command == "fetch":
             result = fetch_model(args.repo, args.revision, paths=paths, name=args.name, engine=args.engine)
         elif args.command == "borrow":

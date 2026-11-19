@@ -558,7 +558,7 @@ def test_removed_key_inputs_are_ignored_or_refused(stores, monkeypatch, tmp_path
     assert not any(keys.configured(backend) for backend in BACKENDS)
     for flag in ("--check-auth", "--authinfo"):
         assert cli.main([flag]) == 2
-    assert cli.main(["reconcile", str(tmp_path), "--authinfo", "example"]) == 2
+    assert cli.main(["evidence", "reconcile", str(tmp_path), "--authinfo", "example"]) == 2
     assert SENTINEL not in "".join(capsys.readouterr())
 
 
@@ -1146,7 +1146,7 @@ ROUTE = "microsoft/mai-transcribe-2"
 RECORD_WORDS = {
     ROUTE, f"openrouter:{ROUTE}", f"{ROUTE}-20260903", "Azure", "azure", "2026-10-06", "chunk-1", "chunk-only",
     "completed", "credential", "credential-unavailable", "cloud-unavailable", "route-exhausted", "digest", "failed", "not-scheduled",
-    "scheduled", "provider list", "standalone-local", "unavailable", "verbose_json", "segment", "word", "retry-after",
+    "scheduled", "model list", "standalone-local", "unavailable", "verbose_json", "segment", "word", "retry-after",
     "tests/fixtures/cloud/mai-qualification-2026-10-06.json",
     "HTTP response body was withheld because it could carry a credential",
     *BILLING_WORDS, *(f"billing-{word}" for word in BILLING_WORDS),

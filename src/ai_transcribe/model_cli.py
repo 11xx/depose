@@ -25,9 +25,9 @@ def add_listing_flags(parser):
     parser.add_argument("--cursor", help="Continue a previous page in the same scope")
 
 
-def listing(args, *, operation="model list"):
+def listing(args):
     policy = ProviderPolicy(resolve(setup="cli", call=flag_values(args)))
-    return provider_list(policy, args.duration_seconds, bounds=ProviderBounds(args.limit, args.cursor), operation=operation)
+    return provider_list(policy, args.duration_seconds, bounds=ProviderBounds(args.limit, args.cursor))
 
 
 def render_listing(result):

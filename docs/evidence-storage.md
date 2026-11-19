@@ -122,7 +122,7 @@ retained with the evidence.
 ```sh
 ai-transcribe /srv/media/recording.webm --keep-source
 ai-transcribe /srv/media/recording.webm --keep-source-in-hold
-ai-transcribe enrich JOB_ID --align --language en --source-path /srv/media/recording.webm
+ai-transcribe evidence enrich JOB_ID --align --language en --source-path /srv/media/recording.webm
 ```
 
 Python `reconstruct_request` and `reconstruct_snapshot` accept `source_path` and
@@ -204,8 +204,8 @@ verification before success is reported.
 For an existing bundle:
 
 ```sh
-ai-transcribe custody deposit /srv/media/evidence --source-path /srv/media/recording.webm
-ai-transcribe custody deposit /srv/media/evidence --bundle-dir /srv/media/held-evidence --json
+ai-transcribe evidence custody deposit /srv/media/evidence --source-path /srv/media/recording.webm
+ai-transcribe evidence custody deposit /srv/media/evidence --bundle-dir /srv/media/held-evidence --json
 ```
 
 The command uses digest-checked source discovery and publishes a thin evidence
@@ -229,7 +229,7 @@ registrations through the default job store.
 Remove an attachment from discovery with:
 
 ```sh
-ai-transcribe custody unregister JOB_ID /srv/media/held-evidence --confirm --json
+ai-transcribe evidence custody unregister JOB_ID /srv/media/held-evidence --confirm --json
 ```
 
 Unregistering removes only the job-store registration. Evidence bundles, held
@@ -388,9 +388,9 @@ redispatch indeterminate attempts.
 Explicit maintenance removes embedded `payload_base64` from historical rows:
 
 ```sh
-ai-transcribe jobs compact --json
-ai-transcribe jobs compact --store-dir /srv/media/job-state --json
-ai-transcribe jobs compact --store-dir /srv/media/job-state --vacuum --json
+ai-transcribe evidence custody compact --json
+ai-transcribe evidence custody compact --store-dir /srv/media/job-state --json
+ai-transcribe evidence custody compact --store-dir /srv/media/job-state --vacuum --json
 ```
 
 The command opens an existing store and refuses missing paths or uninitialized

@@ -507,7 +507,7 @@ def _speaker_mode(policy, selected):
 
 
 def _unavailable(code, detail, route=None):
-    return Problem.make(ErrorCode(code), detail, arguments={"route": route, "operation": "local status"})
+    return Problem.make(ErrorCode(code), detail, arguments={"route": route, "operation": "local runtime status"})
 
 
 def _recovery_directory(bundle_dir, attempt):
@@ -548,6 +548,7 @@ class RunValues:
     layer_observations: dict | None = None
     correction_languages: dict | None = None
     projection_sha256: Sha256 | None = None
+    execution: dict | None = None
 
 
 def execute_private(request, work, *, authority=None, policy=None, runner=subprocess_runner, worker=launch_worker,
@@ -1175,11 +1176,14 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         correction_languages = utterance_languages(observations.records.__getitem__,
             lambda record: {item["window"]: item["language"] for item in record.data.get("language_observations", ())},
             observations.records[binding].data["units"])
+    from .everyday import run_report
+
+    report = run_report(tuple(observations.records.values()))
     return RunValues(AttemptOutcome(result_status, problems=tuple(problems)), projection, inference,
         tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
         tuple(plans), bool(original_formats), acquired.facts.duration if acquired else None, language,
         layer_plan=layer_decision, layer_observations=layer_observation, correction_languages=correction_languages,
-        projection_sha256=observations.artifacts[projection_ref.path].sha256 if projection_ref else None)
+        projection_sha256=observations.artifacts[projection_ref.path].sha256 if projection_ref else None, execution=report)
 
 
 def _reconcile_safely(budget, transport, *, max_seconds, scaled=False):

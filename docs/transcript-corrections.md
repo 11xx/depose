@@ -64,8 +64,8 @@ corrected = result.data["corrected_projection_id"]
 ai-transcribe evidence correct JOB_ID --rules /path/to/rules.json
 ai-transcribe evidence correct /path/to/bundle --rules /path/to/rules.json \
   --projection PROJECTION_ID --bundle-dir /path/to/correction
-ai-transcribe --render-only /path/to/correction
-ai-transcribe convert /path/to/correction --projection CORRECTED_PROJECTION_ID \
+ai-transcribe evidence export /path/to/correction
+ai-transcribe evidence export /path/to/correction --projection CORRECTED_PROJECTION_ID \
   --format vtt --output /path/to/exports/transcript.normalized.vtt
 ```
 
@@ -152,7 +152,7 @@ corrected projection with the same rules changes nothing.
 
 Conversion stays a reader: no converter discovers or applies rules, and a
 render replays only what a contribution recorded. Rendering a correction
-bundle (`ai-transcribe --render-only BUNDLE`, or `ai_transcribe.everyday.render`)
+bundle (`ai-transcribe evidence export BUNDLE`, or `ai_transcribe.everyday.render`)
 converts its corrected projection
 through the ordinary Markdown and segment JSONL converters into
 `transcript.normalized.md` and `segments.normalized.jsonl`, each with an

@@ -154,7 +154,7 @@ def test_archival_reader_rejects_symlink_and_logical_overrun(tmp_path):
         archive.read_bytes(link)
 
 
-def test_cli_cat_and_verify_read_both_storage_forms(tmp_path, capsys, monkeypatch):
+def test_cli_read_and_verify_read_both_storage_forms(tmp_path, capsys, monkeypatch):
     from ai_transcribe.cli import main
 
     directory = tmp_path / 'bundle'
@@ -164,18 +164,18 @@ def test_cli_cat_and_verify_read_both_storage_forms(tmp_path, capsys, monkeypatc
     for compress in (False, True):
         if compress:
             archive.compress_bundle(directory)
-        assert main(['evidence', 'cat', str(directory), 'manifest.json']) == 0
+        assert main(['evidence', 'read', str(directory), 'manifest.json']) == 0
         assert capsys.readouterr().out.encode() == manifest.to_bytes()
         path = manifest.records[0].path
-        assert main(['evidence', 'cat', str(directory), path]) == 0
+        assert main(['evidence', 'read', str(directory), path]) == 0
         assert capsys.readouterr().out.encode() == archive.read_bytes(directory / path)
         assert main(['evidence', 'verify', str(directory)]) == 0
         assert capsys.readouterr().out == 'Bundle verified\n'
-        assert main(['evidence', 'cat', str(directory), '../outside.json']) == 2
+        assert main(['evidence', 'read', str(directory), '../outside.json']) == 2
         captured = capsys.readouterr()
         assert not captured.out and captured.err
     (directory / manifest.records[0].path).write_bytes(b'corrupt')
-    assert main(['evidence', 'cat', str(directory), 'manifest.json']) == 1
+    assert main(['evidence', 'read', str(directory), 'manifest.json']) == 1
     assert not capsys.readouterr().out
 
 

@@ -419,7 +419,7 @@ def test_lookup_failures_never_fail_transcription(context, failure):
     expected = Processing.CANCELLED if failure == "interrupt" else Processing.SUCCEEDED
     assert result.status.processing is expected and result.counts["utterances"] == 1
     if failure == "interrupt":
-        from ai_transcribe.provider_cli import exit_code
+        from ai_transcribe.result import envelope_exit_code as exit_code
         assert exit_code(result) == 130
         assert any(r.status.processing is Processing.CANCELLED for r in records(directory)
                    if r.kind == "cloud-generation-lookup")

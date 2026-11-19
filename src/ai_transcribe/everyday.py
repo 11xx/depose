@@ -52,9 +52,9 @@ class Outcome:
     bundle: Path | None = None
     transcript: Path | None = None
     reused: bool = False
-    submitted: bool = False
     notes: tuple[str, ...] = ()
     records: tuple = ()
+    verified: tuple[EvidenceManifest, tuple[EvidenceRecord, ...]] | None = None
     timings: dict = field(default_factory=dict)
     reading: Result | None = None
     call_cost: Cost | None = None
@@ -274,11 +274,15 @@ def _names(passes):
     return names
 
 
+def _dispatched(row):
+    return bool(row.get("dispatched_at_utc") or row.get("http_status") is not None)
+
+
 def _route_report(records):
     inferences = sorted((r for r in records if r.kind == "inference"),
                         key=lambda r: r.data.get("started_at", 0))
     plans = [p["route"] for r in records if r.kind == "route-plan" for p in r.data["routes"]]
-    tried, requests = [], []
+    tried, attempted, requests = [], [], []
     for inference in inferences:
         data = inference.data
         matches = [r for r in plans if r["engine"] == data.get("engine") and r["model"] == data.get("model")
@@ -286,11 +290,13 @@ def _route_report(records):
         route = matches[0]["id"] if matches else f"{data.get('engine')}:{data.get('model')}"
         if route not in tried:
             tried.append(route)
-        requests.extend({**r, "route": route} for r in data.get("requests", ()))
+        dispatches = data.get("requests", ())
+        if route not in attempted and (data.get("route_kind") != "cloud" or any(_dispatched(row) for row in dispatches)):
+            attempted.append(route)
+        requests.extend({**r, "route": route} for r in dispatches)
     reconciled = {r.data.get("attempt_id"): r.data for r in records if r.kind == "cloud-generation-request"}
     requests = [export_request(reconciled.get(r.get("attempt_id"), r)) for r in requests]
     outcome = _cost_outcome(records)
-    attempted = tried.copy()
     for fallback in outcome.fallbacks if outcome else ():
         if fallback.from_route not in tried:
             position = tried.index(fallback.to_route) if fallback.to_route in tried else len(tried)
@@ -491,13 +497,14 @@ def run_report(records):
     requests = report.pop("requests")
     outcome = _cost_outcome(records)
     report["reconciled"] = bool(outcome and outcome.kind == "cloud-cost-reconciliation")
-    report["has_cloud_requests"] = any(row.get("attempt_id") and row.get("dispatched_at_utc") for row in requests)
+    report["has_cloud_requests"] = any(_dispatched(row) for row in requests)
+    report["final_routes"] = [route for route in report["final_routes"] if route in report["attempted_routes"]]
     report["needs_reconciliation"] = any(r.get("response_headers", {}).get("x-generation-id") and
         (r.get("provider_reported_cost_usd") is None or
          r.get("provider_reported_cost_usd") == 0 and r.get("cost_source") != "generation-total-cost") for r in requests)
     report["fallbacks"] = [{"from": item.from_route, "to": item.to_route, "reason": item.reason.code.value}
                            for item in outcome.fallbacks] if outcome else []
-    for key in ("routes_tried", "route_suppliers", "selection_constraints", "chunk_routes"):
+    for key in ("routes_tried", "route_suppliers", "selection_constraints"):
         report.pop(key)
     from .custody import custody_lines
     report["custody"] = custody_lines(records)
@@ -509,12 +516,14 @@ def _cost(records, *, reused, bundle=None):
         print(line, file=sys.stderr)
 
 
-def cost_lines(report, *, reused, bundle=None):
+def cost_lines(report, *, reused, bundle=None, include_hint=True):
     lines = list(report["custody"])
     for warning in report["route_warnings"]:
         lines.append(f"{warning['route']}: {warning['warning']}")
     lines.append(("Recorded routes tried: " if reused else "Routes tried: ") + (" -> ".join(report["attempted_routes"]) or "none"))
-    lines.append("Final routes: " + (", ".join(report["final_routes"]) or "none"))
+    lines.append(("Recorded final routes: " if reused else "Final routes: ") + (", ".join(report["final_routes"]) or "none"))
+    for chunk in report["chunk_routes"]:
+        lines.append(f"  {chunk['chunk']}: {chunk['route']}")
     if report["speaker_scope"]:
         lines.append("Speaker labels: chunk-local")
     lines.append(f"Cloud retries: {report['retry_count']}; recorded waits: {report['wait_seconds']:g}s")
@@ -555,18 +564,16 @@ def cost_lines(report, *, reused, bundle=None):
         if report["unbilled_error_count"]:
             detail += f"; {report['unbilled_error_count']} failed requests assumed unbilled; reservations retained"
     lines.append(f"Task cost: {amount} ({detail})")
-    if report["needs_reconciliation"]:
-        target = shlex.quote(str(bundle)) if bundle is not None else "<bundle>"
-        lines.append(f"Unconfirmed cost remains; run: ai-transcribe evidence reconcile {target}")
+    if include_hint:
+        lines.extend(reconcile_hint(report, bundle))
     return lines
 
 
-def _progress(phase, **detail):
-    if phase == "chunk":
-        line = f"Chunk {detail['chunk']}/{detail['chunks']}: {detail['route']}"
-    else:
-        line = " ".join(("Phase:", phase, *map(str, detail.values())))
-    print(line, file=sys.stderr, flush=True)
+def reconcile_hint(report, bundle):
+    if not report["needs_reconciliation"]:
+        return ()
+    target = shlex.quote(str(bundle)) if bundle is not None else "<bundle>"
+    return (f"Unconfirmed cost remains; run: ai-transcribe evidence reconcile {target}",)
 
 
 def _cost_outcome(records):
@@ -755,7 +762,7 @@ def _transcribe(request, call, store, policy, runner, worker, http_transport):
 
 def _run(request, hashes, directory, store, policy, runner, worker, http_transport, call):
     progress = reporting(call.timer)
-    notes, submitted = [], False
+    notes = []
     signature = _signature(request, hashes)
     with _lock(directory):
         entry = _current(directory)
@@ -792,7 +799,6 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
                      "request_sha256": signature}
             _replace(bundle.parent / "run.json", json_bytes(entry))
             _replace(directory / CURRENT, json_bytes(entry))
-            submitted = True
         if not reused or result.status.processing is Processing.NOT_RUN:
             reused = False
             call.reused = False
@@ -812,6 +818,7 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
         if verified is not None:
             progress("export")
             manifest, evidence = verified
+            verified = (manifest, tuple(evidence))
             if reused:
                 call.reuse(evidence)
             transcript = _render(bundle, directory, manifest, evidence, promote=request["output.primary"])
@@ -821,21 +828,4 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
             notes.extend(f"Custody warning: {warning['message']} ({warning['bundle_dir']})" for warning in warnings)
             evidence.extend(e for _, _, e in attachments)
         return Outcome(result, request, bundle if verified is not None else None, transcript, call.reused,
-                       submitted, tuple(notes), tuple(evidence))
-
-
-def report(outcome: Outcome) -> None:
-    correction = (outcome.envelope.data or {}).get("dictionary_correction")
-    if correction:
-        target = correction["bundle"]["path"] if "bundle" in correction else correction["state"]
-        print(f"Dictionary correction: {target}", file=sys.stderr)
-    """Print what the bare command prints of a run: the transcript's path, then the routes and the cost."""
-    if outcome.submitted:
-        print(f"Job: {outcome.envelope.job_id}", file=sys.stderr)
-    for note in outcome.notes:
-        print(note, file=sys.stderr)
-    for problem in outcome.envelope.problems:
-        print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
-    if outcome.transcript:
-        print(outcome.transcript, flush=True)
-    _cost(outcome.records, reused=outcome.reused, bundle=outcome.bundle)
+                       notes=tuple(notes), records=tuple(evidence), verified=verified)

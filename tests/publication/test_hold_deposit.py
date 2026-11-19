@@ -262,7 +262,7 @@ def test_unregister_cli_allows_unavailable_or_failed_attachments_without_confirm
     elif kind == "invalid":
         (directory / "manifest.json").write_bytes(b"invalid manifest")
     before = {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
-    assert main(["custody", "unregister", str(deposited.job_id), str(directory)]) == 0
+    assert main(["evidence", "custody", "unregister", str(deposited.job_id), str(directory), "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["operation"] == "custody unregister" and result["data"]["unregistered"] == 1
     assert before == {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
@@ -271,7 +271,7 @@ def test_unregister_cli_allows_unavailable_or_failed_attachments_without_confirm
 @pytest.mark.parametrize("args", [[], ["invalid-job", "/srv/media/evidence"], ["--unknown"]])
 def test_unregister_cli_labels_parse_and_identity_errors(capsys, args):
     from ai_transcribe.cli import main
-    assert main(["custody", "unregister", *args]) != 0
+    assert main(["evidence", "custody", "unregister", *args, "--json"]) != 0
     result = json.loads(capsys.readouterr().out)
     assert result["operation"] == "custody unregister" and result["status"]["processing"] == "failed"
 
@@ -282,11 +282,11 @@ def test_unregister_cli_matches_unresolvable_paths_by_spelling_and_labels_errors
     assert original.status.processing is Processing.SUCCEEDED
     path = tmp_path / "loop"
     path.symlink_to(path)
-    assert main(["custody", "unregister", str(original.job_id), str(path)]) == 0
+    assert main(["evidence", "custody", "unregister", str(original.job_id), str(path), "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["operation"] == "custody unregister"
     assert result["data"] == {"unregistered": 0, "bundle_dir": str(path)}
-    assert main(["custody", "unregister", "job-invalid", str(path)]) != 0
+    assert main(["evidence", "custody", "unregister", "job-invalid", str(path), "--json"]) != 0
     result = json.loads(capsys.readouterr().out)
     assert result["operation"] == "custody unregister" and result["status"]["processing"] == "failed"
 

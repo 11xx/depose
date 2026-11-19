@@ -12,7 +12,7 @@ from .convert import FORMATS, convert, descriptor_path
 from .domain import ErrorCode, Processing, ProviderEnvelope, ProviderFailure, Status
 
 
-def main(argv, *, prog="ai-transcribe convert"):
+def main(argv, *, prog="ai-transcribe evidence export"):
     from . import keys
     keys.adopt_environment()
     parser = Parser(prog=prog)
@@ -28,7 +28,7 @@ def main(argv, *, prog="ai-transcribe convert"):
         flags = flag_values(args)
         source = flags.get("source.location")
         if args.format is None:
-            if args.output or args.compare or args.projection or args.json or prog == "ai-transcribe convert":
+            if args.output or args.compare or args.projection or args.json:
                 raise invalid("arguments", "Conversion needs --format and --output")
             from .everyday import render_only, transcripts_directory
 

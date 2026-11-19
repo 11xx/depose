@@ -168,7 +168,7 @@ def test_evidence_readings_correction_and_cache(context, monkeypatch, capsys, tm
     assert reused["dictionary_correction"]["bundle"] != correction["bundle"]
 
     assert cli.main(["evidence", "correct", result["bundle"]["path"], "--dictionary",
-                     "--bundle-dir", str(tmp_path / "manual-correction")]) == 0
+                     "--bundle-dir", str(tmp_path / "manual-correction"), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["corrected_projection_id"]
     assert len(bodies) == 2
 

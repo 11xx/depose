@@ -112,7 +112,7 @@ def test_paging_round_trip_and_scope_binding(policy):
     assert {row["id"] for row in first.data["routes"]}.isdisjoint(row["id"] for row in second.data["routes"])
     changed = provider_list(policy, 601, bounds=ProviderBounds(3, cursor))
     assert changed.problems[0].code is ErrorCode.SCOPE_ADVANCED
-    assert changed.problems[0].recovery[0].operation == "provider list"
+    assert changed.problems[0].recovery[0].operation == "model list"
     changed = provider_list(replace(policy, credentials={}), 600, bounds=ProviderBounds(3, cursor))
     assert changed.problems[0].code is ErrorCode.SCOPE_ADVANCED
 

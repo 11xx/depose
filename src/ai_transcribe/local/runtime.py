@@ -140,7 +140,7 @@ def install_runtime(profile: str, *, paths: LocalPaths | None = None,
                     installer: Installer = uv_installer, locks: Path = LOCKS,
                     engine: str = "faster-whisper") -> dict:
     paths = paths or LocalPaths()
-    recovery = f"ai-transcribe local install {engine} --profile {profile}"
+    recovery = f"ai-transcribe local runtime install {engine} --profile {profile}"
     try:
         lock, lock_digest, requirements = load_lock(profile, locks=locks, engine=engine)
         parent = paths.runtimes / engine
@@ -213,7 +213,7 @@ def verify_runtime(profile: str, *, paths: LocalPaths | None = None, locks: Path
         return _verify_root(root, lock, lock_digest, force=force, verification_dir=paths.verifications)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LocalError("engine-not-installed", str(exc),
-                         f"ai-transcribe local install {engine} --profile {profile}") from exc
+                         f"ai-transcribe local runtime install {engine} --profile {profile}") from exc
 
 
 def _current_selections(locks: Path, engine: str = "faster-whisper") -> dict[str, list[str]]:

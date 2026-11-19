@@ -1,7 +1,6 @@
 """Socket-activated dictation and explicit replay through the transcription engine."""
 from __future__ import annotations
 
-import argparse
 import io
 import ipaddress
 import os
@@ -237,10 +236,20 @@ def _service(recovery=None):
 
 
 def serve_main(argv):
-    parser = argparse.ArgumentParser(prog="ai-transcribe serve", description="Socket-activated dictation")
-    parser.add_argument("--idle-seconds", type=float, default=30, help="Exit after this many seconds without a request")
+    from .commands import Parser, emit, respond
+
+    parser = Parser(prog="ai-transcribe serve", description="Socket-activated dictation")
+    parser.add_argument("--idle-seconds", type=float, help="Exit after this many seconds without a request")
     parser.add_argument("--units", action="store_true", help="Print the directory containing the packaged user units")
-    args = parser.parse_args(argv)
+    def arguments():
+        args = parser.parse_args(argv)
+        if args.units and args.idle_seconds is not None:
+            parser.error("--idle-seconds applies only when serving")
+        return args
+
+    args = respond("serve", arguments)
+    if not hasattr(args, "units"):
+        return emit(args, False)
     if args.units:
         print(Path(__file__).with_name("systemd"))
         return 0
@@ -253,13 +262,14 @@ def serve_main(argv):
         raise KeyboardInterrupt
 
     try:
-        if not 0 < args.idle_seconds <= 3600:
+        idle_seconds = 30 if args.idle_seconds is None else args.idle_seconds
+        if not 0 < idle_seconds <= 3600:
             raise ValueError("Invalid service limits")
         token = _read_token()
         service = _service()
         previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
-            serve(activated_listener(), token, service, idle_seconds=args.idle_seconds, stopping=lambda: stopping)
+            serve(activated_listener(), token, service, idle_seconds=idle_seconds, stopping=lambda: stopping)
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
@@ -272,11 +282,21 @@ def serve_main(argv):
 
 
 def replay_main(argv):
-    parser = argparse.ArgumentParser(prog="ai-transcribe replay", description="List or replay undelivered dictation")
+    from .commands import Parser, emit, respond
+
+    parser = Parser(prog="ai-transcribe replay", description="List or replay undelivered dictation")
     parser.add_argument("id", nargs="?", help="Recovery identifier; omit to list recordings")
     parser.add_argument("--accept-possible-charge", action="store_true",
                         help="Replay even if an earlier attempt may already have incurred a charge")
-    args = parser.parse_args(argv)
+    def arguments():
+        args = parser.parse_args(argv)
+        if args.id is None and args.accept_possible_charge:
+            parser.error("--accept-possible-charge requires a recovery identifier")
+        return args
+
+    args = respond("replay", arguments)
+    if not hasattr(args, "id"):
+        return emit(args, False)
     recovery = Recovery()
     try:
         if args.id is None:

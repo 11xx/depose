@@ -9,7 +9,7 @@ from ai_transcribe.domain import IdKind, OpaqueId, Processing, Producer, Provide
 from ai_transcribe.evidence import EvidenceWriter, verify_bundle
 from ai_transcribe.generation_reconcile import reconcile_bundle
 from ai_transcribe.everyday import _route_report, render
-from ai_transcribe.provider_cli import exit_code
+from ai_transcribe.result import envelope_exit_code as exit_code
 from support.cloud_generation import Transport, execute, metadata
 from support.generation_reconcile import records, snapshot, source_bundle
 
@@ -233,7 +233,7 @@ def test_a_request_disables_only_in_job_lookups_and_the_hint_names_the_bundle(co
     _cost(records(source), reused=False, bundle=Path("/srv/media/Example bundle"))
     assert capsys.readouterr().err.splitlines()[-1] == (
         "Unconfirmed cost remains; run: ai-transcribe evidence reconcile '/srv/media/Example bundle'")
-    assert cli.main([str(source), "--render-only", "--output-dir", str(tmp_path / "exports")]) == 0
+    assert cli.main(["evidence", "export", str(source), "--output-dir", str(tmp_path / "exports")]) == 0
     assert capsys.readouterr().err.splitlines()[-1].endswith(f"ai-transcribe evidence reconcile {source}")
     later = Transport(lookup=lambda identifier: metadata(identifier, 0))
     reconciled = reconcile_bundle(source, bundle_dir=tmp_path / "later", transport=later)

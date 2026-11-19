@@ -201,12 +201,12 @@ def test_cli_correct_prints_handles_offline_and_refuses_invalid_rules(context, t
     assert corrected["id"] != document_view["primary_reading_id"]
     assert corrected["contribution"]["input_readings"]
     assert any("Whisper then" in utterance["text"] for utterance in corrected["utterances"])
-    assert main(["--render-only", str(destination)]) == 0
+    assert main(["evidence", "export", str(destination)]) == 0
     rendered = Path(capsys.readouterr().out.strip()).parent
     assert "Whisper then" in (rendered / "transcript.normalized.md").read_text()
     assert "whispr then" in (rendered / "transcript.md").read_text()
     for path in (invalid, tmp_path / "absent.json"):
-        assert main(["correct", str(source), "--rules", str(path)]) == 2
+        assert main(["evidence", "correct", str(source), "--rules", str(path), "--json"]) == 2
         problem = json.loads(capsys.readouterr().out)["problems"][0]
         assert (problem["code"], problem["field"]) == ("invalid-request", "rules")
 

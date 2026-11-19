@@ -9,10 +9,10 @@ placeholders.
 
 ```bash
 uv tool install -e /path/to/ai-transcribe
-ai-transcribe local install faster-whisper --profile cpu
-ai-transcribe models import /path/to/converted-model --name large-v3
-ai-transcribe models verify large-v3
-ai-transcribe local status
+ai-transcribe local runtime install faster-whisper --profile cpu
+ai-transcribe local model import /path/to/converted-model --name large-v3
+ai-transcribe local model verify large-v3
+ai-transcribe local runtime status
 ```
 
 An import requires a pinned `model-manifest.json`. Fetching a model requires an
@@ -66,7 +66,7 @@ verified. `--sort speed` reorders cloud candidates by catalog speed observations
 `--for technical|verbatim|readable|evidence|medical` selects the one catalog
 model its use case designates, the way `--model` selects one. Each use case
 designates the model with its highest positive leaning, a dated material-fitness
-observation or routing choice that `--list-presets` names under SUITS; its USE
+observation or routing choice that `model compare` names under SUITS; its USE
 CASES section lists the designations. `tech` aliases `technical` and is stored
 as that canonical value. `--for evidence` selects Scribe v2 for attributed
 transcription evidence and `--for medical` selects Scribe v2 Medical for
@@ -384,8 +384,8 @@ $XDG_DATA_HOME/ai-transcribe/transcripts/<domain>/<uploader> __ <date> __ <title
       records/<id>.json
       projections/<id>.jsonl
     exports/render-<id>/            # retained conversion outputs and descriptors
-    corrections/<digest>/           # ai-transcribe correct contributions
-    corrections/rendered/           # --render-only of a correction, with *.normalized.* exports
+    corrections/<digest>/           # ai-transcribe evidence correct contributions
+    corrections/rendered/           # evidence export of a correction, with *.normalized.* exports
 ```
 
 `XDG_DATA_HOME` defaults to `~/.local/share`; `--output-dir` changes the output
@@ -435,11 +435,11 @@ otherwise the conservative estimate, and prints zero for a reused job.
 ```bash
 ai-transcribe /path/to/recording.webm
 ai-transcribe /path/to/recording.webm --force
-ai-transcribe 'https://example.invalid/watch/VIDEO_ID' --render-only
-ai-transcribe /path/to/recording.webm --render-only
-ai-transcribe /path/to/recording.info.json --render-only
-ai-transcribe --render-only /path/to/output-directory
-ai-transcribe --render-only /path/to/evidence/manifest.json
+ai-transcribe evidence export 'https://example.invalid/watch/VIDEO_ID'
+ai-transcribe evidence export /path/to/recording.webm
+ai-transcribe evidence export /path/to/recording.info.json
+ai-transcribe evidence export /path/to/output-directory
+ai-transcribe evidence export /path/to/evidence/manifest.json
 ```
 
 A request matching the current job reuses its result without inference. Local
@@ -454,10 +454,10 @@ If the output directory names a job absent from the store, the request submits
 a separate job regardless of whether its options match the recorded request.
 Changing request options also creates a separate job. Prior bundles and exports
 are retained, and the primary run keeps `transcript.md` unless `--primary` is given.
-`--render-only` on a directory re-renders every run named in `exports.json`. Concurrent identical commands serialize at the output directory.
+`evidence export` on a directory re-renders every run named in `exports.json`. Concurrent identical commands serialize at the output directory.
 URL identity lookup can contact yt-dlp even when a job is reused.
 
-`--render-only` selects no route, resolves no credential and contacts no provider.
+`evidence export` selects no route, resolves no credential and contacts no provider.
 It accepts the original URL, local media or info JSON, as well as a per-video
 directory, evidence directory or `manifest.json`. Source lookup reads local IDs
 and retained URL observations, then matches the directory's `[<id>]` suffix
