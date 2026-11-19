@@ -253,7 +253,7 @@ rendered from the same document to standard error.
 | `partial`, `reused` | Whether the result is partial and whether the call used an established evidence job. |
 | `layers` | Available layers such as text, timing and speakers. |
 | `requested_route`, `route`, `reported_model` | The explicit model selector, the primary reading's route and the observed model for that route. A missing or ambiguous observation is null. |
-| `cost` | For `plan`, the planned estimate. For `run`, the estimated and known charge in USD for the current call across its cloud transcription attempts. The estimate uses per-POST quotes. An unknown total charge is null. A reused reading incurs zero new charge. |
+| `cost` | For `plan`, the planned estimate. For `run`, the estimated and known charge in USD for the current call across its cloud transcription attempts. The estimate uses per-POST quotes. A source refused before dispatch or a reused reading reports zero. If the charge for an attempted POST is unknown, the total charge is null. |
 | `timings`, `provider_inference_seconds` | Client wall seconds per stage and for the whole call. Provider generation time is separate and null when unavailable. |
 | `problems` | Each problem with its code, message and recovery |
 | `bundle` | `path`, `job_id`, `bundle_id` and `manifest_sha256` of the job's verified evidence |

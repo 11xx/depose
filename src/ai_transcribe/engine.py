@@ -20,7 +20,7 @@ from .pipeline.runner import Runner
 from .pipeline.scratch import scoped, spooled_source
 from .request import RETENTION, Request
 from .resolution import RoutePlan, resolve_pass
-from .result import (REFUSALS, Bundle, Cost, Result, primary_reading, projection_text, reading_language, refused,
+from .result import (REFUSALS, Bundle, Cost, Result, call_failure, primary_reading, projection_text, reading_language, refused,
                      reported_model, segments, status_word)
 from .stage_tools import invalid, json_object, run as run_tool, subprocess_runner
 from .surface import admit, execute_private, pass_selections, plan_digest, provide, requested_plan
@@ -34,12 +34,7 @@ def execute(request: Request, *, store: JobStore | None = None, progress=None, s
         if request[RETENTION] != "evidence":
             outcome = _private(request, call, audio, seams)
         else:
-            with spooled_source(request, audio) as source:
-                if source["output.bundle_dir"] is None:
-                    outcome = everyday.transcribe(source, store=store, _usage=call, **seams)
-                else:
-                    envelope = provide(source, store=store, _usage=call, **seams)
-                    outcome = Outcome(envelope, source, Path(source["output.bundle_dir"]), reused=call.reused)
+            outcome = _retained(request, call, store, audio, seams)
     timings = call.timer.timings()
     if outcome.reading is None:
         return replace(outcome, timings=timings, envelope=call.envelope(outcome.envelope, timings=timings),
@@ -53,6 +48,19 @@ def execute(request: Request, *, store: JobStore | None = None, progress=None, s
         reading = replace(reading, status="failed", problems=(*reading.problems, problem))
         envelope = replace(envelope, problems=(*envelope.problems, problem))
     return replace(outcome, reading=reading, envelope=envelope, timings=timings)
+
+
+def _retained(request, call, store, audio, seams):
+    try:
+        with spooled_source(request, audio) as source:
+            if source["output.bundle_dir"] is None:
+                return everyday.transcribe(source, store=store, _usage=call, **seams)
+            envelope = provide(source, store=store, _usage=call, **seams)
+            return Outcome(envelope, source, Path(source["output.bundle_dir"]), reused=call.reused)
+    except (ProviderFailure, ValueError, TypeError, OSError, KeyboardInterrupt) as exc:
+        reading = replace(call_failure("run", exc), cost=call.cost, duration_seconds=call.duration)
+        status = Status(Processing.CANCELLED if reading.status == "cancelled" else Processing.FAILED)
+        return Outcome(ProviderEnvelope("run", status=status, problems=reading.problems), request, reading=reading)
 
 
 def _simple_utterances(request, projection, languages, digest):

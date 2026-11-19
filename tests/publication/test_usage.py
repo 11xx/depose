@@ -1,6 +1,8 @@
 """Usage claims at the command, callable and stored-job boundaries."""
 import io
 import json
+import subprocess
+import sys
 import tarfile
 from dataclasses import replace
 from datetime import date
@@ -71,6 +73,59 @@ def test_notes_file_and_stdin_reading_and_tag(policy, source, ledger, capsys):
     assert second["timings"] == result["timings"]
     assert [item["bytes_sent"] for item in (first, second)] == sent
     assert "Synthetic text" not in ledger.read_text() and source.name not in ledger.read_text()
+
+
+@pytest.mark.parametrize("prefix", [[], ["run"]], ids=["bare", "run"])
+def test_missing_local_source_reports_zero_without_an_export(prefix, tmp_path, ledger, command_timeout):
+    """A refusal before dispatch reports the same zero spend as the usage row in both views."""
+    output = tmp_path / "exports"
+    args = [*prefix, str(tmp_path / "absent.wav"), "--backend", "fixture", "--output-dir", str(output)]
+
+    def invoke(*options):
+        result = subprocess.run([sys.executable, "-m", "ai_transcribe", *args, *options],
+                                capture_output=True, text=True, timeout=command_timeout)
+        assert result.returncode == 2, (result.stdout, result.stderr)
+        return result
+
+    machine = json.loads(invoke("--json").stdout)
+    human = invoke()
+    expected = {"estimated_usd": 0, "reported_usd": 0}
+    assert machine["status"] == "refused" and not machine.get("export_path") and not output.exists()
+    assert not human.stdout and "invalid-request" in human.stderr
+    assert len(receipts := rows(ledger)) == 2
+    assert all(row["outcome"] == "refused" and row["cloud_posts"] == 0
+               and {key: row[key] for key in expected} == expected for row in receipts)
+    assert machine["cost"] == expected
+    assert "Cost: estimated $0.000000; reported $0.000000" in human.stderr
+
+
+@pytest.mark.parametrize("reported,cancelled", [(0.001, False), (None, True)], ids=["known-failed", "unknown-cancelled"])
+def test_export_fault_preserves_attempted_spend(policy, source, ledger, tmp_path, monkeypatch, capsys, reported, cancelled):
+    """A failure after an actual adapter POST keeps its observed estimate and any reported charge."""
+    posted = []
+
+    def transport(payload):
+        posted.append(payload)
+        return reading(cost=reported)
+
+    def fail_export(*args, **kwargs):
+        assert len(posted) == 1
+        if cancelled:
+            raise KeyboardInterrupt
+        raise OSError("synthetic export fault")
+
+    monkeypatch.setattr(everyday, "_render", fail_export)
+    code = commands.run_command([str(source), "--setup", "cli", "--regions", "off", "--model", ROUTE,
+                                 "--output-dir", str(tmp_path / "exports"), "--json"],
+                                policy=policy, runner=TransportTools(duration=1), http_transport=transport)
+    result = json.loads(capsys.readouterr().out)
+    receipt, = rows(ledger)
+    assert len(posted) == receipt["cloud_posts"] == 1
+    assert code == (130 if cancelled else 1)
+    assert result["status"] == receipt["outcome"] == ("cancelled" if cancelled else "failed")
+    assert not result.get("export_path")
+    assert receipt["estimated_usd"] > 0 and receipt.get("reported_usd") == reported
+    assert result["cost"] == {"estimated_usd": receipt["estimated_usd"], "reported_usd": reported}
 
 
 def test_failure_retry_and_interruption_preserve_missing_observations(policy, source, ledger):

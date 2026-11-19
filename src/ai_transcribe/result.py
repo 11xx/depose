@@ -6,7 +6,8 @@ from itertools import groupby
 from typing import Any, Literal
 
 from .adapters.contract import join_utterances
-from .domain import ErrorCode, Problem, Processing, ResultKind, Sha256, Status, TimingOrigin, Wire, absent_when_none
+from .domain import (ErrorCode, Problem, Processing, ProviderFailure, ResultKind, Sha256, Status, TimingOrigin,
+                     Wire, absent_when_none)
 
 SCHEMA = "ai-transcribe-result/1"
 # A status, and the exit code a command that returns it ends with.
@@ -182,6 +183,18 @@ def refused(operation: str, *problems: Problem) -> Result:
                   problems=tuple(problems))
 
 
+def call_failure(operation: str, exc: BaseException) -> Result:
+    """Render a handled call exception without changing its problem or exit code."""
+    if isinstance(exc, KeyboardInterrupt):
+        return Result(operation, "cancelled")
+    if isinstance(exc, ProviderFailure):
+        return refused(operation, exc.problem)
+    if isinstance(exc, OSError):
+        return refused(operation, Problem.make(ErrorCode.STORAGE_FAILURE, exc.strerror or type(exc).__name__,
+                                               arguments={"operation": "store open"}))
+    return refused(operation, Problem.make(ErrorCode.INVALID_REQUEST, str(exc), arguments={"operation": operation}))
+
+
 def render(result: Result) -> tuple[str, str]:
     """What a person is shown of a result: the text for standard output, and the account for standard error."""
     lines = [f"ai-transcribe: {problem.code.value}: {problem.message}" for problem in result.problems]
@@ -220,7 +233,7 @@ def render(result: Result) -> tuple[str, str]:
             lines.append(f"{label}: {fallback['from']} -> {fallback['to']} ({fallback['reason']})")
         lines.extend(cost_lines(result.execution, reused=result.reused, bundle=result.bundle.path if result.bundle else None,
                                 include_hint=False))
-    elif result.operation == "run" and not result.route and estimated == reported == 0:
+    elif result.operation == "run" and result.status == "unavailable" and not result.route and estimated == reported == 0:
         lines.append("Task cost: $0 (no inference ran)")
     if result.coverage:
         covered = sum(end - start for start, end in result.coverage.get("covered", ()))

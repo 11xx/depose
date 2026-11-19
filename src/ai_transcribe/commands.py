@@ -11,10 +11,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import setups
-from .domain import ErrorCode, Problem, ProviderEnvelope, ProviderFailure
+from .domain import ProviderEnvelope, ProviderFailure
 from .pipeline.scratch import scoped, spooled_source
 from .request import SCHEMA, TABLE, Request, add_flags, assignments, flag_values, flatten, refusal, unknown_key
-from .result import Result, refused, render
+from .result import Result, call_failure, render
 from .settings import settings_path, shown_name
 from .stage_tools import invalid
 
@@ -116,15 +116,8 @@ def respond(operation: str, action) -> Result:
     try:
         with interruptible():
             return action()
-    except ProviderFailure as exc:
-        return refused(operation, exc.problem)
-    except (ValueError, TypeError) as exc:
-        return refused(operation, Problem.make(ErrorCode.INVALID_REQUEST, str(exc), arguments={"operation": operation}))
-    except OSError as exc:
-        return refused(operation, Problem.make(ErrorCode.STORAGE_FAILURE, exc.strerror or type(exc).__name__,
-                                               arguments={"operation": "store open"}))
-    except KeyboardInterrupt:
-        return Result(operation, "cancelled")
+    except (ProviderFailure, ValueError, TypeError, OSError, KeyboardInterrupt) as exc:
+        return call_failure(operation, exc)
 
 
 def emit(result: Result, as_json: bool) -> int:
