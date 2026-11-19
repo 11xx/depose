@@ -35,7 +35,7 @@ from .jobs import JobStore
 from .local.launch import launch_worker
 from .provider import ProviderPolicy, job_result, run as run_job
 from .stage_tools import invalid, observe, subprocess_runner
-from .surface import admit, named_route, route_selector, submit
+from .surface import admit, job_request, named_route, route_selector, submit
 
 CURRENT = "current.json"
 EXPORTS = "exports.json"
@@ -100,8 +100,22 @@ def _same_transcription(left, right):
 
 def _checkpoint_match(entry, snapshot, request, hashes, directory, store):
     saved = snapshot.submission.request
+    # A finished checkpoint can reuse its verified reading under a built-in cloud order.
+    builtin_order = request["routing.setup_order"] is not None
+    historical = builtin_order and snapshot.status.processing is Processing.SUCCEEDED
+    if historical:
+        request = request.with_values({"routing.setup_order": None})
+    if "schema" in saved:
+        if not historical:
+            return False
+        try:
+            previous = job_request(saved)
+            return (previous["routing.setup_order"] is None
+                    and _signature(previous, hashes) == _signature(request, hashes) == entry["request_sha256"])
+        except (ValueError, TypeError, KeyError, ProviderFailure):
+            return False
     same_source = saved.get("source") == request["source.location"] and saved.get("info_json") == request["source.info_json"]
-    if "schema" in saved or not same_source:
+    if not same_source:
         return False
     try:
         old_request = legacy_request.translate(saved)

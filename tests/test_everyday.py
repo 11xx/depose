@@ -195,13 +195,14 @@ def test_modern_directory_reuses_pre_layer_signature(context, tmp_path):
                                  http_transport=transport)
         return outcome, engine.result("run", outcome)
 
-    initial, paid = execute(request)
+    initial, paid = execute(request.with_values({"routing.setup_order": None}))
     assert paid.status == "succeeded" and len(posts) == 1
     index_path = initial.transcript.parent / everyday.CURRENT
     index = json.loads(index_path.read_bytes())
     old = initial.request.document()
     del old["output"], old["custody"], old["evidence"]["reference_pcm"]
     del old["layers"], old["readings"], old["source"]["observations"], old["source"]["observations_sha256"]
+    del old["routing"]["setup_order"]
     for key in everyday.cloud_retry.OPTIONS:
         del old["cloud"][key]
     old["source"]["sha256"] = str(Sha256.of(source.read_bytes()))

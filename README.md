@@ -74,7 +74,8 @@ date of 2027-02-26 in route-resolution warnings.
 way `--model` selects one: `--for evidence` selects Scribe v2, `--for medical`
 Scribe v2 Medical, `--for technical` (alias `tech`) or `--for verbatim`
 MAI-Transcribe 2, and `--for readable` GPT Transcribe. `--list-presets` names
-each designation. Presets, `--sort` and local/cloud preference do not apply to it.
+each designation. A finished historical job can reuse its verified evidence under
+the built-in cloud order when the request and source still match. Presets, `--sort` and local/cloud preference do not apply to it.
 Backend, credential, data-policy, budget and capability checks still do, and an
 ineligible designated model is refused with its reason, never replaced:
 
