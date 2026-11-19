@@ -14,7 +14,7 @@ from .domain import ErrorCode, Problem, cost_upper_bound
 from .feature_requests import supports
 from .local.assets import LocalError, LocalPaths
 from .local.executable import verify_executable
-from .provider import estimate_usd
+from .provider import fixed_uploads, upload_reservation
 from .resolution import RoutePlan, _candidate, resolve_pass
 from .segment import MIN_REGION_SECONDS
 
@@ -109,15 +109,17 @@ def _supplies(route, row, policy, wanted, region_policy, region_available):
 def _cost(route, duration, request, region_policy):
     if route.backend == "local":
         return Fraction(0)
-    # Transport size splits drop padding. Fixed windows carry one second of
-    # padding per side, while a gated plan can add boundaries inside a window.
-    padding = Fraction(0)
-    if duration > request["audio.chunk_seconds"]:
-        padding = 2 * (math.ceil(duration / request["audio.chunk_seconds"]) - 1)
+    rate = route.cost.usd_per_minute
+    minimum = route.price_evidence.get("tariff", {}).get("minimum_billable_seconds", 0)
+    uploads = fixed_uploads(duration, request["audio.chunk_seconds"]) or ((duration, 1),)
+    cost = upload_reservation(uploads, rate, minimum)
     if region_policy["mode"] == "gate":
-        padding = max(padding, 2 * max(1, region_policy["padding_seconds"]) *
-                      math.ceil(duration / MIN_REGION_SECONDS))
-    return Fraction(str(estimate_usd(duration + padding, route.cost.usd_per_minute)))
+        # Before detection, every possible selected region may incur its own
+        # padding and billing minimum. Count source time once across the regions.
+        count = math.ceil(duration / MIN_REGION_SECONDS)
+        overhead = max(2 * max(1, region_policy["padding_seconds"]), minimum)
+        cost = max(cost, upload_reservation(((duration, 1), (overhead, count)), rate))
+    return max(cost, Fraction(str(route.cost.estimated_usd)))
 
 
 def _build(policy, duration, *, primary, pin_route, content):

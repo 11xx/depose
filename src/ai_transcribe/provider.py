@@ -226,7 +226,7 @@ def _price(rate: float | None, description: str, local: bool, query: Audio,
     return evidence, cost, _check("price", within, reason)
 
 
-def _fixed_uploads(duration, width_seconds):
+def fixed_uploads(duration, width_seconds):
     """Padded upload lengths and their counts on the fixed reference clock."""
     samples = math.ceil(Fraction(str(duration)) * SAMPLE_RATE)
     width = round(Fraction(str(width_seconds)) * SAMPLE_RATE)
@@ -265,7 +265,7 @@ def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
         adjusted, duration, details = tariff(exact, duration, terms)
         rate = cost_upper_bound(adjusted)
         if upload_seconds is None:
-            uploads = _fixed_uploads(query.duration_seconds, policy.request["audio.chunk_seconds"])
+            uploads = fixed_uploads(query.duration_seconds, policy.request["audio.chunk_seconds"])
         if uploads and math.isfinite(rate):
             minimum = details.get("minimum_billable_seconds", 0)
             reservation = upload_reservation(uploads, rate, minimum)

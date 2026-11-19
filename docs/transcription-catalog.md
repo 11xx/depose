@@ -73,6 +73,9 @@ The 2026-11-19 [ElevenLabs comparison](https://elevenlabs.io/speech-to-text-api)
 reports 6.5% WER for Scribe v3 and 7.5% for MAI-Transcribe-2 over the vendor's
 60-language cohort. The preset order uses separate independent evidence.
 
+The layer planner can select Scribe for native words, word-derived segments and
+provider-labelled speakers. Its price ceiling includes each planned upload.
+
 ## Exact OpenRouter IDs
 
 An exact `namespace/model` or `openrouter:namespace/model` can be used as the

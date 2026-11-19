@@ -429,3 +429,43 @@ def test_cli_and_evidence_can_use_direct_as_last_resort(scribe):
     plan = resolve_plan(replace(policy, request=request.with_values({"routing.model": None,
                         "routing.backend": "elevenlabs"})), 8)
     assert [entry["route"]["id"] for entry in plan.data["routes"]] == [ROUTE]
+
+
+def test_layer_quote_preserves_each_scribe_minimum(scribe):
+    """A layer quote must fund all fixed uploads, including each keyterm minimum."""
+    request, policy, _ = scribe
+    changes = {"audio.chunk_seconds": 8, "regions.mode": "off",
+               "hints.keywords": [f"term{i}" for i in range(101)], "layers": {"text": "require"}}
+    runner = TransportTools(duration=15)
+    quote = engine.plan(request.with_values(changes), policy=policy, runner=runner)
+    assert quote.status == "planned"
+    price = quote.cost.estimated_usd
+    assert price == pytest.approx(40 * .25 / 3600)
+    posts = []
+
+    def respond(wire):
+        posts.append(wire)
+        return streamed(200, {"text": "Example"})
+
+    result, _ = dispatch(scribe, respond, duration=15, changes={**changes, "cloud.max_cost_usd": price})
+    assert result.status.processing is Processing.SUCCEEDED and len(posts) == 2
+
+
+def test_layered_scribe_keeps_native_scalar_and_supplier(scribe, capsysbinary):
+    """The selected word and speaker layers keep the direct attempt's own observations."""
+    response = {"text": "Yes", "words": [{"type": "word", "text": "Yes", "speaker_id": "A",
+                                          "start": .1, "end": .4, "logprob": -1.25}]}
+    changes = {"layers": {"text": f"require@{ROUTE}", "words": "require", "speakers": "require"},
+               "features.word_confidence": "optional"}
+    result, directory = dispatch(scribe, lambda _: streamed(200, response), changes=changes)
+    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+    assert cli.main(["evidence", "view", str(directory)]) == 0
+    view = json.loads(capsysbinary.readouterr().out)
+    reading, = view["readings"]
+    unit, = reading["utterances"]
+    word, = unit["words"]
+    assert unit["speaker"].endswith("speaker A") and unit["timing_origin"] == "cloud-word-derived"
+    assert word["confidence"]["value"] == -1.25 and word["confidence"]["producer"]["model"] is None
+    decision = next(r.data for r in records(directory) if r.kind == "layer-plan")
+    assert [p["route"] for p in decision["passes"]] == [ROUTE]
+    assert decision["layers"]["words"]["reading"] == decision["layers"]["speakers"]["reading"] == ROUTE

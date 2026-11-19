@@ -110,6 +110,16 @@ class ElevenLabsAdapter:
 
     input_error = staticmethod(input_error)
 
+    def plannable_layers(self, candidate, *, timing, speakers, mai_diarization):
+        from ..catalog.features import AVAILABLE
+
+        layers = set()
+        if candidate.supports_timing("word") and candidate.features["timing"].status in AVAILABLE:
+            layers.update(("words", "segments"))
+        if speakers and candidate.capabilities.diarization and candidate.features["speakers"].status in AVAILABLE:
+            layers.add("speakers")
+        return layers
+
     def authorization(self, url, key):
         if url != ENDPOINT:
             raise ValueError("ElevenLabs transcription credentials require the direct endpoint")
