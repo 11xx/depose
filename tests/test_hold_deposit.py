@@ -521,3 +521,24 @@ def test_held_nonopus_preserves_prepared_audio_only_for_keep_fallback_policy(con
     assert "acquired-media" not in {a.role for a in manifest.files}
     assert ("retained-audio" in {a.role for a in manifest.files}) is not only_hold
     assert next(r for r in records if r.kind == "preparation").options["retain_source"] is not only_hold
+
+
+def test_source_deposit_refusal_retains_whether_the_request_started(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from ai_transcribe import custody
+
+    client = SimpleNamespace(deposit_started=True)
+    source = tmp_path / "source"
+
+    for started in (False, True):
+        def fail(target, acquisition, path, *, captured_at):
+            assert target.deposit_started is False
+            assert path == source
+            if started:
+                target.deposit_started = True
+            raise ValueError("fixture refusal")
+
+        monkeypatch.setattr(custody, "_deposit_source", fail)
+        with pytest.raises(custody.DepositFailure, match="fixture refusal") as refusal:
+            custody.deposit_source(client, object(), source)
+        assert refusal.value.indeterminate is started
