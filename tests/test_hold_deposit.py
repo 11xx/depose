@@ -1518,3 +1518,53 @@ def test_custody_registration_requires_matching_source_job_and_successful_retent
     ):
         assert not qualified(job, attach(name, **options))
     assert not qualified(job, replace(positive, bundle_dir=str(tmp_path / "absent")))
+
+
+def test_mediahold_availability_checks_closed_schema_and_bound_archive_identity(tmp_path):
+    from subprocess import CompletedProcess
+
+    from ai_transcribe import mediahold
+    from ai_transcribe.domain import json_bytes
+
+    mediahold._closed({"required": True, "allowed": 1}, {"required"}, {"allowed"})
+    for data in ([], {"allowed": 1}, {"required": True, "foreign": 1}):
+        with pytest.raises((ValueError, TypeError, AttributeError)) as error:
+            mediahold._closed(data, {"required"}, {"allowed"})
+        assert type(error.value) is ValueError and "document fields" in str(error.value)
+
+    hold = HoldCLI(tmp_path / "hold")
+    header = hold.root / "archive.json"
+    original = json.loads(header.read_bytes())
+    good = {"schema": "mediahold.resolve/1", "items": []}
+    for name, archive, configuration, resolved in (
+        ("valid", original, hold.config, good),
+        ("wrong-custodian", original, {**hold.config, "custodian": "other"}, good),
+        ("wrong-archive", {**original, "archive_id": "other"}, hold.config, good),
+        ("wrong-schema", {**original, "schema": "mediahold.archive/1"}, hold.config, good),
+        ("untyped-case", {**original, "case_sensitive": 0}, hold.config, good),
+        ("nonempty-availability", original, hold.config, {**good, "items": ["unrequested"]}),
+        ("extra-availability-key", original, hold.config, {**good, "unrequested": True}),
+        ("missing-availability-key", original, hold.config, {"schema": good["schema"]}),
+        ("nondocument-availability", original, hold.config, []),
+    ):
+        header.write_bytes(json_bytes(archive))
+        calls = []
+
+        def invoke(argv, **options):
+            calls.append(json.loads(options["input"]))
+            assert argv[1] == "resolve"
+            return CompletedProcess(argv, 0, json_bytes({"schema": "mediahold.result/1", "ok": True, "result": resolved}))
+
+        if name == "valid":
+            try:
+                client = mediahold.Client(configuration, invoke=invoke)
+            except mediahold.HoldUnavailable as error:
+                pytest.fail(f"A verified hold could not establish availability: {error}")
+            assert client.archive_id == hold.config["archive_id"] and client.case_sensitive is True
+            [request] = calls
+            assert request["subjects"] == request["requirements"] == []
+            assert request["expected_archive_id"] == hold.config["archive_id"]
+        else:
+            with pytest.raises(mediahold.HoldUnavailable):
+                mediahold.Client(configuration, invoke=invoke)
+            assert bool(calls) is ("availability" in name)

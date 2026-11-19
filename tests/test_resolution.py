@@ -404,3 +404,59 @@ def test_local_route_selector_preserves_model_digest_engine_and_runtime_profile(
 
     observed = (wrong, right)
     assert reject("faster-whisper", "large-v3", profile="cuda", field="profile").message == "Local route has no matching runtime profile"
+
+
+def test_local_facts_require_exact_candidate_and_actionable_first_refusal():
+    from ai_transcribe.domain import CostEstimate
+    from ai_transcribe.provider import EligibilityCheck, RouteObservation
+    from ai_transcribe.resolution import SkippedRoute, _candidate, first_refusal, route_refusal
+
+    model = catalog.LOCAL_CANDIDATES[0]
+    base = RouteObservation("local:sample", "local", model.engine, model.model, "cpu", "digest",
+                            None, None, None, "native", "native", ("en", "pt"), "unqualified",
+                            {}, CostEstimate(1, 0, 0), ())
+    view = catalog.read_view()
+    assert _candidate(base, view) is model
+    assert _candidate(replace(base, engine="other-engine"), view) is None
+    assert _candidate(replace(base, model="other-model"), view) is None
+    absent = replace(base, checks=(EligibilityCheck("language", False, "language-required"),))
+    problem = route_refusal(absent)
+    assert problem.code is ErrorCode.LANGUAGE_REQUIRED
+    assert problem.recovery[0].arguments.get("languages") == ["en", "pt"]
+    try:
+        unspecified = route_refusal(replace(absent, languages=None))
+    except TypeError as error:
+        pytest.fail(f"Unspecified supported languages lost their typed refusal: {error}")
+    assert unspecified.code is ErrorCode.LANGUAGE_REQUIRED
+    assert unspecified.recovery[0].arguments.get("languages") == []
+    for reason, wording in (("cost-ceiling-exceeded", "Cloud estimate exceeds"),
+                            ("cost-unverifiable", "has no per-minute price"),
+                            ("model-not-verified", "Requested local assets are unavailable")):
+        route = replace(base, id="openrouter:example", price_evidence={"freshness": "unknown"},
+                        checks=(EligibilityCheck("synthetic", False, reason),))
+        problem = route_refusal(route)
+        assert problem.code.value == reason and wording in problem.message
+
+    digest = Sha256.of(b"fixture")
+    skipped = []
+    for part in ("input-unsupported", "feature-unsupported", "engine-not-installed"):
+        route = replace(base, id=f"local:{part}", checks=(EligibilityCheck("assets", False, part),))
+        skipped.append(SkippedRoute(route, "ineligible", (part,)))
+    plan = RoutePlan(1, None, "cheap", {"prefer": "local"}, digest, digest, (), tuple(skipped))
+    previous, problem = first_refusal(plan)
+    assert previous == "local:engine-not-installed" and problem.code is ErrorCode.ENGINE_NOT_INSTALLED
+
+
+def test_provider_scope_checks_observation_date_and_boolean_credential_presence():
+    from ai_transcribe.provider import ProviderPolicy
+    from ai_transcribe.request import Request
+
+    request = Request.over({})
+    policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openai": False, "openrouter": True})
+    assert policy.scope()["as_of"] == "2026-10-05"
+    assert policy.credentials == {"openai": False, "openrouter": True}
+    with pytest.raises(ValueError):
+        ProviderPolicy(request, as_of="2026-40-05")
+    for value in (1, None, "true"):
+        with pytest.raises(ValueError, match="observations must be booleans"):
+            ProviderPolicy(request, credentials={"openai": value})

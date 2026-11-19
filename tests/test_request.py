@@ -754,3 +754,15 @@ def test_checkpoint_translation_validates_frozen_policy_and_preserves_requested_
                    *({"cloud_text": {key: value for key, value in saved["cloud_text"].items() if key != absent}}
                      for absent in saved["cloud_text"])):
         refused(values, "Checkpoint cloud text policy is incomplete")
+
+
+def test_field_accept_refuses_untyped_diarization_and_unknown_timing_choice():
+    assert TABLE["cloud.mai_diarization"].accept(False) is False
+    assert TABLE["features.timestamps"].accept("word") == "word"
+    for name, value in (("cloud.mai_diarization", 1), ("cloud.mai_diarization", "true"),
+                        ("features.timestamps", "imagined-boundaries"), ("cloud.price_max_age_days", 1.5),
+                        ("cloud.price_max_age_days", -1), ("cloud.max_cost_usd", -1),
+                        ("cloud.max_cost_usd", True), ("cloud.max_cost_usd", float("inf"))):
+        with pytest.raises(ProviderFailure) as error:
+            TABLE[name].accept(value)
+        assert error.value.problem.field == name and error.value.problem.code is ErrorCode.INVALID_REQUEST

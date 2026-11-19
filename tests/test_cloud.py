@@ -530,3 +530,27 @@ def test_generic_reported_cost_requires_a_finite_nonnegative_number():
     assert _reported_cost({"usage": [], "cost": .5}) == .5
     for value in (True, False, float("inf"), float("nan"), -.25, -1, "1"):
         assert _reported_cost({"usage": {"cost": value}, "cost": 2}) is None
+
+
+def test_cost_budget_observes_unknown_and_preserves_conservative_reservations():
+    from fractions import Fraction
+
+    from ai_transcribe.engines import CloudBudget
+
+    budget = CloudBudget()
+    budget.commit(.25)
+    def observe(actual):
+        try:
+            budget.observe(.25, actual)
+        except (TypeError, ValueError) as error:
+            pytest.fail(f"Conservative charge accounting lost its known or unknown observation: {error}")
+
+    observe(.125)
+    assert budget.committed_usd == Fraction(1, 4)
+    assert budget.unconfirmed_usd == 0
+    observe(None)
+    assert budget.committed_usd == budget.unconfirmed_usd == Fraction(1, 4)
+    observe(.25)
+    assert budget.committed_usd == budget.unconfirmed_usd == Fraction(1, 4)
+    observe(.5)
+    assert budget.committed_usd == Fraction(1, 2) and budget.unconfirmed_usd == Fraction(1, 4)

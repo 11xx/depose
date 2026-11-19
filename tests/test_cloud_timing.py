@@ -680,3 +680,22 @@ def test_direct_openai_timing_only_admits_typed_owned_supplier_words():
     [row] = native({"segments": [{"text": "Example"}]}, chunk, details)
     assert row["words"] == []
     assert details["word_assignment"]["reason"] is None
+
+
+def test_routed_speaker_options_export_only_a_qualified_request_fragment():
+    from ai_transcribe.adapters.openrouter_speakers import forwarded_speaker_options
+
+    for options, controls, expected in (
+        ({}, None, {}),
+        ({"azure": "untyped"}, {}, {}),
+        ({"azure": {"diarization": False}}, None, {}),
+        ({"azure": {"unrelated": True}}, {}, {}),
+        ({"azure": {"diarization": True, "unrelated": True}}, {}, {"azure": {"diarization": True}}),
+        ({"azure": {"diarization": True}}, {"diarize": True}, {"diarize": True}),
+        ({}, {"diarize": 1}, {}),
+    ):
+        try:
+            provided = forwarded_speaker_options(options, controls)
+        except (AttributeError, KeyError, TypeError) as error:
+            pytest.fail(f"Optional speaker settings did not provide a usable observation: {error}")
+        assert provided == expected

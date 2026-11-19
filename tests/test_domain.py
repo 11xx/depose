@@ -381,3 +381,37 @@ def test_speech_map_compaction_binds_labels_to_the_exact_parent_and_shared_field
         "path": f"records/{source}.json", "sha256": str(Sha256.of(json_bytes(shared))), "fields": list(shared),
     }}
     assert qualified.options == {**segmentation.options, **shared}
+
+
+def test_primitive_wire_refusals_keep_the_declared_field_and_exact_boundary():
+    from ai_transcribe.domain import Artifact, Receipt, Recovery
+
+    job = OpaqueId.mint(IdKind.JOB)
+    digest = Sha256.of(b"fixture")
+    assert Artifact("files/example", digest, 0, "example").bytes == 0
+    assert CostEstimate(0, 0, 0, 0).estimated_usd == 0
+    assert SampleClock(-.5, .25).source_time(2) == 0
+
+    def refuse(create, phrase):
+        with pytest.raises((ValueError, TypeError)) as error:
+            create()
+        assert type(error.value) is ValueError and phrase in str(error.value)
+
+    for malformed in (None, True, 1, str(job).encode()):
+        refuse(lambda: OpaqueId.parse(malformed), "invalid opaque identifier")
+    for malformed in (None, True, 1, str(digest).encode()):
+        refuse(lambda: Sha256.parse(malformed), "invalid SHA-256 digest")
+    refuse(lambda: Artifact("files/example", digest, -1, "example"), "negative byte length")
+    for values in ((-1, 0, 0, 0), (0, -.5, 0, 0), (0, 0, -1, 0), (0, 0, 0, -1), (0, 0, float("inf"), 0)):
+        refuse(lambda: CostEstimate(*values), "finite and nonnegative")
+    for sample in (-1, .25, True, "2"):
+        refuse(lambda: SampleClock(-.5, .25).source_time(sample), "nonnegative integer")
+    refuse(lambda: Problem(ErrorCode.INVALID_REQUEST, "fixture", "field", ()), "errors require a recovery operation")
+    refuse(lambda: Problem(ErrorCode.BUNDLE_INVALID, "fixture", "field", (Recovery("submit", {}),)),
+           "bundle-invalid requires a field and has no retry")
+    receipt = Receipt(OpaqueId.mint(IdKind.RECEIPT), job, "submit", digest)
+    assert ProviderEnvelope("submit", job, receipt=receipt).receipt == receipt
+    refuse(lambda: ProviderEnvelope("submit", job, schema="future"), "unsupported provider schema")
+    refuse(lambda: ProviderEnvelope("submit", OpaqueId.mint(IdKind.BUNDLE)), "expected job identifier")
+    refuse(lambda: ProviderEnvelope("submit", OpaqueId.mint(IdKind.JOB), receipt=receipt),
+           "receipt and envelope job identifiers differ")
