@@ -1626,3 +1626,65 @@ def test_hold_deposit_keeps_incomplete_and_unavailable_authority_as_distinct_ref
     with pytest.raises((ValueError, UnboundLocalError)) as refusal:
         custody._holdings(hold.config, acquired, expected, looked_up)
     assert type(refusal.value) is ValueError and str(refusal.value) == "invalid mediahold holding"
+
+
+def test_custody_attachment_list_qualifies_source_digest_and_both_failure_coordinates(tmp_path, monkeypatch):
+    from ai_transcribe import custody
+    from ai_transcribe.domain import Artifact, EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from ai_transcribe.jobs import CustodyLocation
+    from support.evidence import bundle
+
+    directory = tmp_path / "source"
+    source_manifest = bundle(directory)
+    source_digest = Sha256.of(read_bytes(directory / "manifest.json"))
+    producer = Producer("fixture", "1")
+    acquisition = OpaqueId.mint(IdKind.ACQUISITION)
+    records, attempted = {}, []
+    locations = []
+    for name, processing, disposition in (
+        ("success", Processing.SUCCEEDED, "held"),
+        ("failed-status", Processing.FAILED, "held"),
+        ("not-kept", Processing.SUCCEEDED, "not-kept"),
+        ("source-digest", Processing.SUCCEEDED, "held"),
+    ):
+        location = CustodyLocation(str(tmp_path / name), source_digest,
+            Sha256.of(b"previous source") if name == "source-digest" else source_digest,
+            source_manifest.id, acquisition)
+        locations.append(location)
+        records[location.bundle_dir] = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", producer,
+            {}, Status(processing), (), {"disposition": disposition, "reason": name})
+
+    def linked(manifest, location, digest):
+        assert manifest.id == source_manifest.id and digest == source_digest
+        attempted.append(location)
+        return manifest, records[location.bundle_dir]
+
+    monkeypatch.setattr(custody, "_custody_attachment", linked)
+    warnings = []
+    attached = custody.load_custody_evidence(directory, source_manifest, [location.to_dict() for location in locations],
+                                              warnings=warnings)
+    assert attempted == locations[:3]
+    assert attached == [(locations[0], source_manifest, records[locations[0].bundle_dir])]
+    assert [item["message"] for item in warnings] == ["Source custody failed: failed-status", "Source custody failed: not-kept"]
+
+    artifact = Artifact("files/example", source_digest, 1, "retained-audio")
+    evidence = replace(source_manifest, files=(artifact,))
+    try:
+        valid = custody._retained_identity(evidence, "not a reference", {"sha256": str(source_digest), "bytes": 1},
+                                           "retained-audio")
+    except (AttributeError, TypeError) as error:
+        pytest.fail(f"An unqualified custody reference escaped its typed decision: {error}")
+    assert valid is False
+
+
+def test_mediahold_requests_distinguish_default_requirements_and_receipt_operation_id(tmp_path):
+    from ai_transcribe import mediahold
+
+    hold = HoldCLI(tmp_path / "hold")
+    client = mediahold.Client(hold.config, invoke=hold)
+    assert client.request("probe", [])["requirements"] == ["media"]
+    explicit = client.request("probe", [], requirements=[])
+    assert explicit["requirements"] == []
+    assert mediahold.request_digest(dict(explicit, operation_id="first")) == mediahold.request_digest(
+        dict(explicit, operation_id="second"))
+    assert mediahold.request_digest(explicit) != mediahold.request_digest(dict(explicit, operation_key="another"))

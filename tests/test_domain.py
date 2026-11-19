@@ -415,3 +415,50 @@ def test_primitive_wire_refusals_keep_the_declared_field_and_exact_boundary():
     refuse(lambda: ProviderEnvelope("submit", OpaqueId.mint(IdKind.BUNDLE)), "expected job identifier")
     refuse(lambda: ProviderEnvelope("submit", OpaqueId.mint(IdKind.JOB), receipt=receipt),
            "receipt and envelope job identifiers differ")
+
+
+def test_retained_wire_documents_pack_only_their_declared_schema_fields():
+    from dataclasses import replace
+
+    from ai_transcribe.domain import ChunkPlan, EngineLimits, EvidenceRecord
+
+    identifier = OpaqueId.mint(IdKind.RECORD)
+    payload = {"literal": "retained " * 8192}
+    for kind in ("layer-selection", "region-attribution", "example"):
+        record = EvidenceRecord(identifier, kind, PRODUCER, {}, Status(), (), payload)
+        wire = record.to_dict()["data"]
+        if kind == "example":
+            assert wire == payload
+        else:
+            assert "encoding" in wire and wire.get("sha256") == str(Sha256.of(json_bytes(payload)))
+        assert EvidenceRecord.from_bytes(record.to_bytes()) == record
+
+    header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), OpaqueId.mint(IdKind.JOB), PRODUCER, (),
+                              OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN), {"source_units": payload})
+    for schema in ("ai-transcribe-transcript/1", "ai-transcribe-transcript/2"):
+        document = replace(header, schema=schema)
+        units = document.to_dict()["options"]["source_units"]
+        if schema.endswith("/2"):
+            assert units.get("sha256") == str(Sha256.of(json_bytes(payload)))
+        else:
+            assert units == payload
+        assert TranscriptHeader.from_bytes(document.to_bytes()) == document
+    for invalid in ({"schema": "ai-transcribe-transcript/3"}, {"kind": "coverage"}):
+        with pytest.raises(ValueError, match="unsupported transcript header"):
+            replace(header, **invalid)
+    with pytest.raises(ValueError, match="unsupported evidence schema"):
+        EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), header.job_id, PRODUCER, Status(), schema="unknown")
+    with pytest.raises(ValueError, match="expected utterance"):
+        Utterance(identifier, "Valid text", 0, 1, TimingOrigin.ENGINE, (), (), kind="review-flag")
+    with pytest.raises(ValueError, match="expected review flag"):
+        ReviewFlag(identifier, identifier, PRODUCER, "Valid reason", (), kind="coverage")
+    with pytest.raises(SchemaError, match="invalid JSON") as duplicate:
+        Status.from_bytes(b'{"processing":"not-run","processing":"failed"}')
+    assert str(duplicate.value.__cause__) == "duplicate JSON key"
+
+    try:
+        tiny = ChunkPlan(OpaqueId.mint(IdKind.PLAN), header.segmentation_id, PRODUCER, (), {}, EngineLimits(PRODUCER),
+                         Sha256.of(b"one sample"), 1, 1, SampleClock(0, 1), ())
+    except ValueError as error:
+        pytest.fail(f"A positive one-hertz plan did not retain its exact sample clock: {error}")
+    assert tiny.sample_rate == tiny.samples == 1

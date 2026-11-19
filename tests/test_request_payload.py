@@ -377,3 +377,23 @@ def test_snapshot_reconstruction_checks_legacy_digest_and_length_independently(t
                      {**expected, "payload_artifact": unrelated.to_dict()}):
         with pytest.raises(ProviderFailure, match="Snapshot payload differs from its retained digest or length"):
             reconstruct_snapshot(directory, snapshot)
+
+
+def test_request_reconstruction_requires_an_inventoried_http_role(tmp_path):
+    from ai_transcribe.domain import ErrorCode, ProviderFailure
+    from ai_transcribe.request_payload import reconstruct_request
+    from support.evidence import writer
+
+    bundle = tmp_path / "bundle"
+    with writer(bundle) as output:
+        wire = output.add_bytes(b"original body", extension="bin", role="http-request-body")
+        wrong = output.add_bytes(b"other content", extension="bin", role="synthetic")
+        output.finish()
+    assert reconstruct_request(bundle, wire.path) == b"original body"
+    for path in (wrong.path, "files/absent.bin"):
+        with pytest.raises((AttributeError, ProviderFailure)) as refusal:
+            reconstruct_request(bundle, path)
+        assert isinstance(refusal.value, ProviderFailure)
+        assert refusal.value.problem.code is ErrorCode.INVALID_REQUEST
+        assert refusal.value.problem.field == "request"
+        assert "inventoried HTTP request artifact" in refusal.value.problem.message

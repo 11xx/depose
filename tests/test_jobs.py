@@ -633,3 +633,108 @@ def test_job_keys_require_exact_retained_request_and_dispatch_grants_require_bot
             with jobs._transaction() as connection:
                 connection.execute(f"UPDATE jobs SET {column}=? WHERE id=?", (restored, str(original.job_id)))
             assert jobs.submit(body, operation_key="bound") == original
+
+
+def test_durable_job_records_protect_terminal_state_and_fallback_history(tmp_path):
+    import os
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ai_transcribe import jobs
+    from ai_transcribe.domain import SchemaError, Sha256
+
+    with jobs.JobStore(tmp_path / "private") as store:
+        directory_fd = store._directory
+        receipt = store.submit(REQUEST)
+        attempt = store.register_attempt(receipt.job_id, route="provider-pipeline", request=REQUEST)
+        assert "request_storage_sha256" not in attempt.to_dict()
+        snapshot = store.job_status(receipt.job_id)
+        with pytest.raises(SchemaError, match="submission digest differs"):
+            replace(snapshot.submission, request_sha256=Sha256.of(b"not this request"))
+        for processing in (Processing.NOT_RUN, Processing.RUNNING, Processing.INDETERMINATE):
+            with pytest.raises(ValueError, match="requires terminal processing state"):
+                jobs.AttemptOutcome(Status(processing))
+        with pytest.raises((AttributeError, ProviderFailure)) as wrong_grant:
+            jobs.authorize_attempt(attempt, SimpleNamespace(authorize=lambda _: SimpleNamespace(attempt_id=attempt.id)))
+        assert isinstance(wrong_grant.value, ProviderFailure)
+        assert wrong_grant.value.problem.code is ErrorCode.AUTHORITY_MISSING
+
+        unavailable = Problem.make(ErrorCode.ENGINE_NOT_INSTALLED, "Synthetic local failure")
+        fallback = Fallback("local:previous", "openai:current", unavailable, CostEstimate(1, .2, .001))
+        stored = store.record_fallbacks(attempt.id, (fallback,))
+        assert stored.fallbacks == (fallback,)
+        with pytest.raises(ProviderFailure, match="Fallback history cannot be replaced"):
+            store.record_fallbacks(attempt.id, ())
+        success = jobs.AttemptOutcome(Status(Processing.SUCCEEDED, ResultKind.SUCCESSFUL_EMPTY, ReferenceIntegrity.INTACT, ContextCurrency.CURRENT))
+        terminal = store.record_outcome(attempt.id, success)
+        assert store.record_outcome(attempt.id, success) == terminal
+        with pytest.raises(ProviderFailure, match="already has a different outcome"):
+            store.record_outcome(attempt.id, success, denied=True)
+        with pytest.raises(ProviderFailure, match="Attempt is already terminal"):
+            store.record_fallbacks(attempt.id, (fallback,))
+        assert store.job_status(receipt.job_id).attempts == (terminal,)
+    store.close()
+    with pytest.raises(OSError):
+        os.fstat(directory_fd)
+    with pytest.raises((ValueError, ProviderFailure)) as refusal:
+        store.has_job(receipt.job_id)
+    assert type(refusal.value) is ValueError and str(refusal.value) == "job store is closed"
+
+
+def test_custody_job_registration_is_idempotent_and_never_borrows_another_job(tmp_path):
+    from dataclasses import replace
+
+    from ai_transcribe import jobs
+    from ai_transcribe.domain import Sha256
+
+    left, right = tmp_path / "left", tmp_path / "right"
+    left.symlink_to(left)
+    right.symlink_to(right)
+    assert jobs._same_custody_path(str(left), str(left))
+    assert not jobs._same_custody_path(str(left), str(right))
+    assert not jobs._same_custody_path(str(tmp_path / "not-left"), str(tmp_path / "not-right"))
+
+    digest = Sha256.of(b"fixture")
+    location = jobs.CustodyLocation(str(tmp_path / "hold"), digest, digest, OpaqueId.mint(IdKind.BUNDLE),
+                                    OpaqueId.mint(IdKind.ACQUISITION))
+    with pytest.raises(ValueError, match="requires an absolute bundle directory"):
+        replace(location, bundle_dir="relative")
+    with jobs.JobStore(tmp_path / "private") as store:
+        job = store.submit(REQUEST).job_id
+        store.register_custody(job, location)
+        store.register_custody(job, location)
+        assert store.custody_locations(job) == (location,)
+        other_binding = jobs.CustodyLocations(OpaqueId.mint(IdKind.JOB), (location,)).to_bytes()
+        with store._transaction() as connection:
+            connection.execute("UPDATE metadata SET value=? WHERE name=?", (other_binding, f"custody:{job}"))
+        with pytest.raises(ProviderFailure) as refusal:
+            store.custody_locations(job)
+        assert refusal.value.problem.code is ErrorCode.STORAGE_FAILURE
+
+
+def test_private_default_directories_require_absolute_configured_roots(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ai_transcribe import custody, jobs
+
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    claim = SimpleNamespace(id=OpaqueId.mint(IdKind.ACQUISITION))
+    for variable, fallback, suffix, resolve_path in (
+        ("XDG_STATE_HOME", home / ".local" / "state", Path("ai-transcribe/jobs"), jobs.default_job_directory),
+        ("XDG_CACHE_HOME", home / ".cache", Path("ai-transcribe/custody") / str(claim.id),
+         lambda: custody.staging_directory(claim)),
+    ):
+        with monkeypatch.context() as patch:
+            for value in (None, "", "relative", str(tmp_path / "configured")):
+                if value is None:
+                    patch.delenv(variable, raising=False)
+                else:
+                    patch.setenv(variable, value)
+                expected = tmp_path / "configured" if value == str(tmp_path / "configured") else fallback
+                try:
+                    path = resolve_path()
+                except TypeError as error:
+                    pytest.fail(f"An unset private root lost its default location: {error}")
+                assert path == expected / suffix

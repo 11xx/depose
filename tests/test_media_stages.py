@@ -1170,3 +1170,46 @@ def test_media_metadata_refuses_nonobjects_duplicate_keys_and_nonfinite_values()
             json_object(body, "info_json")
         assert error.value.problem.code is ErrorCode.INVALID_REQUEST
         assert error.value.problem.field == "info_json"
+
+
+def test_tool_diagnostics_and_imports_keep_typed_refusals_and_exact_identity(tmp_path):
+    import subprocess
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ai_transcribe.domain import ErrorCode, ProviderFailure, Sha256
+    from ai_transcribe.stage_tools import _reason, identity, import_file, observe, published
+    from support.evidence import writer
+
+    try:
+        assert _reason(ValueError("description")) == ""
+        nonbytes = _reason(SimpleNamespace(stderr="not a captured byte stream"))
+    except (AttributeError, TypeError) as error:
+        pytest.fail(f"Uncaptured tool stderr changed the typed failure: {error}")
+    assert nonbytes == ""
+    error = subprocess.CalledProcessError(2, ["synthetic"], stderr=b"start\nERROR: precise cause\ntrailing details\n")
+    assert _reason(error) == ": ERROR: precise cause"
+    assert _reason(subprocess.CalledProcessError(2, ["synthetic"], stderr=b"\n\t")) == ""
+
+    def undocumented(argv):
+        return subprocess.CompletedProcess(argv, 0, stdout=b" \t\n", stderr=b"")
+
+    with pytest.raises(ProviderFailure) as absent:
+        identity(undocumented, "example")
+    assert absent.value.problem.field == "tools" and "did not report its identity" in absent.value.problem.message
+    with pytest.raises(ProviderFailure) as refused:
+        published(None, "example-evidence")
+    assert refused.value.problem.code is ErrorCode.STORAGE_FAILURE
+    assert refused.value.problem.field == "example-evidence"
+
+    source = tmp_path / "native.bin"
+    source.write_bytes(b"expected exact bytes")
+    expected = observe(source)
+    with writer(tmp_path / "bundle") as output:
+        ref = import_file(output, source, expected, extension="bin", role="fixture")
+        assert (output.directory / ref.path).read_bytes() == source.read_bytes()
+        for invalid in (replace(expected, bytes=expected.bytes + 1), replace(expected, sha256=Sha256.of(b"wrong"))):
+            with pytest.raises(ProviderFailure) as refusal:
+                import_file(output, source, invalid, extension="bin", role="fixture")
+            assert refusal.value.problem.code is ErrorCode.INVALID_REQUEST
+            assert refusal.value.problem.field == "source"

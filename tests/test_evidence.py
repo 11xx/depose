@@ -1054,3 +1054,77 @@ def test_durable_sink_matches_latest_child_by_parent_and_payload_and_checks_file
                 sink.retain(replace(effect, expected=changed))
             assert refused.value.problem.code is ErrorCode.INVALID_REQUEST
             assert refused.value.problem.field == "source"
+
+
+def test_closure_uses_the_exact_detector_document_cap_without_truncating_records(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from ai_transcribe import _archive, evidence
+    from ai_transcribe.domain import Artifact
+
+    limit = 64 * 1024 * 1024
+    extended = []
+
+    class TrackedBody(bytearray):
+        def extend(self, blocks):
+            extended.append(len(blocks))
+            super().extend(blocks)
+
+    monkeypatch.setattr(evidence, "bytearray", TrackedBody, raising=False)
+    compressor = _archive.zstd.ZstdCompressor()
+
+    with writer(tmp_path / "bundle") as output:
+        initial = output.manifest
+
+        def padded(prefix, length):
+            return prefix.ljust(length - 1) + b"}"
+
+        for label, length in (("at-cap", limit), ("past-cap", limit + 1)):
+            body = padded(b'{"schema":"phonotope-bundle/1","files":[]', length)
+            digest = Sha256.of(body)
+            path = f"files/sha256-{digest}.json"
+            target = output.directory / path
+            target.write_bytes(_archive.PREFIX + compressor.compress(body))
+            del body
+            extended.clear()
+            seen = evidence._verify(output._root, replace(initial, files=(Artifact(
+                path, digest, length, "phonotope-manifest"),)), require_manifest=False)
+            if label == "at-cap":
+                assert seen == ()
+                assert sum(extended) == length
+            else:
+                assert len(seen) == 1 and seen[0].field == path
+                assert "document exceeds contract limit" in seen[0].message
+                assert extended == []
+            target.unlink()
+
+        item = record()
+        logical = padded(item.to_bytes().rstrip()[:-1], limit + 1)
+        content = Sha256.of(logical)
+        path = f"records/{item.id}.json"
+        (output.directory / path).write_bytes(_archive.PREFIX + compressor.compress(logical))
+        del logical
+        extended.clear()
+        assert evidence._verify(output._root, replace(initial, records=(Artifact(
+            path, content, limit + 1, item.kind),)), require_manifest=False) == ()
+        assert sum(extended) == limit + 1
+
+
+def test_projection_validation_names_missing_header_and_exact_row_location():
+    from ai_transcribe.domain import SchemaError, Utterance, TimingOrigin
+    from ai_transcribe.evidence import _projection
+
+    header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), OpaqueId.mint(IdKind.JOB), PRODUCER, (),
+                              OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN), {})
+    with pytest.raises((IndexError, SchemaError)) as missing:
+        _projection(b"")
+    assert isinstance(missing.value, SchemaError) and missing.value.field == "header"
+
+    utterance = Utterance(OpaqueId.mint(IdKind.RECORD), "Fixture", 0, 1, TimingOrigin.ENGINE, (), ())
+    assert _projection(header.to_bytes() + utterance.to_bytes()) == (header, [utterance])
+    wrong = utterance.to_dict()
+    wrong["text"] = False
+    data = header.to_bytes() + json.dumps(wrong).encode() + b"\n"
+    with pytest.raises(SchemaError) as bad_row:
+        _projection(data)
+    assert bad_row.value.field == "line[1]$.text"
