@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from .pipeline.effects import publish_bytes, publish_file, record_to
 from .domain import (EvidenceRecord, IdKind, OpaqueId, Producer, Processing,
-                     Reference, Status, Wire)
+                     Reference, Status, Wire, absent_when_none)
 from .custody import subject
 from .stage_tools import (ByteObservation, Runner, identity, invalid,
                           json_object, observe, run, subprocess_runner)
@@ -34,6 +34,7 @@ class MediaFacts(Wire):
     probe_output: Reference
     duration_source: str = "format"
     duration_packets: dict[str, Any] | None = None
+    major_brand: str | None = absent_when_none()
 
     @property
     def codec(self) -> str:
@@ -123,7 +124,10 @@ def probe_media_stage(path: Path, *, runner: Runner = subprocess_runner):
     if observe(path) != content:
         raise invalid("source", "Media changed during probing")
     reference = (yield from publish_bytes(output, extension="json", role="ffprobe-observation", field="ffprobe"))
-    return MediaFacts(content, duration, container, audio, streams, producer, tuple(argv), reference, source, packets), value
+    tags = value["format"].get("tags")
+    brand = tags.get("major_brand") if isinstance(tags, dict) else None
+    return MediaFacts(content, duration, container, audio, streams, producer, tuple(argv), reference, source, packets,
+                      major_brand=brand if isinstance(brand, str) and len(brand) == 4 else None), value
 
 
 def _extension(path: Path) -> str:

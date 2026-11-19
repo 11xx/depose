@@ -28,7 +28,8 @@ class OpenRouterAdapter:
     def source_format(self, candidate, facts):
         if facts.codec not in self.media(candidate).copy_codecs:
             return None
-        if facts.codec == "aac" and "m4a" in facts.container.split(","):
+        if facts.codec == "aac" and (facts.container == "m4a" or (
+                "m4a" in facts.container.split(",") and facts.major_brand == "M4A ")):
             return "m4a"
         if facts.codec == "opus" and facts.container == "webm" and self.media(candidate).copy_webm_opus:
             return "webm"

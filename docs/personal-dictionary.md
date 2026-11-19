@@ -82,9 +82,12 @@ ceiling. See [the Scribe price and evidence contract](transcription-catalog.md#d
 Direct OpenAI GPT Transcribe uses keyword parts. Direct OpenAI routes with
 a supported prompt and the same audio tariff can carry terms in a
 route-specific vocabulary block appended to the call's prompt.
-OpenRouter's documented options do not qualify its vocabulary or prompted
-tariffs for dispatch. For example, the `notes` setup on MAI-Transcribe 2 can
-use local corrections even with an empty recipient list.
+OpenRouter Scribe v2 and Voxtral Mini and Small Transcribe 3 accept
+top-level keyterms on their qualified plain-text requests. Scribe v2 adds
+a per-audio-second charge when any terms are sent. An unavailable or stale
+conditional price blocks that upload. A `notes` setup on MAI-Transcribe 2
+can still apply local corrections with an empty recipient list.
+[Measured vocabulary controls and prices](stt-roster-2026-11-19.md#request-qualifications)
 
 Repeat `--keyword` to add call-specific hints on routes that support it.
 Explicit keywords keep the existing request validation. The dictionary adds

@@ -73,7 +73,8 @@ through 2026-12-31. [Synthetic and October technical comparisons](stt-probes-202
 - Grok, Nemotron and Parakeet Ultra yielded text on six five-second transport
   formats and one unhinted Portuguese clip each. The compact transport policy
   uses the observed codecs and containers. A PCM codec alone does not
-  identify WAV. The measured suppliers were xAI for Grok and PrimeIntellect
+  identify WAV. Raw AAC in the shared MOV/MP4 demuxer family also requires
+  the M4A major brand. Other family members use the staged path. The measured suppliers were xAI for Grok and PrimeIntellect
   for Nemotron and Parakeet Ultra. The Nemotron prompt request returned text.
   The samples do not establish broad accuracy or vocabulary bias.
 

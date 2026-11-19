@@ -1,6 +1,7 @@
 """Caller-visible qualifications and price decisions from the November synthetic corpus."""
 import json
 import math
+import subprocess
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -304,3 +305,15 @@ def test_continuation_prices_only_authorized_keyterms(context, mocked_wait, scri
         assert result.status.processing is Processing.FAILED
     else:
         assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+
+@pytest.mark.parametrize(("muxer", "processing"), [("mov", "staged"), ("ipod", "raw")])
+def test_aac_raw_admission_uses_the_observed_m4a_container(context, tmp_path, muxer, processing):
+    """The shared MOV demuxer name cannot qualify QuickTime bytes as an M4A upload."""
+    _, policy, _ = context
+    source = tmp_path / "synthetic.audio"
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "sine=frequency=440:duration=1", "-c:a", "aac", "-f", muxer, str(source)], check=True)
+    request = resolve(setup="cli", call={"source.location": str(source), "routing.model": "openrouter:x-ai/grok-stt-2.0",
+                                         "output.retention": "receipt", "regions.mode": "off"})
+    result = engine.plan(request, policy=replace(policy, request=request, as_of="2026-11-19", credentials=CREDENTIALS))
+    assert result.status == "planned" and result.plan["processing"] == processing, result.to_dict()
