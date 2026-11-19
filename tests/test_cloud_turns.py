@@ -148,3 +148,63 @@ def test_ambiguous_or_nonoverlapping_short_exchanges_keep_boundaries(change):
     interval = replace(plan.chunks[0], core_end=20, input_end=20)
     turns, evidence = regroup(raw, interval, DEFAULTS)
     assert len(turns) == 4 and evidence["groups"] == []
+
+
+def test_regroup_retains_exact_spacing_between_provider_fragments():
+    from types import SimpleNamespace
+    from ai_transcribe.cloud_turns import regroup
+
+    chunk = SimpleNamespace(id="c1", input_start=10, input_end=11)
+    limits = {"regroup_max_gap_seconds": 0.5, "regroup_max_fragment_seconds": 0.5}
+    for head, tail, expected in (
+        ("first", "line", "first line"), ("first ", "line", "first line"),
+        ("first", " line", "first line"), ("中文", "目录", "中文目录"),
+        ("版：", "目录", "版：目录"), ("词", ", zero", "词, zero"),
+        ("词", "zero", "词 zero"), ("zero", "词", "zero 词"),
+    ):
+        segments = [{"text": text, "speaker": index % 2, "start": index / 8, "end": (index + 1) / 8}
+                    for index, text in enumerate((head, "other", tail, "speaker"))]
+        turns, evidence = regroup({"segments": segments}, chunk, limits)
+        assert [item["text"] for item in turns] == [expected, "other speaker"]
+        assert [item["fragment_indices"] for item in turns] == [[0, 2], [1, 3]]
+        assert evidence["groups"][0]["source_indices"] == [0, 1, 2, 3]
+
+
+def test_speaker_scope_preserves_only_valid_chunk_local_labels():
+    from types import SimpleNamespace
+    from ai_transcribe.cloud_turns import speaker_label
+
+    chunk = SimpleNamespace(id="c1")
+    for candidate, enabled in ((None, True), (False, True), ("  ", True), (7, False)):
+        item = {"speaker": "unscoped", "text": "example"}
+        speaker_label(item, candidate, chunk, enabled=enabled)
+        assert item == {"text": "example"}
+    for candidate in (0, "A"):
+        item = {}
+        speaker_label(item, candidate, chunk, enabled=True)
+        assert item == {"speaker": f"chunk c1 speaker {candidate}", "speaker_id": candidate, "speaker_scope": "chunk-local"}
+
+
+def test_turn_assembly_preserves_qualified_rows_and_limits_provider_spans_to_regrouped_turns():
+    from types import SimpleNamespace
+    from ai_transcribe.cloud_turns import assemble
+    from ai_transcribe.domain import TimingOrigin
+
+    chunk = SimpleNamespace(id="c1", input_start=10, input_end=11)
+    limits = {"regroup_max_gap_seconds": 0.5, "regroup_max_fragment_seconds": 0.5}
+    segments = [{"text": text, "speaker": index % 2, "start": index / 8, "end": (index + 1) / 8}
+                for index, text in enumerate(("first", "other", "line", "speaker"))]
+    chunk_only = SimpleNamespace(basis=TimingOrigin.CHUNK_ONLY)
+    result, evidence = assemble({"segments": segments}, chunk, [], chunk_only, limits, diarization=True)
+    assert evidence.get("input_segments") == 4
+    assert [turn.get("provider_span_input_seconds") for turn in result] == [
+        {"start": 0, "end": 0.375}, {"start": 0.125, "end": 0.5},
+    ]
+    singleton, _ = assemble({"segments": segments[:1]}, chunk, [], chunk_only, limits)
+    assert singleton and "provider_span_input_seconds" not in singleton[0]
+    timed = SimpleNamespace(basis=TimingOrigin.CLOUD_SEGMENT)
+    rows = [{"text": "qualified", "_source_index": 0, "start": 0.125, "end": 0.25}]
+    result, evidence = assemble({"segments": segments}, chunk, rows, timed, limits, diarization=True)
+    assert result == [{"text": "qualified", "_source_index": 0, "start": 0.125, "end": 0.25,
+                       "speaker": "chunk c1 speaker 0", "speaker_scope": "chunk-local", "speaker_id": 0}]
+    assert evidence["reason"] == "qualified-timing-keeps-provider-segments"
