@@ -336,8 +336,8 @@ label when it reuses a prior reading.
 Bytes count transcription POST bodies including encoding overhead, across
 all attempts. A partial or indeterminate upload leaves the byte total unknown.
 Cost is in USD. A provider-reported zero, a run without a cloud POST, and a
-reused reading can have known zero spend. A missing observation is separate
-from zero. The report includes older receipt rows and gives known and missing
+reused reading can have known zero spend. A repeated generation ID leaves the
+call's total charge uncertain. A missing observation is separate from zero. The report includes older receipt rows and gives known and missing
 call counts for every sum. Every sum covers the calls in the selected group,
 including other dispatched routes and examples with no known duration.
 

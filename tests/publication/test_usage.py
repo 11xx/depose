@@ -260,3 +260,21 @@ def test_dictation_defaults_to_one_receipt_with_separate_provider_time(
     assert group["provider_seconds_per_audio_second"] == {"value": 0.08, "calls": 1, "audio_seconds": 1}
     assert group["wall_seconds_per_audio_second"]["value"] == result["timings"]["total"]
     assert snapshot() == before
+
+
+def test_reused_generation_id_keeps_call_charge_unknown(context, ledger, isolated_lookup_clock):
+    """A provider identifier repeated across two POSTs cannot establish two independent charges."""
+    from support.cloud_generation import Transport, metadata
+
+    request, policy, store = context
+    request = request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2",
+                                  "routing.also": (ROUTE,), "regions.mode": "off"})
+    responses = [HTTPResponse(200, b'{"text":"Example","usage":{"cost":0.001}}',
+                              headers={"x-generation-id": "gen-repeated"})] * 2
+    transport = Transport(responses, lookup=lambda identifier: metadata(identifier, cost=0.001, generation_time=80))
+    result = engine.result("run", engine.execute(request, store=store, policy=policy, runner=FakeTools(duration=1),
+                                               http_transport=transport))
+    assert result.status == "succeeded" and result.cost.reported_usd is None
+    assert result.provider_inference_seconds is None
+    row, = rows(ledger)
+    assert row["cloud_posts"] == 2 and "reported_usd" not in row and "provider_inference_seconds" not in row

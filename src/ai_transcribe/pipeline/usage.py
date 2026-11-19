@@ -72,7 +72,10 @@ class Call:
         budget = self.budget
         if budget is None or not budget.upload_count:
             return Cost(0.0, 0.0)
-        reported = budget.actual_cost_usd if len(budget.reported_costs) == budget.upload_count else None
+        identifiers = [identifier for data, _ in budget.reconciled.values()
+                       if (identifier := (data.get("generation") or {}).get("generation_id"))]
+        complete = len(budget.reported_costs) == budget.upload_count
+        reported = budget.actual_cost_usd if complete and len(set(identifiers)) == len(identifiers) else None
         return Cost(cost_upper_bound(budget.upload_estimate), reported)
 
     @property
