@@ -82,10 +82,10 @@ def consensus(values):
 
 def reported_model(data, route):
     if route and route.startswith("local:"):
+        from .adapters.local import observed_local_model
         parts = route.split(":", 3)
-        if (len(parts) == 4 and data.get("device") == parts[2] and data.get("model") == parts[3]
-                and (data.get("model_verification") or {}).get("verified") is True):
-            return data["model"]
+        if len(parts) == 4 and data.get("device") == parts[2] and data.get("model") == parts[3]:
+            return observed_local_model(data)
         return None
     return consensus(item.get("reported_model") for item in data.get("requests", ())
                      if item.get("route") == route and item.get("status") == "succeeded")

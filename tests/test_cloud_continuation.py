@@ -63,7 +63,8 @@ def test_unaffordable_continuation_candidate_is_skipped_before_dispatch(context,
     assert verify_bundle(Path(request["output.bundle_dir"])) == ()
 
 
-def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context, monkeypatch, mocked_wait, tmp_path):
+def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context, monkeypatch, mocked_wait, tmp_path, capsys):
+    from ai_transcribe.cli import main
     from ai_transcribe.convert import convert
     from support.provider_surface import summary
     request, policy, store = context
@@ -76,7 +77,9 @@ def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context
         calls.append(model)
         if model == models[0] and len(calls) > 1:
             return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
-        return HTTPResponse(200, json.dumps({"text": left if model == models[0] else right, "cost": .001}).encode())
+        label = "left" if model == models[0] else "right"
+        return HTTPResponse(200, json.dumps({"text": left if model == models[0] else right, "cost": .001,
+            "model": f"example-{label}-model", "provider": f"example-{label}-supplier"}).encode())
     request = request_options(request)
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=120), http_transport=transport)
     assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
@@ -101,6 +104,20 @@ def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context
     assert [(r["text"], r["route"]) for r in exported] == [(left, routes["chunk-1"]), ("next example", routes["chunk-2"])]
     assert " ".join(r["text"] for r in exported).count("telling you what it thinks") == 1
     assert verify_bundle(directory) == ()
+    # The public view must bind both windows' observations and include retries in spend.
+    assert main(["evidence", "view", str(directory)]) == 0
+    reading, = json.loads(capsys.readouterr().out)["readings"]
+    assert reading["clock"]["reference_sample_clock"] == {"offset": 0, "rate": 1 / 16000}
+    assert reading["subject"]["reference_audio_sha256"]
+    assert reading["producer"]["reported_model"] is reading["producer"]["reported_provider"] is None
+    assert reading["cost"]["actual_cost_usd"] is None
+    assert len(reading["cost"]["attempts"]) == 5
+    attempts = [r for r in retained if r.kind == "cloud-request"]
+    assert reading["cost"]["estimated_cost_usd"] == pytest.approx(sum(r.data["estimated_cost_usd"] for r in attempts))
+    assert [(r["source_unit"]["window"], r["route"], r["reported_model"], r["reported_provider"])
+            for r in reading["utterances"]] == [
+        (window, route, f"example-{label}-model", f"example-{label}-supplier")
+        for (window, route), label in zip(routes.items(), ("left", "right"), strict=True)]
 
 
 def test_continuation_preserves_completed_subdivisions_when_next_route_splits_again(context, monkeypatch, mocked_wait):

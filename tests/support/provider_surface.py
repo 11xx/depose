@@ -50,7 +50,8 @@ def summary(directory):
 def fake_worker(request_path, output_path, *, status="complete", text=" Example", **options):
     request = json.loads(read_bytes(request_path))
     rows = [{"record": "start"},
-            {"record": "loaded", "device": "cpu", "compute_type": "int8", "versions": {"faster-whisper": "example"}},
+            {"record": "loaded", "device": "cpu", "compute_type": "int8", "versions": {"faster-whisper": "example"},
+             "model_manifest_digest": options.get("model_digest")},
             {"record": "audio", "sample_rate": 16000}]
     for chunk in request["chunks"]:
         offset = chunk["core_start"] - chunk["input_start"]

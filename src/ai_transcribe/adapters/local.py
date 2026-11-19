@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .._archive import read_bytes
 from ..domain import ChunkPlan, EngineLimits, Producer, ProviderFailure
+from ..local.assets import HEX_DIGEST
 from ..local.families import ALIGNER_MAX_INPUT_SECONDS, COHERE_MAX_INPUT_SECONDS, window_seconds
 from ..local.transformer_worker import ALIGN_DECODING, COHERE_DECODING
 from ..local.worker import LID_DECODING, WorkerRequest
@@ -121,6 +122,22 @@ def composed_selector(route):
 def route_adapter(route):
     parts = route.split(":", 2)
     return LOCAL.get(parts[1]) if len(parts) > 1 and parts[0] == "local" else None
+
+
+def observed_local_model(data):
+    """Name a loaded model only when the inference binds it to verified assets."""
+    verification = data.get("model_verification")
+    digest = data.get("model_manifest_digest")
+    model = data.get("model")
+    # Older inferences stored the loaded device without a separate loaded digest.
+    loaded_digest = data.get("loaded_model_manifest_digest", digest)
+    if (isinstance(verification, dict) and verification.get("verified") is True
+            and isinstance(digest, str) and HEX_DIGEST.fullmatch(digest) and loaded_digest == digest
+            and verification.get("manifest_digest", digest) == digest
+            and data.get("device") in ("cpu", "cuda") and not data.get("load_error")
+            and isinstance(model, str) and model.strip() and model != digest):
+        return model
+    return None
 
 
 def read_worker_output(path: Path) -> tuple[dict, ...]:

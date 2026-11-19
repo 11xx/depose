@@ -50,7 +50,8 @@ references with a `path` identify records available through `read`.
   supplier-info digest, and retained audio codec and derivation. The source
   metadata can be supplier-asserted. A null `member` means there are no
   matching inventoried bytes for that observation. It can still have a
-  recorded digest. Consumers can check the video ID, format, info digest and
+  recorded digest. A member must match the recorded path, digest and any
+  required length in its summary group. Consumers can check the video ID, format, info digest and
   input audio digest against their own acquisition, and require a native
   Opus member with the same audio digest when appropriate.
 - `readings` lists every inventoried transcript projection in manifest order.
@@ -60,15 +61,21 @@ references with a `path` identify records available through `read`.
   intervals stay null. A chunk-only interval describes the inference window.
   Native confidence observations appear on their exact words, with their
   producer and scale. Speaker labels may be chunk-local. The clock gives the
-  recorded reference sample clock and rate when available. Derived readings
+  recorded reference sample clock and rate when available, including the
+  combined plan for a reading continued on another route. Derived readings
   can name their contributing record and input readings, and utterances can
   carry per-unit text, timing and language lineage.
 - `producer` within a reading distinguishes the selected route and requested
   model from the observed model and supplier. An absent or mixed observation
   yields null at reading level. Where a successful attempt binds a window,
-  the corresponding utterance can expose its observations. The local model
-  identity can come from the verified model inventory. A provider's qualified
-  or configured model name does not supply a missing observation.
+  the corresponding utterance can expose its observations using the window's
+  route. A local model name requires a load observation and matching verified
+  assets. `model_manifest_digest` identifies the assets separately. A
+  provider's qualified or configured model name does not supply a missing
+  observation. `recorded_inference` carries the engine and model identity
+  asserted by a summary that binds the exact reading, with the summary's
+  producer and evidence reference. It can supply missing engine metadata.
+  Bundle verification establishes the integrity of this assertion as stored.
 - `primary_reading_id` identifies the default projection used by export.
   Top-level `utterances`, `producer` and `coverage` mirror that reading.
   Without a recorded, inventoried default, these are empty, null and null.
@@ -78,8 +85,15 @@ references with a `path` identify records available through `read`.
 - `cost` separates recorded actual, estimated, confirmed and conservative
   amounts in USD. Unknown amounts stay null. Its outcome and attempt
   references identify the recorded basis, including price evidence and any
-  generation reconciliation. Per-reading cost is attributed to its inference,
-  and job totals come from the recorded job outcome or latest reconciliation.
+  generation reconciliation. Job totals come from the recorded job outcome
+  or latest reconciliation. Each cloud reading sums estimates and charges
+  from its own unique dispatches, including retries. An attempt's
+  `dispatch_evidence` identifies the original reservation and `evidence`
+  identifies the applicable charge record. Refusals before dispatch carry
+  no spend. Incomplete dispatch evidence leaves the corresponding total
+  null. An unconfirmed charge, including a failure with a retained
+  reservation, leaves actual cost null. A confirmed zero stays zero.
+  A local reading uses the amounts recorded for its own inference.
 - `syntheses` holds supplied, attributed synthesis records in manifest order.
   Selecting one for use is the consumer's decision. Every source reading
   retains its own ID and provenance.

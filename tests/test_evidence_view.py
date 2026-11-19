@@ -2,15 +2,20 @@
 import hashlib
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 
-from ai_transcribe import commands
+from ai_transcribe import commands, engine
 from ai_transcribe.cli import main
 from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ResultKind, Sha256, Status, json_bytes
+from ai_transcribe.domain import EvidenceManifest, EvidenceRecord, IdKind, OpaqueId, Processing, Producer, Reference, ResultKind, Sha256, Status, json_bytes
 from ai_transcribe.evidence import EvidenceWriter, read_bytes
+from ai_transcribe.enrich import _copy_source
 from support.cloud import TransportTools
 from support.convert import TIMED, UNTIMED, snapshot
+from support.media_stages import FakeTools
+from support.provider_list import install_assets
+from support.provider_surface import fake_worker
 
 
 def _view(path, capture, *args):
@@ -69,6 +74,10 @@ def test_stdin_evidence_result_binds_separate_readings_and_acquisition(context, 
     assert audio["member"]["sha256"] == view["acquisition"]["media"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     assert (audio["derivation"], audio["codec"]) == ("native", "opus")
     assert view["cost"]["actual_cost_usd"] == view["cost"]["estimated_cost_usd"] == 0.00002
+    for reading, attempt in zip((first, second), view["cost"]["attempts"], strict=True):
+        assert reading["cost"]["attempts"] == [attempt["evidence"]]
+        assert reading["cost"]["actual_cost_usd"] == 0.00001
+        assert reading["cost"]["estimated_cost_usd"] == attempt["estimated_cost_usd"]
     assert [a["cost_source"] for a in view["cost"]["attempts"]] == ["response-usage", "response-usage"]
     assert all(a["price_evidence"] for a in view["cost"]["attempts"])
 
@@ -181,3 +190,89 @@ def test_empty_bundle_has_no_invented_default_reading(tmp_path, capsysbinary):
     assert document["readings"] == document["utterances"] == []
     assert document["primary_reading_id"] is document["coverage"] is document["producer"] is None
     assert document["cost"]["actual_cost_usd"] is None
+
+
+def test_local_result_and_view_require_consistent_loaded_assets(context, tmp_path, capsysbinary):
+    """A verified load names the model, while a failed or conflicting load supplies no name."""
+    request, policy, store = context
+    model = install_assets(policy, tmp_path, profile="cpu")
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.offline": True})
+    path = Path(request["output.bundle_dir"])
+
+    outcome = engine.execute(request, store=store, policy=policy, runner=FakeTools(duration=1), worker=fake_worker)
+    result = engine.result("run", outcome)
+    view = _view(path, capsysbinary)
+    reading, = view["readings"]
+    producer = reading["producer"]
+    assert producer["reported_model"] == result.reported_model == "large-v3"
+    assert producer["model_manifest_digest"] == model["manifest_digest"]
+    assert reading["cost"]["actual_cost_usd"] == reading["cost"]["estimated_cost_usd"] == 0
+    assert reading["cost"]["attempts"] == []
+    assert reading["utterances"][0]["reported_model"] == "large-v3"
+
+    manifest_path = path / "manifest.json"
+    manifest = json.loads(read_bytes(manifest_path))
+    inference_path = producer["inference"]["path"]
+    record = EvidenceRecord.from_bytes(read_bytes(path / inference_path))
+    member = next(item for item in manifest["records"] if item["path"] == inference_path)
+    for conflict in ({"device": None, "load_error": {"code": "worker-load-failed"}},
+                     {"loaded_model_manifest_digest": "0" * 64}):
+        body = replace(record, data={**record.data, **conflict}).to_bytes()
+        (path / inference_path).write_bytes(body)
+        member.update(bytes=len(body), sha256=str(Sha256.of(body)))
+        manifest_path.write_bytes(json_bytes(manifest))
+        changed, = _view(path, capsysbinary)["readings"]
+        assert changed["producer"]["reported_model"] is changed["utterances"][0]["reported_model"] is None
+
+
+def test_historical_summary_binds_only_its_reading_and_corresponding_media(bundle, tmp_path, capsysbinary):
+    """Expose group-bound archive bytes and attributed metadata without inventing observed identity."""
+    source = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
+    selected = next(member for member in source.projections if Path(member.path).stem == TIMED)
+    for mode in ("native", "transcode", "mismatch"):
+        directory = tmp_path / mode
+        with EvidenceWriter(directory, job_id=source.job_id, producer=source.producer, status=source.status) as writer:
+            _copy_source(bundle, source, writer)
+            def media(payload, extension):
+                ref = writer.add_bytes(payload, extension=extension, role="fixture-media")
+                return {"file": ref.path, "sha256": str(Sha256.of(payload)), "bytes": len(payload)}
+            info = media(b"{}", "json")
+            original = media(b"original audio", "webm")
+            retained = original if mode == "native" else media(b"transcoded audio", "opus")
+            data = {
+                "schema": "ai-transcribe-transcription-summary/1",
+                "acquisition": {"info_json": info, "media": original,
+                                "references": [{"path": info["file"]}, {"path": original["file"]}]},
+                "retained_audio": {**retained, "codec": "opus", "derivation": mode,
+                                   "references": [{"path": retained["file"]}]},
+                "projection": {"id": TIMED, "file": selected.path, "sha256": str(selected.sha256),
+                               "references": [{"path": selected.path}]},
+                "inference": {"engine": "archive-engine", "model": "archive-model"},
+            }
+            if mode == "mismatch":
+                data["acquisition"]["references"].pop(0)
+                data["acquisition"]["media"]["sha256"] = "0" * 64
+                data["retained_audio"].update(bytes=1, derivation="transcode")
+                data["projection"]["sha256"] = "0" * 64
+            summary = writer.add_record(EvidenceRecord(
+                OpaqueId.mint(IdKind.RECORD), "transcription-summary", source.producer, {}, source.status,
+                (Reference(selected.path),), data))
+            writer.finish()
+        view = _view(directory, capsysbinary)
+        groups = (view["acquisition"]["info_json"], view["acquisition"]["media"], view["retained_audio"])
+        assert view["primary_reading_id"] == TIMED
+        primary = next(reading for reading in view["readings"] if reading["id"] == TIMED)
+        assert all(reading["producer"].get("recorded_inference") is None
+                   for reading in view["readings"] if reading["id"] != TIMED)
+        assert primary["producer"]["reported_model"] is None
+        assert primary["cost"]["actual_cost_usd"] is primary["cost"]["estimated_cost_usd"] is None
+        if mode == "mismatch":
+            assert all(group["member"] is None for group in groups)
+            assert primary["producer"].get("recorded_inference") is None
+        else:
+            assert all(group["member"] for group in groups)
+            assert [group["member"]["path"] for group in groups] == [info["file"], original["file"], retained["file"]]
+            identity = primary["producer"]["recorded_inference"]
+            assert (identity["engine"], identity["model"], identity["evidence"]) == (
+                "archive-engine", "archive-model", summary.to_dict())
+            assert primary["producer"]["engine"] == identity["engine"]

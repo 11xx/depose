@@ -2,14 +2,20 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from decimal import Decimal
 
-from .cloud_generation import export_request
+from .adapters.local import observed_local_model
+from .cloud_generation import _cost, export_request
 from .domain import ChunkPlan, Coverage, Reference, ReviewFlag, SchemaError, Sha256, Utterance
 from .evidence import inspect_bundle, primary_projection
 from .everyday import _cost_outcome
 from .project import Projection
 from .segment import PlannedAudio
 from .summary import coverage_summary
+
+
+_INFERENCE_KINDS = ("inference", "cloud-continuation", "cloud-generation-inference")
+_PRODUCER_FIELDS = "engine engine_version backend model_revision model_manifest_digest"
 
 
 def _fields(data, names):
@@ -30,15 +36,24 @@ def _lookup(records, reference, kind):
     return record if record and record.kind == kind else None
 
 
-def _bound_media(data, files, summary, *, fields):
+def _group_paths(group, summary):
+    if "references" not in group:
+        return [ref.path for ref in summary.references]
+    references = group["references"]
+    return [_object(ref).get("path") for ref in references] if isinstance(references, list) else []
+
+
+def _bound_media(data, files, paths, *, fields):
     if not isinstance(data, dict):
         return None
     result = _fields(data, fields)
     path = data.get("file")
     artifact = files.get(path) if isinstance(path, str) else None
-    result["member"] = (artifact.to_dict() if artifact and Reference(path) in summary.references
-                        and str(artifact.sha256) == result["sha256"]
-                        and ("bytes" not in result or artifact.bytes == result["bytes"]) else None)
+    result["member"] = None
+    if artifact and path in paths and str(artifact.sha256) == result["sha256"]:
+        length = data.get("bytes", artifact.bytes if "bytes" not in result else None)
+        if type(length) is int and length == artifact.bytes:
+            result["member"] = artifact.to_dict()
     return result
 
 
@@ -51,24 +66,43 @@ def _source_identity(summary, records, manifest):
     source["evidence"] = _ref(summary)
     acquisition = _object(data.get("acquisition"))
     acquired = _fields(acquisition, "acquired_at tool tool_version format_id")
-    captures = [records[ref.path] for ref in summary.references
-                if ref.path in records and records[ref.path].kind == "acquisition"]
-    acquired.update(id=str(captures[0].id) if len(captures) == 1 else None,
+    paths = _group_paths(acquisition, summary)
+    captures = {str(records[path].id) for path in paths if isinstance(path, str) and path in records
+                and records[path].kind == "acquisition"}
+    acquired.update(id=next(iter(captures)) if len(captures) == 1 else None,
                     evidence=_ref(summary),
-                    info_json=_bound_media(acquisition.get("info_json"), files, summary, fields="sha256"),
-                    media=_bound_media(acquisition.get("media"), files, summary,
+                    info_json=_bound_media(acquisition.get("info_json"), files, paths, fields="sha256"),
+                    media=_bound_media(acquisition.get("media"), files, paths,
                                        fields="sha256 bytes codec bitrate_kbps duration_ms"))
-    retained = _bound_media(data.get("retained_audio"), files, summary,
+    audio = _object(data.get("retained_audio"))
+    retained = _bound_media(data.get("retained_audio"), files, _group_paths(audio, summary),
                             fields="sha256 bytes codec bitrate_kbps derivation derived_from_sha256")
     if retained is not None:
         retained["evidence"] = _ref(summary)
     return source, acquired, retained
 
 
+def _recorded_inference(summary, artifact, header):
+    data = _object(summary.data) if summary else {}
+    selected = _object(data.get("projection"))
+    if (data.get("schema") != "ai-transcribe-transcription-summary/1"
+            or selected.get("id") != str(header.id) or selected.get("file") != artifact.path
+            or selected.get("sha256") != str(artifact.sha256)
+            or selected.get("plan_id", str(header.plan_id)) != str(header.plan_id)
+            or selected.get("segmentation_id", str(header.segmentation_id)) != str(header.segmentation_id)
+            or artifact.path not in _group_paths(selected, summary)):
+        return None
+    identity = _fields(_object(data.get("inference")), _PRODUCER_FIELDS + " model")
+    if any(isinstance(value, str) and value.strip() for value in identity.values()):
+        return {key: value if isinstance(value, str) and value.strip() else None
+                for key, value in identity.items()} | {"evidence": _ref(summary), "producer": summary.producer.to_dict()}
+    return None
+
+
 def _plan(header, records):
     path = f"records/{header.plan_id}.json"
     record = records.get(path)
-    if not record or record.kind not in ("chunk-plan", "transport-plan"):
+    if not record or record.kind not in ("chunk-plan", "transport-plan", "cloud-continuation-plan"):
         return None
     try:
         plan = ChunkPlan.from_dict(_object(record.data).get("plan"))
@@ -80,12 +114,16 @@ def _plan(header, records):
 
 
 def _attempt(data, evidence):
+    route = data.get("route")
+    if not isinstance(route, str):
+        data = {**data, "route": ""}
     data = export_request(data)
     interval = _object(data.get("interval"))
     timing = _object(data.get("timing"))
     return {
-        **_fields(data, "attempt_id route status requested_model reported_model reported_provider "
+        **_fields(data, "attempt_id status requested_model reported_model reported_provider "
                         "estimated_cost_usd provider_reported_cost_usd cost_source cost_confirmation billing"),
+        "route": route if isinstance(route, str) else None,
         "window": interval.get("id"),
         "requested_provider": data.get("requested_provider") or timing.get("requested_provider"),
         "timing_basis": timing.get("basis"),
@@ -93,16 +131,24 @@ def _attempt(data, evidence):
     }
 
 
+def _attempt_key(data):
+    key = data.get("attempt_id"), data.get("route"), _object(data.get("interval")).get("id")
+    return key if all(isinstance(part, str) and part for part in key) else None
+
+
 def _attempts(records):
     originals = {path: r for path, r in records.items() if r.kind == "cloud-request"}
     lineage = {path: path for path in originals}
     overlays = {}
     for path, r in records.items():
-        if r.kind != "cloud-generation-request" or not _object(r.data).get("attempt_id"):
+        if r.kind != "cloud-generation-request":
+            continue
+        key = _attempt_key(_object(r.data))
+        if key is None:
             continue
         for ref in r.references:
             root = lineage.get(ref.path)
-            if root and _object(originals[root].data).get("attempt_id") == r.data["attempt_id"]:
+            if root and _attempt_key(_object(originals[root].data)) == key:
                 lineage[path] = root
                 overlays[root] = r
                 break
@@ -110,10 +156,83 @@ def _attempts(records):
     for path, original in originals.items():
         selected = overlays.get(path, original)
         attempt = _attempt(_object(selected.data), selected)
+        attempt["dispatch_evidence"] = _ref(original)
         attempt["price_evidence"] = [ref.to_dict() for ref in original.references
                                      if ref.path in records and records[ref.path].kind == "price-evidence"]
         attempts[path] = attempt
     return list(attempts.values()), {path: attempts[root] for path, root in lineage.items()}
+
+
+def _inference(header, records, pass_entry):
+    candidates = [records[ref.path] for ref in header.references
+                  if ref.path in records and records[ref.path].kind in _INFERENCE_KINDS]
+    cited = pass_entry.get("inference")
+    for candidate in candidates:
+        if _ref(candidate) == cited:
+            return candidate
+    reconciled = _lookup(records, cited, "cloud-generation-inference")
+    if reconciled and any(Reference(_ref(candidate)["path"]) in reconciled.references for candidate in candidates
+                          if candidate.kind in ("inference", "cloud-continuation")):
+        return reconciled
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _reading_attempts(inference, records, attempts):
+    if inference is None:
+        return []
+    origins = [inference]
+    if inference.kind == "cloud-generation-inference":
+        origins.extend(records[ref.path] for ref in inference.references
+                       if ref.path in records and records[ref.path].kind in ("inference", "cloud-continuation"))
+    for origin in tuple(origins):
+        if origin.kind == "cloud-continuation":
+            origins.extend(records[ref.path] for ref in origin.references
+                           if ref.path in records and records[ref.path].kind == "inference")
+    # An inference can reference the job's earlier dispatches as budget context.
+    # Its request list selects which dispatches belong to this reading.
+    bound = {}
+    for origin in origins:
+        for ref in origin.references:
+            if ref.path in attempts:
+                attempt = attempts[ref.path]
+                path = attempt["dispatch_evidence"]["path"]
+                original = _object(records[path].data)
+                bound.setdefault(_attempt_key(original), {})[path] = (attempt, original)
+    supplied = {}
+    requests = _object(inference.data).get("requests")
+    for index, request in enumerate(requests if isinstance(requests, list) else ()):
+        if not isinstance(request, dict):
+            continue
+        key = _attempt_key(request)
+        matches = bound.get(key, {})
+        if key is None:
+            matches = {path: pair for path, pair in matches.items() if pair[1] == request}
+        pair = next(iter(matches.values())) if len(matches) == 1 else (_attempt(request, inference), None)
+        identity = pair[0]["dispatch_evidence"]["path"] if pair[1] is not None else key
+        supplied.setdefault(identity if identity is not None else index, pair)
+    return list(supplied.values())
+
+
+def _total(amounts):
+    if amounts and all(value is not None for value in amounts):
+        return float(sum(Decimal(str(value)) for value in amounts))
+    return None
+
+
+def _reading_cost(data, inference, supplied):
+    if data.get("route_kind") == "local":
+        estimated = _cost(data.get("estimated_cost_usd"))
+        actual = _cost(data.get("actual_cost_usd"))
+    else:
+        dispatched = [(attempt, original) for attempt, original in supplied if original is None or (
+            original.get("billing") != "not-dispatched" and
+            ("dispatched_at_utc" not in original or original["dispatched_at_utc"] is not None))]
+        estimated = _total([_cost(original.get("estimated_cost_usd")) if original is not None else None
+                            for _, original in dispatched])
+        actual = _total([_cost(attempt.get("provider_reported_cost_usd")) if original is not None else None
+                         for attempt, original in dispatched])
+    return {"estimated_cost_usd": estimated, "actual_cost_usd": actual, "evidence": _ref(inference),
+            "attempts": list({a["evidence"]["path"]: a["evidence"] for a, _ in supplied}.values())}
 
 
 def _reported(attempts, key):
@@ -122,38 +241,18 @@ def _reported(attempts, key):
     return observed if observed and all(a[key] == observed for a in attempts) else None
 
 
-def _reading(artifact, header, rows, records, attempts, pass_entry, contribution):
+def _reading(artifact, header, rows, records, attempts, pass_entry, contribution, summary):
     options = header.options
     route = pass_entry.get("route") or options.get("route")
-    inference = _lookup(records, pass_entry.get("inference"), "inference")
-    reconciled = _lookup(records, pass_entry.get("inference"), "cloud-generation-inference")
-    if reconciled and any(ref in header.references and ref.path in records and records[ref.path].kind == "inference"
-                          for ref in reconciled.references):
-        inference = reconciled
-    elif inference and Reference(_ref(inference)["path"]) not in header.references:
-        inference = None
-    if inference is None:
-        candidates = [records[ref.path] for ref in header.references
-                      if ref.path in records and records[ref.path].kind == "inference"]
-        inference = candidates[0] if len(candidates) == 1 else None
+    inference = _inference(header, records, pass_entry)
     data = _object(inference.data) if inference else {}
-    # An auxiliary pass can reference an earlier reading's requests as context.
-    # Only this inference's own attempt IDs attribute its transcript.
-    requests = [r for r in (data.get("requests") or ()) if isinstance(r, dict)]
-    by_id = {}
-    if inference:
-        for ref in inference.references:
-            attempt = attempts.get(ref.path)
-            if attempt and isinstance(attempt["attempt_id"], str):
-                by_id[attempt["attempt_id"]] = attempt
-    supplied = [by_id[r["attempt_id"]] if isinstance(r.get("attempt_id"), str) and r["attempt_id"] in by_id
-                else _attempt(r, inference) for r in requests]
-    successful = [a for a in supplied if a["status"] == "succeeded"]
+    supplied = _reading_attempts(inference, records, attempts)
+    successful = [a for a, _ in supplied if a["status"] == "succeeded"]
     local = data.get("route_kind") == "local"
-    model = _reported(successful, "reported_model")
-    if local and _object(data.get("model_verification")).get("verified") is True:
-        model = data.get("model_manifest_digest")
-    producer = {**_fields(data, "engine engine_version backend model_revision model_manifest_digest"),
+    model = observed_local_model(data) if local else _reported(successful, "reported_model")
+    recorded = _recorded_inference(summary, artifact, header)
+    identity = {key: data.get(key) or (recorded or {}).get(key) for key in _PRODUCER_FIELDS.split()}
+    producer = {**identity, "recorded_inference": recorded,
                 "projection": header.producer.to_dict(), "inference": _ref(inference), "route": route,
                 "requested_model": data.get("requested_model", data.get("model")),
                 "reported_model": model, "reported_provider": _reported(successful, "reported_provider")}
@@ -169,7 +268,7 @@ def _reading(artifact, header, rows, records, attempts, pass_entry, contribution
                 **value, "producer": words.data["producers"][value["comparable_within"]], "evidence": _ref(words)}
     utterances = []
     source_units = _object(options.get("source_units"))
-    chunk_routes = _object(pass_entry.get("chunk_routes") or options.get("chunk_routes"))
+    chunk_routes = _object(options.get("chunk_routes") or data.get("chunk_routes") or pass_entry.get("chunk_routes"))
     supplied_by_window = {}
     for attempt in successful:
         key = attempt["window"], attempt["route"]
@@ -209,8 +308,7 @@ def _reading(artifact, header, rows, records, attempts, pass_entry, contribution
                   "reference_sample_rate": plan.plan.sample_rate if plan else None},
         "speaker_scope": options.get("speaker_scope") or data.get("speaker_scope"),
         "chunk_routes": chunk_routes,
-        "cost": {**_fields(data, "estimated_cost_usd actual_cost_usd"), "evidence": _ref(inference),
-                 "attempts": [a["evidence"] for a in supplied]},
+        "cost": _reading_cost(data, inference, supplied),
         "contribution": {"record": _ref(contribution),
                          "input_readings": [item["path"] for item in contribution.data["consumed"]
                                             if item["path"].startswith("projections/")]} if contribution else None,
@@ -243,13 +341,13 @@ def view(bundle, *, manifest_sha256=None):
                               "source_manifest_sha256": record.data["source"]["manifest_sha256"],
                               "record": _ref(record)})
     readings = []
+    summary = next((r for r in records if r.kind == "transcription-summary"), None)
     for artifact in manifest.projections:
         header, rows = projections[artifact.path]
         readings.append(_reading(artifact, header, rows, by_path, attempts_by_ref, passes.get(str(header.id), {}),
-                                 contributions.get(artifact.path)))
+                                 contributions.get(artifact.path), summary))
     primary_id = primary_projection(records)
     primary = next((r for r in readings if r["id"] == primary_id), None)
-    summary = next((r for r in records if r.kind == "transcription-summary"), None)
     source, acquisition, retained = _source_identity(summary, by_path, manifest)
     outcome = _cost_outcome(records)
     cost_data = _object(outcome.data) if outcome else {}
