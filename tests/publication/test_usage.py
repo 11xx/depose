@@ -43,6 +43,37 @@ def rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def test_usage_enrichment_allows_new_receipts_outside_the_report_snapshot(ledger, monkeypatch):
+    import fcntl
+    from depose.pipeline import usage
+    from depose.usage_report import report
+
+    row = {"time": "2026-01-01T00:00:00+00:00", "route": ROUTE}
+    usage._append(row)
+    enrich = usage._enriched_rows
+
+    def append_during_report(lines, metadata):
+        with ledger.open("rb") as reader:
+            fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        usage._append(row)
+        yield from enrich(lines, metadata)
+
+    monkeypatch.setattr(usage, "_enriched_rows", append_during_report)
+    assert report("route", None, None, {})["groups"][0]["calls"] == 1
+    assert len(rows(ledger)) == 2
+
+
+def test_usage_counts_malformed_dictation_receipt_and_keeps_valid_calls(ledger):
+    from depose.pipeline import usage
+    from depose.usage_report import report
+
+    usage._append({"time": "2026-01-01T00:00:00+00:00", "route": ROUTE})
+    with ledger.open("ab") as stream:
+        stream.write(b'{"dictation_receipt":}\n')
+    result = report("route", None, None, {})
+    assert result["invalid_rows"] == result["groups"][0]["calls"] == 1
+
+
 def reading(model=OPENROUTER_CHEAPEST.model, *, cost=0.001):
     return HTTPResponse(200, json.dumps({"text": "Synthetic text.", "model": model, "language": "en",
                                         "usage": {"cost": cost}}).encode())

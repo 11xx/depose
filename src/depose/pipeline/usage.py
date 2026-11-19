@@ -284,9 +284,16 @@ def _enriched_rows(lines, metadata):
         if b'"dictation_receipt":' not in line or not line.endswith(b"\n"):
             yield line
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            yield line
+            continue
+        if not isinstance(row, dict) or "dictation_receipt" not in row:
+            yield line
+            continue
         receipt = row.pop("dictation_receipt")
-        row.pop("dictation_generations")
+        row.pop("dictation_generations", None)
         if metadata is not None:
             try:
                 if UUID(hex=receipt).hex == receipt:
@@ -298,14 +305,18 @@ def _enriched_rows(lines, metadata):
                             row[key] = fields[key]
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
-        yield json_bytes(row)
+        try:
+            body = json_bytes(row)
+        except (ValueError, RecursionError):
+            body = line
+        yield body
 
 
 @contextmanager
 def read_ledger(*, enriched=True, path=None, snapshot=False):
     """Read one logical row per call, applying any verified dictation measurements."""
     path = _directory() if path is None else path
-    with _read_rows(path, snapshot=snapshot) as lines:
+    with _read_rows(path, snapshot=snapshot or enriched) as lines:
         if not enriched:
             yield lines
             return

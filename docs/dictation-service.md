@@ -72,6 +72,8 @@ The service uses one metadata worker with up to four queued receipts. Work expir
 stop gives the worker up to four seconds to drain. If a lookup fails, expires, or loses its
 queue slot, the receipt retains its known measurements and the daily reservation. Verified
 measurements are stored atomically under `$XDG_STATE_HOME/depose/dictation-metadata`.
+Usage reports read a snapshot of the ledger so a new dictation can append its receipt
+while an older report is reading those measurements.
 The queued work contains attempt identifiers and accounting fields only.
 
 The service stages each complete accepted WAV and its replay options privately under
