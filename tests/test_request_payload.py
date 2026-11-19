@@ -152,3 +152,111 @@ def test_caller_retention_is_recorded_without_embedding_job_store_audio(context,
         assert saved["payload_sha256"] == str(Sha256.of(bodies[0]))
         assert saved["payload_bytes"] == len(bodies[0])
     assert verify_bundle(directory) == ()
+
+
+def test_audio_free_recipe_preserves_the_exact_wire_and_all_retained_fields():
+    from ai_transcribe.request_payload import recipe
+
+    plan = plan_path()
+    audio = b"\x01\x02"
+    encoded = "AQI="
+    prefix = b'{"input_audio":{"data":"'
+    suffix = b'","format":"wav"},"model":"example"}'
+    body = prefix + encoded.encode() + suffix
+    digest = {"sha256": str(Sha256.of(audio)), "bytes": len(audio)}
+    assert recipe(body, "application/json", plan=plan, chunk_id="fixture") == {
+        "schema": "ai-transcribe-http-request/1", "payload_sha256": str(Sha256.of(body)),
+        "payload_bytes": len(body), "content_type": "application/json",
+        "skeleton": {"input_audio": {"data": digest, "format": "wav"}, "model": "example"},
+        "wire": {"prefix": prefix.decode(), "suffix": suffix.decode(), "audio_encoding": "base64"},
+        "audio": digest, "regeneration": {"plan": {"path": plan}, "chunk_id": "fixture"},
+    }
+
+    multipart = _multipart("example", "json", audio, "wav", languages=("en",), prompt="Fixture")
+    before, marker, after = multipart.body.partition(audio)
+    assert marker == audio
+    assert recipe(multipart.body, multipart.content_type, plan=plan, chunk_id="fixture") == {
+        "schema": "ai-transcribe-http-request/1", "payload_sha256": str(Sha256.of(multipart.body)),
+        "payload_bytes": len(multipart.body), "content_type": multipart.content_type,
+        "skeleton": {"multipart": True, "audio": digest},
+        "wire": {"prefix": before.decode(), "suffix": after.decode(), "audio_encoding": "binary"},
+        "audio": digest, "regeneration": {"plan": {"path": plan}, "chunk_id": "fixture"},
+    }
+    stream = b"OggS\0" + bytes(9) + (0xFFFFFFFF).to_bytes(4, "little") + bytes(9)
+    ogg = prefix + base64.b64encode(stream) + suffix
+    assert recipe(ogg, "application/json", plan=plan, chunk_id="fixture")["regeneration"].get("ogg_serial") == 0xFFFFFFFF
+
+    duplicate = json_bytes({"input_audio": {"data": encoded}, "prompt": encoded})
+    for wire_body, content_type, provided, message in (
+        (body, "application/json", b"mismatch", "audio differs"),
+        (duplicate, "application/json", None, "one wire representation"),
+        (multipart.body, multipart.content_type, b"mismatch", "audio differs"),
+        (multipart.body[:-1] + b"x", multipart.content_type, audio, "terminator differs"),
+        (b"plain", "text/plain", audio, "Unsupported retained request content type"),
+    ):
+        with pytest.raises((ValueError, IndexError, UnboundLocalError)) as refusal:
+            recipe(wire_body, content_type, plan=plan, chunk_id="fixture", audio=provided)
+        assert type(refusal.value) is ValueError and message in str(refusal.value)
+
+
+def test_recipe_validation_refuses_invalid_typed_members_before_assembly():
+    from copy import deepcopy
+    from ai_transcribe.request_payload import assemble, recipe, validate
+
+    plan = plan_path()
+    audio = b"ab"
+    body = json_bytes({"input_audio": {"data": "YWI=", "format": "wav"}, "model": "example"})
+    original = recipe(body, "application/json", plan=plan, chunk_id="fixture")
+    multipart = _multipart("example", "json", audio, "wav")
+    binary = recipe(multipart.body, multipart.content_type, plan=plan, chunk_id="fixture")
+    assert validate(original) == original
+    assert validate(binary) == binary
+    one = recipe(json_bytes({"input_audio": {"data": "YQ=="}}), "application/json", plan=plan, chunk_id="fixture")
+    assert validate(one) == one
+    for serial in (0, 0xFFFFFFFF):
+        value = deepcopy(original)
+        value["regeneration"]["ogg_serial"] = serial
+        assert validate(value) == value
+    for serial in (True, 0.0, -1, 0x100000000):
+        value = deepcopy(original)
+        value["regeneration"]["ogg_serial"] = serial
+        with pytest.raises(ValueError, match="Invalid retained Ogg stream serial"):
+            validate(value)
+    for raw in ([], {**original, "schema": "wrong"}):
+        with pytest.raises((ValueError, AttributeError, TypeError)) as refusal:
+            validate(raw)
+        assert type(refusal.value) is ValueError and "Unsupported retained HTTP recipe" in str(refusal.value)
+
+    for length in (False, 0, -1, 2.0):
+        value = deepcopy(original)
+        value["audio"]["bytes"] = length
+        if length in (0, -1):
+            value["payload_bytes"] -= 4
+        value["skeleton"]["input_audio"]["data"] = value["audio"].copy()
+        with pytest.raises((ValueError, TypeError)) as refusal:
+            validate(value)
+        assert type(refusal.value) is ValueError and "Invalid request audio length" in str(refusal.value)
+
+    for member, key, changed, message in (
+        ("wire", "audio_encoding", "plain", "Invalid request audio encoding"),
+        ("regeneration", "chunk_id", 42, "Invalid request chunk identity"),
+        ("skeleton", "model", "altered", "skeleton differs"),
+        ("skeleton", "input_audio", {"data": {"sha256": "0" * 64, "bytes": 2}, "format": "wav"},
+         "placeholder differs"),
+    ):
+        value = deepcopy(original)
+        value[member][key] = changed
+        with pytest.raises(ValueError, match=message):
+            validate(value)
+    wrong = deepcopy(binary)
+    wrong["skeleton"]["multipart"] = False
+    with pytest.raises(ValueError, match="Multipart audio placeholder differs"):
+        validate(wrong)
+
+    for replacement, length in ((b"zz", 2), (audio, 1)):
+        value = deepcopy(original)
+        value["audio"]["bytes"] = length
+        value["skeleton"]["input_audio"]["data"] = value["audio"].copy()
+        with pytest.raises(ProviderFailure) as bad_audio:
+            assemble(value, replacement)
+        assert "Regenerated upload audio differs" in bad_audio.value.problem.message
