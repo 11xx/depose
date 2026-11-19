@@ -299,6 +299,20 @@ def test_a_settings_file_is_refused_naming_the_file_and_the_field(text, field):
     assert refused.value.problem.code is ErrorCode.INVALID_REQUEST
 
 
+def test_request_refuses_invalid_cloud_admission_bounds():
+    for field, values in (
+        ("cloud.max_cost_usd", (-0.5, float("inf"), float("nan"))),
+        ("cloud.price_max_age_days", (-1, 1.5, True)),
+    ):
+        for value in values:
+            with pytest.raises(ProviderFailure) as refused:
+                Request.over({field: value})
+            assert refused.value.problem.code is ErrorCode.INVALID_REQUEST
+            assert refused.value.problem.field == field
+    zero = Request.over({"cloud.max_cost_usd": 0, "cloud.price_max_age_days": 0})
+    assert zero["cloud.max_cost_usd"] == zero["cloud.price_max_age_days"] == 0
+
+
 def test_set_reads_each_kind_of_field_and_unsets_one_that_may_be_unset():
     assert assignments(["routing.fallback=false", "cloud.retry_max_attempts=2", "audio.chunk_seconds=30",
                         "hints.languages=en,pt", "routing.model=", "features.speakers=prefer"]) == {

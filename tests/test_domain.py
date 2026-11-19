@@ -5,7 +5,7 @@ from ai_transcribe.domain import (
     ErrorCode, EvidenceManifest, IdKind, OpaqueId, Problem, Producer,
     ProviderEnvelope, Processing, Receipt, ReferenceIntegrity, RegionLabel, ResultKind, ReviewFlag,
     SampleClock, SchemaError, Selection, Sha256, SpeechMap, SpeechRegion, Status,
-    TimingOrigin, TranscriptHeader, TranscriptWord, Utterance,
+    TimingOrigin, TranscriptHeader, TranscriptWord, Utterance, json_bytes,
 )
 
 PRODUCER = Producer("example-engine", "1", "example-revision", False)
@@ -48,6 +48,15 @@ def test_closed_errors_carry_recovery(code):
         assert problem.recovery[0].arguments
     if code is ErrorCode.ROUTE_EXHAUSTED:
         assert problem.recovery[0].arguments["capabilities"] == ["read"]
+    alternatives = {
+        ErrorCode.COST_CEILING_EXCEEDED: ("submit", "local runtime install"),
+        ErrorCode.COST_UNVERIFIABLE: ("model list", "local runtime install"),
+        ErrorCode.REGIONS_UNAVAILABLE: ("local runtime register", "submit"),
+        ErrorCode.ALIGNMENT_FAILED: ("submit", "local model verify", "local runtime status"),
+        ErrorCode.ALIGNMENT_UNAVAILABLE: ("enrich", "local model verify", "local runtime status"),
+    }
+    if code in alternatives:
+        assert tuple(item.operation for item in problem.recovery) == alternatives[code]
 
 
 def test_unknown_errors_and_invalid_bundle_recovery_are_refused():
@@ -85,6 +94,10 @@ def test_nonstandard_json_is_rejected(body):
         ProviderEnvelope.from_bytes(body)
 
 
+def test_canonical_json_bytes_preserve_wire_digests():
+    assert json_bytes({"z": "olá", "a": [1, 2]}) == b'{"a":[1,2],"z":"ol\xc3\xa1"}\n'
+
+
 def test_multilabel_map_and_selection_are_independent():
     labels = (RegionLabel("speech", PRODUCER, 0.8), RegionLabel("music", PRODUCER, 0.9),
               RegionLabel("singing", PRODUCER, 0.7))
@@ -109,6 +122,8 @@ def test_transcript_header_and_record_shapes():
     coverage = Coverage(OpaqueId.mint(IdKind.RECORD), 0, 1, CoverageState.TRANSCRIBED_EMPTY, (), "silence")
     for record in (header, utterance, coverage):
         assert type(record).from_bytes(record.to_bytes()) == record
+    current = TranscriptHeader.from_dict({**header.to_dict(), "schema": "ai-transcribe-transcript/2"})
+    assert TranscriptHeader.from_bytes(current.to_bytes()) == current
     with pytest.raises(ValueError):
         TranscriptWord("Example", None, None, TimingOrigin.ENGINE)
     with pytest.raises(ValueError):

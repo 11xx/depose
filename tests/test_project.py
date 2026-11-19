@@ -2,8 +2,8 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe.domain import (Classification, CoverageState, IdKind, OpaqueId, ProviderFailure, RegionLabel, SampleClock,
-    Selection, TimingOrigin)
+from ai_transcribe.domain import (Classification, CoverageState, IdKind, OpaqueId, ProviderFailure, Reference, RegionLabel,
+    ReviewFlag, SampleClock, Selection, TimingOrigin)
 from ai_transcribe.project import ReviewPolicy, read_worker_output
 from support.project import P, fixture, start, segment, end, projection
 
@@ -538,6 +538,22 @@ def test_restored_segment_flags_keep_exact_targets_and_counts(speaker_fallback):
     if speaker_fallback:
         assert {f.utterance_id for f in mapping_flags} == {targets[left], targets[""]}
     assert len(merged.flags) == (4 if speaker_fallback else 2)
+
+
+def test_timing_merge_combines_repeated_reviews_without_losing_references():
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture()
+    interval = plan.chunks[0]
+    candidate = projection(plan, speech_map, [start(interval), segment(interval), end(interval)])
+    unit, = candidate.utterances
+    first = Reference("records/first.json")
+    later = Reference("records/later.json")
+    flag = ReviewFlag(OpaqueId.mint(IdKind.RECORD), unit.id, P, "ambiguous ownership", (first,))
+    repeated = replace(flag, id=OpaqueId.mint(IdKind.RECORD), references=(first, later))
+    source = replace(candidate, flags=(flag, repeated))
+    merged = merge_timing(source, candidate)
+    assert merged.flags == (replace(flag, references=(first, later)),)
 
 
 def test_aligned_window_without_owned_utterances_has_missing_output_boundary():

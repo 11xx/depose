@@ -106,7 +106,9 @@ def test_explicit_deposit_binds_source_and_verifies_before_reporting_held(contex
     manifest, records = _records(directory)
     acquisition = next(r for r in records if r.kind == "acquisition")
     assert capture["subject"] == acquisition.data["custody_subject"]
-    assert capture["artifacts"][0]["sha256"] == acquisition.data["observation"]["content"]["sha256"]
+    source_digest = acquisition.data["observation"]["content"]["sha256"]
+    assert capture["subject"]["native_id"] == source_digest
+    assert capture["artifacts"][0]["sha256"] == source_digest
     assert capture["artifacts"][0]["streams"][0]["kind"] == "audio"
     assert "acquired-media" not in {a.role for a in manifest.files}
     assert result.data["source_custody"]["disposition"] == "held"

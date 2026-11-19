@@ -185,6 +185,11 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
 
     def worker(request_path, output_path, **options):
         document = json.loads(request_path.read_bytes())
+        assert document["chunks"] == [
+            {"id": "chunk-1", "core_start": 0, "core_end": 2, "input_start": 0, "input_end": 3},
+            {"id": "chunk-2", "core_start": 2, "core_end": 4, "input_start": 1, "input_end": 5},
+            {"id": "chunk-3", "core_start": 4, "core_end": 6, "input_start": 3, "input_end": 6},
+        ]
         assert document["window_languages"] == windows
         assert document["mode"] == "identify-language"
         assert options["compute_type"] == "float32"

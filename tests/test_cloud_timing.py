@@ -232,6 +232,7 @@ def test_contradictions_retain_valid_segments_or_chunk_text(change, reason):
     ({"words": [{"word": "Hello", "start": .1, "end": .4},
                 {"word": "lake.", "start": .05, "end": .9}]}, "nonmonotonic-words", TimingOrigin.CLOUD_SEGMENT),
     ({"provider": "Another provider"}, "reported-provider-conflict", TimingOrigin.CHUNK_ONLY),
+    ({"words": [{"word": 1, "start": 0, "end": 1}]}, "invalid-words-text", TimingOrigin.CLOUD_SEGMENT),
 ])
 def test_invalid_supplier_timing_keeps_text_without_claiming_untrusted_words(change, reason, basis):
     plan, _ = fixture()
@@ -254,6 +255,7 @@ def test_word_qualification_accepts_point_words_with_or_without_segment_evidence
     plan, _ = fixture()
     raw = response("word-timing")
     raw["words"][0]["end"] = raw["words"][0]["start"]
+    raw["words"][1]["start"] = raw["words"][0]["start"]
     candidate = qualified(("word",))
     native, timing = normalize(candidate, raw, plan.chunks[0], identity=raw)
     assert timing.status == "accepted"
@@ -465,9 +467,16 @@ def test_timing_observation_reads_historical_provider_label_as_forwarded_options
         "requested_model": "microsoft/mai-transcribe-2", "requested_provider": "azure",
         "reported_model": None, "reported_provider": None, "qualification": None,
     }
-    observed = TimingObservation.from_dict(original)
-    assert observed.provider_options == {"azure": {}}
-    assert "requested_provider" not in observed.to_dict()
+    for status, basis, reason in (
+        ("unqualified", TimingOrigin.CHUNK_ONLY, "route-not-qualified"),
+        ("accepted", TimingOrigin.CLOUD_SEGMENT, None),
+        ("degraded", TimingOrigin.CHUNK_ONLY, "reported-model-substitution"),
+        ("unavailable", TimingOrigin.CHUNK_ONLY, "http-429"),
+    ):
+        observed = TimingObservation.from_dict({**original, "status": status, "basis": basis.value, "reason": reason})
+        assert (observed.status, observed.basis, observed.reason) == (status, basis, reason)
+        assert observed.provider_options == {"azure": {}}
+        assert "requested_provider" not in observed.to_dict()
 
 
 def test_response_identity_cannot_qualify_timing_without_lookup():
