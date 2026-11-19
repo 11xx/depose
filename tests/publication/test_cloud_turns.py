@@ -50,22 +50,6 @@ def test_absent_speakers_preserve_every_provider_fragment_and_line():
     assert [s["text"] for s in regroup(raw, chunk(), DEFAULTS)[0]] == raw["text"].splitlines()
 
 
-@pytest.mark.parametrize("change", [
-    lambda s: s[1].update(speaker=2),
-    lambda s: s[1].update(start=8, end=8.1),
-    lambda s: s[2].update(end=s[2]["start"] + 1),
-    lambda s: s[0].update(text="A complete sentence."),
-    lambda s: s[2].update(speaker=None),
-    lambda s: s[2].update(start=float("nan")),
-])
-def test_ambiguous_or_nonoverlapping_short_exchanges_keep_boundaries(change):
-    raw = response()
-    raw["segments"] = raw["segments"][:4]
-    change(raw["segments"])
-    turns, evidence = regroup(raw, chunk(), DEFAULTS)
-    assert len(turns) == 4 and evidence["groups"] == []
-
-
 def test_same_speaker_and_single_interruption_are_not_overlap_runs():
     for speakers in ((0, 0, 0, 0), (0, 1, 0)):
         raw = response()

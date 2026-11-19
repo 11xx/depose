@@ -5,12 +5,13 @@ import pytest
 from ai_transcribe.evidence import read_bytes
 from support.catalog import OPENROUTER_MAI_2
 from ai_transcribe.cloud import HTTPResponse, OpenRouterEngine
+from ai_transcribe.cloud_turns import regroup
 from ai_transcribe.domain import Classification, Processing
 from ai_transcribe.evidence import verify_bundle
 from support.media_stages import FakeTools
 from support.project import end, fixture, projection, start
 from support.provider_surface import records
-from support.cloud_turns import FIXTURES, response
+from support.cloud_turns import DEFAULTS, FIXTURES, response
 from ai_transcribe.provider import provide
 from support.provider_surface import summary
 from support.cloud_turns import ConfirmedMai
@@ -129,3 +130,21 @@ def test_automatic_diarization_reports_chunk_local_speakers(context, tmp_path, c
     usage = json.loads(read_bytes(tmp_path / "exports/usage.json"))
     assert usage["route_report"]["speaker_scope"] == "chunk-local"
     assert verify_bundle(directory) == ()
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s[1].update(speaker=2),
+    lambda s: s[1].update(start=8, end=8.1),
+    lambda s: s[2].update(end=s[2]["start"] + 1),
+    lambda s: s[0].update(text="A complete sentence."),
+    lambda s: s[2].update(speaker=None),
+    lambda s: s[2].update(start=float("nan")),
+])
+def test_ambiguous_or_nonoverlapping_short_exchanges_keep_boundaries(change):
+    raw = response()
+    raw["segments"] = raw["segments"][:4]
+    change(raw["segments"])
+    plan, _ = fixture()
+    interval = replace(plan.chunks[0], core_end=20, input_end=20)
+    turns, evidence = regroup(raw, interval, DEFAULTS)
+    assert len(turns) == 4 and evidence["groups"] == []

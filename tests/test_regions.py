@@ -141,3 +141,11 @@ def test_gate_removes_artificial_two_second_cores_from_long_selected_spans(audio
 def test_present_vocals_are_selected_even_with_low_native_scores(audio):
     segmentation = selected(audio, [(100, {"speech": .1, "singing": .1}, Classification.SPEECH)])
     assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)
+
+
+@pytest.mark.parametrize("gap,skipped", [(2, [(0, 2), (98, 100)]),
+    (2 + 1 / 16000, [(0, 2), (3, 5 + 1 / 16000), (98, 100)])])
+def test_bridge_retains_only_interior_gaps_at_most_the_limit(audio, gap, skipped):
+    segmentation = selected(audio, [low(2), vocal(3), low(3 + gap), vocal(98), low(100)],
+                            policy=RegionPolicy(mode="gate", min_skip_seconds=1, padding_seconds=0))
+    assert [(r.start, r.end) for r in segmentation.speech_map.regions if r.selection is Selection.NOT_SELECTED] == skipped
