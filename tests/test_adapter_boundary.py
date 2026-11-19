@@ -36,9 +36,12 @@ def catalog_names():
 
 class Decisions(ast.NodeVisitor):
     def __init__(self, path, models):
-        self.path = path
         self.models = models
         self.families = {model.partition("/")[0] for model in models if "/" in model}
+        self.worker_contracts = WORKER_CONTRACTS.get(path.name, ()) if path.parent == PACKAGE / "local" else ()
+        self.operator_choice = OPERATOR_CHOICES.get(path.name) if path.parent == PACKAGE else None
+        names = models | {model.partition("/")[2] for model in models}
+        self.prefixes = {name[:i] for name in names for i, char in enumerate(name, 1) if char in "-/"}
         self.scope = None
         self.aliases = set()
         self.issues = set()
@@ -51,8 +54,8 @@ class Decisions(ast.NodeVisitor):
             self.aliases.update(alias.asname or alias.name for alias in node.names if alias.name in FAMILY_COORDINATES)
 
     def visit_Assign(self, node):
-        if self.path.parent == PACKAGE and any(isinstance(t, ast.Name)
-                and t.id == OPERATOR_CHOICES.get(self.path.name) for t in node.targets):
+        if self.operator_choice and any(isinstance(t, ast.Name) and t.id == self.operator_choice
+                                        for t in node.targets):
             return
         if self.coordinate(node.value):
             self.aliases.update(t.id for t in node.targets if isinstance(t, ast.Name))
@@ -96,10 +99,8 @@ class Decisions(ast.NodeVisitor):
             if self.coordinate(operand):
                 self.issue(operand)
             token = self.literal(operand)
-            if token is not None:
-                if (token in self.families or token.endswith(("-", "/")) and any(
-                        model.startswith(token) or model.partition("/")[2].startswith(token) for model in self.models)):
-                    self.issue(operand)
+            if token in self.families or token in self.prefixes:
+                self.issue(operand)
         self.generic_visit(node)
 
     visit_Compare = decision
@@ -112,7 +113,7 @@ class Decisions(ast.NodeVisitor):
             self.generic_visit(node)
 
     def visit(self, node):
-        if self.path.parent == PACKAGE / "local" and self.scope in WORKER_CONTRACTS.get(self.path.name, ()):
+        if self.scope in self.worker_contracts:
             if self.scope is not None or not isinstance(node, (ast.Module, ast.FunctionDef)):
                 return
         super().visit(node)
