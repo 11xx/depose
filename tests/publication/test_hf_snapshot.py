@@ -119,11 +119,12 @@ def test_blob_edit_invalidates_cache_even_with_same_size_and_restored_mtime(snap
     register(snapshot)
     verify_model("example-model", paths=paths, force=False)
     link = root / "model.safetensors"
-    link_stat, before = link.lstat(), link.stat()
-    link.write_bytes(b"x" * before.st_size)
-    os.utime(link.resolve(), ns=(before.st_atime_ns, before.st_mtime_ns))
+    blob = link.resolve()
+    link_stat, before = link.lstat(), blob.stat()
+    blob.write_bytes(b"x" * before.st_size)
+    os.utime(blob, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert link.lstat() == link_stat
-    assert link.stat().st_size == before.st_size and link.stat().st_mtime_ns == before.st_mtime_ns
+    assert blob.stat().st_size == before.st_size and blob.stat().st_mtime_ns == before.st_mtime_ns
     with pytest.raises(LocalError, match="SHA-256 mismatch"):
         verify_model("example-model", paths=paths, force=False)
 
