@@ -142,6 +142,8 @@ def _json_value(value):
 
 
 def _encode(value):
+    if value is None or type(value) in (str, int, float, bool):
+        return value
     if isinstance(value, (OpaqueId, Sha256)):
         return value.value
     if isinstance(value, Enum):
