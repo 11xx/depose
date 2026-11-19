@@ -542,3 +542,350 @@ def test_source_deposit_refusal_retains_whether_the_request_started(monkeypatch,
         with pytest.raises(custody.DepositFailure, match="fixture refusal") as refusal:
             custody.deposit_source(client, object(), source)
         assert refusal.value.indeterminate is started
+
+
+def _synthetic_hold_exchange(tmp_path, *, format_id="opus", case_sensitive=True):
+    from ai_transcribe.custody import subject
+    from ai_transcribe.mediahold import Client
+    from ai_transcribe.stage_tools import observe
+
+    cli = HoldCLI(tmp_path / "hold")
+    (cli.root / "archive.json").write_text(json.dumps({
+        "schema": "mediahold.archive/2", "archive_id": ARCHIVE_ID, "case_sensitive": case_sensitive,
+    }))
+    client = Client(cli.config, invoke=cli)
+    path = tmp_path / "example.webm"
+    body = b"a"
+    path.write_bytes(body)
+    digest = str(Sha256.of(body))
+    request = client.request("fixture-deposit", [subject(observe(path))])
+    request["deposit"] = [{"artifacts": [{
+        "artifact_id": "source", "child_id": None, "role": "media", "format_id": format_id,
+        "container": "webm", "streams": [], "size": 1, "sha256": digest, "source_path": str(path),
+    }]}]
+    receipt = client.execute("deposit", request)
+    return client, cli, request, receipt
+
+
+def test_custodian_receipt_binds_exact_fields_identity_and_rendition(tmp_path):
+    import base64
+
+    client, _, request, receipt = _synthetic_hold_exchange(tmp_path)
+    assert client.validate_receipt(receipt, request) == receipt["artifacts"][0]
+    for field, value, reason in (
+        ("schema", "wrong", "conflicting"),
+        ("archive_id", "different", "conflicting"),
+        ("caller_id", "different", "conflicting"),
+        ("operation_key", "different", "conflicting"),
+        ("request_digest", "0" * 64, "conflicting"),
+        ("profile_digest", "0" * 64, "conflicting"),
+        ("operation_id", 7, "conflicting"),
+        ("operation_id", "invalid token", "conflicting"),
+        ("acquisitions", "a", "conflicting"),
+        ("acquisitions", [7], "conflicting"),
+        ("acquisitions", ["bad token"], "conflicting"),
+        ("committed_at", "2026-01-01", "invalid receipt timestamp"),
+        ("committed_at", 1, "invalid receipt timestamp"),
+    ):
+        with pytest.raises((ValueError, TypeError)) as refusal:
+            client.validate_receipt({**receipt, field: value}, request)
+        assert type(refusal.value) is ValueError and reason in str(refusal.value)
+
+    artifact = receipt["artifacts"][0]
+    for changes, reason in (({"size": True}, "invalid receipt size"),
+                            ({"derived_from": ["other"]}, "differs from declared source")):
+        changed = {**receipt, "artifacts": [{**artifact, **changes}]}
+        with pytest.raises(ValueError, match=reason):
+            client.validate_receipt(changed, request)
+
+    for i, (name, sensitive, encode) in enumerate((
+        ("A", True, False), ("A", False, True), ("lower", False, False), ("!format", True, True),
+    )):
+        home = tmp_path / str(i)
+        home.mkdir()
+        client, _, request, receipt = _synthetic_hold_exchange(home, format_id=name, case_sensitive=sensitive)
+        if encode:
+            encoded = "~" + base64.b32encode(name.encode()).decode().rstrip("=").lower()
+            holding = receipt["artifacts"][0]["holding"]
+            holding["locator"] = holding["locator"].replace(f"/self/{name}/", f"/self/{encoded}/")
+        assert client.validate_receipt(receipt, request) == receipt["artifacts"][0]
+
+
+def test_managed_locators_preserve_relative_paths_and_refuse_unbound_holdings(tmp_path):
+    client, _, _, receipt = _synthetic_hold_exchange(tmp_path)
+    held = receipt["artifacts"][0]["holding"]
+    assert client.locate(held) == client.root / held["locator"]
+    assert client.locate({**held, "shared_with": "peer/record.webm"}) == client.root / held["locator"]
+    separate = tmp_path / "separate"
+    separate.mkdir()
+    (client.root / "link").symlink_to(separate, target_is_directory=True)
+    for field, value, reason in (
+        ("locator", 42, "invalid managed locator"),
+        ("locator", "", "invalid managed locator"),
+        ("locator", "a//b", "invalid managed locator"),
+        ("locator", "a/./b", "invalid managed locator"),
+        ("locator", "a/../b", "invalid managed locator"),
+        ("locator", "link/record.webm", "holding escapes managed custody"),
+        ("kind", "external", "holding escapes managed custody"),
+        ("name", "named", "holding escapes managed custody"),
+        ("shared_with", 42, "invalid shared holding"),
+        ("shared_with", "", "invalid shared holding"),
+        ("shared_with", "peer//record.webm", "invalid shared holding"),
+        ("shared_with", "peer/./record.webm", "invalid shared holding"),
+    ):
+        with pytest.raises((ValueError, TypeError, AttributeError)) as refusal:
+            client.locate({**held, field: value})
+        assert type(refusal.value) is ValueError and reason in str(refusal.value)
+
+
+def test_custodian_verification_checks_only_bound_bytes_and_preserves_typed_refusals(tmp_path, monkeypatch):
+    from ai_transcribe.mediahold import CustodyError
+    from ai_transcribe.stage_tools import observe
+
+    client, cli, request, receipt = _synthetic_hold_exchange(tmp_path)
+    artifact = client.validate_receipt(receipt, request)
+    verified = client.verify(request, artifact)
+    assert len(verified["holdings"]) == 1 and verified["holdings"][0]["size"] == 1
+
+    for field, value in (("schema", "other"), ("ok", 1), ("issues", {}),
+                         ("holdings", {"present": True}), ("holdings", [])):
+        cli.change_verification = lambda doc: {**doc, field: value}
+        with pytest.raises(CustodyError, match="custody verification failed"):
+            client.verify(request, artifact)
+    for field, value in (("availability", "missing"), ("artifact_id", "other"), ("kind", "external"),
+                         ("name", "named"), ("sha256", "0" * 64), ("size", True), ("size", 2)):
+        cli.change_verification = lambda doc: {**doc, "holdings": [{**doc["holdings"][0], field: value}]}
+        with pytest.raises(CustodyError, match="verification omitted or rejected deposited bytes"):
+            client.verify(request, artifact)
+
+    def with_unrelated_problem(doc):
+        other = {**doc["holdings"][0], "locator": "other/record.webm", "availability": "missing"}
+        return {**doc, "ok": False, "issues": [{"code": "missing"}], "holdings": [other, *doc["holdings"]]}
+
+    cli.change_verification = with_unrelated_problem
+    assert client.verify(request, artifact)["ok"] is False
+    path = client.locate(artifact["holding"])
+    original = observe(path)
+    path.write_bytes(b"z")
+    with pytest.raises(CustodyError, match="custody bytes differ from receipt"):
+        client.verify(request, artifact)
+    path.write_bytes(b"a")
+    monkeypatch.setattr("ai_transcribe.stage_tools.observe", lambda path: replace(original, bytes=2))
+    with pytest.raises(CustodyError, match="custody bytes differ from receipt"):
+        client.verify(request, artifact)
+
+
+def test_custodian_command_distinguishes_exit_status_and_closed_success_envelopes(tmp_path):
+    from subprocess import CompletedProcess
+    from ai_transcribe.mediahold import Client, CustodyError, HoldUnavailable
+
+    client = Client.__new__(Client)
+    client.root = tmp_path
+    good = {"schema": "mediahold.result/1", "ok": True, "result": {"expected": True}}
+
+    def invoke(status, body):
+        client.invoke = lambda argv, **options: CompletedProcess(argv, status, json.dumps(body).encode())
+
+    invoke(0, good)
+    assert client.execute("verify", {}) == good["result"]
+    invoke(5, good)
+    assert client.execute("verify", {}, statuses=(0, 5)) == good["result"]
+    with pytest.raises((HoldUnavailable, CustodyError)) as refusal:
+        client.execute("verify", {})
+    assert type(refusal.value) is CustodyError and "refused" in str(refusal.value)
+    for status in (4, 6):
+        invoke(status, good)
+        with pytest.raises((HoldUnavailable, CustodyError)) as refusal:
+            client.execute("verify", {})
+        assert type(refusal.value) is HoldUnavailable and "unavailable" in str(refusal.value)
+    for changes in ({"schema": "wrong"}, {"ok": False}, {"extra": True}):
+        invoke(0, {**good, **changes})
+        with pytest.raises(CustodyError, match="invalid result"):
+            client.execute("verify", {})
+
+    def unavailable(*args, **kwargs):
+        raise OSError("Fixture unavailable")
+
+    client.invoke = unavailable
+    with pytest.raises((HoldUnavailable, UnboundLocalError)) as refusal:
+        client.execute("verify", {})
+    assert type(refusal.value) is HoldUnavailable and str(refusal.value) == "Fixture unavailable"
+
+
+def test_hold_resolution_filters_identity_and_accepts_only_declared_holding_kinds(tmp_path):
+    from subprocess import CompletedProcess
+    from types import SimpleNamespace
+    from ai_transcribe.custody import _holdings, subject
+    from ai_transcribe.stage_tools import ByteObservation
+
+    root = tmp_path / "archive"
+    root.mkdir()
+    outside = tmp_path / "other"
+    outside.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    expected = ByteObservation(Sha256.of(b"source"), 6)
+    config = {"archive_id": ARCHIVE_ID, "root": str(root)}
+    managed = {"sha256": str(expected.sha256), "size": expected.bytes,
+               "holding": {"kind": "managed", "locator": "stored/source.webm"}}
+    external = {**managed, "holding": {"kind": "external", "locator": str(outside / "source.webm")}}
+    derived_subject = subject(expected)
+    supplied = {**derived_subject, "native_id": "explicit-bound-subject"}
+
+    def resolve(*, artifacts=(managed,), requested=None, document_subject=None,
+                schema="mediahold.resolve/1", result_schema="mediahold.result/1", ok=True, exit_code=0):
+        acquisition = SimpleNamespace(data={"custody_subject": requested} if requested else {})
+        def invoke(argv, *, input, **options):
+            assert argv == ["mediahold", "resolve", "--root", str(root), "--request", "-", "--json"]
+            request = json.loads(input)
+            assert request == {
+                "schema": "mediahold.request/1", "expected_archive_id": ARCHIVE_ID,
+                "caller_id": "ai-transcribe", "operation_key": f"resolve:{expected.sha256}",
+                "subjects": [requested or derived_subject], "profile": None, "requirements": ["media"], "bounds": {},
+            }
+            item = {"subject": document_subject or request["subjects"][0], "captures": [{"artifacts": artifacts}]}
+            body = {"schema": result_schema, "ok": ok, "result": {"schema": schema, "items": [item]}}
+            return CompletedProcess(argv, exit_code, json.dumps(body).encode())
+        return _holdings(config, acquisition, expected, invoke)
+
+    assert resolve() == [root / managed["holding"]["locator"]]
+    assert resolve(requested=supplied) == [root / managed["holding"]["locator"]]
+    wrong_digest = {**managed, "sha256": "0" * 64}
+    later_digest = {**managed, "sha256": "f" * 64}
+    wrong_size = {**external, "size": 1}
+    larger_size = {**external, "size": 7}
+    assert resolve(artifacts=(wrong_digest, later_digest, wrong_size, larger_size, managed, external)) == [
+        root / managed["holding"]["locator"], outside / "source.webm",
+    ]
+    for options, cause in (
+        ({"result_schema": "wrong"}, "resolve failed"),
+        ({"ok": False}, "resolve failed"),
+        ({"exit_code": 5}, "resolve failed"),
+        ({"schema": "wrong"}, "unsupported mediahold resolve schema"),
+        ({"document_subject": supplied}, "different subject"),
+    ):
+        with pytest.raises(ValueError, match=cause):
+            resolve(**options)
+    for kind, locator, reason in (
+        ("managed", str(root / "contained.webm"), "escapes its root"),
+        ("managed", "stored/../contained.webm", "escapes its root"),
+        ("managed", "link/contained.webm", "escapes its root"),
+        ("external", "stored/source.webm", "invalid mediahold holding"),
+        ("other", str(outside / "source.webm"), "invalid mediahold holding"),
+    ):
+        changed = {**managed, "holding": {"kind": kind, "locator": locator}}
+        with pytest.raises(ValueError, match=reason):
+            resolve(artifacts=(changed,))
+
+
+def test_custody_settings_and_retained_source_identity_are_closed(tmp_path):
+    from types import SimpleNamespace
+    from ai_transcribe.custody import _retained_identity, validate_settings
+    from ai_transcribe.domain import Artifact
+
+    config = {"custodian": "mediahold", "root": str(tmp_path),
+              "archive_id": "abcdefab-cdef-abcd-efab-cdefabcdef00", "retain_source": True}
+    assert validate_settings(config) == config
+    assert validate_settings({}) == {}
+    for changed, field in (
+        (["custodian", "root", "archive_id"], "custody:"),
+        ({**config, "unknown": True}, "custody: expected retain_source"),
+        ({**config, "retain_source": 1}, "custody.retain_source:"),
+        ({**config, "custodian": "other"}, "custody:"),
+        ({"root": str(tmp_path)}, "custody:"),
+        ({**config, "root": "relative"}, "custody.root:"),
+        ({**config, "root": tmp_path}, "custody.root:"),
+        ({**config, "archive_id": config["archive_id"].upper()}, "custody.archive_id:"),
+        ({**config, "archive_id": 42}, "custody.archive_id:"),
+    ):
+        with pytest.raises((ValueError, KeyError, TypeError)) as refusal:
+            validate_settings(changed)
+        assert type(refusal.value) is ValueError and field in str(refusal.value)
+
+    sha = Sha256.of(b"source")
+    path = f"files/sha256-{sha}.webm"
+    source = Artifact(path, sha, 6, "acquired-media")
+    expected = {"sha256": str(sha), "bytes": 6}
+    manifest = SimpleNamespace(files=(source,))
+    bound = {"path": path}
+    assert _retained_identity(manifest, bound, expected, "acquired-media") is True
+    for token, identity, role in (
+        (None, expected, "acquired-media"), ("not-a-dict", expected, "acquired-media"),
+        ({}, expected, "acquired-media"),
+        (bound, {**expected, "sha256": "0" * 64}, "acquired-media"),
+        (bound, {**expected, "sha256": "f" * 64}, "acquired-media"),
+        (bound, {**expected, "bytes": 5}, "acquired-media"),
+        (bound, {**expected, "bytes": 7}, "acquired-media"),
+        (bound, expected, "reference-pcm"),
+    ):
+        assert _retained_identity(manifest, token, identity, role) is False
+
+
+def test_custody_attachment_binds_a_single_thin_bundle_to_its_original_job(tmp_path):
+    from types import SimpleNamespace
+    from ai_transcribe.custody import _custody_attachment
+    from ai_transcribe.domain import ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId, Problem, Producer, Status, TranscriptHeader
+    from ai_transcribe.evidence import EvidenceWriter
+
+    producer = Producer("fixture", "1")
+    job = OpaqueId.mint(IdKind.JOB)
+    acquisition = OpaqueId.mint(IdKind.ACQUISITION)
+    with EvidenceWriter(tmp_path / "source", job_id=job, producer=producer) as output:
+        source = output.finish()
+    original = read_bytes(tmp_path / "source" / "manifest.json")
+    digest = Sha256.of(original)
+
+    def check(*, path_name, edits=None, different_job=False, extra_record=False, record_kind="source-custody",
+              other_manifest=False, extra_role=None, wrong_registration=False, projection=False):
+        directory = tmp_path / path_name
+        attachment_job = OpaqueId.mint(IdKind.JOB) if different_job else job
+        with EvidenceWriter(directory, job_id=attachment_job, producer=producer) as output:
+            ref = output.add_bytes(b'{"different":"manifest"}' if other_manifest else original,
+                                   extension="json", role="source-manifest")
+            for role in ("acquired-media", "retained-audio", "reference-pcm"):
+                output.add_bytes(role.encode(), extension="bin", role=role)
+            if extra_role:
+                output.add_bytes(extra_role.encode(), extension="bin", role=extra_role)
+            data = {"source_bundle": {"id": str(source.id), "manifest_sha256": str(digest), "manifest": ref.to_dict()},
+                    "acquisition_id": str(acquisition)}
+            if edits:
+                edits(data)
+            record = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), record_kind, producer, {}, Status(), (ref,), data)
+            output.add_record(record)
+            if extra_record:
+                output.add_record(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "other", producer, {}, Status()))
+            if projection:
+                segmentation = OpaqueId.mint(IdKind.SEGMENTATION)
+                plan = OpaqueId.mint(IdKind.PLAN)
+                gaps = tuple(
+                    Gap(path, Problem.make(ErrorCode.STORAGE_FAILURE, "Missing projection dependency", field=path))
+                    for path in (f"records/{segmentation}.json", f"records/{plan}.json")
+                )
+                output.manifest = replace(output.manifest, gaps=gaps)
+                header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), attachment_job, producer, (),
+                                          segmentation, plan, {})
+                output.add_projection(header, ())
+            thin = output.finish()
+        registered = Sha256.of(b"wrong" if wrong_registration else read_bytes(directory / "manifest.json"))
+        location = SimpleNamespace(bundle_dir=str(directory), manifest_sha256=registered, acquisition_id=acquisition)
+        return _custody_attachment(source, location, digest), (thin, record)
+
+    observed, expected = check(path_name="accepted")
+    assert observed == expected
+    for name, changes, reason in (
+        ("registration", {"wrong_registration": True}, "differs from its job registration"),
+        ("job", {"different_job": True}, "thin evidence bundle for this job"),
+        ("cardinality", {"extra_record": True}, "thin evidence bundle for this job"),
+        ("projection", {"projection": True}, "thin evidence bundle for this job"),
+        ("kind", {"record_kind": "other"}, "thin evidence bundle for this job"),
+        ("bundle", {"edits": lambda data: data["source_bundle"].update(id=str(OpaqueId.mint(IdKind.BUNDLE)))},
+         "differs from its source binding"),
+        ("digest", {"edits": lambda data: data["source_bundle"].update(manifest_sha256="0" * 64)},
+         "differs from its source binding"),
+        ("acquisition", {"edits": lambda data: data.update(acquisition_id=str(OpaqueId.mint(IdKind.ACQUISITION)))},
+         "differs from its source binding"),
+        ("manifest", {"other_manifest": True}, "differs from its source binding"),
+        ("role", {"extra_role": "other"}, "differs from its source binding"),
+    ):
+        with pytest.raises(ProviderFailure) as refusal:
+            check(path_name=name, **changes)
+        assert refusal.value.problem.field == "custody" and reason in refusal.value.problem.message
