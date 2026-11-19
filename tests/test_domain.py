@@ -197,3 +197,61 @@ def test_worker_chunk_serializes_only_its_identifier_and_input_core_bounds():
     assert interval.worker_chunk() == {
         "id": "chunk-1.2", "core_start": 2, "core_end": 4, "input_start": 1, "input_end": 5,
     }
+
+
+def test_wire_decoder_keeps_types_closed_and_reports_the_first_field():
+    from dataclasses import dataclass, field
+    from typing import Literal
+    from ai_transcribe.domain import SchemaError, Wire
+
+    @dataclass
+    class Channel(Wire):
+        kind: Literal[1]
+        position: float
+        active: bool
+
+    @dataclass
+    class Recording(Wire):
+        channel: Channel
+        labels: tuple[str, ...]
+        counters: dict[str, int]
+        note: str | None
+        defaults: dict[str, str] = field(default_factory=dict)
+
+    valid = {"channel": {"kind": 1, "position": 2, "active": True},
+             "labels": ["example"], "counters": {"attempts": 1}, "note": None}
+    decoded = Recording.from_dict(valid)
+    assert decoded == Recording(Channel(1, 2.0, True), ("example",), {"attempts": 1}, None)
+    assert type(decoded.channel.position) is float
+    assert Recording.from_bytes(decoded.to_bytes()) == decoded
+    assert Recording.from_dict({**valid, "note": "qualified"}).note == "qualified"
+
+    def reject(value, path, cause):
+        with pytest.raises((SchemaError, TypeError, AttributeError)) as refusal:
+            Recording.from_dict(value)
+        error = refusal.value
+        assert type(error) is SchemaError
+        assert error.field == path and error.reason.startswith(cause)
+
+    for value, path, cause in (
+        ({**valid, "other": True}, "$.other", "unknown field"),
+        ({k: v for k, v in valid.items() if k != "labels"}, "$.labels", "required field"),
+        ({**valid, "labels": ("example",)}, "$.labels", "expected array"),
+        ({**valid, "labels": [1]}, "$.labels[0]", "expected str"),
+        ({**valid, "counters": []}, "$.counters", "expected object"),
+        ({**valid, "counters": {1: 2}}, "$.counters", "expected object"),
+        ({**valid, "counters": {"attempts": True}}, "$.counters.attempts", "expected int"),
+        ({**valid, "note": []}, "$.note", "value has an incompatible type"),
+        ({**valid, "channel": []}, "$.channel", "expected object"),
+    ):
+        reject(value, path, cause)
+
+    for field_name, value, cause in (
+        ("kind", True, "unsupported discriminator"),
+        ("kind", 2, "unsupported discriminator"),
+        ("position", True, "expected finite number"),
+        ("position", float("inf"), "expected finite number"),
+        ("position", float("nan"), "expected finite number"),
+        ("active", 1, "expected bool"),
+    ):
+        reject({**valid, "channel": {**valid["channel"], field_name: value}}, "$.channel." + field_name, cause)

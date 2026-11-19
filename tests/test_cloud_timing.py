@@ -629,3 +629,54 @@ def test_supplier_normalization_reports_exact_identity_and_retains_word_only_or_
     retained, degraded = normalize(qualified(), invalid, chunk, identity=identity)
     assert degraded.reason == "out-of-range-words"
     assert len(retained) == 1 and retained[0]["words"] == []
+
+
+def test_direct_openai_timing_only_admits_typed_owned_supplier_words():
+    from types import SimpleNamespace
+    from ai_transcribe.adapters.openai import native
+
+    chunk = SimpleNamespace(input_start=3, input_end=5)
+    original = {"word": "Example", "start": 0, "end": 2.1, "speaker": "A",
+                "confidence": .75, "probability": .8}
+    details = {}
+    rows = native({"text": "Example", "words": [original]}, chunk, details)
+    assert rows == [{"text": "Example", "speaker": None, "words": [original], "word_joiner": " "}]
+    assert details == {"word_assignment": {"rule": "segment-text-order-and-midpoint/1", "reason": None}}
+    point = {**original, "end": 0}
+    assert native({"text": "Example", "words": [point]}, chunk)[0]["words"] == [point]
+
+    for invalid in ("Example", 1, {**original, "start": True}, {**original, "end": True},
+                    {**original, "start": ""}, {**original, "end": ""},
+                    {**original, "start": -.1}, {**original, "start": 2, "end": 1},
+                    {**original, "end": 2.101}, {**original, "word": 1}):
+        try:
+            result = native({"text": "Example", "words": [invalid]}, chunk)
+        except (AttributeError, TypeError) as error:
+            pytest.fail(f"Malformed word did not preserve the available text: {error}")
+        assert [r["text"] for r in result] == ["Example"]
+        assert result[0]["words"] == []
+
+    segment = {"text": "Example", "start": 0, "end": 2.1}
+    explicit = {**segment, "words": [original]}
+    details = {}
+    [row] = native({"segments": [explicit]}, chunk, details)
+    assert row["words"] == [original] and (row["start"], row["end"]) == (0, 2.1)
+    assert details == {"word_assignment": {"rule": "explicit-segment-words-and-containment/1", "reason": None}}
+    details = {}
+    try:
+        [row] = native({"segments": [{"text": "Example"}], "words": [original]}, chunk, details)
+    except KeyError as error:
+        pytest.fail(f"Unqualified timing lookup discarded the original transcript: {error}")
+    assert row["words"] == [] and "start" not in row
+    assert details["word_assignment"]["reason"] == "missing-segment-timing"
+
+    for text in ("Different", "Example\nOther"):
+        details = {}
+        rows = native({"text": text, "words": [original]}, chunk, details)
+        assert all(row["words"] == [] for row in rows)
+        assert details["word_assignment"]["reason"] == "inconsistent-words-text"
+
+    details = {}
+    [row] = native({"segments": [{"text": "Example"}]}, chunk, details)
+    assert row["words"] == []
+    assert details["word_assignment"]["reason"] is None
