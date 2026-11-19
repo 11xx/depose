@@ -1,0 +1,141 @@
+{
+  "observed_on": "2026-11-19",
+  "provenance": "live-synthetic-speech",
+  "requested_model": "google/gemini-3.5-transcribe",
+  "request_fields": {
+    "response_format": "verbose_json",
+    "timestamp_granularities": [
+      "word",
+      "segment"
+    ]
+  },
+  "audio_sha256": "d30413b19dddabad1a9d3292f5cd3e3e490152ee51de64c0d8d33971f3c8bbb0",
+  "audio_seconds": 10.1624375,
+  "http_status": 200,
+  "response": {
+    "text": "Um, the blue folder contains seven receipts. The project name is Call at 9:30. No, the train leaves at 9:40.",
+    "usage": {
+      "total_tokens": 289,
+      "input_tokens": 256,
+      "output_tokens": 33,
+      "cost": 0.000908
+    },
+    "task": "transcribe",
+    "segments": [
+      {
+        "id": 0,
+        "start": 0,
+        "end": 9.9,
+        "text": "Um, the blue folder contains seven receipts. The project name is Call at 9:30. No, the train leaves at 9:40."
+      }
+    ],
+    "words": [
+      {
+        "word": "Um,",
+        "start": 0.1,
+        "end": 0.4
+      },
+      {
+        "word": "the",
+        "start": 0.5,
+        "end": 0.6
+      },
+      {
+        "word": "blue",
+        "start": 0.6,
+        "end": 0.8
+      },
+      {
+        "word": "folder",
+        "start": 0.8,
+        "end": 1.2
+      },
+      {
+        "word": "contains",
+        "start": 1.2,
+        "end": 1.8
+      },
+      {
+        "word": "seven",
+        "start": 1.8,
+        "end": 2.2
+      },
+      {
+        "word": "receipts.",
+        "start": 2.2,
+        "end": 2.9
+      },
+      {
+        "word": "The",
+        "start": 3.1,
+        "end": 3.2
+      },
+      {
+        "word": "project",
+        "start": 3.2,
+        "end": 3.8
+      },
+      {
+        "word": "name",
+        "start": 3.8,
+        "end": 4
+      },
+      {
+        "word": "is",
+        "start": 4,
+        "end": 4.1
+      },
+      {
+        "word": "Call",
+        "start": 5.7,
+        "end": 5.9
+      },
+      {
+        "word": "at",
+        "start": 6,
+        "end": 6.5
+      },
+      {
+        "word": "9:30.",
+        "start": 6.5,
+        "end": 7.5
+      },
+      {
+        "word": "No,",
+        "start": 7.6,
+        "end": 8
+      },
+      {
+        "word": "the",
+        "start": 8.1,
+        "end": 8.3
+      },
+      {
+        "word": "train",
+        "start": 8.3,
+        "end": 8.6
+      },
+      {
+        "word": "leaves",
+        "start": 8.6,
+        "end": 8.9
+      },
+      {
+        "word": "at",
+        "start": 8.9,
+        "end": 9.1
+      },
+      {
+        "word": "9:40.",
+        "start": 9.1,
+        "end": 9.9
+      }
+    ]
+  },
+  "generation": {
+    "model": "google/gemini-3.5-transcribe-20260827",
+    "provider_name": "Google AI Studio",
+    "api_type": "stt",
+    "total_cost": 0.000908
+  }
+}

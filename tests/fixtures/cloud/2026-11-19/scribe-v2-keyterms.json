@@ -1,0 +1,26 @@
+{
+  "observed_on": "2026-11-19",
+  "provenance": "live-synthetic-speech",
+  "requested_model": "elevenlabs/scribe-v2",
+  "request_fields": {
+    "keyterms": [
+      "Lorvessa"
+    ]
+  },
+  "audio_sha256": "d30413b19dddabad1a9d3292f5cd3e3e490152ee51de64c0d8d33971f3c8bbb0",
+  "audio_seconds": 10.1624375,
+  "http_status": 200,
+  "response": {
+    "text": "Um, the blue folder contains seven receipts. The project name is Lorvessa. [beep] Call Lorvessa at nine thirty. No, the train leaves at nine forty",
+    "usage": {
+      "seconds": 10.1624375,
+      "cost": 0.0007621828125
+    }
+  },
+  "generation": {
+    "model": "elevenlabs/scribe-v2-20260929",
+    "provider_name": "ElevenLabs",
+    "api_type": "stt",
+    "total_cost": 0.000762182
+  }
+}

@@ -1,0 +1,242 @@
+{
+  "observed_on": "2026-11-19",
+  "provenance": "live-synthetic-speech",
+  "requested_model": "elevenlabs/scribe-v2",
+  "request_fields": {
+    "response_format": "verbose_json",
+    "diarize": true,
+    "timestamp_granularities": [
+      "segment"
+    ]
+  },
+  "audio_sha256": "d30413b19dddabad1a9d3292f5cd3e3e490152ee51de64c0d8d33971f3c8bbb0",
+  "audio_seconds": 10.1624375,
+  "http_status": 200,
+  "response": {
+    "text": "Um, the blue folder contains seven receipts. The project name is Lorvesser. [beep] Call Lorvesser at nine thirty. No, the train leaves at nine forty",
+    "usage": {
+      "seconds": 10.1624375,
+      "cost": 0.0006210378472221093
+    },
+    "task": "transcribe",
+    "language": "eng",
+    "duration": 10.1624375,
+    "segments": [
+      {
+        "id": 0,
+        "start": 0,
+        "end": 10.1624375,
+        "text": "Um, the blue folder contains seven receipts. The project name is Lorvesser. [beep] Call Lorvesser at nine thirty. No, the train leaves at nine forty"
+      }
+    ],
+    "words": [
+      {
+        "word": "Um,",
+        "start": 0.1,
+        "end": 0.3,
+        "speaker": 0,
+        "confidence": 0.9997924694046992,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "the",
+        "start": 0.56,
+        "end": 0.62,
+        "speaker": 0,
+        "confidence": 0.9998411192709713,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "blue",
+        "start": 0.66,
+        "end": 0.82,
+        "speaker": 0,
+        "confidence": 0.9999927282861518,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "folder",
+        "start": 0.92,
+        "end": 1.24,
+        "speaker": 0,
+        "confidence": 0.9999973774024795,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "contains",
+        "start": 1.32,
+        "end": 1.8,
+        "speaker": 0,
+        "confidence": 0.9999992847447459,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "seven",
+        "start": 1.94,
+        "end": 2.24,
+        "speaker": 0,
+        "confidence": 0.999995112442896,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "receipts.",
+        "start": 2.28,
+        "end": 2.76,
+        "speaker": 0,
+        "confidence": 0.9999723310001553,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "The",
+        "start": 3.16,
+        "end": 3.26,
+        "speaker": 0,
+        "confidence": 0.9999955892755635,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "project",
+        "start": 3.28,
+        "end": 3.74,
+        "speaker": 0,
+        "confidence": 0.9999971389852362,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "name",
+        "start": 3.84,
+        "end": 4.019,
+        "speaker": 0,
+        "confidence": 0.9999988079084972,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "is",
+        "start": 4.059,
+        "end": 4.18,
+        "speaker": 0,
+        "confidence": 0.9999998807907247,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "Lorvesser.",
+        "start": 4.22,
+        "end": 4.74,
+        "speaker": 0,
+        "confidence": 0.7772298318231862,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "[beep]",
+        "type": "audio_event",
+        "start": 4.74,
+        "end": 5.62,
+        "speaker": 0,
+        "confidence": 0.9836898393172745,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "Call",
+        "start": 5.64,
+        "end": 5.86,
+        "speaker": 0,
+        "confidence": 0.9999246654044206,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "Lorvesser",
+        "start": 5.94,
+        "end": 6.4,
+        "speaker": 0,
+        "confidence": 0.9993817186345958,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "at",
+        "start": 6.42,
+        "end": 6.54,
+        "speaker": 0,
+        "confidence": 1,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "nine",
+        "start": 6.62,
+        "end": 6.82,
+        "speaker": 0,
+        "confidence": 0.9998991591117187,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "thirty.",
+        "start": 6.92,
+        "end": 7.28,
+        "speaker": 0,
+        "confidence": 0.9996233159912754,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "No,",
+        "start": 7.7,
+        "end": 7.92,
+        "speaker": 0,
+        "confidence": 0.9999995628994619,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "the",
+        "start": 8.18,
+        "end": 8.3,
+        "speaker": 0,
+        "confidence": 0.9999991655356624,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "train",
+        "start": 8.34,
+        "end": 8.58,
+        "speaker": 0,
+        "confidence": 0.9999997615814777,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "leaves",
+        "start": 8.66,
+        "end": 8.9,
+        "speaker": 0,
+        "confidence": 0.9999967813595916,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "at",
+        "start": 8.94,
+        "end": 9.08,
+        "speaker": 0,
+        "confidence": 1,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "nine",
+        "start": 9.16,
+        "end": 9.36,
+        "speaker": 0,
+        "confidence": 0.9999927282861518,
+        "speaker_label": "speaker_0"
+      },
+      {
+        "word": "forty",
+        "start": 9.46,
+        "end": 9.82,
+        "speaker": 0,
+        "confidence": 0.9998233630346849,
+        "speaker_label": "speaker_0"
+      }
+    ]
+  },
+  "generation": {
+    "model": "elevenlabs/scribe-v2-20260929",
+    "provider_name": "ElevenLabs",
+    "api_type": "stt",
+    "total_cost": 0.000621037
+  }
+}

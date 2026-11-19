@@ -1,0 +1,155 @@
+{
+  "observed_on": "2026-11-19",
+  "provenance": "live-synthetic-speech",
+  "requested_model": "x-ai/grok-stt-2.0",
+  "request_fields": {
+    "response_format": "verbose_json",
+    "timestamp_granularities": [
+      "word",
+      "segment"
+    ]
+  },
+  "audio_sha256": "d30413b19dddabad1a9d3292f5cd3e3e490152ee51de64c0d8d33971f3c8bbb0",
+  "audio_seconds": 10.1624375,
+  "http_status": 200,
+  "response": {
+    "text": "The blue folder contains seven receipts. The project name is Loremesser. Call Loremesser at nine thirty. No, the train leaves at nine forty.",
+    "usage": {
+      "seconds": 10.162,
+      "cost": 0.0002822777777780036
+    },
+    "language": "en",
+    "duration": 10.162,
+    "segments": [
+      {
+        "id": 0,
+        "start": 0,
+        "end": 10.162,
+        "text": "The blue folder contains seven receipts. The project name is Loremesser. Call Loremesser at nine thirty. No, the train leaves at nine forty."
+      }
+    ],
+    "words": [
+      {
+        "word": "The",
+        "start": 0.521,
+        "end": 0.601
+      },
+      {
+        "word": "blue",
+        "start": 0.641,
+        "end": 0.822
+      },
+      {
+        "word": "folder",
+        "start": 0.882,
+        "end": 1.263
+      },
+      {
+        "word": "contains",
+        "start": 1.303,
+        "end": 1.784
+      },
+      {
+        "word": "seven",
+        "start": 1.904,
+        "end": 2.205
+      },
+      {
+        "word": "receipts.",
+        "start": 2.265,
+        "end": 2.726
+      },
+      {
+        "word": "The",
+        "start": 3.147,
+        "end": 3.227
+      },
+      {
+        "word": "project",
+        "start": 3.267,
+        "end": 3.748
+      },
+      {
+        "word": "name",
+        "start": 3.808,
+        "end": 4.029
+      },
+      {
+        "word": "is",
+        "start": 4.049,
+        "end": 4.129
+      },
+      {
+        "word": "Loremesser.",
+        "start": 4.209,
+        "end": 4.771
+      },
+      {
+        "word": "Call",
+        "start": 5.632,
+        "end": 5.893
+      },
+      {
+        "word": "Loremesser",
+        "start": 5.933,
+        "end": 6.414
+      },
+      {
+        "word": "at",
+        "start": 6.434,
+        "end": 6.534
+      },
+      {
+        "word": "nine",
+        "start": 6.595,
+        "end": 6.855
+      },
+      {
+        "word": "thirty.",
+        "start": 6.895,
+        "end": 7.236
+      },
+      {
+        "word": "No,",
+        "start": 7.677,
+        "end": 7.777
+      },
+      {
+        "word": "the",
+        "start": 8.158,
+        "end": 8.258
+      },
+      {
+        "word": "train",
+        "start": 8.318,
+        "end": 8.599
+      },
+      {
+        "word": "leaves",
+        "start": 8.659,
+        "end": 8.92
+      },
+      {
+        "word": "at",
+        "start": 8.96,
+        "end": 9.08
+      },
+      {
+        "word": "nine",
+        "start": 9.22,
+        "end": 9.381
+      },
+      {
+        "word": "forty.",
+        "start": 9.421,
+        "end": 9.802
+      }
+    ]
+  },
+  "generation": {
+    "model": "x-ai/grok-stt-2.0-20260918",
+    "provider_name": "xAI",
+    "api_type": "stt",
+    "total_cost": 0.000282277
+  }
+}

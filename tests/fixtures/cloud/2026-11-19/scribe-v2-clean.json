@@ -1,0 +1,175 @@
+{
+  "observed_on": "2026-11-19",
+  "provenance": "live-synthetic-speech",
+  "requested_model": "elevenlabs/scribe-v2",
+  "request_fields": {
+    "response_format": "verbose_json",
+    "timestamp_granularities": [
+      "word",
+      "segment"
+    ],
+    "provider": {
+      "options": {
+        "elevenlabs": {
+          "no_verbatim": true,
+          "tag_audio_events": false
+        }
+      }
+    }
+  },
+  "audio_sha256": "d30413b19dddabad1a9d3292f5cd3e3e490152ee51de64c0d8d33971f3c8bbb0",
+  "audio_seconds": 10.1624375,
+  "http_status": 200,
+  "response": {
+    "text": "The blue folder contains seven receipts. The project name is Lorevesa. Call Lorevesa at 9:30. No, the train leaves at 9:40.",
+    "usage": {
+      "seconds": 10.1624375,
+      "cost": 0.0006210378472221093
+    },
+    "task": "transcribe",
+    "language": "eng",
+    "duration": 10.1624375,
+    "segments": [
+      {
+        "id": 0,
+        "start": 0,
+        "end": 10.1624375,
+        "text": "The blue folder contains seven receipts. The project name is Lorevesa. Call Lorevesa at 9:30. No, the train leaves at 9:40."
+      }
+    ],
+    "words": [
+      {
+        "word": "The",
+        "start": 0.54,
+        "end": 0.62,
+        "confidence": 0.9827143608682878
+      },
+      {
+        "word": "blue",
+        "start": 0.66,
+        "end": 0.82,
+        "confidence": 0.9999891520726072
+      },
+      {
+        "word": "folder",
+        "start": 0.92,
+        "end": 1.24,
+        "confidence": 0.9999979734461775
+      },
+      {
+        "word": "contains",
+        "start": 1.32,
+        "end": 1.8,
+        "confidence": 0.9999988079084972
+      },
+      {
+        "word": "seven",
+        "start": 1.94,
+        "end": 2.22,
+        "confidence": 0.9999992847447459
+      },
+      {
+        "word": "receipts.",
+        "start": 2.28,
+        "end": 2.76,
+        "confidence": 0.9999850725807108
+      },
+      {
+        "word": "The",
+        "start": 3.16,
+        "end": 3.26,
+        "confidence": 0.9999957084838798
+      },
+      {
+        "word": "project",
+        "start": 3.28,
+        "end": 3.74,
+        "confidence": 0.9999990463265931
+      },
+      {
+        "word": "name",
+        "start": 3.84,
+        "end": 4.019,
+        "confidence": 0.9999955892755635
+      },
+      {
+        "word": "is",
+        "start": 4.059,
+        "end": 4.16,
+        "confidence": 1
+      },
+      {
+        "word": "Lorevesa.",
+        "start": 4.22,
+        "end": 4.72,
+        "confidence": 0.5298741703481763
+      },
+      {
+        "word": "Call",
+        "start": 5.64,
+        "end": 5.86,
+        "confidence": 0.999931697745375
+      },
+      {
+        "word": "Lorevesa",
+        "start": 5.94,
+        "end": 6.38,
+        "confidence": 0.999815158596427
+      },
+      {
+        "word": "at",
+        "start": 6.42,
+        "end": 6.54,
+        "confidence": 1
+      },
+      {
+        "word": "9:30.",
+        "start": 6.8,
+        "end": 7.28,
+        "confidence": 0.9999874119482389
+      },
+      {
+        "word": "No,",
+        "start": 7.7,
+        "end": 7.92,
+        "confidence": 0.9999994834266993
+      },
+      {
+        "word": "the",
+        "start": 8.18,
+        "end": 8.3,
+        "confidence": 0.9999998807907247
+      },
+      {
+        "word": "train",
+        "start": 8.34,
+        "end": 8.58,
+        "confidence": 1
+      },
+      {
+        "word": "leaves",
+        "start": 8.66,
+        "end": 8.9,
+        "confidence": 0.9999972581939645
+      },
+      {
+        "word": "at",
+        "start": 8.94,
+        "end": 9.08,
+        "confidence": 1
+      },
+      {
+        "word": "9:40.",
+        "start": 9.34,
+        "end": 9.82,
+        "confidence": 0.9255419425292302
+      }
+    ]
+  },
+  "generation": {
+    "model": "elevenlabs/scribe-v2-20260929",
+    "provider_name": "ElevenLabs",
+    "api_type": "stt",
+    "total_cost": 0.000621037
+  }
+}

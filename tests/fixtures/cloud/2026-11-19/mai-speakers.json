@@ -1,0 +1,173 @@
+{
+  "observed_on": "2026-11-19",
+  "provenance": "live-synthetic-speech",
+  "requested_model": "microsoft/mai-transcribe-2",
+  "request_fields": {
+    "response_format": "verbose_json",
+    "diarize": true,
+    "timestamp_granularities": [
+      "segment"
+    ]
+  },
+  "audio_sha256": "d30413b19dddabad1a9d3292f5cd3e3e490152ee51de64c0d8d33971f3c8bbb0",
+  "audio_seconds": 10.1624375,
+  "http_status": 200,
+  "response": {
+    "text": "Um, the blue folder contains 7 receipts. The project name is Lorbeser. Call Lorbeser at 9:30. No, the train leaves at 9:40.",
+    "usage": {
+      "seconds": 11,
+      "cost": 0.00030555555555555555
+    },
+    "language": "en",
+    "duration": 10.16,
+    "segments": [
+      {
+        "id": 0,
+        "start": 0.12,
+        "end": 9.92,
+        "text": "Um, the blue folder contains 7 receipts. The project name is Lorbeser. Call Lorbeser at 9:30. No, the train leaves at 9:40.",
+        "speaker": 0
+      }
+    ],
+    "words": [
+      {
+        "word": "Um,",
+        "start": 0.12,
+        "end": 0.4,
+        "speaker": 0
+      },
+      {
+        "word": "the",
+        "start": 0.52,
+        "end": 0.619,
+        "speaker": 0
+      },
+      {
+        "word": "blue",
+        "start": 0.68,
+        "end": 0.859,
+        "speaker": 0
+      },
+      {
+        "word": "folder",
+        "start": 0.96,
+        "end": 1.3,
+        "speaker": 0
+      },
+      {
+        "word": "contains",
+        "start": 1.4,
+        "end": 1.799,
+        "speaker": 0
+      },
+      {
+        "word": "7",
+        "start": 1.96,
+        "end": 2.04,
+        "speaker": 0
+      },
+      {
+        "word": "receipts.",
+        "start": 2.32,
+        "end": 2.8,
+        "speaker": 0
+      },
+      {
+        "word": "The",
+        "start": 3.12,
+        "end": 3.24,
+        "speaker": 0
+      },
+      {
+        "word": "project",
+        "start": 3.36,
+        "end": 3.74,
+        "speaker": 0
+      },
+      {
+        "word": "name",
+        "start": 3.84,
+        "end": 4.02,
+        "speaker": 0
+      },
+      {
+        "word": "is",
+        "start": 4.06,
+        "end": 4.139,
+        "speaker": 0
+      },
+      {
+        "word": "Lorbeser.",
+        "start": 4.24,
+        "end": 4.82,
+        "speaker": 0
+      },
+      {
+        "word": "Call",
+        "start": 5.68,
+        "end": 5.86,
+        "speaker": 0
+      },
+      {
+        "word": "Lorbeser",
+        "start": 5.96,
+        "end": 6.42,
+        "speaker": 0
+      },
+      {
+        "word": "at",
+        "start": 6.44,
+        "end": 6.539,
+        "speaker": 0
+      },
+      {
+        "word": "9:30.",
+        "start": 6.64,
+        "end": 7.359,
+        "speaker": 0
+      },
+      {
+        "word": "No,",
+        "start": 7.68,
+        "end": 8,
+        "speaker": 0
+      },
+      {
+        "word": "the",
+        "start": 8.16,
+        "end": 8.279,
+        "speaker": 0
+      },
+      {
+        "word": "train",
+        "start": 8.4,
+        "end": 8.599,
+        "speaker": 0
+      },
+      {
+        "word": "leaves",
+        "start": 8.68,
+        "end": 8.9,
+        "speaker": 0
+      },
+      {
+        "word": "at",
+        "start": 8.96,
+        "end": 9.059,
+        "speaker": 0
+      },
+      {
+        "word": "9:40.",
+        "start": 9.16,
+        "end": 9.919,
+        "speaker": 0
+      }
+    ]
+  },
+  "generation": {
+    "model": "microsoft/mai-transcribe-2-20260903",
+    "provider_name": "Azure",
+    "api_type": "stt",
+    "total_cost": 0.000305555
+  }
+}

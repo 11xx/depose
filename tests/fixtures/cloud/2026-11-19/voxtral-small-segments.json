@@ -1,0 +1,56 @@
+{
+  "observed_on": "2026-11-19",
+  "provenance": "live-synthetic-speech",
+  "requested_model": "mistralai/voxtral-small-transcribe-3-0",
+  "request_fields": {
+    "response_format": "verbose_json",
+    "timestamp_granularities": [
+      "segment"
+    ]
+  },
+  "audio_sha256": "d30413b19dddabad1a9d3292f5cd3e3e490152ee51de64c0d8d33971f3c8bbb0",
+  "audio_seconds": 10.1624375,
+  "http_status": 200,
+  "response": {
+    "text": "Um, the blue folder contains seven receipts. The project name is Lorvessa. Call Lorvessa at 9:30. No, the train leaves at 9:40.",
+    "usage": {
+      "seconds": 10,
+      "total_tokens": 453,
+      "input_tokens": 4,
+      "output_tokens": 74,
+      "cost": 0.000666667
+    },
+    "segments": [
+      {
+        "id": 0,
+        "start": 0,
+        "end": 2.8,
+        "text": "Um, the blue folder contains seven receipts."
+      },
+      {
+        "id": 1,
+        "start": 3.1,
+        "end": 4.7,
+        "text": " The project name is Lorvessa."
+      },
+      {
+        "id": 2,
+        "start": 5.6,
+        "end": 7.2,
+        "text": " Call Lorvessa at 9:30."
+      },
+      {
+        "id": 3,
+        "start": 7.7,
+        "end": 9.8,
+        "text": " No, the train leaves at 9:40."
+      }
+    ]
+  },
+  "generation": {
+    "model": "mistralai/voxtral-small-transcribe-3-0-20261020",
+    "provider_name": "Mistral",
+    "api_type": "stt",
+    "total_cost": 0.000666667
+  }
+}
