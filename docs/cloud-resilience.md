@@ -154,10 +154,14 @@ requires the catalog qualification, matching generation-lookup provider/model
 identity and valid timing. Missing or substituted identity retains chunk-timed
 text; word requests use the separate local alignment fallback.
 
-Transcription automatically balances providers. Chat provider controls such as
-`order`, `only`, `allow_fallbacks`, `data_collection` and `sort` do not select
-transcription providers. `provider.options` forwards provider-specific options
-only. The guide specifies a sixty-second upstream processing timeout, so
+Transcription automatically balances providers. Chat routing controls such as
+`order`, `only`, `allow_fallbacks` and `sort` do not select transcription
+providers. The [transcription routing contract](https://openrouter.ai/blog/tutorials/transcription-on-openrouter/#how-does-provider-routing-work-for-transcription)
+supports `provider.zdr` as a data policy. When effective request policy requires
+ZDR, each upload carries `provider.zdr: true` alongside any supplier options in
+`provider.options`. Catalog eligibility records endpoint availability and the
+retained HTTP body or recipe records the directive sent. The guide specifies a
+sixty-second upstream processing timeout, so
 long recordings need chunks; this is separate from client transport timeouts.
 
 The [limits reference](https://openrouter.ai/docs/api_reference/limits) says

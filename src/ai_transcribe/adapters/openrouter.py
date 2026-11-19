@@ -33,6 +33,8 @@ class OpenRouterAdapter:
             payload["language"] = options.languages[0]
         payload.update(structured_request(candidate, speakers=options.speakers,
                                           mai_diarization=options.policy.mai_diarization))
+        if options.policy.require_zdr:
+            payload.setdefault("provider", {})["zdr"] = True
         return HTTPRequest(BACKEND, OPENROUTER_ENDPOINT, "application/json", json_bytes(payload),
                            provider_options=payload.get("provider", {}).get("options", {}))
 

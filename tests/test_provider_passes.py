@@ -1,3 +1,4 @@
+import base64
 import json
 from fractions import Fraction
 from pathlib import Path
@@ -5,10 +6,63 @@ import pytest
 from ai_transcribe import commands
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
-from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.evidence import read_bytes, verify_bundle
 from ai_transcribe.provider import provide, submit
+from ai_transcribe.request_payload import assemble
+from support.cloud import TransportTools
 from support.media_stages import FakeTools
 from support.provider_surface import records
+
+
+@pytest.mark.landing_cases("dictation")
+@pytest.mark.parametrize("setup", ["dictation", "notes", "cli", "evidence"])
+def test_setup_applies_zdr_to_each_openrouter_pass(context, capsys, mocked_wait, setup):
+    request, policy, store = context
+    directory = Path(request["output.bundle_dir"])
+    calls = []
+
+    def transport(payload):
+        calls.append(payload.body)
+        if len(calls) == 2:
+            return HTTPResponse(429, b'{"error":{}}', headers={"retry-after": "1"})
+        return HTTPResponse(200, b'{"text":"Example"}')
+
+    code = commands.run_command([request["source.location"], "--setup", setup, "--regions", "off",
+        "--model", "openrouter:microsoft/mai-transcribe-2", "--also", "openrouter:example/steady",
+        "--bundle-dir", str(directory), "--json"], policy=policy, store=store,
+        runner=TransportTools(duration=1), http_transport=transport)
+    result = json.loads(capsys.readouterr().out)
+    assert (code, result["status"]) == (0, "succeeded"), result
+    assert len(calls) == 3 and calls[1] == calls[2]
+    decoded = [json.loads(body) for body in calls]
+    assert [body["model"] for body in decoded] == ["microsoft/mai-transcribe-2", "example/steady", "example/steady"]
+    zdr = {"zdr": True} if setup in ("dictation", "notes") else {}
+    assert decoded[0]["provider"] == {"options": {"azure": {"diarization": {"enabled": True}}}, **zdr}
+    assert decoded[1].get("provider") == (zdr or None)
+
+    expected = {body["model"]: wire for body, wire in zip(decoded, calls)}
+    evidence = [r.data for r in records(directory) if r.kind == "cloud-request"]
+    assert len(evidence) == 3
+    for entry in evidence:
+        wire = expected[entry["requested_model"]]
+        payload = json.loads(wire)
+        recipe = json.loads(read_bytes(directory / entry["request"]["path"]))
+        assert assemble(recipe, base64.b64decode(payload["input_audio"]["data"])) == wire
+        assert entry["provider_options"] == payload.get("provider", {}).get("options", {})
+        assert entry["estimated_cost_usd"] > 0
+    assert verify_bundle(directory) == ()
+
+
+def test_zdr_denies_catalog_ineligible_endpoint_before_dispatch(context, capsys):
+    request, policy, store = context
+    calls = []
+    code = commands.run_command([request["source.location"], "--setup", "dictation", "--regions", "off",
+        "--model", "openai:gpt-transcribe", "--bundle-dir", request["output.bundle_dir"], "--json"],
+        policy=policy, store=store, runner=TransportTools(duration=1), http_transport=calls.append)
+    result = json.loads(capsys.readouterr().out)
+    assert code == 4 and result["status"] == "unavailable", result
+    assert "data-policy-denied" in json.dumps(result)
+    assert not calls
 
 
 @pytest.mark.parametrize("options,flag", [({"hints.prompt": "Example"}, "--prompt"),

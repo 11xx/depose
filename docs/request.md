@@ -87,7 +87,7 @@ a list as `KEY=a,b`.
 | `routing.prefer` | local or cloud | `local` | `--prefer` | Kind of route tried first when the route is chosen automatically |
 | `routing.fallback` | true or false | true | `--fallback`, `--no-fallback` | Try the other kind of route after the preferred kind is refused |
 | `routing.cloud` | true or false | true | `--cloud`, `--no-cloud` | Allow routes that send audio off the machine |
-| `routing.zdr` | true or false | false | `--zdr`, `--no-zdr` | Allow only cloud routes the catalog marks as zero data retention |
+| `routing.zdr` | true or false | false | `--zdr`, `--no-zdr` | Require catalog ZDR eligibility and send `provider.zdr: true` on OpenRouter uploads |
 | `routing.offline` | true or false | false | `--offline`, `--no-offline` | Local source and local engines only, with no model download |
 | `routing.backend` | auto, local, openai or openrouter | `auto` | `--backend` | Restrict automatic selection to one backend; `auto` follows routing.prefer |
 | `routing.preset` | text | `balanced` | `--preset` | Catalog preset whose candidates automatic selection tries |

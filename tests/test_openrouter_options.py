@@ -46,5 +46,5 @@ def test_scribe_documented_controls_preserve_qualified_default_shape():
     candidate = presets.builtin_candidate(model)
     request = OPENROUTER.request(candidate, AudioPayload(b"example", "ogg"),
         SimpleNamespace(prompt=None, keywords=(), languages=(), speakers=None,
-                        policy=SimpleNamespace(mai_diarization=True)))
+                        policy=SimpleNamespace(mai_diarization=True, require_zdr=False)))
     assert request.provider_options == {"elevenlabs": {"tag_audio_events": False}}
