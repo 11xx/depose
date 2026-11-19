@@ -100,7 +100,7 @@ and seed are controls.
 | `cli` | What the bare command uses. | `routing.setup_order = evidence` |
 | `evidence` | A bundle for a program that reads evidence. | `routing.setup_order = evidence` |
 | `notes` | The user's own speech, kept as notes. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.zdr = true`, `regions.mode = observe` |
-| `dictation` | The user's own speech, typed where the cursor is. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off` |
+| `dictation` | The user's own speech, typed where the cursor is. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off`, `regions.requires_regions = false` |
 
 `ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
 request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;

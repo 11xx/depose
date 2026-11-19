@@ -13,7 +13,7 @@ BUILT_IN: dict[str, dict] = {
     "evidence": {"routing.setup_order": "evidence"},
     "notes": {"routing.setup_order": "protected", RETENTION: "receipt", "routing.zdr": True, "regions.mode": "observe"},
     "dictation": {"routing.setup_order": "protected", RETENTION: "receipt", "routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False,
-                  "regions.mode": "off"},
+                  "regions.mode": "off", "regions.requires_regions": False},
 }
 SUMMARIES = {
     "cli": "What the bare command uses.",

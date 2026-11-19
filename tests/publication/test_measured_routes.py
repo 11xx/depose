@@ -306,6 +306,13 @@ def test_continuation_prices_only_authorized_keyterms(context, mocked_wait, scri
     else:
         assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
 
+def test_dictation_clears_an_inherited_local_region_requirement(context, capsys):
+    """A Cohere gate must not prevent ordinary dictation from planning its protected routes."""
+    configure('[regions.cohere-transcribe]\nmode = "gate"\nrequires_regions = true\n')
+    code, result, routes = public_plan(context, capsys, "--setup", "dictation")
+    assert code == 0 and routes == [MAI, SCRIBE], result
+
+
 @pytest.mark.parametrize(("muxer", "processing"), [("mov", "staged"), ("ipod", "raw")])
 def test_aac_raw_admission_uses_the_observed_m4a_container(context, tmp_path, muxer, processing):
     """The shared MOV demuxer name cannot qualify QuickTime bytes as an M4A upload."""
