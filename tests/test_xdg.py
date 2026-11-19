@@ -35,6 +35,14 @@ def test_new_and_legacy_roots_share_the_public_defaults(isolated_process):
         os.close(fd)
         assert not list(new.iterdir())
 
+        old.unlink()
+        new.rename(old)
+        new.symlink_to(old.name)
+        assert [read() for read in lookups] == paths
+        fd = _durability.open_directory(new)
+        os.close(fd)
+        assert not list(old.iterdir())
+
 
 def test_conflicting_roots_refuse_and_an_arbitrary_link_stays_forbidden(isolated_process):
     parent = isolated_process.root / "state"

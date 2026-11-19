@@ -31,7 +31,17 @@ def _source_chunks(chunks):
 
 
 def open_directory(path: Path, *, create: bool = False) -> int:
-    path = migration_path(Path(os.path.abspath(path)))
+    path = Path(os.path.abspath(path))
+    try:
+        return _open_directory(path, create)
+    except NotADirectoryError:
+        migrated = migration_path(path)
+        if migrated == path:
+            raise
+    return _open_directory(migrated, create)
+
+
+def _open_directory(path: Path, create: bool) -> int:
     descriptor = os.open(path.anchor, _DIRECTORY_FLAGS)
     try:
         for part in path.parts[1:]:

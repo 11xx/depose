@@ -798,7 +798,7 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
                     result = replace(result, status=kept.status, problems=(*result.problems, *kept.problems))
         else:
             bundle = directory / "runs" / f"run-{uuid4().hex}" / "evidence"
-            created = submit(request, bundle_dir=bundle, store=store)
+            created = submit(request, bundle_dir=migration_path(bundle, historical=True), store=store)
             entry = {"job_id": str(created.job_id), "bundle": str(bundle.relative_to(directory)),
                      "request_sha256": signature}
             _replace(bundle.parent / "run.json", json_bytes(entry))

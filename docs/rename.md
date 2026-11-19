@@ -16,7 +16,7 @@ identifiers and Mediahold subjects retain their original identifiers.
 2. Check the four XDG homes. Within each, depose chooses a real `depose`
    directory for new state, or the real `ai-transcribe` directory if it is the
    only one present. The XDG homes can be in different stages of the move.
-   An old-name link to the real new-name directory is also accepted. Other
+   A sibling symlink connecting the two names to one directory is also accepted. Other
    pairs of entries are conflicts, including an empty destination alongside a
    populated old directory. Resolve those conflicts manually before using that
    root. A lookup never creates, combines or moves directories.
@@ -63,8 +63,10 @@ when the previous installation used a separate virtual environment.
 Quiesce both clients and the active socket and service. Restore the previous
 executables and packaged unit files. If a directory was moved, remove its
 old-name symlink after checking that it points to the expected sibling.
-Rename the new directory back to the now-vacant old name. Keep the contents,
-including jobs and receipts written during the switch. If the new name also
+Rename the new directory back to the now-vacant old name and leave the relative
+link `depose -> ai-transcribe` for any explicit absolute paths created during
+the switch. Jobs and receipts stay in the same directory. On a later cutover,
+remove that link after checking its target and repeat the move. If the new name
 holds separate state, preserve both and resolve the collision before retrying.
 Restore any replaced runtime through the previous package's installer and
 restore the old socket after reloading the user manager.

@@ -44,8 +44,7 @@ def inspect_source(source, info_json, runner, *, cookies_from_browser=None):
     path = migration_path(path, historical=True)
     if info is not None:
         info = migration_path(info, historical=True)
-    stable_path = migration_path(path.resolve(), historical=True)
-    metadata.setdefault("id", _hash_url(str(stable_path)))
+    metadata.setdefault("id", _local_source_id(path))
     metadata.setdefault("title", re.sub(r"\s+\[[^\]]+\]$", "", path.stem).strip() or path.stem)
     metadata.setdefault("extractor", "local")
     metadata.setdefault("local_media_path", str(path))
@@ -80,7 +79,11 @@ def offline_source_id(source, info_json=None):
     if path.name.endswith(".info.json"):
         _, _, metadata = inspect_source(source, info_json, None)
         return _safe_name(str(metadata["id"]), limit=45)
-    return _hash_url(str(path.resolve()))
+    return _local_source_id(path)
+
+
+def _local_source_id(path: Path) -> str:
+    return _hash_url(str(migration_path(path.resolve(), historical=True)))
 
 
 def output_directory(base_dir: Path, metadata: dict[str, Any]) -> Path:
