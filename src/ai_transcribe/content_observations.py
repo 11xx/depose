@@ -42,7 +42,7 @@ def _region_share(record, label, samples):
 
 
 def read_observations(request, source):
-    from .everyday import _records
+    from .evidence import inspect_bundle
 
     bundle = request["source.observations"]
     if not bundle:
@@ -52,8 +52,9 @@ def read_observations(request, source):
     if source is None:
         return {**content, "reason": "source-byte-identity-unavailable"}
     try:
-        manifest, records = _records(Path(bundle))
-        if str(Sha256.of(manifest.to_bytes())) != digest:
+        records = []
+        body, _ = inspect_bundle(Path(bundle), records=records)
+        if str(Sha256.of(body)) != digest:
             return {**content, "reason": "manifest-digest-mismatch"}
         acquisitions = [record for record in records if record.kind == "acquisition"]
         if len(acquisitions) != 1 or acquisitions[0].data["observation"]["content"] != source.to_dict():

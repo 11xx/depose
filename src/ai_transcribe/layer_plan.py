@@ -134,14 +134,16 @@ def _build(policy, duration, *, primary, pin_route, content):
             for name, (_, pin) in specs.items() if pin and name != "text"}
     readings = request["readings"]
     named = tuple(pin_route(route) for route in (readings if isinstance(readings, tuple) else ()))
-    if len(named) != len(set(named)) or primary in named:
+    named_routes = set(named)
+    if len(named) != len(named_routes) or primary in named_routes:
         return _refused("readings", "each named extra reading must have a distinct producer")
     # Legacy extra routes are additive and duplicates are idempotent.
     legacy = tuple(dict.fromkeys(pin_route(route) for route in request["routing.also"]))
-    fixed = set(named) | set(legacy)
+    fixed = named_routes.copy()
     if primary:
         fixed.add(primary)
-    exact = tuple(sorted(fixed | {pin for name, pin in pins.items() if name != "regions"}))
+    layer_pins = {pin for name, pin in pins.items() if name != "regions"}
+    exact = tuple(sorted(fixed | layer_pins | set(legacy)))
     minimum = 1 + (readings if type(readings) is int else len(named))
 
     def supplier(name, candidate):
@@ -160,6 +162,7 @@ def _build(policy, duration, *, primary, pin_route, content):
         return region_verification[provider]
 
     candidate_groups = {}
+    ordinary = set()
     missing_routes, route_problems = {}, {}
     speakers = request["features.speakers"]
     timings = [request["features.timestamps"]]
@@ -225,6 +228,9 @@ def _build(policy, duration, *, primary, pin_route, content):
                                   _cost(route, duration, request, regions), matching_content)
             candidate = replace(candidate, supplies=frozenset(name for name in candidate.supplies
                                 if name not in pins or supplier(name, candidate) == pins[name]))
+            if (preferred or route_id in fixed or route_id in layer_pins) and request["routing.backend"] in (
+                    "auto", route.backend):
+                ordinary.add((route_id, candidate.rank))
             variants = candidate_groups.setdefault(candidate.producer, {})
             key = (route.id, candidate.supplies)
             if key not in variants or candidate.rank < variants[key].rank:
@@ -233,7 +239,7 @@ def _build(policy, duration, *, primary, pin_route, content):
     # A producer is selected at most once, even when it has several profiles or option sets.
     groups = list(candidate_groups.values())
     viable_routes = {c.route for variants in groups for c in variants.values()}
-    for route in sorted(fixed - viable_routes):
+    for route in sorted((fixed | set(legacy)) - viable_routes):
         reasons = missing_routes.get(route, ())
         code = ErrorCode.COST_CEILING_EXCEEDED if "cost-ceiling-exceeded" in reasons else (
             ErrorCode.COST_UNVERIFIABLE if "cost-unverifiable" in reasons else ErrorCode.ROUTE_EXHAUSTED)
@@ -247,17 +253,31 @@ def _build(policy, duration, *, primary, pin_route, content):
     if required - available:
         return LayerPlan((), {}, tuple(_missing(name, "no eligible qualified supplier")
                                        for name in sorted(required - available)), None)
+    preferred = {name for name, (mode, _) in specs.items() if mode == "prefer"} - required
+    optional = wanted - required - preferred
+    if legacy and primary is None:
+        # Resolve the primary with the same layer choices as a request without --also.
+        base_groups = [{key: c for key, c in variants.items() if (c.route, c.rank) in ordinary}
+                       for variants in groups]
+        base_groups = [variants for variants in base_groups if variants]
+        if fixed <= {c.route for variants in base_groups for c in variants.values()}:
+            base, _ = select(base_groups, fixed, minimum, required, preferred, optional,
+                             policy.max_cost_usd, primary=None, named=named_routes)
+            if base:
+                primary = next(c.route for c in base if c.route not in named_routes)
+    fixed.update(legacy)
+    if primary:
+        fixed.add(primary)
     if minimum > len(groups) or any(len(fixed & {c.route for c in variants.values()}) > 1 for variants in groups):
         return _refused("readings", "insufficient distinct eligible producers")
 
-    preferred = {name for name, (mode, _) in specs.items() if mode == "prefer"} - required
-    optional = wanted - required - preferred
     chosen, affordable = select(groups, fixed, minimum, required, preferred, optional, policy.max_cost_usd,
-                                primary=primary, named=set(named))
+                                primary=primary, named=named_routes)
     if chosen is None:
         fields = sorted(required - {"text"}) or ["readings"]
         return LayerPlan((), {}, tuple(_missing(name, "no compatible set of passes") for name in fields), None)
-    first = next(c for c in chosen if c.route == primary) if primary else next(c for c in chosen if c.route not in named)
+    first = next(c for c in chosen if c.route == primary) if primary else next(
+        c for c in chosen if c.route not in named_routes)
     chosen = (first, *(c for c in chosen if c != first))
     layers = {}
     for name, (mode, pin) in sorted(specs.items()):

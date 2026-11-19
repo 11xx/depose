@@ -351,6 +351,11 @@ def view(bundle, *, manifest_sha256=None):
     source, acquisition, retained = _source_identity(summary, by_path, manifest)
     outcome = _cost_outcome(records)
     cost_data = _object(outcome.data) if outcome else {}
+    layer_members = {}
+    for member in manifest.records:
+        kind = by_path[member.path].kind
+        if kind in ("layer-plan", "layer-observations"):
+            layer_members.setdefault(kind.replace("-", "_"), []).append(member.to_dict())
     return {
         "schema": "ai-transcribe-view/1",
         "bundle": {"bundle_id": str(manifest.id), "job_id": str(manifest.job_id),
@@ -363,6 +368,7 @@ def view(bundle, *, manifest_sha256=None):
         "utterances": primary["utterances"] if primary else [],
         "coverage": primary["coverage"] if primary else None,
         "readings": readings,
+        **layer_members,
         "syntheses": syntheses,
         "cost": {**_fields(cost_data, "estimated_cost_usd actual_cost_usd confirmed_cost_usd "
                            "conservative_cost_usd reserved_unconfirmed_cost_usd"),

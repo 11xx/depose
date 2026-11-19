@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe import catalog, commands, engine
+from ai_transcribe import catalog, commands, engine, evidence_cli
 from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import IdKind, OpaqueId, Sha256, TimingOrigin
+from ai_transcribe.domain import IdKind, OpaqueId, Sha256, TimingOrigin, TranscriptWord
 from ai_transcribe.evidence import verify_bundle
 from ai_transcribe.layer_evidence import relate_speakers
 from ai_transcribe.provider import provide
@@ -61,7 +61,7 @@ class TranscriptTransport:
             "model": "elevenlabs/scribe-v2-20260929", "provider_name": "ElevenLabs"}}).encode())
 
 
-def test_plan_and_dispatch_preserve_independent_readings(layer_context):
+def test_plan_and_dispatch_preserve_independent_readings(layer_context, capsysbinary):
     """Three pinned suppliers dispatch once each; labels may join but confidence cannot cross readings."""
     request, policy, store = layer_context
     request = request.with_values({"layers": {"text": f"require@{TEXT}", "speakers": f"require@{SPEAKERS}",
@@ -95,6 +95,46 @@ def test_plan_and_dispatch_preserve_independent_readings(layer_context):
     assert speakers["targets"][readings[WORDS]]["units"][0]["state"] == "assigned-provider-claim"
     assert speakers["targets"][readings[TEXT]]["units"][0]["state"] == "untimed"
     assert verify_bundle(directory) == ()
+    digest = result.data["manifest_sha256"]
+    pin = ["--manifest-sha256", digest]
+    assert evidence_cli.main(["view", str(directory), *pin]) == 0
+    view = json.loads(capsysbinary.readouterr().out)
+    assert view["bundle"]["manifest_sha256"] == digest
+    assert view["primary_reading_id"] == readings[TEXT]
+    assert set(readings.values()) <= {row["id"] for row in view["readings"]}
+    for kind in ("layer-plan", "layer-observations"):
+        member, = view[kind.replace("-", "_")]
+        assert member["path"] == f"records/{by_kind[kind].id}.json"
+        assert evidence_cli.main(["read", str(directory), member["path"], *pin]) == 0
+        body = capsysbinary.readouterr().out
+        assert (str(Sha256.of(body)), len(body)) == (member["sha256"], member["bytes"])
+        assert json.loads(body) == by_kind[kind].to_dict()
+
+
+def test_legacy_also_adds_to_natural_primary(layer_context):
+    """The ordinary primary survives an additive route in dry run and dispatch."""
+    request, policy, store = layer_context
+    runner = FakeTools(duration=1)
+    assert engine.plan(request, policy=policy, runner=runner).route == MAI
+    request = request.with_values({"layers": {"text": "require"}})
+    # A duplicate of the natural primary alone must not generate another pass.
+    duplicate = request.with_values({"routing.also": [MAI, MAI]})
+    plan = engine.plan(duplicate, policy=policy, runner=runner)
+    assert [entry["route"] for entry in plan.plan["layer_plan"]["passes"]] == [MAI]
+    words = request.with_values({"layers": {"words": "require", "confidence": "require"}})
+    assert engine.plan(words, policy=policy, runner=runner).route == WORDS
+    plan = engine.plan(words.with_values({"routing.also": [WORDS]}), policy=policy, runner=runner)
+    assert [entry["route"] for entry in plan.plan["layer_plan"]["passes"]] == [WORDS]
+    # An extra reading that does not include the natural primary remains additive.
+    request = request.with_values({"routing.also": [TEXT, TEXT]})
+    plan = engine.plan(request, policy=policy, runner=runner)
+    transport = TranscriptTransport()
+    outcome = engine.execute(request, policy=policy, store=store, runner=runner, http_transport=transport)
+    result = engine.result("run", outcome)
+    assert (plan.route, result.route, transport.routes) == (MAI, MAI, [MAI, TEXT])
+    assert result.status == "succeeded" and result.text == "Plain reading"
+    assert result.duration_seconds == 1 and result.cost.estimated_usd == plan.cost.estimated_usd
+    assert result.plan["layer_plan"] == plan.plan["layer_plan"]
 
 
 @pytest.mark.parametrize("changes,status,field", [
@@ -157,8 +197,8 @@ def test_fields_across_stdin_flags_setup_and_historical_request(layer_context, t
 def test_speaker_join_rejects_mismatched_clock_and_abstains_on_overlap():
     from ai_transcribe.domain import SampleClock
 
-    source = SimpleNamespace(reference_sha256=Sha256.of(b"one"), clock=SampleClock(0, .01),
-                             samples=100, sample_rate=100)
+    source = SimpleNamespace(reference_sha256=Sha256.of(b"one"), clock=SampleClock(0, .01), samples=100,
+                             sample_rate=100, chunks=(SimpleNamespace(id="chunk-1", core_start=0, core_end=1),))
     bad = SimpleNamespace(**{**vars(source), "clock": SampleClock(1, .01)})
     target = SimpleNamespace(utterances=[SimpleNamespace(id=OpaqueId.mint(IdKind.RECORD), words=(),
         start=.1, end=.4, timing_origin=TimingOrigin.CLOUD_SEGMENT)])
@@ -166,6 +206,11 @@ def test_speaker_join_rejects_mismatched_clock_and_abstains_on_overlap():
               {"samples": (20, 30), "window": "chunk-1", "label": "y"}]
     assert relate_speakers(source, claims, bad, target)["reason"] == "reference-audio-or-clock-mismatch"
     assert relate_speakers(source, claims, source, target)["units"][0]["state"] == "overlap"
+    utterance = target.utterances[0]
+    target.header = SimpleNamespace(options={"source_units": {str(utterance.id): {"window": "chunk-1"}}})
+    utterance.words = (TranscriptWord("coarse", .1, .4, TimingOrigin.CHUNK_ONLY),)
+    unit, = relate_speakers(source, claims[:1], source, target)["units"]
+    assert (unit["state"], unit["samples"], unit.get("chunk_associations")) == ("untimed", None, [0])
 
 
 def test_verified_content_can_change_route_order(layer_context, tmp_path, monkeypatch):
@@ -182,7 +227,11 @@ def test_verified_content_can_change_route_order(layer_context, tmp_path, monkey
     result = provide(prior, policy=policy, store=store, runner=runner, worker=fake_worker)
     assert result.status.result_kind.value == "nonempty", result.to_dict()
     directory = Path(prior["output.bundle_dir"])
-    manifest_digest = str(Sha256.of(read_bytes(directory / "manifest.json")))
+    member = directory / "manifest.json"
+    original = read_bytes(member)
+    reformatted = json.dumps(json.loads(original), indent=2).encode() + b"\n"
+    member.write_bytes(reformatted)
+    manifest_digest = str(Sha256.of(reformatted))
     rows = [replace(row, content_preferences=(ContentPreference("synthetic comparison", "2026-10-11", language="en"),))
             if f"{row.backend}:{row.model}" == TEXT else row for row in catalog.read_view().rows]
     monkeypatch.setattr(catalog, "read_view", lambda: catalog.CatalogView(tuple(rows)))
@@ -195,6 +244,10 @@ def test_verified_content_can_change_route_order(layer_context, tmp_path, monkey
     content = plan.plan["layer_plan"]["content"]
     assert content["observations"]["language"]["value"] == "en"
     assert plan.plan["layer_plan"]["passes"][0]["content_preferences"][0]["source"] == "synthetic comparison"
+    stale = engine.plan(informed.with_values({"source.observations_sha256": str(Sha256.of(original))}),
+                        policy=policy, runner=runner)
+    assert stale.route == MAI
+    assert stale.plan["layer_plan"]["content"]["reason"] == "manifest-digest-mismatch"
     Path(request["source.location"]).write_bytes(b"different synthetic source")
     unbound = engine.plan(informed, policy=policy, runner=runner)
     assert unbound.route == MAI

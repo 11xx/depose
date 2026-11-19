@@ -69,20 +69,24 @@ change or after earlier billable attempts consume the remaining ceiling.
 Layer decisions and observations are retained in evidence bundles. Each reading has its
 own projection and supplier observations. Segments, words and confidence describe that
 reading. Speaker labels are local to the supplying pass and chunk. A speaker comparison
-uses covered sample intervals on the same prepared audio clock. Untimed text, competing
-claims and incomplete coverage leave the corresponding units unassigned. The comparison
+uses covered sample intervals on the same prepared audio clock. Untimed or chunk-only
+units can carry window associations. Competing claims, incomplete coverage and timing
+limited to a window leave the corresponding units unassigned. The comparison
 preserves provider labels as claims. It carries no recording-wide speaker identity.
 Private runs return the readings and their layer observations in the JSON result.
 
 A prior verified bundle can supply content observations via `source.observations`
-and `source.observations_sha256`. The manifest and acquired source bytes must match.
+and `source.observations_sha256`. Supply the digest of the verified logical manifest
+bytes, as reported by `evidence verify --json`. The acquired source bytes must also match.
 Fully observed language and singing or music coverage can favor a route with a dated,
 matching catalog preference. Missing or conflicting observations leave route order
 to the normal preference. The plan records any content observation and preference used.
 
 `routing.also` and the legacy `features` fields remain valid. When using the layer
-planner, legacy extra routes add distinct readings and legacy feature fields still
-control transcriber requests. Vocabulary, prompt, text policy and seed are controls.
+planner, legacy extra routes add distinct readings to the primary. Repeating the
+same route, including the primary, produces one reading for that route. Legacy
+feature fields still control transcriber requests. Vocabulary, prompt, text policy
+and seed are controls.
 
 ## Setups
 

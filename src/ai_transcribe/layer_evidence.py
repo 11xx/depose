@@ -76,12 +76,12 @@ def relate_speakers(supplier_plan, claims, target_plan, projection):
 
     units = []
     for utterance in projection.utterances:
-        targets = [(index, w.start, w.end) for index, w in enumerate(utterance.words)]
+        targets = [(index, word) for index, word in enumerate(utterance.words)]
         if not targets:
-            targets = [(None, utterance.start, utterance.end)] if utterance.timing_origin not in UNTIMED else [
-                (None, None, None)]
-        for index, start, end in targets:
-            span = _interval(target_plan.clock, start, end, 0, target_plan.samples)
+            targets = [(None, utterance)]
+        for index, unit in targets:
+            span = (_interval(target_plan.clock, unit.start, unit.end, 0, target_plan.samples)
+                    if unit.timing_origin not in UNTIMED else None)
             matches, state = [], "untimed"
             if span:
                 first = bisect_left(furthest_end, span[0] + 1)
@@ -192,6 +192,7 @@ def observe_layers(decision, layer_plan_ref, prepared, readings, observations, p
                                suppliers=[inference_ref.to_dict()])
             else:
                 outcome["reason"] = "producer-omitted-language"
+    references.extend(inference for _, _, _, inference in readings.values() if inference)
     record = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "layer-observations", PRODUCER, {}, Status(),
         tuple(dict.fromkeys(references)), {"schema": "ai-transcribe-layer-observations/1",
         "reference": {"preparation": prepared.record.to_dict(), "sha256": str(prepared.content.sha256),

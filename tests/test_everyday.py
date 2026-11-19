@@ -173,6 +173,54 @@ def test_finished_checkpoint_job_reuses_verified_evidence_before_dispatch(contex
     assert len(set(dispatched)) == 2
 
 
+def test_modern_directory_reuses_pre_layer_signature(context, tmp_path):
+    """A finished paid job survives absent planning fields in its original directory signature."""
+    from ai_transcribe import engine
+    from ai_transcribe.domain import json_bytes
+    from support.cloud import TransportTools
+
+    request, policy, store = context
+    request = resolve(setup="cli", call={"source.location": request["source.location"],
+                      "output.dir": str(tmp_path / "output"), "regions.mode": "off",
+                      "routing.model": "openrouter:microsoft/mai-transcribe-2"})
+    source = Path(request["source.location"])
+    posts = []
+
+    def transport(payload):
+        posts.append(payload)
+        return HTTPResponse(200, b'{"text":"Finished paid job","usage":{"cost":0.0001}}')
+
+    def execute(value):
+        outcome = engine.execute(value, store=store, policy=policy, runner=TransportTools(duration=2),
+                                 http_transport=transport)
+        return outcome, engine.result("run", outcome)
+
+    initial, paid = execute(request)
+    assert paid.status == "succeeded" and len(posts) == 1
+    index_path = initial.transcript.parent / everyday.CURRENT
+    index = json.loads(index_path.read_bytes())
+    old = initial.request.document()
+    del old["output"], old["custody"], old["evidence"]["reference_pcm"]
+    del old["layers"], old["readings"], old["source"]["observations"], old["source"]["observations_sha256"]
+    for key in everyday.cloud_retry.OPTIONS:
+        del old["cloud"][key]
+    old["source"]["sha256"] = str(Sha256.of(source.read_bytes()))
+    if info := initial.request["source.info_json"]:
+        old["source"]["info_sha256"] = str(Sha256.of(Path(info).read_bytes()))
+    index["request_sha256"] = str(Sha256.of(json_bytes(old)))
+    index_path.write_bytes(json_bytes(index))
+
+    reused, result = execute(request)
+    assert reused.reused and result.bundle == paid.bundle and result.text == paid.text
+    assert len(posts) == 1
+    changed, result = execute(request.with_values({"layers": {"text": "require"}}))
+    assert not changed.reused and result.bundle.job_id != paid.bundle.job_id and len(posts) == 2
+    index_path.write_bytes(json_bytes(index))
+    source.write_bytes(b"different synthetic audio")
+    changed, result = execute(request)
+    assert not changed.reused and result.bundle.job_id != paid.bundle.job_id and len(posts) == 3
+
+
 def test_local_worker_that_exits_without_output_reports_its_typed_problem(context, tmp_path, monkeypatch, capsys):
     # Rejects a render that derives suppliers from the failed pass's missing route and ends in a traceback.
     request, policy, store = context

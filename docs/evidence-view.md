@@ -97,6 +97,12 @@ references with a `path` identify records available through `read`.
 - `syntheses` holds supplied, attributed synthesis records in manifest order.
   Selecting one for use is the consumer's decision. Every source reading
   retains its own ID and provenance.
+- `layer_plan` and `layer_observations` list the corresponding retained record
+  members when present. Use each member's `path` with `evidence read` and the
+  view's `bundle.manifest_sha256` to retrieve the full decision or observations.
+  Observations link the reference preparation, contributing readings and
+  supplier evidence. Speaker comparisons identify their target reading and
+  carry sample intervals or window associations according to available timing.
 
 ## External synthesis
 

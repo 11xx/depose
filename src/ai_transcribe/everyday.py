@@ -63,7 +63,9 @@ class Outcome:
 
 
 def _signature_fields(request):
-    document = {group: fields for group, fields in request.document().items() if group not in _UNSIGNED}
+    document = request.identity_document()
+    for group in _UNSIGNED:
+        del document[group]
     del document["evidence"]["reference_pcm"]
     for name in cloud_retry.OPTIONS:
         del document["cloud"][name]
