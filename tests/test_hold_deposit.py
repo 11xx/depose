@@ -1468,3 +1468,53 @@ def test_bundle_custody_publishes_a_thin_attachment_and_replays_only_its_request
             deposit_bundle(empty, bundle_dir=tmp_path / "invalid-citation", store=jobs, custody={}, keep_source=False)
         assert type(refusal.value) is ProviderFailure
         assert refusal.value.problem.field == "source" and "exactly one acquisition" in refusal.value.problem.message
+
+
+def test_custody_registration_requires_matching_source_job_and_successful_retention(tmp_path):
+    from dataclasses import replace
+
+    from ai_transcribe.custody import valid_attachment
+    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Processing, Sha256, Status
+    from ai_transcribe.evidence import EvidenceWriter
+    from ai_transcribe.jobs import CustodyLocation
+
+    original = tmp_path / "recorded.webm"
+    original.write_bytes(b"example retained capture")
+    source = tmp_path / "source"
+    manifest, acquisition = _custody_replay_input(source, original)
+    body = read_bytes(source / "manifest.json")
+    digest = Sha256.of(body)
+    job = manifest.job_id
+
+    def attach(name, *, kind="source-custody", status=Processing.SUCCEEDED, disposition="held", cardinality=1):
+        target = tmp_path / name
+        with EvidenceWriter(target, job_id=job, producer=manifest.producer) as output:
+            reference = output.add_bytes(body, extension="json", role="source-manifest")
+            details = {"source_bundle": {"id": str(manifest.id), "manifest_sha256": str(digest),
+                                         "manifest": reference.to_dict()},
+                       "acquisition_id": str(acquisition.id), "disposition": disposition}
+            for _ in range(cardinality):
+                output.add_record(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, manifest.producer, {}, Status(status),
+                                                (reference,), details))
+            thin = output.finish()
+        return CustodyLocation(str(target), Sha256.of(thin.to_bytes()), digest, manifest.id, acquisition.id)
+
+    def qualified(identifier, location):
+        try:
+            return valid_attachment(identifier, location)
+        except (AttributeError, IndexError, KeyError, TypeError) as error:
+            pytest.fail(f"The custody registration did not return a typed attachment decision: {error}")
+
+    positive = attach("held")
+    assert qualified(job, positive)
+    assert qualified(job, attach("local", disposition="retained-locally"))
+    assert not qualified(OpaqueId.mint(IdKind.JOB), positive)
+    assert not qualified(job, replace(positive, source_bundle_id=OpaqueId.mint(IdKind.BUNDLE)))
+    assert not qualified(job, replace(positive, manifest_sha256=Sha256.of(b"wrong manifest")))
+    for name, options in (
+        ("failed", {"status": Processing.FAILED}), ("cited", {"disposition": "cited"}),
+        ("empty", {"cardinality": 0}), ("multiple", {"cardinality": 2}),
+        ("unrelated", {"kind": "unrelated"}),
+    ):
+        assert not qualified(job, attach(name, **options))
+    assert not qualified(job, replace(positive, bundle_dir=str(tmp_path / "absent")))

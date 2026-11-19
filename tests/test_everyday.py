@@ -670,3 +670,193 @@ def test_usage_report_keeps_primary_supplier_authority_and_exact_cost_fields(tmp
     no_match = report(actual=[passes[0], {**reduced, "inference": None}])
     assert no_match["backend"] == "openrouter" and no_match["model"] is None and no_match["chunks"] == []
     assert report(actual=[passes[0], {**reduced, "route": None}])["backend"] is None
+
+
+def test_run_report_requires_a_supplier_generation_and_unconfirmed_cost_before_reconciliation():
+    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from ai_transcribe.everyday import run_report
+
+    def evidence(kind, data):
+        return EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, Producer("example", "1"), {}, Status(), (), data)
+
+    def report(records):
+        try:
+            return run_report(records)
+        except (AttributeError, KeyError, TypeError) as error:
+            pytest.fail(f"Retained attempts did not produce a typed run report: {error}")
+
+    idle = report([])
+    assert idle["reconciled"] is False and idle["needs_reconciliation"] is False and idle["has_cloud_requests"] is False
+    assert "requests" not in idle
+    regular = evidence("provider-outcome", {})
+    confirmed = evidence("cloud-cost-reconciliation", {})
+    assert report([regular])["reconciled"] is False
+    assert report([confirmed, regular])["reconciled"] is True
+
+    for backend, identifier, price, cost_source, expected, subtotal in (
+        ("openrouter", None, None, None, False, None),
+        ("openrouter", "id", None, None, True, None),
+        ("openrouter", "id", 0, None, True, None),
+        ("openrouter", "id", 0, "generation-total-cost", False, 0),
+        ("openrouter", "id", 1, "recognized-source", False, 1),
+        ("openrouter", "id", .001, None, False, .001),
+        ("openai", "legacy-id", 0, "response-usage", True, 0),
+    ):
+        row = {"http_status": 200, "provider_reported_cost_usd": price, "cost_source": cost_source,
+               "response_headers": {"x-generation-id": identifier}}
+        inference = evidence("inference", {"engine": backend, "model": "example", "route_kind": "cloud",
+                                          "requests": [row]})
+        actual = report([inference, regular])
+        assert actual["needs_reconciliation"] is expected and actual["has_cloud_requests"] is True
+        assert actual["attempted_routes"] == [f"{backend}:example"]
+        assert actual["reported_cost_subtotal_usd"] == subtotal
+
+
+def test_cost_lines_keep_reuse_paid_and_unconfirmed_subtotals_distinct(tmp_path):
+    from ai_transcribe.everyday import cost_lines, run_report
+
+    report = run_report([])
+    idle = cost_lines(report, reused=False)
+    assert "Routes tried: none" in idle and "Final routes: none" in idle
+    assert idle[-1] == "Task cost: $0 (no inference ran)"
+    assert not any("subtotal" in line for line in idle)
+
+    paid = {**report, "attempted_routes": ["openrouter:example"], "final_routes": ["openrouter:example"],
+            "has_cloud_requests": True, "actual_cost_usd": .002, "estimated_cost_usd": .01,
+            "reported_cost_subtotal_usd": .002, "cost_basis": "provider-reported"}
+    assert cost_lines(paid, reused=False)[-1] == "Task cost: $0.002000 (provider-reported)"
+    assert not any("Reported cost subtotal:" in line for line in cost_lines(paid, reused=False))
+
+    unconfirmed = {**paid, "actual_cost_usd": None, "needs_reconciliation": True, "reconciled": True}
+    try:
+        reused = cost_lines(unconfirmed, reused=True)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        pytest.fail(f"A reused or unconfirmed job lost its typed cost report: {error}")
+    assert "Task cost: $0 (reused job)" in reused and "Recorded job cost: unavailable" in reused
+    assert "Reported cost subtotal: $0.002 (incomplete)" in reused
+    assert not any("Latest reconciliation bundle" in line for line in reused)
+    assert reused[-1] == "Unconfirmed cost remains; run: ai-transcribe evidence reconcile <bundle>"
+    route = tmp_path / "released result"
+    current = cost_lines(unconfirmed, reused=True, bundle=route, include_hint=False)
+    assert f"Latest reconciliation bundle: {route}" in current and current[-1] == "Task cost: $0 (reused job)"
+    assert "Task cost: $0.010000 (estimated; reported cost unavailable)" in cost_lines(unconfirmed, reused=False)
+
+
+def test_render_owns_primary_aliases_and_correction_by_verified_reading(tmp_path, monkeypatch):
+    from ai_transcribe import everyday
+    from ai_transcribe.domain import EvidenceManifest, EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure, Status, TranscriptHeader
+
+    directory = tmp_path / "exports-visible"
+    a = tmp_path / "run-abcd1234-old" / "bundle"
+    b = tmp_path / "run-7890abcd-new" / "bundle"
+    producer = Producer("example", "1")
+    manifest = EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), OpaqueId.mint(IdKind.JOB), producer, Status())
+    route = "openrouter:family/shared"
+    alternate = "openai:auxiliary"
+    inferences = {key: {"path": f"records/{OpaqueId.mint(IdKind.RECORD)}.json"} for key in (route, alternate)}
+    calls, summaries = [], []
+
+    def value(kind, data, options=None):
+        return EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, producer, options or {}, Status(), (), data)
+
+    def projection_id():
+        return str(OpaqueId.mint(IdKind.PROJECTION))
+
+    def result_summary(identifier, label):
+        return value("transcription-summary", {"projection": {"id": identifier}, "label": label,
+                                               "inference": {"engine": "openrouter", "model": "family/shared"}})
+
+    def pass_for(identifier, route):
+        return {"projection_id": identifier, "route": route, "inference": inferences[route],
+                "status": manifest.status.to_dict()}
+
+    def inventory(identifier, *passes):
+        return value("transcription-passes", {"passes": list(passes)}, {"primary_projection_id": identifier})
+
+    def convert(bundle, *, projection, format, output, comparisons=()):
+        calls.append((bundle, projection, format, output.name, tuple(comparisons)))
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(projection + "\n")
+        everyday.descriptor_path(output).write_text(format + "\n")
+
+    def reports(bundle, manifest, records, summary, passes, primary, export):
+        summaries.append((bundle, summary.data["label"], primary, passes[0]["inference"]))
+        output = export / "usage.json"
+        output.write_text(summary.data["label"] + "\n")
+        return [output]
+
+    def read_output(path):
+        assert path is not None and path.is_file(), f"Expected retained export: {path}"
+        return path.read_text()
+
+    def render(bundle, *records, promote=False):
+        try:
+            return everyday._render(bundle, directory, manifest, records, promote=promote)
+        except (AttributeError, KeyError, TypeError, ValueError, StopIteration, ProviderFailure) as error:
+            pytest.fail(f"Verified render inputs lost their output ownership: {error}")
+
+    monkeypatch.setattr(everyday, "convert", convert)
+    monkeypatch.setattr(everyday, "_reports", reports)
+
+    with pytest.raises((AttributeError, KeyError, TypeError, ProviderFailure)) as missing:
+        everyday._render(a, directory, manifest, (), promote=False)
+    assert type(missing.value) is ProviderFailure
+    assert missing.value.problem.message == "Everyday rendering requires a provider transcription summary"
+    assert render(a, result_summary(None, "empty")) is None and not calls
+
+    first, extra, staged = projection_id(), projection_id(), projection_id()
+    old = result_summary(first, "old")
+    aliases = render(a, old)
+    assert aliases == directory / "transcript.md"
+    assert read_output(aliases) == first + "\n"
+    assert read_output(directory / "segments.jsonl") == first + "\n"
+    assert read_output(directory / "transcript-shared.md") == first + "\n"
+    assert summaries and summaries[-1] == (a, "old", first, None)
+
+    base = inventory(first, pass_for(first, route), pass_for(extra, alternate))
+    assert render(a, old, base) == aliases
+    diff = directory / "transcript.diff.md"
+    assert read_output(diff) == first + "\n" and everyday.descriptor_path(diff).is_file()
+    assert any(call[1] == first and call[-1] == (extra,) for call in calls)
+    assert read_output(directory / "usage.json") == "old\n"
+
+    standin = result_summary(staged, "staged")
+    new_routes = inventory(staged, pass_for(staged, route))
+    named = render(b, standin, new_routes)
+    assert named == directory / "transcript-shared-7890abcd.md" and read_output(named) == staged + "\n"
+    assert read_output(aliases) == first + "\n"
+    assert diff.exists() and read_output(directory / "usage.json") == "old\n"
+    assert everyday._exports(directory)["primary"]["projection_id"] == first
+
+    assert render(b, standin, new_routes, promote=True) == aliases
+    assert read_output(aliases) == staged + "\n" and read_output(directory / "usage.json") == "staged\n"
+    assert not diff.exists() and not everyday.descriptor_path(diff).exists()
+    assert read_output(directory / "transcript-auxiliary.md") == extra + "\n"
+    assert everyday._exports(directory)["primary"]["projection_id"] == staged
+
+    merged, corrected = projection_id(), projection_id()
+    current = result_summary(merged, "new contribution")
+    binding = f"projections/{merged}.jsonl"
+    correction = value("contribution", {
+        "projection": {"id": merged, "path": binding}, "summary": {"path": f"records/{current.id}.json"},
+        "correction": {"projection": {"id": corrected}},
+    })
+    header = TranscriptHeader(OpaqueId.parse(merged), manifest.job_id, producer, (),
+                              OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN), {"route": route})
+
+    def retained(bundle, manifest, member):
+        assert bundle == b and member == binding
+        return header.to_bytes()
+
+    monkeypatch.setattr(everyday, "_artifact_bytes", retained)
+    assert render(b, standin, inventory(staged, pass_for(staged, route), pass_for(extra, alternate)),
+                  current, correction) == aliases
+    assert read_output(aliases) == merged + "\n"
+    assert read_output(directory / "transcript.normalized.md") == corrected + "\n"
+    assert read_output(directory / "segments.normalized.jsonl") == corrected + "\n"
+    assert read_output(directory / "usage.json") == "new contribution\n"
+    assert summaries[-1] == (b, "new contribution", merged, pass_for(staged, route)["inference"])
+    assert any(call[1] == merged and call[-1] == (extra,) for call in calls)
+    index = everyday._exports(directory)
+    assert index["primary"]["projection_id"] == merged
+    assert all((directory / path).exists() for path in index["sources"])
