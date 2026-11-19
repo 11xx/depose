@@ -701,3 +701,376 @@ def test_plan_vocal_track_uses_only_its_bound_retained_segmentation(tmp_path):
         with pytest.raises((ProviderFailure, AttributeError)) as refusal:
             read(options, value, **faults)
         assert type(refusal.value) is ProviderFailure and refusal.value.problem.field == "segmentation"
+
+
+def test_preparation_retains_exact_audio_renditions_and_removes_only_scratch(tmp_path):
+    from pathlib import Path
+    from ai_transcribe.prepare import prepare_audio
+
+    for name, codec, video, source_saved, keep_audio, keep_pcm, bitrate in (
+        ("native", "opus", False, False, True, True, 1),
+        ("already-retained", "opus", False, True, True, False, 64),
+        ("temporary", "opus", False, False, False, False, 64),
+        ("remux", "opus", True, False, True, False, 64),
+        ("transcode", "aac", False, False, True, False, 64),
+    ):
+        directory = tmp_path / name
+        directory.mkdir()
+        source = directory / "source.webm"
+        body = b"source audio"
+        source.write_bytes(body)
+        tools = FakeTools(codec=codec, duration=.025)
+        tools.transcode_offset = 2.0
+        tools.decode_offset = .25
+
+        def command(argv):
+            result = tools(argv)
+            if video and argv[0] == "ffprobe" and argv[-1] == str(source):
+                probe = json.loads(result.stdout)
+                probe["streams"].append({"index": 1, "codec_type": "video", "codec_name": "vp9"})
+                return subprocess.CompletedProcess(argv, result.returncode, json.dumps(probe).encode(), result.stderr)
+            return result
+
+        with EvidenceWriter(directory / "bundle", job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER) as writer:
+            acquired = acquire_local(source, writer, runner=command, retain_source=source_saved)
+            try:
+                prepared = prepare_audio(acquired, writer, work_directory=directory, runner=command,
+                                         retain_pcm=keep_pcm, retain_audio=keep_audio, opus_kbps=bitrate)
+            except (ProviderFailure, AttributeError, TypeError, FileNotFoundError) as error:
+                pytest.fail(f"Observed input could not prepare its valid rendition: {error}")
+
+            with prepared:
+                policy = "opus-remux" if video else "native-opus" if codec == "opus" else "opus-transcode"
+                retained = read_record(writer, prepared.retained_record)
+                reference = read_record(writer, prepared.record)
+                assert retained.options["policy"] == policy
+                assert prepared.samples == 400 and prepared.sample_rate == 16000
+                inputs = [argv for argv in tools.argv if argv[0] == "ffmpeg" and "-i" in argv]
+                assert len(inputs) == (1 if policy == "native-opus" else 2)
+                assert inputs[-1][-7:-1] == ["-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1"]
+                assert prepared.path.is_file()
+                assert (prepared.pcm is not None) is keep_pcm
+                if keep_pcm:
+                    assert prepared.path == writer.directory / prepared.pcm.path
+                    assert not list(directory.glob("prepare-*"))
+                assert prepared.clock.offset == (2.25 if policy == "opus-transcode" else .25)
+                assert (prepared.retained_audio is not None) is (keep_audio or source_saved)
+                if source_saved:
+                    assert prepared.retained_audio == acquired.source
+                    assert not any(f.role == "retained-audio" for f in writer.manifest.files)
+                if keep_audio and not source_saved:
+                    saved = writer.directory / prepared.retained_audio.path
+                    assert saved.read_bytes() == (body if policy == "native-opus" else b"derived opus audio")
+                    if policy != "native-opus":
+                        assert not Path(inputs[0][-1]).exists()
+                        assert Path(inputs[-1][inputs[-1].index("-i") + 1]) == saved
+                assert reference.data["input"] == prepared.retained_content.to_dict()
+                assert reference.data["output"] == prepared.content.to_dict()
+                writer.finish()
+                assert verify_bundle(writer.directory) == ()
+            assert not list(directory.glob("prepare-*"))
+
+    from ai_transcribe.acquire import acquire_local_stage
+    from ai_transcribe.pipeline.effects import File
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.pipeline.runner import Runner
+    from ai_transcribe.prepare import prepare_audio_stage
+
+    class ObservedSink(MemorySink):
+        def retain(self, effect):
+            if isinstance(effect, File):
+                roles.append(effect.role)
+            return super().retain(effect)
+
+    roles = []
+    execution = Runner(ObservedSink())
+    source = tmp_path / "already-retained" / "source.webm"
+    tools = FakeTools(duration=.025)
+    acquired = execution.run(acquire_local_stage(source, retain_source=True, runner=tools))
+    output = execution.run(prepare_audio_stage(acquired, work_directory=tmp_path, runner=tools,
+                                               retain_audio=True, retain_pcm=True))
+    with output:
+        assert output.path.is_file() and output.retained_audio == acquired.source
+        assert roles == ["acquired-media", "reference-pcm"]
+    assert not output.path.exists()
+
+
+def test_preparation_rejects_independent_digest_clock_stream_and_bitrate_failures(tmp_path, monkeypatch):
+    from pathlib import Path
+    from ai_transcribe.prepare import prepare_audio
+
+    for case, field, reason in (
+        ("before", "source", "differs before preparation"),
+        ("acquired", "source", "changed during preparation"),
+        ("retained", "source", "changed during preparation"),
+        ("tally", "clock", "reference WAV samples disagree"),
+        ("rate", "clock", "reference WAV samples disagree"),
+        ("remux-codec", "retained_audio", "remux audio-only Opus"),
+        ("remux-stream", "retained_audio", "remux audio-only Opus"),
+        ("transcode-codec", "retained_audio", "produce audio-only Opus"),
+        ("transcode-stream", "retained_audio", "produce audio-only Opus"),
+        ("boolean", "opus_kbps", "from 1 to 64"),
+        ("zero", "opus_kbps", "from 1 to 64"),
+        ("fraction", "opus_kbps", "from 1 to 64"),
+        ("outside-bitrate", "opus_kbps", "from 1 to 64"),
+        ("decode-io", "prepare", "writable work directory"),
+    ):
+        directory = tmp_path / case
+        directory.mkdir()
+        source = directory / "source.webm"
+        source.write_bytes(b"original")
+        codec = "aac" if case.startswith("transcode") or case in {"acquired", "retained"} else "opus"
+        tools = FakeTools(codec=codec, duration=.025)
+
+        def command(argv):
+            path = Path(argv[-1])
+            pcm = argv[0] == "ffmpeg" and path.suffix == ".wav"
+            result = tools(argv)
+            stdout, stderr = result.stdout, result.stderr
+            if pcm:
+                if case == "tally":
+                    stderr = stderr.replace(b"nb_samples:400", b"nb_samples:401")
+                elif case == "rate":
+                    stderr = stderr.replace(b"rate:16000", b"rate:8000")
+                elif case == "acquired":
+                    source.write_bytes(b"changed original")
+                elif case == "retained":
+                    Path(argv[argv.index("-i") + 1]).write_bytes(b"changed rendition")
+            if argv[0] == "ffprobe" and "-show_streams" in argv and case.startswith(("remux-", "transcode-")):
+                probe = json.loads(stdout)
+                if path == source and case.startswith("remux-") or path != source and case.endswith("-stream"):
+                    probe["streams"].append({"index": 1, "codec_type": "video", "codec_name": "vp9"})
+                if path != source and case.endswith("-codec"):
+                    probe["streams"][0]["codec_name"] = "aac"
+                stdout = json.dumps(probe).encode()
+            return subprocess.CompletedProcess(argv, result.returncode, stdout, stderr)
+
+        with EvidenceWriter(directory / "bundle", job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER) as writer:
+            acquired = acquire_local(source, writer, runner=command)
+            if case == "before":
+                source.write_bytes(b"changed early")
+            bitrate = {"boolean": True, "zero": 0, "fraction": 24.5, "outside-bitrate": 65}.get(case, 64)
+            with monkeypatch.context() as patch, pytest.raises((ProviderFailure, TypeError, AttributeError)) as refusal:
+                if case == "decode-io":
+                    def broken_wav(path):
+                        raise OSError("reading fixture WAV failed")
+                    patch.setattr("ai_transcribe.prepare._wav_samples", broken_wav)
+                prepare_audio(acquired, writer, work_directory=directory, runner=command, opus_kbps=bitrate)
+            error = refusal.value
+            assert type(error) is ProviderFailure
+            assert error.problem.code is ErrorCode.INVALID_REQUEST and error.problem.field == field
+            assert reason in error.problem.message
+            assert not list(directory.glob("prepare-*"))
+
+
+def test_decoder_default_clock_bounds_keep_exact_gap_and_jitter_contract():
+    from ai_transcribe.prepare import _decode_reports, clock_tolerance
+
+    assert clock_tolerance({"time_base": "1/1000"}, 16000) == 320
+    assert clock_tolerance({"time_base": "1/10"}, 16000) == 1600
+
+    def decode(gap):
+        lines = ["[Parsed_ashowinfo_0 @ fixture] n:0 pts:0 pts_time:0 rate:1 nb_samples:1",
+                 f"[Parsed_ashowinfo_0 @ fixture] n:1 pts:{gap + 1} pts_time:0 rate:1 nb_samples:1",
+                 f"[SWR @ fixture] adding {gap} audio samples of silence"]
+        return _decode_reports("\n".join(lines).encode())
+
+    try:
+        clock, size, _, retained = decode(10)
+    except (ProviderFailure, IndexError, AttributeError, UnboundLocalError) as error:
+        pytest.fail(f"A qualified timestamp correction did not retain source samples: {error}")
+    assert (clock.offset, clock.rate, size) == (0, 1, 12)
+    assert retained["max_gap_samples"] == 10 and retained["frame_runs"] == [[1, 1, 0], [1, 1, 10]]
+    with pytest.raises(ProviderFailure) as refusal:
+        decode(11)
+    assert refusal.value.problem.field == "clock" and "beyond the 10 s" in refusal.value.problem.message
+
+
+def test_prepared_media_replay_binds_recorded_sources_renditions_and_clock(tmp_path):
+    from pathlib import Path
+    from ai_transcribe.custody import prepared_input, reference_audio
+    from ai_transcribe.everyday import _records
+
+    source = tmp_path / "source.m4a"
+    source.write_bytes(b"original audio")
+    tools = FakeTools(codec="aac", duration=.025)
+    tools.transcode_offset = 2.0
+    tools.decode_offset = .25
+    bundle = tmp_path / "bundle"
+    with EvidenceWriter(bundle, job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER) as writer:
+        acquired = acquire_local(source, writer, runner=tools)
+        with prepare_audio(acquired, writer, work_directory=tmp_path, runner=tools) as prepared:
+            pcm = prepared.path.read_bytes()
+        writer.finish()
+    manifest, stored = _records(bundle)
+    acquisition = next(r for r in stored if r.kind == "acquisition")
+    rendition = next(r for r in stored if r.kind == "retained-audio")
+    preparation = next(r for r in stored if r.kind == "preparation")
+    other_acquisition = replace(acquisition, id=OpaqueId.mint(IdKind.ACQUISITION),
+                                options={**acquisition.options, "local_path": str(tmp_path / "absent")})
+    other_rendition = replace(rendition, id=OpaqueId.mint(IdKind.RECORD), options={**rendition.options, "policy": "native-opus"})
+    records = (other_acquisition, other_rendition, *stored)
+    safe = {"custody": {}, "custody_evidence": []}
+
+    def work(label):
+        path = tmp_path / label
+        path.mkdir()
+        return path
+
+    def check(label, stage=prepared_input, *, runner=tools, retained=records, basis=preparation):
+        return stage(bundle, manifest, retained, basis, work(label), runner=runner, **safe)
+
+    try:
+        reproduced = check("rendition")
+    except ProviderFailure as error:
+        pytest.fail(f"Replay chose a record that does not belong to the preparation: {error}")
+    assert reproduced.read_bytes() == b"derived opus audio"
+    assert check("reference", reference_audio).read_bytes() == pcm
+    assert tools.argv[-1][-7:-1] == ["-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1"]
+
+    def reject(label, field, message, **options):
+        with pytest.raises((ProviderFailure, AttributeError, TypeError)) as failure:
+            check(label, **options)
+        error = failure.value
+        assert type(error) is ProviderFailure and error.problem.field == field
+        assert message in error.problem.message
+        return error.problem.message
+
+    for missing in ("acquisition", "retained-audio"):
+        reject(missing, "source", "no acquired source identity",
+               retained=tuple(r for r in records if r.kind != missing))
+
+    def change_source(argv):
+        result = tools(argv)
+        if Path(argv[-1]).suffix == ".opus":
+            source.write_bytes(b"changed during rendition")
+        return result
+
+    reject("interrupted-rendition", "source", "changed during preparation", runner=change_source)
+    source.write_bytes(b"original audio")
+
+    def bad_rendition(argv):
+        result = tools(argv)
+        if Path(argv[-1]).suffix == ".opus":
+            Path(argv[-1]).write_bytes(b"different rendition")
+        return result
+
+    message = reject("wrong-output", "source", "Prepared media differs", runner=bad_rendition)
+    assert json.loads(message.split(": ", 1)[1]) == {"identity": preparation.data["input"],
+                                                    "encoder": rendition.producer.to_dict()}
+
+    def change_pcm_input(argv):
+        result = tools(argv)
+        if Path(argv[-1]).suffix == ".wav":
+            Path(argv[argv.index("-i") + 1]).write_bytes(b"changed while decoding")
+        return result
+
+    reject("interrupted-reference", "source", "changed during decoding", stage=reference_audio, runner=change_pcm_input)
+    for label, field, wrong in (
+        ("clock-rate", "clock", {**preparation.data["clock"], "offset": 0}),
+        ("clock-count", "samples", preparation.data["samples"] + 1),
+    ):
+        reject(label, "clock", "does not reproduce the recorded source clock", stage=reference_audio,
+               basis=replace(preparation, data={**preparation.data, field: wrong}))
+
+
+def test_reference_replay_distinguishes_cached_pcm_role_digest_and_sample_count(tmp_path):
+    from io import BytesIO
+    from ai_transcribe.custody import reference_audio
+    from ai_transcribe.domain import Status
+
+    def wav(body):
+        stream = BytesIO()
+        with wave.open(stream, "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(16000)
+            output.writeframes(body)
+        return stream.getvalue()
+
+    good, changed, shorter = wav(b"\x01\x00" * 8), wav(b"\x02\x00" * 8), wav(b"\x01\x00" * 4)
+    expected = {"sha256": str(Sha256.of(good)), "bytes": len(good)}
+    directory = tmp_path / "media"
+    with EvidenceWriter(directory, job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER) as writer:
+        other = writer.add_bytes(changed, extension="wav", role="reference-pcm")
+        short = writer.add_bytes(shorter, extension="wav", role="reference-pcm")
+        unqualified = writer.add_bytes(good, extension="bin", role="untyped-media")
+        retained = writer.add_bytes(good, extension="wav", role="reference-pcm")
+        manifest = writer.finish()
+    preparation = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "preparation", PRODUCER, {}, Status(), (),
+                                 {"output": expected, "input": expected, "samples": 8, "pcm": None})
+
+    def reuse(label, *, explicit=None, inventory=manifest, edits=None):
+        work = tmp_path / label
+        work.mkdir()
+        basis = replace(preparation, data={**preparation.data, "pcm": explicit, **(edits or {})})
+        try:
+            return reference_audio(directory, inventory, (), basis, work, custody={}, custody_evidence=[])
+        except KeyError as error:
+            pytest.fail(f"The retained reference was bypassed: {error}")
+
+    assert reuse("matching-cache").read_bytes() == good
+    without_pcm = replace(manifest, files=tuple(a for a in manifest.files if a.role != "reference-pcm"))
+    assert reuse("explicit-reference", explicit=unqualified.to_dict(), inventory=without_pcm).read_bytes() == good
+
+    for label, options in (
+        ("wrong-digest", {"explicit": other.to_dict()}),
+        ("wrong-size", {"explicit": short.to_dict()}),
+        ("wrong-count", {"explicit": retained.to_dict(), "edits": {"samples": 7}}),
+    ):
+        with pytest.raises(ProviderFailure) as refusal:
+            reuse(label, **options)
+        assert refusal.value.problem.field == "reference_pcm"
+        assert "exact recorded digest and sample count" in refusal.value.problem.message
+    for label, inventory, output in (
+        ("unqualified-role", without_pcm, expected),
+        ("unqualified-size", manifest, {**expected, "bytes": len(good) + 1}),
+    ):
+        with pytest.raises(ProviderFailure) as refusal:
+            reuse(label, inventory=inventory, edits={"output": output, "input": {"sha256": "0" * 64, "bytes": 1}})
+        assert refusal.value.problem.field == "source"
+        assert "no acquired source identity" in refusal.value.problem.message
+
+
+def test_prepared_replay_qualifies_both_digest_and_size_of_retained_input(tmp_path):
+    from ai_transcribe.custody import prepared_input
+    from ai_transcribe.domain import Status
+
+    body = b"exact retained rendition"
+    digest = Sha256.of(body)
+    earlier = later = None
+    for number in range(256):
+        other = bytes([number]) * len(body)
+        if str(Sha256.of(other)) < str(digest):
+            earlier = other
+        elif str(Sha256.of(other)) > str(digest):
+            later = other
+        if earlier and later:
+            break
+    assert earlier and later
+    directory = tmp_path / "media"
+    with EvidenceWriter(directory, job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER) as writer:
+        writer.add_bytes(earlier, extension="bin", role="other")
+        writer.add_bytes(later, extension="bin", role="other")
+        writer.add_bytes(body, extension="opus", role="retained-audio")
+        manifest = writer.finish()
+    identity = {"sha256": str(digest), "bytes": len(body)}
+    preparation = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "preparation", PRODUCER, {}, Status(), (),
+                                 {"input": identity})
+
+    def lookup(label, basis):
+        work = tmp_path / label
+        work.mkdir()
+        return prepared_input(directory, manifest, (), basis, work, custody={}, custody_evidence=[])
+
+    try:
+        reproduced = lookup("qualified", preparation)
+    except ProviderFailure as error:
+        pytest.fail(f"The exact retained rendition was rejected: {error}")
+    assert reproduced.suffix == ".opus" and reproduced.read_bytes() == body
+    for length in (len(body) - 1, len(body) + 1):
+        altered = replace(preparation, data={"input": {**identity, "bytes": length}})
+        with pytest.raises(ProviderFailure) as refusal:
+            lookup(str(length), altered)
+        assert refusal.value.problem.field == "source"
+        assert "no acquired source identity" in refusal.value.problem.message
