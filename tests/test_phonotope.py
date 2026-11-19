@@ -32,7 +32,7 @@ def test_detector_bundle_accepts_the_supported_summary_and_evidence_shapes(tmp_p
     from ai_transcribe.phonotope import _bundle, _invoke
     from support.phonotope_fixture import canonical, summary
 
-    reference = SimpleNamespace(samples=480_000, sample_rate=16_000, clock=SampleClock(0, 1 / 16_000),
+    reference = SimpleNamespace(samples=80_001, sample_rate=16_000, clock=SampleClock(0, 1 / 16_000),
                                 content=SimpleNamespace(sha256="ab" * 32))
     descriptor = {"samples": reference.samples, "sample_rate": reference.sample_rate, "format": "s16le-mono",
                   "pcm_sha256": reference.content.sha256, "clock": reference.clock.to_dict()}
@@ -53,6 +53,152 @@ def test_detector_bundle_accepts_the_supported_summary_and_evidence_shapes(tmp_p
         assert document == json.loads(read_bytes(directory / "evidence.json"))
         assert body == read_bytes(directory / "manifest.json")
         assert inventory == json.loads(body)["files"]
+
+
+def test_native_track_reader_checks_framing_scores_and_digest(tmp_path):
+    from contextlib import closing
+    import hashlib
+    from struct import error as StructError
+    from struct import pack
+    from ai_transcribe.phonotope import _native_rows
+
+    path = tmp_path / "track.bin"
+
+    def track(body, *, columns=1, frames=1, kind="sigmoid-uncalibrated", **overrides):
+        path.write_bytes(body)
+        record = {"columns": [{"kind": kind}] * columns, "frames": frames,
+                  "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+        return _native_rows(path, {**record, **overrides})
+
+    def header(columns):
+        return b"PHTRK001" + pack("<I", columns)
+
+    one = header(1) + pack("<QIf", 0, 1, 0)
+    assert list(track(one)) == [(0, (0,))]
+    assert list(track(header(256), columns=256, frames=0)) == []
+    largest_block = header(1) + pack("<QI", 0, 1_048_576) + bytes(4_194_304)
+    with closing(track(largest_block, frames=1_048_576)) as rows:
+        assert next(rows) == (0, (0,))
+
+    for body, columns in ((b"BADTRACK" + one[8:], 1), (header(0), 0), (header(257), 257)):
+        with pytest.raises(ValueError, match="invalid phonotope track header"):
+            list(track(body, columns=columns, frames=0))
+    with pytest.raises((ValueError, StructError)) as block:
+        list(track(header(1) + b"\x00"))
+    assert type(block.value) is ValueError and str(block.value) == "truncated phonotope block"
+    for first, count in ((1, 1), (0, 0), (0, 1_048_577)):
+        with pytest.raises(ValueError, match="invalid phonotope block"):
+            list(track(header(1) + pack("<QI", first, count)))
+    with pytest.raises((ValueError, StructError)) as scores:
+        list(track(one[:-1]))
+    assert type(scores.value) is ValueError and str(scores.value) == "truncated phonotope scores"
+    for score in (-0.5, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="invalid phonotope score"):
+            list(track(header(1) + pack("<QIf", 0, 1, score)))
+    with pytest.raises(ValueError, match="invalid phonotope binary indicator"):
+        list(track(header(1) + pack("<QIf", 0, 1, 0.5), kind="binary"))
+    with pytest.raises(ValueError, match="phonotope frame count differs"):
+        list(track(one, frames=2))
+    for changed in ({"bytes": len(one) + 1}, {"sha256": "0" * 64}):
+        with pytest.raises(ValueError, match="phonotope native track digest differs"):
+            list(track(one, **changed))
+
+def test_native_bundle_reader_refuses_mismatched_bindings(tmp_path):
+    from copy import deepcopy
+    from ai_transcribe.domain import SampleClock
+    from ai_transcribe.phonotope import _bundle
+    from support.phonotope_fixture import canonical, digest, summary
+
+    samples = 800
+    offset = float(2 ** 53)
+    reference = SimpleNamespace(samples=samples, sample_rate=16_000, clock=SampleClock(offset, 1 / 16_000),
+                                content=SimpleNamespace(sha256="ab" * 32))
+    descriptor = {"samples": samples, "sample_rate": 16_000, "format": "s16le-mono",
+                  "pcm_sha256": reference.content.sha256, "clock": reference.clock.to_dict()}
+    directory = tmp_path / "detector"
+    bundle(directory, descriptor, "music")
+    reported = summary(directory)
+    manifest_path = directory / "manifest.json"
+    evidence_path = directory / "evidence.json"
+    partition_path = directory / "partition.json"
+    original_manifest = json.loads(manifest_path.read_bytes())
+    original_evidence = json.loads(evidence_path.read_bytes())
+    original_partition = json.loads(partition_path.read_bytes())
+    evidence_member = next(m for m in original_manifest["files"] if m["role"] == "evidence")
+    partition_member = next(m for m in original_manifest["files"] if m["role"] == "partition")
+    track_member = next(m for m in original_manifest["files"] if m["role"] == "track")
+
+    for field, bad in (("manifest_sha256", "0" * 64), ("samples", samples + 1), ("passes", 0)):
+        with pytest.raises(ValueError, match="summary binding differs"):
+            _bundle(directory, {**reported, field: bad}, reference)
+    evidence_path.write_bytes(canonical({**original_evidence, "producer": {**original_evidence["producer"], "commit": "updated"}}))
+    with pytest.raises(ValueError, match="summary binding differs"):
+        _bundle(directory, reported, reference)
+    evidence_path.write_bytes(canonical(original_evidence))
+
+    changed_input = deepcopy(original_partition["input"])
+    changed_input["clock"]["offset"] = 2 ** 53 + 1
+    changed_cells = deepcopy(original_partition["partition"])
+    changed_cells[0]["labels"][0]["mean"] = 0.75
+    for field, bad, expected in (
+        ("evidence_sha256", "0" * 64, "summary binding differs"),
+        ("input", changed_input, "partition differs"),
+        ("fusion", {**original_partition["fusion"], "input_passes": []}, "partition differs"),
+        ("partition", changed_cells, "partition differs"),
+    ):
+        partition_path.write_bytes(canonical({**original_partition, field: bad}))
+        with pytest.raises(ValueError, match=expected):
+            _bundle(directory, reported, reference)
+    partition_path.write_bytes(canonical(original_partition))
+
+    members = original_manifest["files"]
+
+    def verify_members(changed, reason):
+        body = canonical({**original_manifest, "files": changed})
+        manifest_path.write_bytes(body)
+        with pytest.raises(ValueError, match=reason):
+            _bundle(directory, {**reported, "manifest_sha256": digest(body)}, reference)
+
+    extra = directory / "unexpected"
+    extra.touch()
+    verify_members(members, "invalid phonotope inventory")
+    extra.unlink()
+    verify_members([*members, {**track_member, "path": "z-absent"}], "invalid phonotope inventory")
+    verify_members(members[::-1], "invalid phonotope inventory")
+    verify_members([members[0], *members], "invalid phonotope inventory")
+    verify_members(sorted([*members, {**evidence_member, "path": "manifest.json"}], key=lambda m: m["path"]),
+                   "invalid phonotope inventory")
+    extra = directory / "!unexpected"
+    extra.touch()
+    verify_members([{**track_member, "path": extra.name}, *members], "invalid phonotope inventory")
+    extra.unlink()
+    for member in (evidence_member, partition_member):
+        verify_members([{**m, "role": "track"} if m is member else m for m in members],
+                       "missing phonotope documents")
+    for member, expected in ((evidence_member, "evidence inventory differs"), (track_member, "track binding differs")):
+        verify_members([{**m, "sha256": "0" * 64} if m is member else m for m in members], expected)
+    manifest_path.write_bytes(canonical(original_manifest))
+
+    for status, code, keep_track in (
+        ("succeeded", "cancelled", True), ("failed", None, True), ("unavailable", None, True),
+        ("not-requested", None, True), ("not-requested", "cancelled", False),
+    ):
+        changed = deepcopy(original_evidence)
+        changed["passes"][1]["outcome"] = {"status": status, "error_code": code}
+        if not keep_track:
+            changed["passes"][1]["track"] = None
+        evidence_bytes = canonical(changed)
+        evidence_sha = digest(evidence_bytes)
+        evidence_path.write_bytes(evidence_bytes)
+        partition_path.write_bytes(canonical({**original_partition, "evidence_sha256": evidence_sha}))
+        manifest_bytes = canonical({**original_manifest, "files": [
+            {**m, "sha256": evidence_sha, "bytes": len(evidence_bytes)} if m is evidence_member else m
+            for m in members
+        ]})
+        manifest_path.write_bytes(manifest_bytes)
+        with pytest.raises(ValueError, match="pass outcome and track disagree"):
+            _bundle(directory, {**reported, "evidence_sha256": evidence_sha,
+                                "manifest_sha256": digest(manifest_bytes)}, reference)
 
 
 def test_native_frame_view_rejects_changed_track_bytes(audio, tmp_path):
