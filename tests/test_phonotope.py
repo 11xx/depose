@@ -726,3 +726,134 @@ def test_earlier_prerelease_shapes_are_incompatible(audio, tmp_path, field):
     assert len(problems) == 1
     assert "phonotope-regions/1 contract mismatch" in problems[0].message
     assert "digest" not in problems[0].message
+
+
+def test_detector_schema_checks_wire_types_numeric_bounds_and_cpu_identity(tmp_path):
+    from ai_transcribe.domain import SampleClock
+    from ai_transcribe.phonotope import _json, EVIDENCE, retained_document
+    from support.phonotope_fixture import canonical
+
+    allowed = (
+        (b"0", "score"), (b"1", "score"), (b"1", "positive-integer"),
+        (b"0", int), (b'"' + b"ab" * 32 + b'"', "digest"),
+    )
+
+    def read(body, shape):
+        return _json(b'{"value":' + body + b"}", {"value": shape})
+
+    for body, shape in allowed:
+        assert read(body, shape)["value"] == json.loads(body)
+    invalid = (
+        (b"[]", {"field": str}, "unsupported phonotope fields"),
+        (b"{}", [str], "expected phonotope array"),
+        (b"[]", {"speech"}, "unsupported phonotope value"),
+        (b"true", "positive-integer", "expected positive phonotope integer"),
+        (b"1.5", "positive-integer", "expected positive phonotope integer"),
+        (b"0", "positive-integer", "expected positive phonotope integer"),
+        (b"123", "digest", "invalid phonotope digest"),
+        (b'"bad"', "digest", "invalid phonotope digest"),
+        (b"true", "score", "invalid phonotope number"),
+        (b"-0.5", "score", "invalid phonotope number"),
+        (b"1.5", "score", "invalid phonotope number"),
+        (b"1e400", float, "invalid phonotope number"),
+        (b"-1", int, "invalid phonotope field type"),
+        (b"123", str, "invalid phonotope field type"),
+    )
+    for body, shape, detail in invalid:
+        with pytest.raises((ValueError, TypeError, AttributeError)) as refusal:
+            read(body, shape)
+        assert type(refusal.value) is ValueError and detail in str(refusal.value)
+
+    descriptor = {"samples": 800, "sample_rate": 16_000, "format": "s16le-mono", "pcm_sha256": "ab" * 32,
+                  "clock": SampleClock(0, 1 / 16_000).to_dict()}
+    directory = tmp_path / "detector"
+    bundle(directory, descriptor, "cpu-identity")
+    body = read_bytes(directory / "evidence.json")
+    assert retained_document(body, EVIDENCE)[1] == "settled"
+    for field, changed in (("models", [""]), ("feature_sets", [[""]]), ("feature_sets", [["b", "a"]])):
+        record = json.loads(body)
+        record["passes"][1]["options"]["values"]["cpu_identity"][field] = changed
+        with pytest.raises(ValueError, match="invalid phonotope CPU identity"):
+            retained_document(canonical(record), EVIDENCE)
+    record = json.loads(body)
+    record["passes"][0]["options"]["values"]["cpu_identity"] = None
+    with pytest.raises(ValueError, match="unsupported phonotope fields"):
+        retained_document(canonical(record), EVIDENCE)
+
+    historical = json.loads(body)
+    historical["passes"][0]["options"]["values"].pop("rule")
+    detector = historical["passes"][1]["options"]["values"]
+    detector["device"] = ""
+    detector["cpu_identity"] = None
+    for item in detector["classes"]:
+        item["hysteresis"].pop("rule")
+    for item in historical["segments"]:
+        item["hysteresis"].pop("rule")
+    assert retained_document(canonical(historical), EVIDENCE) == (historical, "historical")
+
+
+def test_detector_frame_maxima_follow_clipped_half_open_sample_cells(tmp_path):
+    from ai_transcribe.phonotope import _track_maxima
+    from support.phonotope_fixture import track
+
+    names = ("example:speech", "example:singing")
+    columns = [{"native_name": name, "label": label, "kind": "sigmoid-uncalibrated"}
+               for name, label in zip(names, ("speech", "singing"), strict=True)]
+    rows = [(0.25, 0.5), (0.75, 0), (0, 1), (1, 0.25)]
+    grid = {"origin_samples": 1, "hop_samples": 2, "window_samples": 3, "tail": "partial"}
+
+    def read(*, frames=3, status="succeeded", frame_grid=grid, names=names, bounds=(0, 1, 3, 4, 5, 6)):
+        selected_columns = [{**column, "native_name": name} for column, name in zip(columns, names, strict=True)]
+        metadata = track(tmp_path, "detector.track", selected_columns, rows[:frames])
+        value = {"track": metadata, "frame_grid": frame_grid, "outcome": {"status": status}}
+        return _track_maxima({"detector.track": tmp_path / "detector.track"}, value, bounds, bounds[-1])
+
+    first, second, third = (dict(zip(names, row, strict=True)) for row in rows[:3])
+    assert read() == [{}, first, second, second, third]
+    assert read(frames=2, status="failed") == [{}, first, second, second, {}]
+    one = {"origin_samples": 0, "hop_samples": 1, "window_samples": 1, "tail": "snip"}
+    assert read(frames=1, frame_grid=one, bounds=(0, 1)) == [first]
+    for changed in ({"frame_grid": {**grid, "hop_samples": 0}},
+                    {"frame_grid": {**grid, "window_samples": 0}},
+                    {"names": (names[0], names[0])}, {"names": ("invalid", names[1])}):
+        with pytest.raises((ValueError, ZeroDivisionError)) as refusal:
+            read(**changed)
+        assert type(refusal.value) is ValueError
+        assert "invalid phonotope frame grid or columns" in str(refusal.value)
+    for changed in ({"frames": 2}, {"frames": 4}, {"frames": 4, "status": "failed"}):
+        with pytest.raises(ValueError, match="phonotope track differs from frame grid"):
+            read(**changed)
+
+
+def test_detector_disagreements_require_independent_observed_conflicts():
+    from ai_transcribe.phonotope import _conflict_span
+
+    def row(name, label, state):
+        return {"pass_id": name, "label": label, "state": state, "score": None}
+
+    passes = {"a": {}, "b": {}}
+    positive = row("a", "speech", "present")
+    absent = row("b", "speech", "absent")
+    silence = row("b", "silence", "present")
+    value = {"label": "speech", "kind": "presence", "span": {"start": 0, "end": 8},
+             "observations": [positive, absent]}
+    cross = {**value, "kind": "silence-vs-learned", "observations": [positive, silence]}
+    assert _conflict_span(value, passes, 8) == value["span"]
+    assert _conflict_span(cross, passes, 8) == value["span"]
+    same_label = {**value, "label": "silence",
+                  "observations": [silence, row("a", "silence", "absent")]}
+    assert _conflict_span(same_label, passes, 8) == value["span"]
+    for changed, reason in (
+        ({**value, "span": {"start": 0, "end": 0}}, "outside reference"),
+        ({**value, "span": {"start": -1, "end": 8}}, "outside reference"),
+        ({**value, "observations": [positive, positive, absent]}, "invalid or duplicate"),
+        ({**value, "observations": [positive, {**absent, "pass_id": "not-retained"}]}, "invalid or duplicate"),
+        ({**value, "observations": [positive, absent, row("b", "music", "present")]}, "labels differ"),
+        ({**cross, "label": "other", "observations": [row("a", "other", "present"), silence]}, "labels differ"),
+        ({**cross, "observations": [row("a", "silence", "present"), silence]}, "no evaluated conflict"),
+        ({**cross, "observations": [row("a", "speech", "absent"), silence]}, "no evaluated conflict"),
+        ({**cross, "observations": [positive, row("b", "speech", "present")]}, "no evaluated conflict"),
+        ({**value, "observations": [positive, row("b", "speech", "present")]}, "no evaluated conflict"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            _conflict_span(changed, passes, 8)
