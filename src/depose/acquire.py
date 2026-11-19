@@ -31,7 +31,7 @@ class MediaFacts(Wire):
     streams: tuple[dict[str, Any], ...]
     probe: Producer
     probe_argv: tuple[str, ...]
-    probe_output: Reference
+    probe_output: Reference | None
     duration_source: str = "format"
     duration_packets: dict[str, Any] | None = None
     major_brand: str | None = absent_when_none()
@@ -136,9 +136,15 @@ def _extension(path: Path) -> str:
 
 
 def acquire_local_stage(path: Path, *, provenance: SuppliedProvenance | None = None,
-                  retain_source: bool = False, runner: Runner = subprocess_runner) -> AcquiredMedia:
+                  retain_source: bool = False, runner: Runner = subprocess_runner,
+                  pcm_facts: MediaFacts | None = None) -> AcquiredMedia:
     path = Path(path).absolute()
-    facts, probe = yield from probe_media_stage(path, runner=runner)
+    if pcm_facts is None:
+        facts, probe = yield from probe_media_stage(path, runner=runner)
+    else:
+        if observe(path) != pcm_facts.content:
+            raise invalid("source", "Recording differs from the validated PCM upload")
+        facts, probe = pcm_facts, {}
     source = None
     if retain_source:
         saved = yield from publish_file(path, extension=_extension(path), role="acquired-media", expected=facts.content)

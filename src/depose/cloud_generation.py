@@ -92,8 +92,13 @@ def _cost(value):
     return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
 
+def valid_generation_id(value):
+    return isinstance(value, str) and len(value) <= 128 and re.fullmatch(r"gen-[0-9A-Za-z-]+", value)
+
+
 class GenerationLookupStage:
-    def __init__(self, transport, *, request_count=1, max_seconds=20.0, scaled=False, sleep=None, clock=None):
+    def __init__(self, transport, *, request_count=1, max_seconds=20.0, scaled=False, sleep=None, clock=None,
+                 metadata_only=False):
         self.transport = transport
         self.sleep, self.clock = sleep or time.sleep, clock or time.monotonic
         if max_seconds is not None:
@@ -104,6 +109,7 @@ class GenerationLookupStage:
         self.max_queries = min(MAX_QUERIES, max(64, request_count * ATTEMPTS)) if scaled else 64
         self.deadline = self.clock() + self.job_seconds
         self.queries, self.cache, self.cancelled = 0, {}, False
+        self.metadata_only = metadata_only
 
     def get(self, generation_id, *, await_missing=False):
         """Look up one ID; `await_missing` keeps retrying a 404 past three attempts until the allowance ends."""
@@ -113,12 +119,10 @@ class GenerationLookupStage:
             return self.cache[generation_id]
         attempts, refs, metadata = [], [], None
         state = "unavailable"
-        valid = isinstance(generation_id, str) and len(generation_id) <= 128 and re.fullmatch(
-            r"gen-[0-9A-Za-z-]+", generation_id)
         fetch = getattr(self.transport, "generation", None)
         if self.job_seconds == 0:
             state = "lookup-disabled"
-        elif not valid:
+        elif not valid_generation_id(generation_id):
             state = "invalid-generation-id"
         elif fetch is None:
             state = "lookup-transport-unavailable"
@@ -159,7 +163,7 @@ class GenerationLookupStage:
                             asked = _seconds(headers["retry-after"], time.time()) if "retry-after" in headers else None
                             entry.update(response=None, response_withheld="credential", response_bytes=len(body),
                                          response_headers={}, retry_after_seconds=asked)
-                        else:
+                        elif not self.metadata_only:
                             ref = (yield from publish_bytes(body, extension="bin",
                                             role="generation-response-body", field="generation-response"))
                             refs.append(ref)
@@ -181,6 +185,8 @@ class GenerationLookupStage:
                                     data = {"id": generation_id, "api_type": "stt", **{
                                         name: data[name] for name, kinds in WITHHELD_FIELDS.items()
                                         if type(data.get(name)) in kinds and math.isfinite(data[name])}}
+                                elif self.metadata_only:
+                                    data = _export_fields(data, {"model", "total_cost", "generation_time"})
                                 metadata, state = data, "available"
                                 break
                             state = "invalid-generation-response"
@@ -226,23 +232,29 @@ class GenerationLookupStage:
         return data, ref
 
 
-def reconcile_stage(budget, transport, *, cached=None, max_seconds=20.0, scaled=False):
+def prepare_reconciliation(budget):
+    for index, data, _ in budget.requests:
+        if (generation_route(data["route"]) and budget.reported_costs[index] == 0
+                and data.get("cost_source") != "generation-total-cost"):
+            budget.reported_costs[index] = None
+    _update_budget(budget)
+
+
+def reconcile_stage(budget, transport, *, cached=None, max_seconds=20.0, scaled=False, metadata_only=False):
     """Finalize spend only after transcription dispatches have stopped."""
     try:
-        for index, data, _ in budget.requests:
-            if (generation_route(data["route"]) and budget.reported_costs[index] == 0
-                    and data.get("cost_source") != "generation-total-cost"):
-                budget.reported_costs[index] = None
-        yield from _reconcile_requests(budget, transport, cached=cached, max_seconds=max_seconds, scaled=scaled)
+        prepare_reconciliation(budget)
+        yield from _reconcile_requests(budget, transport, cached=cached, max_seconds=max_seconds, scaled=scaled,
+                                       metadata_only=metadata_only)
     finally:
         _update_budget(budget)
 
 
-def _reconcile_requests(budget, transport, *, cached=None, max_seconds, scaled):
+def _reconcile_requests(budget, transport, *, cached=None, max_seconds, scaled, metadata_only):
     ids = {d.get("response_headers", {}).get("x-generation-id") for _, d, _ in budget.requests
            if generation_route(d["route"])}
     lookup = GenerationLookupStage(transport, request_count=len(ids - {None, ""}), max_seconds=max_seconds,
-                              scaled=scaled)
+                              scaled=scaled, metadata_only=metadata_only)
     lookup.cache.update(cached or {})
     seen = set()
     for index, original, request_ref in sorted(budget.requests, key=_dispatch_order):
@@ -343,6 +355,7 @@ def enrich_result(result, context):
         identifier = request["interval"]["id"]
         if (identifier in complete and request.get("status") == "succeeded"
                 and request.get("identity_source") == "generation-lookup"
+                and not request.get("generation_reading_independent")
                 and result.chunk_routes.get(identifier, request["route"]) == request["route"]):
             source = result.response_sources.get(request["attempt_id"])
             if source is None:

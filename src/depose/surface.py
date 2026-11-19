@@ -25,7 +25,7 @@ from .domain import (ContextCurrency, ErrorCode, EvidenceRecord, Fallback,
 from .evidence import _verified_bundle
 from . import keys, layer_plan
 from .cloud import HTTPTransport, cloud_engine, continue_rate_limited, inference_transport
-from .cloud_generation import reconcile_stage, enrich_result, cost_report
+from .cloud_generation import reconcile_stage, enrich_result, cost_report, prepare_reconciliation
 from .engines import CloudBudget, EngineContext, reporting
 from .jobs import AttemptOutcome, JobStore
 from .local.admission import admit_gpu
@@ -553,7 +553,7 @@ class RunValues:
 
 def execute_private(request, work, *, authority=None, policy=None, runner=subprocess_runner, worker=launch_worker,
                     http_transport=None, region_adapter=None, custodian_runner=None, progress=None, measurement=None,
-                    dispatch_guard=None):
+                    dispatch_guard=None, pcm_facts=None):
     keys.adopt_environment()
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"])
@@ -565,11 +565,12 @@ def execute_private(request, work, *, authority=None, policy=None, runner=subpro
         return RunValues(AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(exc.problem,)))
     with inference_transport(http_transport, HTTPTransport) as transport:
         return pipeline_runner.run(_pipeline(request, policy, sink.job_id, work, runner, worker,
-            pipeline_runner.observations, work, transport, region_adapter, custodian_runner, reporting(progress), measurement, dispatch_guard))
+            pipeline_runner.observations, work, transport, region_adapter, custodian_runner, reporting(progress),
+            measurement, dispatch_guard, pcm_facts))
 
 
 def _pipeline(request, policy, job_id, recovery, runner, worker, observations, work, http_transport,
-              region_adapter, custodian_runner, progress, measurement=None, dispatch_guard=None):
+              region_adapter, custodian_runner, progress, measurement=None, dispatch_guard=None, pcm_facts=None):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
@@ -583,7 +584,9 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         {"mode": request["evidence.requests"], "payload_storage": "bundle",
          "representation": "body" if request["evidence.requests"] == "full" else "audio-free-recipe",
          "job_store_payload_storage": "artifact-reference"}))))
-    cloud_budget = CloudBudget(dispatch_guard=dispatch_guard)
+    background = measurement.background if measurement else None
+    may_defer = background is not None and policy.timing == "any" and not policy.diarization and not policy.features
+    cloud_budget = CloudBudget(dispatch_guard=dispatch_guard, defer_generation=may_defer)
     if measurement:
         measurement.budget = cloud_budget
     lookup_transport = http_transport
@@ -617,7 +620,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 info = json_object(info_bytes, "info_json")
                 format_id = info.get("format_id")
                 provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
-            acquired = yield from acquire_local_stage(Path(request["source.location"]), provenance=provenance, retain_source=retain_local, runner=runner)
+            acquired = yield from acquire_local_stage(Path(request["source.location"]), provenance=provenance,
+                retain_source=retain_local, runner=runner, pcm_facts=pcm_facts)
         if measurement:
             measurement.duration = acquired.facts.duration
         acquisition_record = acquired.observation
@@ -971,14 +975,17 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         if any(result.status is Processing.CANCELLED for _, result, *_ in cloud_outputs):
             raise KeyboardInterrupt
         reconciliation_started = True
-        if cloud_budget.requests:
-            progress("reconcile")
-        yield from _reconcile_safely(cloud_budget, lookup_transport,
-            max_seconds=policy.cloud_retry["generation_lookup_max_seconds"],
-            scaled=policy.timing != "any" or bool(decision and
-                any(decision.layers.get(name, {}).get("decision") == "planned"
-                    for name in ("segments", "words", "confidence", "speakers"))))
-        for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in cloud_outputs:
+        deferred = _defer_generation(measurement, cloud_budget, policy)
+        if not deferred:
+            if cloud_budget.requests:
+                progress("reconcile")
+            yield from _reconcile_safely(cloud_budget, lookup_transport,
+                max_seconds=policy.cloud_retry["generation_lookup_max_seconds"],
+                scaled=policy.timing != "any" or bool(decision and
+                    any(decision.layers.get(name, {}).get("decision") == "planned"
+                        for name in ("segments", "words", "confidence", "speakers"))))
+        for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in (
+                () if deferred else cloud_outputs):
             try:
                 enriched = yield from enrich_result(result, context)
             except Exception as exc:
@@ -1127,7 +1134,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
     finally:
         if prepared:
             prepared.close()
-    if not reconciliation_started:
+    if not reconciliation_started and not _defer_generation(measurement, cloud_budget, policy):
         if cloud_budget.requests:
             progress("reconcile")
         try:
@@ -1149,7 +1156,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
          "source_custody": source_custody,
          "source_recovery_directory": str(download_work) if download_work is not None
              and download_work != work and status.processing is not Processing.SUCCEEDED else None,
-         "plan_sha256": str(plan_digest(plans, layer_decision)) if plans or layer_decision else None,
+         "plan_sha256": str(plan_digest(plans, layer_decision)) if background is None and (plans or layer_decision) else None,
          "estimated_cost_usd": float(cloud_budget.committed_usd),
          **cost_report(cloud_budget),
          "reserved_unconfirmed_cost_usd": float(cloud_budget.unconfirmed_usd),
@@ -1176,14 +1183,23 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         correction_languages = utterance_languages(observations.records.__getitem__,
             lambda record: {item["window"]: item["language"] for item in record.data.get("language_observations", ())},
             observations.records[binding].data["units"])
-    from .everyday import run_report
-
-    report = run_report(tuple(observations.records.values()))
+    report = None
+    if background is None:
+        from .everyday import run_report
+        report = run_report(tuple(observations.records.values()))
     return RunValues(AttemptOutcome(result_status, problems=tuple(problems)), projection, inference,
         tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
         tuple(plans), bool(original_formats), acquired.facts.duration if acquired else None, language,
         layer_plan=layer_decision, layer_observations=layer_observation, correction_languages=correction_languages,
         projection_sha256=observations.artifacts[projection_ref.path].sha256 if projection_ref else None, execution=report)
+
+
+def _defer_generation(measurement, budget, policy):
+    if not budget.defer_generation or budget.generation_required:
+        return False
+    prepare_reconciliation(budget)
+    measurement.lookup_seconds = policy.cloud_retry["generation_lookup_max_seconds"]
+    return True
 
 
 def _reconcile_safely(budget, transport, *, max_seconds, scaled=False):

@@ -6,12 +6,15 @@ import os
 import socket
 import threading
 import wave
+from contextlib import contextmanager
 from http.client import HTTPResponse as ClientResponse
+from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
 
-from depose import dictation, keys
+from depose import dictation, dictation_metadata, dictionary, keys
 from depose.cli import main
 from depose.cloud import HTTPResponse
 from depose.dictation_http import ENDPOINT
@@ -37,8 +40,8 @@ def wav():
     return target.getvalue()
 
 
-def call(service, *, token=TOKEN, origin=None, **form):
-    multipart = httpx._multipart.MultipartStream(form, {"file": ("audio.wav", wav(), "audio/wav")})
+def call(service, *, token=TOKEN, origin=None, address=None, audio=None, **form):
+    multipart = httpx._multipart.MultipartStream(form, {"file": ("audio.wav", wav() if audio is None else audio, "audio/wav")})
     content_type = multipart.content_type
     body = b"".join(multipart)
     headers = [f"POST {ENDPOINT} HTTP/1.1", "Host: 127.0.0.1",
@@ -47,17 +50,25 @@ def call(service, *, token=TOKEN, origin=None, **form):
         headers.append("Authorization: Bearer " + token.decode("ascii"))
     if origin is not None:
         headers.append("Origin: " + origin)
+
+    def request(sock):
+        sock.settimeout(10)
+        sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body)
+        with ClientResponse(sock) as reply:
+            reply.begin()
+            return reply.status, json.loads(reply.read())
+
+    if address is not None:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(address)
+            return request(client)
     left, right = socket.socketpair()
     with left, right:
         with dictation.Server(left.dup(), TOKEN, service) as server:
             thread = threading.Thread(target=server.finish_request, args=(left, ("local", 0)))
             thread.start()
             try:
-                right.settimeout(10)
-                right.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body)
-                with ClientResponse(right) as reply:
-                    reply.begin()
-                    return reply.status, json.loads(reply.read())
+                return request(right)
             finally:
                 thread.join(10)
                 assert not thread.is_alive()
@@ -71,6 +82,100 @@ class Fake:
     def __call__(self, request):
         self.requests.append(request)
         return next(self.responses)
+
+
+@contextmanager
+def socket_service(service, release):
+    address = "\0depose-test-" + uuid4().hex
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(address)
+        listener.listen()
+        stop = threading.Event()
+        thread = threading.Thread(target=dictation.serve, args=(listener, TOKEN, service),
+                                  kwargs={"idle_seconds": 0.05, "stopping": stop.is_set})
+        thread.start()
+        try:
+            yield address
+        finally:
+            stop.set()
+            release.set()
+            thread.join(6)
+            assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("second", ["separate", "duplicate", "failure", "saturated"])
+def test_metadata_after_socket_replies(service, monkeypatch, second):
+    dictionary.update("Acme", entry=dictionary.Entry("Acme", unambiguous=("a say me",)))
+    entered, release = threading.Event(), threading.Event()
+    first_id = "gen-first"
+    second_id = first_id if second == "duplicate" else "gen-second"
+    if second == "saturated":
+        monkeypatch.setattr(dictation_metadata, "MAX_QUEUED", 1)
+    ids = [first_id, second_id, "gen-overflow"] if second == "saturated" else [first_id, second_id]
+
+    class Upstream(Fake):
+        ids_seen = []
+
+        def generation(self, identifier, *, timeout):
+            self.ids_seen.append(identifier)
+            if identifier == first_id:
+                entered.set()
+                if not release.wait(8):
+                    raise RuntimeError("Blocked test lookup was never released")
+            if identifier == second_id and second == "failure":
+                return HTTPResponse(403, b"{}")
+            return HTTPResponse(200, json.dumps({"data": {"id": identifier, "api_type": "stt", "model": MAI,
+                                "generation_time": 42, "total_cost": 0.001 if identifier == first_id else 0.002}}).encode())
+
+    upstream = Upstream(*(HTTPResponse(200, b'{"text":"a say me","usage":{"cost":0}}',
+                          headers={"x-generation-id": identifier}) for identifier in ids))
+    server = service(upstream, daily=0.002)
+    with socket_service(server, release) as address:
+        assert call(server, address=address, model=MAI) == (200, {"text": "Acme"})
+        assert entered.wait(2)
+        for _ in ids[1:]:
+            assert call(server, address=address, model=MAI) == (200, {"text": "Acme"})
+        assert upstream.ids_seen == [first_id]
+        with usage.read_ledger() as rows:
+            pending = list(map(json.loads, rows))
+        assert len(pending) == len(ids) and all("reported_usd" not in row for row in pending)
+
+    count = len(ids)
+    assert server.recovery.list() == []
+    with usage.read_ledger() as rows:
+        receipts = list(map(json.loads, rows))
+    assert len(upstream.requests) == len(receipts) == count
+    expected = [0.001, None if second in ("failure", "duplicate") else 0.002, None][:count]
+    assert [r.get("reported_usd") for r in receipts] == expected
+    assert [r.get("provider_inference_seconds") for r in receipts] == [0.042 if cost else None for cost in expected]
+    assert [r.get("reported_model") for r in receipts] == [MAI if cost else None for cost in expected]
+    assert [r["timings"] for r in receipts] == [r["timings"] for r in pending]
+    assert all(r["cloud_posts"] == 1 and "reconcile" not in r["timings"] for r in receipts)
+    if second in ("separate", "saturated"):
+        assert call(service(Fake(), daily=0.002), model=MAI)[0] == 402
+
+
+def test_canonical_pcm_is_checked_against_spooled_bytes(service, monkeypatch):
+    from depose import engine
+
+    spool = engine.spooled_source
+
+    @contextmanager
+    def changed(request, audio):
+        with spool(request, audio) as source:
+            path = Path(source["source.location"])
+            path.write_bytes(wav()[:-1] + b"\x00")
+            yield source
+
+    upstream = Fake(success())
+    server = service(upstream)
+    assert call(server, model=MAI, audio=wav()[:-1])[0] == 400
+    monkeypatch.setattr(engine, "spooled_source", changed)
+    status, result = call(server, model=MAI)
+    assert (status, result["error"]) == (422, "invalid-request")
+    assert not upstream.requests
+    with server.recovery.open(result["recovery_id"]) as recording:
+        assert recording.read()[1:] == (wav(), False)
 
 
 def success(**extra):

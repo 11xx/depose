@@ -1,5 +1,6 @@
 """Measure one logical transcription and append its content-free usage record."""
 import fcntl
+import json
 import os
 import stat
 import time
@@ -7,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from math import isfinite
+from uuid import UUID
 
 from .. import _durability, catalog
 from ..adapters.fixture import ROUTE as FIXTURE_ROUTE
@@ -47,6 +49,32 @@ class StageTimer:
                 "total": round(now - self._started, 6)}
 
 
+def call_cost(budget):
+    if budget is None or not budget.upload_count:
+        return Cost(0.0, 0.0)
+    identifiers = [identifier for data, _ in budget.reconciled.values()
+                   if (identifier := (data.get("generation") or {}).get("generation_id"))]
+    complete = len(budget.reported_costs) == budget.upload_count
+    reported = budget.actual_cost_usd if complete and len(set(identifiers)) == len(identifiers) else None
+    return Cost(cost_upper_bound(budget.upload_estimate), reported)
+
+
+def inference_seconds(budget):
+    if not budget or not budget.upload_count or len(budget.reconciled) != budget.upload_count:
+        return None
+    timings = {}
+    for data, _ in budget.reconciled.values():
+        generation = data.get("generation") or {}
+        if generation.get("state") != "available":
+            return None
+        identifier = generation.get("generation_id")
+        amount = (generation.get("metadata") or {}).get("generation_time")
+        if not identifier or identifier in timings or type(amount) not in (int, float) or not isfinite(amount) or amount < 0:
+            return None
+        timings[identifier] = amount / 1000
+    return sum(timings.values())
+
+
 class Call:
     def __init__(self, request, surface, progress, setup):
         self.request = request
@@ -59,6 +87,8 @@ class Call:
         self.reused_public_model = None
         self.reused = False
         self.started = False
+        self.background = None
+        self.lookup_seconds = None
 
     def reading(self, route, inference):
         self.route = route
@@ -73,31 +103,11 @@ class Call:
 
     @property
     def cost(self):
-        budget = self.budget
-        if budget is None or not budget.upload_count:
-            return Cost(0.0, 0.0)
-        identifiers = [identifier for data, _ in budget.reconciled.values()
-                       if (identifier := (data.get("generation") or {}).get("generation_id"))]
-        complete = len(budget.reported_costs) == budget.upload_count
-        reported = budget.actual_cost_usd if complete and len(set(identifiers)) == len(identifiers) else None
-        return Cost(cost_upper_bound(budget.upload_estimate), reported)
+        return call_cost(self.budget)
 
     @property
     def provider_inference_seconds(self):
-        budget = self.budget
-        if not budget or not budget.upload_count or len(budget.reconciled) != budget.upload_count:
-            return None
-        timings = {}
-        for data, _ in budget.reconciled.values():
-            generation = data.get("generation") or {}
-            if generation.get("state") != "available":
-                return None
-            identifier = generation.get("generation_id")
-            amount = (generation.get("metadata") or {}).get("generation_time")
-            if not identifier or identifier in timings or type(amount) not in (int, float) or not isfinite(amount) or amount < 0:
-                return None
-            timings[identifier] = amount / 1000
-        return sum(timings.values())
+        return inference_seconds(self.budget)
 
     def record(self, status, timings=None):
         if self.request[RETENTION] == "none":
@@ -136,12 +146,16 @@ class Call:
             "other_cloud_route": any(r not in cloud_routes or r != route for r in dispatches),
             "reused": self.reused,
         }
+        row = {"time": datetime.now(UTC).isoformat(), "surface": self.surface, "outcome": status,
+               "timings": self.timer.timings() if timings is None else timings,
+               **{key: value for key, value in measurements.items() if value is not None}}
+        job = self.background.prepare(self, row, models) if self.lookup_seconds else None
         try:
-            _append({"time": datetime.now(UTC).isoformat(), "surface": self.surface, "outcome": status,
-                     "timings": self.timer.timings() if timings is None else timings,
-                     **{key: value for key, value in measurements.items() if value is not None}})
+            _append(row)
         except OSError:
             return Problem.make(ErrorCode.STORAGE_FAILURE, "Usage receipt could not be stored")
+        if job is not None:
+            self.background.submit(job)
         return None
 
     def envelope(self, envelope, *, timings=None):
@@ -222,11 +236,19 @@ def _append(data):
         os.close(directory)
 
 
+def _snapshot_lines(lines, remaining):
+    while remaining:
+        line = lines.readline(remaining)
+        if not line:
+            return
+        remaining -= len(line)
+        yield line
+
+
 @contextmanager
-def read_ledger():
-    """Hold a shared lock over the existing ledger. An absent ledger is empty."""
+def _read_rows(path, *, snapshot=False):
     try:
-        directory = _durability.open_directory(_directory())
+        directory = _durability.open_directory(path)
     except FileNotFoundError:
         yield ()
         return
@@ -239,9 +261,64 @@ def read_ledger():
         with os.fdopen(fd, "rb") as lines:
             _check_file(lines.fileno())
             fcntl.flock(lines, fcntl.LOCK_SH)
-            yield lines
+            if snapshot:
+                size = os.fstat(fd).st_size
+                fcntl.flock(lines, fcntl.LOCK_UN)
+                yield _snapshot_lines(lines, size)
+            else:
+                yield lines
     finally:
         os.close(directory)
+
+
+def complete_dictation(path, receipt, measurements):
+    directory = _durability.open_directory(path / "dictation-metadata", create=True)
+    try:
+        _durability.replace_bytes_at(directory, receipt, json_bytes(measurements))
+    finally:
+        os.close(directory)
+
+
+def _enriched_rows(lines, metadata):
+    for line in lines:
+        if b'"dictation_receipt":' not in line or not line.endswith(b"\n"):
+            yield line
+            continue
+        row = json.loads(line)
+        receipt = row.pop("dictation_receipt")
+        row.pop("dictation_generations")
+        if metadata is not None:
+            try:
+                if UUID(hex=receipt).hex == receipt:
+                    with os.fdopen(_durability.open_regular(metadata, receipt), "rb") as update:
+                        _check_file(update.fileno())
+                        fields = json.load(update)
+                    for key in ("reported_usd", "provider_inference_seconds", "reported_model"):
+                        if key in fields:
+                            row[key] = fields[key]
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        yield json_bytes(row)
+
+
+@contextmanager
+def read_ledger(*, enriched=True, path=None, snapshot=False):
+    """Read one logical row per call, applying any verified dictation measurements."""
+    path = _directory() if path is None else path
+    with _read_rows(path, snapshot=snapshot) as lines:
+        if not enriched:
+            yield lines
+            return
+        metadata = None
+        try:
+            try:
+                metadata = _durability.open_directory(path / "dictation-metadata")
+            except OSError:
+                pass
+            yield _enriched_rows(lines, metadata)
+        finally:
+            if metadata is not None:
+                os.close(metadata)
 
 
 def _check_file(fd):

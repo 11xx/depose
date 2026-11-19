@@ -18,6 +18,7 @@ from .adapters.cloud import CLOUD
 from .catalog.presets import DICTATION_ROUTES
 from .cloud import HTTPTransport, inference_transport
 from .dictation_http import Handler
+from .dictation_metadata import MetadataWorker
 from .dictation_state import DailyExposure, Recovery, _private
 from .domain import ErrorCode, Problem, ProviderFailure
 from .local.launch import WarmWorker
@@ -84,11 +85,16 @@ class Dictation:
         self.request_usd = request_usd
         self.exposure = DailyExposure(daily_usd)
         self.transport = transport
+        self.metadata = MetadataWorker(transport)
         self.recovery = recovery or Recovery()
         self.warm = None
         self.warm_setup = None
 
     def close(self):
+        self.metadata.close()
+        self.close_warm()
+
+    def close_warm(self):
         if self.warm is not None:
             self.warm.close()
         self.warm = self.warm_setup = None
@@ -96,15 +102,15 @@ class Dictation:
     def warm_worker(self, request, seconds):
         setup = (request.setup, request["routing.model"], seconds)
         if self.warm_setup != setup:
-            self.close()
+            self.close_warm()
         if not seconds or request[RETENTION] == "none" or not request["routing.model"]:
-            self.close()
+            self.close_warm()
             return None
         if self.warm is None:
             self.warm, self.warm_setup = WarmWorker(seconds), setup
         return self.warm
 
-    def execute(self, request, policy, audio, recording, *, surface, worker=None):
+    def execute(self, request, policy, audio, recording, *, surface, worker=None, pcm_facts=None):
         def guard(estimate):
             if request[RETENTION] == "none":
                 # A cloud response can report a charge despite a zero quote. A write-free request
@@ -121,10 +127,11 @@ class Dictation:
             return settle
 
         outcome = engine.execute(request, audio=io.BytesIO(audio), policy=policy, surface=surface,
-                                 http_transport=self.transport, dispatch_guard=guard, worker=worker)
+                                 http_transport=self.transport, dispatch_guard=guard, worker=worker,
+                                 background=self.metadata if surface == "serve" else None, pcm_facts=pcm_facts)
         return engine.result(surface, outcome)
 
-    def transcribe(self, form, audio, reply, *, secret):
+    def transcribe(self, form, audio, reply, *, secret, pcm_facts=None):
         try:
             if any(secret in field for field in form.values()):
                 raise ValueError("Local bearer in request fields")
@@ -141,7 +148,8 @@ class Dictation:
                 return
             try:
                 worker = self.warm_worker(request, warm_seconds)
-                result = self.execute(request, policy, audio, recording, surface="serve", worker=worker)
+                result = self.execute(request, policy, audio, recording, surface="serve", worker=worker,
+                                      pcm_facts=pcm_facts)
                 code = result.problems[0].code if result.problems else ErrorCode.ROUTE_EXHAUSTED
                 if result.status == "succeeded":
                     text = result.text or ""
@@ -167,8 +175,8 @@ class Server(HTTPServer):
         self.token = token
         self.service = service
 
-    def transcribe(self, form, audio, reply):
-        self.service.transcribe(form, audio, reply, secret=self.token.decode("ascii"))
+    def transcribe(self, form, audio, reply, pcm_facts):
+        self.service.transcribe(form, audio, reply, secret=self.token.decode("ascii"), pcm_facts=pcm_facts)
 
     def handle_error(self, request, client_address):
         # Tracebacks and upstream errors may contain media, request fields or credentials.
@@ -202,8 +210,11 @@ def activated_listener():
 def serve(listener, token, service, *, idle_seconds, stopping):
     try:
         with Server(listener, token, service) as server, inference_transport(service.transport, HTTPTransport):
-            while not stopping() and select.select([server], [], [], idle_seconds)[0]:
-                server.handle_request()
+            while not stopping():
+                if select.select([server], [], [], idle_seconds)[0]:
+                    server.handle_request()
+                elif not service.metadata.pending:
+                    break
     finally:
         service.close()
 

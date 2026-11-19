@@ -3,7 +3,8 @@
 `depose serve` accepts one systemd listening descriptor for a loopback TCP socket. The packaged
 user socket listens on `127.0.0.1:18791`. It starts the service on demand and holds the listening
 socket when the service exits. The process starts without a model, handles one request at a time,
-reuses cloud connections within its lifetime, and exits after 30 seconds without a connection.
+reuses inference connections within its lifetime, and exits after 30 seconds without a connection
+once pending metadata work finishes.
 `--idle-seconds` changes that interval. The packaged socket queues up to eight connections.
 
 ## User units and bearer
@@ -45,6 +46,9 @@ exact route, and optional `language`, `prompt`, `response_format=json`, and
 route qualification. Uploads are limited to 16 MiB and 180 seconds of audio. The request
 headers and upload must arrive within five seconds. Every request carrying an Origin
 header is forbidden. A valid local bearer is required before processing the upload.
+For a canonical PCM WAV, the service takes the media clock from the validated header
+and checks that scratch still contains those bytes. Each route applies its own upload format,
+encoding and size rules.
 
 A successful response is JSON with a `text` string. Dictation and notes use ZDR-only
 cloud routes in order, MAI-Transcribe 2 and OpenRouter Scribe v2. An explicit cloud model
@@ -57,6 +61,17 @@ interval, and exits when the service exits. Write-free requests use a fresh work
 ## Recovery and accounting
 
 The default retains a single content-free usage receipt through the usual usage ledger.
+The HTTP reply carries the corrected text as soon as its reading is ready. Independent
+OpenRouter generation lookups run on a separate connection and update that same receipt's
+cost, model and provider time when verified. If the requested reading itself depends on
+qualified provider timing or identity, the service obtains it before replying.
+The service uses one metadata worker with up to four queued receipts. Work expires after
+30 seconds. An idle service keeps accepting requests while the worker finishes. A graceful
+stop gives the worker up to four seconds to drain. If a lookup fails, expires, or loses its
+queue slot, the receipt retains its known measurements and the daily reservation. Verified
+measurements are stored atomically under `$XDG_STATE_HOME/depose/dictation-metadata`.
+The queued work contains attempt identifiers and accounting fields only.
+
 The service stages each complete accepted WAV and its replay options privately under
 `$XDG_STATE_HOME/depose/dictation-recovery` (default `~/.local/state`), removing it
 after it writes a successful HTTP response. A failure response after intake includes its

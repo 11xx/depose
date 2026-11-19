@@ -147,6 +147,10 @@ class OpenRouterAdapter:
             layers.add("speakers")
         return layers
 
+    def generation_can_change_reading(self, candidate, response, request_data):
+        return bool((response.get("segments") or response.get("words")) and matching_shape(
+            candidate, request_data.get("provider_options"), request_data.get("transcription_controls")))
+
     def read(self, route, response, *, candidate, interval, request_data, context=None):
         identity = ({"model": request_data.get("reported_model"), "provider": request_data.get("reported_provider")}
                     if request_data.get("identity_source") == "generation-lookup" else {})

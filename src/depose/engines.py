@@ -51,6 +51,8 @@ class CloudBudget:
     upload_estimate: Fraction = Fraction(0)
     dispatch_guard: Callable | None = None
     dispatch_costs: dict[int, Callable] = field(default_factory=dict)
+    defer_generation: bool = False
+    generation_required: bool = False
 
     @property
     def actual_cost_usd(self):

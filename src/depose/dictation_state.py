@@ -49,9 +49,9 @@ def _amount(value):
     return amount
 
 
-def _recorded_exposure(day):
+def _recorded_exposure(day, state):
     total = Decimal(0)
-    with usage.read_ledger() as lines:
+    with usage.read_ledger(enriched=False, path=state) as lines:
         for line in lines:
             row = json.loads(line, parse_float=Decimal)
             if not line.endswith(b"\n"):
@@ -70,9 +70,10 @@ class DailyExposure:
         self.ceiling = _amount(ceiling)
 
     def reserve(self, estimate):
+        state = usage._directory()
         day = datetime.now().date().isoformat()
         estimate = _amount(estimate)
-        self._adjust(day, estimate, admit=True)
+        self._adjust(state, day, estimate, admit=True)
         held = estimate
 
         def settle(actual, *, unsent=False):
@@ -81,14 +82,14 @@ class DailyExposure:
                 return
             amount = Decimal(0) if unsent else max(held, _amount(actual))
             if amount != held:
-                self._adjust(day, amount - held, admit=False)
+                self._adjust(state, day, amount - held, admit=False)
                 held = amount
 
         return settle
 
-    def _adjust(self, day, change, *, admit):
+    def _adjust(self, state, day, change, *, admit):
         try:
-            with _directory(usage._directory() / "dictation-exposure", create=True) as fd:
+            with _directory(state / "dictation-exposure", create=True) as fd:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 try:
                     with os.fdopen(_durability.open_regular(fd, day), "rb") as handle:
@@ -99,7 +100,7 @@ class DailyExposure:
                 updated = total + change
                 if updated < 0:
                     raise ValueError("Negative exposure")
-                if admit and updated + _recorded_exposure(day) > self.ceiling:
+                if admit and updated + _recorded_exposure(day, state) > self.ceiling:
                     raise ProviderFailure(Problem.make(ErrorCode.COST_CEILING_EXCEEDED, "Local daily ceiling reached"))
                 _durability.replace_bytes_at(fd, day, str(updated).encode("ascii"))
         except (OSError, ValueError, KeyError, TypeError, OverflowError, InvalidOperation, RecursionError) as exc:

@@ -12,8 +12,12 @@ from contextlib import suppress
 from email import policy
 from email.parser import BytesHeaderParser
 from http.server import BaseHTTPRequestHandler
+from struct import unpack_from
 
+from .acquire import MediaFacts
 from .dictation_state import MAX_AUDIO
+from .domain import Producer, Sha256
+from .stage_tools import ByteObservation
 
 ENDPOINT = "/v1/audio/transcriptions"
 MAX_FORM = MAX_AUDIO + 32768
@@ -22,6 +26,7 @@ MAX_SECONDS = 180
 INTAKE_SECONDS = 5
 _FIELDS = {"model", "language", "prompt", "response_format", "retention"}
 _BOUNDARY = re.compile(r"[A-Za-z0-9'()+_,./:=?-]{1,70}")
+PCM_PRODUCER = Producer("depose.dictation-pcm", "1")
 
 
 def parse_form(content_type, body):
@@ -71,10 +76,22 @@ def parse_form(content_type, body):
     with wave.open(io.BytesIO(audio), "rb") as sample:
         channels, width, rate, count, *_ = sample.getparams()
         if (channels not in (1, 2) or width != 2 or not 8000 <= rate <= 96000
-                or not 0 < count <= rate * MAX_SECONDS
-                or len(sample.readframes(count)) != channels * width * count):
+                or not 0 < count <= rate * MAX_SECONDS):
             raise ValueError("Expected bounded 16-bit PCM WAV")
-    return form, audio
+        tag, _, _, byte_rate, block_align, bits = unpack_from("<HHIIHH", audio, 20)
+        frame_bytes = channels * width
+        facts = None
+        if (tag == 1 and bits == 16 and block_align == frame_bytes and byte_rate == rate * frame_bytes
+                and len(audio) - 44 == count * frame_bytes):
+            stream = {"index": 0, "codec_type": "audio", "codec_name": "pcm_s16le",
+                      "sample_rate": str(rate), "channels": channels}
+            # Match the six-decimal duration of the WAV stream observation.
+            duration = ((count * 1_000_000 + rate // 2) // rate) / 1_000_000
+            facts = MediaFacts(ByteObservation(Sha256.of(audio), len(audio)), duration, "wav",
+                               stream, (stream,), PCM_PRODUCER, (), None, "pcm-header")
+        elif len(sample.readframes(count)) != frame_bytes * count:
+            raise ValueError("Expected bounded 16-bit PCM WAV")
+    return form, audio, facts
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -141,11 +158,11 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             if len(body) != length:
                 raise ValueError("Incomplete request")
-            form, audio = parse_form(types[0], body)
+            form, audio, facts = parse_form(types[0], body)
         except (OSError, ValueError, wave.Error, EOFError, RecursionError):
             self.reply(400, {"error": "Invalid dictation upload"})
             return
         finally:
             self.intake.cancel()
         del body
-        self.server.transcribe(form, audio, self.reply)
+        self.server.transcribe(form, audio, self.reply, facts)

@@ -748,7 +748,13 @@ class CloudEngine:
                     return AttemptOutcome(Status(Processing.FAILED), (response_ref,), (problem,))
                 rows.extend(reading.segment_rows(chunk))
                 if generation_route(route.id) and headers.get("x-generation-id"):
-                    response_body = body
+                    required = not context.budget.defer_generation or self.adapter.generation_can_change_reading(
+                        candidate, raw, request_data)
+                    if required:
+                        context.budget.generation_required = True
+                        response_body = body
+                    else:
+                        request_data["generation_reading_independent"] = True
                 return AttemptOutcome(Status(Processing.SUCCEEDED), (response_ref,))
 
             request_data = {"requested_model": route.model,
@@ -803,6 +809,8 @@ class CloudEngine:
                     context.budget.observe(request_data["estimated_cost_usd"], actual)
                     if settle:
                         context.budget.dispatch_costs[cost_index] = settle
+                        if context.budget.defer_generation:
+                            settle(actual)
                 raw = reading = None
                 if child:
                     request_data.update(attempt_id=str(child.id), attempt_state=child.state.value,

@@ -27,10 +27,11 @@ from .surface import admit, execute_private, pass_selections, plan_digest, provi
 
 
 def execute(request: Request, *, store: JobStore | None = None, progress=None, setup=None, audio=None,
-            surface="run", **seams) -> Outcome:
+            surface="run", background=None, **seams) -> Outcome:
     """Transcribe one request, optionally retaining evidence and rendering exports."""
     seams = {name: value for name, value in seams.items() if value is not None}
     with usage.account(request, surface, progress, setup) as call:
+        call.background = background
         if request[RETENTION] != "evidence":
             outcome = _private(request, call, audio, seams)
         else:
@@ -81,12 +82,13 @@ def _private(request, call, audio, seams):
         with scoped(request) as work, spooled_source(request, audio) as spooled:
             source = admit(spooled)
             location = source["source.location"]
-            if urlparse(location).scheme not in ("http", "https"):
+            if "pcm_facts" not in seams and urlparse(location).scheme not in ("http", "https"):
                 path, info, _ = everyday.inspect_source(location, source["source.info_json"], None)
                 source = source.with_values({"source.location": path, "source.info_json": info})
             values = execute_private(source, work, measurement=call, progress=call.timer, **seams)
             status, problems = values.attempt.status, values.attempt.problems
-            reading = _private_result(request if request["source.location"] == "-" else source, values, call.cost)
+            reading = _private_result(request if request["source.location"] == "-" else source, values, call.cost,
+                                      text_only=call.background is not None)
     except ProviderFailure as exc:
         status, problems = None, (exc.problem,)
         reading = replace(refused("run", *problems), cost=call.cost, duration_seconds=call.duration)
@@ -99,12 +101,12 @@ def _private(request, call, audio, seams):
     return Outcome(ProviderEnvelope("run", status=status, problems=problems), request, reading=reading)
 
 
-def _private_result(request, values, cost):
+def _private_result(request, values, cost, *, text_only=False):
     status, problems = values.attempt.status, values.attempt.problems
     projection, inference = values.projection, values.inference
     plan = (_plan_document(values.plans, str(plan_digest(values.plans, values.layer_plan)))
-            if values.plans or values.layer_plan else None)
-    if values.layer_plan:
+            if not text_only and (values.plans or values.layer_plan) else None)
+    if not text_only and values.layer_plan:
         plan["layer_plan"] = values.layer_plan
     if plan is not None:
         plan.update(retention=request[RETENTION], processing="raw" if values.original_media else "staged",
@@ -120,10 +122,11 @@ def _private_result(request, values, cost):
     text = projection_text(projection.header, utterances) if projection else None
     if not text and status.processing is Processing.FAILED:
         status = replace(status, result_kind=ResultKind.NONE)
-    return Result("run", status_word(status, problems), problems=problems, request_sha256=request.digest(), text=text,
+    return Result("run", status_word(status, problems), problems=problems,
+                  request_sha256=None if text_only else request.digest(), text=text,
                   route=route, reported_model=reported, layers=values.layers, plan=plan,
                   cost=cost,
-                  segments=segments(utterances) if projection else None,
+                  segments=segments(utterances) if projection and not text_only else None,
                   language=values.language,
                   duration_seconds=values.duration, partial=_partial(status, text),
                   layer_observations=values.layer_observations, execution=values.execution)
