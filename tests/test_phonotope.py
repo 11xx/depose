@@ -1189,3 +1189,63 @@ def test_detector_wire_distinguishes_invalid_shape_from_incompatible_version():
         with pytest.raises((AttributeError, TypeError, ValueError)) as error:
             _json(body, shape)
         assert type(error.value) is ValueError and "example.detector/1 contract mismatch" in str(error.value)
+
+
+def test_detector_rejects_each_mismatched_input_coordinate_before_mapping():
+    from ai_transcribe.domain import SampleClock
+    from ai_transcribe.phonotope import _identity
+
+    reference = SimpleNamespace(samples=16000, sample_rate=16000, clock=SampleClock(0, 1 / 16000),
+                                content=SimpleNamespace(sha256="ab" * 32))
+    good = {"samples": 16000, "sample_rate": 16000, "format": "s16le-mono",
+            "pcm_sha256": "ab" * 32, "clock": reference.clock.to_dict()}
+    _identity(good, reference)
+    for change in ({"samples": 16001}, {"sample_rate": 8000}, {"format": "f32le-mono"}):
+        with pytest.raises(ValueError, match="input identity or clock differs"):
+            _identity({**good, **change}, reference)
+
+
+def test_detector_file_reader_preserves_the_exact_logical_limit(tmp_path):
+    from ai_transcribe.phonotope import MANIFEST, _document
+
+    body = b'{"schema":"phonotope-bundle/1","files":[]}'
+    limit = 64 * 1024 * 1024
+    path = tmp_path / "manifest.json"
+    with path.open("wb") as output:
+        output.write(body)
+        padding = b" " * (1024 * 1024)
+        for _ in range(63):
+            output.write(padding)
+        output.write(padding[len(body):])
+    try:
+        stored, document = _document(path, MANIFEST)
+    except ValueError as error:
+        pytest.fail(f"A valid detector document at the exact limit was refused: {error}")
+    assert len(stored) == limit and document == json.loads(body)
+    del stored
+    with path.open("ab") as output:
+        output.write(b" ")
+    with pytest.raises(ValueError, match="document exceeds contract limit"):
+        _document(path, MANIFEST)
+
+
+def test_detector_profile_distinguishes_successful_learned_passes_from_energy(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    for mode in ("conflict", "wrong-thread-count", "unexpected-accelerator"):
+        case = tmp_path / mode
+        case.mkdir()
+        executable(case, policy.paths, mode)
+        bundle_dir = case / "published"
+        observed = provide(request.with_values({"regions.mode": "observe", "output.bundle_dir": str(bundle_dir)}),
+                           store=store, policy=policy, runner=FakeTools(duration=30), worker=fake_worker)
+        if mode == "conflict":
+            assert observed.status.processing is Processing.SUCCEEDED, observed.problems
+            options = detection(bundle_dir).options
+            assert [item["options"]["kind"] for item in options["passes"]] == ["energy", "detector"]
+            assert {name: Path(ref["path"]).suffix for name, ref in options["bundle"]["files"].items()} == {
+                "energy.track": ".track", "aed.track": ".track", "evidence.json": ".json", "partition.json": ".json"}
+        else:
+            assert observed.status.processing is Processing.FAILED, (mode, observed.problems)
+            problem = next(item for item in observed.problems if item.code is ErrorCode.INVALID_REQUEST)
+            assert "execution profile differs from request" in problem.recovery[0].arguments["integrity_reason"]

@@ -460,3 +460,37 @@ def test_provider_scope_checks_observation_date_and_boolean_credential_presence(
     for value in (1, None, "true"):
         with pytest.raises(ValueError, match="observations must be booleans"):
             ProviderPolicy(request, credentials={"openai": value})
+
+
+def test_cloud_candidates_keep_backend_identity_and_unbounded_hints(tmp_path):
+    from ai_transcribe import provider
+    from ai_transcribe.provider import Audio, ProviderPolicy
+    from ai_transcribe.setups import resolve
+
+    view = catalog.read_view()
+    unlimited = next(row for row in view.rows if row.backend == "openai" and row.capabilities.language_hints is None)
+    unlimited = replace(unlimited, auto_requires_language_hint=True,
+                        language_hint_observation={"observed_on": "2026-10-05", "languages_tested": ["en", "pt"],
+                                                   "provider": "example"})
+    sibling = replace(unlimited, backend="openrouter")
+    shared_model = catalog.CatalogView((sibling, unlimited))
+    assert shared_model.candidate(unlimited.backend, unlimited.model) is unlimited
+    assert shared_model.candidate(sibling.backend, sibling.model) is sibling
+    assert shared_model.candidate("different", unlimited.model) is None
+
+    request = resolve(call={"source.location": str(tmp_path / "synthetic.wav"), "hints.languages": ("en", "pt")})
+    policy = ProviderPolicy(request, as_of="2026-10-05", credentials={unlimited.backend: True})
+    one = catalog.CatalogView((unlimited,))
+    try:
+        [route] = provider._cloud_routes(Audio(60), policy, one)
+    except TypeError as error:
+        pytest.fail(f"An unlimited language-hint route did not remain eligible for its input: {error}")
+    assert "input-unsupported" not in route.reasons
+    assert route.selection_constraints["hint_accepted"] is True
+    assert route.unsupported_features is None
+
+    supported = replace(policy.with_values({"features.word_confidence": "require", "hints.languages": ("en",)}),
+                        as_of="2026-10-11", credentials={"openrouter": True})
+    [route] = provider._cloud_routes(Audio(60), supported, catalog.CatalogView((synthetic.OPENROUTER_SCRIBE_V2,)))
+    assert "feature-unsupported" not in route.reasons
+    assert route.unsupported_features is None

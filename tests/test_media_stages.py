@@ -1213,3 +1213,22 @@ def test_tool_diagnostics_and_imports_keep_typed_refusals_and_exact_identity(tmp
                 import_file(output, source, invalid, extension="bin", role="fixture")
             assert refusal.value.problem.code is ErrorCode.INVALID_REQUEST
             assert refusal.value.problem.field == "source"
+
+
+def test_local_reading_reports_the_observed_language_without_echoing_the_hint(tmp_path):
+    from ai_transcribe.adapters.local import local_adapter
+    from ai_transcribe.domain import json_bytes
+
+    output = tmp_path / "worker.jsonl"
+
+    def read(annotations):
+        rows = [{"record": "request", "language": "en"}, *annotations,
+                {"record": "segment", "chunk": {"id": "a"}, "native": {"text": "Olá."}}]
+        output.write_bytes(b"".join(json_bytes({"schema": "ai-transcribe-worker-output/1", **row}) for row in rows))
+        return local_adapter("faster-whisper").read("local:faster-whisper:cpu:large-v3", output)
+
+    annotation = {"record": "chunk-info", "chunk": {"id": "a"}, "native": {"language": "pt"}}
+    observed = read([annotation])
+    assert observed.language == "pt" and observed.evidence["requested_language"] == "en"
+    assert read([]).language is None
+    assert read([annotation, {"record": "alignment", "chunk": {"id": "b"}, "language": "es"}]).language is None

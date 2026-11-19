@@ -256,6 +256,10 @@ def bundle(directory, descriptor, mode):
         del learned["options"]["values"]["requested_device"]
     elif mode == "device-mismatch":
         learned["options"]["values"]["requested_device"] = "auto"
+    elif mode == "wrong-thread-count":
+        learned["options"]["values"]["threads"] = 2
+    elif mode == "unexpected-accelerator":
+        learned["options"]["values"]["device"] = "cuda"
     elif mode == "missing-smoothing":
         del learned["options"]["values"]["classes"][0]["smoothing_frames"]
     elif mode == "zero-smoothing":

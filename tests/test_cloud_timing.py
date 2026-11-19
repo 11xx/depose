@@ -718,3 +718,22 @@ def test_routed_speaker_options_export_only_a_qualified_request_fragment():
         except (AttributeError, KeyError, TypeError) as error:
             pytest.fail(f"Optional speaker settings did not provide a usable observation: {error}")
         assert provided == expected
+
+
+def test_direct_speaker_request_retains_observed_and_forwarded_counts():
+    from types import SimpleNamespace
+
+    from ai_transcribe.adapters.openai import OPENAI
+
+    candidate = SimpleNamespace(capabilities=SimpleNamespace(diarization=True))
+    raw = {"segments": [{"text": "First.", "start": 0, "end": 1, "speaker": "Person"},
+                        {"text": "Second.", "start": 1, "end": 2}]}
+    result = OPENAI.read("openai:example-speakers", raw, candidate=candidate,
+                         interval=SimpleNamespace(id="a", input_start=0, input_end=2), request_data={},
+                         context=SimpleNamespace(speakers="require"))
+    assert result.evidence.get("speakers") == {
+        "requested": "require",
+        "forwarded": {"wire": {"response_format": "diarized_json"}, "purpose": "speakers", "identity": "direct"},
+        "observed": {"labelled_segments": 1, "unlabelled_segments": 1},
+        "exposed": True,
+    }
