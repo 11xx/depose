@@ -447,3 +447,124 @@ def test_usage_allowlists_metadata_and_retains_full_evidence(context, tmp_path):
     assert "example-nested-account" not in usage
     lookup = next(r.data for r in records(directory) if r.kind == "cloud-generation-lookup")
     assert lookup["metadata"]["workspace_id"] == "example-account"
+
+
+def test_generation_lookup_enforces_type_size_identity_and_response_contract(monkeypatch):
+    from ai_transcribe import cloud_generation
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.pipeline.runner import Runner
+
+    def lookup(identifier, response, *, max_seconds=20, transport=True):
+        called = []
+        monkeypatch.setattr(cloud_generation, "_next_query", 0)
+        class Transport:
+            def generation(self, name, *, timeout):
+                called.append((name, timeout))
+                return response
+        stage = cloud_generation.GenerationLookupStage(Transport() if transport else object(),
+                                                        max_seconds=max_seconds, clock=lambda: 0, sleep=lambda _: None)
+        execution = Runner(MemorySink())
+        result, record = execution.run(stage.get(identifier))
+        assert execution.observations.records[record.path].data == result
+        return result, called
+
+    for identifier in (42, "other", "gen-" + "x" * 125):
+        result, called = lookup(identifier, HTTPResponse(200, b"{}"))
+        assert result["state"] == "invalid-generation-id" and called == []
+    boundary = "gen-" + "x" * 124
+    result, called = lookup(boundary, metadata(boundary))
+    assert result["state"] == "available" and called == [(boundary, 2.0)]
+    for enabled, transport, expected in ((False, True, "lookup-disabled"), (True, False, "lookup-transport-unavailable")):
+        result, called = lookup("gen-result", metadata("gen-result"),
+                                max_seconds=20 if enabled else 0, transport=transport)
+        assert result["state"] == expected and called == []
+
+    valid = b'{"data":{"id":"gen-result","api_type":"stt","total_cost":0.25}}'
+    for status in (199, 200, 299, 300):
+        response = HTTPResponse(status, valid, headers={"x-request-id": "example-request", "other": "ignored"})
+        result, _ = lookup("gen-result", response)
+        assert result["state"] == ("available" if status in (200, 299) else "unavailable")
+        assert result["attempts"][0]["response_headers"] == {"x-request-id": "example-request"}
+    for body in (b'{"data":[]}', b'{"data":{"id":"gen-else","api_type":"stt"}}',
+                 b'{"data":{"id":"gen-result","api_type":"chat"}}'):
+        result, _ = lookup("gen-result", HTTPResponse(200, body))
+        assert result["state"] == "invalid-generation-response" and result["metadata"] is None
+
+    exact_limit = valid.ljust(256 * 1024)
+    result, _ = lookup("gen-result", HTTPResponse(200, exact_limit))
+    assert result["state"] == "available"
+    oversize = exact_limit + b" "
+    for body, truncated, interrupted in ((valid, True, False), (valid, False, True), (oversize, False, False)):
+        result, _ = lookup("gen-result", HTTPResponse(200, body, truncated=truncated, interrupted=interrupted))
+        assert result["state"] == "unavailable" and result["metadata"] is None
+        attempt, = result["attempts"]
+        assert attempt["response_truncated"] is (truncated or body is oversize)
+        assert attempt["response_interrupted"] is interrupted
+
+    restricted = b'{"data":{"id":"gen-result","api_type":"stt","latency":"bad","total_cost":0.25,"extra":"synthetic"}}'
+    result, _ = lookup("gen-result", HTTPResponse(200, restricted, credential=True))
+    assert result["metadata"] == {"id": "gen-result", "api_type": "stt", "total_cost": 0.25}
+    attempt, = result["attempts"]
+    assert attempt["response"] is None and attempt["response_headers"] == {}
+    overflow = valid.replace(b"0.25", str(10 ** 309).encode())
+    result, _ = lookup("gen-result", HTTPResponse(200, overflow, credential=True))
+    assert result["metadata"] is None
+    assert [a["failure_type"] for a in result["attempts"]] == ["OverflowError"] * 3
+
+
+def test_generation_lookup_limits_clock_and_preserves_failed_attempts(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_transcribe import cloud_generation
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.pipeline.runner import Runner
+
+    def run(responses, *, allowance=20, oversleep=0, await_missing=False, exhausted=False, cancel=False):
+        elapsed = 0.0
+        sleeps, calls = [], []
+        monkeypatch.setattr(cloud_generation, "_next_query", 0)
+        def sleep(seconds):
+            nonlocal elapsed
+            sleeps.append(seconds)
+            elapsed += seconds + oversleep
+        answers = iter(responses)
+        def fetch(identifier, *, timeout):
+            calls.append((identifier, timeout))
+            response = next(answers)
+            if isinstance(response, BaseException):
+                raise response
+            return response
+        stage = cloud_generation.GenerationLookupStage(SimpleNamespace(generation=fetch), max_seconds=allowance,
+                                                        clock=lambda: elapsed, sleep=sleep)
+        if exhausted:
+            stage.queries = stage.max_queries
+        execution = Runner(MemorySink())
+        if cancel:
+            with pytest.raises(KeyboardInterrupt):
+                execution.run(stage.get("gen-result"))
+            with pytest.raises(KeyboardInterrupt):
+                execution.run(stage.get("gen-after-cancel"))
+            record = tuple(execution.observations.records.values())[0]
+            assert tuple(execution.observations.records.values())[1].data["attempts"] == []
+            return record.data, calls, sleeps
+        result, _ = execution.run(stage.get("gen-result", await_missing=await_missing))
+        return result, calls, sleeps
+
+    transient = HTTPResponse(500, b"{}", headers={"retry-after": "12"})
+    result, calls, sleeps = run([transient, metadata("gen-result")])
+    assert result["state"] == "available" and len(calls) == 2 and sleeps == [1]
+    result, _, _ = run([HTTPResponse(429, b"{}"), metadata("gen-result")])
+    assert "failure_type" not in result["attempts"][0]
+    for allowance, oversleep, expected_sleeps in ((1, 0, []), (2, 1, [1]), (2, 1.25, [1])):
+        result, calls, sleeps = run([transient], allowance=allowance, oversleep=oversleep)
+        assert result["state"] == "lookup-budget-exhausted"
+        assert len(calls) == 1 and sleeps == expected_sleeps
+    result, calls, sleeps = run([], exhausted=True)
+    assert result["state"] == "lookup-budget-exhausted" and calls == sleeps == []
+    result, calls, _ = run([transient] * 4, await_missing=True)
+    assert result["state"] == "unavailable" and len(calls) == 3
+    result, _, _ = run([transient, RuntimeError(), HTTPResponse(503, b"{}")])
+    assert [a.get("failure_type") for a in result["attempts"]] == [None, "RuntimeError", None]
+    result, calls, _ = run([transient, KeyboardInterrupt()], cancel=True)
+    assert result["state"] == "lookup-cancelled" and len(calls) == 2
+    assert [a.get("failure_type") for a in result["attempts"]] == [None, "KeyboardInterrupt"]
