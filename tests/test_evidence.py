@@ -402,3 +402,89 @@ def test_deep_projection_json_returns_a_typed_problem(tmp_path):
     target.write_bytes(data)
     rewrite_manifest(directory, lambda value: value["projections"][0].update(bytes=len(data), sha256=str(Sha256.of(data))))
     assert_invalid(directory, "line[1]")
+
+
+def test_closure_diagnoses_inventory_binding_and_transcript_subjects(tmp_path):
+    from copy import deepcopy
+    from ai_transcribe.domain import CostEstimate, Fallback, Gap, Problem
+    from ai_transcribe.evidence import verify_bundle
+
+    directory = tmp_path / "bundle"
+    manifest = bundle(directory)
+    manifest_path = directory / "manifest.json"
+    retained = manifest.to_dict()
+    assert verify_bundle(directory) == ()
+
+    def changed_manifest(update):
+        value = deepcopy(retained)
+        update(value)
+        manifest_path.write_text(json.dumps(value))
+
+    def expect(field, detail):
+        problems = verify_bundle(directory)
+        assert any(p.code is ErrorCode.BUNDLE_INVALID and field in p.field
+                   and detail in p.message for p in problems), problems
+
+    reason = Problem.make(ErrorCode.INVALID_REQUEST, "Fixture refusal", field="fixture")
+    audio = directory / manifest.files[0].path
+    duplicate = Gap("files/lost.wav", reason).to_dict()
+    for gaps in ([Gap("files/..", reason).to_dict()], [Gap(manifest.files[0].path, reason).to_dict()],
+                 [duplicate, duplicate]):
+        changed_manifest(lambda value: value.update(gaps=gaps))
+        expect("gaps", "Invalid, duplicate or inventoried gap")
+    changed_manifest(lambda value: value["files"][0].update(sha256="0" * 64))
+    expect("files[0].sha256", "File name and digest differ")
+    changed_manifest(lambda value: value["files"][0].update(role="http-request-recipe"))
+    expect(manifest.files[0].path, "Retained HTTP recipe is invalid")
+
+    fallback = Fallback("route-a", "route-b", reason, CostEstimate(1, 0.1, 0.01,
+                        price_evidence=Reference(f"records/{OpaqueId.mint(IdKind.RECORD)}.json"))).to_dict()
+    changed_manifest(lambda value: value.update(fallbacks=[fallback]))
+    expect("fallbacks[0].estimate.price_evidence", "absent artifact or declared gap")
+    changed_manifest(lambda value: None)
+    extra = directory / "files" / "unexpected"
+    extra.touch()
+    expect("files/unexpected", "Uninventoried bundle member")
+    extra.unlink()
+
+    saved_audio = audio.read_bytes()
+    audio.unlink()
+    audio.symlink_to(extra)
+    expect(manifest.files[0].path, "Artifact is not a regular file")
+    audio.unlink()
+    audio.write_bytes(saved_audio)
+
+    def changed_artifact(member, body, group):
+        (directory / member.path).write_bytes(body)
+        changed_manifest(lambda value: next(a for a in value[group] if a["path"] == member.path)
+                         .update(bytes=len(body), sha256=str(Sha256.of(body))))
+
+    artifact = manifest.records[0]
+    saved_record = read_bytes(directory / artifact.path)
+    parsed = json.loads(saved_record)
+    changed_artifact(artifact, json.dumps({**parsed, "id": str(OpaqueId.mint(IdKind.RECORD))}).encode(), "records")
+    expect(f"{artifact.path}.id", "Record ID and file name differ")
+    changed_artifact(artifact, json.dumps({**parsed, "fallbacks": [fallback]}).encode(), "records")
+    expect("fallbacks[0].estimate.price_evidence", "absent artifact or declared gap")
+    (directory / artifact.path).write_bytes(saved_record)
+
+    projection = manifest.projections[0]
+    saved_projection = read_bytes(directory / projection.path)
+    header, utterance = saved_projection.splitlines(keepends=True)
+    for key, kind in (("id", IdKind.PROJECTION), ("job_id", IdKind.JOB)):
+        value = {**json.loads(header), key: str(OpaqueId.mint(kind))}
+        changed_artifact(projection, json.dumps(value).encode() + b"\n" + utterance, "projections")
+        expect(f"{projection.path}.id", "Projection ID or job differs")
+    changed_artifact(projection, saved_projection + utterance, "projections")
+    expect(f"{projection.path}.id", "Duplicate transcript record ID")
+    coverage = Coverage(OpaqueId.mint(IdKind.RECORD), 1, 2, CoverageState.TRANSCRIBED_EMPTY, (), "fixture")
+    wrong_speaker = ReviewFlag(OpaqueId.mint(IdKind.RECORD), coverage.id, PRODUCER, "fixture", ())
+    wrong_coverage = ReviewFlag(OpaqueId.mint(IdKind.RECORD), None, PRODUCER, "fixture", (),
+                                coverage_id=OpaqueId.parse(json.loads(utterance)["id"]))
+    changed_artifact(projection, saved_projection + coverage.to_bytes() + wrong_speaker.to_bytes()
+                     + wrong_coverage.to_bytes(), "projections")
+    expect("utterance_id", "Review flag names an absent utterance")
+    expect("coverage_id", "Review flag names absent coverage")
+    (directory / projection.path).write_bytes(saved_projection)
+    changed_manifest(lambda value: None)
+    assert verify_bundle(directory) == ()
