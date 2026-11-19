@@ -619,3 +619,171 @@ def test_job_result_counts_selected_rows_only_after_verified_publication(tmp_pat
                 assert envelope.status.reference_integrity is ReferenceIntegrity.CORRUPT
                 [problem] = envelope.problems
                 assert problem.code is ErrorCode.BUNDLE_INVALID and problem.field == "contribution"
+
+
+def test_submit_provide_and_job_status_preserve_public_admission_and_root_evidence(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from ai_transcribe import surface
+    from ai_transcribe.domain import CostEstimate, Fallback, IdKind, OpaqueId, Problem, Reference, ResultKind, Sha256, Status
+    from ai_transcribe.jobs import AttemptOutcome, CustodyLocation, JobStore
+    from ai_transcribe.setups import resolve
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    source = tmp_path / "source.webm"
+    source.write_bytes(b"sample audio bytes")
+    bundle = tmp_path / "original-bundle"
+    alternate = tmp_path / "overridden-bundle"
+    request = resolve(call={"source.location": str(source), "output.bundle_dir": str(bundle)})
+
+    def refused(call, argument, *, field):
+        with pytest.raises((ProviderFailure, AttributeError, IndexError, KeyError, TypeError, RecursionError)) as rejected:
+            call(argument)
+        assert type(rejected.value) is ProviderFailure and rejected.value.problem.field == field
+
+    for method in (surface.submit, surface.provide):
+        refused(method, {"unexpected": "raw input"}, field="request")
+    refused(surface.submit, request.with_values({"output.retention": "none", "output.bundle_dir": None}), field="output.retention")
+    refused(surface.submit, request.with_values({"output.bundle_dir": None}), field="output.bundle_dir")
+
+    @contextmanager
+    def no_usage(*args, **kwargs):
+        pytest.fail("A queued request started usage accounting")
+        yield
+
+    monkeypatch.setattr(surface.usage, "account", no_usage)
+    try:
+        queued = surface.provide(request, wait=False, operation_key="queued-example")
+    except (AttributeError, KeyError, TypeError, RecursionError, ProviderFailure) as error:
+        pytest.fail(f"A queued job lost its typed submission or status: {error}")
+    assert queued.status.processing is Processing.NOT_RUN and not bundle.exists()
+    measuring = object()
+
+    def dispatched(resolved, wait, bundle_dir, operation_key, store, call, options):
+        assert resolved == request and wait and call is measuring
+        return queued
+
+    with monkeypatch.context() as patch:
+        patch.setattr(surface, "_provide", dispatched)
+        assert surface.provide(request, _usage=measuring) is queued
+
+    try:
+        submitted = surface.submit(request, bundle_dir=alternate, operation_key="submit-direct-example")
+        unsupplied = surface.job_status(str(submitted.job_id))
+    except (AttributeError, KeyError, TypeError, RecursionError, ProviderFailure) as error:
+        pytest.fail(f"A queued job lost its typed submission or status: {error}")
+    assert unsupplied.status.processing is Processing.NOT_RUN and unsupplied.handles == ()
+    assert unsupplied.counts == {"attempts": 0}
+    assert unsupplied.data == {"request_sha256": str(submitted.receipt.request_sha256),
+                               "bundle_dir": str(alternate), "custody_evidence": [], "fallbacks": []}
+    assert not alternate.exists()
+
+    with JobStore() as store:
+        direct = surface.submit(request, operation_key="submit-default-example", store=store)
+        assert surface.job_status(direct.job_id, store=store).data.get("bundle_dir") == str(bundle)
+        assert surface.submit(request, operation_key="submit-default-example", store=store) == direct
+        custody = CustodyLocation(str(tmp_path / "retained-attachment"), Sha256.of(b"manifest"), Sha256.of(b"source"),
+                                  OpaqueId.mint(IdKind.BUNDLE), OpaqueId.mint(IdKind.ACQUISITION))
+        store.register_custody(direct.job_id, custody)
+        reason = Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Synthetic retry exhausted")
+        fallback = Fallback("openrouter:first", "openai:second", reason, CostEstimate(1, .1, .01))
+        ready = Status(Processing.SUCCEEDED, ResultKind.NONEMPTY)
+
+        def actual():
+            try:
+                return surface.job_status(direct.job_id, store=store)
+            except (AttributeError, TypeError, KeyError, ProviderFailure) as error:
+                pytest.fail(f"A queued job lost its typed submission or status: {error}")
+
+        def complete(root):
+            active = actual()
+            assert active.status.processing is Processing.INDETERMINATE and not active.handles
+            store.record_fallbacks(root.id, (fallback,))
+            store.dispatch(direct.job_id, route="child", request={}, parent_id=root.id,
+                           executor=lambda _: AttemptOutcome(ready, (Reference("records/child-result.json"),)))
+            if actual().handles:
+                pytest.fail("An active root exposed its child attempt's handles")
+            return AttemptOutcome(ready, (Reference("manifest.json"),))
+
+        store.dispatch(direct.job_id, route="synthetic root", request={}, executor=complete)
+        result = actual()
+        assert result.handles == (Reference("manifest.json"),)
+        assert result.counts == {"attempts": 2}
+        assert result.data == {"request_sha256": str(direct.receipt.request_sha256), "bundle_dir": str(bundle),
+                               "custody_evidence": [custody.to_dict()], "fallbacks": [fallback.to_dict()]}
+
+
+def test_job_run_dispatches_each_operation_once_and_replays_historical_state(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from ai_transcribe import correct, enrich, surface
+    from ai_transcribe.domain import ProviderEnvelope, ResultKind, Status
+    from ai_transcribe.jobs import AttemptOutcome, JobStore
+    from ai_transcribe.setups import resolve
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "audit-state"))
+    pinned = Status(Processing.SUCCEEDED, ResultKind.SUCCESSFUL_EMPTY)
+    operations = []
+    source = tmp_path / "media.webm"
+    source.write_bytes(b"sample audio bytes")
+    bundle = tmp_path / "bundle"
+    request = resolve(call={"source.location": str(source), "output.bundle_dir": str(bundle)})
+    explicit_usage = object()
+    default_usage = SimpleNamespace(envelope=lambda value: value)
+
+    def derivative(operation):
+        def execute(identifier, snapshot, *, store, **options):
+            assert snapshot.submission.job_id == identifier and snapshot.attempts == ()
+            operations.append((operation, identifier))
+            store.dispatch(identifier, route=operation, request=snapshot.submission.request,
+                           executor=lambda _: AttemptOutcome(pinned))
+            return ProviderEnvelope(operation, identifier, status=pinned)
+        return execute
+
+    def transcription(resolved, snapshot, store, usage, *options):
+        operations.append(("transcription", snapshot.submission.job_id, usage))
+        assert resolved == request
+        return ProviderEnvelope("transcribe", snapshot.submission.job_id, status=pinned)
+
+    @contextmanager
+    def usage_account(resolved, operation, progress, setup):
+        assert resolved == request and operation == "job run"
+        yield default_usage
+
+    def replay(identifier, store, progress, measurement):
+        operations.append(("legacy-checkpoint", identifier))
+        return ProviderEnvelope("run", identifier, status=pinned)
+
+    def run(identifier, *, store=None, usage=None):
+        try:
+            return surface.run(identifier, store=store, _usage=usage)
+        except (AttributeError, TypeError, KeyError, RecursionError, ProviderFailure) as error:
+            pytest.fail(f"A retained job did not preserve its exact run operation: {error}")
+
+    monkeypatch.setattr(enrich, "run_enrichment", derivative("enrich"))
+    monkeypatch.setattr(correct, "run_correction", derivative("correct"))
+    monkeypatch.setattr(surface, "_run_transcription", transcription)
+    monkeypatch.setattr(surface.usage, "account", usage_account)
+    monkeypatch.setattr(surface, "_replay_checkpoint", replay)
+    with JobStore() as store:
+        for operation in ("enrich", "correct"):
+            entry = {"operation": operation, "bundle_dir": str(bundle)}
+            identifier = store.submit(entry).job_id
+            assert run(identifier).operation == operation
+            assert run(identifier, store=store).operation == "run"
+            assert len(store.job_status(identifier).attempts) == 1
+            assert operations.count((operation, identifier)) == 1
+
+        historical = {"bundle_dir": str(bundle), "schema": "retired request schema"}
+        identifier = store.submit(historical).job_id
+        store.dispatch(identifier, route="legacy", request=historical, executor=lambda _: AttemptOutcome(pinned))
+        assert run(identifier, store=store).operation == "run"
+        assert operations[-1] == ("legacy-checkpoint", identifier)
+
+        modern = surface.submit(request, store=store)
+        assert run(modern.job_id, store=store).operation == "transcribe"
+        assert operations[-1] == ("transcription", modern.job_id, default_usage)
+        store.dispatch(modern.job_id, route="original", request={}, executor=lambda _: AttemptOutcome(pinned))
+        assert run(modern.job_id, store=store, usage=explicit_usage).operation == "transcribe"
+        assert operations[-1] == ("transcription", modern.job_id, explicit_usage)

@@ -429,3 +429,160 @@ def test_child_dispatch_preserves_pipeline_status_and_blocks_indeterminate_sibli
         assert snapshot.problems[0].code is ErrorCode.DISPATCH_INDETERMINATE
         with pytest.raises(ProviderFailure):
             observer.register_attempt(receipt.job_id, route="cloud", request={})
+
+
+def test_job_store_opens_exact_legacy_shapes_without_repairing_incomplete_storage(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from ai_transcribe.jobs import JobStore
+
+    absent = tmp_path / "unopened"
+    with pytest.raises(ProviderFailure) as missing:
+        JobStore(absent, create=False)
+    assert missing.value.problem.code is ErrorCode.STORAGE_FAILURE and not absent.exists()
+
+    schemas = {
+        "metadata": "name TEXT PRIMARY KEY, value BLOB NOT NULL",
+        "jobs": "id TEXT PRIMARY KEY, receipt_id TEXT UNIQUE, key_hash BLOB UNIQUE, request_sha256 TEXT, request BLOB, status BLOB",
+        "attempts": "ordinal INTEGER PRIMARY KEY, id TEXT UNIQUE, job_id TEXT, record BLOB",
+    }
+
+    def prepare(label, *, version=1, missing=None, secret=True):
+        directory = tmp_path / label
+        directory.mkdir()
+        database = directory / "jobs.sqlite3"
+        with closing(sqlite3.connect(database)) as connection:
+            for table, fields in schemas.items():
+                if table != missing:
+                    connection.execute(f"CREATE TABLE {table} ({fields})")
+            if secret:
+                connection.execute("INSERT INTO metadata VALUES (?, ?)", ("operation-key-secret", bytes(32)))
+            connection.execute(f"PRAGMA user_version={version}")
+            connection.commit()
+        return directory
+
+    for version in (1, 2):
+        arbitrary = prepare(f"supported-{version}", version=version)
+        try:
+            with JobStore(arbitrary, create=False) as opened:
+                assert opened.directory == arbitrary
+        except ProviderFailure as error:
+            pytest.fail(f"Supported legacy storage could not be opened without reinitialization: {error}")
+
+    for store in (prepare("unversioned", version=0), prepare("future", version=99)):
+        for create in ((False,) if store.name == "unversioned" else (False, True)):
+            with pytest.raises(ProviderFailure) as refused:
+                JobStore(store, create=create)
+            assert refused.value.problem.code is ErrorCode.STORAGE_FAILURE
+            assert refused.value.problem.message == "Unsupported job store version"
+
+    use_view = prepare("missing-metadata", missing="metadata", secret=False)
+    with closing(sqlite3.connect(use_view / "jobs.sqlite3")) as connection:
+        connection.execute("CREATE VIEW metadata AS SELECT 'operation-key-secret' AS name, X'01' AS value")
+        connection.commit()
+    for incomplete in (use_view, prepare("missing-jobs", missing="jobs"),
+                       prepare("missing-attempts", missing="attempts"), prepare("missing-secret", secret=False)):
+        before = (incomplete / "jobs.sqlite3").read_bytes()
+        with pytest.raises(ProviderFailure) as refused:
+            JobStore(incomplete, create=False)
+        assert refused.value.problem.code is ErrorCode.STORAGE_FAILURE
+        assert (incomplete / "jobs.sqlite3").read_bytes() == before
+
+
+def test_attempt_registration_requires_a_new_root_and_a_direct_active_parent(tmp_path):
+    from ai_transcribe.jobs import AttemptOutcome, JobStore
+
+    success = AttemptOutcome(Status(Processing.SUCCEEDED, ResultKind.SUCCESSFUL_EMPTY))
+    with JobStore(tmp_path / "state") as store:
+        receipt = store.submit(REQUEST)
+        identifier = receipt.job_id
+
+        def refuse(*, route="example-child", parent=None, unattempted=False, code=ErrorCode.INVALID_REQUEST):
+            with pytest.raises((ProviderFailure, AttributeError, TypeError, ValueError)) as rejected:
+                store.register_attempt(identifier, route=route, request=REQUEST, parent_id=parent,
+                                       require_unattempted=unattempted)
+            error = rejected.value
+            if type(error) is not ProviderFailure or error.problem.code is not code:
+                pytest.fail(f"Attempt registration returned the wrong typed refusal: {error}")
+            return error.problem
+
+        for invalid_route in ("", None, True, 41):
+            problem = refuse(route=invalid_route)
+            assert problem.message == "Attempt requires a route"
+        assert not store.job_status(identifier).attempts
+
+        def complete_root(root):
+            def complete_child(child):
+                problem = refuse(parent=child.id, code=ErrorCode.AUTHORITY_MISSING)
+                assert problem.message == "Child dispatch requires an active authorized parent in the same job"
+                return success
+
+            child = store.dispatch(identifier, route="example-child", request=REQUEST,
+                                   parent_id=root.id, executor=complete_child)
+            assert child.parent_id == root.id
+            return success
+
+        root = store.dispatch(identifier, route="example-root", request=REQUEST, executor=complete_root)
+        assert root.grant is not None
+        assert refuse(parent=root.id, code=ErrorCode.AUTHORITY_MISSING).message.startswith("Child dispatch requires")
+        assert refuse(unattempted=True).message == "Job has an established attempt"
+        assert [a.route for a in store.job_status(identifier).attempts] == ["example-root", "example-child"]
+
+
+def test_dispatch_refuses_incompatible_grant_transitions_and_persists_an_uncertain_outcome(tmp_path):
+    from dataclasses import replace
+
+    from ai_transcribe.jobs import AttemptOutcome, AttemptState, DispatchGrant, JobStore
+
+    success = AttemptOutcome(Status(Processing.SUCCEEDED, ResultKind.SUCCESSFUL_EMPTY))
+    for transition in ("completed", "already-granted"):
+        with JobStore(tmp_path / transition) as store:
+            job_id = store.submit(REQUEST).job_id
+            executed = []
+            side_grant = []
+
+            class Authority:
+                def authorize(self, attempt):
+                    if transition == "completed":
+                        store.record_outcome(attempt.id, success)
+                    else:
+                        grant = DispatchGrant(attempt.id, "prior authority", "fixture")
+                        side_grant.append(grant)
+                        with store._transaction() as connection:
+                            connection.execute("UPDATE attempts SET record=? WHERE id=?",
+                                               (replace(attempt, grant=grant).to_bytes(), str(attempt.id)))
+                    return DispatchGrant(attempt.id, "later authority", "fixture")
+
+            def execute(attempt):
+                executed.append(attempt)
+                return success
+
+            with pytest.raises(ProviderFailure) as refused:
+                store.dispatch(job_id, route="example-route", request=REQUEST, authority=Authority(), executor=execute)
+            assert refused.value.problem.code is ErrorCode.DISPATCH_INDETERMINATE
+            assert executed == []
+            [snapshot] = store.job_status(job_id).attempts
+            if transition == "completed":
+                assert snapshot.state is AttemptState.COMPLETED and snapshot.grant is None
+            else:
+                assert snapshot.state is AttemptState.INDETERMINATE and snapshot.grant == side_grant[0]
+
+    for state in ("malformed-outcome", "operation-error"):
+        with JobStore(tmp_path / state) as store:
+            job_id = store.submit(REQUEST).job_id
+
+            def execute(_):
+                if state == "operation-error":
+                    raise OSError("synthetic lost outcome")
+                return "invalid executor output"
+
+            with pytest.raises((ProviderFailure, AttributeError, TypeError, UnboundLocalError)) as refused:
+                store.dispatch(job_id, route="example-route", request=REQUEST, executor=execute)
+            assert type(refused.value) is ProviderFailure and refused.value.problem.code is ErrorCode.DISPATCH_INDETERMINATE
+            [snapshot] = store.job_status(job_id).attempts
+            assert snapshot.state is AttemptState.INDETERMINATE and snapshot.grant is not None
+            with pytest.raises(ProviderFailure) as replay:
+                store.dispatch(job_id, route="example-route", request=REQUEST, executor=execute)
+            assert replay.value.problem.code is ErrorCode.DISPATCH_INDETERMINATE
+            assert store.job_status(job_id).attempts == (snapshot,)
