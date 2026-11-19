@@ -55,8 +55,19 @@ specifies a 20% add-on and a per-request 20-second billing minimum above 100
 keyterms. Admission uses the higher total of $0.25 per hour with keyterms and
 applies the minimum separately to each POST, including chunks and retries.
 Additional passes draw from the same job budget. The plan estimates one
-upload of the source duration and dispatch checks each actual attempted upload.
+upload for a single window. For fixed chunks it prices each padded input
+window, with padding bounded by the source. When region selection or transport
+subdivision changes the windows, dispatch checks the actual remaining uploads
+against the shared ceiling before sending a request. Each retry uses the
+current price and also leaves room for the remaining chunks.
 Provider credit counts establish no USD charge.
+
+Direct Scribe supplies native word intervals. The plan reports segment timing
+as `cloud-word-derived`, and segments with timed words take their bounds from
+those words. The result preserves provider text within each window, including
+whitespace across speaker turns. Verified speaker labels are chunk-local.
+Audio events have separate observations with their own optional speaker IDs
+and intervals.
 
 The 2026-11-19 [ElevenLabs comparison](https://elevenlabs.io/speech-to-text-api)
 reports 6.5% WER for Scribe v3 and 7.5% for MAI-Transcribe-2 over the vendor's

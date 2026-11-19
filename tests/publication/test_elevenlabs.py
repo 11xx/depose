@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ai_transcribe import catalog, cli, commands
+from ai_transcribe import catalog, cli, commands, engine
 from ai_transcribe.cloud import HTTPRequest, HTTPTransport, TransportUnavailable
 from ai_transcribe.domain import Processing, ProviderFailure
 from ai_transcribe.evidence import verify_bundle
@@ -92,15 +92,17 @@ def test_direct_scribe_dispatches_documented_multipart(scribe, capsysbinary, ret
     assert reading["cost"]["actual_cost_usd"] is None
 
 
-def test_native_reading_keeps_spacings_events_speakers_and_logprob(scribe, capsysbinary):
+@pytest.mark.parametrize("event_speaker", [None, "speaker_1"])
+def test_native_reading_keeps_spacings_events_speakers_and_logprob(scribe, capsysbinary, event_speaker):
     """Reject event-as-word, a manufactured supplier or speaker, or normalized confidence."""
-    payload = {"text": "Hello (laugh) world", "language_code": "eng", "language_probability": .97,
+    payload = {"text": "\tHello 你好\n(laugh)\u00a0世界!", "language_code": "eng", "language_probability": .97,
                "usage": {"credits": 23, "cost": 23}, "words": [
         {"type": "word", "text": "Hello", "start": .2, "end": .7, "speaker_id": "speaker_0", "logprob": -.12},
         {"type": "spacing", "text": " "},
-        {"type": "audio_event", "text": "(laugh)", "start": .9, "end": 1.2},
-        {"type": "spacing", "text": " "},
-        {"type": "word", "text": "world", "start": 1.4, "end": 1.7, "logprob": -2.3},
+        {"type": "word", "text": "你", "start": .7, "end": .75, "speaker_id": "speaker_0"},
+        {"type": "word", "text": "好", "start": .75, "end": .8, "speaker_id": "speaker_2"},
+        {"type": "audio_event", "text": "(laugh)", "start": .9, "end": 1.2, "speaker_id": event_speaker},
+        {"type": "word", "text": "世界!", "start": 1.4, "end": 1.7, "logprob": -2.3},
     ]}
     def respond(wire):
         assert ("diarize", b"true") in fields(wire)
@@ -112,16 +114,20 @@ def test_native_reading_keeps_spacings_events_speakers_and_logprob(scribe, capsy
     view = json.loads(capsysbinary.readouterr().out)
     reading, = view["readings"]
     assert reading["producer"]["reported_model"] is None
-    first, second = reading["utterances"]
-    assert [first["text"], second["text"]] == ["Hello (laugh)", "world"]
-    assert first["speaker"].endswith("speaker speaker_0") and second["speaker"] is None
-    assert [word["text"] for utterance in (first, second) for word in utterance["words"]] == ["Hello", "world"]
-    confidence = [utterance["words"][0]["confidence"] for utterance in (first, second)]
+    first, second, sound, last = reading["utterances"]
+    assert reading["text"] == "".join(u["text"] for u in reading["utterances"]) == payload["text"]
+    assert [u["text"] for u in reading["utterances"]] == ["\tHello 你", "好\n", "(laugh)\u00a0", "世界!"]
+    assert first["speaker"].endswith("speaker speaker_0") and second["speaker"].endswith("speaker speaker_2")
+    assert last["speaker"] is None
+    assert sound["source_unit"].get("speaker_id") == event_speaker
+    assert sound["words"] == []
+    assert [word["text"] for utterance in (first, second, last) for word in utterance["words"]] == ["Hello", "你", "好", "世界!"]
+    confidence = [utterance["words"][0]["confidence"] for utterance in (first, last)]
     assert [value["value"] for value in confidence] == [-.12, -2.3]
     assert all(value["native_field"] == "logprob" and value["scale"] == "provider-logprob"
                and value["producer"]["route"] == ROUTE and value["producer"]["model"] is None for value in confidence)
     event, = reading["audio_events"]
-    assert event["text"] == "(laugh)" and event["speaker_id"] is None
+    assert event["text"] == "(laugh)" and event["speaker_id"] == event_speaker
     assert (event["start"], event["end"]) == pytest.approx((.9, 1.2))
     attempt, = view["cost"]["attempts"]
     assert event["evidence"] == attempt["evidence"]
@@ -197,16 +203,76 @@ def test_rate_limit_retry_reserves_every_post(scribe, count, ceiling, uploads):
         assert result.status.processing is Processing.SUCCEEDED
 
 
-def test_each_chunk_reapplies_the_keyterm_minimum(scribe):
+@pytest.mark.parametrize("count,seconds,billable,posts",
+                         [(100, 15, 17, 2), (101, 15, 40, 2), (101, 9, 20, 1), (1, 23, 27, 3)])
+def test_public_quote_covers_fixed_uploads(scribe, count, seconds, billable, posts):
+    """A cap below the padded per-upload total sends nothing, and the returned estimate funds every fixed chunk."""
+    request, policy, _ = scribe
+    changes = {"audio.chunk_seconds": 8, "regions.mode": "off",
+               "hints.keywords": tuple(f"term{n}" for n in range(count))}
+    runner = TransportTools(duration=seconds)
+    quote = engine.plan(request.with_values(changes), policy=policy, runner=runner)
+    assert quote.status == "planned"
+    cap = quote.cost.estimated_usd
+    assert cap == pytest.approx(billable * .25 / 3600)
+    denied, _ = dispatch(scribe, lambda _: pytest.fail("Insufficient cap reached HTTP"), duration=seconds,
+                         changes={**changes, "cloud.max_cost_usd": cap - 1e-9})
+    assert denied.status.processing is Processing.UNAVAILABLE
     calls = []
     def respond(wire):
         calls.append(wire)
         return streamed(200, {"text": "First"})
-    _, directory = dispatch(scribe, respond, duration=15, changes={
-        "audio.chunk_seconds": 8, "hints.keywords": tuple(f"term{n}" for n in range(101)), "cloud.max_cost_usd": .002})
-    assert len(calls) == 1
-    denied = [r for r in records(directory) if r.kind == "price-evidence" and r.status.processing is Processing.UNAVAILABLE]
-    assert any(r.data["tariff"]["request_billable_seconds"] == 20 for r in denied)
+    result = engine.result("run", engine.execute(
+        request.with_values({**changes, "output.retention": "none", "output.bundle_dir": None, "cloud.max_cost_usd": cap}),
+        policy=policy, runner=runner, http_transport=HTTPTransport(transport=httpx.MockTransport(respond))))
+    assert (result.status, len(calls)) == ("succeeded", posts)
+
+
+@pytest.mark.parametrize("late,expected_posts", [(False, 0), (True, 1)])
+def test_actual_uploads_use_fresh_price(scribe, monkeypatch, late, expected_posts):
+    """A higher overlay price refuses an unaffordable transport plan or a later attempt at its new price."""
+    request, policy, store = scribe
+    initial = catalog.read_view()
+    updated = catalog.CatalogView(tuple(replace(row, usd_per_1000min=row.usd_per_1000min * (4 if late else 1.25))
+                                        if f"{row.backend}:{row.model}" == ROUTE else row for row in initial.rows))
+    calls = []
+    monkeypatch.setattr(catalog, "read_view", lambda: updated if calls or not late else initial)
+
+    def respond(wire):
+        calls.append(wire)
+        return streamed(200, {"text": "First"})
+
+    _, directory = dispatch((request, replace(policy, catalog_view=initial), store), respond, duration=15, changes={
+        "audio.chunk_seconds": 8, "regions.mode": "off",
+        "hints.keywords": tuple(f"term{n}" for n in range(101)), "cloud.max_cost_usd": .003})
+    assert len(calls) == expected_posts
+    refused, = [r for r in records(directory) if r.kind == "price-evidence" and r.status.processing is Processing.UNAVAILABLE]
+    assert refused.data["tariff"]["request_billable_seconds"] == 20
+    if not late:
+        assert refused.data["tariff"]["upload_count"] == 2
+
+
+@pytest.mark.parametrize("detail", ["segment", "word"])
+def test_public_timing_basis_and_text(scribe, detail):
+    """The plan and result distinguish word-derived segments from native word intervals."""
+    request, policy, _ = scribe
+    request = request.with_values({"output.retention": "none", "output.bundle_dir": None, "features.timestamps": detail,
+                                   "regions.mode": "off"})
+    runner = TransportTools(duration=8)
+    row = catalog.read_view().candidate("elevenlabs", "scribe_v3")
+    assert row.features["timing"].status == "contract"
+    assert row.supports_timing("word") and not row.supports_timing("segment")
+    route, = engine.plan(request, policy=policy, runner=runner).plan["passes"][0]["routes"]
+    assert (route["segment_timing"], route["word_timing"]) == ("cloud-word-derived", "native")
+    payload = {"text": "你\tHello", "words": [
+        {"type": "word", "text": "你", "start": .1, "end": .2, "speaker_id": "A"},
+        {"type": "word", "text": "Hello", "start": .3, "end": .7, "speaker_id": "B"}]}
+    result = engine.result("run", engine.execute(request, policy=policy, runner=runner,
+        http_transport=HTTPTransport(transport=httpx.MockTransport(lambda _: streamed(200, payload)))))
+    assert result.status == "succeeded" and result.text == payload["text"]
+    segment, = result.segments
+    assert segment.timing_origin.value == "cloud-word-derived"
+    assert (segment.start, segment.end) == pytest.approx((.1, .7))
 
 
 @pytest.mark.parametrize("changes", [
@@ -312,6 +378,42 @@ def test_additional_pass_cost_and_key_are_isolated(scribe, monkeypatch, ceiling,
     else:
         assert not direct["utterances"] and not direct["cost"]["attempts"]
         assert direct["cost"]["estimated_cost_usd"] is None
+
+
+@pytest.mark.parametrize("ceiling,expected_scribe_posts", [(.0033, 0), (.006, 2)])
+def test_multichunk_additional_pass_checks_the_remaining_job_cap(scribe, monkeypatch, ceiling, expected_scribe_posts):
+    """A direct additional pass either fits both uploads under the shared cap or sends neither."""
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "synthetic-openai-sentinel")
+    hosts = []
+
+    def respond(wire):
+        hosts.append(wire.url.host)
+        return streamed(200, {"text": "Observed", "usage": {"cost": .0006}})
+
+    request, policy, _ = scribe
+    changes = {"routing.model": "openai:gpt-transcribe", "routing.also": (ROUTE,),
+               "audio.chunk_seconds": 8, "regions.mode": "off",
+               "hints.keywords": tuple(f"term{n}" for n in range(101)), "cloud.max_cost_usd": ceiling}
+    quote = engine.plan(request.with_values(changes), policy=policy, runner=TransportTools(duration=15))
+    assert quote.status == ("planned" if expected_scribe_posts else "unavailable")
+    dispatch(scribe, respond, duration=15, changes=changes)
+    assert hosts == ["api.openai.com"] * 2 + ["api.elevenlabs.io"] * expected_scribe_posts
+
+
+def test_multichunk_retry_keeps_the_other_upload_in_budget(scribe):
+    """One reserved rate-limit response must leave room for the retry and the other upload."""
+    calls = []
+
+    def respond(wire):
+        calls.append(wire)
+        return streamed(429, {"detail": {"status": "too_many_requests"}})
+
+    _, directory = dispatch(scribe, respond, duration=15, changes={
+        "audio.chunk_seconds": 8, "regions.mode": "off", "cloud.retry_base_seconds": 0,
+        "hints.keywords": tuple(f"term{n}" for n in range(101)), "cloud.max_cost_usd": .003})
+    assert len(calls) == 1
+    attempt, = [r.data for r in records(directory) if r.kind == "cloud-request"]
+    assert attempt["billing"] == "unverified" and attempt["wait_reason"] == "cost-ceiling-exceeded"
 
 
 def test_cli_and_evidence_can_use_direct_as_last_resort(scribe):

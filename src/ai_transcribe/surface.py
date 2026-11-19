@@ -37,7 +37,7 @@ from .local.models import resolve_model
 from .local.preflight import preflight
 from .prepare import prepare_audio_stage as prepare_audio
 from .project import project
-from .provider import ProviderPolicy, _observe, native_timing, unverifiable_price
+from .provider import ProviderPolicy, _observe, timing_basis, unverifiable_price
 from .feature_requests import required as required_features, supports as feature_supported
 from .request import RETENTION, SCHEMA, TABLE, Request, refusal
 from .resolution import RoutePlan, cloud_fallback_allowed, resolve_pass, first_refusal, with_routing_recovery
@@ -162,7 +162,7 @@ def _validate_hints(policy, engine, model):
          if capabilities is not None else len(languages) <= 1),
         ("features.speakers", policy.diarization, capabilities is not None and capabilities.diarization),
         ("features.timestamps", policy.timing != "any", policy.timing != "segment" or engine in local_engines_with_segment_timing() or candidate is not None
-         and native_timing(candidate, policy.timing, policy)
+         and timing_basis(candidate, policy.timing, policy) != "chunk-only"
          and (engine == "openrouter" or capabilities.timestamps or policy.diarization)),
     ) if enabled and not supported]
     unsupported += ["features.max_speakers" if name == "speakers" else f"features.{name}"

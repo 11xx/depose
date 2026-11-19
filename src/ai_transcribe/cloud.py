@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -30,7 +31,7 @@ from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, Opaqu
 from .engines import EngineResult, ResponseSource
 from .jobs import AttemptOutcome
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
-from .provider import Audio, cloud_price, estimate_usd, unverifiable_price
+from .provider import Audio, cloud_price, estimate_usd, unverifiable_price, upload_reservation
 from .stage_tools import identity, invalid, json_object, observe, run
 
 PRODUCER = Producer("ai-transcribe.cloud-engine", "1")
@@ -307,18 +308,22 @@ def _candidate(route, context):
     return view.candidate(route.backend, route.model)
 
 
-def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view):
+def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view, upload_seconds=None, remaining=()):
     view = pinned_view if pinned_view is not None else catalog.read_view()
     snapshot = view.snapshot
     candidate = view.candidate(route.backend, route.model)
-    upload_seconds = chunk.input_end - chunk.input_start
+    if upload_seconds is None:
+        upload_seconds = chunk.input_end - chunk.input_start
     price, cost, check = cloud_price(candidate, Audio(route.cost.duration_seconds), context.policy, snapshot,
-                                   view.digest, upload_seconds=upload_seconds)
-    billable = price.get("tariff", {}).get("request_billable_seconds", upload_seconds)
+                                   view.digest, upload_seconds=upload_seconds, uploads=remaining)
+    tariff = price.get("tariff", {})
+    billable = tariff.get("request_billable_seconds", upload_seconds)
     estimate = estimate_usd(billable, cost.usd_per_minute) if check.passed else None
+    reservation = (upload_reservation(remaining, cost.usd_per_minute, tariff.get("minimum_billable_seconds", 0))
+                   if remaining and check.passed else cost.estimated_usd)
     committed = float(context.budget.committed_usd)
     over_budget = check.passed and (context.budget.exceeds(estimate, context.policy.max_cost_usd)
-        or first_chunk and context.budget.exceeds(cost.estimated_usd, context.policy.max_cost_usd))
+        or (first_chunk or remaining) and context.budget.exceeds(reservation, context.policy.max_cost_usd))
     snapshot_ref = (yield from publish_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot", field="catalog"))
     price_data = {**price, "estimate": cost.to_dict(), "committed_usd": committed, "request_estimate_usd": estimate}
     price_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
@@ -333,7 +338,8 @@ def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view):
         problem = Problem.make(ErrorCode(reason), message,
             arguments={"route": route.id, "flag": "--max-cost", "max_cost_usd": context.policy.max_cost_usd,
                        "estimate": cost.to_dict(), "committed_usd": committed, "request_estimate_usd": estimate})
-    return estimate, price_ref, problem, corroborated_model(route.id, price) is not None
+    retry_estimate = reservation if remaining else estimate
+    return estimate, retry_estimate, price_ref, problem, corroborated_model(route.id, price) is not None
 
 
 def transport_plan(route, context):
@@ -546,10 +552,18 @@ class CloudEngine:
         started_at = time.time()
         candidate = _candidate(route, context)
         pinned_view = context.policy.catalog_view if candidate.explicit_only else None
+        durations = ()
+        if len(planned.plan.chunks) > 1 and getattr(self.adapter, "tariff", None):
+            rate = planned.plan.sample_rate
+            durations = tuple((round(chunk.input_end * rate) - round(chunk.input_start * rate)) / rate
+                              for chunk in planned.plan.chunks)
+        remaining = Counter(durations)
         for index, (chunk, adaptation) in enumerate(zip(planned.plan.chunks, adaptations)):
             context.progress("chunk", route=route.id, chunk=index + 1, chunks=len(planned.plan.chunks))
-            request_estimate, price_ref, problem, public_price = yield from _admit_price(
-                route, context, chunk, refs, first_chunk=index == 0, pinned_view=pinned_view)
+            upload_seconds = durations[index] if durations else None
+            admission = {"upload_seconds": upload_seconds, "remaining": tuple(remaining.items())}
+            request_estimate, retry_estimate, price_ref, problem, public_price = yield from _admit_price(
+                route, context, chunk, refs, first_chunk=index == 0, pinned_view=pinned_view, **admission)
             if problem is not None:
                 status = Processing.UNAVAILABLE
                 if not any(row.get("status") == "complete" for row in rows):
@@ -703,8 +717,8 @@ class CloudEngine:
             waited = 0.0
             for number in range(1, max(options["retry_max_attempts"], options["retry_rate_limit_max_attempts"]) + 1):
                 if number > 1 and pinned_view is None:
-                    request_estimate, price_ref, problem, public_price = yield from _admit_price(
-                        route, context, chunk, refs, first_chunk=False, pinned_view=None)
+                    request_estimate, retry_estimate, price_ref, problem, public_price = yield from _admit_price(
+                        route, context, chunk, refs, first_chunk=False, pinned_view=None, **admission)
                     if problem is not None:
                         status = Processing.UNAVAILABLE
                         if not any(row.get("status") == "complete" for row in rows):
@@ -771,7 +785,7 @@ class CloudEngine:
                 if retryable and status not in (Processing.SUCCEEDED, Processing.CANCELLED):
                     if number >= limit:
                         wait_reason = "attempt-limit"
-                    elif context.budget.exceeds(request_estimate, context.policy.max_cost_usd):
+                    elif context.budget.exceeds(retry_estimate, context.policy.max_cost_usd):
                         wait_reason = "cost-ceiling-exceeded"
                         problem = Problem.make(ErrorCode.COST_CEILING_EXCEEDED, "Another cloud attempt exceeds --max-cost",
                             arguments={"route": route.id, "flag": "--max-cost",
@@ -832,6 +846,10 @@ class CloudEngine:
                          "status": "complete" if status is Processing.SUCCEEDED else "partial"})
             if status is not Processing.SUCCEEDED:
                 break
+            if durations:
+                remaining[upload_seconds] -= 1
+                if not remaining[upload_seconds]:
+                    del remaining[upload_seconds]
         native_ref = (yield from publish_bytes(b"".join(json_bytes(row) for row in rows),
             extension="jsonl", role="engine-output", field="engine-output"))
         refs.append(native_ref)

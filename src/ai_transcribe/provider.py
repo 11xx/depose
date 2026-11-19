@@ -27,6 +27,8 @@ from .request import Request
 from .local.assets import LocalError, LocalPaths
 from .local.models import model_status, resolve_model
 from .local.runtime import load_lock, runtime_status
+from .prepare import SAMPLE_RATE
+from .segment import DEFAULT_PADDING_SECONDS, MIN_REGION_SECONDS, fixed_region_count
 
 
 @dataclass(frozen=True)
@@ -187,10 +189,17 @@ def estimate_usd(duration_seconds: float, usd_per_minute: float) -> float:
     return cost_upper_bound(Fraction(str(duration_seconds)) * Fraction(str(usd_per_minute)) / 60)
 
 
+def upload_reservation(uploads, rate, minimum=0):
+    """Sum the wire-decimal reservations that individual uploads commit."""
+    amounts = [(estimate_usd(max(seconds, minimum), rate), count) for seconds, count in uploads]
+    return (sum(Fraction(str(amount)) * count for amount, count in amounts)
+            if all(math.isfinite(amount) for amount, _ in amounts) else math.inf)
+
+
 def _price(rate: float | None, description: str, local: bool, query: Audio,
            policy: ProviderPolicy, snapshot: dict, snapshot_digest: Sha256, *,
            observed_on: str | None = None, sources: tuple[str, ...] = (),
-           billable_seconds: float | None = None) -> tuple[dict, CostEstimate, EligibilityCheck]:
+           billable_seconds: float | None = None, reservation=None) -> tuple[dict, CostEstimate, EligibilityCheck]:
     observed = observed_on or snapshot["date"]
     try:
         age = (date.fromisoformat(policy.scope()["as_of"]) - date.fromisoformat(observed)).days
@@ -199,7 +208,12 @@ def _price(rate: float | None, description: str, local: bool, query: Audio,
         fresh = False
     known = rate is not None and math.isfinite(rate) and rate >= 0
     verifiable = known and (local or fresh)
-    estimate = estimate_usd(query.duration_seconds if billable_seconds is None else billable_seconds, rate) if verifiable else None
+    estimate = None
+    if verifiable:
+        if reservation is not None:
+            estimate = cost_upper_bound(reservation) if isinstance(reservation, Fraction) else math.inf
+        else:
+            estimate = estimate_usd(query.duration_seconds if billable_seconds is None else billable_seconds, rate)
     if estimate is not None and not math.isfinite(estimate):
         estimate, verifiable = None, False
     cost = CostEstimate(query.duration_seconds, rate if verifiable else None, estimate, policy.max_cost_usd)
@@ -212,8 +226,22 @@ def _price(rate: float | None, description: str, local: bool, query: Audio,
     return evidence, cost, _check("price", within, reason)
 
 
+def _fixed_uploads(duration, width_seconds):
+    """Padded upload lengths and their counts on the fixed reference clock."""
+    samples = math.ceil(Fraction(str(duration)) * SAMPLE_RATE)
+    width = round(Fraction(str(width_seconds)) * SAMPLE_RATE)
+    count = fixed_region_count(samples, width, round(MIN_REGION_SECONDS * SAMPLE_RATE))
+    if count < 2:
+        return ()
+    pad = round(DEFAULT_PADDING_SECONDS * SAMPLE_RATE)
+    lengths = [(width + pad, 1), (samples - (count - 1) * width + pad, 1)]
+    if count > 2:
+        lengths.append((width + 2 * pad, count - 2))
+    return tuple((length / SAMPLE_RATE, copies) for length, copies in lengths)
+
+
 def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
-                snapshot_digest: Sha256, *, upload_seconds=None) -> tuple[dict, CostEstimate, EligibilityCheck]:
+                snapshot_digest: Sha256, *, upload_seconds=None, uploads=()) -> tuple[dict, CostEstimate, EligibilityCheck]:
     """A cloud row's price evidence, estimate and price check at the rate charged on the policy's date.
 
     A promotion is charged through its last day and the standard rate after it. The evidence of a row
@@ -231,16 +259,25 @@ def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
     duration = query.duration_seconds
     tariff = getattr(CLOUD.get(row.backend), "tariff", None)
     terms = len(policy.request["hints.keywords"])
-    details = {}
+    details, reservation = {}, None
     if tariff is not None and charged.usd_per_1000min is not None:
         exact = Fraction(str(charged.usd_per_1000min)) / 1000
         adjusted, duration, details = tariff(exact, duration, terms)
         rate = cost_upper_bound(adjusted)
+        if upload_seconds is None:
+            uploads = _fixed_uploads(query.duration_seconds, policy.request["audio.chunk_seconds"])
+        if uploads and math.isfinite(rate):
+            minimum = details.get("minimum_billable_seconds", 0)
+            reservation = upload_reservation(uploads, rate, minimum)
+            billed = sum(float(max(seconds, minimum)) * count for seconds, count in uploads)
+            duration = billed if math.isfinite(billed) else None
     evidence, cost, check = _price(rate, row.price, False, query, policy, snapshot,
                                    snapshot_digest, observed_on=charged.observed_on, sources=charged.sources,
-                                   billable_seconds=duration)
+                                   billable_seconds=duration, reservation=reservation)
     if details:
         evidence["tariff"] = {**details, "billable_seconds": duration}
+        if uploads:
+            evidence["tariff"]["upload_count"] = sum(count for _, count in uploads)
         if upload_seconds is not None:
             evidence["tariff"]["request_billable_seconds"] = max(upload_seconds, details["minimum_billable_seconds"])
     if row.public_quote is not None:
@@ -280,10 +317,10 @@ def _cloud_routes(query, policy, view):
     routes = []
     for row in view.rows:
         capabilities = row.capabilities
-        segment = "native" if native_timing(row, "segment", policy) else "chunk-only"
-        word = "native" if native_timing(row, "word", policy) else "unavailable"
+        segment = timing_basis(row, "segment", policy)
+        word = timing_basis(row, "word", policy)
         supported = (input_error(row.backend, request) is None
-                     and (policy.timing != "segment" or segment == "native")
+                     and (policy.timing != "segment" or segment != "chunk-only")
                      and (policy.timing != "word" or word == "native" or _aligner_available(policy))
                      and (request["hints.prompt"] is None or capabilities.prompt)
                      and (not request["hints.keywords"] or capabilities.keywords)
@@ -320,11 +357,11 @@ def _cloud_routes(query, policy, view):
     return routes
 
 
-def native_timing(row, detail, policy):
-    """Whether a cloud route returns native `detail` timing for the provider options the request forwards on it."""
+def timing_basis(row, detail, policy):
+    """The timing basis available with the options the request forwards on this route."""
     spec = (policy.features or {}).get("speakers")
     speakers = policy.diarization or spec is not None and supports(row, "speakers", spec, timing=policy.timing)
-    return row.supports_timing(detail, provider_options(row, speakers=speakers,
+    return row.timing_basis(detail, provider_options(row, speakers=speakers,
                                                         mai_diarization=policy.mai_diarization))
 
 

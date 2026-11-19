@@ -18,8 +18,14 @@ from .prepare import PreparedAudio
 from .stage_tools import invalid, observe
 
 MIN_REGION_SECONDS = 2.0
+DEFAULT_PADDING_SECONDS = 1.0
 
 PLANNER = Producer("ai-transcribe.chunk-planner", "1")
+
+
+def fixed_region_count(samples, width, minimum):
+    count, tail = divmod(samples, width)
+    return count + (tail > 0 and (count == 0 or tail >= minimum))
 
 
 class Segmenter(Protocol):
@@ -38,9 +44,8 @@ class FixedSegmenter:
         minimum = minimum_samples(self.min_region_seconds, reference.sample_rate)
         if width < minimum:
             raise invalid("region_seconds", "Fixed region width must meet the minimum duration")
-        bounds = [*range(0, reference.samples, width), reference.samples]
-        if len(bounds) > 2 and bounds[-1] - bounds[-2] < minimum:
-            bounds.pop(-2)
+        count = fixed_region_count(reference.samples, width, minimum)
+        bounds = [*(index * width for index in range(count)), reference.samples]
         regions = tuple(SpeechRegion(OpaqueId.mint(IdKind.RECORD), start / reference.sample_rate,
                             end / reference.sample_rate,
                             Classification.UNCLASSIFIED, Selection.SELECTED,
@@ -146,7 +151,7 @@ def _bound(seconds: float, reference: PreparedAudio) -> int:
 
 
 def plan_chunks_stage(reference: PreparedAudio, segmentation: SegmentedAudio, *,
-                      limits: EngineLimits, padding_seconds: float = 1.0):
+                      limits: EngineLimits, padding_seconds: float = DEFAULT_PADDING_SECONDS):
     _same_reference(reference, segmentation.reference_sha256, reference.samples, reference.sample_rate)
     speech_map = segmentation.speech_map
     if speech_map.duration != reference.duration:

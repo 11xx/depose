@@ -171,7 +171,7 @@ def _contract(name, transport, supported, **fields):
 
 
 def _timing(transport, details):
-    """Timing with its native details; the finest is its output scope."""
+    """Available timing details; the finest is its output scope."""
     return _contract("timing", transport, details, output_scope=details[-1] if details else None,
                      parameters={"detail": Parameter("enum", values=details)} if details else {})
 
@@ -185,7 +185,8 @@ def cloud_support(candidate):
         result[name] = _contract(name, backend, supported)
     if caps.diarization:
         result["speakers"] = _contract("speakers", backend, True, output_scope="chunk")
-    details = tuple(detail for detail in ("segment", "word") if candidate.supports_timing(detail))
+    details = tuple(detail for detail in ("segment", "word")
+                    if candidate.timing_basis(detail) not in ("chunk-only", "unavailable"))
     result["timing"] = _timing(backend, details)
     timing = candidate.structured_timing
     if timing:

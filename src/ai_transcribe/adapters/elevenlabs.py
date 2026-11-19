@@ -8,7 +8,7 @@ from itertools import groupby
 
 from ..cloud_turns import speaker_label
 from ..stage_tools import invalid
-from .contract import Reading, join_utterances
+from .contract import Reading
 from .multipart import multipart_request
 
 BACKEND = "elevenlabs"
@@ -46,45 +46,60 @@ def _interval(value, chunk):
     return {}
 
 
-def _segment(text, tokens, chunk, speaker):
+def _segment(text, fragments, chunk, speaker):
     words = []
-    for token in tokens:
+    for token, fragment in fragments:
         if token["type"] != "word":
             continue
-        word = {"word": token["text"], **_interval(token, chunk)}
+        word = {"word": token["text"], "text_fragment": fragment, **_interval(token, chunk)}
         score = token.get("logprob")
         if type(score) in (int, float) and math.isfinite(score) and score <= 0:
             word["logprob"] = score
         words.append(word)
-    segment = {"text": text, "words": words, "word_joiner": " ", "word_timing_origin": "native-cloud-word"}
+    segment = {"text": text, "words": words, "verbatim_fragments": True, "word_timing_origin": "native-cloud-word"}
     speaker_label(segment, speaker, chunk, enabled=True)
     return segment
+
+
+def _fragments(text, tokens):
+    """Bind observed lexical and event tokens to their exact transcript slices."""
+    spans = []
+    cursor = 0
+    for token in tokens:
+        value = token["text"]
+        if not value.strip():
+            continue
+        if token["type"] == "spacing":
+            return
+        while cursor < len(text) and text[cursor].isspace() and not text.startswith(value, cursor):
+            cursor += 1
+        if not text.startswith(value, cursor):
+            return
+        spans.append((cursor, token))
+        cursor += len(value)
+    if not spans or text[cursor:].strip():
+        return
+    boundaries = [0, *(start for start, _ in spans[1:]), len(text)]
+    return [(token, text[left:right]) for (_, token), left, right in zip(spans, boundaries, boundaries[1:])]
 
 
 def _segments(text, tokens, chunk, speakers):
     if not text:
         return []
-    if not tokens or "".join(token["text"] for token in tokens) != text:
+    fragments = _fragments(text, tokens)
+    if fragments is None:
         return [_segment(text, (), chunk, None)]
-    # Spacing and event tokens participate in matching the authoritative text but
-    # carry no lexical word or inferred speaker of their own.
-    labelled = []
-    speaker = None
-    for token in tokens:
-        if token["type"] == "word":
-            speaker = _string(token.get("speaker_id")) if speakers else None
-        labelled.append((speaker, token))
+
+    def attribution(member):
+        token, _ = member
+        return token["type"], _string(token.get("speaker_id")) if speakers else None
+
     segments = []
-    for speaker, group in groupby(labelled, key=lambda item: item[0]):
-        members = [token for _, token in group]
-        piece = "".join(token["text"] for token in members)
-        if piece.strip():
-            segments.append(_segment(piece.strip(), members, chunk, speaker))
-    if len(segments) > 1 and join_utterances(item["text"] for item in segments) == text:
-        return segments
-    word_speakers = {label for label, token in labelled if token["type"] == "word"}
-    speaker = next(iter(word_speakers)) if len(word_speakers) == 1 else None
-    return [_segment(text, tokens, chunk, speaker)]
+    for (_, speaker), group in groupby(fragments, key=attribution):
+        members = list(group)
+        piece = "".join(fragment for _, fragment in members)
+        segments.append(_segment(piece, members, chunk, speaker))
+    return segments
 
 
 class ElevenLabsAdapter:

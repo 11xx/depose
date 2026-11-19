@@ -717,6 +717,7 @@ language_hints = "any"
 keywords = true
 timestamps = true
 diarization = true
+segment_timing_from_words = true
 
 [cloud.price]
 description = "USD 0.20/audio-hour base; admit USD 0.25/hour with keyterms, minimum 20 seconds per POST above 100 terms."

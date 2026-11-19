@@ -218,7 +218,8 @@ def _cloud(value, shared):
     if isinstance(hints, str) and hints != "any":
         raise ValueError(f"{capabilities.where}: `language_hints` is a count or \"any\"")
     flags = {name: capabilities.take(name, False, bool)
-             for name in ("prompt", "keywords", "formatting_prompt", "timestamps", "diarization")}
+             for name in ("prompt", "keywords", "formatting_prompt", "timestamps", "diarization",
+                          "segment_timing_from_words")}
     capabilities.done()
     advertised = None
     if "advertised" in table.rest:

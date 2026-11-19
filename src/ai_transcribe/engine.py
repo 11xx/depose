@@ -8,7 +8,6 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import catalog, everyday
-from .adapters.contract import join_utterances
 from .acquire import probe_media_stage
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status, cost_upper_bound
 from .evidence import _projection
@@ -21,8 +20,8 @@ from .pipeline.runner import Runner
 from .pipeline.scratch import scoped, spooled_source
 from .request import RETENTION, Request
 from .resolution import RoutePlan, resolve_pass
-from .result import (REFUSALS, Bundle, Cost, Result, primary_reading, reading_language, refused, reported_model,
-                     segments, status_word)
+from .result import (REFUSALS, Bundle, Cost, Result, primary_reading, projection_text, reading_language, refused,
+                     reported_model, segments, status_word)
 from .stage_tools import invalid, json_object, run as run_tool, subprocess_runner
 from .surface import admit, execute_private, pass_selections, plan_digest, provide, requested_plan
 
@@ -94,7 +93,7 @@ def _private_result(request, values, cost):
     if route is None and data.get("backend") and data.get("model"):
         route = f"{data['backend']}:{data['model']}"
     reported = reported_model(data, route)
-    text = join_utterances(row.text for row in projection.utterances) if projection else None
+    text = projection_text(projection.header, projection.utterances) if projection else None
     if not text and status.processing is Processing.FAILED:
         status = replace(status, result_kind=ResultKind.NONE)
     return Result("run", status_word(status, problems), problems=problems, request_sha256=request.digest(), text=text,
@@ -137,7 +136,7 @@ def result(operation: str, outcome: Outcome) -> Result:
         route = primary["route"]
         header, rows = _projection(everyday._artifact_bytes(outcome.bundle, manifest, primary["projection"]["path"]))
         utterances = tuple(row for row in rows if row.kind == "utterance")
-        text = join_utterances(row.text for row in utterances)
+        text = projection_text(header, utterances)
         intervals = segments(utterances)
         reported = reported_model(inference, route)
         language = reading_language(inference, header, {f"records/{r.id}.json": r for r in records})
@@ -234,19 +233,22 @@ def _plan(request, policy, runner):
 
 
 def _plan_document(plans, digest) -> dict:
-    def public_price(route):
+    def route_details(route):
         evidence = route["price_evidence"]
-        return {"price_evidence": evidence} if "public_quote" in evidence else {}
+        details = {"price_evidence": evidence} if "public_quote" in evidence else {}
+        if route["segment_timing"] == "cloud-word-derived":
+            details.update(segment_timing=route["segment_timing"], word_timing=route["word_timing"])
+        return details
 
     return {"sha256": digest, "passes": [{
         "selection": entry["route"] or f"preset:{entry['preset']}",
         "duration_seconds": entry["duration_seconds"],
         "routes": [{"route": planned["route"]["id"], "activation": planned["activation"],
                     "estimated_usd": planned["route"]["cost"]["estimated_usd"],
-                    **public_price(planned["route"])} for planned in entry["routes"]],
+                    **route_details(planned["route"])} for planned in entry["routes"]],
         "skipped": [{"route": skipped["route"]["id"], "reason": skipped["reason"],
                      "eligibility_reasons": skipped["eligibility_reasons"],
-                     **public_price(skipped["route"])} for skipped in entry["skipped"]],
+                     **route_details(skipped["route"])} for skipped in entry["skipped"]],
     } for entry in plans]}
 
 

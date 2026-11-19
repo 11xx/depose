@@ -93,6 +93,8 @@ class CatalogView:
         cloud = []
         for candidate in self.rows:
             row = asdict(candidate)
+            if not row["capabilities"]["segment_timing_from_words"]:
+                del row["capabilities"]["segment_timing_from_words"]
             if row["public_quote"] is None:
                 del row["public_quote"]
             if not row["explicit_only"]:

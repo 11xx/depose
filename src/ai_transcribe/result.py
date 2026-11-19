@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any, Literal
 
+from .adapters.contract import join_utterances
 from .domain import ErrorCode, Problem, Processing, ResultKind, Sha256, Status, TimingOrigin, Wire, absent_when_none
 
 SCHEMA = "ai-transcribe-result/1"
@@ -45,6 +47,24 @@ class Segment(Wire):
 
 def segments(utterances):
     return tuple(Segment(row.text, row.start, row.end, row.timing_origin, row.speaker) for row in utterances)
+
+
+def projection_text(header, utterances):
+    if not header.options.get("verbatim_fragments"):
+        return join_utterances(row.text for row in utterances)
+    units = header.options.get("source_units", {})
+
+    def verbatim_window(row):
+        unit = units.get(str(row.id), {})
+        return unit.get("window") if unit.get("verbatim_fragments") else None
+
+    text = ""
+    for window, group in groupby(utterances, key=verbatim_window):
+        piece = "".join(row.text for row in group) if window else join_utterances(row.text for row in group)
+        if text and piece and not (text[-1].isspace() or piece[0].isspace()):
+            text += " "
+        text += piece
+    return text
 
 
 @dataclass(frozen=True)

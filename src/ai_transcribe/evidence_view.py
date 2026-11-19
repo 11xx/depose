@@ -10,6 +10,7 @@ from .domain import ChunkPlan, Coverage, Reference, ReviewFlag, SchemaError, Sha
 from .evidence import inspect_bundle, primary_projection
 from .everyday import _cost_outcome
 from .project import Projection
+from .result import projection_text
 from .segment import PlannedAudio
 from .summary import coverage_summary
 
@@ -335,6 +336,7 @@ def _reading(artifact, header, rows, records, attempts, pass_entry, contribution
                          "input_readings": [item["path"] for item in contribution.data["consumed"]
                                             if item["path"].startswith("projections/")]} if contribution else None,
         "utterances": utterances,
+        **({"text": projection_text(header, projection.utterances)} if options.get("verbatim_fragments") else {}),
         **({"audio_events": audio_events} if audio_events else {}),
         "coverage": {**coverage_info, "records": [row.to_dict() for row in coverage]},
         "review_flags": flag_rows,

@@ -21,6 +21,7 @@ class ModelCapabilities:
     formatting_prompt: bool = False
     timestamps: bool = False
     diarization: bool = False
+    segment_timing_from_words: bool = False
 
 
 @dataclass(frozen=True)
@@ -212,7 +213,17 @@ class ModelCandidate:
             qualification = self.structured_timing
             return (qualification is not None and detail in qualification.granularities
                     and (options is None or qualification.admits(options)))
+        if detail == "segment" and self.capabilities.segment_timing_from_words:
+            return False
         return self.capabilities.timestamps or detail == "segment" and self.capabilities.diarization
+
+    def timing_basis(self, detail: str, options: Mapping[str, object] | None = None) -> str:
+        if self.supports_timing(detail, options):
+            return "native"
+        if (detail == "segment" and self.capabilities.segment_timing_from_words
+                and self.supports_timing("word", options)):
+            return "cloud-word-derived"
+        return "chunk-only" if detail == "segment" else "unavailable"
 
 
 @dataclass(frozen=True)

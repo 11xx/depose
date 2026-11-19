@@ -313,7 +313,8 @@ def _owned_text(utterances, units, plan, completed, language, *, empty_windows=(
     by_chunk = {chunk.id: [] for chunk in plan.chunks}
     for utterance in utterances:
         by_chunk[units[str(utterance.id)]["window"]].append(utterance)
-    texts = {identifier: " ".join(u.text for u in items)
+    verbatim = {unit["window"] for unit in units.values() if unit.get("verbatim_fragments")}
+    texts = {identifier: ("" if identifier in verbatim else " ").join(u.text for u in items)
              if (items or identifier in empty_windows) and identifier in completed
              and all(u.timing_origin is TimingOrigin.CHUNK_ONLY and not u.words for u in items)
              else None for identifier, items in by_chunk.items()}
@@ -323,7 +324,7 @@ def _owned_text(utterances, units, plan, completed, language, *, empty_windows=(
         identifier = units[str(utterance.id)]["window"]
         cut = cuts.get(identifier, 0)
         if cut:
-            cuts[identifier] = max(0, cut - len(utterance.text) - 1)
+            cuts[identifier] = max(0, cut - len(utterance.text) - (identifier not in verbatim))
             utterance = replace(utterance, text=utterance.text[min(cut, len(utterance.text)):])
             if not utterance.text.strip():
                 continue
@@ -413,11 +414,14 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         offset = starts[identifier]
         native_words = native.get("words") or []
         words, observed = [], []
+        fragments = [] if native.get("verbatim_fragments") else None
         word_origin = TimingOrigin(native.get("word_timing_origin",
             "aligned" if native.get("timing_origin") == "aligned" else "engine"))
         for word in native_words:
             if word.get("start") is None or word.get("end") is None:
                 words.append(TranscriptWord(word["word"], None, None, TimingOrigin.UNTIMED))
+                if fragments is not None:
+                    fragments.append(word["text_fragment"])
                 continue
             start, end = offset + word["start"], offset + word["end"]
             midpoint = (start + end) / 2
@@ -426,8 +430,13 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                 if value:
                     observed.append((len(words), *value))
                 words.append(TranscriptWord(word["word"], source(start), source(end), word_origin))
+                if fragments is not None:
+                    fragments.append(word["text_fragment"])
         if native_words and not words:
             continue
+        text = native["text"]
+        if fragments is not None and len(words) != len(native_words):
+            text = "".join(fragments)
         timed_words = [word for word in words if word.start is not None]
         if timed_words:
             origin = word_origin
@@ -436,13 +445,14 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                 origin = TimingOrigin.CLOUD_WORD_DERIVED
             else:
                 start, end = min(w.start for w in timed_words), max(w.end for w in timed_words)
-            text = native["text"] if len(words) == len(native_words) else native.get("word_joiner", "").join(w.text for w in words)
+            if fragments is None and len(words) != len(native_words):
+                text = native.get("word_joiner", "").join(w.text for w in words)
         elif native.get("start") is not None and native.get("end") is not None:
             start, end = source(offset + native["start"]), source(offset + native["end"])
-            text, origin = native["text"], TimingOrigin(native.get("segment_timing_origin", "engine"))
+            origin = TimingOrigin(native.get("segment_timing_origin", "engine"))
         else:
             start, end = source(chunk.core_start), source(chunk.core_end)
-            text, origin = native["text"], TimingOrigin.CHUNK_ONLY
+            origin = TimingOrigin.CHUNK_ONLY
         if (start, end) not in attribution_cache:
             regions = tuple(region for region in speech_map.regions
                             if (source(region.start) <= start < source(region.end) if start == end
@@ -463,7 +473,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
         source_units[str(utterance.id)] = {"window": identifier,
             "segment_index": row.get("segment_index", native.get("_source_index")),
             **{key: native[key] for key in ("fragment_indices", "provider_span_input_seconds", "text_timing_basis",
-                                           "speaker_scope", "speaker_id") if key in native}}
+                                           "speaker_scope", "speaker_id", "verbatim_fragments") if key in native}}
 
         by_chunk[identifier].append(utterance)
         conflict_reviews(utterance, start, end)
@@ -572,6 +582,8 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                                **({"chunk_text_overlap": ownership} if ownership is not None else {}),
                                "timing": "native-seconds-plus-worker-sample-offset-through-reference-clock",
                                "source_units": source_units,
+                               **({"verbatim_fragments": True} if any(
+                                   u.get("verbatim_fragments") for u in source_units.values()) else {}),
                                **({"speaker_scope": "chunk-local"} if any(
                                    u.get("speaker_scope") == "chunk-local" for u in source_units.values()) else {})},
                               schema="ai-transcribe-transcript/2")
