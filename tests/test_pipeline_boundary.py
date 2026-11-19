@@ -1446,3 +1446,213 @@ def test_pipeline_fallback_keeps_typed_cause_and_only_eligible_profiles(media, m
         (ErrorCode.ENGINE_NOT_INSTALLED, "runtime.lock"),
     ]
     assert fallbacks == ()
+
+
+def test_chunk_plans_preserve_exact_sample_caps_and_source_lineage(media):
+    from dataclasses import replace
+
+    from ai_transcribe.domain import Classification, Selection, SpeechMap, SpeechRegion
+    from ai_transcribe.pipeline.retention import MemorySink
+    from support.regions import MapSegmenter
+
+    source, work = media
+    execution = Runner(MemorySink())
+    producer = Producer("sample-planner", "1")
+    tools = TransportTools(duration=10)
+
+    def refuse(stage, field, reason):
+        with pytest.raises((AttributeError, TypeError, ValueError, ProviderFailure)) as error:
+            execution.run(stage)
+        assert isinstance(error.value, ProviderFailure)
+        assert error.value.problem.field == field and reason in error.value.problem.message
+
+    acquired = execution.run(acquire_local_stage(source, retain_source=False, runner=tools))
+    with execution.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as reference:
+        metadata = {"label_regions": [], "active_labels": {}, "region_observations": {},
+                    "disagreements": [], "passes": [], "vocal_track": {"samples": reference.samples, "runs": []}}
+        options = {"min_region_seconds": 1, "region_policy": {"mode": "gate"},
+                   "region_policy_qualification": {"revision": "example-qualification"}, **metadata}
+        regions = tuple(SpeechRegion(OpaqueId.mint(IdKind.RECORD), left, right,
+            Classification.UNCLASSIFIED, Selection.SELECTED if keep else Selection.NOT_SELECTED, "synthetic map")
+            for left, right, keep in ((0, 2, False), (2, 8, True), (8, 10, False)))
+        mapping = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration, producer, (reference.record,),
+                            regions, options)
+        try:
+            segmented = execution.run(segment_audio_stage(reference, segmenter=MapSegmenter(mapping)))
+        except ProviderFailure as error:
+            pytest.fail(f"Qualified speech map could not be retained: {error}")
+        record = execution.observations.records[segmented.record.path]
+        assert record.data["speech_map"] == mapping.to_dict()
+        assert record.options == {**{key: value for key, value in options.items() if key not in metadata},
+                                  "options_from": "data.speech_map"}
+
+        shorter = replace(mapping, duration=8, regions=regions[:2])
+        for invalid_map in (shorter, replace(mapping, references=()),
+                            replace(mapping, regions=(regions[0], replace(regions[1], id=regions[0].id), regions[2]))):
+            refuse(segment_audio_stage(reference, segmenter=MapSegmenter(invalid_map)), "segmentation", "full-duration map")
+        refuse(plan_chunks_stage(reference, replace(segmented, speech_map=shorter), limits=EngineLimits(producer)),
+               "segmentation", "duration differs")
+        refuse(plan_chunks_stage(reference, segmented, limits=EngineLimits(producer, max_input_seconds=.000001)),
+               "engine_limits", "contains no reference samples")
+        corrupt = SimpleNamespace(to_bytes=lambda: b'{"engine":false}')
+        refuse(plan_chunks_stage(reference, segmented, limits=corrupt), "engine_limits", "valid recorded engine limits")
+        fractional = .5 / (reference.sample_rate * 1_000_000)
+        zero_width = replace(mapping, regions=(replace(regions[1], start=0, end=fractional),
+            replace(regions[0], start=fractional, end=10)))
+        refuse(plan_chunks_stage(reference, replace(segmented, speech_map=zero_width), limits=EngineLimits(producer)),
+               "segmentation", "must contain reference samples")
+
+        def retained(stage):
+            try:
+                value = execution.run(stage)
+            except (AttributeError, KeyError, TypeError, ValueError, ProviderFailure) as error:
+                pytest.fail(f"Qualified chunk limits did not retain a usable plan: {error}")
+            evidence = execution.observations.records[value.record.path]
+            assert evidence.data["plan"] == value.plan.to_dict()
+            assert evidence.references == value.plan.references and evidence.options == value.plan.options
+            return value
+
+        def geometry(plan):
+            rate = reference.sample_rate
+            return [(item.id, item.parent_id, *(round(getattr(item, name) * rate) for name in (
+                        "core_start", "core_end", "input_start", "input_end"))) for item in plan.chunks]
+
+        exact = retained(plan_chunks_stage(reference, segmented, limits=EngineLimits(producer, max_input_seconds=8)))
+        rate = reference.sample_rate
+        assert geometry(exact.plan) == [("chunk-2", None, 2 * rate, 8 * rate, rate, 9 * rate)]
+        assert exact.plan.parents == ()
+        assert exact.vocal_track == metadata["vocal_track"]
+        assert exact.plan.options | {"region_policy": options["region_policy"],
+            "region_policy_qualification": options["region_policy_qualification"],
+            "vocal_track_reference": segmented.record.to_dict()} == exact.plan.options
+
+        limits = EngineLimits(producer, max_input_seconds=6, max_input_samples=5 * rate)
+        split = retained(plan_chunks_stage(reference, segmented, limits=limits))
+        assert geometry(split.plan) == [
+            ("chunk-2.1", "chunk-2", 2 * rate, 5 * rate, rate, 6 * rate),
+            ("chunk-2.2", "chunk-2", 5 * rate, 8 * rate, 4 * rate, 9 * rate),
+        ]
+        assert split.plan.parents == exact.plan.chunks
+        narrow = retained(plan_chunks_stage(reference, segmented, limits=EngineLimits(
+            producer, max_input_samples=8 * rate - 1)))
+        assert len(narrow.plan.chunks) == 2 and narrow.plan.parents == exact.plan.chunks
+
+        rebound = retained(bound_plan_stage(reference, exact, max_input_seconds=5))
+        assert geometry(rebound.plan) == geometry(split.plan)
+        assert rebound.plan.parents == exact.plan.chunks
+        assert rebound.plan.references == (*exact.plan.references, exact.record)
+        assert rebound.plan.options["source_plan_id"] == str(exact.plan.id)
+
+        old_options = {key: value for key, value in split.plan.options.items() if key != "vocal_track_reference"}
+        legacy = replace(split, plan=replace(split.plan, options={**old_options, "vocal_track": split.vocal_track}))
+        unchanged = retained(bound_plan_stage(reference, legacy, max_input_seconds=5))
+        assert unchanged.plan.chunks == split.plan.chunks and unchanged.plan.parents == split.plan.parents
+        assert "vocal_track" not in unchanged.plan.options
+        assert unchanged.plan.options.get("vocal_track_reference") == segmented.record.to_dict()
+        assert unchanged.vocal_track == split.vocal_track
+
+        narrower = retained(bound_plan_stage(reference, split, max_input_seconds=4))
+        assert geometry(narrower.plan) == [
+            ("chunk-2.1.1", "chunk-2", 2 * rate, 4 * rate, rate, 5 * rate),
+            ("chunk-2.1.2", "chunk-2", 4 * rate, 5 * rate, 3 * rate, 6 * rate),
+            ("chunk-2.2.1", "chunk-2", 5 * rate, 7 * rate, 4 * rate, 8 * rate),
+            ("chunk-2.2.2", "chunk-2", 7 * rate, 8 * rate, 6 * rate, 9 * rate),
+        ]
+        assert narrower.plan.parents == split.plan.parents
+
+    tools = TransportTools(duration=1 / 16000)
+    acquired = execution.run(acquire_local_stage(source, retain_source=False, runner=tools))
+    with execution.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as reference:
+        segmented = execution.run(segment_audio_stage(reference))
+        tiny = retained(plan_chunks_stage(reference, segmented, limits=EngineLimits(producer, max_input_samples=1),
+                                          padding_seconds=0))
+        assert tiny.plan.samples == 1
+        assert geometry(tiny.plan) == [("chunk-1", None, 0, 1, 0, 1)]
+
+
+def test_detector_selection_binds_sample_partition_and_each_qualifying_supplier(media):
+    from dataclasses import replace
+
+    from ai_transcribe.domain import Classification, Selection
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.region_policy import DEFAULT_QUALIFICATION, RegionPolicy
+    from ai_transcribe.regions import RegionSegmenter
+    from ai_transcribe.segment import SegmentedAudio
+    from support.regions import low, region_map_stage, vocal
+
+    source, work = media
+    execution = Runner(MemorySink())
+    tools = TransportTools(duration=10)
+    acquired = execution.run(acquire_local_stage(source, retain_source=False, runner=tools))
+
+    with execution.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as reference:
+        rate = reference.sample_rate
+        suppliers = {name: Producer(f"synthetic-{name}", "1") for name in ("speech", "singing", "music")}
+
+        def detected(cells, name):
+            path = work / name
+            mapping = execution.run(region_map_stage(reference, cells, keep_track=True, track_path=path))
+            regions = tuple(replace(region, labels=tuple(replace(label, detector=suppliers[label.label])
+                for label in region.labels)) for region in mapping.regions)
+            mapping = replace(mapping, regions=regions)
+            return SegmentedAudio(mapping, Reference(f"records/{mapping.id}.json"), reference.content.sha256,
+                                  vocal_path=path)
+
+        observed = detected([vocal(2), low(8), vocal(10, singing=True)], "mixed.track")
+        outside = detected([low(3), vocal(6), low(10)], "edges.track")
+        partial = detected([low(3), (6, {}, Classification.UNKNOWN), vocal(10)], "partial.track")
+
+        def select(source, policy):
+            try:
+                return RegionSegmenter(source, policy).segment(reference)
+            except (AttributeError, TypeError, ValueError, ProviderFailure) as error:
+                pytest.fail(f"Qualified region map did not retain a closed selection: {error}")
+
+        by_default = select(observed, RegionPolicy())
+        assert by_default.options.get("region_policy_qualification") == DEFAULT_QUALIFICATION
+        assert by_default.references == (reference.record, observed.record)
+        assert [region.classification for region in by_default.regions] == [Classification.UNCLASSIFIED]
+        assert by_default.regions[0].selection_reason == "observe: full-duration selection"
+        absent = select(None, RegionPolicy())
+        assert absent.references == (reference.record,)
+        assert [region.classification for region in absent.regions] == [Classification.UNCLASSIFIED]
+        observed_partial = select(partial, RegionPolicy())
+        assert [region.classification for region in observed_partial.regions] == [Classification.UNKNOWN]
+
+        off = select(observed, RegionPolicy(mode="off"))
+        assert off.references == (reference.record,)
+        assert off.options["region_policy"]["mode"] == "off" and "vocal_track" not in off.options
+
+        spaces = RegionPolicy(mode="gate", min_skip_seconds=2, bridge_seconds=0, padding_seconds=0)
+        for wrong in (replace(observed.speech_map, references=(observed.record,)),
+                      replace(observed.speech_map, duration=8, regions=observed.speech_map.regions[:2])):
+            with pytest.raises(ValueError, match="region partition must describe the prepared reference"):
+                RegionSegmenter(replace(observed, speech_map=wrong), spaces).segment(reference)
+
+        gated_partial = select(partial, spaces)
+        assert [(r.start, r.end, r.classification) for r in gated_partial.regions] == [
+            (0, 3, Classification.NON_SPEECH), (3, 10, Classification.UNKNOWN),
+        ]
+
+        for detector, geometry, frame_spans, counts in (
+            (observed, [(0, 2, True), (2, 8, False), (8, 10, True)], [(200, 800)], [6 * rate]),
+            (outside, [(0, 3, False), (3, 6, True), (6, 10, False)], [(0, 300), (600, 1000)], [3 * rate, 4 * rate]),
+        ):
+            choice = select(detector, spaces)
+            assert [(region.start, region.end, region.selection is Selection.SELECTED)
+                    for region in choice.regions] == geometry
+            assert choice.references == (reference.record, detector.record)
+            assert choice.options.get("region_policy") == spaces.to_dict()
+            assert "region_policy_qualification" not in choice.options
+            decisions = choice.options["selection_decisions"]
+            omitted = [decisions[str(region.id)] for region in choice.regions if region.selection is Selection.NOT_SELECTED]
+            assert [item.get("frame_range") for item in omitted] == [list(bounds) for bounds in frame_spans]
+            assert [item.get("candidate_frame_range") for item in omitted] == [list(bounds) for bounds in frame_spans]
+            assert [item.get("vocal_score_statistics", {}).get("samples") for item in omitted] == counts
+            assert [item.get("candidate_span") for item in omitted] == [
+                {"start": a * (rate // 100), "end": b * (rate // 100)} for a, b in frame_spans
+            ]
+            assert all(item["detectors"] == [suppliers[member].to_dict() for member in ("speech", "singing")]
+                       for item in omitted)
+            assert all(region.classification is (Classification.NON_SPEECH if region.selection is Selection.NOT_SELECTED
+                                                  else Classification.UNCLASSIFIED) for region in choice.regions)
