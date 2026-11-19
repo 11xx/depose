@@ -544,7 +544,7 @@ def test_source_deposit_refusal_retains_whether_the_request_started(monkeypatch,
         assert refusal.value.indeterminate is started
 
 
-def _synthetic_hold_exchange(tmp_path, *, format_id="opus", case_sensitive=True):
+def _synthetic_hold_exchange(tmp_path, *, format_id="opus", case_sensitive=True, body=b"a"):
     from ai_transcribe.custody import subject
     from ai_transcribe.mediahold import Client
     from ai_transcribe.stage_tools import observe
@@ -555,13 +555,12 @@ def _synthetic_hold_exchange(tmp_path, *, format_id="opus", case_sensitive=True)
     }))
     client = Client(cli.config, invoke=cli)
     path = tmp_path / "example.webm"
-    body = b"a"
     path.write_bytes(body)
     digest = str(Sha256.of(body))
     request = client.request("fixture-deposit", [subject(observe(path))])
     request["deposit"] = [{"artifacts": [{
         "artifact_id": "source", "child_id": None, "role": "media", "format_id": format_id,
-        "container": "webm", "streams": [], "size": 1, "sha256": digest, "source_path": str(path),
+        "container": "webm", "streams": [], "size": len(body), "sha256": digest, "source_path": str(path),
     }]}]
     receipt = client.execute("deposit", request)
     return client, cli, request, receipt
@@ -889,3 +888,583 @@ def test_custody_attachment_binds_a_single_thin_bundle_to_its_original_job(tmp_p
         with pytest.raises(ProviderFailure) as refusal:
             check(path_name=name, **changes)
         assert refusal.value.problem.field == "custody" and reason in refusal.value.problem.message
+
+
+def _custody_replay_input(directory, source, *, retain=False):
+    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from ai_transcribe.evidence import EvidenceWriter
+    from ai_transcribe.stage_tools import observe
+
+    producer = Producer("synthetic capture", "1")
+    job = OpaqueId.mint(IdKind.JOB)
+    acquisition = EvidenceRecord(OpaqueId.mint(IdKind.ACQUISITION), "acquisition", producer,
+        {"local_path": str(source)}, Status(), (), {
+            "observation": {"content": observe(source).to_dict(), "container": "webm"},
+            "format_id": "251",
+        })
+    with EvidenceWriter(directory, job_id=job, producer=producer) as writer:
+        if retain:
+            source_bytes = source.read_bytes()
+            candidates = [bytes([n]) * len(source_bytes) for n in range(16)]
+            ordered = sorted(candidates, key=lambda value: str(Sha256.of(value)))
+            assert str(Sha256.of(ordered[0])) < str(Sha256.of(source_bytes)) < str(Sha256.of(ordered[-1]))
+            for distractor in (ordered[0], ordered[-1]):
+                writer.add_bytes(distractor, extension="bin", role="unrelated")
+            writer.add_bytes(source_bytes, extension="webm", role="acquired-media")
+        writer.add_record(acquisition)
+        manifest = writer.finish()
+    return manifest, acquisition
+
+
+def _custody_replay_attachment(source, manifest, acquisition, target, *, source_bytes=None, pcm_bytes=None, data=None):
+    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Status
+    from ai_transcribe.evidence import EvidenceWriter
+    from ai_transcribe.jobs import CustodyLocation
+
+    original = read_bytes(source / "manifest.json")
+    digest = Sha256.of(original)
+    changes = data or {}
+    identifier = OpaqueId.parse(changes.get("acquisition_id", str(acquisition.id)))
+    with EvidenceWriter(target, job_id=manifest.job_id, producer=manifest.producer) as writer:
+        binding = writer.add_bytes(original, extension="json", role="source-manifest")
+        values = {"disposition": "retained-locally", "identity": acquisition.data["observation"]["content"],
+                  "source_bundle": {"id": str(manifest.id), "manifest_sha256": str(digest), "manifest": binding.to_dict()},
+                  "acquisition_id": str(identifier)}
+        references = [binding]
+        if source_bytes is not None:
+            local = writer.add_bytes(source_bytes, extension="webm", role="acquired-media")
+            values["source"] = local.to_dict()
+            references.append(local)
+        if pcm_bytes is not None:
+            pcm = writer.add_bytes(pcm_bytes, extension="wav", role="reference-pcm")
+            values["pcm"] = pcm.to_dict()
+            references.append(pcm)
+        record = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", manifest.producer, {}, Status(),
+                                tuple(references), {**values, **changes})
+        writer.add_record(record)
+        thin = writer.finish()
+    return CustodyLocation(str(target), Sha256.of(thin.to_bytes()), digest, manifest.id, identifier)
+
+
+def test_source_resolution_selects_only_matching_acquisition_bytes_from_each_location(tmp_path):
+    import subprocess
+    from ai_transcribe.domain import IdKind, OpaqueId
+
+    original = tmp_path / "recorded.webm"
+    body = b"source-capture"
+    original.write_bytes(body)
+    directory = tmp_path / "unretained"
+    manifest, acquisition = _custody_replay_input(directory, original)
+    kept = tmp_path / "kept"
+    copied, _ = _custody_replay_input(kept, original, retain=True)
+    local_arguments = {"custody": {}, "custody_evidence": []}
+
+    def lookup(label, *, acquired=acquisition, source=directory, inventory=manifest, **options):
+        work = tmp_path / label
+        work.mkdir()
+        return resolve_source(source, inventory, acquired, work, **{**local_arguments, **options})
+
+    def refusal(label, **options):
+        with pytest.raises((ProviderFailure, KeyError)) as raised:
+            lookup(label, **options)
+        error = raised.value
+        assert type(error) is ProviderFailure and error.problem.field == "source"
+        message = error.problem.message.removeprefix("Source resolution refused: ")
+        assert message != error.problem.message
+        document = json.loads(message)
+        assert set(document) == {"identity", "container", "tried"}
+        assert document["container"] == "webm"
+        return document["tried"]
+
+    assert lookup("inventory", source=kept, inventory=copied, source_path=original).parent == tmp_path / "inventory"
+    assert lookup("recorded-path") == original
+    for length in (len(body) - 1, len(body) + 1):
+        identity = acquisition.data["observation"]["content"]
+        wrong_size = replace(acquisition, options={}, data={**acquisition.data,
+            "observation": {"container": "webm", "content": {**identity, "bytes": length}}})
+        assert refusal(f"wrong-size-{length}", source=kept, inventory=copied, acquired=wrong_size) == []
+    explicit = tmp_path / "caller.webm"
+    explicit.write_bytes(body)
+    assert lookup("explicit", source_path=explicit) == explicit
+
+    valid = _custody_replay_attachment(directory, manifest, acquisition, tmp_path / "valid",
+                                       source_bytes=body)
+    wrong_identity = _custody_replay_attachment(directory, manifest, acquisition, tmp_path / "wrong-identity",
+        source_bytes=body, data={"identity": {"sha256": "0" * 64, "bytes": len(body)}})
+    wrong_acquisition = _custody_replay_attachment(directory, manifest, acquisition, tmp_path / "wrong-acquisition",
+        source_bytes=body, data={"acquisition_id": str(OpaqueId.mint(IdKind.ACQUISITION))})
+    assert lookup("attachment", custody_evidence=[valid]).name == "custody-source.webm"
+    assert lookup("wrong-attachments", custody_evidence=[wrong_acquisition, wrong_identity]) == original
+
+    cli = HoldCLI(tmp_path / "new-archive")
+    old = tmp_path / "old-archive"
+    old.mkdir()
+    held_bytes = cli.root / "retained.webm"
+    held_bytes.write_bytes(body)
+    unbound = tmp_path / "external"
+    unbound.mkdir()
+    external = unbound / "source.webm"
+    external.write_bytes(body)
+    (cli.root / "link").symlink_to(unbound, target_is_directory=True)
+
+    def held(label, *, locator="retained.webm", kind="managed", **fields):
+        return _custody_replay_attachment(directory, manifest, acquisition, tmp_path / label, data={
+            "disposition": "held", "archive_id": ARCHIVE_ID, "root": str(old),
+            "holding": {"locator": locator, "kind": kind}, **fields,
+        })
+
+    current = held("held")
+    from ai_transcribe.domain import EvidenceRecord, Reference, Status
+    from ai_transcribe.evidence import EvidenceWriter
+    legacy = tmp_path / "legacy-holding"
+    with EvidenceWriter(legacy, job_id=manifest.job_id, producer=manifest.producer) as writer:
+        writer.add_record(acquisition)
+        writer.add_record(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", manifest.producer, {},
+            Status(), (Reference(f"records/{acquisition.id}.json"),), {
+                "disposition": "held", "identity": acquisition.data["observation"]["content"],
+                "archive_id": ARCHIVE_ID, "root": str(cli.root),
+                "holding": {"kind": "managed", "locator": "retained.webm"},
+            }))
+        retained_legacy = writer.finish()
+    assert lookup("legacy-reference", source=legacy, inventory=retained_legacy) == held_bytes
+    assert lookup("configured-archive", custody=cli.config, custodian_runner=cli, custody_evidence=[current]) == held_bytes
+    assert lookup("unverified-deposit", custody=cli.config, custodian_runner=cli,
+                  custody_evidence=[held("other-id", acquisition_id=str(OpaqueId.mint(IdKind.ACQUISITION)))]) == original
+    assert lookup("wrong-digest", custody=cli.config, custodian_runner=cli, custody_evidence=[held(
+        "another-digest", identity={"sha256": "0" * 64, "bytes": len(body)},
+    )]) == original
+
+    absent = replace(acquisition, options={})
+    for tag, location, reason in (
+        ("absolute", held("absolute-hold", locator=str(held_bytes)), "invalid managed locator"),
+        ("relative", held("parent-hold", locator="../new-archive/retained.webm"), "invalid managed locator"),
+        ("holding-kind", held("not-managed", kind="external"), "invalid managed locator"),
+        ("symlink", held("symlink-hold", locator="link/source.webm"), "managed locator escapes its root"),
+    ):
+        tried = refusal(tag, acquired=absent, custody=cli.config, custody_evidence=[location], custodian_runner=cli)
+        assert tried == [{"origin": "custody-evidence", "error": reason},
+                         {"origin": "mediahold", "error": "no matching holding"}]
+
+    remote = replace(acquisition, options={"url": "https://example.invalid/item"})
+
+    def tool(output):
+        def run(argv):
+            assert argv[0] == "yt-dlp" and argv[-1] == remote.options["url"]
+            assert argv[argv.index("-f") + 1] == "251"
+            scoped = Path(argv[argv.index("-o") + 1]).parent
+            path = output(scoped)
+            return subprocess.CompletedProcess(argv, 0, path.encode(), b"")
+        return run
+
+    def downloaded(scoped, *, name="source.webm", suffix=""):
+        path = scoped / name
+        path.write_bytes(body)
+        return str(path) + "\n" + suffix
+
+    assert lookup("remote", acquired=remote, runner=tool(downloaded)).read_bytes() == body
+    for label, output, reason in (
+        ("several", lambda scoped: downloaded(scoped, suffix="another-path\n"), "return one media path"),
+        ("outside", lambda scoped: str(external), "uncontained media path"),
+        ("wrong-name", lambda scoped: downloaded(scoped, name="other.webm"), "uncontained media path"),
+    ):
+        tried = refusal(label, acquired=remote, runner=tool(output))
+        assert len(tried) == 1 and tried[0]["origin"] == "recorded-url" and reason in tried[0]["error"]
+
+
+def test_prior_custody_can_be_reused_only_for_verified_source_and_pcm(tmp_path):
+    from io import BytesIO
+    from types import SimpleNamespace
+    import wave
+    from ai_transcribe.custody import satisfied_attachment
+    from ai_transcribe.domain import IdKind, OpaqueId
+
+    body = b"captured"
+    source = tmp_path / "source.webm"
+    source.write_bytes(body)
+    directory = tmp_path / "source-bundle"
+    manifest, acquisition = _custody_replay_input(directory, source)
+    stream = BytesIO()
+    with wave.open(stream, "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(16000)
+        output.writeframes(b"\x01\x00" * 8)
+    pcm = stream.getvalue()
+    preparation = SimpleNamespace(data={"output": {"sha256": str(Sha256.of(pcm)), "bytes": len(pcm)}})
+
+    def attach(name, *, path_bytes=body, pcm_bytes=pcm, **fields):
+        return _custody_replay_attachment(directory, manifest, acquisition, tmp_path / name,
+                                          source_bytes=path_bytes, pcm_bytes=pcm_bytes, data=fields)
+
+    def select(locations, *, client=None, keep_source=True, keep_pcm=False, prep=preparation):
+        try:
+            return satisfied_attachment(directory, manifest, acquisition, locations, client=client,
+                                        only_hold=client is not None, keep_source=keep_source,
+                                        keep_pcm=keep_pcm, preparation=prep)
+        except (AttributeError, KeyError, TypeError) as error:
+            pytest.fail(f"An independently qualified custody obligation did not resolve: {error}")
+
+    local = attach("local")
+    assert select([local])[0] == local
+    valid_pcm = select([local], keep_source=False, keep_pcm=True)
+    assert valid_pcm is not None and valid_pcm[0] == local
+    assert select([local], keep_source=False, keep_pcm=True, prep=None) is None
+    no_pcm = attach("no-pcm", pcm_bytes=None)
+    wrong_pcm = attach("wrong-pcm", pcm_bytes=pcm + b"changed")
+    assert select([local, no_pcm])[0] == no_pcm
+    assert select([local, wrong_pcm, no_pcm], keep_pcm=True)[0] == local
+    assert select([wrong_pcm, no_pcm], keep_pcm=True) is None
+    wrong_source = attach("wrong-source", path_bytes=b"changed")
+    wrong_id = attach("wrong-id", acquisition_id=str(OpaqueId.mint(IdKind.ACQUISITION)))
+    wrong_observed = attach("wrong-observed", identity={"sha256": "0" * 64, "bytes": len(body)})
+    cited = attach("cited", disposition="cited")
+    assert select([wrong_source, wrong_id, wrong_observed, cited]) is None
+    assert select([wrong_observed], keep_source=False, keep_pcm=True) is None
+    assert select([local, wrong_source, wrong_id, wrong_observed, cited])[0] == local
+
+    location = tmp_path / "exchange"
+    location.mkdir()
+    client, cli, request, receipt = _synthetic_hold_exchange(location, body=body)
+    held_fields = {"disposition": "held", "archive_id": ARCHIVE_ID, "request": request, "receipt": receipt}
+    valid = attach("held", path_bytes=None, **held_fields)
+    foreign = attach("different-archive", path_bytes=None, **{**held_fields, "archive_id": "00000000-0000-0000-0000-000000000002"})
+    wrong_kind = attach("different-disposition", **{**held_fields, "disposition": "retained-locally"})
+    assert select([foreign, wrong_kind], client=client) is None
+    assert select([valid]) is None
+    chosen, _, verified = select([valid], client=client)
+    assert chosen == valid and verified["holdings"][0]["availability"] == "present"
+    cli.change_verification = lambda result: {**result, "holdings": []}
+    assert select([valid], client=client) is None
+
+
+def _acquisition_for_deposit(path):
+    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from ai_transcribe.stage_tools import observe
+
+    return EvidenceRecord(OpaqueId.mint(IdKind.ACQUISITION), "acquisition", Producer("capture", "1"),
+        {"source_type": "local"}, Status(), (), {
+            "observation": {"content": observe(path).to_dict(), "container": "matroska",
+                "probe_argv": ["ffprobe", str(path)],
+                "streams": [{"index": 0, "codec_type": "audio", "codec_name": "opus",
+                             "tags": {"language": "en"}, "duration": "0"}]},
+        })
+
+
+def test_deposit_request_preserves_subject_source_format_and_capture_authority(tmp_path):
+    from ai_transcribe.custody import _deposit_request, _stream, subject
+    from ai_transcribe.mediahold import Client
+    from ai_transcribe.stage_tools import observe
+
+    path = tmp_path / "source.webm"
+    path.write_bytes(b"synthetic media")
+    cli = HoldCLI(tmp_path / "hold")
+    client = Client(cli.config, invoke=cli)
+    acquired = _acquisition_for_deposit(path)
+    identity = subject(observe(path))
+    captured = "2026-01-01T00:00:00Z"
+    expected = {"subject": identity, "canonical_url": None, "origin": "local", "captured_at": captured,
+                "time_authority": "import", "producer": {"name": "capture", "version": "1"},
+                "artifacts": [{"artifact_id": "source", "source_path": str(path), "child_id": None,
+                    "role": "media", "format_id": None, "container": "matroska",
+                    "streams": [{"index": 0, "kind": "audio", "codec": "opus", "language": "en",
+                                 "width": None, "height": None, "duration": 0.0}],
+                    "size": len(path.read_bytes()), "sha256": str(Sha256.of(path.read_bytes()))}]}
+    try:
+        local = _deposit_request(client, acquired, path, captured)
+    except (ValueError, AttributeError, ProviderFailure) as error:
+        pytest.fail(f"A qualified capture could not produce a deposit request: {error}")
+    assert local == {
+        "schema": "mediahold.request/1", "expected_archive_id": ARCHIVE_ID, "caller_id": "ai-transcribe",
+        "operation_key": f"deposit:2:{acquired.id}", "subjects": [identity],
+        "profile": None, "requirements": ["media"], "bounds": {}, "deposit": [expected],
+    }
+    web = replace(acquired, options={"source_type": "url", "url": "https://example.invalid/original"},
+                  data={**acquired.data, "canonical_url": "https://example.invalid/canonical",
+                        "yt_dlp": {"package": "yt-dlp", "version": "fixture"},
+                        "format_id": "251", "provenance": {"format_id": "140"}, "custody_subject": identity})
+    [entry] = _deposit_request(client, web, path, captured)["deposit"]
+    assert entry["origin"] == "web" and entry["time_authority"] == "fetched"
+    assert entry["canonical_url"] == "https://example.invalid/canonical"
+    assert entry["artifacts"][0]["format_id"] == "251"
+    assert entry["producer"] == {"name": "capture", "version": "1", "downloader": {"name": "yt-dlp", "version": "fixture"}}
+    with_fallback = replace(web, data={**web.data, "canonical_url": None, "format_id": None})
+    [entry] = _deposit_request(client, with_fallback, path, captured)["deposit"]
+    assert entry["canonical_url"] == "https://example.invalid/original" and entry["artifacts"][0]["format_id"] == "140"
+    wrong = replace(web, data={**web.data, "custody_subject": {**identity, "native_id": "changed"}})
+    with pytest.raises(ProviderFailure) as refusal:
+        _deposit_request(client, wrong, path, captured)
+    assert refusal.value.problem.field == "custody_subject"
+
+    stream = acquired.data["observation"]["streams"][0]
+    assert _stream({**stream, "duration": "N/A"})["duration"] is None
+    assert _stream({**stream, "duration": ".25"})["duration"] == .25
+    for value in ("-0.1", "NaN", "inf"):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            _stream({**stream, "duration": value})
+
+
+def test_deposit_staging_checks_original_and_staged_bytes_before_custodian(tmp_path, monkeypatch):
+    import fcntl
+    import os
+    from ai_transcribe import _durability as disk
+    from ai_transcribe.custody import DepositFailure, _deposit_source, deposit_source
+    from ai_transcribe.mediahold import Client
+
+    path = tmp_path / "source.webm"
+    body = b"actual captured media"
+    path.write_bytes(body)
+    acquired = _acquisition_for_deposit(path)
+    cli = HoldCLI(tmp_path / "hold")
+    client = Client(cli.config, invoke=cli)
+    stage = tmp_path / "stage"
+    monkeypatch.setattr("ai_transcribe.custody.staging_directory", lambda _: stage)
+    timestamp = "2026-01-01T00:00:00Z"
+
+    def refused(acquisition, field, substring, **options):
+        before = list(cli.calls)
+        with pytest.raises((ProviderFailure, AttributeError, TypeError, ValueError, OSError)) as refusal:
+            _deposit_source(client, acquisition, path, **options)
+        error = refusal.value
+        assert type(error) is ProviderFailure and error.problem.field == field
+        assert substring in error.problem.message and cli.calls == before
+
+    refused(acquired, "captured_at", "recorded acquisition time")
+    observation = acquired.data["observation"]
+    missing_name = replace(acquired, data={**acquired.data, "observation": {**observation, "probe_argv": []}})
+    with pytest.raises(DepositFailure) as invalid_stage:
+        deposit_source(client, missing_name, path, captured_at=timestamp)
+    assert not invalid_stage.value.indeterminate and isinstance(invalid_stage.value.__cause__, IndexError)
+    assert not list(stage.iterdir())
+    path.write_bytes(b"changed before staging")
+    refused(acquired, "source", "differs from acquisition identity", captured_at=timestamp)
+    path.write_bytes(body)
+
+    emit = disk.publish_chunks
+    for different in (path, stage / "source.webm"):
+        with monkeypatch.context() as patch:
+            def changed(*args, **kwargs):
+                result = emit(*args, **kwargs)
+                different.write_bytes(b"changed while staging")
+                return result
+            patch.setattr(disk, "publish_chunks", changed)
+            refused(acquired, "source", "changed during deposit staging", captured_at=timestamp)
+        path.write_bytes(body)
+        assert not list(stage.iterdir())
+
+    descriptor = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused(acquired, "custody", "already in progress", captured_at=timestamp)
+    finally:
+        os.close(descriptor)
+
+    cli.shared = True
+    opened = []
+    open_directory = disk.open_directory
+
+    def observe_open(directory, *args, **kwargs):
+        handle = open_directory(directory, *args, **kwargs)
+        if Path(directory) == path.parent:
+            opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(disk, "open_directory", observe_open)
+    try:
+        result = _deposit_source(client, acquired, path, captured_at=timestamp)
+    except ProviderFailure as error:
+        pytest.fail(f"The independently valid staged deposit could not be verified: {error}")
+    assert result.keys() == {
+        "disposition", "hold_state", "custodian", "archive_id", "root", "subject", "identity",
+        "request", "receipt", "verification", "holding", "shared_bytes",
+    }
+    assert result["disposition"] == "held" and result["hold_state"] == "verified"
+    assert result["custodian"] == "mediahold" and result["archive_id"] == ARCHIVE_ID and result["root"] == str(cli.root)
+    assert result["identity"] == acquired.data["observation"]["content"]
+    assert result["request"]["deposit"][0]["captured_at"] == timestamp
+    assert result["request"]["subjects"] == [result["subject"]]
+    assert result["receipt"]["artifacts"][0]["holding"] == result["holding"]
+    assert result["verification"]["holdings"][0]["sha256"] == result["identity"]["sha256"]
+    assert result["shared_bytes"] == len(body)
+    assert opened
+    for handle in opened:
+        with pytest.raises(OSError):
+            os.fstat(handle)
+    assert not list(stage.iterdir())
+
+
+def test_bundle_custody_publishes_a_thin_attachment_and_replays_only_its_requested_destination(tmp_path, monkeypatch):
+    from ai_transcribe.acquire import acquire_local
+    from ai_transcribe.custody import DepositFailure, deposit_bundle, deposit_source, reference_audio, resolve_source
+    from ai_transcribe.domain import ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from ai_transcribe.evidence import EvidenceWriter
+    from ai_transcribe.jobs import JobStore
+    from ai_transcribe.prepare import prepare_audio
+
+    source = tmp_path / "source.m4a"
+    source.write_bytes(b"original bytes")
+    directory = tmp_path / "source-bundle"
+    producer = Producer("synthetic", "1")
+    cli = HoldCLI(tmp_path / "archive")
+    tools = FakeTools(codec="aac", duration=.025)
+
+    with JobStore(tmp_path / "jobs") as jobs:
+        job = jobs.submit({"source": "synthetic"}).job_id
+        with EvidenceWriter(directory, job_id=job, producer=producer) as writer:
+            acquired = acquire_local(source, writer, runner=tools)
+            writer.add_record(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "other", producer,
+                                             {}, Status(), (acquired.record,), {"acquired_at": 569.0}))
+            writer.add_record(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", producer,
+                                             {}, Status(), (), {"acquired_at": 654.0}))
+            writer.add_record(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", producer,
+                                             {}, Status(), (acquired.record,), {"acquired_at": 86400.0}))
+            with prepare_audio(acquired, writer, work_directory=tmp_path, runner=tools):
+                original = writer.finish()
+        body = read_bytes(directory / "manifest.json")
+
+        def deposit(label, **options):
+            dest = tmp_path / label
+            try:
+                return deposit_bundle(directory, bundle_dir=dest, store=jobs, runner=tools,
+                                      **{"custody": {}, "only_hold": False, **options})
+            except (ProviderFailure, KeyError) as error:
+                pytest.fail(f"A registered custody replay could not complete: {error}")
+
+        def clean_recovery():
+            return not list((tmp_path / "source-recovery" / str(job)).glob("deposit-*"))
+
+        def contact(*args, **kwargs):
+            pytest.fail("Citation-only custody consulted the custodian")
+
+        cited = deposit("cite", keep_source=False, custody=cli.config, custodian_runner=contact)
+        assert cited.status.processing is Processing.SUCCEEDED and clean_recovery()
+        cited_data = cited.data["source_custody"]
+        assert cited_data.keys() >= {"disposition", "identity"}
+        assert cited_data["disposition"] == "cited" and cited_data["identity"] == acquired.facts.content.to_dict()
+        assert "source" not in cited_data and "prepared_audio" not in cited_data
+
+        def from_expected_source(*args, source_path, **kwargs):
+            assert source_path == source
+            return reference_audio(*args, source_path=source_path, **kwargs)
+
+        def qualified_resolver(*args, **kwargs):
+            if "custodian_runner" in kwargs:
+                assert callable(kwargs["custodian_runner"])
+            return resolve_source(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr("ai_transcribe.custody.reference_audio", from_expected_source)
+            patch.setattr("ai_transcribe.custody.resolve_source", qualified_resolver)
+            local = deposit("local", keep_source=True, keep_pcm=True)
+        assert local.status.processing is Processing.SUCCEEDED and clean_recovery()
+        data = local.data["source_custody"]
+        assert data.keys() >= {"disposition", "hold_state", "identity", "reason", "source",
+                                "prepared_audio", "pcm", "source_bundle", "acquisition_id"}
+        assert data["disposition"] == "retained-locally" and data["hold_state"] == "not-deposited"
+        assert data["identity"] == acquired.facts.content.to_dict() and isinstance(data["reason"], str)
+        attachment, _ = _records(Path(local.data["bundle_dir"]))
+        roles = {a.role for a in attachment.files}
+        assert roles == {"source-manifest", "acquired-media", "retained-audio", "reference-pcm"}
+        assert data["source_bundle"].keys() == {"id", "manifest", "manifest_sha256"}
+        assert data["source_bundle"]["id"] == str(original.id)
+        assert data["acquisition_id"] == str(acquired.id)
+        assert deposit("local", keep_source=True, keep_pcm=True).data["reused"] is True
+        saved = deposit("separate", keep_source=True, keep_pcm=True)
+        assert saved.data["bundle_dir"] == str(tmp_path / "separate") and not saved.data.get("reused")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("ai_transcribe.custody.reference_audio", from_expected_source)
+            pcm_only = deposit("only-pcm", keep_source=False, keep_pcm=True, source_path=source)
+        assert pcm_only.status.processing is Processing.SUCCEEDED
+        assert pcm_only.data["source_custody"]["pcm_retention"] == {"status": "retained"}
+
+        def recorded_time(client, acquisition, path, *, captured_at):
+            assert captured_at == "1970-01-02T00:00:00Z"
+            return deposit_source(client, acquisition, path, captured_at=captured_at)
+
+        def configured_resolver(*args, custodian_runner, **kwargs):
+            assert custodian_runner is cli
+            return resolve_source(*args, custodian_runner=custodian_runner, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr("ai_transcribe.custody.deposit_source", recorded_time)
+            patch.setattr("ai_transcribe.custody.resolve_source", configured_resolver)
+            held = deposit("held", keep_source=True, only_hold=True, custody=cli.config, custodian_runner=cli)
+        assert held.status.processing is Processing.SUCCEEDED and clean_recovery()
+        data = held.data["source_custody"]
+        assert data["disposition"] == "held"
+        assert not ({"prepared_audio", "prepared_audio_reason"} & data.keys())
+        assert data["request"]["deposit"][0]["captured_at"] == acquired.observation.data["captured_at"]
+        assert deposit("held", keep_source=True, only_hold=True, custody=cli.config, custodian_runner=cli).data["reused"]
+
+        def failed(*args, **kwargs):
+            raise DepositFailure("synthetic custody refused after start", indeterminate=True)
+
+        with monkeypatch.context() as patch:
+            patch.setattr("ai_transcribe.custody.deposit_source", failed)
+            failure = deposit("failure", keep_source=True, keep_pcm=True, only_hold=True,
+                              custody=cli.config, custodian_runner=cli)
+        assert failure.status.processing is Processing.FAILED
+        assert failure.problems[0].code is ErrorCode.INVALID_REQUEST
+        data = failure.data["source_custody"]
+        assert data.keys() >= {"disposition", "identity", "reason", "hold_state", "recovery_source",
+                                "recovery_directory", "pcm_retention"}
+        assert data["disposition"] == "not-kept" and data["identity"] == acquired.facts.content.to_dict()
+        assert "synthetic custody refused after start" in data["reason"]
+        assert data["hold_state"] == "indeterminate"
+        assert Path(data["recovery_source"]).read_bytes() == source.read_bytes()
+        assert Path(data["recovery_directory"]).is_dir()
+        assert data["pcm_retention"] == {"status": "not-attempted", "reason": "Source custody failed"}
+        assert read_bytes(directory / "manifest.json") == body and verify_bundle(directory) == ()
+
+        for destination in (directory, directory / "nested"):
+            with pytest.raises(ProviderFailure) as refusal:
+                deposit_bundle(directory, bundle_dir=destination, store=jobs, custody={}, keep_source=False)
+            assert refusal.value.problem.field == "bundle_dir"
+
+        def changing_manifest(path):
+            raw = read_bytes(path)
+            if path == directory / "manifest.json":
+                observed.append(path)
+                if len(observed) == 2:
+                    return raw + b" "
+            return raw
+
+        observed = []
+        with monkeypatch.context() as patch:
+            patch.setattr("ai_transcribe.evidence.read_bytes", changing_manifest)
+            with pytest.raises(ProviderFailure) as refusal:
+                deposit_bundle(directory, bundle_dir=tmp_path / "changed", store=jobs, custody={}, keep_source=False)
+        assert refusal.value.problem.field == "source"
+        assert "changed during custody evidence publication" in refusal.value.problem.message
+        assert all(location.bundle_dir != str(tmp_path / "changed") for location in jobs.custody_locations(job))
+
+        raw = tmp_path / "without-preparation"
+        _custody_replay_input(raw, source)
+        unprepared = deposit_bundle(raw, bundle_dir=tmp_path / "raw", store=jobs, custody={}, only_hold=False)
+        assert unprepared.status.processing is Processing.SUCCEEDED
+        assert unprepared.data["source_custody"]["disposition"] == "retained-locally"
+        assert "prepared_audio" not in unprepared.data["source_custody"]
+        missing_pcm = deposit_bundle(raw, bundle_dir=tmp_path / "missing-pcm", store=jobs, custody={},
+                                     keep_source=False, keep_pcm=True)
+        assert missing_pcm.status.processing is Processing.FAILED
+        assert missing_pcm.problems[0].field == "reference_pcm"
+        assert "requires recorded preparation" in missing_pcm.data["source_custody"]["pcm_retention"]["reason"]
+
+        native_tools = FakeTools(codec="opus", duration=.025)
+        native_bundle = tmp_path / "native-source"
+        with EvidenceWriter(native_bundle, job_id=job, producer=producer) as writer:
+            native = acquire_local(source, writer, runner=native_tools)
+            with prepare_audio(native, writer, work_directory=tmp_path, runner=native_tools):
+                writer.finish()
+        native_custody = deposit_bundle(native_bundle, bundle_dir=tmp_path / "native-custody",
+                                       store=jobs, custody={}, only_hold=False, runner=native_tools)
+        assert native_custody.status.processing is Processing.SUCCEEDED
+        assert "prepared_audio" not in native_custody.data["source_custody"]
+
+        empty = tmp_path / "without-acquisition"
+        with EvidenceWriter(empty, job_id=job, producer=producer) as writer:
+            writer.finish()
+        with pytest.raises((ProviderFailure, IndexError)) as refusal:
+            deposit_bundle(empty, bundle_dir=tmp_path / "invalid-citation", store=jobs, custody={}, keep_source=False)
+        assert type(refusal.value) is ProviderFailure
+        assert refusal.value.problem.field == "source" and "exactly one acquisition" in refusal.value.problem.message
