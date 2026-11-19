@@ -1279,3 +1279,170 @@ def test_transport_planning_keeps_root_window_and_accepts_exact_upload_cap(media
             assert adaptation.get("min_region_seconds") == 2 and adaptation.get("min_region_samples") == 32000
             log = adaptation.get("log")
             assert log and runner.observations.artifacts[log["path"]].role == "transport-log"
+
+
+def test_pipeline_retains_only_audio_not_already_held(media):
+    from pathlib import Path
+
+    from ai_transcribe.pipeline.retention import MemorySink
+    from support.hold_deposit import HoldCLI
+
+    source, temporary = media
+    for label, codec, video, keep, hold_only, disposition, retain, file_roles in (
+        ("cited", "aac", False, False, False, "cited", False, ()),
+        ("local-opus", "opus", False, True, False, "retained-locally", True, ("acquired-media",)),
+        ("held-opus", "opus", False, True, False, "held", False, ()),
+        ("held-video", "opus", True, True, False, "held", True, ("retained-audio",)),
+        ("held-aac", "aac", False, True, False, "held", True, ("retained-audio",)),
+        ("hold-only-aac", "aac", False, True, True, "held", False, ()),
+    ):
+        directory = temporary / label
+        directory.mkdir()
+        holds = HoldCLI(directory / "archive") if disposition == "held" else None
+        call = {"source.location": str(source), "routing.model": "openai:gpt-transcribe", "regions.mode": "off",
+                "custody.retain_source": keep, "custody.hold_only": hold_only}
+        if holds:
+            call.update({f"custody.{key}": value for key, value in holds.config.items()})
+        request = resolve(call=call)
+        paths = LocalPaths(data=directory / "data", cache=directory / "cache", config=directory / "config")
+        policy = ProviderPolicy(request, as_of="2026-10-05", paths=paths, credentials={"openai": True})
+        files = []
+
+        class Sink(MemorySink):
+            def retain(self, effect):
+                if isinstance(effect, File) and effect.role in ("acquired-media", "retained-audio"):
+                    files.append((effect.role, Sha256.of(effect.path.read_bytes())))
+                return super().retain(effect)
+
+        tools = TransportTools(duration=.25, codec=codec)
+
+        def media_tools(argv):
+            result = tools(argv)
+            if video and argv[0] == "ffprobe" and Path(argv[-1]) == source:
+                data = json.loads(result.stdout)
+                data["streams"].append({"index": 1, "codec_type": "video", "codec_name": "vp9"})
+                result.stdout = json_bytes(data)
+            return result
+
+        sink = Sink()
+        sink.start(request.stored())
+        execution = Runner(sink)
+        result = execution.run(_pipeline(request, policy, sink.job_id, directory / "recovery", media_tools,
+            lambda *_: pytest.fail("Unexpected local dispatch"), execution.observations, directory,
+            lambda _: HTTPResponse(200, b'{"text":"Retained audio witness."}'), None, holds, lambda *_, **__: None))
+        assert result.status.processing is Processing.SUCCEEDED, (label, result.problems)
+        records = tuple(execution.observations.records.values())
+        [custody] = [record for record in records if record.kind == "source-custody"]
+        [prepared] = [record for record in records if record.kind == "preparation"]
+        assert custody.data["disposition"] == disposition
+        assert custody.data["identity"]["sha256"] == str(Sha256.of(source.read_bytes()))
+        assert prepared.options["retain_source"] is retain, label
+        digest = Sha256.of(b"derived opus audio") if file_roles == ("retained-audio",) else Sha256.of(source.read_bytes())
+        assert files == [(role, digest) for role in file_roles], label
+        if holds:
+            assert [command for command, _ in holds.calls] == ["resolve", "deposit", "verify"]
+
+
+def test_pipeline_fallback_keeps_typed_cause_and_only_eligible_profiles(media, monkeypatch):
+    from dataclasses import replace
+
+    from ai_transcribe import provider, surface
+    from ai_transcribe.domain import EvidenceRecord, Status
+    from ai_transcribe.local.assets import LocalError
+    from ai_transcribe.pipeline.effects import record_to
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.provider import EligibilityCheck
+
+    source, temporary = media
+    digest = str(Sha256.of(b"model"))
+    local_id = "local:faster-whisper:large-v3:cuda"
+    cloud_id = "openai:example-mini"
+    cuda = RouteObservation(local_id, "local", "faster-whisper", "large-v3", "cuda",
+                            digest, None, None, None, "native", "native", None, "unqualified",
+                            {}, CostEstimate(0, 0, 0, .20), ())
+    cpu = replace(cuda, id="local:faster-whisper:large-v3:cpu", profile="cpu")
+    other = replace(cuda, id="local:faster-whisper:turbo:other", model="turbo", profile="other",
+                    model_digest=str(Sha256.of(b"another model")))
+    unavailable = replace(cuda, id="local:faster-whisper:large-v3:unavailable", profile="unavailable",
+                          checks=(EligibilityCheck("runtime", False, "engine-not-installed"),))
+    allowed_cloud_fallback = ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
+    denied_cloud_fallback = ErrorCode.EXECUTABLE_CHANGED
+
+    def run(label, prefer, fallback, problem):
+        directory = temporary / label
+        directory.mkdir()
+        request = resolve(call={"source.location": str(source), "routing.prefer": prefer, "routing.fallback": fallback,
+                                "routing.preset": "cheap", "regions.mode": "off", "hints.languages": ("en",)})
+        paths = LocalPaths(data=directory / "data", cache=directory / "cache", config=directory / "config")
+        policy = ProviderPolicy(request, as_of="2026-10-05", paths=paths, credentials={"openai": True})
+        sink = MemorySink()
+        sink.start(request.stored())
+        execution = Runner(sink)
+        dispatches, contexts, progress = [], [], []
+
+        def infer(route, policy, worker, work, planned, prepared, route_ref, price_ref, reason, **context):
+            contexts.append((route.id, reason, context["available_local_profiles"], context["recovery_preset"]))
+            current = problem if route.id == local_id else None
+            status = Processing.UNAVAILABLE if current else Processing.SUCCEEDED
+            ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "witness-local-inference",
+                Producer("test", "1"), {}, Status(status), (route_ref, price_ref, planned.record), {"route": route.id}))
+            return current, ref, (), status
+
+        def transport(request):
+            dispatches.append(request.backend)
+            if prefer == "cloud":
+                return HTTPResponse(403, b'{"error":{"message":"Synthetic cloud refusal"}}')
+            return HTTPResponse(200, b'{"text":"Authorized cloud fallback."}')
+
+        def local_routes(*_):
+            if label == "observation-refused":
+                raise LocalError("engine-not-installed", "Synthetic runtime lock failure", "Restore the lock")
+            if label == "no-cloud-escalation":
+                return cuda, unavailable
+            return cuda, cpu, other, unavailable
+
+        monkeypatch.setattr(provider, "_local_routes", local_routes)
+        monkeypatch.setattr(surface, "_infer_stage", infer)
+        try:
+            result = execution.run(surface._pipeline(request, policy, sink.job_id, directory / "recovery",
+                TransportTools(duration=.25), lambda *_: pytest.fail("Unexpected worker launch"), execution.observations,
+                directory, transport, None, None, lambda phase, **fields: progress.append((phase, fields))))
+        except AttributeError as error:
+            pytest.fail(f"Pipeline lost the typed route decision: {error}")
+        [outcome] = [record for record in execution.observations.records.values() if record.kind == "provider-outcome"]
+        return result, contexts, dispatches, progress, outcome.fallbacks
+
+    problem = Problem.make(allowed_cloud_fallback, "Synthetic resource shortage")
+    result, local, dispatches, progress, fallbacks = run("no-local-capacity", "local", True, problem)
+    assert result.status.processing is Processing.SUCCEEDED, result.problems
+    assert local == [(local_id, None, ("cuda", "cpu"), "cheap")]
+    assert dispatches == ["openai"]
+    [fallback] = fallbacks
+    assert (fallback.from_route, fallback.to_route, fallback.reason) == (local_id, cloud_id, problem)
+    assert fallback.estimate.price_evidence is not None
+    assert ("fallback", {"previous": local_id, "route": cloud_id, "reason": problem.code.value}) in progress
+
+    problem = Problem.make(ErrorCode.ENGINE_NOT_INSTALLED, "Synthetic runtime unavailable")
+    result, local, dispatches, _, fallbacks = run("try-cpu", "local", True, problem)
+    assert result.status.processing is Processing.SUCCEEDED and dispatches == []
+    assert local == [(local_id, None, ("cuda", "cpu"), "cheap"), (cpu.id, problem, ("cuda", "cpu"), "cheap")]
+    [fallback] = fallbacks
+    assert (fallback.from_route, fallback.to_route, fallback.reason) == (local_id, cpu.id, problem)
+
+    problem = Problem.make(denied_cloud_fallback, "Synthetic executable identity changed")
+    result, local, dispatches, _, fallbacks = run("no-cloud-escalation", "local", True, problem)
+    assert [route for route, *_ in local] == [local_id] and not dispatches
+    assert fallbacks == () and result.problems == (problem,)
+
+    result, local, dispatches, _, fallbacks = run("cloud-refusal", "cloud", True, None)
+    assert result.status.processing is Processing.SUCCEEDED and dispatches == ["openai"]
+    assert len(local) == 1 and local[0][0] == local_id and local[0][1] is not None
+    assert local[0][1].code is ErrorCode.CREDENTIAL_UNAVAILABLE
+    assert local[0][2:] == (("cuda", "cpu"), "cheap")
+
+    result, local, dispatches, _, fallbacks = run("observation-refused", "local", False, None)
+    assert result.status.processing is Processing.FAILED and local == dispatches == []
+    assert [(problem.code, problem.field) for problem in result.problems] == [
+        (ErrorCode.ENGINE_NOT_INSTALLED, "runtime.lock"),
+    ]
+    assert fallbacks == ()
