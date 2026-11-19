@@ -22,7 +22,7 @@ from .domain import (ContextCurrency, ErrorCode, EvidenceRecord, Fallback,
     IdKind, OpaqueId, Problem, Processing, ProviderEnvelope, ProviderFailure, Reference,
     ReferenceIntegrity, ResultKind, Selection, Sha256, Status, json_bytes)
 from .evidence import _verified_bundle
-from . import keys
+from . import keys, layer_plan
 from .cloud import HTTPTransport, cloud_engine, continue_rate_limited, inference_transport
 from .cloud_generation import reconcile_stage, enrich_result, cost_report
 from .engines import CloudBudget, EngineContext, reporting
@@ -123,12 +123,20 @@ def admit(request: Request) -> Request:
             _validate_hints(policy, designated_engine, designated_model)
         for spec in request["routing.also"]:
             _validate_hints(policy, *route_selector(spec)[:2])
+        layer_pins = [(f"layers.{name}", pin) for name, (_, pin) in request["layers"] if pin and name != "regions"]
+        if isinstance(request["readings"], tuple):
+            layer_pins.extend(("readings", spec) for spec in request["readings"])
+        for field, spec in layer_pins:
+            try:
+                route_selector(spec)
+            except ValueError as exc:
+                raise refusal(field, f"{field}: {exc}") from exc
     except ProviderFailure:
         raise
     except (ValueError, TypeError) as exc:
         raise invalid("request", str(exc)) from exc
     paths = {"routing.for": use_case}
-    for key in ("source.location", "source.info_json", "output.dir", "output.bundle_dir"):
+    for key in ("source.location", "source.info_json", "source.observations", "output.dir", "output.bundle_dir"):
         value = request[key]
         if value is not None and not (key == "source.location" and urlparse(value).scheme in ("http", "https")):
             paths[key] = str(Path(value).expanduser().absolute())
@@ -424,15 +432,28 @@ def _route(policy, duration_seconds, use_case, engine, model, profile):
     return next((r for r in matches if r.eligible), matches[0]).id
 
 
-def plan_digest(plans) -> Sha256:
+def requested_plan(policy, duration, facts=None):
+    if not layer_plan.enabled(policy.request):
+        return None
+    request = policy.request
+    primary = _route(policy, duration, request["routing.for"], *named_route(request))
+    from .content_observations import read_observations
+    return layer_plan.build(policy, duration, primary=primary,
+                            pin_route=lambda spec: _route(policy, duration, None, *route_selector(spec)),
+                            content=read_observations(request, facts.content if facts else None))
+
+
+def plan_digest(plans, layer_decision=None) -> Sha256:
     """One digest for the passes a request plans: each pass's routes, the routes it skips, and why.
 
     It covers what planning read and decided, so two requests that differ only in fields planning
     does not read share it.
     """
     passes = [plan if isinstance(plan, dict) else plan.to_dict() for plan in plans]
-    return Sha256.of(json_bytes({"passes": [{key: value for key, value in entry.items() if key != "scope_sha256"}
-                                            for entry in passes]}))
+    body = {"passes": [{key: value for key, value in entry.items() if key != "scope_sha256"} for entry in passes]}
+    if layer_decision is not None:
+        body["layer_plan"] = layer_decision
+    return Sha256.of(json_bytes(body))
 
 
 def _speaker_mode(policy, selected):
@@ -481,6 +502,8 @@ class RunValues:
     original_media: bool = False
     duration: float | None = None
     language: str | None = None
+    layer_plan: dict | None = None
+    layer_observations: dict | None = None
 
 
 def execute_private(request, work, *, authority=None, policy=None, runner=subprocess_runner, worker=launch_worker,
@@ -524,6 +547,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
     reconciliation_started = False
     pending_rows = ()
     original_formats = {}
+    layer_decision = None
+    layer_observation = None
     try:
         from .custody import keeping_client, keep_acquired_stage
         client, retention_reason = keeping_client(retain_source, hold_only, request.custody(), invoke=custodian_runner)
@@ -564,14 +589,33 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         retain_audio = not hold_only and retain_source and (source_custody["disposition"] != "held" or derived_audio)
         duration = raw.quote_duration(request, policy, acquired.facts)
         policy = replace(policy, catalog_view=policy.catalog_view or catalog.read_view())
+        decision = requested_plan(policy, duration, acquired.facts)
+
+        def record_layer_decision(decision, *inputs):
+            nonlocal layer_decision
+            layer_decision = decision.document()
+            layer_plan_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "layer-plan",
+                PRODUCER, {}, Status(Processing.UNAVAILABLE if decision.problems else Processing.SUCCEEDED),
+                (acquired.record, *inputs), layer_decision))
+            references.append(layer_plan_ref)
+            if decision.problems:
+                raise ProviderFailure(decision.problems[0])
+            return layer_plan_ref
+
+        if decision and decision.problems:
+            yield from record_layer_decision(decision)
         early_pass = None
         if raw.eligible(request, policy, acquired.facts):
-            selection, pass_policy = next(pass_selections(policy, duration))
-            early_pass = resolve_pass(pass_policy, duration, route=selection)
-            resolved, pinned = early_pass
-            if resolved.data:
-                routes = RoutePlan.from_dict(resolved.data).routes
+            if decision:
+                formats = {c.route: raw.source_format(acquired.facts, c.selected, c.policy.catalog_view)
+                           for c in decision.passes}
+            else:
+                selection, pass_policy = next(pass_selections(policy, duration))
+                early_pass = resolve_pass(pass_policy, duration, route=selection)
+                resolved, pinned = early_pass
+                routes = RoutePlan.from_dict(resolved.data).routes if resolved.data else ()
                 formats = {s.route.id: raw.source_format(acquired.facts, s, pinned.catalog_view) for s in routes}
+            if formats:
                 if all(formats.values()):
                     original_formats = formats
         progress("prepare")
@@ -584,14 +628,40 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             planned = yield from plan_chunks_stage(prepared, segmentation, limits=local_adapter(DEFAULT_ENGINE).limits())
         shared_planned = planned
         shared_segmentation = segmentation
-        selections = list(pass_selections(policy, duration))
+        if decision:
+            if prepared.duration > duration and not original_formats:
+                duration = prepared.duration
+                decision = requested_plan(policy, duration, acquired.facts)
+            layer_plan_ref = yield from record_layer_decision(decision, planned.record)
+        selections = ((c.route, c.policy, c.plan) for c in decision.passes) if decision else (
+            (selection, pass_policy, None) for selection, pass_policy in pass_selections(policy, duration))
         passes = []
         region_results, region_maps, region_plans = {}, {}, {}
+
+        def observe_regions(provider):
+            progress("regions", provider=provider)
+            result = yield from classify_regions_stage(observations, prepared, shared_planned, shared_segmentation,
+                provider=provider, paths=policy.paths, adapter=region_adapter, work_directory=work)
+            region_results[provider] = result
+            passes.append(result.entry)
+            references.append(result.record)
+            if result.integrity_failure:
+                raise ProviderFailure(result.problem)
+            return result
+
+        regions = decision.layers.get("regions", {}) if decision else {}
+        if regions.get("mode") == "require":
+            result = yield from observe_regions(regions["supplier"])
+            if result.problem or result.entry["status"]["result_kind"] == "partial":
+                if result.problem:
+                    problems.append(result.problem)
+                raise refusal("layers.regions", "Required layer regions was not supplied by its planned provider")
         primary = None
         confidence_mode = (policy.features or {}).get("word_confidence", {}).get("mode")
         confidence_chunks = {}
         completed_routes = set()
-        for selection, pass_policy in selections:
+        observations_by_reading = {}
+        for selection, pass_policy, chosen_plan in selections:
             if selection in completed_routes:
                 continue
             if primary is not None and status.processing is Processing.CANCELLED:
@@ -602,17 +672,22 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             text_entry = None
             language_pass, window_languages = None, None
             status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
-            resolved, pass_policy = early_pass or resolve_pass(pass_policy, duration, route=selection)
+            if chosen_plan is not None:
+                resolved = ProviderEnvelope("plan resolve", status=Status(), data=chosen_plan.to_dict())
+            else:
+                resolved, pass_policy = early_pass or resolve_pass(pass_policy, duration, route=selection)
             if resolved.data is None:
                 raise ProviderFailure(resolved.problems[0])
             plans.append(resolved.data)
             route_plan = RoutePlan.from_dict(resolved.data)
             execution_policy = pass_policy.with_values({"routing.prefer": route_plan.policy["prefer"],
-                                                        "routing.fallback": route_plan.policy["fallback"]})
+                "routing.fallback": route_plan.policy["fallback"] and not decision})
+            pass_confidence = confidence_mode or (decision.layers.get("confidence", {}).get("mode")
+                if decision and decision.layers.get("confidence", {}).get("reading") == selection else None)
             snapshot = (yield from publish_bytes(json_bytes(pass_policy.catalog_view.snapshot), extension="json",
                                                   role="catalog-snapshot", field="catalog"))
             route_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
-                policy.scope(), resolved.status, (snapshot,), route_plan.to_dict()))
+                policy.scope(), resolved.status, (snapshot, *((layer_plan_ref,) if decision else ())), route_plan.to_dict()))
             references.append(route_ref)
             price_refs = {}
             for selected in route_plan.routes:
@@ -621,11 +696,11 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                     policy.scope(), Status(Processing.SUCCEEDED), (snapshot, route_ref), route.price_evidence))
             failure = None
             previous = None
-            if not any((entry.route.backend == "local") == (execution_policy.prefer == "local")
+            if not decision and not any((entry.route.backend == "local") == (execution_policy.prefer == "local")
                        for entry in route_plan.routes):
-                refusal = first_refusal(route_plan)
-                if refusal:
-                    previous, failure = refusal
+                routing_refusal = first_refusal(route_plan)
+                if routing_refusal:
+                    previous, failure = routing_refusal
             local_failure = failure if previous and previous.startswith("local:") else None
             for selected_index, selected in enumerate(route_plan.routes):
                 route = selected.route
@@ -646,17 +721,10 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 detected = None
                 if region_policy.mode != "off":
                     if region_policy.provider not in region_results:
-                        progress("regions", provider=region_policy.provider)
-                        region_result = yield from classify_regions_stage(observations, prepared, shared_planned, shared_segmentation,
-                            provider=region_policy.provider, paths=policy.paths, adapter=region_adapter, work_directory=work)
-                        region_results[region_policy.provider] = region_result
-                        passes.append(region_result.entry)
-                        references.append(region_result.record)
+                        region_result = yield from observe_regions(region_policy.provider)
                         if region_result.problem:
                             problems.append(region_result.problem)
                     region_result = region_results[region_policy.provider]
-                    if region_result.integrity_failure:
-                        raise ProviderFailure(region_result.problem)
                     if region_policy.requires_regions and region_result.problem is not None:
                         failure, previous = region_result.problem, route.id
                         continue
@@ -701,8 +769,10 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                                             (*[s.route for s in route_plan.routes], *[s.route for s in route_plan.skipped])
                                             if r.backend == "local" and r.eligible and r.model_digest == route.model_digest)),
                                         recovery_preset=request["routing.preset"], languages=languages, prompt=request["hints.prompt"],
-                                        keywords=request["hints.keywords"], timing=policy.timing,
-                                        speakers=_speaker_mode(policy, selected),
+                                        keywords=request["hints.keywords"], timing=pass_policy.timing,
+                                        speakers=(decision.layers["speakers"]["mode"] if decision and
+                                            decision.layers.get("speakers", {}).get("reading") == selection
+                                            else _speaker_mode(pass_policy, selected)),
                                         request_retention=request["evidence.requests"],
                                         window_languages=window_languages, language_ref=language_pass,
                                         progress=progress, original_format=original_formats.get(route.id))
@@ -780,10 +850,11 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
                     "route": route.id, "source_plan_id": str(shared_planned.plan.id),
                     **({"chunk_routes": result.chunk_routes} if result.chunk_routes else {})}))
-                if confidence_mode:
+                if pass_confidence:
                     projection, confidence_chunks[projection.header.id] = yield from observe_words(
                         projection, inference=inference_ref, requests=result.observation.data.get("requests", ())
-                        if result.observation else (), local_route=route if route.backend == "local" else None)
+                        if result.observation else (), local_route=route if route.backend == "local" else None,
+                        catalog_view=pass_policy.catalog_view if decision else None)
                 projection_ref = yield from _publish_projection(projection)
                 processing, result_kind = job_outcome(route_passes, nonempty=bool(projection.utterances))
                 status = Status(processing, result_kind, context_currency=ContextCurrency.CURRENT)
@@ -828,6 +899,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 passes.append(entry)
             if primary is None:
                 primary = (planned, segmentation, projection, projection_ref, inference_ref, status)
+            if decision:
+                observations_by_reading[selection] = (planned, projection, projection_ref, inference_ref)
             if inference_ref and route.backend != "local" and inference_ref == result.evidence:
                 cloud_outputs.append((entry, result, context, segmentation, projection, text_pass if text_entry else None,
                                       language_pass, window_languages))
@@ -837,7 +910,10 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         if cloud_budget.requests:
             progress("reconcile")
         yield from _reconcile_safely(cloud_budget, lookup_transport,
-                          max_seconds=policy.cloud_retry["generation_lookup_max_seconds"], scaled=policy.timing != "any")
+            max_seconds=policy.cloud_retry["generation_lookup_max_seconds"],
+            scaled=policy.timing != "any" or bool(decision and
+                any(decision.layers.get(name, {}).get("decision") == "planned"
+                    for name in ("segments", "words", "confidence", "speakers"))))
         for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in cloud_outputs:
             try:
                 enriched = yield from enrich_result(result, context)
@@ -854,6 +930,9 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 entry["references"].append(inference.to_dict())
                 if primary and primary[2].header.id == prior_projection.header.id:
                     primary = (*primary[:4], inference, primary[5])
+                if decision:
+                    observations_by_reading[entry["route"]] = (enriched.planned, prior_projection,
+                        Reference.from_dict(entry["projection"]), inference)
                 continue
             if text_ref:
                 text_entry, text_ref = yield from record_pass(observations, "transcribe", entry["route"], enriched.planned, segments,
@@ -885,10 +964,10 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 updated = replace(updated, header=replace(updated.header, options={**updated.header.options,
                     **{key: prior_projection.header.options[key] for key in
                        ("route", "source_plan_id", "chunk_routes") if key in prior_projection.header.options}}))
-                if confidence_mode:
+                if confidence_mode or (decision and decision.layers.get("confidence", {}).get("reading") == entry["route"]):
                     updated, confidence_chunks[updated.header.id] = yield from observe_words(
                         updated, inference=inference, requests=enriched.observation.data.get("requests", ())
-                        if enriched.observation else ())
+                        if enriched.observation else (), catalog_view=context.policy.catalog_view if decision else None)
                 updated_ref = yield from _publish_projection(updated)
                 entry.update(text_entry)
                 entry.update(projection=updated_ref.to_dict(), projection_id=str(updated.header.id))
@@ -899,6 +978,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             entry["references"].append(inference.to_dict())
             if primary and primary[2].header.id == prior_projection.header.id:
                 primary = (enriched.planned, segments, updated, updated_ref, inference, primary[5])
+            if decision:
+                observations_by_reading[entry["route"]] = (enriched.planned, updated, updated_ref, inference)
         if primary:
             planned, segmentation, projection, projection_ref, inference_ref, status = primary
             speaker_requests = observations.records[inference_ref.path].data.get("requests", ()) if inference_ref else ()
@@ -910,6 +991,34 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             processing, result_kind = job_outcome(passes, nonempty=any(p["status"]["result_kind"] == "nonempty"
                                                 for p in passes if p["kind"] == "transcribe") or bool(projection.utterances),
                                                 partial=layer_incomplete(speakers) or layer_incomplete(confidence))
+            planned_layers = None
+            if decision:
+                from .layer_evidence import observe_layers
+                layer_ref, planned_layers = yield from observe_layers(decision, layer_plan_ref, prepared,
+                    observations_by_reading, observations, passes, confidence_chunks)
+                references.append(layer_ref)
+                if request[RETENTION] != "evidence":
+                    retained = observations.records[layer_ref.path].data
+                    layer_observation = {**retained, "readings": []}
+                    for item in retained["readings"]:
+                        reading = dict(item)
+                        _, observed, _, observed_inference = observations_by_reading[reading["route"]]
+                        data = observations.records[observed_inference.path].data if observed_inference else {}
+                        reading["reported_models"] = [data["model"]] if data.get("route_kind") == "local" else list(
+                            dict.fromkeys(r["reported_model"] for r in data.get("requests", ())
+                                          if r.get("reported_model") and r.get("status") == "succeeded"))
+                        reading["utterances"] = [u.to_dict() for u in observed.utterances]
+                        binding = observed.header.options.get("word_observations")
+                        if binding:
+                            reading["word_observations"] = observations.records[binding["path"]].data
+                        layer_observation["readings"].append(reading)
+                for name, layer in planned_layers.items():
+                    if layer_incomplete(layer):
+                        problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED,
+                            f"Required layer {name} was not supplied", field=f"layers.{name}",
+                            arguments={"reason": layer.get("reason"), "route": layer.get("reading")}))
+                        if result_kind is not ResultKind.NONE:
+                            result_kind = ResultKind.PARTIAL
             status = replace(status, processing=processing, result_kind=result_kind)
             passes_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
                 {"primary_projection_id": str(projection.header.id) if projection else None}, status,
@@ -917,7 +1026,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))
             references.append(passes_ref)
             references.append((yield from layer_outcomes_stage(projection, timing=policy.timing, languages=languages,
-                passes=passes, speakers=speakers, word_confidence=confidence)))
+                passes=passes, speakers=speakers, word_confidence=confidence, requested_layers=planned_layers)))
     except KeyboardInterrupt as exc:
         if not reconciliation_started:
             yield from _reconcile_safely(cloud_budget, lookup_transport, max_seconds=0)
@@ -935,10 +1044,15 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
         problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(ErrorCode.INVALID_REQUEST,
             "Pipeline input or stage output is invalid", arguments={"operation": "submit"})
         problems.append(problem)
+        if layer_decision and decision.problems:
+            problems.extend(decision.problems[1:])
         # A refusal of the media before it is planned leaves no transcription to be partial.
-        refused = problem.code is ErrorCode.INVALID_REQUEST and planned is None
-        status = Status(Processing.FAILED, ResultKind.PARTIAL if acquired and not refused else ResultKind.NONE,
-                        context_currency=ContextCurrency.CURRENT)
+        planning_failure = layer_decision is not None and bool(decision.problems)
+        refused = problem.code is ErrorCode.INVALID_REQUEST and (
+            planned is None or planning_failure or problem.field == "layers.regions")
+        processing = Processing.UNAVAILABLE if planning_failure and not refused else Processing.FAILED
+        partial = acquired and not refused and not planning_failure
+        status = Status(processing, ResultKind.PARTIAL if partial else ResultKind.NONE, context_currency=ContextCurrency.CURRENT)
     finally:
         if prepared:
             prepared.close()
@@ -964,7 +1078,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
          "source_custody": source_custody,
          "source_recovery_directory": str(download_work) if download_work is not None
              and download_work != work and status.processing is not Processing.SUCCEEDED else None,
-         "plan_sha256": str(plan_digest(plans)) if plans else None,
+         "plan_sha256": str(plan_digest(plans, layer_decision)) if plans or layer_decision else None,
          "estimated_cost_usd": float(cloud_budget.committed_usd),
          **cost_report(cloud_budget),
          "reserved_unconfirmed_cost_usd": float(cloud_budget.unconfirmed_usd),
@@ -986,7 +1100,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                                 observations.records)
     return RunValues(AttemptOutcome(result_status, problems=tuple(problems)), projection, inference,
         tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
-        tuple(plans), bool(original_formats), acquired.facts.duration if acquired else None, language)
+        tuple(plans), bool(original_formats), acquired.facts.duration if acquired else None, language,
+        layer_plan=layer_decision, layer_observations=layer_observation)
 
 
 def _reconcile_safely(budget, transport, *, max_seconds, scaled=False):
@@ -1119,6 +1234,17 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
         failure = None
     loaded = reading.evidence["loaded"] if reading else {}
     language = reading.language if reading else None
+    observed_languages = None
+    if ("language" in dict(policy.request["layers"]) and adapter.native_language and not languages
+            and mode is None):
+        native = {row["chunk"]["id"]: row["native"].get("language") for row in rows
+                  if row["record"] == "chunk-info"}
+        observed_languages = [{"window": chunk.id, "language": native[chunk.id],
+                               "sample_start": round(chunk.core_start * planned.plan.sample_rate),
+                               "sample_end": round(chunk.core_end * planned.plan.sample_rate)}
+                              for chunk in planned.plan.chunks if isinstance(native.get(chunk.id), str)
+                              and native[chunk.id].strip()]
+        refs.append(prepared.record)
     verified_row = next((row for row in rows if row["record"] == "model-verified"), {})
     model_verification = verified_row.get("verification", model_verification)
     evidence = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
@@ -1135,6 +1261,7 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
          "compute_type": loaded.get("compute_type"), "decoding": decoding,
          "gpu_admission": admission, "load_error": load_error, "problem": failure.to_dict() if failure else None,
          "language": language, "route_kind": "local", "fallback_reason": fallback_reason.code.value if fallback_reason else None,
+         **({"language_observations": observed_languages} if observed_languages is not None else {}),
          "estimated_cost_usd": route.cost.estimated_usd, "actual_cost_usd": 0.0,
          "started_at": started_at, "finished_at": time.time()},
         ()))

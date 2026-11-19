@@ -24,7 +24,7 @@ from .resolution import RoutePlan, resolve_pass
 from .result import (REFUSALS, Bundle, Cost, Result, primary_reading, reading_language, refused, reported_model,
                      segments, status_word)
 from .stage_tools import invalid, json_object, run as run_tool, subprocess_runner
-from .surface import admit, execute_private, pass_selections, plan_digest, provide
+from .surface import admit, execute_private, pass_selections, plan_digest, provide, requested_plan
 
 
 def execute(request: Request, *, store: JobStore | None = None, progress=None, setup=None, audio=None,
@@ -82,7 +82,10 @@ def _private(request, call, audio, seams):
 def _private_result(request, values, cost):
     status, problems = values.attempt.status, values.attempt.problems
     projection, inference = values.projection, values.inference
-    plan = _plan_document(values.plans, str(plan_digest(values.plans))) if values.plans else None
+    plan = (_plan_document(values.plans, str(plan_digest(values.plans, values.layer_plan)))
+            if values.plans or values.layer_plan else None)
+    if values.layer_plan:
+        plan["layer_plan"] = values.layer_plan
     if plan is not None:
         plan.update(retention=request[RETENTION], processing="raw" if values.original_media else "staged",
                     require_zdr=request["routing.zdr"], max_cost_usd=request["cloud.max_cost_usd"])
@@ -99,7 +102,8 @@ def _private_result(request, values, cost):
                   cost=cost,
                   segments=segments(projection.utterances) if projection else None,
                   language=values.language,
-                  duration_seconds=values.duration, partial=_partial(status, text))
+                  duration_seconds=values.duration, partial=_partial(status, text),
+                  layer_observations=values.layer_observations)
 
 
 def _partial(status, text):
@@ -139,13 +143,19 @@ def result(operation: str, outcome: Outcome) -> Result:
         language = reading_language(inference, header, {f"records/{r.id}.json": r for r in records})
     layers = next((r.data["layers"] for r in records if r.kind == "evidence-layers"), {})
     plans = [r.data for r in records if r.kind == "route-plan"]
+    plan = _plan_document(plans, cost.data.get("plan_sha256") if cost else None) if plans else None
+    decision = next((r.data for r in records if r.kind == "layer-plan"), None)
+    if decision:
+        if plan is None:
+            plan = _plan_document((), cost.data.get("plan_sha256") if cost else None)
+        plan["layer_plan"] = decision
     return Result(operation, status, text=text, route=route, reported_model=reported,
                   segments=intervals, language=language, duration_seconds=duration,
                   partial=_partial(envelope.status, text),
                   layers=tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
                   cost=outcome.call_cost or (Cost(cost.data.get("estimated_cost_usd"), cost.data.get("actual_cost_usd"))
                                              if cost else Cost()),
-                  bundle=bundle, plan=_plan_document(plans, cost.data.get("plan_sha256") if cost else None) if plans else None,
+                  bundle=bundle, plan=plan,
                   **common)
 
 
@@ -167,10 +177,26 @@ def _plan(request, policy, runner):
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"], catalog_view=policy.catalog_view or catalog.read_view())
     facts = None
-    if request[RETENTION] != "evidence" and urlparse(request["source.location"]).scheme not in ("http", "https"):
+    local = urlparse(request["source.location"]).scheme not in ("http", "https")
+    if local and (request[RETENTION] != "evidence" or request["source.observations"]):
         path, _, _ = everyday.inspect_source(request["source.location"], request["source.info_json"], runner)
         facts, _ = Runner(MemorySink()).run(probe_media_stage(Path(path), runner=runner))
     duration = raw.quote_duration(request, policy, facts) if facts else source_duration(request, runner)
+    decision = requested_plan(policy, duration, facts)
+    if decision is not None:
+        plans = tuple(c.plan.to_dict() for c in decision.passes)
+        retained = decision.document()
+        document = _plan_document(plans, str(plan_digest(plans, retained)))
+        original = bool(plans and facts and raw.eligible(request, policy, facts) and all(
+            raw.source_format(facts, c.selected, c.policy.catalog_view) for c in decision.passes))
+        document.update(layer_plan=retained, retention=request[RETENTION],
+                        processing="raw" if original else "staged", require_zdr=policy.require_zdr,
+                        max_cost_usd=policy.max_cost_usd)
+        status = "planned" if not decision.problems else (
+            "refused" if any(p.code in REFUSALS for p in decision.problems) else "unavailable")
+        return Result("plan", status, route=decision.passes[0].route if plans else None,
+                      problems=decision.problems, request_sha256=request.digest(),
+                      cost=Cost(decision.estimated_usd), plan=document)
     plans, problems = [], []
     charged_routes = {}
     original = False

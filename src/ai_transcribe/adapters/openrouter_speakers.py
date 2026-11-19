@@ -8,6 +8,11 @@ from .response import speaker_evidence
 SPEAKER_OPTIONS = {"azure": "diarization"}
 
 
+def forwarded_speaker_options(options):
+    return {provider: {key: options[provider][key]} for provider, key in SPEAKER_OPTIONS.items()
+            if isinstance(options.get(provider), dict) and options[provider].get(key)}
+
+
 def speakers(candidate, raw, request_data, *, mode, identity):
     """Speaker provenance for one response, or None when nothing asked for speakers.
 
@@ -18,8 +23,7 @@ def speakers(candidate, raw, request_data, *, mode, identity):
     if candidate is None:
         return None
     options = request_data.get("provider_options", {})
-    wire = {provider: {key: options[provider][key]} for provider, key in SPEAKER_OPTIONS.items()
-            if isinstance(options.get(provider), dict) and options[provider].get(key)}
+    wire = forwarded_speaker_options(options)
     payload = structured_request(candidate)
     confirmed = wire and any(q.matches(transport="openrouter", model=identity.get("model"),
                                        provider=identity.get("provider"), options=options,

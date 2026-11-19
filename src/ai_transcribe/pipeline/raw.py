@@ -16,6 +16,7 @@ def eligible(request, policy, facts):
             and facts.duration <= min(30, request["audio.chunk_seconds"])
             and len(facts.streams) == 1
             and not request["routing.also"]
+            and all(name == "text" for name, _ in request["layers"])
             and policy.timing == "any" and not policy.diarization and not policy.features)
 
 

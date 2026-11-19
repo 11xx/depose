@@ -319,7 +319,8 @@ def layer_incomplete(layer):
     return layer["requested"] == "require" and layer["state"] not in ("available", "successful-empty")
 
 
-def layer_outcomes_stage(projection, *, timing, languages, passes, speakers=None, word_confidence=None):
+def layer_outcomes_stage(projection, *, timing, languages, passes, speakers=None, word_confidence=None,
+                         requested_layers=None):
     word_confidence = word_confidence or {"state": "not-requested", "requested": False}
     suppliers = [Reference.from_dict(p["record"]) for p in passes]
     suppliers.extend(Reference.from_dict(ref) for ref in word_confidence.get("suppliers", ()))
@@ -363,6 +364,10 @@ def layer_outcomes_stage(projection, *, timing, languages, passes, speakers=None
                           "suppliers": [p["record"] for p in region_passes]},
               "speakers": speakers or {"state": "not-requested", "requested": False},
               "word_confidence": word_confidence}
+    if requested_layers:
+        layers.update(requested_layers)
+        suppliers.extend(Reference.from_dict(ref)
+                         for layer in requested_layers.values() for ref in layer.get("suppliers", ()))
     return (yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,
         {}, Status(Processing.SUCCEEDED), tuple(suppliers), {"schema": "ai-transcribe-evidence-layers/2", "layers": layers})))
 

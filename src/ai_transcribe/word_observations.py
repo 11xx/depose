@@ -31,7 +31,7 @@ def native_confidence(word, origin):
     return field, value
 
 
-def _producers(projection, requests, local_route):
+def _producers(projection, requests, local_route, catalog_view):
     """Each window's producing route, model and whether the route applies word confidence."""
     from . import catalog
     from .feature_requests import supports
@@ -45,13 +45,27 @@ def _producers(projection, requests, local_route):
                     supports(candidate, "word_confidence", {}))
         return {window: producer for window in windows}
     final = {r["interval"]["id"]: r for r in requests if r.get("status") == "succeeded"}
-    routes = {f"{row.backend}:{row.model}": row for row in catalog.cloud_candidates()}
-    return {window: (final[window]["route"], (final[window].get("timing") or {}).get("reported_model"),
-                     supports(routes.get(final[window]["route"]), "word_confidence", {}))
-            for window in windows if window in final}
+    routes = {f"{row.backend}:{row.model}": row
+              for row in (catalog_view.rows if catalog_view is not None else catalog.cloud_candidates())}
+
+    def producer(request):
+        route = request["route"]
+        row = routes.get(route)
+        timing = request.get("timing") or {}
+        model = timing.get("reported_model")
+        supported = supports(row, "word_confidence", {})
+        if supported and catalog_view is not None:
+            shape = row.structured_timing
+            supported = shape is not None and timing.get("status") == "accepted" and any(q.matches(
+                transport=row.backend, model=model, provider=timing.get("reported_provider"),
+                options=timing.get("provider_options", {}), response_format=shape.response_format,
+                granularities=shape.granularities) for q in row.features["word_confidence"].qualifications)
+        return route, model, supported
+
+    return {window: producer(final[window]) for window in windows if window in final}
 
 
-def observe_words(projection, *, inference, requests=(), local_route=None):
+def observe_words(projection, *, inference, requests=(), local_route=None, catalog_view=None):
     """Bind the projection's native word confidence and classify each window's supply.
 
     Returns the projection, whose header binds the sidecar when any word was observed,
@@ -59,7 +73,7 @@ def observe_words(projection, *, inference, requests=(), local_route=None):
     without a native value), `untimed` (text without producer-timed words) and
     `unsupported` (the producing route does not apply word confidence).
     """
-    producers = _producers(projection, requests, local_route)
+    producers = _producers(projection, requests, local_route, catalog_view)
     observed = {}
     for utterance_id, index, window, field, value in projection.word_confidence:
         route, model, supported = producers.get(window, (None, None, False))
@@ -72,11 +86,14 @@ def observe_words(projection, *, inference, requests=(), local_route=None):
     chunks = {kind: [] for kind in ("supplied", "empty", "omitted", "untimed", "unsupported")}
     for window in sorted(set(producers) | set(by_window)):
         utterances = by_window.get(window, ())
-        native = any(word.timing_origin in NATIVE for u in utterances for word in u.words)
-        chunks["unsupported" if not producers.get(window, (None, None, False))[2]
-               else "supplied" if observed.get(window)
-               else "empty" if not any(u.text.strip() for u in utterances)
-               else "omitted" if native else "untimed"].append(window)
+        native = sum(w.timing_origin in NATIVE for u in utterances for w in u.words)
+        observed_count = len(observed.get(window, ()))
+        kind = ("unsupported" if not producers.get(window, (None, None, False))[2]
+                else "supplied" if observed_count else "empty" if not any(u.text.strip() for u in utterances)
+                else "omitted" if native else "untimed")
+        chunks[kind].append(window)
+        if catalog_view is not None and observed_count and observed_count < native:
+            chunks["omitted"].append(window)
     if not observed:
         return projection, chunks
     words, sources = [], {}

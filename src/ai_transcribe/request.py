@@ -19,6 +19,37 @@ from .domain import ErrorCode, Problem, ProviderFailure, Sha256, json_bytes
 SCHEMA = "ai-transcribe-request/1"
 MODES = ("off", "optional", "prefer", "require")
 REGION_ENGINES = ("faster-whisper", "cohere-transcribe", "cloud")
+LAYERS = ("text", "segments", "words", "speakers", "confidence", "events", "language", "regions")
+PLANNING_FIELDS = {"layers": (), "readings": None,
+                   "source.observations": None, "source.observations_sha256": None}
+
+
+def layer_specs(value):
+    """Canonical immutable layer specifications, shared by settings, documents and flags."""
+    if isinstance(value, Mapping):
+        items = value.items()
+    elif isinstance(value, (tuple, list)):
+        items = (item.partition("=")[::2] if isinstance(item, str) else item for item in value)
+    else:
+        raise ValueError("expected a layer table")
+    specs = {}
+    for name, spec in items:
+        if name not in LAYERS or name in specs:
+            raise ValueError("unknown or duplicate layer")
+        if isinstance(spec, str):
+            mode, separator, pin = spec.partition("@")
+            if separator and not pin:
+                raise ValueError("empty layer route pin")
+            spec = (mode, pin or None)
+        elif isinstance(spec, Mapping) and spec.keys() <= {"mode", "route"}:
+            spec = (spec.get("mode", "require"), spec.get("route"))
+        if not isinstance(spec, tuple) or len(spec) != 2:
+            raise ValueError("expected a mode or an object with mode and route")
+        mode, pin = spec
+        if mode not in MODES[1:] or (pin is not None and not (isinstance(pin, str) and pin.strip())):
+            raise ValueError("invalid layer mode or route")
+        specs[name] = (mode, pin)
+    return tuple(sorted(specs.items()))
 
 
 @dataclass(frozen=True)
@@ -52,6 +83,10 @@ class Field:
             return " or ".join((", ".join(self.choices[:-1]), self.choices[-1])) if len(self.choices) > 1 else self.choices[0]
         if self.kind == "list":
             return "a list of text"
+        if self.kind == "layers":
+            return "a table of layer modes and route pins"
+        if self.kind == "readings":
+            return "a nonnegative count or a list of routes"
         if self.kind == "boolean":
             return "true or false"
         if self.kind == "text":
@@ -74,6 +109,18 @@ class Field:
             if self.default is not None:
                 raise refusal(self.key, expected)
             return None
+        if self.kind == "layers":
+            try:
+                return layer_specs(value)
+            except (TypeError, ValueError) as exc:
+                raise refusal(self.key, f"{self.key}: {exc}") from exc
+        if self.kind == "readings":
+            if type(value) is int and value >= 0:
+                return value
+            if isinstance(value, (tuple, list)) and all(isinstance(route, str) and route.strip() for route in value):
+                if len(value) == len(set(value)):
+                    return tuple(value)
+            raise refusal(self.key, expected)
         valid = {
             "boolean": lambda: type(value) is bool,
             "integer": lambda: type(value) is int and self._bounded(value),
@@ -107,6 +154,14 @@ class Field:
             raise refusal(self.key, f"{self.key}: expected {self.accepts}") from None
         if self.kind == "list":
             return self.accept([item for item in text.split(",") if item])
+        if self.kind == "layers":
+            return self.accept(text.split(",") if text else [])
+        if self.kind == "readings":
+            try:
+                value = int(text)
+            except ValueError:
+                value = text.split(",")
+            return self.accept(value)
         return self.accept(text)
 
 
@@ -151,6 +206,15 @@ FIELDS: tuple[Field, ...] = (
     Field("source.info_json", "text", None, "Supplier metadata for local media, as a yt-dlp info JSON file", flag="--info-json"),
     Field("source.cookies_from_browser", "text", None, "Browser whose cookies yt-dlp reads to fetch a URL",
           flag="--cookies-from-browser"),
+    Field("source.observations", "text", None, "Prior evidence bundle supplying optional observed content",
+          flag="--observations"),
+    Field("source.observations_sha256", "text", None, "Logical manifest SHA-256 of the observations bundle",
+          flag="--observations-sha256"),
+
+    Field("layers", "layers", (), "Requested output layers, each require, prefer or optional; "
+          "repeat NAME=MODE or NAME=MODE@ROUTE", flag="--layer"),
+    Field("readings", "readings", None, "Extra independent text readings by count or comma-separated exact routes",
+          flag="--readings"),
 
     Field(CALLER_TAG, "text", None, "Short application label for usage accounting, such as tray", flag="--caller-tag"),
     Field(RETENTION, "choice", "evidence", "Keep a bundle and job, a usage receipt, or nothing after the call",
@@ -363,7 +427,10 @@ class Request(Mapping):
             for key, value in layer.items():
                 if key not in TABLE:
                     raise unknown_key(_shown(key), "request")
-                values[key] = value
+                if key == "layers" and value:
+                    values[key] = tuple({**dict(values[key]), **dict(TABLE[key].accept(value))}.items())
+                else:
+                    values[key] = value
             for name in _REGION_NAMES:
                 if f"regions.{name}" in layer:
                     for engine in REGION_ENGINES:
@@ -383,13 +450,16 @@ class Request(Mapping):
             table = document
             for part in tables:
                 table = table.setdefault(part, {})
+            if key == "layers":
+                value = {layer: {"mode": mode, **({"route": pin} if pin else {})}
+                         for layer, (mode, pin) in value}
             table[name] = list(value) if isinstance(value, tuple) else value
         return document
 
     @classmethod
     def from_document(cls, document) -> Request:
         """Read a complete request, including evidence requests that predate the retention field."""
-        return cls({RETENTION: TABLE[RETENTION].default, CALLER_TAG: None, **flatten(document, "request")})
+        return cls({RETENTION: TABLE[RETENTION].default, CALLER_TAG: None, **PLANNING_FIELDS, **flatten(document, "request")})
 
     def identity_document(self) -> dict:
         """The canonical request for evidence and job identities."""
@@ -398,6 +468,13 @@ class Request(Mapping):
             del document["output"]["retention"]
         if self[CALLER_TAG] is None:
             del document["output"]["caller_tag"]
+        for key, default in PLANNING_FIELDS.items():
+            if self[key] == default:
+                group, separator, name = key.partition(".")
+                if separator:
+                    del document[group][name]
+                else:
+                    del document[key]
         return document
 
     def stored(self) -> dict:
@@ -455,6 +532,14 @@ def _check(values):
             raise refusal("custody.archive_id", "custody.archive_id: expected an archive UUID")
     location = values["source.location"]
     remote = location is not None and urlparse(location).scheme in ("http", "https")
+    input_bundle, bundle_digest = values["source.observations"], values["source.observations_sha256"]
+    if bool(input_bundle) != bool(bundle_digest):
+        raise refusal("source.observations", "source.observations needs source.observations_sha256")
+    if bundle_digest:
+        try:
+            Sha256.parse(bundle_digest)
+        except ValueError as exc:
+            raise refusal("source.observations_sha256", "Expected a SHA-256 digest") from exc
     if remote and values["routing.offline"]:
         raise refusal("routing.offline", "routing.offline: a URL cannot be fetched offline")
     if remote and values["source.info_json"] is not None:
@@ -485,7 +570,7 @@ def add_flags(parser: argparse.ArgumentParser, *, only=None):
             parser.add_argument(field.flag, action=argparse.BooleanOptionalAction, **options)
             continue
         options["metavar"] = field.flag[2:].upper().replace("-", "_")
-        if field.kind == "list":
+        if field.kind in ("list", "layers"):
             options["action"] = "append"
         elif field.kind == "choice":
             del options["metavar"]
@@ -499,7 +584,8 @@ def add_flags(parser: argparse.ArgumentParser, *, only=None):
 
 def flag_values(arguments: argparse.Namespace) -> dict:
     """The fields a parsed command line set through the table's flags."""
-    return {key: TABLE[key].accept(value) for key, value in vars(arguments).items() if key in TABLE}
+    return {key: (TABLE[key].parse(value) if TABLE[key].kind == "readings" else TABLE[key].accept(value))
+            for key, value in vars(arguments).items() if key in TABLE}
 
 
 def reference() -> str:

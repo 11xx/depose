@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .domain import ErrorCode, Problem, Processing, ResultKind, Sha256, Status, TimingOrigin, Wire
+from .domain import ErrorCode, Problem, Processing, ResultKind, Sha256, Status, TimingOrigin, Wire, absent_when_none
 
 SCHEMA = "ai-transcribe-result/1"
 # A status, and the exit code a command that returns it ends with.
@@ -69,6 +69,7 @@ class Result(Wire):
     partial: bool = False
     requested_route: str | None = None
     reused: bool = False
+    layer_observations: dict[str, Any] | None = absent_when_none()
 
     @property
     def exit_code(self) -> int:
@@ -164,6 +165,9 @@ def render(result: Result) -> tuple[str, str]:
             if not result.bundle:
                 lines.extend(f"  not taken: {entry['route']} ({', '.join(entry['eligibility_reasons']) or entry['reason']})"
                              for entry in planned["skipped"] if entry["reason"] in ("ineligible", "fallback-disabled"))
+        for name, layer in result.plan.get("layer_plan", {}).get("layers", {}).items():
+            detail = (f"{layer['supplier']} ({layer['binding']})" if layer["supplier"] else layer["reason"])
+            lines.append(f"  {name} ({layer['mode']}): {detail}")
     if result.route:
         lines.append(f"Route: {result.route}" + (f" (reported model {result.reported_model})" if result.reported_model else ""))
     if result.layers:

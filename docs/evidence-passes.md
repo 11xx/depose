@@ -399,3 +399,14 @@ remains immutable.
 Cohere without a hint requires installed faster-whisper assets and records
 per-window language probabilities before recognition. Unsupported identified
 languages are typed window outcomes alongside any successful windows.
+
+## Requested layers
+
+`layer-plan` records the selected reading and region passes, the combined quote and
+each layer's planned supplier or reason for omission. The route plans reference this
+decision before transcription dispatch. `layer-observations` references the final
+projections, inference and preparation. It records coverage outcomes and speaker
+comparisons using half-open reference sample bounds. A provider speaker label is
+scoped by its supplying projection and chunk. Word confidence retains its own
+projection binding in the word-observations sidecar. A comparison never transfers
+words or confidence.

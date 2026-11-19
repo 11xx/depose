@@ -54,6 +54,44 @@ private input quotes round the observed duration up to a whole millisecond. A wh
 upload uses that clock for per-attempt admission, with current prices and any spend already
 reserved by the call.
 
+## Layers and independent readings
+
+`layers` is a table keyed by `text`, `segments`, `words`, `speakers`, `confidence`,
+`events`, `language` or `regions`. Set each entry to `require`, `prefer` or `optional`,
+or supply an object with `mode` and an exact supplier `route`. The default mode in an
+object is `require`. For regions the supplier name is the registered region provider.
+Each run has a primary text reading. A text pin or `routing.model` fixes its producer.
+`readings` takes a count of additional distinct producers or a list of exact routes.
+For example, `--layer speakers=require --layer confidence=prefer --readings 1`
+asks for speakers and two distinct text readings, with confidence preferred where feasible.
+
+The planner admits the smallest affordable set of passes that satisfies the required
+layers and named readings, then considers preferred layers and route order. An optional
+layer can come from a selected pass. The plan names each supplied or omitted layer,
+the binding, any region pass and the combined estimated charge. A required layer
+without a qualified supplier refuses the request before transcription. Cloud uploads
+and retries use one cumulative ceiling, with price admission again at dispatch.
+Estimates include staged chunk padding. Uploads may still be refused after a price
+change or after earlier billable attempts consume the remaining ceiling.
+
+Layer decisions and observations are retained in evidence bundles. Each reading has its
+own projection and supplier observations. Segments, words and confidence describe that
+reading. Speaker labels are local to the supplying pass and chunk. A speaker comparison
+uses covered sample intervals on the same prepared audio clock. Untimed text, competing
+claims and incomplete coverage leave the corresponding units unassigned. The comparison
+preserves provider labels as claims. It carries no recording-wide speaker identity.
+Private runs return the readings and their layer observations in the JSON result.
+
+A prior verified bundle can supply content observations via `source.observations`
+and `source.observations_sha256`. The manifest and acquired source bytes must match.
+Fully observed language and singing or music coverage can favor a route with a dated,
+matching catalog preference. Missing or conflicting observations leave route order
+to the normal preference. The plan records any content observation and preference used.
+
+`routing.also` and the legacy `features` fields remain valid. When using the layer
+planner, legacy extra routes add distinct readings and legacy feature fields still
+control transcriber requests. Vocabulary, prompt, text policy and seed are controls.
+
 ## Setups
 
 {setups}

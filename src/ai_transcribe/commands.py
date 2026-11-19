@@ -77,7 +77,11 @@ def call_request(arguments: argparse.Namespace, *, default_setup: str, stdin=Non
             document = flatten(json.loads(text), "request document")
         except ValueError:
             raise refusal("--request", "--request: the document does not parse as JSON") from None
-    request = setups.resolve(setup=arguments.setup or default_setup, call={**document, **flags, **overrides})
+    call = {**document, **flags, **overrides}
+    if "layers" in call:
+        call["layers"] = tuple({name: spec for layer in (document, flags, overrides)
+                                for name, spec in layer.get("layers", ())}.items())
+    request = setups.resolve(setup=arguments.setup or default_setup, call=call)
     if arguments.request == "-" and request["source.location"] == "-":
         raise _stdin_conflict()
     return request
@@ -227,4 +231,7 @@ def request_text(request: Request) -> str:
             return "[" + ", ".join(json.dumps(item, ensure_ascii=False) for item in value) + "]"
         return "unset" if value is None else json.dumps(value, ensure_ascii=False)
     width = max(len(key) for key in TABLE)
-    return "\n".join([f"# {SCHEMA}", *(f"{key.ljust(width)} = {shown(value)}" for key, value in request.items())])
+    return "\n".join([f"# {SCHEMA}", *(f"{key.ljust(width)} = {shown(value)}" for key, value in request.items()
+                                      if key != "layers"),
+                      *(f"layers.{name} = {shown(mode + '@' + pin if pin else mode)}"
+                        for name, (mode, pin) in request["layers"])])

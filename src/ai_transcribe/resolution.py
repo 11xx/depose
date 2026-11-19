@@ -73,7 +73,7 @@ def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str 
     return resolve_pass(policy, duration_seconds, route=route)[0]
 
 
-def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str | None):
+def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str | None, layer_pool=False):
     """Return the plan and the pinned policy dispatch must use for this pass."""
     policy = replace(policy, as_of=policy.scope()["as_of"],
                      catalog_view=policy.catalog_view or catalog.read_view())
@@ -105,7 +105,7 @@ def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str 
                                      ModelCapabilities(), catalog.DYNAMIC_MEDIA,
                                      price_observed_on=quote.observed_on, explicit_only=True)
         policy = replace(policy, catalog_view=catalog.CatalogView((*policy.catalog_view.rows, quote.apply(row))))
-    return _resolve_plan(policy, duration_seconds, route, dynamic), policy
+    return _resolve_plan(policy, duration_seconds, route, dynamic, layer_pool=layer_pool), policy
 
 
 def _dynamic_refusal(policy, route, duration, reason, *, code=ErrorCode.INVALID_REQUEST):
@@ -117,7 +117,7 @@ def _dynamic_refusal(policy, route, duration, reason, *, code=ErrorCode.INVALID_
                             problems=(Problem.make(code, f"{route}: {reason}", arguments={"route": route}),))
 
 
-def _resolve_plan(policy, duration_seconds, route, dynamic):
+def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False):
     request = policy.request
     use_case = catalog.presets.canonical_use_case(request["routing.for"])
     backend, sort = request["routing.backend"], request["routing.sort"]
@@ -179,8 +179,14 @@ def _resolve_plan(policy, duration_seconds, route, dynamic):
                       and backend in ("auto", "local")
                       and next((row.auto_select for row in catalog.LOCAL_CANDIDATES if row.engine == observed.engine
                                 and row.model == observed.model), local_adapter(observed.engine).arbitrary_models))
-        cloud = tuple(f"{row.backend}:{row.model}" for row in candidates
-                      if backend in ("auto", row.backend))
+        ranked = {f"{row.backend}:{row.model}": row for row in policy.catalog_view.rows}
+        identifiers = [f"{row.backend}:{row.model}" for row in candidates]
+        if layer_pool:
+            identifiers += sorted(ranked, key=lambda key: (-(ranked[key].speed_factor or 0)
+                                  if sort == "speed" else 0, key))
+        cloud = tuple(key for key in dict.fromkeys(identifiers) if key in by_id
+                      and backend in ("auto", by_id[key].backend)
+                      and (not layer_pool or not ranked[key].explicit_only))
         prefer = preferred_features(policy.features)
         if prefer:
             # Routes honoring more preferred features lead their kind; kinds keep their order.
