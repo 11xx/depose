@@ -148,8 +148,10 @@ def test_production_pipeline_routes_values_and_admits_only_after_request_publica
     ("partial", "generation-truncated", 2, 1, Processing.FAILED),
     ("partial", "generation-truncated", 3, 0, Processing.FAILED),
     ("partial", "worker-failure", 3, 1, Processing.FAILED),
+    ("partial", None, 3, 1, Processing.FAILED),
     ("interrupted", None, 1, 0, Processing.CANCELLED),
-], ids=["truncated", "unsupported", "missing-window", "none-complete", "terminal-error", "interrupted"])
+], ids=["truncated", "unsupported", "missing-window", "none-complete", "terminal-error",
+        "missing-terminal-error", "interrupted"])
 def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
         media, monkeypatch, terminal, error, window_count, completed, expected):
     source, work = media
@@ -192,7 +194,8 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
             status = "complete" if index < completed else "partial"
             rows.append({"record": "chunk-end", "chunk": {"id": chunk["id"]},
                          "status": status, "error": {"code": "generation-truncated"}})
-        rows.append({"record": "terminal", "stage": "infer", "status": terminal, "error": {"code": error}})
+        rows.append({"record": "terminal", "stage": "infer", "status": terminal,
+                     **({"error": {"code": error}} if error is not None else {})})
         output_path.write_bytes(b"".join(json_bytes({"schema": "ai-transcribe-worker-output/1", **row}) for row in rows))
         return 3
 

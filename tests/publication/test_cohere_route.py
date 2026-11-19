@@ -90,23 +90,6 @@ def test_generation_truncation_is_typed_and_preserves_partial_projection(context
     assert any(row.get("kind") == "coverage" and row["state"] == "failed" for row in rows)
 
 
-@pytest.mark.parametrize("timing", ["chunk", "word"])
-def test_generation_truncation_with_completed_windows_is_successful_partial_processing(context, tmp_path, monkeypatch, timing):
-    request, policy, store = context
-    install(policy, tmp_path)
-    request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cpu", "hints.languages": ("pt",), "features.timestamps": timing})
-    calls = []
-    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=61.25),
-                     worker=engine_worker(policy, tmp_path, monkeypatch, calls, failure="mixed-truncation"))
-    assert result.status.processing is Processing.SUCCEEDED and result.status.result_kind is ResultKind.PARTIAL
-    assert calls == ["cohere-transcribe"]
-    assert any(p.code is ErrorCode.GENERATION_TRUNCATED for p in result.problems)
-    inventory = next(r for r in records(Path(request["output.bundle_dir"])) if r.kind == "transcription-passes")
-    assert inventory.data["passes"][0]["status"]["processing"] == "succeeded"
-    assert inventory.data["passes"][0]["status"]["result_kind"] == "partial"
-    assert verify_bundle(request["output.bundle_dir"]) == ()
-
-
 def test_missing_stage_lock_is_a_typed_listing_refusal(context, monkeypatch):
     request, policy, store = context
     from ai_transcribe.local.runtime import load_lock

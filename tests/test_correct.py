@@ -4,7 +4,7 @@ from ai_transcribe.correct import correct
 from ai_transcribe.domain import EvidenceRecord
 from ai_transcribe.evidence import read_bytes
 from support.correct import RULE, rules, transcribe, contribution
-from support.correct import utterances
+from support.correct import transformation, utterances
 
 
 def test_timed_words_keep_ownership_order_speakers_timings_and_drop_text_confidence(context, tmp_path):
@@ -29,3 +29,15 @@ def test_timed_words_keep_ownership_order_speakers_timings_and_drop_text_confide
     prior = EvidenceRecord.from_bytes(read_bytes(destination / source_header.options["layer_selection"]["path"])).data["units"]
     assert [u["timing"] for u in units] == [u["timing"] for u in prior]
     assert all(u["text"] != supplier for u in prior)
+
+
+def test_native_language_attributes_scoped_rules_but_hints_only_propose(context, tmp_path):
+    """A recognizer's observed window language applies scoped rules; a supplied hint leaves them as candidates."""
+    scoped = {**RULE, "languages": ["en"]}
+    observed = transcribe(context, tmp_path)
+    applied = transformation(Path(correct(observed, rules(scoped), store=context[2]).data["bundle_dir"]))
+    assert applied.data["counts"]["edits"] == 2 and {u["language"] for u in applied.data["utterances"]} == {"en"}
+    hinted = transcribe(context, tmp_path, install=False, values={"hints.languages": ("en",), "output.bundle_dir": str(tmp_path / "hinted")})
+    proposed = transformation(Path(correct(hinted, rules(scoped), store=context[2]).data["bundle_dir"]))
+    assert proposed.data["no_op"] and {c["candidate_reason"] for c in proposed.data["candidates"]} == {
+        "matching-language-unattributed"}

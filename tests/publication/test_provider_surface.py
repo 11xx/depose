@@ -313,21 +313,6 @@ def test_use_case_accepts_its_own_model_and_any_preset():
         assert admitted['routing.for'] == 'technical'
 
 
-@pytest.mark.parametrize("offline,allow_cloud", [(True, True), (False, False)])
-def test_resource_failure_respects_cloud_recovery_policy(context, tmp_path, offline, allow_cloud):
-    request, policy, store = context
-    install_assets(policy, tmp_path, profile="cuda")
-    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda", "routing.compute_type": "int8_float16", "routing.offline": offline,
-                                   "routing.cloud": allow_cloud})
-    result = provide(request, store=store, policy=policy,
-                     runner=FakeTools(duration=60), worker=load_failure_worker("CUDA failed with error out of memory"))
-    problem = result.problems[0]
-    assert problem.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
-    assert all(r.arguments["requested_compute_type"] == "int8_float16" for r in problem.recovery)
-    assert not any(r.operation == "submit" for r in problem.recovery)
-    assert problem.recovery[0].operation == "manual"
-
-
 def test_cpu_resource_failure_requests_system_memory_recovery(context, tmp_path):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")

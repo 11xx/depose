@@ -73,3 +73,10 @@ def test_a_positive_request_cannot_disappear_against_a_fully_committed_ceiling()
     budget = CloudBudget()
     budget.commit(0.1)
     assert budget.exceeds(1e-40, 0.1)
+
+
+def test_a_lower_reported_charge_preserves_conservative_admission():
+    budget = CloudBudget()
+    budget.commit(.003)
+    budget.observe(.003, .001)
+    assert budget.exceeds(.003, .005)

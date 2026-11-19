@@ -64,18 +64,6 @@ def test_empty_or_candidate_only_rules_publish_a_recorded_no_op(context, tmp_pat
             == [u.text for u in utterances(destination, selected.data["projection"]["id"])])
 
 
-def test_native_language_attributes_scoped_rules_but_hints_only_propose(context, tmp_path):
-    """A recognizer's observed window language applies scoped rules; a supplied hint leaves them as candidates."""
-    scoped = {**RULE, "languages": ["en"]}
-    observed = transcribe(context, tmp_path)
-    applied = transformation(Path(correct(observed, rules(scoped), store=context[2]).data["bundle_dir"]))
-    assert applied.data["counts"]["edits"] == 2 and {u["language"] for u in applied.data["utterances"]} == {"en"}
-    hinted = transcribe(context, tmp_path, install=False, values={"hints.languages": ("en",), "output.bundle_dir": str(tmp_path / "hinted")})
-    proposed = transformation(Path(correct(hinted, rules(scoped), store=context[2]).data["bundle_dir"]))
-    assert proposed.data["no_op"] and {c["candidate_reason"] for c in proposed.data["candidates"]} == {
-        "matching-language-unattributed"}
-
-
 def rewrite_rows(output_path, change):
     rows = [json.loads(line) for line in output_path.read_bytes().splitlines()]
     windows = [r["chunk"]["id"] for r in rows if r["record"] == "chunk-start"]

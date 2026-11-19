@@ -23,7 +23,8 @@ def test_group_help_discovery_and_no_settings_reads(monkeypatch, capsys):
     monkeypatch.setattr("ai_transcribe.settings.read", forbidden)
     assert cli.main([]) == 0
     root = capsys.readouterr()
-    assert set(cli.COMMANDS) == set(" ".join(root.out.split()).split("Commands: ", 1)[1].split(".", 1)[0].split(", "))
+    advertised = " ".join(root.out.split()).split("Commands: ", 1)[1].split(".", 1)[0].split(", ")
+    assert set(advertised) == set(GROUPS) | {"run", "plan", "serve", "replay"}
     for name, verbs in GROUPS.items():
         assert cli.main([name]) == 0
         shown = capsys.readouterr()

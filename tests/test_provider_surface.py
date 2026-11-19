@@ -401,3 +401,18 @@ def test_boundary_yield_retains_partial_bundle_and_never_resubmits_audio(context
     utterances = [json.loads(line) for path in projections for line in read_bytes(path).splitlines()
                   if json.loads(line).get("kind") == "utterance"]
     assert len(utterances) == completed
+
+
+@pytest.mark.parametrize("offline,allow_cloud", [(True, True), (False, False)])
+def test_resource_failure_respects_cloud_recovery_policy(context, tmp_path, offline, allow_cloud):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cuda")
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda", "routing.compute_type": "int8_float16", "routing.offline": offline,
+                                   "routing.cloud": allow_cloud})
+    result = provide(request, store=store, policy=policy,
+                     runner=FakeTools(duration=60), worker=load_failure_worker("CUDA failed with error out of memory"))
+    problem = result.problems[0]
+    assert problem.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
+    assert all(r.arguments["requested_compute_type"] == "int8_float16" for r in problem.recovery)
+    assert not any(r.operation == "submit" for r in problem.recovery)
+    assert problem.recovery[0].operation == "manual"

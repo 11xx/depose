@@ -152,7 +152,8 @@ def test_openai_without_cost_stays_estimated(context):
     assert len(transport.events) == 1
 
 
-def test_lookup_rate_limits_retries_caches_and_records_availability(context, monkeypatch):
+@pytest.mark.parametrize("status", [404, 429, 500, 502, 503, 504])
+def test_retryable_lookup_statuses_recover_and_cache_availability(context, status):
     from ai_transcribe.evidence import EvidenceWriter
     from ai_transcribe.domain import Producer
     clock = [0.0]
@@ -160,7 +161,7 @@ def test_lookup_rate_limits_retries_caches_and_records_availability(context, mon
     class LookupTransport:
         def generation(self, identifier, *, timeout):
             calls.append((identifier, clock[0]))
-            return HTTPResponse(404, b'{"error":{}}') if len(calls) < 3 else metadata(identifier)
+            return HTTPResponse(status, b'{"error":{}}') if len(calls) < 3 else metadata(identifier)
     def sleep(seconds):
         clock[0] += seconds
     with EvidenceWriter(Path(context[0]["output.bundle_dir"]), job_id=OpaqueId.mint(IdKind.JOB),
