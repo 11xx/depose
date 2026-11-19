@@ -410,3 +410,4 @@ comparisons using half-open reference sample bounds. A provider speaker label is
 scoped by its supplying projection and chunk. Word confidence retains its own
 projection binding in the word-observations sidecar. A comparison never transfers
 words or confidence.
+A local reading lists its model when the worker loaded the verified assets.

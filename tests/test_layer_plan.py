@@ -336,3 +336,26 @@ def test_exact_reading_keeps_explicit_route_admission(layer_context):
     pinned = request.with_values({"layers": {"text": f"require@{route}"}})
     result = engine.plan(pinned, policy=policy, runner=FakeTools(duration=1))
     assert result.status == "planned" and result.route == route, result.to_dict()
+
+
+@pytest.mark.landing_cases("True")
+@pytest.mark.parametrize("failed_load", [True, False])
+def test_private_layer_reading_names_only_verified_loaded_model(layer_context, tmp_path, failed_load):
+    """A failed load must not label the reading with the model the caller requested."""
+    from support.provider_list import install_assets
+    from support.provider_surface import fake_worker, load_failure_worker
+
+    request, policy, _ = layer_context
+    install_assets(policy, tmp_path, profile="cpu")
+    request = request.with_values({"output.retention": "none", "output.bundle_dir": None,
+                                   "routing.model": "local:faster-whisper:cpu:large-v3",
+                                   "routing.fallback": False, "layers": {"text": "require"}})
+    worker = load_failure_worker("model load failed") if failed_load else fake_worker
+    outcome = engine.execute(request, policy=policy, runner=FakeTools(duration=1), worker=worker)
+    result = engine.result("run", outcome)
+    reading, = result.layer_observations["readings"]
+    if failed_load:
+        assert (result.status, result.reported_model, reading["reported_models"]) == ("unavailable", None, [])
+    else:
+        assert (result.status, result.reported_model, reading["reported_models"]) == (
+            "succeeded", "large-v3", ["large-v3"])

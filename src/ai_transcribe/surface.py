@@ -14,7 +14,7 @@ from .pipeline.runner import Runner
 from .pipeline.effects import Fallbacks, Finish, Integrity, Projection, publish_bytes, publish_file, record_to
 from ._archive import read_bytes
 from .adapters.local import (DEFAULT_ENGINE, WorkerOptions, composed_selector, local_adapter,
-                             local_engines_with_segment_timing)
+                             local_engines_with_segment_timing, observed_local_model)
 from . import catalog
 from .catalog.openrouter import exact_id
 from .acquire import SuppliedProvenance, acquire_local_stage, acquire_url_stage
@@ -1004,9 +1004,13 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                         reading = dict(item)
                         _, observed, _, observed_inference = observations_by_reading[reading["route"]]
                         data = observations.records[observed_inference.path].data if observed_inference else {}
-                        reading["reported_models"] = [data["model"]] if data.get("route_kind") == "local" else list(
-                            dict.fromkeys(r["reported_model"] for r in data.get("requests", ())
-                                          if r.get("reported_model") and r.get("status") == "succeeded"))
+                        if data.get("route_kind") == "local":
+                            model = observed_local_model(data)
+                            reading["reported_models"] = [model] if model else []
+                        else:
+                            reading["reported_models"] = list(dict.fromkeys(
+                                r["reported_model"] for r in data.get("requests", ())
+                                if r.get("reported_model") and r.get("status") == "succeeded"))
                         reading["utterances"] = [u.to_dict() for u in observed.utterances]
                         binding = observed.header.options.get("word_observations")
                         if binding:
