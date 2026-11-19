@@ -6,16 +6,11 @@ from pathlib import Path
 
 from .commands import Parser, call_request, interruptible, parse, request_parser
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Status
-from .provider import ProviderBounds, ProviderPolicy, job_status, provider_list, enrich
-from .request import add_flags, flag_values
+from .provider import job_status, enrich
+from .request import flag_values
 from .result import envelope_exit_code as exit_code
-from .setups import resolve
+from .model_cli import add_listing_flags, listing
 from .stage_tools import invalid
-
-# The request fields `provider list` prices and filters its routes by.
-LISTING_FIELDS = ("routing.prefer", "routing.fallback", "routing.cloud", "routing.zdr", "routing.offline",
-                  "cloud.max_cost_usd", "cloud.price_max_age_days", "local.gpu_memory_margin_mb")
-
 
 def warn_explicit_language_hints(request):
     from .catalog import presets
@@ -52,12 +47,7 @@ def main(argv, *, prog="ai-transcribe"):
     parser = Parser(prog=prog)
     commands = parser.add_subparsers(dest="command", required=True)
     provider = commands.add_parser("provider")
-    listing = provider.add_subparsers(dest="operation", required=True).add_parser("list")
-    listing.add_argument("--json", action="store_true")
-    listing.add_argument("--duration-seconds", type=float, default=0)
-    add_flags(listing, only=LISTING_FIELDS)
-    listing.add_argument("--limit", type=int, default=20)
-    listing.add_argument("--cursor")
+    add_listing_flags(provider.add_subparsers(dest="operation", required=True).add_parser("list"))
     jobs = commands.add_parser("jobs")
     job_commands = jobs.add_subparsers(dest="operation", required=True)
     status = job_commands.add_parser("status")
@@ -100,8 +90,7 @@ def main(argv, *, prog="ai-transcribe"):
             else:
                 args = parser.parse_args(argv)
                 if args.command == "provider":
-                    result = provider_list(ProviderPolicy(resolve(setup="cli", call=flag_values(args))), args.duration_seconds,
-                                           bounds=ProviderBounds(args.limit, args.cursor))
+                    result = listing(args, operation="provider list")
                 elif args.command == "enrich":
                     result = enrich(args.source, align=args.align, identify_language=args.identify_language,
                                     language=args.language, route=args.route, profile=args.profile,

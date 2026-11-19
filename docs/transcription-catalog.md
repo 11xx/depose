@@ -126,6 +126,11 @@ curated upload attempt, the cost guard reads the current local catalog and
 overlay, checks the job's cost ceiling, and records the price and catalog
 digest used for that decision. Provider billing remains a separate observation.
 
+`ai-transcribe model list` displays the current routes and their eligibility.
+`model list --json` emits an `ai-transcribe-provider/1` inventory with
+`operation: "model list"`, route checks, estimates, policy and pagination.
+The listing reads local observations without refreshing prices or running inference.
+
 Stale public duration prices can be re-observed with `model refresh`. For
 manually dated rates, consult the original pricing or billing source. The
 request's `--price-max-age-days` controls the maximum permitted age, which

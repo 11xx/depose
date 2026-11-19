@@ -496,19 +496,19 @@ def _cursor(scope: Sha256, offset: int) -> str:
     return base64.urlsafe_b64encode(json_bytes({"scope_sha256": str(scope), "offset": offset})).decode("ascii")
 
 
-def _failure(code: ErrorCode, message: str, **arguments) -> ProviderEnvelope:
-    return ProviderEnvelope("provider list", status=Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.STALE
+def _failure(command: str, code: ErrorCode, message: str, **arguments) -> ProviderEnvelope:
+    return ProviderEnvelope(command, status=Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.STALE
                             if code is ErrorCode.SCOPE_ADVANCED else ContextCurrency.UNKNOWN),
-                            problems=(Problem(code, message, None, (Recovery("provider list", arguments),)),))
+                            problems=(Problem(code, message, None, (Recovery(command, arguments),)),))
 
 
 def provider_list(policy: ProviderPolicy, duration_seconds: float = 0,
-                  *, bounds: ProviderBounds = ProviderBounds()) -> ProviderEnvelope:
+                  *, bounds: ProviderBounds = ProviderBounds(), operation: str = "provider list") -> ProviderEnvelope:
     """Observe local assets and credential presence; never construct a provider client."""
     try:
         routes, snapshot_digest, scope = _observe(policy, duration_seconds)
     except ProviderFailure as exc:
-        return ProviderEnvelope("provider list", status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
+        return ProviderEnvelope(operation, status=Status(Processing.UNAVAILABLE), problems=(exc.problem,))
     offset = 0
     if bounds.cursor is not None:
         try:
@@ -522,15 +522,15 @@ def provider_list(policy: ProviderPolicy, duration_seconds: float = 0,
             if type(offset) is not int or offset <= 0:
                 raise ValueError("invalid cursor offset")
         except (ValueError, TypeError, UnicodeError):
-            return _failure(ErrorCode.INVALID_REQUEST, "Invalid provider cursor", operation="provider list")
+            return _failure(operation, ErrorCode.INVALID_REQUEST, "Invalid provider cursor", operation=operation)
         if value["scope_sha256"] != str(scope):
-            return _failure(ErrorCode.SCOPE_ADVANCED, "Provider scope changed; restart listing", scope_sha256=str(scope))
+            return _failure(operation, ErrorCode.SCOPE_ADVANCED, "Provider scope changed; restart listing", scope_sha256=str(scope))
         if offset > len(routes):
-            return _failure(ErrorCode.INVALID_REQUEST, "Invalid provider cursor offset", operation="provider list")
+            return _failure(operation, ErrorCode.INVALID_REQUEST, "Invalid provider cursor offset", operation=operation)
     end = min(offset + bounds.limit, len(routes))
     page = routes[offset:end]
     return ProviderEnvelope(
-        "provider list", status=Status(Processing.SUCCEEDED, ResultKind.NONEMPTY if page else ResultKind.SUCCESSFUL_EMPTY,
+        operation, status=Status(Processing.SUCCEEDED, ResultKind.NONEMPTY if page else ResultKind.SUCCESSFUL_EMPTY,
                                        ReferenceIntegrity.UNKNOWN, ContextCurrency.CURRENT),
         counts={"total": len(routes), "returned": len(page), "omitted": len(routes) - len(page),
                 "eligible": sum(route.eligible for route in routes)},

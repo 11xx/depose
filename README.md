@@ -60,7 +60,9 @@ upward as needed. `--list-presets` compares standard rates and prints a
 promotion beside its standard rate. A price is usable for
 `--price-max-age-days` (90 by default) after its observation, and a route whose
 price has lapsed is refused as `cost-unverifiable`, naming the route and the
-observation date. Run `ai-transcribe model refresh` to verify public OpenRouter
+observation date. Run `ai-transcribe model list` to see the observed routes and
+eligibility. With `--json` it emits the bounded route inventory, including
+policy, estimates, eligibility checks and a cursor for the next page. Run `ai-transcribe model refresh` to verify public OpenRouter
 duration prices into local state. Duration estimates derived from token billing
 retain the billing observation date. Exact OpenRouter IDs outside the packaged
 catalog can be used with `--model` or `--also` for plain text when public
@@ -496,6 +498,8 @@ is recorded per job and bundle; changing it creates a separate job.
 ai-transcribe provide /path/to/audio.webm --bundle-dir /path/to/evidence \
   --engine faster-whisper --model large-v3 --offline --json
 ai-transcribe jobs status JOB_ID --json
+ai-transcribe model list --json
+# Compatibility entry point
 ai-transcribe provider list --json
 ai-transcribe convert /path/to/evidence --projection PROJECTION_ID \
   --format vtt --output /path/to/transcript.vtt

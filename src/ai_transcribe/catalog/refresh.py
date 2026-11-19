@@ -1,7 +1,6 @@
 """The per-user overlay of verified OpenRouter duration prices."""
 from __future__ import annotations
 
-import argparse
 import fcntl
 import json
 import os
@@ -13,7 +12,6 @@ from . import openrouter
 from .. import _durability as disk
 from ..domain import json_bytes
 from ..jobs import default_job_directory
-from ..keys import adopt_environment
 
 _FILE = "openrouter-prices.json"
 
@@ -74,7 +72,7 @@ def _merge(observations, baseline):
         os.close(root)
 
 
-def _refresh():
+def refresh():
     rows = cloud_candidates()
     observations, refused = {}, {}
     for row in rows:
@@ -100,15 +98,3 @@ def _refresh():
     for route, reason in refused.items():
         print(f"{route}  not refreshed: {reason}")
     return 0 if observations else 1
-
-
-def main(argv):
-    adopt_environment()
-    parser = argparse.ArgumentParser(prog="ai-transcribe model", description="Transcription models and public prices.")
-    commands = parser.add_subparsers(dest="command")
-    commands.add_parser("refresh", help="Verify public OpenRouter duration prices and update local state")
-    args = parser.parse_args(argv)
-    if args.command is None:
-        parser.print_help()
-        return 0
-    return _refresh()

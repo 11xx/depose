@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     command = argv[0] if argv else None
     if command == "model":
-        from .catalog.refresh import main as model_main
+        from .model_cli import main as model_main
         return model_main(argv[1:])
     if command == "dictionary":
         from .dictionary_cli import main as dictionary_main

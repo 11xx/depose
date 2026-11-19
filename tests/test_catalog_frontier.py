@@ -295,13 +295,12 @@ def test_curated_dispatch_rechecks_the_committed_overlay(context, public, retry)
 
 
 def test_model_dispatch_scrubs_the_key_before_delegating(monkeypatch):
-    def model_main(argv):
-        assert argv == ["refresh"]
+    def model_main():
         assert "AI_TRANSCRIBE_OPENROUTER_API_KEY" not in os.environ
         return 1
 
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "example-one-off-key")
-    monkeypatch.setattr(refresh, "main", model_main)
+    monkeypatch.setattr(refresh, "refresh", model_main)
     assert cli.main(["model", "refresh"]) == 1
 
 
@@ -324,7 +323,7 @@ def test_overlapping_refresh_does_not_replace_a_newer_quote_or_drop_a_disjoint_u
 
     def older():
         try:
-            assert refresh.main(["refresh"]) == 0
+            assert cli.main(["model", "refresh"]) == 0
         except Exception as exc:
             failures.append(exc)
 
@@ -333,7 +332,7 @@ def test_overlapping_refresh_does_not_replace_a_newer_quote_or_drop_a_disjoint_u
     thread.start()
     try:
         assert waiting.wait(3)
-        assert refresh.main(["refresh"]) == 0
+        assert cli.main(["model", "refresh"]) == 0
     finally:
         release.set()
         thread.join(3)
