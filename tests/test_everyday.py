@@ -468,3 +468,88 @@ def test_render_only_source_reports_ambiguous_and_missing_candidates(command, tm
     stderr = capsys.readouterr().err
     assert "Candidates: none" in stderr and str(path.parent) in stderr and str(duplicate) in stderr
     assert tree(root) == before and not tools.argv and len(calls["worker"]) == 1
+
+
+def test_route_report_distinguishes_planned_attempted_and_final_outcomes():
+    from ai_transcribe.domain import CostEstimate, ErrorCode, EvidenceRecord, Fallback, IdKind, OpaqueId, Problem, Producer, Status
+    from ai_transcribe.everyday import _route_report, run_report
+
+    def evidence(kind, data, *, options=None, status=Processing.SUCCEEDED, fallbacks=()):
+        return EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, Producer("example", "1"),
+                              options or {}, Status(status), (), data, fallbacks)
+
+    cloud = "openrouter:example/model"
+    local = "local:cpu:example"
+    unspent = "openrouter:example/unspent"
+    fallback = "local:cuda:example"
+    skipped = "openai:example/unused"
+    unrelated = "openai:example/other"
+    choices = (
+        ("wrong-engine", "other", "example", "local", "cpu"),
+        ("wrong-model", "whisper", "different", "local", "cpu"),
+        ("wrong-profile", "whisper", "example", "local", "cuda"),
+        (local, "whisper", "example", "local", "cpu"),
+        (unspent, "openrouter", "example/unspent", "openrouter", None),
+        (cloud, "openrouter", "example/model", "openrouter", None),
+    )
+    plan = evidence("route-plan", {"routes": [{"route": {"id": choice, "engine": engine, "model": model,
+        "backend": backend, "profile": profile}} for choice, engine, model, backend, profile in choices]})
+    reason = Problem.make(ErrorCode.ENGINE_NOT_INSTALLED, "synthetic local availability")
+    cost = CostEstimate(0, 0, 0, None)
+    outcome = evidence("provider-outcome", {"pacing_allowance_seconds": 8, "actual_cost_usd": .03},
+                       fallbacks=(Fallback(fallback, local, reason, cost), Fallback(cloud, skipped, reason, cost)))
+    paced = {"interval": {"id": "chunk-b"}, "attempt_number": 2, "wait_seconds": 3,
+             "wait_reason": "route-pacing", "wait_state": "completed", "wait_elapsed_seconds": 2.5,
+             "route": cloud}
+    failed = {"attempt_id": "a", "interval": {"id": "chunk-a"}, "attempt_number": 1,
+              "http_status": 429, "wait_seconds": 2, "wait_reason": "retry-after", "wait_state": "cancelled",
+              "wait_elapsed_seconds": 1, "retried": False, "provider_reported_cost_usd": .01}
+    dispatched = {"attempt_id": "b", "interval": {"id": "chunk-b"}, "attempt_number": 2,
+                  "http_status": 200, "retried": True, "billing": "documented-unbilled",
+                  "provider_reported_cost_usd": .02, "reported_model": "example/upstream",
+                  "reported_provider": "Example", "pacing_wait": paced}
+    cloud_read = evidence("inference", {"route_kind": "cloud", "engine": "openrouter", "model": "example/model",
+                                      "started_at": 3, "requests": [failed, dispatched], "speaker_scope": "chunk-local"})
+    local_read = evidence("inference", {"route_kind": "local", "engine": "whisper", "model": "example",
+                                      "started_at": 1}, options={"requested_device": "cpu"})
+    refused = evidence("inference", {"route_kind": "cloud", "engine": "openrouter", "model": "example/unspent",
+                                    "started_at": 2, "requests": [{"attempt_id": "c"}]})
+    passes = evidence("transcription-passes", {"passes": [
+        {"kind": "transcribe", "projection_id": "projection", "route": cloud,
+         "chunk_routes": {"chunk-a": local, "chunk-b": cloud}},
+        {"kind": "transcribe", "projection_id": None, "route": unspent},
+        {"kind": "align", "projection_id": "other", "route": unrelated},
+    ]})
+    records = [plan, cloud_read, local_read, refused, outcome, passes]
+    report = _route_report(records)
+    assert report["routes_tried"] == [fallback, local, unspent, cloud, skipped]
+    assert report["attempted_routes"] == [local, cloud]
+    assert report["final_routes"] == [local, cloud]
+    assert report["chunk_routes"] == [
+        {"projection_id": "projection", "chunk": "chunk-a", "route": local},
+        {"projection_id": "projection", "chunk": "chunk-b", "route": cloud},
+    ]
+    assert report["route_suppliers"] == [{"route": cloud, "backend": "openrouter", "model": "example/model",
+                                         "reported_models": ["example/upstream"], "reported_providers": ["Example"]}]
+    assert report["speaker_scope"] == "chunk-local" and report["cost_basis"] == "provider-reported"
+    assert report["waits"] == [
+        {"route": cloud, "chunk": "chunk-a", "attempt": 1, "seconds": 2,
+         "reason": "retry-after", "state": "cancelled", "elapsed_seconds": 1},
+        {"route": cloud, "chunk": "chunk-b", "attempt": 2, "seconds": 3,
+         "reason": "route-pacing", "state": "completed", "elapsed_seconds": 2.5},
+    ]
+    assert (report["retry_wait_seconds"], report["pacing_wait_seconds"], report["wait_seconds"]) == (2, 3, 5)
+    assert report["retry_count"] == report["unbilled_error_count"] == 1
+    assert report["pacing_allowance_seconds"] == 8 and not report["cancelled"]
+    assert report["reported_cost_subtotal_usd"] == report["actual_cost_usd"] == .03
+    public = run_report(records)
+    assert public["final_routes"] == [local, cloud] and public["has_cloud_requests"]
+    assert [entry["from"] for entry in public["fallbacks"]] == [fallback, cloud]
+
+    requirement = evidence("request", {"features": {"speakers": "require"}})
+    assert _route_report([requirement])["speaker_scope"] is None
+    assert _route_report([requirement, local_read])["speaker_scope"] == "chunk-local"
+    only_local = _route_report([plan, local_read])
+    assert only_local["cost_basis"] == "local" and only_local["speaker_scope"] is None
+    cancelled = evidence("provider-outcome", {}, status=Processing.CANCELLED)
+    assert run_report([cancelled])["cancelled"] is True

@@ -245,3 +245,123 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
     assert all(data[field] is None for field in ("gpu_admission", "load_error", "problem", "language", "fallback_reason"))
     retained = {execution.observations.artifacts[ref.path].role for ref in evidence.references}
     assert {"worker-request", "worker-output", "worker-log", "model-acquisition"} <= retained
+
+
+def test_local_stage_distinguishes_process_status_native_evidence_and_recovery(media, monkeypatch):
+    from dataclasses import replace
+    from ai_transcribe.local.assets import LocalError
+    from ai_transcribe.surface import _infer_stage
+
+    source, work = media
+    request = resolve(call={"source.location": str(source), "regions.mode": "off"})
+    policy = ProviderPolicy(request)
+    execution = Runner(RecordingSink([]))
+    tools = TransportTools(duration=2)
+    digest = str(Sha256.of(b"verified identity"))
+    route = RouteObservation("local:cpu", "local", "faster-whisper", "example", "cpu",
+                             digest, None, None, None, "native", "native", None,
+                             "unqualified", {}, CostEstimate(0, 0, 0, None), ())
+    recovery_route = replace(route, id="local:cuda", profile="cuda")
+    text = work / "licence.txt"
+    text.write_bytes(b"Synthetic licence text")
+    assets = SimpleNamespace(
+        model={"manifest": {"licensing": {"text_artifact": "licence.txt"}}, "acquisition": None},
+        runtime={"record": {"identity_digest": digest}},
+    )
+    monkeypatch.setattr("ai_transcribe.surface.preflight", lambda *args, **kwargs: assets)
+    monkeypatch.setattr("ai_transcribe.surface.apache_text", lambda: (None, text))
+    acquired = execution.run(acquire_local_stage(source, retain_source=False, runner=tools))
+    with execution.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as prepared:
+        segmentation = execution.run(segment_audio_stage(prepared))
+        planned = execution.run(plan_chunks_stage(prepared, segmentation, limits=EngineLimits(Producer("test", "1"))))
+        [chunk] = planned.plan.chunks
+        language_ref = Reference("files/language.json")
+
+        def ending(identifier, status="complete"):
+            return {"record": "chunk-end", "chunk": {"id": identifier}, "status": status}
+
+        def terminal(status, stage="infer", error=None):
+            return {"record": "terminal", "status": status, "stage": stage, **({"error": error} if error else {})}
+
+        def run(*, code=0, rows=(), error=None, before=False, chosen=route):
+            observed = []
+
+            def worker(request_path, output_path, **options):
+                observed.append("launched")
+                if not before:
+                    output_path.write_bytes(b"".join(
+                        json_bytes({"schema": "ai-transcribe-worker-output/1", **row}) for row in rows
+                    ))
+                if error is not None:
+                    raise error
+                return code
+
+            failure, ref, retained, status = execution.run(_infer_stage(
+                chosen, policy, worker, work, planned, prepared, planned.record, planned.record, None,
+                language_ref=language_ref, recovery_route=recovery_route, compute_type="float32",
+            ))
+            evidence = execution.observations.records[ref.path]
+            assert language_ref in evidence.references
+            retained_roles = {execution.observations.artifacts[r.path].role for r in evidence.references
+                              if r.path in execution.observations.artifacts}
+            assert ("licence-text" in retained_roles) == bool(observed)
+            assert [r["record"] for r in retained] == [r["record"] for r in rows]
+            return failure, status, evidence, observed
+
+        complete = (ending(chunk.id), terminal("complete"))
+        failed = Processing.FAILED
+        cancelled = Processing.CANCELLED
+        succeeded = Processing.SUCCEEDED
+        for code, rows, expected in (
+            (0, complete, succeeded),
+            (1, complete, failed),
+            (0, (complete[0],), failed),
+            (0, (complete[0], terminal("failed")), failed),
+            (0, (terminal("complete"),), failed),
+            (0, (ending(chunk.id, "partial"), terminal("complete")), failed),
+            (0, (complete[0], ending("foreign"), complete[-1]), failed),
+            (130, (), cancelled),
+            (129, complete, failed),
+            (131, complete, failed),
+            (1, (terminal("interrupted"),), cancelled),
+        ):
+            failure, status, evidence, _ = run(code=code, rows=rows)
+            assert status is expected
+            if rows:
+                assert failure is None and evidence.status.processing is expected
+
+        no_output, _, _, _ = run(error=OSError("synthetic start failure"), before=True)
+        assert no_output.code is ErrorCode.WORKER_START_FAILED
+        assert no_output.message == "Local worker could not start"
+        started = {"record": "chunk-start", "chunk": {"id": chunk.id}}
+        failure, status, _, _ = run(rows=(started,), error=OSError("lost after start"))
+        assert failure is None and status is failed
+        failure, status, _, _ = run(before=True, error=KeyboardInterrupt())
+        assert failure is None and status is cancelled
+
+        failure, _, evidence, launched = run(chosen=replace(route, runtime_digest="different"))
+        assert launched == [] and failure.code is ErrorCode.ENGINE_NOT_INSTALLED
+        assert evidence.data["problem"]["code"] == "engine-not-installed"
+
+        for stage, code in (("preflight", "model-not-verified"), ("load", "engine-not-installed")):
+            generic = {"record": "load-failed", "error": {"code": "load-failure", "message": "generic load"}}
+            exact = {"code": code, "message": stage + " identity"}
+            failure, status, evidence, _ = run(code=2, rows=(generic, terminal("failed", stage, exact)))
+            assert failure.code is ErrorCode(code) and failure.message == exact["message"]
+            assert failure.recovery[0].arguments["route"] == recovery_route.id
+            assert status is failed and evidence.data["load_error"] == exact
+
+        # A load record after chunk start cannot reopen a fallback.
+        generic = {"record": "load-failed", "error": {"code": "load-failure", "message": "generic load"}}
+        failure, status, _, _ = run(code=2, rows=(started, generic, terminal("failed", "load")))
+        assert failure is None and status is failed
+
+        failure, _, _, _ = run(error=LocalError(
+            "engine-not-installed", "worker cannot start: synthetic refusal", "Retry with a fresh job"), before=True,
+        )
+        assert failure.code is ErrorCode.WORKER_START_FAILED
+        refused, _, _, _ = run(error=LocalError(
+            "local-resources-unavailable", "synthetic out of memory", "Retry with a fresh job"), before=True,
+        )
+        assert refused.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
+        assert refused.recovery[0].arguments["request_changes"]["routing.profile"] == "cuda"
