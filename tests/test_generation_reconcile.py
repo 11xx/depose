@@ -270,3 +270,114 @@ def test_reuse_names_latest_reconciliation_bundle(context, tmp_path, capsys):
     assert "Confirmed cost subtotal: $0.003 (incomplete)" in stderr
     assert "ai-transcribe evidence reconcile" not in stderr
     assert verify_bundle(latest) == ()
+
+
+def test_reconciliation_reads_only_confirmed_lookups_and_dispatched_reservations():
+    from dataclasses import replace
+    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure, Reference, Status
+    from ai_transcribe.generation_reconcile import _confirmed_cache, _retained_budget
+
+    def record(kind, data):
+        return EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, Producer("fixture", "1"), {}, Status(), (), data)
+
+    data = {"attempt_id": "a", "dispatched_at_utc": "2026-01-01T00:00:00Z", "route": "openrouter:fixture",
+            "estimated_cost_usd": .04, "provider_reported_cost_usd": None, "response_headers": {"x-generation-id": "g"}}
+    source = record("cloud-request", data)
+    overlay = record("cloud-generation-request", {**data, "provider_reported_cost_usd": .03})
+    pending = record("cloud-request", {**data, "attempt_id": "pending", "dispatched_at_utc": None})
+    budget = _retained_budget((pending, source, overlay))
+    assert budget.reported_costs == [.03]
+    assert budget.requests == [(0, overlay.data, Reference(f"records/{overlay.id}.json"))]
+
+    for edits, reason in (
+        ({"estimated_cost_usd": None}, "reservation or route"),
+        ({"estimated_cost_usd": True}, "reservation or route"),
+        ({"route": 42}, "reservation or route"),
+        ({"response_headers": []}, "string-valued object"),
+        ({"response_headers": {"x-generation-id": 42}}, "string-valued object"),
+    ):
+        with pytest.raises((ProviderFailure, AttributeError)) as refusal:
+            _retained_budget((replace(source, data={**data, **edits}),))
+        assert type(refusal.value) is ProviderFailure
+        assert reason in refusal.value.problem.message and refusal.value.problem.field == "source"
+    plain = replace(source, data={**data, "response_headers": {"x-generation-id": None}})
+    assert _retained_budget((plain,)).requests[0][1] == plain.data
+
+    metadata = {"id": "g", "api_type": "stt", "total_cost": 0, "model": "canonical", "provider_name": "source"}
+    confirmed = {"generation_id": "g", "state": "available", "metadata": metadata}
+    actual = record("cloud-generation-lookup", confirmed)
+    assert _confirmed_cache([actual]) == {"g": (confirmed, Reference(f"records/{actual.id}.json"))}
+    assert _confirmed_cache([replace(actual, kind="diagnostic")]) == {}
+    assert _confirmed_cache([replace(actual, data={**confirmed, "state": "failed"})]) == {}
+    for changed in ([], None, {**metadata, "id": "other"}, {**metadata, "api_type": "chat"},
+                    {**metadata, "total_cost": -1}, {**metadata, "model": 7}, {**metadata, "provider_name": None}):
+        try:
+            cache = _confirmed_cache([replace(actual, data={**confirmed, "metadata": changed})])
+        except AttributeError as error:
+            pytest.fail(f"An unqualified generation lookup broke cache recovery: {error}")
+        assert cache == {}
+
+
+def test_reconciliation_publishes_only_after_source_and_reservation_identity_are_bound(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure, Reference, Sha256, Status
+    from ai_transcribe.evidence import EvidenceWriter, read_bytes, verify_bundle
+    from ai_transcribe.everyday import _records
+    from ai_transcribe.generation_reconcile import reconcile_bundle
+
+    producer = Producer("fixture", "1")
+
+    def fixture(label, reservation):
+        directory = tmp_path / label
+        job = OpaqueId.mint(IdKind.JOB)
+        with EvidenceWriter(directory, job_id=job, producer=producer) as writer:
+            if reservation is not None:
+                outcome = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-outcome", producer,
+                    {}, Status(), (), {"estimated_cost_usd": reservation, "actual_cost_usd": None})
+                writer.add_record(outcome)
+            else:
+                outcome = None
+            manifest = writer.finish()
+        return directory, manifest, outcome
+
+    def no_lookup(*args, **kwargs):
+        pytest.fail("Reconciliation dispatched without a recorded generation")
+
+    source, manifest, outcome = fixture("source", 0)
+    body = read_bytes(source / "manifest.json")
+    target = tmp_path / "reconciled"
+    result = reconcile_bundle(source, bundle_dir=target, transport=no_lookup)
+    assert result.status.processing is Processing.SUCCEEDED
+    assert result.data["actual_cost_usd"] == 0
+    new_manifest, records = _records(target)
+    assert new_manifest.job_id == manifest.job_id and verify_bundle(target) == ()
+    receipt = next(r for r in records if r.kind == "cloud-cost-reconciliation")
+    binding = receipt.data["source"]
+    assert set(binding) == {"bundle_id", "manifest_sha256", "manifest", "outcome"}
+    assert binding["bundle_id"] == str(manifest.id) and binding["manifest_sha256"] == str(Sha256.of(body))
+    assert read_bytes(target / binding["manifest"]["path"]) == body
+    assert binding["outcome"] == Reference(f"records/{outcome.id}.json").to_dict()
+
+    for label, pending, cause in (
+        ("missing-outcome", None, "requires retained cloud request and outcome evidence"),
+        ("missing-requests", 0.1, "no corresponding request evidence"),
+    ):
+        source_path, _, _ = fixture(label, pending)
+        with pytest.raises((ProviderFailure, AttributeError)) as refusal:
+            reconcile_bundle(source_path, bundle_dir=tmp_path / (label + "-result"), transport=no_lookup)
+        assert type(refusal.value) is ProviderFailure and cause in refusal.value.problem.message
+
+    for destination in (source, source / "nested"):
+        with pytest.raises(ProviderFailure) as refusal:
+            reconcile_bundle(source, bundle_dir=destination, transport=no_lookup)
+        assert refusal.value.problem.field == "bundle_dir"
+
+    other_manifest = replace(manifest, id=OpaqueId.mint(IdKind.BUNDLE)).to_bytes()
+    for phase, sequence in (("before", iter([other_manifest, other_manifest])),
+                            ("during", iter([body, other_manifest]))):
+        with monkeypatch.context() as patch:
+            patch.setattr("ai_transcribe.generation_reconcile._manifest_bytes", lambda _: next(sequence))
+            with pytest.raises(ProviderFailure) as refusal:
+                reconcile_bundle(source, bundle_dir=tmp_path / phase, transport=no_lookup)
+        assert refusal.value.problem.field == "source" and phase in refusal.value.problem.message
+    assert read_bytes(source / "manifest.json") == body

@@ -711,3 +711,97 @@ def test_evidence_pass_uses_declared_kinds_and_exact_input_and_output_members():
         problems = check("transcribe", outputs=[changed])
         assert len(problems) == 1
         assert problems[0].code is ErrorCode.BUNDLE_INVALID and "Pass artifact digest or identity differs" in problems[0].message
+
+
+def test_contribution_binds_source_inventory_and_each_corrected_projection_reference(tmp_path):
+    from copy import deepcopy
+    from dataclasses import replace
+    from ai_transcribe import _archive as archive
+    from ai_transcribe.evidence import _check_contribution
+
+    source_path = tmp_path / "source"
+    with writer(source_path) as original:
+        original.add_bytes(b"original media", extension="bin", role="acquired-media")
+        source = original.finish()
+    body = read_bytes(source_path / "manifest.json")
+
+    directory = tmp_path / "contribution"
+    with writer(directory) as output:
+        output.add_bytes(b"original media", extension="bin", role="acquired-media")
+        source_ref = output.add_bytes(body, extension="json", role="source-manifest")
+        transformation = output.add_bytes(b"{}", extension="json", role="text-transformation")
+        segmentation, plan = record(kind=IdKind.SEGMENTATION), record(kind=IdKind.PLAN)
+        output.add_record(segmentation)
+        output.add_record(plan)
+        merged_header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), output.manifest.job_id,
+                                         PRODUCER, (), segmentation.id, plan.id, {})
+        corrected_header = replace(merged_header, id=OpaqueId.mint(IdKind.PROJECTION))
+        merged = output.add_projection(merged_header, ())
+        corrected = output.add_projection(corrected_header, ())
+        summary = output.add_record(record())
+        corrected_artifact = next(a for a in output.manifest.projections if a.path == corrected.path)
+        data = {
+            "schema": "ai-transcribe-contribution/1", "operation_job_id": str(output.manifest.job_id),
+            "request_sha256": str(Sha256.of(b"request")),
+            "source": {"manifest": source_ref.to_dict(), "manifest_sha256": str(Sha256.of(body)),
+                       "bundle_id": str(source.id), "job_id": str(source.job_id)},
+            "consumed": [source.files[0].to_dict()],
+            "projection": {"id": str(merged_header.id), "path": merged.path}, "summary": summary.to_dict(),
+            "correction": {"transformation": transformation.to_dict(),
+                           "projection": {**corrected_artifact.to_dict(), "id": str(corrected_header.id)}},
+        }
+        references = (source_ref, merged, summary, transformation, corrected)
+        contribution = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "contribution", PRODUCER,
+                                      {}, record().status, references, data)
+        output.add_record(contribution)
+        try:
+            manifest = output.finish()
+        except ProviderFailure as reason:
+            pytest.fail(f"A valid contribution did not verify its source and projection: {reason}")
+    assert verify_bundle(directory) == ()
+
+    inventory = {a.path: (a, None) for a in (*manifest.files, *manifest.records, *manifest.projections)}
+    root = archive.open_bundle(directory)
+    try:
+        def verify(edits=None, *, omit=None, missing=None, differing=None):
+            copied = deepcopy(data)
+            if edits:
+                edits(copied)
+            refs = tuple(ref for ref in references if ref != omit)
+            entries = inventory.copy()
+            if missing:
+                del entries[missing]
+            if differing:
+                artifact = entries[differing][0]
+                entries[differing] = (replace(artifact, bytes=artifact.bytes + 1), None)
+            problems = []
+            _check_contribution(root, replace(contribution, data=copied, references=refs), entries, problems)
+            return problems
+
+        assert verify() == []
+        for options, cause in (
+            ({"edits": lambda d: d.update(schema="other")}, "Unsupported contribution schema"),
+            ({"omit": merged}, "Contribution outputs"),
+            ({"omit": summary}, "Contribution outputs"),
+            ({"omit": transformation}, "Corrected projection"),
+            ({"omit": corrected}, "Corrected projection"),
+            ({"missing": corrected.path}, "Corrected projection"),
+            ({"edits": lambda d: d["correction"]["projection"].update(id=str(merged_header.id))}, "Corrected projection"),
+            ({"edits": lambda d: d["correction"]["projection"].update(bytes=0)}, "Corrected projection"),
+            ({"omit": source_ref}, "inventoried closure reference"),
+            ({"missing": source_ref.path}, "inventoried closure reference"),
+            ({"edits": lambda d: d["source"].update(manifest=summary.to_dict())}, "inventoried closure reference"),
+            ({"missing": source.files[0].path}, "Inherited source artifact differs"),
+            ({"differing": source.files[0].path}, "Inherited source artifact differs"),
+            ({"edits": lambda d: d["consumed"][0].update(bytes=0)}, "Consumed evidence differs"),
+            ({"edits": lambda d: d["source"].update(bundle_id=str(manifest.id))}, "manifest identities differ"),
+            ({"edits": lambda d: d["source"].update(job_id=str(manifest.job_id))}, "manifest identities differ"),
+            ({"edits": lambda d: d["source"].update(manifest_sha256="0" * 64)}, "manifest digest differs"),
+        ):
+            problems = verify(**options)
+            assert len(problems) == 1
+            problem = problems[0]
+            assert problem.code is ErrorCode.BUNDLE_INVALID
+            assert problem.field.endswith(".contribution") and cause in problem.message
+    finally:
+        os.close(root)
