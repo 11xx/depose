@@ -93,7 +93,7 @@ def main(argv):
                 from . import engine
                 request = provide_request(argv[1:])
                 warn_explicit_language_hints(request)
-                result = engine.execute(request).envelope
+                result = engine.execute(request, surface="provide").envelope
             else:
                 args = parser.parse_args(argv)
                 if args.command == "provider":

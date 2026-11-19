@@ -129,13 +129,13 @@ def emit(result: Result, as_json: bool) -> int:
     return result.exit_code
 
 
-def run_command(argv, *, stdin=None, audio=None, **seams) -> int:
+def run_command(argv, *, stdin=None, audio=None, surface="run", **seams) -> int:
     """`ai-transcribe run [SOURCE|-]`: run the request and return the result document."""
     def action():
         arguments = parse(request_parser("ai-transcribe run", "Transcribe a source as the request says."), argv)
         from . import engine
         request = call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
-        return engine.result("run", engine.execute(request, audio=audio, setup=arguments.setup or setups.DEFAULT, **seams))
+        return engine.result("run", engine.execute(request, audio=audio, surface=surface, **seams))
     return emit(respond("run", action), "--json" in argv)
 
 

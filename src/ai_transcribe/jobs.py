@@ -305,7 +305,8 @@ class JobStore:
         from .job_compaction import compact
         return compact(self, vacuum=vacuum)
 
-    def submit(self, request: dict[str, Any], *, operation_key: str | None = None) -> Receipt:
+    def submit(self, request: dict[str, Any], *, operation_key: str | None = None,
+               usage_setup: str | None = None) -> Receipt:
         try:
             body = _request_body(request)
             key = operation_key if operation_key is not None else secrets.token_hex(16)
@@ -329,7 +330,15 @@ class JobStore:
             job_id, receipt_id = OpaqueId.mint(IdKind.JOB), OpaqueId.mint(IdKind.RECEIPT)
             connection.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?)",
                                (str(job_id), str(receipt_id), key_hash, str(digest), body, Status().to_bytes()))
+            if usage_setup is not None:
+                connection.execute("INSERT INTO metadata VALUES (?, ?)",
+                                   (f"usage-setup:{job_id}", usage_setup))
             return Receipt(receipt_id, job_id, key, digest)
+
+    def usage_setup(self, job_id: OpaqueId) -> str | None:
+        with self._connection() as connection:
+            row = connection.execute("SELECT value FROM metadata WHERE name=?", (f"usage-setup:{job_id}",)).fetchone()
+            return row[0] if row else None
 
     def has_job(self, job_id: OpaqueId) -> bool:
         require_kind(job_id, IdKind.JOB)

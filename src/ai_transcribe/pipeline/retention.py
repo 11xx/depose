@@ -162,7 +162,9 @@ class MemorySink:
 
 def submit_job(store, request, directory, operation_key):
     entry = {**request.stored(), "bundle_dir": str(Path(directory).expanduser().absolute())}
-    return store.submit(entry, operation_key=operation_key or request["output.operation_key"])
+    from ..settings import shown_name
+    setup = request.setup if shown_name(request.setup) == request.setup else None
+    return store.submit(entry, operation_key=operation_key or request["output.operation_key"], usage_setup=setup)
 
 
 def dispatch_pipeline(store, submission, authority, execute):

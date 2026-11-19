@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -22,61 +21,42 @@ from .pipeline.runner import Runner
 from .pipeline.scratch import scoped, spooled_source
 from .request import RETENTION, Request
 from .resolution import RoutePlan, resolve_pass
-from .result import REFUSALS, Bundle, Cost, Result, refused, status_word
+from .result import (REFUSALS, Bundle, Cost, Result, primary_reading, reading_language, refused, reported_model,
+                     segments, status_word)
 from .stage_tools import invalid, json_object, run as run_tool, subprocess_runner
 from .surface import admit, execute_private, pass_selections, plan_digest, provide
 
-# Progress events that mark the start of a stage; `chunk` reports progress inside one.
-_WITHIN_STAGE = ("chunk",)
 
-
-class StageTimer:
-    """Times each stage from the progress events the pipeline reports, and passes every event on."""
-
-    def __init__(self, progress=None):
-        self._progress, self._started, self._stage, self._since = progress, time.monotonic(), None, None
-        self._seconds = {}
-
-    def __call__(self, phase, **detail):
-        if phase not in _WITHIN_STAGE:
-            self._close()
-            self._stage, self._since = phase, time.monotonic()
-        if self._progress is not None:
-            self._progress(phase, **detail)
-
-    def _close(self):
-        if self._stage is not None:
-            self._seconds[self._stage] = self._seconds.get(self._stage, 0.0) + time.monotonic() - self._since
-            self._stage = None
-
-    def timings(self) -> dict:
-        self._close()
-        return {**{stage: round(seconds, 6) for stage, seconds in self._seconds.items()},
-                "total": round(time.monotonic() - self._started, 6)}
-
-
-def execute(request: Request, *, store: JobStore | None = None, progress=None, setup=None, audio=None, **seams) -> Outcome:
-    """Run the request.
-
-    Evidence writes a bundle and job. With no explicit bundle directory it also renders exports
-    and reuses finished jobs in the source's transcript directory.
-    """
-    timer = StageTimer(progress)
+def execute(request: Request, *, store: JobStore | None = None, progress=None, setup=None, audio=None,
+            surface="run", **seams) -> Outcome:
+    """Transcribe one request, optionally retaining evidence and rendering exports."""
     seams = {name: value for name, value in seams.items() if value is not None}
-    if request[RETENTION] != "evidence":
-        return _private(request, timer, setup, audio, seams)
-    with spooled_source(request, audio) as source:
-        if source["output.bundle_dir"] is None:
-            outcome = everyday.transcribe(source, store=store, progress=timer, **seams)
+    with usage.account(request, surface, progress, setup) as call:
+        if request[RETENTION] != "evidence":
+            outcome = _private(request, call, audio, seams)
         else:
-            source = admit(source)
-            envelope = provide(source, store=store, progress=timer, **seams)
-            outcome = Outcome(envelope, source, Path(source["output.bundle_dir"]))
-    return replace(outcome, timings=timer.timings())
+            with spooled_source(request, audio) as source:
+                if source["output.bundle_dir"] is None:
+                    outcome = everyday.transcribe(source, store=store, _usage=call, **seams)
+                else:
+                    envelope = provide(source, store=store, _usage=call, **seams)
+                    outcome = Outcome(envelope, source, Path(source["output.bundle_dir"]), reused=call.reused)
+    timings = call.timer.timings()
+    if outcome.reading is None:
+        return replace(outcome, timings=timings, envelope=call.envelope(outcome.envelope, timings=timings),
+                       call_cost=call.cost if outcome.bundle or call.budget and call.budget.upload_count else None,
+                       call_duration=call.duration, provider_inference_seconds=call.provider_inference_seconds)
+    reading = replace(outcome.reading, timings=timings, requested_route=request["routing.model"],
+                      provider_inference_seconds=call.provider_inference_seconds)
+    problem = call.record(reading.status, timings)
+    envelope = outcome.envelope
+    if problem:
+        reading = replace(reading, status="failed", problems=(*reading.problems, problem))
+        envelope = replace(envelope, problems=(*envelope.problems, problem))
+    return replace(outcome, reading=reading, envelope=envelope, timings=timings)
 
 
-def _private(request, timer, setup, audio, seams):
-    values = None
+def _private(request, call, audio, seams):
     try:
         with scoped(request) as work, spooled_source(request, audio) as spooled:
             source = admit(spooled)
@@ -84,31 +64,22 @@ def _private(request, timer, setup, audio, seams):
             if urlparse(location).scheme not in ("http", "https"):
                 path, info, _ = everyday.inspect_source(location, source["source.info_json"], None)
                 source = source.with_values({"source.location": path, "source.info_json": info})
-            values = execute_private(source, work, progress=timer, **seams)
+            values = execute_private(source, work, measurement=call, progress=call.timer, **seams)
             status, problems = values.attempt.status, values.attempt.problems
-            reading = _private_result(request if request["source.location"] == "-" else source, values)
+            reading = _private_result(request if request["source.location"] == "-" else source, values, call.cost)
     except ProviderFailure as exc:
         status, problems = None, (exc.problem,)
-        reading = refused("run", *problems)
+        reading = replace(refused("run", *problems), cost=call.cost, duration_seconds=call.duration)
     except OSError:
         status, problems = None, (Problem.make(ErrorCode.STORAGE_FAILURE, "Private scratch could not be used"),)
-        reading = refused("run", *problems)
+        reading = replace(refused("run", *problems), cost=call.cost, duration_seconds=call.duration)
     except KeyboardInterrupt:
         status, problems = Status(Processing.CANCELLED), ()
-        reading = Result("run", "cancelled")
-    timings = timer.timings()
-    reading = replace(reading, timings=timings)
-    if request[RETENTION] == "receipt":
-        try:
-            usage.append(reading, values, setup)
-        except OSError:
-            problem = Problem.make(ErrorCode.STORAGE_FAILURE, "Usage receipt could not be stored")
-            reading = replace(reading, status="failed", problems=(*reading.problems, problem))
-            problems = (*problems, problem)
-    return Outcome(ProviderEnvelope("run", status=status, problems=problems), request, timings=timings, reading=reading)
+        reading = Result("run", "cancelled", cost=call.cost, duration_seconds=call.duration)
+    return Outcome(ProviderEnvelope("run", status=status, problems=problems), request, reading=reading)
 
 
-def _private_result(request, values):
+def _private_result(request, values, cost):
     status, problems = values.attempt.status, values.attempt.problems
     projection, inference = values.projection, values.inference
     plan = _plan_document(values.plans, str(plan_digest(values.plans))) if values.plans else None
@@ -119,28 +90,21 @@ def _private_result(request, values):
     route = projection.header.options.get("route") if projection else None
     if route is None and data.get("backend") and data.get("model"):
         route = f"{data['backend']}:{data['model']}"
-    reported = _reported_model(data, route)
-    budget = values.budget
-    estimate = (cost_upper_bound(budget.upload_estimate)
-                if budget and (budget.upload_bytes is not None or budget.upload_size_unknown) else None)
-    if estimate is None and plan:
-        routes = plan["passes"][0]["routes"]
-        estimate = routes[0]["estimated_usd"] if routes else None
+    reported = reported_model(data, route)
     text = join_utterances(row.text for row in projection.utterances) if projection else None
     if not text and status.processing is Processing.FAILED:
         status = replace(status, result_kind=ResultKind.NONE)
     return Result("run", status_word(status, problems), problems=problems, request_sha256=request.digest(), text=text,
                   route=route, reported_model=reported, layers=values.layers, plan=plan,
-                  cost=Cost(estimate, budget.actual_cost_usd if budget else None))
+                  cost=cost,
+                  segments=segments(projection.utterances) if projection else None,
+                  language=values.language,
+                  duration_seconds=values.duration, partial=_partial(status, text))
 
 
-def _reported_model(data, route):
-    if route and route.startswith("local:"):
-        return data.get("model")
-    models = {item["reported_model"] for item in data.get("requests", ())
-              if item.get("route") == route and item.get("status") == "succeeded"
-              and isinstance(item.get("reported_model"), str) and item["reported_model"].strip()}
-    return models.pop() if len(models) == 1 else None
+def _partial(status, text):
+    return status is not None and status.result_kind is ResultKind.PARTIAL and (
+        status.processing is not Processing.CANCELLED or bool(text))
 
 
 def result(operation: str, outcome: Outcome) -> Result:
@@ -148,34 +112,39 @@ def result(operation: str, outcome: Outcome) -> Result:
     if outcome.reading is not None:
         return replace(outcome.reading, operation=operation)
     envelope = outcome.envelope
-    common = {"problems": envelope.problems, "timings": outcome.timings, "request_sha256": outcome.request.digest()}
+    common = {"problems": envelope.problems, "timings": outcome.timings, "request_sha256": outcome.request.digest(),
+              "requested_route": outcome.request["routing.model"], "reused": outcome.reused,
+              "provider_inference_seconds": outcome.provider_inference_seconds}
     status = status_word(envelope.status, envelope.problems)
     if outcome.bundle is None:
-        return Result(operation, status, **common)
+        return Result(operation, status, duration_seconds=outcome.call_duration, cost=outcome.call_cost or Cost(), **common)
     verified = everyday._result_records(outcome.bundle, envelope)
     if verified is None:
-        return Result(operation, status, **common)
+        return Result(operation, status, duration_seconds=outcome.call_duration,
+                      cost=outcome.call_cost if outcome.call_duration is not None and outcome.call_cost else Cost(),
+                      **common)
     manifest, records = verified
     data = envelope.data or {}
     bundle = Bundle(str(outcome.bundle), str(manifest.job_id), str(manifest.id), data.get("manifest_sha256"))
     cost = everyday._cost_outcome(records)
-    passes = next((r for r in records if r.kind == "transcription-passes"), None)
-    primary = passes and next((entry for entry in passes.data["passes"]
-                               if entry["projection_id"] == passes.options["primary_projection_id"]), None)
-    text = route = reported = None
+    primary, inference, duration = primary_reading(records)
+    text = route = reported = language = intervals = None
     if primary:
         route = primary["route"]
-        _, rows = _projection(everyday._artifact_bytes(outcome.bundle, manifest, primary["projection"]["path"]))
-        text = join_utterances(row.text for row in rows if row.kind == "utterance")
-        inference = primary["inference"] and next(
-            (r for r in records if f"records/{r.id}.json" == primary["inference"]["path"]), None)
-        if inference:
-            reported = _reported_model(inference.data, route)
+        header, rows = _projection(everyday._artifact_bytes(outcome.bundle, manifest, primary["projection"]["path"]))
+        utterances = tuple(row for row in rows if row.kind == "utterance")
+        text = join_utterances(row.text for row in utterances)
+        intervals = segments(utterances)
+        reported = reported_model(inference, route)
+        language = reading_language(inference, header, {f"records/{r.id}.json": r for r in records})
     layers = next((r.data["layers"] for r in records if r.kind == "evidence-layers"), {})
     plans = [r.data for r in records if r.kind == "route-plan"]
     return Result(operation, status, text=text, route=route, reported_model=reported,
+                  segments=intervals, language=language, duration_seconds=duration,
+                  partial=_partial(envelope.status, text),
                   layers=tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
-                  cost=Cost(cost.data.get("estimated_cost_usd"), cost.data.get("actual_cost_usd")) if cost else Cost(),
+                  cost=outcome.call_cost or (Cost(cost.data.get("estimated_cost_usd"), cost.data.get("actual_cost_usd"))
+                                             if cost else Cost()),
                   bundle=bundle, plan=_plan_document(plans, cost.data.get("plan_sha256") if cost else None) if plans else None,
                   **common)
 

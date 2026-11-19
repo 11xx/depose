@@ -17,9 +17,9 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
     from .result import envelope_exit_code
 
     if "--json" in argv:
-        return commands.run_command(argv, stdin=stdin, audio=audio, **seams)
+        return commands.run_command(argv, stdin=stdin, audio=audio, surface="bare", **seams)
     parser = commands.request_parser("ai-transcribe", "Transcribe a URL or local media into retained evidence and readable exports.")
-    parser.epilog = ("Commands: run, plan, setup, key, provide, enrich, correct, reconcile, evidence cat, evidence verify, "
+    parser.epilog = ("Commands: run, plan, usage, setup, key, provide, enrich, correct, reconcile, evidence cat, evidence verify, "
                      "jobs status, provider list, convert, custody, features, settings, local, model, models.")
     parser.add_argument("--render-only", action="store_true",
                         help="Export an existing source, directory or bundle without network or inference")
@@ -38,7 +38,7 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
                                              promote=flags.get("output.primary", False)))
         else:
             request = commands.call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
-            outcome = engine.execute(request, audio=audio, setup=arguments.setup or setups.DEFAULT,
+            outcome = engine.execute(request, audio=audio, surface="bare",
                                      progress=everyday._progress if sys.stderr.isatty() else None, **seams)
             if request[RETENTION] == "evidence":
                 everyday.report(outcome)
@@ -67,6 +67,9 @@ def main(argv: list[str] | None = None) -> int:
     if command in ("run", "plan", "setup"):
         from . import commands
         return {"run": commands.run_command, "plan": commands.plan_command, "setup": commands.setup_command}[command](argv[1:])
+    if command == "usage":
+        from .usage_report import main as usage_main
+        return usage_main(argv[1:])
     if command == "settings":
         from .commands import settings_command
         return settings_command(argv[1:])

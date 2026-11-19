@@ -1,63 +1,173 @@
-"""Append the bounded, content-free account of a receipt run."""
+"""Measure one logical transcription and append its content-free usage record."""
 import fcntl
 import os
 import stat
+import time
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
 
-from .. import _durability, catalog, setups
-from ..domain import json_bytes
-from ..result import STAGES
+from .. import _durability, catalog
+from ..domain import ErrorCode, Problem, ProviderFailure, cost_upper_bound, json_bytes
+from ..request import CALLER_TAG, RETENTION
+from ..result import STAGES, Cost, primary_reading, refused, reported_model, status_word
+from ..settings import shown_name
 
 
-def _identity(result, values):
-    route = result.route
-    if route and route.startswith("local:"):
-        inference = values.inference if values else None
-        data = inference.data if inference else {}
-        for candidate in catalog.LOCAL_CANDIDATES:
-            for profile in ("cpu", "cuda"):
-                if route != f"local:{candidate.engine}:{profile}:{candidate.model}":
-                    continue
-                # Local model names are claims from the resolved route and verified assets.
-                if (data.get("engine") == candidate.engine and data.get("model") == candidate.model
-                        and (data.get("model_verification") or {}).get("verified") is True):
-                    loaded = data.get("device") == profile and result.reported_model == candidate.model
-                    return route, candidate.model if loaded else None
-        return None, None
-    known = {f"{row.backend}:{row.model}": row for row in catalog.cloud_candidates()}
-    row = known.get(route)
-    if row is None:
-        return None, None
-    models = {row.model}
-    if row.structured_timing:
-        models.add(row.structured_timing.reported_model)
-    return route, result.reported_model if result.reported_model in models else None
+class StageTimer:
+    """Time pipeline stages while forwarding progress notifications."""
+
+    def __init__(self, progress=None):
+        self._progress = progress
+        self._started = time.monotonic()
+        self._stage = None
+        self._since = self._started
+        self._seconds = {}
+
+    def __call__(self, phase, **detail):
+        if phase in STAGES and phase != "total":
+            now = time.monotonic()
+            self._close(now)
+            self._stage, self._since = phase, now
+        if self._progress is not None:
+            self._progress(phase, **detail)
+
+    def _close(self, now):
+        if self._stage is not None:
+            self._seconds[self._stage] = self._seconds.get(self._stage, 0.0) + (now - self._since)
+            self._stage = None
+
+    def timings(self):
+        now = time.monotonic()
+        self._close(now)
+        return {**{stage: round(seconds, 6) for stage, seconds in self._seconds.items()},
+                "total": round(now - self._started, 6)}
 
 
-def append(result, values, setup):
-    route, model = _identity(result, values)
-    budget = values.budget if values else None
-    measurements = {
-        "setup": setup if setup in setups.BUILT_IN else None,
-        "route": route, "reported_model": model,
-        "audio_seconds": values.duration if values else None,
-        "bytes_sent": budget.upload_bytes if budget and not budget.upload_size_unknown else None,
-        "estimated_usd": result.cost.estimated_usd, "reported_usd": result.cost.reported_usd,
-    }
-    data = {"time": datetime.now(UTC).isoformat(), "surface": "run", "outcome": result.status,
-            "timings": {stage: result.timings[stage] for stage in STAGES if stage in result.timings},
-            **{key: value for key, value in measurements.items() if value is not None}}
+class Call:
+    def __init__(self, request, surface, progress, setup):
+        self.request = request
+        self.surface = surface if surface in ("run", "bare", "everyday", "provide", "job run") else "run"
+        self.setup = setup or request.setup
+        self.timer = StageTimer(progress)
+        self.budget = None
+        self.duration = None
+        self.route = self.model = None
+        self.reused = False
+        self.started = False
+
+    def reading(self, route, inference):
+        self.route = route
+        self.model = reported_model(inference, route)
+
+    def reuse(self, records=()):
+        self.reused = True
+        primary, data, self.duration = primary_reading(records)
+        self.reading(primary["route"] if primary else None, data)
+
+    @property
+    def cost(self):
+        budget = self.budget
+        if budget is None or not budget.upload_count:
+            return Cost(0.0, 0.0)
+        reported = budget.actual_cost_usd if len(budget.reported_costs) == budget.upload_count else None
+        return Cost(cost_upper_bound(budget.upload_estimate), reported)
+
+    @property
+    def provider_inference_seconds(self):
+        budget = self.budget
+        if not budget or not budget.upload_count or len(budget.reconciled) != budget.upload_count:
+            return None
+        timings = {}
+        for data, _ in budget.reconciled.values():
+            generation = data.get("generation") or {}
+            if generation.get("state") != "available":
+                return None
+            identifier = generation.get("generation_id")
+            amount = (generation.get("metadata") or {}).get("generation_time")
+            if not identifier or identifier in timings or type(amount) not in (int, float) or not isfinite(amount) or amount < 0:
+                return None
+            timings[identifier] = amount / 1000
+        return sum(timings.values())
+
+    def record(self, status, timings=None):
+        if self.request[RETENTION] == "none":
+            return None
+        known = {f"{row.backend}:{row.model}": row for row in catalog.cloud_candidates()}
+        local = {f"local:{row.engine}:{profile}:{row.model}" for row in catalog.LOCAL_CANDIDATES
+                 for profile in ("cpu", "cuda")}
+        budget = self.budget
+        dispatches = sorted(budget.upload_routes) if budget else []
+        route = self.route or (dispatches[0] if len(dispatches) == 1 else None)
+        candidate = known.get(route)
+        models = {candidate.model} if candidate else {route.rsplit(":", 1)[-1]} if route in local else set()
+        if candidate and candidate.structured_timing:
+            models.add(candidate.structured_timing.reported_model)
+        if route not in known and route not in local:
+            route = None
+        costs = self.cost
+        measurements = {
+            "setup": self.setup if self.setup and shown_name(self.setup) == self.setup else None,
+            "caller_tag": self.request[CALLER_TAG],
+            "route": route,
+            "route_basis": ("reading" if self.route else "dispatch") if route else None,
+            "reported_model": self.model if self.model in models else None,
+            "audio_seconds": self.duration,
+            "provider_inference_seconds": self.provider_inference_seconds,
+            "bytes_sent": None if budget and budget.upload_size_unknown else (budget.upload_bytes if budget else 0),
+            "estimated_usd": costs.estimated_usd,
+            "reported_usd": costs.reported_usd,
+            "cloud_posts": budget.upload_count if budget else 0,
+            "cloud_routes": sorted(r for r in dispatches if r in known),
+            "other_cloud_route": any(r not in known or r != route for r in dispatches),
+            "reused": self.reused,
+        }
+        try:
+            _append({"time": datetime.now(UTC).isoformat(), "surface": self.surface, "outcome": status,
+                     "timings": self.timer.timings() if timings is None else timings,
+                     **{key: value for key, value in measurements.items() if value is not None}})
+        except OSError:
+            return Problem.make(ErrorCode.STORAGE_FAILURE, "Usage receipt could not be stored")
+        return None
+
+    def envelope(self, envelope, *, timings=None):
+        problem = self.record(status_word(envelope.status, envelope.problems), timings)
+        return replace(envelope, problems=(*envelope.problems, problem)) if problem else envelope
+
+
+@contextmanager
+def account(request, surface, progress=None, setup=None):
+    call = Call(request, surface, progress, setup)
+    try:
+        yield call
+    except KeyboardInterrupt:
+        call.record("cancelled")
+        raise
+    except ProviderFailure as exc:
+        call.record(refused(surface, exc.problem).status)
+        raise
+    except (TypeError, ValueError):
+        call.record("refused")
+        raise
+    except Exception:
+        call.record("failed")
+        raise
+
+
+def _directory():
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    directory = _durability.open_directory(state / "ai-transcribe", create=True)
+    return state / "ai-transcribe"
+
+
+def _append(data):
+    directory = _durability.open_directory(_directory(), create=True)
     try:
         fd = os.open("usage.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW |
                      os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=directory)
         try:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or info.st_uid != os.getuid() or info.st_mode & 0o077):
-                raise OSError("Unsafe usage receipt file")
+            _check_file(fd)
             fcntl.flock(fd, fcntl.LOCK_EX)
             size = os.fstat(fd).st_size
             body = json_bytes(data)
@@ -65,11 +175,40 @@ def append(result, values, setup):
                 if os.write(fd, body) != len(body):
                     raise OSError("Incomplete usage receipt")
                 os.fsync(fd)
+                os.fsync(directory)
             except BaseException:
                 os.ftruncate(fd, size)
                 raise
-            os.fsync(directory)
         finally:
             os.close(fd)
     finally:
         os.close(directory)
+
+
+@contextmanager
+def read_ledger():
+    """Hold a shared lock over the existing ledger. An absent ledger is empty."""
+    try:
+        directory = _durability.open_directory(_directory())
+    except FileNotFoundError:
+        yield ()
+        return
+    try:
+        try:
+            fd = _durability.open_regular(directory, "usage.jsonl")
+        except FileNotFoundError:
+            yield ()
+            return
+        with os.fdopen(fd, "rb") as lines:
+            _check_file(lines.fileno())
+            fcntl.flock(lines, fcntl.LOCK_SH)
+            yield lines
+    finally:
+        os.close(directory)
+
+
+def _check_file(fd):
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise OSError("Unsafe usage receipt file")

@@ -51,14 +51,18 @@ def contents(isolated_process):
             for entry in (isolated_process.root / leaf).rglob("*") if entry.is_file()}
 
 
-def test_dictation_plans_and_sends_one_original_upload(capsys, policy, source, isolated_process):
+@pytest.mark.parametrize("retention", ["receipt", "none"])
+@pytest.mark.landing_cases("none")
+def test_dictation_plans_and_sends_one_original_upload(capsys, policy, source, isolated_process, retention):
     """Planning spends nothing; the run sends the probed format, exact bytes and required ZDR."""
     tools = OggTools(duration=0.8065)
     argv = ["--setup", "dictation", "--model", ROUTE, "--json", "-"]
+    if retention == "none":
+        argv.extend(["--retention", "none"])
     assert commands.plan_command(argv, policy=policy, runner=tools, audio=io.BytesIO(AUDIO)) == 0
     plan = json.loads(capsys.readouterr().out)
     assert (plan["plan"]["processing"], plan["plan"]["retention"], plan["route"], plan["cost"]["estimated_usd"]) == (
-        "raw", "none", ROUTE, 0.00000268731)
+        "raw", retention, ROUTE, 0.00000268731)
     quote = plan["cost"]["estimated_usd"]
     assert plan["plan"]["passes"][0]["duration_seconds"] == 0.807
     sent = []
@@ -90,14 +94,21 @@ def test_dictation_plans_and_sends_one_original_upload(capsys, policy, source, i
     assert payload["provider"]["zdr"] is True
     assert payload["input_audio"] == {"data": base64.b64encode(AUDIO).decode(), "format": "ogg"}
     assert not any(argv[0] == "ffmpeg" for argv in tools.argv)
-    assert contents(isolated_process) == set()
+    if retention == "receipt":
+        ledger, = contents(isolated_process)
+        assert ledger == Path("state/ai-transcribe/usage.jsonl")
+        denied, success_row = [json.loads(line) for line in (isolated_process.root / ledger).read_text().splitlines()]
+        assert denied["bytes_sent"] == 0
+        assert success_row["outcome"] == "succeeded" and success_row["route"] == ROUTE
+    else:
+        assert contents(isolated_process) == set()
     assert not list((isolated_process.root / "tmp").iterdir())
 
 
 def test_private_inputs_fail_and_cancel_without_writes(policy, source, isolated_process):
     """A refused upload and an interrupted human CLI call both release their scratch."""
     params = dict(policy=policy, runner=OggTools(duration=1))
-    call = {"source.location": str(source), "routing.model": ROUTE}
+    call = {"source.location": str(source), "routing.model": ROUTE, "output.retention": "none"}
     request = resolve(setup="dictation", call=call)
     result = engine.result("run", engine.execute(request, http_transport=lambda _: HTTPResponse(400, b"private"), **params))
     assert (result.status, result.route, result.bundle) == ("failed", ROUTE, None)
@@ -105,7 +116,7 @@ def test_private_inputs_fail_and_cancel_without_writes(policy, source, isolated_
     def interrupted(_):
         raise KeyboardInterrupt
 
-    assert cli.bare(["--setup", "dictation", "--model", ROUTE, "-"],
+    assert cli.bare(["--setup", "dictation", "--retention", "none", "--model", ROUTE, "-"],
                     audio=io.BytesIO(AUDIO), http_transport=interrupted, **params) == 130
     for leaf in PRIVATE_DIRECTORIES.values():
         assert not list((isolated_process.root / leaf).iterdir())
@@ -114,7 +125,7 @@ def test_private_inputs_fail_and_cancel_without_writes(policy, source, isolated_
 def test_private_dispatch_obeys_authority_and_cumulative_cap(policy, source, isolated_process):
     """A foreign grant stops dispatch; an admitted first attempt consumes the retry allowance."""
     request = resolve(setup="dictation", call={"source.location": str(source), "routing.model": ROUTE,
-                      "cloud.max_cost_usd": 0.000004})
+                      "cloud.max_cost_usd": 0.000004, "output.retention": "none"})
     grants, sends = [], []
 
     class Authority:
@@ -167,7 +178,7 @@ def test_receipt_appends_only_completed_measurements(policy, source, isolated_pr
     for line in lines:
         row = json.loads(line)
         assert set(row) == {"time", "surface", "setup", "outcome", "timings", "route", "audio_seconds",
-                            "bytes_sent", "estimated_usd"}
+                            "bytes_sent", "estimated_usd", "cloud_posts", "cloud_routes", "other_cloud_route", "route_basis", "reused"}
         assert (row["route"], row["audio_seconds"], row["bytes_sent"], row["outcome"]) == (ROUTE, 1.0, payloads[0], "succeeded")
         assert "Synthetic" not in line and source.name not in line and "untrusted" not in line
     assert not list((isolated_process.root / "tmp").iterdir())

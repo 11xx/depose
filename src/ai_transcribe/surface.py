@@ -7,6 +7,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .pipeline import raw
+from .result import reading_language
+from .pipeline import usage
 from .pipeline.retention import MemorySink, dispatch_pipeline, open_pipeline, submit_job
 from .pipeline.runner import Runner
 from .pipeline.effects import Fallbacks, Finish, Integrity, Projection, publish_bytes, publish_file, record_to
@@ -278,16 +280,17 @@ def job_result(job_id, *, store: JobStore | None = None):
 
 def run(job_id, *, store: JobStore | None = None, authority=None, policy: ProviderPolicy | None = None,
         runner=subprocess_runner, worker=launch_worker, http_transport=None, region_adapter=None, custodian_runner=None,
-        progress=None):
+        progress=None, _usage=None):
     keys.adopt_environment()
     if store is None:
         with JobStore() as owned:
             return run(job_id, store=owned, authority=authority, policy=policy, runner=runner, worker=worker,
                        http_transport=http_transport, region_adapter=region_adapter, custodian_runner=custodian_runner,
-                       progress=progress)
+                       progress=progress, _usage=_usage)
     identifier = _identifier(job_id)
     snapshot = store.job_status(identifier)
-    if snapshot.attempts:
+    special = snapshot.submission.request.get("operation") in ("enrich", "correct")
+    if snapshot.attempts and (special or snapshot.submission.request.get("schema") != SCHEMA):
         return replace(job_result(identifier, store=store), operation="run")
     if snapshot.submission.request.get("operation") == "enrich":
         from .enrich import run_enrichment
@@ -297,32 +300,65 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
         from .correct import run_correction
         return run_correction(identifier, snapshot, store=store, authority=authority)
     request = job_request(snapshot.submission.request)
+    options = (authority, policy, runner, worker, http_transport, region_adapter, custodian_runner)
+    if _usage is not None:
+        return _run_transcription(request, snapshot, store, _usage, *options)
+    with usage.account(request, "job run", progress, store.usage_setup(identifier)) as call:
+        result = _run_transcription(request, snapshot, store, call, *options)
+    return call.envelope(result)
+
+
+def _run_transcription(request, snapshot, store, call, authority, policy, runner, worker,
+                       http_transport, region_adapter, custodian_runner):
+    identifier = snapshot.submission.job_id
+    bundle_dir = snapshot.submission.request["bundle_dir"]
+    if snapshot.attempts:
+        return _reuse(identifier, store, call)
     if request[RETENTION] != "evidence":
         raise refusal(RETENTION, "output.retention must be evidence for a durable job; use run")
-    bundle_dir = snapshot.submission.request["bundle_dir"]
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"])
     try:
         dispatch_pipeline(store, snapshot.submission, authority,
                           lambda attempt: _execute(request, bundle_dir, policy, store, attempt, runner, worker,
                                                    authority, http_transport, region_adapter, custodian_runner,
-                                                   reporting(progress)))
+                                                   reporting(call.timer), call))
     except ProviderFailure as exc:
         if exc.problem.code not in (ErrorCode.INVALID_REQUEST, ErrorCode.DISPATCH_INDETERMINATE) or not store.job_status(identifier).attempts:
             raise
+        if not call.started:
+            return _reuse(identifier, store, call)
     return replace(job_result(identifier, store=store), operation="run")
 
 
-def provide(request: Request, *, wait=True, bundle_dir=None, operation_key=None, store: JobStore | None = None, **options):
+def _reuse(identifier, store, call):
+    from .everyday import _result_records
+    envelope = job_result(identifier, store=store)
+    bundle = Path(envelope.data["bundle_dir"])
+    verified = _result_records(bundle, envelope)
+    call.reuse(verified[1] if verified else ())
+    return replace(envelope, operation="run")
+
+
+def provide(request: Request, *, wait=True, bundle_dir=None, operation_key=None, store: JobStore | None = None,
+            progress=None, _usage=None, **options):
     if not isinstance(request, Request):
         raise invalid("request", "A job takes a resolved request")
+    if _usage is not None or not wait:
+        return _provide(request, wait, bundle_dir, operation_key, store, _usage, options)
+    with usage.account(request, "provide", progress) as call:
+        result = _provide(request, wait, bundle_dir, operation_key, store, call, options)
+    return call.envelope(result)
+
+
+def _provide(request, wait, bundle_dir, operation_key, store, call, options):
     if request[RETENTION] != "evidence":
         raise refusal(RETENTION, "output.retention must be evidence for provide; use run")
     if store is None:
         with JobStore() as owned:
-            return provide(request, wait=wait, bundle_dir=bundle_dir, operation_key=operation_key, store=owned, **options)
+            return _provide(request, wait, bundle_dir, operation_key, owned, call, options)
     submitted = submit(request, bundle_dir=bundle_dir, operation_key=operation_key, store=store)
-    result = run(submitted.job_id, store=store, **options) if wait else submitted
+    result = run(submitted.job_id, store=store, _usage=call, **options) if wait else submitted
     return replace(result, operation="provide", receipt=submitted.receipt)
 
 
@@ -399,13 +435,14 @@ def _recovery_directory(bundle_dir, attempt):
 
 
 def _execute(request, bundle_dir, policy, store, attempt, runner, worker, authority, http_transport, region_adapter,
-             custodian_runner, progress):
+             custodian_runner, progress, measurement):
+    measurement.started = True
     try:
         recovery = _recovery_directory(bundle_dir, attempt)
         with (open_pipeline(Path(bundle_dir), PRODUCER, store, attempt, authority) as (pipeline_runner, work),
               inference_transport(http_transport, HTTPTransport) as transport):
             outcome = pipeline_runner.run(_pipeline(request, policy, attempt.job_id, recovery, runner, worker,
-                pipeline_runner.observations, work, transport, region_adapter, custodian_runner, progress))
+                pipeline_runner.observations, work, transport, region_adapter, custodian_runner, progress, measurement))
             if outcome.status.processing is Processing.SUCCEEDED:
                 import shutil
                 shutil.rmtree(recovery, ignore_errors=True)
@@ -426,11 +463,11 @@ class RunValues:
     plans: tuple[dict, ...] = ()
     original_media: bool = False
     duration: float | None = None
-    budget: CloudBudget | None = None
+    language: str | None = None
 
 
 def execute_private(request, work, *, authority=None, policy=None, runner=subprocess_runner, worker=launch_worker,
-                    http_transport=None, region_adapter=None, custodian_runner=None, progress=None):
+                    http_transport=None, region_adapter=None, custodian_runner=None, progress=None, measurement=None):
     keys.adopt_environment()
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"])
@@ -442,11 +479,11 @@ def execute_private(request, work, *, authority=None, policy=None, runner=subpro
         return RunValues(AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(exc.problem,)))
     with inference_transport(http_transport, HTTPTransport) as transport:
         return pipeline_runner.run(_pipeline(request, policy, sink.job_id, work, runner, worker,
-            pipeline_runner.observations, work, transport, region_adapter, custodian_runner, reporting(progress)))
+            pipeline_runner.observations, work, transport, region_adapter, custodian_runner, reporting(progress), measurement))
 
 
 def _pipeline(request, policy, job_id, recovery, runner, worker, observations, work, http_transport,
-              region_adapter, custodian_runner, progress):
+              region_adapter, custodian_runner, progress, measurement):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
@@ -461,6 +498,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
          "representation": "body" if request["evidence.requests"] == "full" else "audio-free-recipe",
          "job_store_payload_storage": "artifact-reference"}))))
     cloud_budget = CloudBudget()
+    if measurement:
+        measurement.budget = cloud_budget
     lookup_transport = http_transport
     cloud_outputs = []
     source_custody = custody_ref = None
@@ -488,6 +527,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 format_id = info.get("format_id")
                 provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
             acquired = yield from acquire_local_stage(Path(request["source.location"]), provenance=provenance, retain_source=retain_local, runner=runner)
+        if measurement:
+            measurement.duration = acquired.facts.duration
         acquisition_record = acquired.observation
         tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()
         acquisition_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
@@ -894,6 +935,9 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             if cloud_budget.requests:
                 yield from _generation_error(exc)
             status = replace(status, processing=Processing.CANCELLED)
+    if measurement and projection:
+        inference = observations.records.get(inference_ref.path) if inference_ref else None
+        measurement.reading(projection.header.options.get("route"), inference.data if inference else {})
     progress("publish")
     status = yield Integrity(status, tuple(fallbacks))
     outcome_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-outcome", PRODUCER,
@@ -920,10 +964,12 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
     if request[RETENTION] == "evidence":
         return AttemptOutcome(result_status, tuple(r for r in (Reference("manifest.json"), custody_ref) if r), tuple(problems))
     layers = next((r.data["layers"] for r in observations.records.values() if r.kind == "evidence-layers"), {})
-    return RunValues(AttemptOutcome(result_status, problems=tuple(problems)), projection,
-        observations.records.get(inference_ref.path) if inference_ref else None,
+    inference = observations.records.get(inference_ref.path) if inference_ref else None
+    language = reading_language(inference.data if inference else {}, projection.header if projection else None,
+                                observations.records)
+    return RunValues(AttemptOutcome(result_status, problems=tuple(problems)), projection, inference,
         tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
-        tuple(plans), bool(original_formats), acquired.facts.duration if acquired else None, cloud_budget)
+        tuple(plans), bool(original_formats), acquired.facts.duration if acquired else None, language)
 
 
 def _reconcile_safely(budget, transport, *, max_seconds, scaled=False):
@@ -1055,7 +1101,7 @@ def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, pric
     if any(row["record"] == "chunk-start" for row in rows):
         failure = None
     loaded = reading.evidence["loaded"] if reading else {}
-    language = (reading.evidence["requested_language"] or reading.evidence["native_language"]) if reading else None
+    language = reading.language if reading else None
     verified_row = next((row for row in rows if row["record"] == "model-verified"), {})
     model_verification = verified_row.get("verification", model_verification)
     evidence = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,

@@ -98,11 +98,11 @@ ai-transcribe --help
 ```
 
 Use `ai-transcribe run --setup dictation --json -` to transcribe audio from
-standard input and return the result without retaining a job or recording. The
-`notes` setup also keeps a content-free usage receipt. Both setups require a
-zero-data-retention cloud route. Use `plan` with the same arguments to inspect
-the route and cost before dispatch, or select retention explicitly with
-`--retention none|receipt|evidence`. [Request and setup reference](docs/request.md#retention)
+standard input. Dictation and notes keep a content-free usage receipt by
+default and require a zero-data-retention cloud route. Use `--retention none`
+for a call that leaves no persistent files, or `--retention evidence` to
+keep a job and bundle. Use `plan` with the same arguments to inspect the
+route and quote before dispatch. [Request and setup reference](docs/request.md#retention)
 
 `make install` uses uv, pipx or pip; `INSTALLER=uv|pipx|pip` selects one explicitly.
 For checkout development, use `uv sync` and `uv run ai-transcribe`.
@@ -191,8 +191,8 @@ A setup is request fields under a name. Four are built in:
 |---|---|---|
 | `cli` | The bare command | nothing |
 | `evidence` | `provide`, for a program that reads evidence | nothing |
-| `notes` | The user's own speech, kept as notes | `routing.zdr = true` |
-| `dictation` | The user's own speech, typed where the cursor is | `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false` |
+| `notes` | The user's own speech, kept as notes | `output.retention = receipt`, `routing.zdr = true` |
+| `dictation` | The user's own speech, typed where the cursor is | `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false` |
 
 `[setups.NAME]` in the settings file is laid over the built-in setup of that
 name, or defines a setup of the operator's own, as `lecture` above.
@@ -215,10 +215,10 @@ with `--set`, as in `--set cloud.retry_max_attempts=1`.
 
 ```bash
 ai-transcribe run /srv/media/recording.webm --json
-ai-transcribe run /srv/media/recording.webm --setup notes --set cloud.max_cost_usd=0.05
+ai-transcribe run /srv/media/recording.webm --setup notes --caller-tag tray --json
 ai-transcribe plan /srv/media/recording.webm --prefer cloud --json
 ai-transcribe run --request request.json
-ffmpeg -i /srv/media/recording.webm -f wav - | ai-transcribe run - --json
+ffmpeg -i /srv/media/recording.webm -f wav - | ai-transcribe run - --setup dictation --json
 ```
 
 `run` transcribes its request and `plan` dispatches nothing: it reports the
@@ -244,11 +244,13 @@ rendered from the same document to standard error.
 |---|---|
 | `operation` | `run` or `plan` |
 | `status` | `succeeded`, `planned`, `failed`, `refused`, `partial`, `unavailable` or `cancelled` |
-| `text` | The primary pass's transcript text |
-| `layers` | The evidence layers the bundle has: `text`, `timing`, `speakers` and the like |
-| `route`, `reported_model` | The primary pass's route and the model observed for that route. Cloud identity is null when absent or ambiguous. |
-| `cost` | `estimated_usd` from planning and `reported_usd` from the provider |
-| `timings` | Seconds per stage, and `total` |
+| `text`, `segments` | The primary reading and its utterances. A segment carries text, source-clock start and end in seconds, timing origin and any available speaker label. Untimed bounds are null. |
+| `language`, `duration_seconds` | A language supplied for the primary reading when the observations agree, and the probed source audio length. |
+| `partial`, `reused` | Whether the result is partial and whether the call used an established evidence job. |
+| `layers` | Available layers such as text, timing and speakers. |
+| `requested_route`, `route`, `reported_model` | The explicit model selector, the primary reading's route and the observed model for that route. A missing or ambiguous observation is null. |
+| `cost` | For `plan`, the planned estimate. For `run`, the estimated and known charge in USD for the current call across its cloud transcription attempts. The estimate uses per-POST quotes. An unknown total charge is null. A reused reading incurs zero new charge. |
+| `timings`, `provider_inference_seconds` | Client wall seconds per stage and for the whole call. Provider generation time is separate and null when unavailable. |
 | `problems` | Each problem with its code, message and recovery |
 | `bundle` | `path`, `job_id`, `bundle_id` and `manifest_sha256` of the job's verified evidence |
 | `request_sha256` | Digest of the resolved request |
@@ -260,6 +262,13 @@ rendered from the same document to standard error.
   "operation": "run",
   "status": "succeeded",
   "text": "An example sentence.",
+  "segments": [{"text": "An example sentence.", "start": 0, "end": 12.5, "timing_origin": "engine", "speaker": null}],
+  "language": "en",
+  "duration_seconds": 12.5,
+  "provider_inference_seconds": null,
+  "partial": false,
+  "reused": false,
+  "requested_route": null,
   "layers": ["text", "timing"],
   "route": "openai:example-model",
   "reported_model": "example-model-2026-01-01",
@@ -293,6 +302,55 @@ The bare command, `ai-transcribe SOURCE`, is `run` over the `cli` setup that
 prints the transcript's path and the cost report; `ai-transcribe provide
 SOURCE --bundle-dir DIR` is `run` over the `evidence` setup that prints the
 job's envelope. Both take the same flags, `--setup`, `--request` and `--set`.
+
+## Usage report
+
+```bash
+ai-transcribe usage --by route --since 2026-11-01 --until 2026-12-01
+ai-transcribe usage --by model --setup dictation
+ai-transcribe usage --by setup --caller tray --json
+```
+
+`--by route|model|setup|caller` groups the ledger by reading route, observed
+model, setup name or caller tag. The default is route. A call with no reading can use its single
+dispatched route. Use `--route`, `--model`, `--setup` and `--caller` to filter exact values.
+`--since` is inclusive and `--until` is exclusive. Both accept ISO dates and
+timestamps, interpreted as UTC when no offset is given.
+
+A resolved transcription with `receipt` or `evidence` appends one line to
+`$XDG_STATE_HOME/ai-transcribe/usage.jsonl` (default `~/.local/state`). The line
+covers the whole call, including retries, additional transcription passes,
+refusal or cancellation after request resolution, and reuse of an existing
+job. Queuing a job, planning, inspecting and rendering an existing bundle
+with `--render-only` add no transcription usage. Retention `none` exposes
+measurements in the result and writes no ledger. A hard kill or storage
+failure can prevent the append.
+
+Use `--caller-tag tray` or `output.caller_tag` in a request, settings or a
+setup. Use an application label starting with an ASCII letter, followed by
+up to 31 ASCII letters, digits, underscores or hyphens. The ledger omits
+source names, content, provider diagnostics and key-shaped labels. A stored
+job retains its submitted label. A call made through `run` uses its current
+label when it reuses a prior reading.
+
+Bytes count transcription POST bodies including encoding overhead, across
+all attempts. A partial or indeterminate upload leaves the byte total unknown.
+Cost is in USD. A provider-reported zero, a run without a cloud POST, and a
+reused reading can have known zero spend. A missing observation is separate
+from zero. The report includes older receipt rows and gives known and missing
+call counts for every sum. Every sum covers the calls in the selected group,
+including other dispatched routes and examples with no known duration.
+
+Rates use the sum of the numerator divided by the sum of audio duration from
+the same eligible calls. Each rate gives its paired call count and audio
+seconds. Reuse is excluded. Speed uses end-to-end wall seconds per audio
+second for successful and partial calls. Provider speed uses the reported
+generation seconds per audio second when every cloud POST has a distinct,
+verified generation and a reported time. Other providers can leave that
+quantity unknown. Cost uses USD per audio hour from calls with a known amount
+and positive duration. Route and model rates also exclude calls without
+attributable dispatches, including historical rows whose other-route spend
+is unknown. [OpenRouter generation timing](https://github.com/OpenRouterTeam/skills/blob/main/skills/openrouter-analytics-schema/SKILL.md)
 
 ## Routing
 

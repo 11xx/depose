@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .domain import ErrorCode, Problem, Processing, ResultKind, Sha256, Status, Wire
+from .domain import ErrorCode, Problem, Processing, ResultKind, Sha256, Status, TimingOrigin, Wire
 
 SCHEMA = "ai-transcribe-result/1"
 # A status, and the exit code a command that returns it ends with.
@@ -35,6 +35,19 @@ class Bundle(Wire):
 
 
 @dataclass(frozen=True)
+class Segment(Wire):
+    text: str
+    start: float | None
+    end: float | None
+    timing_origin: TimingOrigin
+    speaker: str | None = None
+
+
+def segments(utterances):
+    return tuple(Segment(row.text, row.start, row.end, row.timing_origin, row.speaker) for row in utterances)
+
+
+@dataclass(frozen=True)
 class Result(Wire):
     operation: str
     status: Literal["succeeded", "planned", "failed", "refused", "partial", "unavailable", "cancelled"]
@@ -49,10 +62,67 @@ class Result(Wire):
     request_sha256: Sha256 | None = None
     plan: dict[str, Any] | None = None
     schema: Literal["ai-transcribe-result/1"] = SCHEMA
+    segments: tuple[Segment, ...] | None = None
+    language: str | None = None
+    duration_seconds: float | None = None
+    provider_inference_seconds: float | None = None
+    partial: bool = False
+    requested_route: str | None = None
+    reused: bool = False
 
     @property
     def exit_code(self) -> int:
         return EXIT_CODES[self.status]
+
+
+def consensus(values):
+    values = {value if isinstance(value, str) and value.strip() else None for value in values}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def reported_model(data, route):
+    if route and route.startswith("local:"):
+        parts = route.split(":", 3)
+        if (len(parts) == 4 and data.get("device") == parts[2] and data.get("model") == parts[3]
+                and (data.get("model_verification") or {}).get("verified") is True):
+            return data["model"]
+        return None
+    return consensus(item.get("reported_model") for item in data.get("requests", ())
+                     if item.get("route") == route and item.get("status") == "succeeded")
+
+
+def primary_reading(records):
+    """Find the attribution and duration for a verified bundle's primary projection."""
+    inventory = next((r for r in records if r.kind == "transcription-passes"), None)
+    primary = inventory and next((entry for entry in inventory.data["passes"]
+                                  if entry.get("projection_id") and
+                                  entry["projection_id"] == inventory.options["primary_projection_id"]), None)
+    inference = primary and primary["inference"] and next(
+        (r.data for r in records if f"records/{r.id}.json" == primary["inference"]["path"]), None)
+    duration = next((r.data["observation"]["duration"] for r in records if r.kind == "acquisition"), None)
+    return primary, inference or {}, duration
+
+
+def reading_language(data, header, records):
+    """Return a single language supplied by the primary reading or its bound language pass."""
+    if data.get("route_kind") != "local":
+        return consensus(item.get("language") for item in data.get("requests", ())
+                         if item.get("status") == "succeeded")
+    selected = header.options.get("layer_selection") if header else None
+    selection = records.get(selected["path"]) if selected else None
+    if selection:
+        units = selection.data["units"]
+        reference = consensus(unit["language"]["path"] if unit.get("language_basis") == "identified" else None
+                              for unit in units)
+        selected_pass = records.get(reference)
+        if selected_pass:
+            identified = next((record for ref in selected_pass.references
+                               if (record := records.get(ref.path)) and record.kind == "language-identification"), None)
+            if identified:
+                if identified.status.processing is Processing.SUCCEEDED:
+                    return consensus(window.get("language") for window in identified.data["windows"])
+                return None
+    return data.get("language")
 
 
 def status_word(status: Status | None, problems=()) -> str:

@@ -382,8 +382,11 @@ def test_run_returns_the_result_document_and_the_text_is_rendered_from_it(contex
     result = Result.from_dict(document)
     assert code == 0 == result.exit_code and set(document) == {
         "schema", "operation", "status", "text", "layers", "route", "reported_model", "cost", "timings", "problems",
-        "bundle", "request_sha256", "plan"}
+        "bundle", "request_sha256", "plan", "segments", "duration_seconds", "language", "partial",
+        "requested_route", "reused", "provider_inference_seconds"}
     assert (result.schema, result.operation, result.status, result.text) == ("ai-transcribe-result/1", "run", "succeeded", "Example")
+    assert result.duration_seconds == 1 and result.language == "en" and not result.partial
+    assert [segment.text.strip() for segment in result.segments] == ["Example"]
     assert result.route == "local:faster-whisper:cpu:large-v3" and result.reported_model == "large-v3"
     assert "text" in result.layers and result.cost == Cost(0.0, 0.0) and not result.problems
     assert {"acquire", "prepare", "transcribe", "publish", "total"} <= set(result.timings)

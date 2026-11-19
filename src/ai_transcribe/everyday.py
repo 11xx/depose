@@ -25,8 +25,9 @@ from .cloud import route_suppliers
 from .cloud_generation import export_request
 from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Problem, Processing,
                      ProviderEnvelope, ProviderFailure, Recovery, SchemaError, Sha256, json_bytes)
+from .pipeline import usage
 from .request import REGION_ENGINES, RETENTION, Request
-from .result import Result
+from .result import Cost, Result
 from .engines import reporting
 from .evidence import _artifact_path, _verify
 from .inputs import _safe_name, inspect_source, offline_source_id, output_directory
@@ -56,6 +57,9 @@ class Outcome:
     records: tuple = ()
     timings: dict = field(default_factory=dict)
     reading: Result | None = None
+    call_cost: Cost | None = None
+    call_duration: float | None = None
+    provider_inference_seconds: float | None = None
 
 
 def _signature_fields(request):
@@ -671,12 +675,24 @@ def transcripts_directory() -> Path:
 
 
 def transcribe(request: Request, *, store=None, policy=None, runner=None, worker=None, http_transport=None,
-               progress=None) -> Outcome:
+               progress=None, _usage=None) -> Outcome:
     """Run the request into the transcript directory of its source, reusing a finished job for the same request."""
     if request[RETENTION] != "evidence":
         from .engine import execute
         return execute(request, policy=policy, runner=runner, worker=worker, http_transport=http_transport,
-                       progress=progress)
+                       progress=progress, surface="everyday")
+    options = (store, policy, runner, worker, http_transport)
+    if _usage is not None:
+        return _transcribe(request, _usage, *options)
+    with usage.account(request, "everyday", progress) as call:
+        outcome = _transcribe(request, call, *options)
+    timings = call.timer.timings()
+    return replace(outcome, timings=timings, envelope=call.envelope(outcome.envelope, timings=timings),
+                   call_cost=call.cost, call_duration=call.duration,
+                   provider_inference_seconds=call.provider_inference_seconds)
+
+
+def _transcribe(request, call, store, policy, runner, worker, http_transport):
     runner, worker = runner or subprocess_runner, worker or launch_worker
     request = admit(request)
     if request["custody.hold_only"]:
@@ -689,12 +705,12 @@ def transcribe(request: Request, *, store=None, policy=None, runner=None, worker
     hashes = _source_hashes(request)
     if store is None:
         with JobStore() as owned:
-            return _run(request, hashes, directory, owned, policy, runner, worker, http_transport, progress)
-    return _run(request, hashes, directory, store, policy, runner, worker, http_transport, progress)
+            return _run(request, hashes, directory, owned, policy, runner, worker, http_transport, call)
+    return _run(request, hashes, directory, store, policy, runner, worker, http_transport, call)
 
 
-def _run(request, hashes, directory, store, policy, runner, worker, http_transport, progress):
-    progress = reporting(progress)
+def _run(request, hashes, directory, store, policy, runner, worker, http_transport, call):
+    progress = reporting(call.timer)
     notes, submitted = [], False
     signature = _signature(request, hashes)
     with _lock(directory):
@@ -706,6 +722,7 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
                 reused = entry["request_sha256"] == signature or _checkpoint_match(
                     entry, store.job_status(job_id), request, hashes, directory, store)
         if reused:
+            call.reused = True
             bundle = _bundle_path(directory, entry)
             result = job_result(entry["job_id"], store=store)
             if Path(result.data["bundle_dir"]) != bundle:
@@ -734,6 +751,7 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
             submitted = True
         if not reused or result.status.processing is Processing.NOT_RUN:
             reused = False
+            call.reused = False
             if policy is None:
                 backends = set()
                 if not request["routing.offline"]:
@@ -744,19 +762,21 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
                 credentials = {backend: keys.configured(backend) for backend in backends if backend in keys.BACKENDS}
                 policy = ProviderPolicy(request, credentials=credentials)
             result = run_job(entry["job_id"], store=store, policy=policy, runner=runner,
-                             worker=worker, http_transport=http_transport, progress=progress)
+                             worker=worker, http_transport=http_transport, _usage=call)
         transcript, evidence = None, ()
         verified = _result_records(bundle, result)
         if verified is not None:
             progress("export")
             manifest, evidence = verified
+            if reused:
+                call.reuse(evidence)
             transcript = _render(bundle, directory, manifest, evidence, promote=request["output.primary"])
             from .custody import load_custody_evidence
             warnings = []
             attachments = load_custody_evidence(bundle, manifest, store.custody_locations(manifest.job_id), warnings=warnings)
             notes.extend(f"Custody warning: {warning['message']} ({warning['bundle_dir']})" for warning in warnings)
             evidence.extend(e for _, _, e in attachments)
-        return Outcome(result, request, bundle if verified is not None else None, transcript, reused,
+        return Outcome(result, request, bundle if verified is not None else None, transcript, call.reused,
                        submitted, tuple(notes), tuple(evidence))
 
 

@@ -19,18 +19,16 @@ second as JSON. A key that is not in the table is refused by name with exit 2, w
 written. A layer that sets a common `regions` field replaces what an earlier layer set for one
 engine under `regions.ENGINE`.
 
-The resolved request holds every field and nothing about which layer set it. A bundle keeps it
-as its `request` record, and a job runs the request it was submitted with. Stored requests can
-omit the default `output.retention = evidence`.
+A bundle keeps the resolved fields as its `request` record, and a job runs the request it was
+submitted with. Stored requests may omit the default `output.retention = evidence` and an
+unset `output.caller_tag`.
 
 ## Retention
 
 `run --retention none` returns the transcription in text or with `--json`. Media and intermediate
-files use private scratch that is removed when the call ends. `receipt` also appends a usage
-line to `$XDG_STATE_HOME/ai-transcribe/usage.jsonl` (default `~/.local/state`). The line holds
-the outcome and available measurements. Identifiers come from the catalog. A local receipt
-uses the verified route and includes its claimed model name when the worker loaded that model.
-`evidence` keeps the job and bundle and supports exports and source custody.
+files use private scratch that is removed when the call ends. `receipt` keeps one content-free usage
+record per call. `evidence` also keeps the job and bundle and supports exports and source custody.
+See the [usage report](../README.md#usage-report) for the stored measurements and report.
 
 Private calls reuse installed asset verification records when the recorded digest and stat
 facts still match. They read those records without updating timestamps and keep verification
@@ -55,11 +53,14 @@ reserved by the call.
 | `cli` | What the bare command uses. | nothing |
 | `evidence` | A bundle for a program that reads evidence. | nothing |
 | `notes` | The user's own speech, kept as notes. | `output.retention = receipt`, `routing.zdr = true`, `regions.mode = observe` |
-| `dictation` | The user's own speech, typed where the cursor is. | `output.retention = none`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off` |
+| `dictation` | The user's own speech, typed where the cursor is. | `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off` |
 
 `ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
 request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;
-`provide` uses `evidence`.
+`provide` uses `evidence`. Cloud dispatches under `notes` and `dictation` require
+zero data retention, including when an override sets `routing.zdr` to false. Both setups default
+to `receipt`. Set `--retention none` or put `retention = "none"` under
+`[setups.dictation.output]` for write-free dictation. Select `evidence` to keep a job and bundle.
 
 `ai-transcribe settings --json` prints the settings file path and the request resolved from its
 top-level values with any inspection overrides. Its envelope carries these as `data.file` and
@@ -83,6 +84,7 @@ a list as `KEY=a,b`.
 
 | Key | Takes | Default | Flag | Meaning |
 |---|---|---|---|---|
+| `output.caller_tag` | text | unset | `--caller-tag` | Short application label for usage accounting, such as tray |
 | `output.retention` | none, receipt or evidence | `evidence` | `--retention` | Keep a bundle and job, a usage receipt, or nothing after the call |
 | `output.dir` | text | unset | `--output-dir` | Directory that holds one transcript directory per source, with its runs and readable exports; unset, the transcripts folder of the data directory |
 | `output.bundle_dir` | text | unset | `--bundle-dir` | Write the evidence bundle exactly here and render no exports |

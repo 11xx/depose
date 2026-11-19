@@ -43,7 +43,9 @@ class CloudBudget:
     references: list[Reference] = field(default_factory=list)
     requests: list[tuple[int, dict, Reference]] = field(default_factory=list)
     reconciled: dict[str, tuple[dict, Reference]] = field(default_factory=dict)
-    upload_bytes: int | None = None
+    upload_bytes: int = 0
+    upload_count: int = 0
+    upload_routes: set[str] = field(default_factory=set)
     upload_size_unknown: bool = False
     upload_estimate: Fraction = Fraction(0)
 

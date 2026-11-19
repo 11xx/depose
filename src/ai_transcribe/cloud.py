@@ -61,6 +61,7 @@ class HTTPResponse:
     headers: dict[str, str] = field(default_factory=dict)
     # A transport sets this when the key it sent appears anywhere in what came over the wire.
     credential: bool = False
+    request_body_sent: bool = True
 
 
 CREDENTIAL_STATUSES = (401, 403)
@@ -232,18 +233,27 @@ class HTTPTransport:
         headers = {"Content-Type": request.content_type, "Accept-Encoding": "identity",
                    "Authorization": f"Bearer {secret}"}
         timeout = httpx.Timeout(120, connect=30)
+        body_sent = self.transport is not None
+
+        def trace(event, _info):
+            nonlocal body_sent
+            if event.endswith(".send_request_body.complete"):
+                body_sent = True
+
         with self.connection(timeout) as client:
-            with client.stream("POST", request.url, headers=headers, content=request.body, timeout=timeout) as response:
+            with client.stream("POST", request.url, headers=headers, content=request.body, timeout=timeout,
+                               extensions={"trace": trace}) as response:
                 body = bytearray()
                 try:
                     for block in response.iter_raw():
                         remaining = RESPONSE_MAX_BYTES - len(body)
                         body.extend(block[:remaining])
                         if len(block) > remaining:
-                            return self.received(secret, response, body, block[remaining:], truncated=True)
+                            return self.received(secret, response, body, block[remaining:], truncated=True,
+                                                 request_body_sent=body_sent)
                 except httpx.TransportError:
-                    return self.received(secret, response, body, interrupted=True)
-                return self.received(secret, response, body)
+                    return self.received(secret, response, body, interrupted=True, request_body_sent=body_sent)
+                return self.received(secret, response, body, request_body_sent=body_sent)
 
     @staticmethod
     def received(secret, response, body, beyond=b"", **state):
@@ -469,6 +479,8 @@ class CloudEngine:
             def mark_dispatched():
                 pace.last_dispatch = dispatched
                 request_data.update(dispatch_data)
+                context.budget.upload_count += 1
+                context.budget.upload_routes.add(route.id)
                 context.budget.upload_estimate += Fraction(str(request_data["estimated_cost_usd"]))
             context.budget.commit(request_data["estimated_cost_usd"])
             try:
@@ -481,7 +493,10 @@ class CloudEngine:
                 context.budget.upload_size_unknown = True
                 raise
             mark_dispatched()
-            context.budget.upload_bytes = (context.budget.upload_bytes or 0) + len(request.body)
+            if response.request_body_sent:
+                context.budget.upload_bytes += len(request.body)
+            else:
+                context.budget.upload_size_unknown = True
             learned = pace.observe(response.status, _response_headers(response.headers), options,
                                    monotonic=time.monotonic(), wall=time.time(), retained=not withheld(response))
             return response, learned

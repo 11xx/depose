@@ -137,6 +137,7 @@ _REGIONS = (
 )
 
 RETENTION = "output.retention"
+CALLER_TAG = "output.caller_tag"
 EVIDENCE_OPTIONS = {
     "output.dir": None, "output.bundle_dir": None, "output.force": False, "output.primary": False,
     "output.operation_key": None, "evidence.requests": "digest", "evidence.reference_pcm": False,
@@ -151,6 +152,7 @@ FIELDS: tuple[Field, ...] = (
     Field("source.cookies_from_browser", "text", None, "Browser whose cookies yt-dlp reads to fetch a URL",
           flag="--cookies-from-browser"),
 
+    Field(CALLER_TAG, "text", None, "Short application label for usage accounting, such as tray", flag="--caller-tag"),
     Field(RETENTION, "choice", "evidence", "Keep a bundle and job, a usage receipt, or nothing after the call",
           choices=("none", "receipt", "evidence"), flag="--retention"),
     Field("output.dir", "text", None, "Directory that holds one transcript directory per source, with its runs and "
@@ -314,15 +316,22 @@ def assignments(items, where="--set") -> dict:
 
 class Request(Mapping):
     """Every field of the table with its value, and nothing about where a value came from."""
-    __slots__ = ("_values",)
+    __slots__ = ("_values", "_setup")
 
-    def __init__(self, values: Mapping):
+    def __init__(self, values: Mapping, *, setup: str | None = None):
         if values.keys() != TABLE.keys():
             missing = sorted(TABLE.keys() - values.keys())
             raise refusal("request", f"request: incomplete, without {missing[0]}" if missing
                           else f"request: unknown key {_shown(sorted(values.keys() - TABLE.keys())[0])}")
         self._values = {key: TABLE[key].accept(values[key]) for key in TABLE}
+        if setup in ("dictation", "notes"):
+            self._values["routing.zdr"] = True
         _check(self._values)
+        self._setup = setup
+
+    @property
+    def setup(self) -> str | None:
+        return self._setup
 
     def __getitem__(self, key):
         return self._values[key]
@@ -344,7 +353,7 @@ class Request(Mapping):
         return f"Request({changed})"
 
     @classmethod
-    def over(cls, *layers: Mapping) -> Request:
+    def over(cls, *layers: Mapping, setup: str | None = None) -> Request:
         """The table's defaults with each layer of fields laid over the one before.
 
         A layer that sets a common region field replaces what an earlier layer set for one engine.
@@ -360,11 +369,11 @@ class Request(Mapping):
                     for engine in REGION_ENGINES:
                         if f"regions.{engine}.{name}" not in layer:
                             values[f"regions.{engine}.{name}"] = None
-        return cls(values)
+        return cls(values, setup=setup)
 
     def with_values(self, changes: Mapping) -> Request:
         """This request with `changes` laid over it as one more layer."""
-        return Request.over(self._values, changes)
+        return Request.over(self._values, changes, setup=self.setup)
 
     def document(self) -> dict:
         """The request as a nested document, which is what is stored and digested."""
@@ -380,13 +389,15 @@ class Request(Mapping):
     @classmethod
     def from_document(cls, document) -> Request:
         """Read a complete request, including evidence requests that predate the retention field."""
-        return cls({RETENTION: TABLE[RETENTION].default, **flatten(document, "request")})
+        return cls({RETENTION: TABLE[RETENTION].default, CALLER_TAG: None, **flatten(document, "request")})
 
     def identity_document(self) -> dict:
         """The canonical request for evidence and job identities."""
         document = self.document()
         if self[RETENTION] == TABLE[RETENTION].default:
             del document["output"]["retention"]
+        if self[CALLER_TAG] is None:
+            del document["output"]["caller_tag"]
         return document
 
     def stored(self) -> dict:
@@ -414,6 +425,10 @@ class Request(Mapping):
 
 def _check(values):
     """What holds between fields."""
+    from .settings import shown_name
+    tag = values[CALLER_TAG]
+    if tag is not None and shown_name(tag) != tag:
+        raise refusal(CALLER_TAG, f"{CALLER_TAG}: expected a short application label such as tray")
     for engine in REGION_ENGINES:
         def region(name):
             specific = values[f"regions.{engine}.{name}"]

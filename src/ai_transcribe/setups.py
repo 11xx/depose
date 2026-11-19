@@ -12,7 +12,7 @@ BUILT_IN: dict[str, dict] = {
     "cli": {},
     "evidence": {},
     "notes": {RETENTION: "receipt", "routing.zdr": True, "regions.mode": "observe"},
-    "dictation": {RETENTION: "none", "routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False,
+    "dictation": {RETENTION: "receipt", "routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False,
                   "regions.mode": "off"},
 }
 SUMMARIES = {
@@ -41,7 +41,7 @@ def resolve(*, setup: str | None = None, call: Mapping | None = None, settings=N
     retention = next((layer[RETENTION] for layer in reversed(layers) if RETENTION in layer), "evidence")
     if retention in ("none", "receipt"):
         layers[0] = {key: value for key, value in settings.values.items() if key not in EVIDENCE_OPTIONS}
-    return Request.over(*layers)
+    return Request.over(*layers, setup=setup)
 
 
 def names(settings=None) -> tuple[str, ...]:
