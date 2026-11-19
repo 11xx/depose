@@ -60,6 +60,9 @@ interval, and exits when the service exits. Write-free requests use a fresh work
 
 ## Recovery and accounting
 
+Each upload checks the current catalog and spend ceiling. When the packaged rows still
+match the plan, the service can reuse the catalog bytes it already encoded for that call.
+
 The default retains a single content-free usage receipt through the usual usage ledger.
 The HTTP reply carries the corrected text as soon as its reading is ready. Independent
 OpenRouter generation lookups run on a separate connection and update that same receipt's

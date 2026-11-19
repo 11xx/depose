@@ -312,8 +312,17 @@ def _candidate(route, context):
     return view.candidate(route.backend, route.model)
 
 
+def _current_catalog(context):
+    fresh = catalog.read_view()
+    planned = context.policy.catalog_view
+    if (planned is not None and len(planned.rows) == len(fresh.rows)
+            and all(old is new for old, new in zip(planned.rows, fresh.rows))):
+        return planned
+    return fresh
+
+
 def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view, term_count, upload_seconds=None, remaining=()):
-    view = pinned_view if pinned_view is not None else catalog.read_view()
+    view = pinned_view if pinned_view is not None else _current_catalog(context)
     snapshot = view.snapshot
     candidate = view.candidate(route.backend, route.model)
     if upload_seconds is None:
@@ -329,7 +338,7 @@ def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view, term_
     committed = float(context.budget.committed_usd)
     over_budget = check.passed and (context.budget.exceeds(estimate, context.policy.max_cost_usd)
         or (first_chunk or remaining) and context.budget.exceeds(reservation, context.policy.max_cost_usd))
-    snapshot_ref = (yield from publish_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot", field="catalog"))
+    snapshot_ref = (yield from publish_bytes(view.snapshot_bytes, extension="json", role="catalog-snapshot", field="catalog"))
     price_data = {**price, "estimate": cost.to_dict(), "committed_usd": committed, "request_estimate_usd": estimate}
     price_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
         context.policy.scope(), Status(Processing.SUCCEEDED if check.passed and not over_budget else Processing.UNAVAILABLE),
@@ -348,7 +357,7 @@ def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view, term_
 
 
 def guarded_estimate(route, context, upload_seconds, *, term_count=None):
-    view = catalog.read_view()
+    view = _current_catalog(context)
     row = view.candidate(route.backend, route.model)
     policy = replace(context.policy, as_of=datetime.now().date().isoformat())
     if row is None or policy.require_zdr and row.zdr is not True:

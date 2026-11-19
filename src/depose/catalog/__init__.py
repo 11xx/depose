@@ -128,8 +128,12 @@ class CatalogView:
         }
 
     @cached_property
+    def snapshot_bytes(self) -> bytes:
+        return json_bytes(self.snapshot)
+
+    @cached_property
     def digest(self) -> Sha256:
-        return Sha256.of(json_bytes(self.snapshot))
+        return Sha256.of(self.snapshot_bytes)
 
 
 def read_view() -> CatalogView:

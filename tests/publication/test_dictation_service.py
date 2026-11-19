@@ -176,6 +176,24 @@ def test_confirm_identity_before_dropping_word_outside_dictation_core(service):
     assert call(service(upstream), model=SCRIBE) == (200, {"text": "first"})
 
 
+def test_unchanged_dispatch_prices_reuse_the_planned_catalog_encoding(service, monkeypatch):
+    from functools import cached_property
+    from depose import catalog
+
+    rendered = []
+    encode = catalog.CatalogView.snapshot.func
+
+    @cached_property
+    def snapshot(view):
+        rendered.append(view)
+        return encode(view)
+
+    snapshot.__set_name__(catalog.CatalogView, "snapshot")
+    monkeypatch.setattr(catalog.CatalogView, "snapshot", snapshot)
+    assert call(service(Fake(success(model=MAI))), model=MAI)[0] == 200
+    assert len(rendered) == 1
+
+
 def test_canonical_pcm_is_checked_against_spooled_bytes(service, monkeypatch):
     from depose import engine
 

@@ -739,7 +739,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 "routing.fallback": route_plan.policy["fallback"] and not decision})
             pass_confidence = confidence_mode or (decision.layers.get("confidence", {}).get("mode")
                 if decision and decision.layers.get("confidence", {}).get("reading") == selection else None)
-            snapshot = (yield from publish_bytes(json_bytes(pass_policy.catalog_view.snapshot), extension="json",
+            snapshot = (yield from publish_bytes(pass_policy.catalog_view.snapshot_bytes, extension="json",
                                                   role="catalog-snapshot", field="catalog"))
             route_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
                 policy.scope(), resolved.status, (snapshot, *((layer_plan_ref,) if decision else ())), route_plan.to_dict()))
