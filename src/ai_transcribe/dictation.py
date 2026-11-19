@@ -33,8 +33,8 @@ def resolve(form, ceiling):
     configured = settings.read()
     model = form.get("model", "dictation")
     setup = model if model in setups.names(configured) else "dictation"
-    fields = configured.setups.get(setup, {})
-    retention = form.get("retention", fields.get(RETENTION, setups.BUILT_IN.get(setup, {}).get(RETENTION)))
+    fields = configured.values | setups.BUILT_IN.get(setup, {}) | configured.setups.get(setup, {})
+    retention = form.get("retention", fields.get(RETENTION))
     pinned = model if model != setup else fields.get("routing.model")
     if pinned:
         backend, name, _ = route_selector(pinned)
@@ -42,14 +42,15 @@ def resolve(form, ceiling):
             row = catalog.read_view().candidate(backend, name)
             if row is None or row.zdr is not True:
                 raise refusal("model", "Cloud dictation requires a ZDR-qualified route")
-    cost = fields.get("cloud.max_cost_usd", configured.values.get("cloud.max_cost_usd", ceiling))
+    cost = fields.get("cloud.max_cost_usd", ceiling)
+    backend = fields.get("routing.backend", "auto") if model == setup else "auto"
     overrides = {
         **EVIDENCE_OPTIONS,
         "source.location": "-", "source.info_json": None, "source.observations": None,
         "source.cookies_from_browser": None, "source.observations_sha256": None,
         "routing.model": pinned, "routing.also": (), "routing.for": None,
-        "routing.prefer": "cloud", "routing.fallback": False, "routing.zdr": True,
-        "routing.backend": fields.get("routing.backend", "auto") if model == setup else "auto",
+        "routing.prefer": "local" if backend == "local" else "cloud", "routing.fallback": False, "routing.zdr": True,
+        "routing.backend": backend,
         "routing.profile": fields.get("routing.profile") if model == setup else None,
         "routing.compute_type": fields.get("routing.compute_type") if model == setup else None,
         "layers": (), "readings": None, "custody.retain_source": False, "custody.hold_only": False,

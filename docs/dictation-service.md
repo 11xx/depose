@@ -41,8 +41,8 @@ header is forbidden. A valid local bearer is required before processing the uplo
 
 A successful response is JSON with a `text` string. Dictation and notes use ZDR-only
 cloud routes in order, MAI-Transcribe 2 and OpenRouter Scribe v2. An explicit cloud model
-also requires ZDR qualification. Automatic dictation has no local fallback. A setup may
-explicitly select a verified local model. On a verified faster-whisper CPU setup,
+also requires ZDR qualification. Automatic dictation has no local fallback. A named setup inherits top-level routing and retention settings. An explicit local model or
+local-only backend keeps its audio on the machine. On a verified faster-whisper CPU setup,
 `[setups.NAME.service]` can set `warm_seconds` to an idle expiry of up to 3600 seconds.
 Its default is zero. A warm worker starts with a request, expires after its own idle
 interval, and exits when the service exits. Write-free requests use a fresh worker.

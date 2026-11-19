@@ -272,3 +272,20 @@ def test_protected_routes_plan_short_pcm_on_the_raw_media_clock(service, tmp_pat
     planned = dictation.engine.plan(request.with_values({"source.location": str(path)}), policy=policy)
     assert planned.status == "planned" and planned.plan["processing"] == "raw"
     assert [route["route"] for route in planned.plan["passes"][0]["routes"]] == list(dictation.DICTATION_ROUTES)
+
+
+def test_named_setup_inherits_local_routing_and_write_free_retention(service, tmp_path, monkeypatch):
+    from support.provider_surface import subprocess_assets
+
+    env, _, _ = subprocess_assets(tmp_path, False)
+    for key in ("XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(key, env[key])
+    path = dictation.settings.settings_path()
+    path.parent.mkdir(exist_ok=True)
+    path.write_text('[routing]\nbackend = "local"\nmodel = "local:faster-whisper:cpu:large-v3"\n'
+                    '[output]\nretention = "none"\n[setups.personal.regions]\nmode = "off"\n')
+    upstream = Fake(success())
+    status, result = call(service(upstream), model="personal")
+    assert not upstream.requests, "An inherited local-only setup sent audio upstream"
+    assert (status, result) == (200, {"text": "Example"})
+    assert not usage._directory().exists()
