@@ -97,11 +97,14 @@ class CatalogView:
                 del row["public_quote"]
             if not row["explicit_only"]:
                 del row["explicit_only"]
+            if not row["content_preferences"]:
+                del row["content_preferences"]
             cloud.append(_json(row))
         return {
             "date": PRESET_SNAPSHOT_DATE,
             "cloud": cloud,
-            "local": [_json(asdict(candidate)) for candidate in LOCAL_CANDIDATES],
+            "local": [_json({key: value for key, value in asdict(candidate).items()
+                             if key != "content_preferences" or value}) for candidate in LOCAL_CANDIDATES],
             "unclassified_local_gpu_memory": [_json(asdict(row)) for row in UNKNOWN_MEMORY],
             "presets": {name: [f"{candidate.backend}:{candidate.model}" for candidate in preset.candidates]
                         for name, preset in PRESETS.items()},

@@ -116,6 +116,25 @@ class Rate(NamedTuple):
 
 
 @dataclass(frozen=True)
+class ContentPreference:
+    """A measured preference for a known source observation under a recorded comparison."""
+
+    source: str
+    observed_on: str
+    language: str | None = None
+    singing_share: float | None = None
+    music_share: float | None = None
+
+    def __post_init__(self):
+        date.fromisoformat(self.observed_on)
+        if (not self.source or self.language is not None and not self.language.strip()
+                or all(v is None for v in (self.language, self.singing_share, self.music_share))
+                or any(v is not None and (type(v) not in (int, float) or not 0 < v <= 1)
+                       for v in (self.singing_share, self.music_share))):
+            raise ValueError("Content preference needs a source and observed conditions")
+
+
+@dataclass(frozen=True)
 class ModelCandidate:
     backend: str
     model: str
@@ -157,6 +176,7 @@ class ModelCandidate:
     language_hint_observation: Mapping[str, object] = field(default_factory=dict)
     claims: tuple[Claim, ...] = ()
     advertised: Advertised | None = None
+    content_preferences: tuple[ContentPreference, ...] = ()
     features: Mapping[str, FeatureSupport] = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -233,6 +253,7 @@ class LocalCandidate:
     stages: tuple[LocalStageCandidate, ...] = ()
     auto_select: bool = True
     features: dict[str, FeatureSupport] = field(default_factory=dict)
+    content_preferences: tuple[ContentPreference, ...] = ()
 
     def __post_init__(self):
         if not self.features:

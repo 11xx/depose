@@ -91,3 +91,12 @@ Stale public duration prices can be re-observed with `model refresh`. For
 manually dated rates, consult the original pricing or billing source. The
 request's `--price-max-age-days` controls the maximum permitted age, which
 defaults to 90 days.
+
+## Content preferences
+
+A cloud or local catalog row can carry `content_preferences`, a list of measured route
+preferences. Each entry records an `observed_on` date and a `source` for the comparison.
+Match conditions can include a `language` code and a minimum `singing_share` or
+`music_share` in `(0, 1]`. Every declared condition must match a verified observation
+of the source. Matches affect supplier order within the same local or cloud preference.
+The plan retains the matched entry and the evidence that supplied the observation.

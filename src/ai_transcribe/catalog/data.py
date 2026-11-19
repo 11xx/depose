@@ -19,7 +19,7 @@ import tomllib
 
 from ..domain import cost_upper_bound
 from .features import FEATURES, Advertised, Claim, Parameter
-from .rows import (Aligner, Catalog, GPUMemoryRequirement, LocalCandidate, MediaPolicy, ModelCandidate,
+from .rows import (Aligner, Catalog, ContentPreference, GPUMemoryRequirement, LocalCandidate, MediaPolicy, ModelCandidate,
                    ModelCapabilities, Preset, Promotion, ShutdownAnnouncement, StructuredTimingQualification)
 
 SHIPPED = Path(__file__).with_name("catalog.toml")
@@ -196,6 +196,19 @@ def _timing(value, where):
     return qualification
 
 
+def _content_preferences(table):
+    result = []
+    for value in table.take("content_preferences", [], list):
+        profile = _Table(value, f"{table.where} content preference")
+        thresholds = {name: float(profile.take(name, kind=(int, Decimal))) for name in ("singing_share", "music_share")
+                      if name in profile.rest}
+        result.append(ContentPreference(profile.take("source", kind=str),
+                                        _day(profile.take("observed_on"), profile.where),
+                                        profile.take("language", None, str), **thresholds))
+        profile.done()
+    return tuple(result)
+
+
 def _cloud(value, shared):
     head = _Table(value, "a cloud row")
     backend, model = head.take("backend", kind=str), head.take("model", kind=str)
@@ -230,7 +243,8 @@ def _cloud(value, shared):
         language_hint_observation=hint_observation or {},
         claims=tuple(claim for name in table.strings("claims", [])
                      for claim in table.lookup("claims", name, shared["claims"])),
-        advertised=advertised, **_price(table.take("price"), f"{table.where} price"))
+        advertised=advertised, content_preferences=_content_preferences(table),
+        **_price(table.take("price"), f"{table.where} price"))
     table.done()
     return row
 
@@ -241,7 +255,8 @@ def _local(value):
                          engine=table.take("engine", kind=str), segment_timing=table.take("segment_timing", kind=str),
                          word_timing=table.take("word_timing", kind=str), languages=table.strings("languages"),
                          gpu_memory=_memory(table.take("gpu_memory", kind=list), f"local row {value.get('model')}"),
-                         auto_select=table.take("auto_select", kind=bool))
+                         auto_select=table.take("auto_select", kind=bool),
+                         content_preferences=_content_preferences(table))
     table.done()
     return row
 
