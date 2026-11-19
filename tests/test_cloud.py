@@ -507,3 +507,26 @@ def test_openrouter_uses_measured_catalog_contract(context, model, extension, ca
     assert all("-f" not in argv and "asetpts=PTS-STARTPTS" in argv[argv.index("-af") + 1]
                for argv in tools.argv if "-af" in argv and "atrim=" in argv[argv.index("-af") + 1])
     assert verify_bundle(directory) == ()
+
+
+def test_http_response_parser_obeys_the_exact_complete_body_boundary():
+    from ai_transcribe.cloud import HTTPResponse, RESPONSE_MAX_BYTES, parsed
+
+    body = b'{"text":"Complete example"}'
+    assert parsed(HTTPResponse(200, body)) == {"text": "Complete example"}
+    assert parsed(HTTPResponse(200, body, truncated=True)) is None
+    assert parsed(HTTPResponse(200, body, interrupted=True)) is None
+    exact = body.ljust(RESPONSE_MAX_BYTES)
+    assert parsed(HTTPResponse(200, exact)) == {"text": "Complete example"}
+    assert parsed(HTTPResponse(200, exact + b" ")) is None
+    assert parsed(HTTPResponse(200, b'{"key":1,"key":2}')) is None
+
+
+def test_generic_reported_cost_requires_a_finite_nonnegative_number():
+    from ai_transcribe.cloud import _reported_cost
+
+    assert _reported_cost({"usage": {"cost": 0, "total_cost": 1}, "cost": 2}) == 0
+    assert _reported_cost({"usage": {"total_cost": .25}, "cost": 2}) == .25
+    assert _reported_cost({"usage": [], "cost": .5}) == .5
+    for value in (True, False, float("inf"), float("nan"), -.25, -1, "1"):
+        assert _reported_cost({"usage": {"cost": value}, "cost": 2}) is None

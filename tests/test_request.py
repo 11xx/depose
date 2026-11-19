@@ -672,3 +672,85 @@ def test_request_boundaries_require_paired_identities_and_reject_only_conflictin
         error = refusal.value
         assert type(error) is ProviderFailure
         assert error.problem.code is ErrorCode.INVALID_REQUEST and error.problem.field == field_name
+
+
+def test_request_storage_preserves_wire_fields_but_elides_only_identity_defaults():
+    from ai_transcribe.domain import Sha256, json_bytes
+
+    plain = Request.over({"source.location": "/example/audio.wav"})
+    def document(request, *, identity=False):
+        try:
+            return request.identity_document() if identity else request.document()
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Valid request lost its wire document: {error}")
+
+    ordinary = document(plain)
+    assert ordinary["output"].get("retention") == "evidence"
+    assert "caller_tag" in ordinary["output"] and ordinary["output"]["caller_tag"] is None
+    assert ordinary["layers"] == {}
+    assert "dictionary_terms" not in ordinary["hints"] and "fixture_sha256" not in ordinary["routing"]
+    canonical = document(plain, identity=True)
+    assert canonical["output"].keys() == ordinary["output"].keys() - {"retention", "caller_tag"}
+    assert "layers" not in canonical and "readings" not in canonical
+    assert "setup_order" not in canonical["routing"]
+    assert "observations" not in canonical["source"]
+    assert Request.from_stored(plain.stored()).document() == ordinary
+
+    pin = "openai:gpt-transcribe"
+    digest = "ab" * 32
+    qualified = plain.with_values({"output.retention": "none", "output.caller_tag": "tray",
+                                   "layers": {"text": f"require@{pin}", "language": "prefer"},
+                                   "routing.fixture_sha256": digest, "hints.dictionary_terms": {pin: ["Johann"]}})
+    current = document(qualified, identity=True)
+    assert current["output"].get("retention") == "none" and current["output"].get("caller_tag") == "tray"
+    assert current["layers"] == {"text": {"mode": "require", "route": pin}, "language": {"mode": "prefer"}}
+    assert current["routing"].get("fixture_sha256") == digest
+    assert current["hints"].get("dictionary_terms") == {pin: ["Johann"]}
+    assert qualified.digest() == Sha256.of(json_bytes(current)) != plain.digest()
+    assert Request.from_stored(qualified.stored()).document() == qualified.document()
+
+
+def test_checkpoint_translation_validates_frozen_policy_and_preserves_requested_features():
+    from ai_transcribe import legacy_request
+    from ai_transcribe.request import REGION_ENGINES
+
+    defaults = Request.over({})
+    saved = {"source": "/example/checkpoint.wav", "info_json": None,
+             "offline": False, "prefer": "local", "fallback": True,
+             "max_cost_usd": .20, "price_max_age_days": 90, "gpu_memory_margin_mb": 256,
+             "engine": "openai", "model": "gpt-transcribe", "preset": None,
+             "cloud_text_frozen": True,
+             "cloud_text": {"mai_diarization": False, "regroup_max_gap_seconds": .2,
+                            "regroup_max_fragment_seconds": .5},
+             "features": {"speakers": {"mode": "prefer", "max_speakers": 3}}}
+    saved["policy_sources"] = {key: {"value": saved[key]} for key in
+                               ("prefer", "fallback", "max_cost_usd", "gpu_memory_margin_mb")}
+    saved["region_policy_sources"] = {family: {
+        field.rsplit(".", 1)[-1]: {"source": "default", "value": defaults[field]}
+        for field in TABLE if field.startswith(f"regions.{family}.")} for family in REGION_ENGINES}
+
+    def translated(document):
+        try:
+            return legacy_request.translate(document)
+        except (AttributeError, KeyError, TypeError, ValueError, ProviderFailure) as error:
+            pytest.fail(f"Qualified checkpoint request was refused: {error}")
+
+    def refused(changes, message):
+        with pytest.raises((KeyError, TypeError, ValueError, ProviderFailure)) as error:
+            legacy_request.translate({**saved, **changes})
+        assert type(error.value) is ValueError and message in str(error.value)
+
+    result = translated({**saved, "cloud_text_legacy": True})
+    assert (result["features.speakers"], result["features.max_speakers"]) == ("prefer", 3)
+    assert result["routing.model"] == "openai:gpt-transcribe" and result["cloud.mai_diarization"] is False
+    diarized = {**saved["cloud_text"], "mai_diarization": True}
+    assert translated({**saved, "cloud_text": diarized})["cloud.mai_diarization"] is True
+    for absent in (None, {}):
+        result = translated({**saved, "features": absent})
+        assert result["features.speakers"] == "off"
+    refused({"cloud_text": diarized, "cloud_text_legacy": True}, "disagrees with its legacy mode")
+    for values in ({"cloud_text_frozen": False},
+                   {"cloud_text": {**saved["cloud_text"], "extra": 0}},
+                   *({"cloud_text": {key: value for key, value in saved["cloud_text"].items() if key != absent}}
+                     for absent in saved["cloud_text"])):
+        refused(values, "Checkpoint cloud text policy is incomplete")

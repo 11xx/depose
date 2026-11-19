@@ -128,3 +128,58 @@ def test_local_work_opens_no_inference_client(context, monkeypatch, tmp_path):
                      runner=FakeTools(duration=1), worker=fake_worker)
     assert result.status.processing.value == "succeeded"
     assert wire.closed == 0 and clients == []
+
+
+def test_dispatch_snapshot_binds_public_headers_and_exact_payload_without_provider_options():
+    from ai_transcribe.adapters.contract import HTTPRequest
+    from ai_transcribe.domain import Artifact, Sha256
+
+    payload = b"synthetic signed input"
+    digest = Sha256.of(payload)
+    path = f"files/sha256-{digest}.bin"
+    artifact = Artifact(path, digest, len(payload), "http-request-body")
+    request = HTTPRequest("openai", "https://example.invalid/dispatch", "application/octet-stream", payload,
+                          {"transport-only": "value"})
+    assert request.snapshot(artifact) == {
+        "backend": "openai", "method": "POST", "url": "https://example.invalid/dispatch",
+        "headers": {"Content-Type": "application/octet-stream", "Accept-Encoding": "identity"},
+        "payload_artifact": {"path": path, "sha256": str(digest), "bytes": len(payload), "role": "http-request-body"},
+        "payload_bytes": len(payload), "payload_sha256": str(digest),
+    }
+
+
+def test_generation_transport_requires_identity_and_honors_exact_limits(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_transcribe import cloud, cloud_generation
+
+    monkeypatch.setattr(cloud_generation, "MAX_BYTES", 4)
+    monkeypatch.setattr(cloud, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "synthetic-lookup-key")
+    calls = []
+
+    class Blocks(httpx.SyncByteStream):
+        def __iter__(self):
+            yield from blocks
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, stream=Blocks())
+
+    transport = HTTPTransport(transport=httpx.MockTransport(handler))
+    for pieces, points, expected in (
+        ((b"abcd",), (0, .9), (b"abcd", False)),
+        ((b"abcde",), (0, .9), (b"abcd", True)),
+        ((b"abc",), (0, 1), (b"abc", True)),
+        ((b"abc", b"d"), (0, .5, .9), (b"abcd", False)),
+    ):
+        blocks = pieces
+        clock = iter(points)
+        result = transport.generation("gen-synthetic", timeout=1)
+        assert (result.body, result.truncated) == expected
+        assert not result.interrupted and not result.credential
+        wire = calls[-1]
+        assert wire.method == "GET" and wire.url.params["id"] == "gen-synthetic"
+        assert wire.headers["accept-encoding"] == "identity"
+        assert wire.headers["authorization"] == "Bearer synthetic-lookup-key"
+    assert len(calls) == 4

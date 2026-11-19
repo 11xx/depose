@@ -52,6 +52,8 @@ def test_closed_errors_carry_recovery(code):
         ErrorCode.COST_CEILING_EXCEEDED: ("submit", "local runtime install"),
         ErrorCode.COST_UNVERIFIABLE: ("model list", "local runtime install"),
         ErrorCode.REGIONS_UNAVAILABLE: ("local runtime register", "submit"),
+        ErrorCode.LOCAL_RESOURCES_UNAVAILABLE: ("submit", "manual"),
+        ErrorCode.LANGUAGE_UNSUPPORTED: ("submit", "enrich"),
         ErrorCode.ALIGNMENT_FAILED: ("submit", "local model verify", "local runtime status"),
         ErrorCode.ALIGNMENT_UNAVAILABLE: ("enrich", "local model verify", "local runtime status"),
     }
@@ -362,3 +364,20 @@ def test_scope_of_compact_wire_decoding_preserves_historical_and_unqualified_doc
     with pytest.raises((SchemaError, AttributeError)) as refusal:
         EvidenceRecord.from_dict([])
     assert type(refusal.value) is SchemaError and refusal.value.field == "$"
+
+
+def test_speech_map_compaction_binds_labels_to_the_exact_parent_and_shared_fields():
+    from dataclasses import replace
+
+    source = str(OpaqueId.mint(IdKind.SEGMENTATION))
+    segmentation = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), 0, PRODUCER, (), (),
+                            {"source_segmentation_id": source, "custom": "metadata"})
+    assert segmentation.to_dict()["options"] == {"source_segmentation_id": source, "custom": "metadata"}
+    shared = {"label_regions": [{"start": 0, "end": 1}], "active_labels": ["speech"], "disagreements": []}
+    independent = replace(segmentation, options=shared)
+    assert independent.to_dict()["options"] == shared
+    qualified = replace(segmentation, options={**segmentation.options, **shared})
+    assert qualified.to_dict()["options"] == {**segmentation.options, "label_regions_reference": {
+        "path": f"records/{source}.json", "sha256": str(Sha256.of(json_bytes(shared))), "fields": list(shared),
+    }}
+    assert qualified.options == {**segmentation.options, **shared}

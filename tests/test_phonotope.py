@@ -1082,7 +1082,14 @@ def test_detector_trusted_spans_require_whole_observed_vocal_cells():
          ],
          "uncovered": [{"start": 8, "end": 9}]}
     expected = [{"start": 3, "end": 5}, {"start": 9, "end": 12}]
-    assert _trusted_spans(p, 12) == expected
+    try:
+        spans = _trusted_spans(p, 12)
+    except (TypeError, ValueError) as error:
+        pytest.fail(f"Qualified detector frame geometry was refused: {error}")
+    assert spans == expected
+    music = state("music", "present", 0, 12)
+    only_music = [state(label, "uncertain", 0, 12) for label in ("speech", "singing")] + [music]
+    assert _trusted_spans({**p, "states": only_music, "uncovered": []}, 12) == []
     assert _trusted_spans({**p, "outcome": {"status": "failed"}}, 12) == []
 
     change = deepcopy(p)
@@ -1162,3 +1169,23 @@ def test_detector_invocation_preserves_exact_process_and_integrity_decisions():
             invoke("verify", failure(code), exit_code=5)
         assert type(refused.value) is ValueError
         assert str(refused.value) == f"phonotope refused input or evidence integrity ({code})"
+
+
+def test_detector_wire_distinguishes_invalid_shape_from_incompatible_version():
+    from ai_transcribe.local.assets import LocalError
+    from ai_transcribe.phonotope import _json
+
+    shape = {"schema": {"example.detector/1"}, "value": int}
+    assert _json(b'{"schema":"example.detector/1","value":1}', shape) == {"schema": "example.detector/1", "value": 1}
+    try:
+        plain = _json(b'{"value":1}', {"value": int})
+    except (KeyError, TypeError, ValueError) as error:
+        pytest.fail(f"Qualified detector document without a version field was refused: {error}")
+    assert plain == {"value": 1}
+    with pytest.raises(LocalError, match="Unsupported phonotope contract example.detector/2"):
+        _json(b'{"schema":"example.detector/2","value":1}', shape)
+    for body in (b"[]", b'{"schema":4,"value":1}', b'{"schema":null,"value":1}',
+                 b'{"schema":"other.detector/2","value":1}'):
+        with pytest.raises((AttributeError, TypeError, ValueError)) as error:
+            _json(body, shape)
+        assert type(error.value) is ValueError and "example.detector/1 contract mismatch" in str(error.value)

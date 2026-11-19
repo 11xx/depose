@@ -1158,3 +1158,15 @@ def test_media_observation_binds_regular_bytes_and_both_file_identities(tmp_path
             patch.setattr(stage_tools, "os", fake_os)
             reject(ReportedPath(path) if mismatch == "read-length" else path)
         assert len(calls) == 2 and path.read_bytes() == data
+
+
+def test_media_metadata_refuses_nonobjects_duplicate_keys_and_nonfinite_values():
+    from ai_transcribe.domain import ErrorCode, ProviderFailure
+    from ai_transcribe.stage_tools import json_object
+
+    assert json_object(b'{"duration":0,"optional":null}', "info_json") == {"duration": 0, "optional": None}
+    for body in (b"[]", b"1", b"null", b"true", b'{"a":1,"a":2}', b'{"x":NaN}', b'{"x":1e400}', b"\xff"):
+        with pytest.raises(ProviderFailure, match="JSON object with unique keys and finite numbers") as error:
+            json_object(body, "info_json")
+        assert error.value.problem.code is ErrorCode.INVALID_REQUEST
+        assert error.value.problem.field == "info_json"
