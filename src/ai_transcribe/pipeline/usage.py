@@ -10,7 +10,8 @@ from math import isfinite
 from pathlib import Path
 
 from .. import _durability, catalog
-from ..domain import ErrorCode, Problem, ProviderFailure, cost_upper_bound, json_bytes
+from ..catalog.openrouter import corroborated_model
+from ..domain import ErrorCode, Problem, Processing, ProviderFailure, cost_upper_bound, json_bytes
 from ..request import CALLER_TAG, RETENTION
 from ..result import STAGES, Cost, primary_reading, refused, reported_model, status_word
 from ..settings import shown_name
@@ -55,6 +56,7 @@ class Call:
         self.budget = None
         self.duration = None
         self.route = self.model = None
+        self.reused_public_model = None
         self.reused = False
         self.started = False
 
@@ -66,6 +68,8 @@ class Call:
         self.reused = True
         primary, data, self.duration = primary_reading(records)
         self.reading(primary["route"] if primary else None, data)
+        if self.route and data.get("backend") == "openrouter" and self.route == f"openrouter:{data.get('model')}":
+            self.reused_public_model = _verified_public_model(primary, records)
 
     @property
     def cost(self):
@@ -104,11 +108,16 @@ class Call:
         budget = self.budget
         dispatches = sorted(budget.upload_routes) if budget else []
         route = self.route or (dispatches[0] if len(dispatches) == 1 else None)
+        public_dispatches = budget.public_upload_routes if budget else set()
+        cloud_routes = known.keys() | public_dispatches
+        public_model = route.partition(":")[2] if route in public_dispatches else self.reused_public_model
         candidate = known.get(route)
         models = {candidate.model} if candidate else {route.rsplit(":", 1)[-1]} if route in local else set()
         if candidate and candidate.structured_timing:
             models.add(candidate.structured_timing.reported_model)
-        if route not in known and route not in local:
+        if public_model:
+            models.add(public_model)
+        if route not in cloud_routes and route not in local and not public_model:
             route = None
         costs = self.cost
         measurements = {
@@ -123,8 +132,8 @@ class Call:
             "estimated_usd": costs.estimated_usd,
             "reported_usd": costs.reported_usd,
             "cloud_posts": budget.upload_count if budget else 0,
-            "cloud_routes": sorted(r for r in dispatches if r in known),
-            "other_cloud_route": any(r not in known or r != route for r in dispatches),
+            "cloud_routes": [r for r in dispatches if r in cloud_routes],
+            "other_cloud_route": any(r not in cloud_routes or r != route for r in dispatches),
             "reused": self.reused,
         }
         try:
@@ -138,6 +147,30 @@ class Call:
     def envelope(self, envelope, *, timings=None):
         problem = self.record(status_word(envelope.status, envelope.problems), timings)
         return replace(envelope, problems=(*envelope.problems, problem)) if problem else envelope
+
+
+def _verified_public_model(primary, records):
+    """Recover public admission from a recorded dispatch linked to the primary inference."""
+    by_path = {f"records/{record.id}.json": record for record in records}
+    inference = by_path[primary["inference"]["path"]]
+    if inference.kind == "cloud-generation-inference":
+        inference = next((source for ref in inference.references
+                          if (source := by_path.get(ref.path)) and source.kind == "inference"), None)
+    if inference is None or inference.kind != "inference":
+        return None
+    route = primary["route"]
+    model = route.partition(":")[2]
+    for ref in inference.references:
+        request = by_path.get(ref.path)
+        if (request is None or request.kind != "cloud-request" or request.data.get("route") != route
+                or request.data.get("requested_model") != model or not request.data.get("dispatched_at_utc")):
+            continue
+        for price_ref in request.references:
+            price = by_path.get(price_ref.path)
+            if (price and price.kind == "price-evidence" and price.status.processing is Processing.SUCCEEDED
+                    and corroborated_model(route, price.data)):
+                return model
+    return None
 
 
 @contextmanager

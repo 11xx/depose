@@ -40,6 +40,19 @@ def sources(model: str) -> tuple[str, str]:
     return f"{ORIGIN}/api/v1/models/{model}/endpoints", f"{ORIGIN}/{model}"
 
 
+def corroborated_model(route: str, price: dict) -> str | None:
+    """Identify the exact model named by an admitted public duration quote."""
+    backend, _, model = route.partition(":")
+    quote = price.get("public_quote")
+    if not isinstance(quote, dict) or quote.get("usd_per") != "second":
+        return None
+    endpoints = quote.get("endpoints")
+    if (isinstance(endpoints, dict) and endpoints and price.get("freshness") == "fresh"
+            and backend == "openrouter" and exact_id(model) and price.get("sources") == list(sources(model))):
+        return model
+    return None
+
+
 @dataclass(frozen=True)
 class PublicPrice(Wire):
     observed_at: str

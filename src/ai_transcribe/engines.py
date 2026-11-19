@@ -46,6 +46,7 @@ class CloudBudget:
     upload_bytes: int = 0
     upload_count: int = 0
     upload_routes: set[str] = field(default_factory=set)
+    public_upload_routes: set[str] = field(default_factory=set)
     upload_size_unknown: bool = False
     upload_estimate: Fraction = Fraction(0)
 

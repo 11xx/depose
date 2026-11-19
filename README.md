@@ -320,8 +320,9 @@ timestamps, interpreted as UTC when no offset is given.
 A resolved transcription with `receipt` or `evidence` appends one line to
 `$XDG_STATE_HOME/ai-transcribe/usage.jsonl` (default `~/.local/state`). The line
 covers the whole call, including retries, additional transcription passes,
-refusal or cancellation after request resolution, and reuse of an existing
-job. Queuing a job, planning, inspecting and rendering an existing bundle
+refusal or cancellation after request resolution, and running an existing
+transcription job from verified evidence, including completed historical jobs.
+Queuing a job, planning, inspecting and rendering an existing bundle
 with `--render-only` add no transcription usage. Retention `none` exposes
 measurements in the result and writes no ledger. A hard kill or storage
 failure can prevent the append.
@@ -332,6 +333,11 @@ up to 31 ASCII letters, digits, underscores or hyphens. The ledger omits
 source names, content, provider diagnostics and key-shaped labels. A stored
 job retains its submitted label. A call made through `run` uses its current
 label when it reuses a prior reading.
+
+Exact-ID OpenRouter routes enter the ledger when the dispatch or verified
+reading carries the matching public duration price. The observed model is
+recorded separately when the reading corroborates it. Usage reports read only
+the local ledger.
 
 Bytes count transcription POST bodies including encoding overhead, across
 all attempts. A partial or indeterminate upload leaves the byte total unknown.

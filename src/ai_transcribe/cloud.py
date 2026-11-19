@@ -20,6 +20,7 @@ from .adapters.openai import OPENAI, multipart as _multipart, native as _native 
 from .adapters.openrouter import BACKEND as GENERATION_BACKEND, OPENROUTER
 from .adapters.response import observations
 from . import catalog
+from .catalog.openrouter import corroborated_model
 from .cloud_retry import TRANSIENT, attempt_limit, billing, edge_retryable, wait as retry_wait
 from .cloud_pacing import PACER
 from . import keys
@@ -319,7 +320,7 @@ def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view):
         problem = Problem.make(ErrorCode(reason), message,
             arguments={"route": route.id, "flag": "--max-cost", "max_cost_usd": context.policy.max_cost_usd,
                        "estimate": cost.to_dict(), "committed_usd": committed, "request_estimate_usd": estimate})
-    return estimate, price_ref, problem
+    return estimate, price_ref, problem, corroborated_model(route.id, price) is not None
 
 
 def transport_plan(route, context):
@@ -435,7 +436,7 @@ class CloudEngine:
         self.transport = transport
         self.sleep = sleep or time.sleep
 
-    def paced_transport(self, route, request, context, request_data, refs):
+    def paced_transport(self, route, request, context, request_data, refs, *, public_price):
         options = context.policy.cloud_retry
         pace = PACER.route(route.id)
         with pace.lock:
@@ -481,6 +482,8 @@ class CloudEngine:
                 request_data.update(dispatch_data)
                 context.budget.upload_count += 1
                 context.budget.upload_routes.add(route.id)
+                if public_price:
+                    context.budget.public_upload_routes.add(route.id)
                 context.budget.upload_estimate += Fraction(str(request_data["estimated_cost_usd"]))
             context.budget.commit(request_data["estimated_cost_usd"])
             try:
@@ -529,7 +532,7 @@ class CloudEngine:
         pinned_view = context.policy.catalog_view if candidate.explicit_only else None
         for index, (chunk, adaptation) in enumerate(zip(planned.plan.chunks, adaptations)):
             context.progress("chunk", route=route.id, chunk=index + 1, chunks=len(planned.plan.chunks))
-            request_estimate, price_ref, problem = yield from _admit_price(
+            request_estimate, price_ref, problem, public_price = yield from _admit_price(
                 route, context, chunk, refs, first_chunk=index == 0, pinned_view=pinned_view)
             if problem is not None:
                 status = Processing.UNAVAILABLE
@@ -567,7 +570,8 @@ class CloudEngine:
                 nonlocal reading, raw, response_ref, response_body, unavailable, sent, retryable, headers, withheld_cost
                 sent = False
                 try:
-                    response, learned = yield from self.paced_transport(route, request, context, request_data, refs)
+                    response, learned = yield from self.paced_transport(
+                        route, request, context, request_data, refs, public_price=public_price)
                     sent = True
                     # Decisions read the headers in memory; a withheld response records none of them.
                     headers = _response_headers(response.headers)
@@ -681,7 +685,7 @@ class CloudEngine:
             waited = 0.0
             for number in range(1, max(options["retry_max_attempts"], options["retry_rate_limit_max_attempts"]) + 1):
                 if number > 1 and pinned_view is None:
-                    request_estimate, price_ref, problem = yield from _admit_price(
+                    request_estimate, price_ref, problem, public_price = yield from _admit_price(
                         route, context, chunk, refs, first_chunk=False, pinned_view=None)
                     if problem is not None:
                         status = Processing.UNAVAILABLE

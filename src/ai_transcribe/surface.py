@@ -289,17 +289,21 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
                        progress=progress, _usage=_usage)
     identifier = _identifier(job_id)
     snapshot = store.job_status(identifier)
-    special = snapshot.submission.request.get("operation") in ("enrich", "correct")
-    if snapshot.attempts and (special or snapshot.submission.request.get("schema") != SCHEMA):
+    entry = snapshot.submission.request
+    operation = entry.get("operation")
+    special = operation in ("enrich", "correct")
+    if snapshot.attempts and (special or entry.get("schema") != SCHEMA):
+        if operation is None:
+            return _replay_checkpoint(identifier, store, progress, _usage)
         return replace(job_result(identifier, store=store), operation="run")
-    if snapshot.submission.request.get("operation") == "enrich":
+    if operation == "enrich":
         from .enrich import run_enrichment
         return run_enrichment(identifier, snapshot, store=store, policy=policy, runner=runner,
                               worker=worker, authority=authority)
-    if snapshot.submission.request.get("operation") == "correct":
+    if operation == "correct":
         from .correct import run_correction
         return run_correction(identifier, snapshot, store=store, authority=authority)
-    request = job_request(snapshot.submission.request)
+    request = job_request(entry)
     options = (authority, policy, runner, worker, http_transport, region_adapter, custodian_runner)
     if _usage is not None:
         return _run_transcription(request, snapshot, store, _usage, *options)
@@ -332,12 +336,27 @@ def _run_transcription(request, snapshot, store, call, authority, policy, runner
 
 
 def _reuse(identifier, store, call):
-    from .everyday import _result_records
     envelope = job_result(identifier, store=store)
-    bundle = Path(envelope.data["bundle_dir"])
-    verified = _result_records(bundle, envelope)
-    call.reuse(verified[1] if verified else ())
+    call.reuse(_replay_records(envelope) or ())
     return replace(envelope, operation="run")
+
+
+def _replay_checkpoint(identifier, store, progress, measurement):
+    call = measurement or usage.Call(Request.over({RETENTION: "evidence"}), "job run", progress, None)
+    envelope = replace(job_result(identifier, store=store), operation="run")
+    if envelope.status.processing is not Processing.SUCCEEDED:
+        return envelope
+    records = _replay_records(envelope)
+    if not records or not any(record.kind == "transcription-passes" for record in records):
+        return envelope
+    call.reuse(records)
+    return envelope if measurement else call.envelope(envelope)
+
+
+def _replay_records(envelope):
+    from .everyday import _result_records
+    verified = _result_records(Path(envelope.data["bundle_dir"]), envelope)
+    return verified[1] if verified else None
 
 
 def provide(request: Request, *, wait=True, bundle_dir=None, operation_key=None, store: JobStore | None = None,

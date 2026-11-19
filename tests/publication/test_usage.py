@@ -1,16 +1,23 @@
 """Usage claims at the command, callable and stored-job boundaries."""
 import io
 import json
+import tarfile
+from dataclasses import replace
+from datetime import date
 
 import pytest
 
 from ai_transcribe import cli, commands, engine, everyday, surface
+from ai_transcribe.catalog import openrouter
 from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Processing
+from ai_transcribe.domain import IdKind, OpaqueId, Processing
+from ai_transcribe.jobs import AttemptOutcome
 from ai_transcribe.setups import resolve
+from support import FIXTURES
 from support.catalog import OPENROUTER_CHEAPEST
 from support.cloud import TransportTools
 from support.media_stages import FakeTools
+from test_catalog_frontier import FIRST, SECOND, endpoints, public as public
 
 
 ROUTE = f"openrouter:{OPENROUTER_CHEAPEST.model}"
@@ -123,6 +130,100 @@ def test_queued_stored_and_reused_provide(context, ledger):
         "job run", "evidence", posted[0], 0.001)
     assert (cached["surface"], cached["reused"], cached["bytes_sent"], cached["reported_usd"]) == ("provide", True, 0, 0)
     assert cached["route"] == ROUTE and cached["audio_seconds"] == 1
+
+
+def test_exact_id_usage_follows_admitted_posts_and_verified_primary_reading(
+        context, public, ledger, capsys, monkeypatch):
+    """Reports corroborated exact IDs and keeps a second dispatch or mismatched model out of primary rates."""
+    request, policy, store = context
+    routes = [f"openrouter:{model}" for model in (FIRST, SECOND)]
+    args = [request["source.location"], "--regions", "off", "--model", routes[0], "--json"]
+    posted = []
+    diagnostics = "fake-provider/private-diagnostic"
+
+    def transport(payload):
+        posted.append(json.loads(payload.body)["model"])
+        return reading(diagnostics if len(posted) == 2 else FIRST)
+
+    seams = dict(store=store, policy=replace(policy, as_of=date.today().isoformat()),
+                 runner=TransportTools(duration=2), http_transport=transport)
+    for observed in (FIRST, diagnostics):
+        assert commands.run_command([*args, "--retention", "receipt"], **seams) == 0
+        reading_result = json.loads(capsys.readouterr().out)
+        assert reading_result["route"] == routes[0] and reading_result["reported_model"] == observed
+
+    result_args = [*args, "--retention", "evidence", "--also", SECOND,
+                   "--bundle-dir", request["output.bundle_dir"]]
+    assert commands.run_command(result_args, **seams) == 0
+    result = json.loads(capsys.readouterr().out)
+    job = result["bundle"]["job_id"]
+    assert len(rows(ledger)) == 3
+    before = ledger.read_bytes()
+    surface.job_status(job, store=store)
+    surface.job_result(job, store=store)
+    assert ledger.read_bytes() == before
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("usage or replay consulted the network")
+
+    answers, _ = public
+    with monkeypatch.context() as patch:
+        patch.setattr(openrouter, "_read", unexpected)
+        replay = surface.run(job, store=store, http_transport=unexpected)
+        assert replay.status.processing is Processing.SUCCEEDED
+        before_report = ledger.read_bytes()
+        assert cli.main(["usage", "--by", "model", "--model", FIRST, "--json"]) == 0
+        group, = json.loads(capsys.readouterr().out)["groups"]
+        assert group["calls"] == 3 and group["reused_calls"] == 1
+        assert group["reported_usd_per_audio_hour"] == {"value": 1.8, "calls": 1, "audio_seconds": 2}
+        assert ledger.read_bytes() == before_report
+
+    answers[openrouter.sources(FIRST)[0]] = endpoints(SECOND, ["0.001"])
+    assert commands.run_command([*args, "--retention", "receipt"], **{**seams, "http_transport": unexpected}) != 0
+    capsys.readouterr()
+    plain, mismatch, multi, cached, refused = rows(ledger)
+    assert posted == [FIRST, FIRST, FIRST, SECOND]
+    assert all(row["route"] == routes[0] for row in (plain, mismatch, multi, cached))
+    assert all(row["reported_model"] == FIRST for row in (plain, multi, cached))
+    assert plain["cloud_routes"] == routes[:1] and not plain["other_cloud_route"]
+    assert mismatch["cloud_routes"] == routes[:1] and "reported_model" not in mismatch
+    assert multi["cloud_routes"] == routes and multi["other_cloud_route"] and multi["reported_usd"] == .002
+    assert cached["reused"] and cached["cloud_routes"] == [] and cached["audio_seconds"] == 2
+    assert all(cached[key] == 0 for key in ("cloud_posts", "bytes_sent", "estimated_usd", "reported_usd"))
+    assert refused["cloud_posts"] == 0 and "route" not in refused and "reported_model" not in refused
+    assert diagnostics not in ledger.read_text()
+
+
+def test_job_run_accounts_for_verified_checkpoint_without_redispatch(context, ledger, monkeypatch, tmp_path):
+    """A completed legacy job contributes one reuse row only when run."""
+    _, _, store = context
+    with tarfile.open(FIXTURES / "checkpoint-6c685d7.tar.gz") as archive:
+        archive.extractall(tmp_path, filter="data")
+    snapshot = json.loads((tmp_path / "snapshot.json").read_text())
+    job = OpaqueId.parse(snapshot["current"]["job_id"])
+    saved = dict(snapshot["submission"], bundle_dir=str(tmp_path / "evidence"))
+    mint = OpaqueId.mint
+    with monkeypatch.context() as patch:
+        patch.setattr(OpaqueId, "mint", lambda kind: job if kind is IdKind.JOB else mint(kind))
+        assert store.submit(saved).job_id == job
+    store.dispatch(job, route="provider-pipeline", request=saved,
+                   executor=lambda _: AttemptOutcome.from_dict(snapshot["outcome"]))
+
+    def redispatch(*args, **kwargs):
+        pytest.fail("completed job redispatched")
+
+    surface.job_status(job, store=store)
+    verified = surface.job_result(job, store=store)
+    assert not ledger.exists()
+    replay = surface.run(job, store=store, worker=redispatch, http_transport=redispatch)
+    assert replay.status.processing is Processing.SUCCEEDED
+    assert replay.data["manifest_sha256"] == verified.data["manifest_sha256"]
+    row, = rows(ledger)
+    assert row["surface"] == "job run" and row["outcome"] == "succeeded" and row["reused"]
+    assert row["route"] == "local:faster-whisper:cpu:large-v3"
+    assert row["reported_model"] == "large-v3" and row["audio_seconds"] == 1
+    assert all(row[key] == 0 for key in ("cloud_posts", "bytes_sent", "estimated_usd", "reported_usd"))
+    assert "setup" not in row and "caller_tag" not in row
 
 
 def test_everyday_reuse_and_render_only(context, ledger, tmp_path, capsys):
