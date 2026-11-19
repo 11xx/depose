@@ -145,3 +145,45 @@ def test_sample_clock_math_and_wire_contract():
             SampleClock(offset, rate)
     with pytest.raises(ValueError):
         clock.source_time(-1)
+
+
+def test_chunk_plan_rejects_impossible_geometry_and_preserves_exact_caps():
+    from dataclasses import replace
+    from ai_transcribe.domain import ChunkPlan, EngineLimits, IdKind, OpaqueId, PlanInterval, Producer, SampleClock, Sha256
+
+    producer = Producer("fixture", "1")
+    region, other = (OpaqueId.mint(IdKind.RECORD) for _ in range(2))
+    parent = PlanInterval("parent", region, 1, 3, 0.5, 3.5)
+    head = PlanInterval("head", region, 1, 2, 0.5, 2.5, parent.id)
+    tail = PlanInterval("tail", region, 2, 3, 1.5, 3.5, parent.id)
+    plan = ChunkPlan(OpaqueId.mint(IdKind.PLAN), OpaqueId.mint(IdKind.SEGMENTATION), producer, (), {},
+                     EngineLimits(producer, max_input_samples=4), Sha256.of(b"source"),
+                     2, 7, SampleClock(-1, 0.5), (head, tail), (parent,))
+    assert ChunkPlan.from_dict(plan.to_dict()) == plan
+    empty = replace(plan, chunks=(), parents=(), sample_rate=1, samples=1)
+    assert empty.chunks == () and empty.sample_rate == empty.samples == 1
+
+    invalid_reference = ({"sample_rate": 2.0}, {"samples": 7.0}, {"sample_rate": 0}, {"samples": 0})
+    for changes in invalid_reference:
+        with pytest.raises(ValueError, match="positive reference rate and sample count"):
+            replace(empty, **changes)
+
+    for changes, reason in (
+        ({"chunks": (head, replace(tail, id=head.id))}, "IDs must be unique"),
+        ({"chunks": (tail, head)}, "ordered and non-overlapping"),
+        ({"parents": (replace(parent, parent_id="another"),)}, "parents must be root intervals"),
+        ({"parents": ()}, "requires its recorded parent"),
+        ({"samples": 6}, "exceeds reference samples"),
+        ({"chunks": (replace(head, core_start=1.1), tail)}, "bounds must lie on reference samples"),
+        ({"engine_limits": EngineLimits(producer, max_input_samples=3)}, "exceeds recorded engine limits"),
+        ({"chunks": (replace(head, region_id=other), tail)}, "without changing its region"),
+        ({"chunks": (replace(head, core_start=1.5), tail)}, "without changing its region"),
+        ({"chunks": (replace(head, input_start=0), tail), "engine_limits": EngineLimits(producer)},
+         "without changing its region"),
+        ({"chunks": (replace(head, input_end=4), tail), "samples": 8, "engine_limits": EngineLimits(producer)},
+         "without changing its region"),
+        ({"chunks": (head,)}, "cover their recorded parent"),
+        ({"chunks": ()}, "cover their recorded parent"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            replace(plan, **changes)

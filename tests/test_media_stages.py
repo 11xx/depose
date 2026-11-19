@@ -510,3 +510,90 @@ def test_planner_refuses_caps_that_require_subminimum_children(prepared, writer,
 def test_fixed_segmenter_refuses_unusable_minimum_duration(prepared, writer, seconds):
     with pytest.raises(ProviderFailure):
         segment_audio(prepared, writer, segmenter=FixedSegmenter(min_region_seconds=seconds))
+
+
+def test_decoder_clock_preserves_runs_and_checks_compensation():
+    from ai_transcribe.prepare import _decode_reports
+
+    def frame(number, pts, rate=10, samples=4):
+        return f"[Parsed_ashowinfo_0 @ fixture] n:{number} pts:{pts} pts_time:0 rate:{rate} nb_samples:{samples}"
+
+    silence = "[SWR @ fixture] adding 3 audio samples of silence"
+    discard = "[SWR @ fixture] discarding 2 audio samples"
+    padding = "[opus @ fixture] skip 312 / discard 0 samples"
+    lines = [frame(0, -10), frame(1, -6), frame(2, 1), silence, frame(3, 3), discard, frame(4, 8)]
+
+    def decode(lines, **options):
+        return _decode_reports("\n".join(lines).encode(), **options)
+
+    clock, samples, reports, evidence = decode(
+        [*lines, padding, "Reading option discard", padding, "unrelated packet"], max_gap_seconds=0.3)
+    assert (clock.offset, clock.rate, samples) == (-1, 0.1, 21)
+    assert [(r["kind"], r["frame"], r["position"], r["samples"]) for r in evidence["corrections"]] == [
+        ("gap", 2, 8, 3), ("overlap", 3, 15, 2),
+    ]
+    assert evidence["frame_runs"] == [[2, 4, 0], [1, 4, 3], [1, 4, 1], [1, 4, 2]]
+    assert evidence["gaps_filled"] == {"count": 1, "samples": 3}
+    assert evidence["overlaps_trimmed"] == {"count": 1, "samples": 2}
+    assert reports == [padding]
+    slow = [frame(0, 0, rate=1, samples=1), frame(1, 3, rate=1, samples=1),
+            "[SWR @ fixture] adding 2 audio samples of silence"]
+    assert decode(slow, max_gap_seconds=2)[1] == 4
+
+    errors = (
+        ([], "did not report decoded audio timestamps"),
+        ([frame(1, 0)], "requires a continuous sample clock"),
+        ([frame(0, 0, rate=0)], "requires a continuous sample clock"),
+        ([frame(0, 0, samples=0)], "requires a continuous sample clock"),
+        ([frame(0, 0), frame(1, 4, rate=20)], "requires a continuous sample clock"),
+        ([frame(0, 0), frame(1, 8)], "beyond the 0.3 s gap and overlap bound"),
+        ([line for line in lines if line != silence], "corrections disagree"),
+    )
+    for malformed, reason in errors:
+        with pytest.raises((ProviderFailure, IndexError, ZeroDivisionError)) as refusal:
+            decode(malformed, max_gap_seconds=0.3)
+        assert type(refusal.value) is ProviderFailure
+        assert refusal.value.problem.field == "clock"
+        assert reason in refusal.value.problem.message
+
+
+def test_reference_wave_reader_retains_only_complete_mono_pcm(tmp_path):
+    from ai_transcribe.prepare import _wav_samples
+
+    path = tmp_path / "reference.wav"
+
+    def file(*, channels=1, sample_bytes=2, rate=16_000, count=1):
+        with wave.open(str(path), "wb") as writer:
+            writer.setparams((channels, sample_bytes, rate, count, "NONE", "not compressed"))
+            writer.writeframes(bytes(channels * sample_bytes * count))
+
+    file()
+    assert _wav_samples(path) == 1
+    for options in ({"channels": 2}, {"sample_bytes": 1}, {"rate": 8_000}, {"count": 0}):
+        file(**options)
+        with pytest.raises(ProviderFailure) as refusal:
+            _wav_samples(path)
+        assert refusal.value.problem.field == "reference_pcm"
+    for options, missing in (({}, 1), ({"channels": 2}, 2), ({"sample_bytes": 3}, 1)):
+        file(**options)
+        path.write_bytes(path.read_bytes()[:-missing])
+        with pytest.raises(ProviderFailure) as truncated:
+            _wav_samples(path)
+        assert truncated.value.problem.field == "reference_pcm"
+
+
+def test_partition_reserves_minimum_tail_and_retains_sample_boundaries():
+    from ai_transcribe.segment import partition_samples
+
+    for start, end, cap, minimum, expected in (
+        (5, 9, 2, 2, [(5, 7), (7, 9)]),
+        (5, 12, 4, 2, [(5, 9), (9, 12)]),
+        (5, 10, 4, 2, [(5, 8), (8, 10)]),
+        (5, 13, 4, 4, [(5, 9), (9, 13)]),
+    ):
+        assert list(partition_samples(start, end, cap, minimum)) == expected
+    for start, end, cap, minimum in ((3, 8, 0, 3), (3, 8, 2, 3), (3, 8, 4, 3)):
+        with pytest.raises((ProviderFailure, ZeroDivisionError)) as refusal:
+            list(partition_samples(start, end, cap, minimum))
+        assert type(refusal.value) is ProviderFailure
+        assert refusal.value.problem.field == "engine_limits"

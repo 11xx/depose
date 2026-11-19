@@ -92,3 +92,52 @@ def test_whisper_unskipped_modes_preserve_fixed_inputs(context, tmp_path, mode, 
         assert not plan["parents"]
     assert [(c["input_start"], c["input_end"]) for c in chunks] == [(0, 61), (59, 121), (119, 130)]
     assert verify_bundle(Path(request["output.bundle_dir"])) == ()
+
+
+def test_region_policy_rejects_invalid_selection_bounds():
+    from ai_transcribe.region_policy import RegionPolicy
+
+    for mode, required, threshold in (("off", False, 0.0), ("observe", True, 1.0), ("gate", True, 0.5)):
+        policy = RegionPolicy(mode=mode, requires_regions=required, vocal_threshold=threshold,
+                              min_skip_seconds=0.5, padding_seconds=0, bridge_seconds=0)
+        assert (policy.mode, policy.requires_regions, policy.vocal_threshold) == (mode, required, threshold)
+    cases = [
+        ({"mode": "unknown"}, "invalid mode"),
+        ({"mode": "off", "requires_regions": True}, "off cannot require"),
+        ({"requires_regions": 1}, "invalid mode"),
+        ({"provider": 42}, "lowercase registered name"),
+        ({"provider": "Uppercase"}, "lowercase registered name"),
+        ({"vocal_threshold": 1.5}, "invalid vocal threshold"),
+        ({"min_skip_seconds": 0}, "minimum skip duration"),
+        ({"min_skip_seconds": -0.5}, "regions.min_skip_seconds"),
+    ]
+    fields = ("vocal_threshold", "min_skip_seconds", "bridge_seconds", "padding_seconds")
+    cases.extend(({field: True}, f"regions.{field}") for field in fields)
+    cases.extend(({"padding_seconds": bound}, "regions.padding_seconds") for bound in (-0.5, float("nan")))
+    for changes, reason in cases:
+        with pytest.raises((ValueError, TypeError)) as refusal:
+            RegionPolicy(**changes)
+        assert type(refusal.value) is ValueError
+        assert reason in str(refusal.value)
+
+
+def test_route_region_policy_applies_registry_and_engine_defaults(tmp_path, monkeypatch):
+    from ai_transcribe.local.assets import LocalPaths
+    from ai_transcribe.region_policy import route_region_policy
+    from ai_transcribe.request import Request
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "default"))
+    paths = LocalPaths(data=tmp_path / "explicit")
+    request = Request.over({"regions.mode": "auto", "regions.cloud.padding_seconds": 3,
+                            "regions.faster-whisper.padding_seconds": 2})
+    for engine, padding in (("faster-whisper", 2), ("unknown-engine", 3)):
+        resolved = route_region_policy(request, engine)
+        assert (resolved["mode"], resolved["padding_seconds"]) == ("off", padding)
+    required = request.with_values({"regions.requires_regions": True})
+    assert route_region_policy(required, "cloud", paths=paths)["mode"] == "observe"
+    explicit = request.with_values({"regions.mode": "gate"})
+    assert route_region_policy(explicit, "cloud", paths=paths)["mode"] == "gate"
+    paths.executables.mkdir(parents=True)
+    (paths.executables / "phonotope.json").touch()
+    assert route_region_policy(request, "cloud", paths=paths)["mode"] == "observe"
+    assert route_region_policy(request, "cloud")["mode"] == "off"
