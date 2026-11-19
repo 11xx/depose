@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Protocol
 
 from .domain import (Classification, ErrorCode, Problem, Processing, Producer, ProviderFailure,
@@ -21,7 +23,7 @@ OPTIONS = {"device": "cpu", "threads": 1}
 class RegionAdapter(Protocol):
     def observe(self, reference: PreparedAudio, executable: PinnedExecutable, *,
                 work_directory: Path, options: dict):
-        """Validate provider evidence against the exact PCM, sample count and clock."""
+        """Yield retention effects and return a SpeechMap and optional scratch track path."""
         ...
 
 
@@ -110,7 +112,11 @@ def classify_regions_stage(observations, prepared, planned, segmentation, *, pro
     return RegionPass(detected, entry, pass_ref, problem, integrity_failure)
 
 
-def classify_regions(writer, *args, **options):
+@contextmanager
+def classify_regions(writer, *args, work_directory, **options):
+    """Keep the observed track available to consumers inside the returned scope."""
     from .pipeline.retention import persisted_observations, retain
     observations = persisted_observations(writer)
-    return retain(writer, classify_regions_stage(observations, *args, **options), observations)
+    with TemporaryDirectory(prefix="regions-", dir=work_directory) as scratch:
+        yield retain(writer, classify_regions_stage(observations, *args, work_directory=Path(scratch), **options),
+                     observations)

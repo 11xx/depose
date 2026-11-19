@@ -333,7 +333,7 @@ def run_matrix(corpus, settings, output, *, paths=None, runner=subprocess_runner
                            "manifest_sha256": hashlib.sha256(corpus["manifest_bytes"]).hexdigest(),
                            "speech_map_id": str(segmentation.speech_map.id)}
             regions, measurement = detect_regions(matrix, writer, reference, plan, segmentation, clip_directory,
-                paths=paths, adapter=region_adapter, sampler_factory=sampler_factory,
+                stack=stack, paths=paths, adapter=region_adapter, sampler_factory=sampler_factory,
                 interval=settings.get("sample_interval_seconds", .5))
             preparation["regions"] = measurement
             preparation["wall_seconds"] += measurement["wall_seconds"]

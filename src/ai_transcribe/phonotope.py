@@ -545,9 +545,10 @@ class PhonotopeRegionsAdapter:
             paths = {name: directory / name for name in retained}
             speech_map = _map(paths, evidence, reference, (*references, manifest_ref), track_references=retained)
             vocal = speech_map.options.get("vocal_evidence")
+            observed = replace(speech_map, options={**speech_map.options, "phonotope_execution": execution_facts,
+                               "bundle": {"manifest": manifest_ref.to_dict(), "files": retained, **verified}})
             vocal_path = paths[vocal["track"]["path"]] if vocal else None
-            return replace(speech_map, options={**speech_map.options, "phonotope_execution": execution_facts,
-                                "bundle": {"manifest": manifest_ref.to_dict(), "files": retained, **verified}}), vocal_path
+            return observed, vocal_path
         finally:
             if vocal_path is None:
                 shutil.rmtree(temporary)
@@ -555,8 +556,7 @@ class PhonotopeRegionsAdapter:
     def classify(self, reference, executable, *, work_directory, options, writer):
         from .pipeline.retention import retain
 
-        speech_map, vocal_path = retain(writer, self.observe(
-            reference, executable, work_directory=work_directory, options=options))
-        if vocal_path:
-            shutil.rmtree(vocal_path.parent.parent)
-        return speech_map
+        with tempfile.TemporaryDirectory(prefix="regions-", dir=work_directory) as scratch:
+            speech_map, _ = retain(writer, self.observe(
+                reference, executable, work_directory=Path(scratch), options=options))
+            return speech_map

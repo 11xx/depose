@@ -51,11 +51,16 @@ Language identification and recognition consume that route's selected windows.
 The transcription summary's `regions` group names the classification passes,
 their providers, statuses and retained pass-record references.
 
-`ai_transcribe.region_pass.RegionAdapter.classify` receives the prepared audio,
-verified executable, work directory, execution options and evidence writer,
-and returns an attributed `SpeechMap`. The adapter retains provider artifacts
-through the writer and includes their references in the map. It verifies any
-provider echo of the PCM digest, rate, sample count and clock before returning.
+`ai_transcribe.region_pass.RegionAdapter.observe` receives the prepared audio,
+verified executable, private work directory and execution options. It yields
+publication requests for native artifacts and returns an attributed
+`SpeechMap` with their acknowledged references and an optional path to the
+observed vocal track. It verifies any provider echo of the PCM digest, rate,
+sample count and clock before returning. The path is a scratch input for
+region selection and benchmark frame audits. It is valid while the caller's
+region work scope is open. The caller releases that scope after all consumers
+finish, including on exceptional exits. The native artifacts and track
+digests in the evidence bundle remain available to later readers.
 The consumer validates map lineage, full coverage, sample-aligned boundaries
 and unchanged PCM and executable bytes. Invalid maps or changed PCM refuse
 inference; detector execution failures select audio with exact

@@ -21,6 +21,70 @@ from support.phonotope import executable, detection
 from support.phonotope import native_executable, retain_evidence_document
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_job_releases_observed_vocal_track(context, tmp_path, monkeypatch, interrupt):
+    from ai_transcribe.regions import RegionSegmenter
+
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    executable(tmp_path, policy.paths, "ok")
+    tracks = []
+    segment = RegionSegmenter.segment
+
+    def observe_consumer(self, reference):
+        track = self.detected.vocal_path
+        assert track.is_file()
+        tracks.append(track)
+        if interrupt:
+            raise KeyboardInterrupt
+        return segment(self, reference)
+
+    monkeypatch.setattr(RegionSegmenter, "segment", observe_consumer)
+    result = provide(request.with_values({"regions.mode": "gate"}), store=store, policy=policy,
+                     runner=FakeTools(duration=30), worker=fake_worker)
+    assert result.status.processing is (Processing.CANCELLED if interrupt else Processing.SUCCEEDED)
+    assert tracks and not any(track.parent.parent.exists() for track in tracks)
+    directory = Path(request["output.bundle_dir"])
+    assert verify_bundle(directory) == ()
+    assert "aed.track" in detection(directory).options["bundle"]["files"]
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_compat_classify_releases_only_its_detector_scratch(audio, tmp_path, interrupt):
+    from ai_transcribe.local.assets import LocalPaths
+
+    reference, writer = audio
+    pinned = executable(tmp_path, LocalPaths(config=tmp_path / "config"), "ok")
+    work = tmp_path / "caller-work"
+    work.mkdir()
+    marker = work / "caller-data"
+    marker.write_bytes(b"keep")
+    tracks = []
+
+    class Adapter(PhonotopeRegionsAdapter):
+        def observe(self, *args, **kwargs):
+            speech_map, track = yield from super().observe(*args, **kwargs)
+            assert track.is_file()
+            tracks.append(track)
+            if interrupt:
+                raise KeyboardInterrupt
+            return speech_map, track
+
+    def classify():
+        return Adapter().classify(reference, pinned, work_directory=work,
+                                  options={"device": "cpu", "threads": 1}, writer=writer)
+
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            classify()
+    else:
+        retained = classify().options["bundle"]["files"]["aed.track"]
+        assert (writer.directory / retained["path"]).is_file()
+    assert tracks and not tracks[0].parent.parent.exists()
+    assert list(work.iterdir()) == [marker]
+    assert marker.read_bytes() == b"keep"
+
+
 @pytest.mark.parametrize("mode", ["cpu-identity", "cpu-identity-null"])
 def test_optional_cpu_identity_is_retained_with_classification_evidence(context, tmp_path, mode):
     request, policy, store = context

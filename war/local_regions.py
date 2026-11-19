@@ -17,7 +17,8 @@ from ai_transcribe.segment import plan_chunks, segment_audio
 from local_scores import interval_audit, score
 
 
-def detect_regions(matrix, writer, reference, plan, segmentation, directory, *, paths, adapter, sampler_factory, interval):
+def detect_regions(matrix, writer, reference, plan, segmentation, directory, *,
+                   stack, paths, adapter, sampler_factory, interval):
     requested = [v for v in matrix if v["region_policy"]["mode"] != "off" and v["engine"] != "retained-cloud"]
     if not requested:
         return None, {"wall_seconds": 0, "resources": None}
@@ -25,8 +26,8 @@ def detect_regions(matrix, writer, reference, plan, segmentation, directory, *, 
     work.mkdir()
     started = time.perf_counter()
     with sampler_factory(interval) as sampler:
-        result = classify_regions(writer, reference, plan, segmentation,
-            provider=requested[0]["region_policy"]["provider"], paths=paths, adapter=adapter, work_directory=work)
+        result = stack.enter_context(classify_regions(writer, reference, plan, segmentation,
+            provider=requested[0]["region_policy"]["provider"], paths=paths, adapter=adapter, work_directory=work))
     return result, {"wall_seconds": time.perf_counter() - started, "resources": sampler.report()}
 
 

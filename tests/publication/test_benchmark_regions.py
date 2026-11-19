@@ -39,6 +39,53 @@ def test_control_floor_preserves_uncertainty_minimum_padding_and_bridging(audio,
     assert metrics["control_core_passes"] is False
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_matrix_releases_native_detector_scratch(tmp_path, owned, monkeypatch, interrupt):
+    import local_regions
+    from ai_transcribe.phonotope import PhonotopeRegionsAdapter
+
+    paths, install = owned
+    install()
+    phonotope_executable(tmp_path, paths, "ok")
+    path, _ = manifest(tmp_path)
+    output = tmp_path / "results"
+    tracks = []
+
+    class Adapter(PhonotopeRegionsAdapter):
+        def observe(self, *args, **kwargs):
+            speech_map, track = yield from super().observe(*args, **kwargs)
+            tracks.append(track)
+            return speech_map, track
+
+    region_attempt = local_regions.region_attempt
+
+    def consume(*args, **kwargs):
+        assert len(tracks) == 1 and tracks[0].is_file()
+        if interrupt:
+            raise KeyboardInterrupt
+        return region_attempt(*args, **kwargs)
+
+    monkeypatch.setattr(local_regions, "region_attempt", consume)
+    settings = {"repeats": 1, "region_policies": ["observe"],
+                "arms": [{"id": "whisper", "route": "local:faster-whisper", "models": ["large-v3"],
+                          "compute_types": ["float16"]}]}
+    corpus = load_corpus(path, repository=tmp_path / "repository")
+
+    def run():
+        return bench.run_matrix(corpus, settings, output, paths=paths, runner=FakeMedia(),
+                                sampler_factory=no_gpu_sampler, region_adapter=Adapter())
+
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    else:
+        assert [row["status"] for row in run()] == ["complete", "complete"]
+        assert verify_bundle(output / "synthetic/media") == ()
+    assert not tracks[0].parent.parent.exists()
+    assert not list(output.rglob("regions-*"))
+    assert path.is_file()
+
+
 def test_missing_vocal_evidence_does_not_supply_a_zero_floor(audio):
     from ai_transcribe.region_policy import RegionPolicy
     from local_regions import control_core_metrics
