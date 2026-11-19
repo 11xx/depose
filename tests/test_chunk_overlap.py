@@ -194,3 +194,53 @@ def test_overlap_keeps_independent_repetition_and_trims_only_qualified_context()
             cut = cuts.get("b", 0)
             assert decision["reason"] == "bounded-local-alignment"
             assert right[:cut].rstrip() == removed
+
+
+@pytest.mark.parametrize("shared,left,right,reason,counts,removed", [
+    (2, None, None, "missing-incomplete-or-timed-output", None, None),
+    (2, "Start uncommon repeating token", None, "missing-incomplete-or-timed-output", None, None),
+    (2, None, "Uncommon repeating token end", "missing-incomplete-or-timed-output", None, None),
+    (.25, "term0 term1", "term0 term1", "weak-local-alignment", (2, 0, 0), None),
+    (.25, "term0 term1", "common term0 term1", "alignment-exceeds-window", (1, 1, 1), None),
+    (.25, "term0 term1 common", "term0 term1", "alignment-exceeds-window", (1, 1, 1), None),
+    (.25, "term0 term1", "term0 term1 end", "weak-local-alignment", (2, 0, 0), None),
+    (.25, "一二 common", "一二", "weak-local-alignment", (2, 1, 0), None),
+    (.25, "一二三", "common 一二三", "alignment-exceeds-window", (3, 0, 1), None),
+    (.25, "一二三 common", "一二三", "alignment-exceeds-window", (3, 1, 0), None),
+    (.25, "start 一二三四", "一二三四", "no-distinct-surrounding-text", (4, 0, 0), None),
+    (.25, "一二三四", "一二三四 end", "no-distinct-surrounding-text", (4, 0, 0), None),
+    (.375, "start 一二三四", "common 一二三四 end", "weak-local-alignment", (4, 0, 1), None),
+    (2, "tail alpha beta gamma", "alpha beta gamma tail", "bounded-local-alignment", (3, 0, 0), "alpha beta gamma "),
+    (.25, "start 一二三四", "一二三四 end", "bounded-local-alignment", (4, 0, 0), "一二三四 "),
+    (.375, "一二三四 common", "一二三四", "weak-local-alignment", (4, 1, 0), None),
+    (.5, "begin a the of 一", "a the of 一 end", "bounded-local-alignment", (4, 0, 0), "a the of 一 "),
+    (1.125, "echo go the the 2 1 go delta go delta the",
+     "3 hill 2 1 go delta go delta the 2 1 go delta go delta the 3 you", "repeated-phrase", (7, 0, 2), None),
+    (1.25, "the 3 finish hill you 1 go go go the the", "go go go the the the 3 hill", "weak-local-alignment", (5, 0, 0), None),
+    (1.5, "delta 1 delta hill delta the 1 a a you the a the", "delta the 1 a a you the a echo the",
+     "common-short-phrase", (8, 1, 0), None),
+    (3, "the the 1 2 2 echo hill delta 1 you 3 2 2 echo hill delta 1 you 3 1",
+     "2 2 echo hill delta 1 you 3 a finish a", "repeated-phrase", (8, 1, 0), None),
+    (3, "the a 1", "go 2 1 the a the a you", "weak-local-alignment", (2, 1, 3), None),
+    (3, "the delta you finish", "delta you finish delta you finish", "ambiguous-local-alignment", (3, 0, 0), None),
+])
+def test_overlap_evidence_retains_the_exact_boundary_and_reason(shared, left, right, reason, counts, removed):
+    from ai_transcribe.chunk_overlap import own_chunk_text
+
+    text = {"a": left, "b": right}
+    try:
+        cuts, (decision,) = own_chunk_text(chunks(shared), text)
+    except (AttributeError, IndexError, TypeError, ValueError) as error:
+        pytest.fail(f"An eligible overlap did not return its boundary decision: {error}")
+    assert decision["reason"] == reason and decision["shared_input_seconds"] == shared
+    assert text == {"a": left, "b": right}
+    if counts is not None:
+        keys = ("matched_units", "left_trailing_units", "right_leading_units")
+        assert tuple(decision[key] for key in keys) == counts
+    if removed is None:
+        assert not cuts and not decision["merged"]
+    else:
+        assert cuts == {"b": len(removed)}
+        assert decision["removed_right_prefix"] == removed
+        assert decision["owner"] == "a" and decision["merged"]
+        assert decision["left_tail"] == removed.rstrip()
