@@ -17,6 +17,8 @@ class CloudAdapter(ProviderAdapter[Any, AudioPayload, Any, HTTPRequest, dict], P
 
     def source_format(self, candidate, facts): ...
 
+    def plannable_layers(self, candidate, *, timing, speakers, mai_diarization): ...
+
 
 CLOUD: dict[str, CloudAdapter] = {"openai": OPENAI, "openrouter": OPENROUTER}
 

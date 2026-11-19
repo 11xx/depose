@@ -274,3 +274,12 @@ def test_live_price_recheck_uses_spend_from_previous_readings(layer_context, mon
     execution = provide(request, policy=policy, store=store, runner=runner, http_transport=transport)
     assert len(calls) == 1
     assert any(p.code.value == "cost-ceiling-exceeded" for p in execution.problems), execution.to_dict()
+
+
+def test_exact_reading_keeps_explicit_route_admission(layer_context):
+    """An automatic-selection warning cannot silently discard an exact reading pin."""
+    request, policy, _ = layer_context
+    route = "openrouter:example/needs-hint"
+    pinned = request.with_values({"layers": {"text": f"require@{route}"}})
+    result = engine.plan(pinned, policy=policy, runner=FakeTools(duration=1))
+    assert result.status == "planned" and result.route == route, result.to_dict()

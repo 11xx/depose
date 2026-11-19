@@ -6,16 +6,15 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import product
 
+from .adapters.cloud import cloud_adapter
 from .adapters.local import local_adapter
-from .adapters.openrouter_speakers import forwarded_speaker_options
-from .adapters.openrouter_timing import structured_request
 from .catalog.features import AVAILABLE
 from .content_observations import preferences
 from .domain import ErrorCode, Problem, cost_upper_bound
 from .feature_requests import supports
 from .local.assets import LocalError, LocalPaths
 from .local.executable import verify_executable
-from .provider import estimate_usd, native_timing
+from .provider import estimate_usd
 from .resolution import RoutePlan, _candidate, resolve_pass
 from .segment import MIN_REGION_SECONDS
 
@@ -68,6 +67,7 @@ class LayerPlan:
                             "timing": c.policy.timing,
                             "speaker_mode": (speakers["mode"] if speakers.get("reading") == c.route
                                              else c.policy.request["features.speakers"]),
+                            "features": c.selected.features or {},
                             "region_policy": c.selected.region_policy,
                             "content_preferences": list(c.content_preferences),
                             "role": "primary" if index == 0 else "independent-reading"}
@@ -82,52 +82,24 @@ class LayerPlan:
                 "problems": [p.to_dict() for p in self.problems]}
 
 
-def _qualified_options(row, name, payload):
-    feature = row.features[name]
-    return any(q.requested_model == row.model and q.matches(
-        transport=row.backend, model=q.reported_model, provider=q.reported_provider,
-        options=payload.get("provider", {}).get("options", {}),
-        response_format=payload.get("response_format"), granularities=payload.get("timestamp_granularities", ()))
-        for q in feature.qualifications)
-
-
 def _supplies(route, row, policy, wanted, region_policy, region_available):
     supported = {"text"}
-    if row is not None:
-        local = route.backend == "local"
-        timing = row.features["timing"].status in AVAILABLE
-        speakers = policy.diarization or policy.request["features.speakers"] != "off"
-        payload = structured_request(row, speakers=speakers, mai_diarization=policy.mai_diarization) if (
-            route.backend == "openrouter") else {}
-
-        def native(detail):
-            if not timing:
-                return False
-            if local:
-                return getattr(row, f"{detail}_timing") == "native"
-            if route.backend == "openai":
-                return (detail == "segment" if speakers and row.capabilities.diarization else
-                        row.capabilities.timestamps and (detail == "segment" or policy.timing != "segment"))
-            return native_timing(row, detail, policy)
-
-        if native("segment"):
-            supported.add("segments")
-        if native("word"):
-            supported.update(("segments", "words"))
-            if supports(row, "word_confidence", {}) and (local or (
-                    row.features["word_confidence"].status == "qualified"
-                    and _qualified_options(row, "word_confidence", payload))):
-                supported.add("confidence")
-        if speakers and supports(row, "speakers", (policy.features or {}).get("speakers", {}), timing=policy.timing):
-            if route.backend == "openai" and row.features["speakers"].status == "contract" or (
-                route.backend == "openrouter" and row.features["speakers"].status == "qualified"
-                and forwarded_speaker_options(payload.get("provider", {}).get("options", {}))
-                and _qualified_options(row, "speakers", payload)
-            ):
-                supported.add("speakers")
-        if (local and local_adapter(route.engine).native_language and not policy.languages
+    if row is not None and route.backend == "local":
+        if row.features["timing"].status in AVAILABLE:
+            if row.segment_timing == "native":
+                supported.add("segments")
+            if row.word_timing == "native":
+                supported.update(("segments", "words"))
+                if supports(row, "word_confidence", {}):
+                    supported.add("confidence")
+        if (local_adapter(route.engine).native_language and not policy.languages
                 and row.features["language"].status in AVAILABLE):
             supported.add("language")
+    elif row is not None:
+        spec = (policy.features or {}).get("speakers")
+        speakers = policy.diarization or spec is not None and supports(row, "speakers", spec, timing=policy.timing)
+        supported.update(cloud_adapter(route.backend).plannable_layers(
+            row, timing=policy.timing, speakers=speakers, mai_diarization=policy.mai_diarization))
     if ("regions" in wanted and region_policy["mode"] != "off"
             and region_available(region_policy["provider"])):
         supported.add("regions")
@@ -217,7 +189,8 @@ def _build(policy, duration, *, primary, pin_route, content):
             preferred = route_id in ordered
             if preferred:
                 index, selected = ordered[route_id]
-            elif route_id in skipped and skipped[route_id].eligibility_reasons:
+            elif route_id in skipped and (
+                    set(skipped[route_id].eligibility_reasons) - {"language-hint-required"}):
                 missing_routes[route_id] = skipped[route_id].eligibility_reasons
                 continue
             else:

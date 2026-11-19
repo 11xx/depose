@@ -6,7 +6,7 @@ from ..cloud_turns import assemble, default_options
 from ..domain import json_bytes
 from ..stage_tools import invalid
 from .contract import HTTPRequest
-from .openrouter_speakers import speakers
+from .openrouter_speakers import forwarded_speaker_options, speakers
 from .openrouter_timing import normalize, observation, structured_request
 from .response import observations
 
@@ -44,6 +44,30 @@ class OpenRouterAdapter:
             payload.setdefault("provider", {})["zdr"] = True
         return HTTPRequest(BACKEND, OPENROUTER_ENDPOINT, "application/json", json_bytes(payload),
                            provider_options=payload.get("provider", {}).get("options", {}))
+
+    def plannable_layers(self, candidate, *, timing, speakers, mai_diarization):
+        from ..catalog.features import AVAILABLE
+
+        payload = structured_request(candidate, speakers=speakers, mai_diarization=mai_diarization)
+        options = payload.get("provider", {}).get("options", {})
+
+        def qualified(name):
+            return any(q.requested_model == candidate.model and q.matches(
+                transport=self.backend, model=q.reported_model, provider=q.reported_provider, options=options,
+                response_format=payload.get("response_format"), granularities=payload.get("timestamp_granularities", ()))
+                for q in candidate.features[name].qualifications)
+
+        layers = set()
+        if candidate.features["timing"].status in AVAILABLE:
+            if candidate.supports_timing("segment", options):
+                layers.add("segments")
+            if candidate.supports_timing("word", options):
+                layers.update(("segments", "words"))
+                if qualified("word_confidence"):
+                    layers.add("confidence")
+        if speakers and forwarded_speaker_options(options) and qualified("speakers"):
+            layers.add("speakers")
+        return layers
 
     def read(self, route, response, *, candidate, interval, request_data, context=None):
         identity = ({"model": request_data.get("reported_model"), "provider": request_data.get("reported_provider")}

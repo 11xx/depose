@@ -131,6 +131,20 @@ class OpenAIAdapter:
         return multipart(candidate.model, kind, source.body, source.extension, languages=options.languages,
                          prompt=options.prompt, keywords=options.keywords)
 
+    def plannable_layers(self, candidate, *, timing, speakers, mai_diarization):
+        from ..catalog.features import AVAILABLE
+
+        layers = set()
+        diarized = speakers and candidate.capabilities.diarization
+        if diarized and candidate.features["speakers"].status == "contract":
+            layers.add("speakers")
+        if candidate.features["timing"].status in AVAILABLE:
+            if diarized or candidate.capabilities.timestamps:
+                layers.add("segments")
+            if not diarized and candidate.capabilities.timestamps and timing != "segment":
+                layers.add("words")
+        return layers
+
     def read(self, route, response, *, candidate, interval, request_data, context=None):
         evidence = {}
         segments = native(response, interval, evidence)
