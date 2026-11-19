@@ -11,7 +11,7 @@ import local_benchmark as bench
 from support.local_benchmark import manifest, no_gpu_sampler, FakeMedia
 from local_corpus import load_corpus
 from support.phonotope import executable as phonotope_executable, detection
-from support.regions import low, vocal, region_map, MapSegmenter
+from support.regions import region_map_stage, low, vocal, region_map, MapSegmenter
 from local_scores import interval_audit
 from support.benchmark_regions import Adapter, registered
 from ai_transcribe.setups import resolve
@@ -309,10 +309,10 @@ def test_region_provider_failure_skips_recording_and_matrix_continues(tmp_path, 
     manifest(tmp_path, [clip, {**clip, "id": "next"}])
 
     class IntermittentAdapter(Adapter):
-        def classify(self, *args, **kwargs):
+        def observe(self, *args, **kwargs):
             if self.calls:
                 self.failure = None
-            return super().classify(*args, **kwargs)
+            return (yield from super().observe(*args, **kwargs))
 
     adapter = IntermittentAdapter([low(30), vocal(61.25)], failure)
     verify_model = bench.verify_model
@@ -464,10 +464,10 @@ def test_invalid_regions_prevent_preflight_and_dispatch(tmp_path, monkeypatch, m
     registered(paths, tmp_path)
     path, _ = manifest(tmp_path)
     class InvalidAdapter:
-        def classify(self, reference, executable, **kwargs):
+        def observe(self, reference, executable, **kwargs):
             if mutate:
                 reference.path.write_bytes(b"changed PCM")
-            return region_map(reference, [low(30)])
+            return (yield from region_map_stage(reference, [low(30)])), None
     monkeypatch.setattr(bench, "verify_model", lambda *args, **kwargs: pytest.fail("ASR preflight after invalid regions"))
     settings = {"repeats": 1, "region_policies": ["observe", "gate"],
                 "arms": [{"id": "whisper", "route": "local:faster-whisper", "models": ["large-v3"],

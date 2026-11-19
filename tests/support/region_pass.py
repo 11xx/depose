@@ -6,7 +6,8 @@ from dataclasses import replace
 from ai_transcribe.domain import (TranscriptHeader)
 from ai_transcribe.local.executable import register_executable
 from support.provider_surface import records
-from support.regions import region_map
+from ai_transcribe.pipeline.effects import publish_bytes
+from support.regions import region_map_stage
 
 
 class FakeAdapter:
@@ -14,7 +15,7 @@ class FakeAdapter:
         self.cells, self.failure, self.mutate = cells, failure, mutate
         self.calls = []
 
-    def classify(self, reference, executable, *, work_directory, options, writer):
+    def observe(self, reference, executable, *, work_directory, options):
         plans = [r for r in records(work_directory.parent / "bundle") if r.kind == "pass-plan"
                  and r.data["kind"] == "classify-regions"]
         assert len(plans) == 1
@@ -25,13 +26,14 @@ class FakeAdapter:
         assert options == {"device": "cpu", "threads": 1}
         raw = executable.run([]).stdout
         self.calls.append(raw)
-        output = writer.add_bytes(raw, extension="txt", role="region-provider-output")
+        output = yield from publish_bytes(raw, extension="txt", role="region-provider-output")
         if self.failure:
             raise self.failure
         if self.mutate:
             reference.path.write_bytes(b"changed reference")
-        speech_map = region_map(reference, self.cells, writer=writer)
-        return replace(speech_map, references=(*speech_map.references, output))
+        track_path = work_directory / "fixture-vocal.track"
+        speech_map = yield from region_map_stage(reference, self.cells, keep_track=True, track_path=track_path)
+        return replace(speech_map, references=(*speech_map.references, output)), track_path
 
 
 def register(policy, tmp_path):

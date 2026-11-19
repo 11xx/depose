@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 
+from .pipeline.effects import record_to
 from ._archive import read_bytes
 from .adapters.local import ALIGNMENT_ENGINE, LANGUAGE_PROBE, local_adapter, route_adapter
 from .domain import (CostEstimate, EvidenceRecord, IdKind, OpaqueId, Problem, ErrorCode,
@@ -12,7 +13,6 @@ from .local.assets import LocalError, LocalPaths
 from .local.models import resolve_model
 from .local.preflight import preflight
 from .provider import RouteObservation
-from .stage_tools import record
 
 PRODUCER = Producer("ai-transcribe.passes", "1")
 
@@ -37,22 +37,21 @@ def auxiliary_route(policy, engine, *, profile=None, model=None):
                                 "Install the runtime and register the model explicitly.")
 
 
-def inputs(writer, references):
-    inventory = {a.path: a for a in (*writer.manifest.files, *writer.manifest.records, *writer.manifest.projections)}
+def input_artifacts(observations, references):
     pending, seen = list(references), {}
     while pending:
         ref = pending.pop(0)
         if ref.path in seen:
             continue
-        artifact = inventory[ref.path]
+        artifact = observations.artifacts[ref.path]
         seen[ref.path] = artifact.to_dict()
         if ref.path.startswith("records/"):
-            prior = EvidenceRecord.from_bytes(read_bytes(writer.directory / ref.path))
+            prior = observations.records[ref.path]
             pending.extend(prior.references)
     return list(seen.values())
 
 
-def pass_record(writer, kind, route, planned, segmentation, *, status, inference=None,
+def record_pass(observations, kind, route, planned, segmentation, *, status, inference=None,
                 consumed=(), outputs=(), problems=(), alignment=None, chunk_routes=None):
     refs = tuple(dict.fromkeys((planned.record, segmentation.record, *consumed,
                               *((inference,) if inference else ()), *outputs)))
@@ -60,14 +59,14 @@ def pass_record(writer, kind, route, planned, segmentation, *, status, inference
              "projection_id": None, "projection": None, "plan_id": str(planned.plan.id),
              "source_plan_id": planned.plan.options.get("source_plan_id", str(planned.plan.id)),
              "segmentation_id": str(segmentation.speech_map.id), "status": status.to_dict(),
-             "inputs": inputs(writer, (planned.record, segmentation.record, *consumed)),
-             "outputs": inputs(writer, outputs), "problems": [p.to_dict() for p in problems],
+             "inputs": input_artifacts(observations, (planned.record, segmentation.record, *consumed)),
+             "outputs": input_artifacts(observations, outputs), "problems": [p.to_dict() for p in problems],
              "references": [ref.to_dict() for ref in refs]}
     if chunk_routes:
         entry["chunk_routes"] = chunk_routes
     if alignment is not None:
         entry["alignment"] = alignment
-    ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-pass", PRODUCER,
+    ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-pass", PRODUCER,
                                       {"kind": kind}, status, refs, entry))
     return {**entry, "id": ref.path.split("/")[1][:-5], "record": ref.to_dict(),
             "references": [*entry["references"], ref.to_dict()]}, ref
@@ -128,13 +127,13 @@ def alignment_observations(rows, planned):
                                     for r in rows if r["record"] == "window-outcome"]}
 
 
-def plan_pass(writer, kind, route, planned, segmentation, prepared, *, consumed=(), options=None):
+def plan_pass(observations, kind, route, planned, segmentation, prepared, *, consumed=(), options=None):
     refs = tuple(dict.fromkeys((prepared.record, planned.record, segmentation.record, *consumed)))
-    return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "pass-plan", PRODUCER,
+    return (yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "pass-plan", PRODUCER,
         options or {}, Status(Processing.SUCCEEDED), refs,
-        {"kind": kind, "provider": route.to_dict(), "inputs": inputs(writer, refs),
+        {"kind": kind, "provider": route.to_dict(), "inputs": input_artifacts(observations, refs),
          "reference_pcm": prepared.content.to_dict(), "clock": prepared.clock.to_dict(),
-         "plan_id": str(planned.plan.id), "segmentation_id": str(segmentation.speech_map.id)}))
+         "plan_id": str(planned.plan.id), "segmentation_id": str(segmentation.speech_map.id)})))
 
 
 def window_texts(rows, planned):
@@ -146,39 +145,39 @@ def window_texts(rows, planned):
     return {key: hypotheses.get(key, "\n".join(value)) for key, value in texts.items()}
 
 
-def identify_language(writer, planned, segmentation, prepared, *, policy, work, worker,
+def identify_language_stage(observations, planned, segmentation, prepared, *, policy, work, worker,
                       infer_worker, profile=None, route=None):
     rows, inference, selected, state, problems = (), None, route, Processing.UNAVAILABLE, ()
     plan_ref = None
     try:
         selected = selected or auxiliary_route(policy, LANGUAGE_PROBE, profile=profile)
-        plan_ref = plan_pass(writer, "identify-language", selected, planned, segmentation, prepared,
+        plan_ref = yield from plan_pass(observations, "identify-language", selected, planned, segmentation, prepared,
                              options={"mode": "identify-language"})
-        failure, inference, rows, state = infer_worker(
-            selected, policy, worker, writer, work, planned, prepared, plan_ref, planned.record, None,
+        failure, inference, rows, state = yield from infer_worker(
+            selected, policy, worker, work, planned, prepared, plan_ref, planned.record, None,
             mode="identify-language")
         if failure or state is not Processing.SUCCEEDED:
             problems = (failure or Problem.make(ErrorCode.LANGUAGE_REQUIRED,
                         "Language identification is incomplete", arguments={"operation": "enrich"}),)
     except LocalError as exc:
         problems = (Problem.make(ErrorCode(exc.code), exc.detail, arguments={"operation": "local status"}),)
-    observations = [{"window": row["chunk"]["id"], "sample_start": row["sample_start"],
+    detected = [{"window": row["chunk"]["id"], "sample_start": row["sample_start"],
                      "sample_end": row["sample_end"], **row["native"]}
                     for row in rows if row["record"] == "language-identification"]
-    observed_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "language-identification", PRODUCER,
+    observed_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "language-identification", PRODUCER,
         {"mode": "identify-language"}, Status(state),
         tuple(ref for ref in (planned.record, prepared.record, inference) if ref),
-        {"schema": "ai-transcribe-language-identification/1", "windows": observations}))
-    entry, ref = pass_record(writer, "identify-language", selected.id if selected else local_adapter(LANGUAGE_PROBE).selector_alias, planned,
+        {"schema": "ai-transcribe-language-identification/1", "windows": detected}))
+    entry, ref = yield from record_pass(observations, "identify-language", selected.id if selected else local_adapter(LANGUAGE_PROBE).selector_alias, planned,
         segmentation, status=Status(state), inference=inference, consumed=(prepared.record, *((plan_ref,) if plan_ref else ())),
         outputs=(observed_ref,), problems=problems)
     windows = {chunk.id: {"language": None, "probability": None, "source": ref.to_dict()} for chunk in planned.plan.chunks}
-    for item in observations:
+    for item in detected:
         windows[item["window"]] = {"language": item["language"], "probability": item["probability"], "source": ref.to_dict()}
     return windows, entry, ref, problems
 
 
-def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker, infer_worker,
+def align_stage(observations, planned, segmentation, prepared, rows, *, policy, work, worker, infer_worker,
           text_ref, language=(), profile=None, route=None, window_languages=None, explicit=False):
     from .local.composition import merge_alignment
     from .local.families import ALIGNER_MAX_INPUT_SECONDS, ALIGNER_LIMIT_SOURCE
@@ -188,7 +187,7 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
     state = Processing.UNAVAILABLE
     try:
         selected = selected or auxiliary_route(policy, ALIGNMENT_ENGINE, profile=profile)
-        plan_ref = plan_pass(writer, "align", selected, planned, segmentation, prepared, consumed=(text_ref, *language_refs),
+        plan_ref = yield from plan_pass(observations, "align", selected, planned, segmentation, prepared, consumed=(text_ref, *language_refs),
                              options={"languages": list(language), "window_languages": window_languages,
                                       "max_input_seconds": ALIGNER_MAX_INPUT_SECONDS, "input_limit_source": ALIGNER_LIMIT_SOURCE})
         consumed = (*consumed, plan_ref)
@@ -196,8 +195,8 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
                > ALIGNER_MAX_INPUT_SECONDS * prepared.sample_rate for c in planned.plan.chunks):
             raise LocalError("alignment-failed", "Alignment windows exceed the published 300 second input limit",
                              "Select a pass supporting the retained window length.")
-        failure, inference, align_rows, state = infer_worker(
-            selected, policy, worker, writer, work, planned, prepared, plan_ref, planned.record, None,
+        failure, inference, align_rows, state = yield from infer_worker(
+            selected, policy, worker, work, planned, prepared, plan_ref, planned.record, None,
             languages=language, transcripts=window_texts(rows, planned), window_languages=window_languages)
         observed = alignment_observations(align_rows, planned)
         if failure:
@@ -217,16 +216,16 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
     incomplete = observed["unmatched_units"] > 0 or bool(observed["unavailable_windows"]) or partial_windows(align_rows)
     result_kind = ResultKind.PARTIAL if incomplete or state is not Processing.SUCCEEDED else (
         ResultKind.NONEMPTY if observed["matched_units"] else ResultKind.SUCCESSFUL_EMPTY)
-    entry, ref = pass_record(writer, "align", selected.id if selected else local_adapter(ALIGNMENT_ENGINE).selector_alias, planned, segmentation,
+    entry, ref = yield from record_pass(observations, "align", selected.id if selected else local_adapter(ALIGNMENT_ENGINE).selector_alias, planned, segmentation,
         status=Status(state, result_kind), inference=inference, consumed=consumed, problems=problems, alignment=observed)
     merged = merge_alignment(rows, align_rows, preserve_native=not explicit) if observed["matched_units"] else rows
     return merged, entry, ref, problems
 
 
-def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref=None, language_basis=None, prior_units=None):
-    from .attribution import publish
-    header, _ = publish(writer, projection.header, projection.records,
-                        catalogue=projection.label_catalogue or None)
+def select_layers_stage(projection, *, text_ref, timing_ref=None, language_ref=None, language_basis=None, prior_units=None):
+    from .attribution import publish_attribution
+    header, _ = yield from publish_attribution(projection.header, projection.records,
+                                               catalogue=projection.label_catalogue)
     projection = replace(projection, header=header)
     units = []
     for utterance in projection.utterances:
@@ -256,7 +255,7 @@ def select_layers(writer, projection, *, text_ref, timing_ref=None, language_ref
     supplier_refs.extend(Reference.from_dict(unit[layer]["source"]) for unit in units
                          for layer in ("speaker", "region_labels") if unit.get(layer))
     refs = tuple(dict.fromkeys((text_ref, *supplier_refs)))
-    selection = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "layer-selection", PRODUCER,
+    selection = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "layer-selection", PRODUCER,
         {"precedence": ["explicit", "native", "aligned", "derived", "chunk"]}, Status(Processing.SUCCEEDED), refs,
         {"schema": "ai-transcribe-layer-selection/2" if projection.header.schema == "ai-transcribe-transcript/2" else
                    "ai-transcribe-layer-selection/1", "projection_id": str(projection.header.id), "units": units}))
@@ -320,7 +319,7 @@ def layer_incomplete(layer):
     return layer["requested"] == "require" and layer["state"] not in ("available", "successful-empty")
 
 
-def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=None, word_confidence=None):
+def layer_outcomes_stage(projection, *, timing, languages, passes, speakers=None, word_confidence=None):
     word_confidence = word_confidence or {"state": "not-requested", "requested": False}
     suppliers = [Reference.from_dict(p["record"]) for p in passes]
     suppliers.extend(Reference.from_dict(ref) for ref in word_confidence.get("suppliers", ()))
@@ -364,5 +363,44 @@ def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=No
                           "suppliers": [p["record"] for p in region_passes]},
               "speakers": speakers or {"state": "not-requested", "requested": False},
               "word_confidence": word_confidence}
-    return record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,
-        {}, Status(Processing.SUCCEEDED), tuple(suppliers), {"schema": "ai-transcribe-evidence-layers/2", "layers": layers}))
+    return (yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-layers", PRODUCER,
+        {}, Status(Processing.SUCCEEDED), tuple(suppliers), {"schema": "ai-transcribe-evidence-layers/2", "layers": layers})))
+
+
+def inputs(writer, references):
+    from .pipeline.retention import persisted_observations
+    return input_artifacts(persisted_observations(writer), references)
+
+
+def pass_record(writer, *args, **options):
+    from .pipeline.retention import persisted_observations, retain
+    observations = persisted_observations(writer)
+    return retain(writer, record_pass(observations, *args, **options), observations)
+
+
+def identify_language(writer, *args, **options):
+    from .pipeline.retention import persisted_observations, retain
+    observations = persisted_observations(writer)
+    return retain(writer, identify_language_stage(observations, *args, **options), observations)
+
+
+def align(writer, *args, **options):
+    from .pipeline.retention import persisted_observations, retain
+    observations = persisted_observations(writer)
+    return retain(writer, align_stage(observations, *args, **options), observations)
+
+
+def select_layers(writer, projection, **options):
+    from .attribution import _stored_catalogue
+    from .pipeline.retention import retain
+
+    if not projection.label_catalogue and any(u.label_set for u in projection.utterances):
+        catalogue = _stored_catalogue(f"records/{projection.header.segmentation_id}.json",
+                                       lambda path: read_bytes(writer.directory / path))
+        projection = replace(projection, label_catalogue=catalogue)
+    return retain(writer, select_layers_stage(projection, **options))
+
+
+def layer_outcomes(writer, projection, **options):
+    from .pipeline.retention import retain
+    return retain(writer, layer_outcomes_stage(projection, **options))

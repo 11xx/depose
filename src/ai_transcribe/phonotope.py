@@ -17,9 +17,10 @@ from pathlib import Path
 
 from ._archive import open_reader
 from .domain import (Classification, IdKind, OpaqueId, Producer, RegionLabel,
-                     Selection, SpeechMap, SpeechRegion)
+                     Selection, Sha256, SpeechMap, SpeechRegion)
 from .local.assets import LocalError
-from .stage_tools import published
+from .stage_tools import ByteObservation
+from .pipeline.effects import publish_bytes, publish_file
 
 LABELS = {"speech", "singing", "music", "silence", "other"}
 STATES = {"present", "absent", "uncertain", "not-evaluated", "not-requested"}
@@ -506,10 +507,11 @@ def _map(paths, evidence, reference, references, *, track_references=None):
 
 
 class PhonotopeRegionsAdapter:
-    def classify(self, reference, executable, *, work_directory, options, writer):
+    def observe(self, reference, executable, *, work_directory, options):
         temporary = Path(tempfile.mkdtemp(prefix="regions-", dir=work_directory))
         directory = temporary / "bundle"
         execution_facts = {}
+        vocal_path = None
         try:
             detected = _invoke(executable, ["detect", "--pcm", str(reference.path), "--clock",
                 json.dumps(reference.clock.to_dict(), separators=(",", ":")), "--sha256", str(reference.content.sha256),
@@ -531,17 +533,30 @@ class PhonotopeRegionsAdapter:
                         raise ValueError("phonotope execution profile differs from request")
             references, retained = [], {}
             for member in members:
-                ref = published(writer.add_file(directory / member["path"], extension="track" if member["role"] == "track" else "json",
-                                               role="phonotope-" + member["role"]), "regions")
-                artifact = next(a for a in writer.manifest.files if a.path == ref.path)
-                if str(artifact.sha256) != member["sha256"] or artifact.bytes != member["bytes"]:
-                    raise ValueError("phonotope member digest differs during retention")
+                saved = yield from publish_file(directory / member["path"],
+                    extension="track" if member["role"] == "track" else "json",
+                    role="phonotope-" + member["role"], field="regions",
+                    expected=ByteObservation(Sha256.parse(member["sha256"]), member["bytes"]),
+                    mismatch="phonotope member digest differs during retention")
+                ref = saved.reference
                 references.append(ref)
                 retained[member["path"]] = ref.to_dict()
-            manifest_ref = published(writer.add_bytes(manifest_bytes, extension="json", role="phonotope-manifest"), "regions")
-            paths = {name: writer.directory / ref["path"] for name, ref in retained.items()}
+            manifest_ref = (yield from publish_bytes(manifest_bytes, extension="json", role="phonotope-manifest", field="regions"))
+            paths = {name: directory / name for name in retained}
             speech_map = _map(paths, evidence, reference, (*references, manifest_ref), track_references=retained)
+            vocal = speech_map.options.get("vocal_evidence")
+            vocal_path = paths[vocal["track"]["path"]] if vocal else None
             return replace(speech_map, options={**speech_map.options, "phonotope_execution": execution_facts,
-                "bundle": {"manifest": manifest_ref.to_dict(), "files": retained, **verified}})
+                                "bundle": {"manifest": manifest_ref.to_dict(), "files": retained, **verified}}), vocal_path
         finally:
-            shutil.rmtree(temporary)
+            if vocal_path is None:
+                shutil.rmtree(temporary)
+
+    def classify(self, reference, executable, *, work_directory, options, writer):
+        from .pipeline.retention import retain
+
+        speech_map, vocal_path = retain(writer, self.observe(
+            reference, executable, work_directory=work_directory, options=options))
+        if vocal_path:
+            shutil.rmtree(vocal_path.parent.parent)
+        return speech_map

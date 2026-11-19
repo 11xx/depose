@@ -17,6 +17,29 @@ identify bytes, never jobs or attempts. Identical bytes can belong to distinct
 observations. Producer identities record package, version, source revision and
 whether that source was modified; unknown build coordinates are null.
 
+## Pipeline and retention
+
+Both explicit evidence runs and everyday transcription submit durable jobs.
+When a job needs transcription, the runner orders acquisition, custody, audio
+preparation, region selection, planning, inference, reconciliation, projection
+and summary. Each stage consumes the preceding values and returns its own.
+Media and native tracks use paths for streaming access. Producers supply the
+metadata, clock, route, request and inference observations that later stages
+need.
+
+A stage can yield a publication or dispatch checkpoint before it continues.
+The runner passes the checkpoint to the evidence sink and resumes the stage
+with its acknowledgement or failure. Subsequent passes can use the acknowledged
+artifact identities and input records to describe their provenance. The sink
+publishes the request representation before admitting a paid attempt and
+commits that attempt's authorization before invoking the provider. It keeps
+the evidence for failures and interruptions at the same checkpoints and
+publishes the verified manifest last.
+
+Job replay, export and enrichment read and verify evidence at their persisted
+input boundaries. Enrichment passes those inputs to the same language,
+alignment and layer-selection stages used in a transcription run.
+
 ## Schemas
 
 `ai-transcribe-evidence/1` is an `EvidenceManifest` with bundle and job IDs,

@@ -12,12 +12,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .pipeline.effects import publish_bytes, publish_file, record_to
 from .domain import (EvidenceRecord, IdKind, OpaqueId, Producer, Processing,
                      Reference, Status, Wire)
-from .evidence import EvidenceWriter
 from .custody import subject
-from .stage_tools import (ByteObservation, Runner, identity, import_file, invalid,
-                          json_object, observe, published, record, run, subprocess_runner)
+from .stage_tools import (ByteObservation, Runner, identity, invalid,
+                          json_object, observe, run, subprocess_runner)
 
 PRODUCER = Producer("ai-transcribe.acquire", "1")
 
@@ -56,6 +56,9 @@ class AcquiredMedia:
     source: Reference | None
     info_json: Reference | None
     format_id: str | None
+    observation: EvidenceRecord
+    source_metadata: dict
+    probe: dict
 
 
 def _positive_seconds(value: Any) -> float | None:
@@ -85,7 +88,7 @@ def _packet_duration(runner: Runner, path: Path, audio: dict[str, Any]) -> tuple
                                                "first_pts": first, "end_pts": end}
 
 
-def probe_media(path: Path, writer: EvidenceWriter, *, runner: Runner = subprocess_runner) -> MediaFacts:
+def probe_media_stage(path: Path, *, runner: Runner = subprocess_runner):
     """Observe container, streams and duration without decoding.
 
     Duration comes from the container, else the audio stream, else the audio
@@ -119,8 +122,8 @@ def probe_media(path: Path, writer: EvidenceWriter, *, runner: Runner = subproce
         raise invalid("ffprobe", "Media requires an audio stream, container and positive finite duration") from exc
     if observe(path) != content:
         raise invalid("source", "Media changed during probing")
-    reference = published(writer.add_bytes(output, extension="json", role="ffprobe-observation"), "ffprobe")
-    return MediaFacts(content, duration, container, audio, streams, producer, tuple(argv), reference, source, packets)
+    reference = (yield from publish_bytes(output, extension="json", role="ffprobe-observation", field="ffprobe"))
+    return MediaFacts(content, duration, container, audio, streams, producer, tuple(argv), reference, source, packets), value
 
 
 def _extension(path: Path) -> str:
@@ -128,28 +131,31 @@ def _extension(path: Path) -> str:
     return extension if re.fullmatch(r"[a-z0-9]{1,12}", extension) else "bin"
 
 
-def acquire_local(path: Path, writer: EvidenceWriter, *, provenance: SuppliedProvenance | None = None,
+def acquire_local_stage(path: Path, *, provenance: SuppliedProvenance | None = None,
                   retain_source: bool = False, runner: Runner = subprocess_runner) -> AcquiredMedia:
     path = Path(path).absolute()
-    facts = probe_media(path, writer, runner=runner)
+    facts, probe = yield from probe_media_stage(path, runner=runner)
     source = None
     if retain_source:
-        source = import_file(writer, path, facts.content, extension=_extension(path), role="acquired-media")
+        saved = yield from publish_file(path, extension=_extension(path), role="acquired-media", expected=facts.content)
+        source = saved.reference
     info = None
     supplied = None
+    metadata = {}
     if provenance is not None:
-        json_object(provenance.info_json, "info_json")
-        info = published(writer.add_bytes(provenance.info_json, extension="json", role="supplier-info-json"), "info_json")
+        metadata = json_object(provenance.info_json, "info_json")
+        info = (yield from publish_bytes(provenance.info_json, extension="json", role="supplier-info-json", field="info_json"))
         supplied = {"assertion": "supplier-asserted", "info_json": info.to_dict(),
                     "yt_dlp_version": provenance.yt_dlp_version, "format_id": provenance.format_id}
     identifier = OpaqueId.mint(IdKind.ACQUISITION)
-    reference = record(writer, EvidenceRecord(identifier, "acquisition", PRODUCER,
+    observation = EvidenceRecord(identifier, "acquisition", PRODUCER,
         {"source_type": "local", "local_path": str(path), "retain_source": retain_source}, Status(Processing.SUCCEEDED),
         tuple(item for item in (facts.probe_output, source, info) if item is not None),
         {"observation": facts.to_dict(), "captured_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-         "custody_subject": subject(facts.content), "provenance": supplied}))
-    return AcquiredMedia(identifier, writer.directory.absolute() / source.path if source else path,
-                         facts, reference, source, info, provenance.format_id if provenance else None)
+         "custody_subject": subject(facts.content), "provenance": supplied})
+    reference = yield from record_to(observation)
+    return AcquiredMedia(identifier, saved.path if source else path, facts, reference, source, info,
+                         provenance.format_id if provenance else None, observation, metadata, probe)
 
 
 def _original(fmt: dict) -> bool:
@@ -187,7 +193,7 @@ def select_audio(metadata: dict) -> dict:
     return selected
 
 
-def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
+def acquire_url_stage(url: str, *, work_directory: Path,
                 runner: Runner = subprocess_runner, cookies_from_browser: str | None = None, retain_source: bool = False,
                 preserve_on_failure: bool = False) -> AcquiredMedia:
     parsed = urlparse(url)
@@ -221,14 +227,15 @@ def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
                 or actual.get("acodec") != selected["acodec"] or _dub(actual)
                 or (selected.get("language") and actual.get("language") != selected["language"])):
             raise invalid("download", "Actual download does not match the selected audio format")
-        facts = probe_media(path, writer, runner=runner)
+        facts, probe = yield from probe_media_stage(path, runner=runner)
         if any(stream.get("codec_type") == "video" for stream in facts.streams):
             raise invalid("download", "Downloaded media must be audio-only")
-        source = import_file(writer, path, facts.content, extension=_extension(path), role="acquired-media") if retain_source else None
-        info = published(writer.add_bytes(info_bytes, extension="json", role="download-info-json"), "info_json")
-        selection = published(writer.add_bytes(metadata_bytes, extension="json", role="format-selection-info"), "metadata")
+        saved = (yield from publish_file(path, extension=_extension(path), role="acquired-media", expected=facts.content)) if retain_source else None
+        source = saved.reference if saved else None
+        info = (yield from publish_bytes(info_bytes, extension="json", role="download-info-json", field="info_json"))
+        selection = (yield from publish_bytes(metadata_bytes, extension="json", role="format-selection-info", field="metadata"))
         identifier = OpaqueId.mint(IdKind.ACQUISITION)
-        reference = record(writer, EvidenceRecord(identifier, "acquisition", PRODUCER,
+        observation = EvidenceRecord(identifier, "acquisition", PRODUCER,
             {"source_type": "url", "url": url, "metadata_argv": metadata_argv, "download_argv": argv,
              "format_policy": "original-audio-native-opus-else-best", "retain_source": retain_source},
             Status(Processing.SUCCEEDED), tuple(ref for ref in (facts.probe_output, source, info, selection) if ref),
@@ -236,12 +243,23 @@ def acquire_url(url: str, writer: EvidenceWriter, *, work_directory: Path,
              "custody_subject": subject(facts.content), "selected_format": selected,
              "format_id": format_id, "canonical_url": actual.get("webpage_url") or url,
              "yt_dlp": downloader.to_dict(), "ffmpeg": ffmpeg.to_dict(),
-             "info_json": info.to_dict(), "selection_info": selection.to_dict()}))
-        keep_download = source is None
-        return AcquiredMedia(identifier, writer.directory.absolute() / source.path if source else path,
-                             facts, reference, source, info, format_id)
+             "info_json": info.to_dict(), "selection_info": selection.to_dict()})
+        reference = yield from record_to(observation)
+        keep_download = saved is None or saved.path == path
+        return AcquiredMedia(identifier, saved.path if saved else path, facts, reference, source, info,
+                             format_id, observation, actual, probe)
     except (OSError, UnicodeError) as exc:
         raise invalid("download", "Downloader did not produce readable audio and info JSON") from exc
     finally:
         if not keep_download and not preserve_on_failure:
             shutil.rmtree(directory)
+
+
+def acquire_local(path, writer, **options):
+    from .pipeline.retention import retain
+    return retain(writer, acquire_local_stage(path, **options))
+
+
+def acquire_url(url, writer, **options):
+    from .pipeline.retention import retain
+    return retain(writer, acquire_url_stage(url, **options))

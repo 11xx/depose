@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
-from ._archive import read_bytes
+from .pipeline.effects import Record
 from .domain import (EvidenceRecord, IdKind, OpaqueId, Producer, Reference, Sha256, Status, TimingOrigin,
                      Utterance, json_bytes)
 
@@ -31,7 +31,7 @@ def native_confidence(word, origin):
     return field, value
 
 
-def _producers(writer, projection, inference, local_route):
+def _producers(projection, requests, local_route):
     """Each window's producing route, model and whether the route applies word confidence."""
     from . import catalog
     from .feature_requests import supports
@@ -44,7 +44,6 @@ def _producers(writer, projection, inference, local_route):
         producer = (local_route.id, local_route.model_digest or local_route.model,
                     supports(candidate, "word_confidence", {}))
         return {window: producer for window in windows}
-    requests = EvidenceRecord.from_bytes(read_bytes(writer.directory / inference.path)).data.get("requests", ())
     final = {r["interval"]["id"]: r for r in requests if r.get("status") == "succeeded"}
     routes = {f"{row.backend}:{row.model}": row for row in catalog.cloud_candidates()}
     return {window: (final[window]["route"], (final[window].get("timing") or {}).get("reported_model"),
@@ -52,7 +51,7 @@ def _producers(writer, projection, inference, local_route):
             for window in windows if window in final}
 
 
-def publish(writer, projection, *, inference, local_route=None):
+def observe_words(projection, *, inference, requests=(), local_route=None):
     """Bind the projection's native word confidence and classify each window's supply.
 
     Returns the projection, whose header binds the sidecar when any word was observed,
@@ -60,7 +59,7 @@ def publish(writer, projection, *, inference, local_route=None):
     without a native value), `untimed` (text without producer-timed words) and
     `unsupported` (the producing route does not apply word confidence).
     """
-    producers = _producers(writer, projection, inference, local_route)
+    producers = _producers(projection, requests, local_route)
     observed = {}
     for utterance_id, index, window, field, value in projection.word_confidence:
         route, model, supported = producers.get(window, (None, None, False))
@@ -90,11 +89,11 @@ def publish(writer, projection, *, inference, local_route=None):
                 "calibration": "uncalibrated", "comparable_within": comparable}})
     header = projection.header
     data = {"schema": SCHEMA, "projection_id": str(header.id), "producers": sources, "words": words}
-    ref = writer.add_record(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "word-observations", PRODUCER, {},
-                                           Status(), (inference,), data))
-    if ref is None:
-        raise ValueError("Word observations could not be published")
-    artifact = next(a for a in writer.manifest.records if a.path == ref.path)
+    publication = Record(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "word-observations", PRODUCER, {},
+                                        Status(), (inference,), data),
+                         failure="Word observations could not be published")
+    artifact = yield publication
+    ref = publication.reference
     binding = {**artifact.to_dict(), "data_sha256": str(Sha256.of(json_bytes(data)))}
     return replace(projection, header=replace(header, references=tuple(dict.fromkeys((*header.references, ref))),
                                               options={**header.options, "word_observations": binding})), chunks

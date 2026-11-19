@@ -15,7 +15,9 @@ import httpx
 from ai_transcribe import catalog
 from ai_transcribe.cloud import _response_headers, HTTPTransport, OpenAIEngine, OpenRouterEngine, TransportUnavailable, _reported_cost, inference_transport
 from ai_transcribe.cloud_timing import normalize, observation
-from ai_transcribe.cloud_generation import enrich_result, reconcile
+from ai_transcribe.cloud_generation import enrich_result, reconcile_stage
+from ai_transcribe.pipeline.retention import EvidenceSink
+from ai_transcribe.pipeline.runner import Runner
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import (EngineLimits, ErrorCode, EvidenceRecord, IdKind, OpaqueId, PlanInterval,
                                  Problem, Processing, Producer, ProviderFailure, ResultKind, Selection, Status)
@@ -340,12 +342,13 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
             budget = CloudBudget()
             transport, requests, finish = spend.arm_transport(clip, variant, plan, store, parent,
                 job_started_monotonic=budget.started_monotonic)
-            context = EngineContext(policy, store, parent, None, writer, directory, plan, reference,
+            context = EngineContext(policy, directory, plan, reference,
                 route_ref, route_ref, runner, budget=budget, languages=(LANGUAGES[clip["language"]],))
+            pipeline = Runner(EvidenceSink(writer, store=store, attempt=parent))
             try:
                 engine = (OpenAIEngine if route.backend == "openai" else OpenRouterEngine)(transport)
                 try:
-                    result = engine.infer(route, context, None)
+                    result = pipeline.run(engine.infer(route, context, None))
                 except ProviderFailure as exc:
                     evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference",
                         Producer("ai-transcribe.cloud-benchmark", "1"), {}, Status(Processing.FAILED),
@@ -353,10 +356,9 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
                                                  "problem": exc.problem.to_dict()}))
                     result = EngineResult(plan, evidence, (), Processing.FAILED, exc.problem, (exc.problem,))
                 if route.backend == "openrouter":
-                    reconcile(writer, budget, transport,
-                              max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
+                    pipeline.run(reconcile_stage(budget, transport, max_seconds=policy.cloud_retry["generation_lookup_max_seconds"]))
                     reused = spend.confirm(requests, budget.reconciled)
-                    result = enrich_result(result, context)
+                    result = pipeline.run(enrich_result(result, context))
                     finalized = EvidenceRecord.from_bytes(read_bytes(writer.directory / result.evidence.path)).data
                     by_attempt = {r["attempt_id"]: r for r in finalized.get("requests", ())}
                     for request in requests:

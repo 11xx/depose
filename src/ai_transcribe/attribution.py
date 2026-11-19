@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from .pipeline.effects import Record
 from ._archive import read_bytes
 from .compact import unpack
 from .domain import EvidenceRecord, IdKind, OpaqueId, Producer, Reference, RegionLabel, Sha256, SpeechMap, Status, Utterance, json_bytes
@@ -89,7 +90,7 @@ def _labels_wire(labels):
     return [{**label.to_dict(), "score": float(label.score)} for label in labels]
 
 
-def publish(writer, header, rows, *, catalogue=None):
+def publish_attribution(header, rows, *, catalogue):
     if header.schema != "ai-transcribe-transcript/2":
         return header, rows
     sets = {}
@@ -101,23 +102,34 @@ def publish(writer, header, rows, *, catalogue=None):
             and prior.get("segmentation_id") == str(header.segmentation_id)):
         return header, rows
     source = f"records/{header.segmentation_id}.json"
-    if catalogue is None:
-        read = lambda path: read_bytes(writer.directory / path)
-        catalogue = _stored_catalogue(source, read) if sets else ()
     indices = {label: index for index, label in enumerate(catalogue)}
     data = {"schema": SCHEMA, "segmentation_id": str(header.segmentation_id), "source": {"path": source},
             "sets": {key: {"indices": [indices[label] for label in labels]} for key, labels in sets.items()}}
     digest = str(Sha256.of(json_bytes(data)))
     record = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "region-attribution", Producer("ai-transcribe.attribution", "1"),
                             {}, Status(), (Reference(source),), data)
-    ref = writer.add_record(record)
-    if ref is None:
-        raise ValueError("Region attribution could not be published")
-    artifact = next(a for a in writer.manifest.records if a.path == ref.path)
+    publication = Record(record, failure="Region attribution could not be published")
+    artifact = yield publication
+    ref = publication.reference
     binding = {**artifact.to_dict(), "data_sha256": digest, "label_set_ids": sorted(sets),
                "segmentation_id": str(header.segmentation_id)}
     return replace(header, references=tuple(dict.fromkeys((*header.references, ref))),
                    options={**header.options, "region_attribution": binding}), rows
+
+
+
+def publish(writer, header, rows, *, catalogue=None):
+    from .pipeline.retention import retain
+
+    if catalogue is None:
+        source = f"records/{header.segmentation_id}.json"
+        prior = header.options.get("region_attribution")
+        sets = {row.label_set for row in rows if isinstance(row, Utterance) and row.label_set is not None}
+        needs_catalogue = header.schema == "ai-transcribe-transcript/2" and sets and not (
+            prior and prior.get("label_set_ids") == sorted(sets)
+            and prior.get("segmentation_id") == str(header.segmentation_id))
+        catalogue = _stored_catalogue(source, lambda path: read_bytes(writer.directory / path)) if needs_catalogue else ()
+    return retain(writer, publish_attribution(header, rows, catalogue=catalogue))
 
 
 def hydrate(header, rows, read):

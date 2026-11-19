@@ -496,10 +496,10 @@ def test_stage_sampling_has_separate_baselines_and_peaks(monkeypatch):
             gpu_reader=lambda: {"0": {"used_bytes": next(observations), "total_bytes": 1000}})
         samplers.append(sampler)
         return sampler
-    monkeypatch.setattr(local_route, "_infer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(local_route, "_infer", lambda *args, **kwargs: iter(()))
     measured = local_route.MeasuredInference(factory, 100)
-    measured(SimpleNamespace(engine="cohere-transcribe"))
-    measured(SimpleNamespace(engine="qwen3-align"))
+    list(measured(SimpleNamespace(engine="cohere-transcribe")))
+    list(measured(SimpleNamespace(engine="qwen3-align")))
     cohere = measured.resources["cohere-transcribe"]["vram"]["devices"]["0"]
     aligner = measured.resources["qwen3-align"]["vram"]["devices"]["0"]
     assert (cohere["baseline_bytes"], cohere["peak_bytes"]) == (100, 300)

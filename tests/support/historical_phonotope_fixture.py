@@ -31,7 +31,7 @@ def historical_bundle(directory, descriptor, mode="music"):
 
 
 class HistoricalAdapter:
-    def classify(self, reference, executable, *, work_directory, options, writer):
+    def observe(self, reference, executable, *, work_directory, options):
         from ai_transcribe.phonotope import EVIDENCE, _map, retained_document
 
         directory = Path(work_directory) / "historical"
@@ -40,13 +40,22 @@ class HistoricalAdapter:
         evidence, state = retained_document((directory / "evidence.json").read_bytes(), EVIDENCE)
         assert state == "historical"
         manifest = json.loads((directory / "manifest.json").read_bytes())
-        retained = {m["path"]: writer.add_file(directory / m["path"],
-            extension="track" if m["role"] == "track" else "json", role="phonotope-" + m["role"]).to_dict()
-            for m in manifest["files"]}
-        manifest_ref = writer.add_file(directory / "manifest.json", extension="json", role="phonotope-manifest")
+        from ai_transcribe.pipeline.effects import publish_file
+        retained = {}
+        for member in manifest["files"]:
+            ref = yield from publish_file(directory / member["path"],
+                extension="track" if member["role"] == "track" else "json", role="phonotope-" + member["role"])
+            retained[member["path"]] = ref.to_dict()
+        manifest_ref = yield from publish_file(directory / "manifest.json", extension="json", role="phonotope-manifest")
         from ai_transcribe.domain import Reference
         refs = tuple(Reference.from_dict(r) for r in retained.values())
-        result = _map({name: writer.directory / r["path"] for name, r in retained.items()}, evidence,
+        result = _map({name: directory / name for name in retained}, evidence,
                       reference, (*refs, manifest_ref), track_references=retained)
+        vocal = result.options.get("vocal_evidence")
         return replace(result, options={**result.options, "bundle": {
-            "manifest": manifest_ref.to_dict(), "files": retained, **summary(directory)}})
+            "manifest": manifest_ref.to_dict(), "files": retained, **summary(directory)}}), directory / vocal["track"]["path"] if vocal else None
+
+    def classify(self, reference, executable, *, work_directory, options, writer):
+        from ai_transcribe.pipeline.retention import retain
+        result, _ = retain(writer, self.observe(reference, executable, work_directory=work_directory, options=options))
+        return result

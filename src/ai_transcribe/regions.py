@@ -16,18 +16,21 @@ PRODUCER = Producer("ai-transcribe.region-policy", "1")
 
 def _vocal_rows(detected):
     evidence = detected.speech_map.options["vocal_evidence"]
-    if detected.directory is None:
-        raise ValueError("native vocal evidence requires its bundle directory")
-    relative = Path(evidence["reference"]["path"])
-    root = Path(detected.directory).resolve()
-    if relative.is_absolute() or ".." in relative.parts or not (root / relative).parent.resolve().is_relative_to(root):
-        raise ValueError("native vocal reference must stay inside its bundle")
+    path = getattr(detected, "vocal_path", None)
+    if path is None:
+        if detected.directory is None:
+            raise ValueError("native vocal evidence requires an observed track")
+        relative = Path(evidence["reference"]["path"])
+        root = Path(detected.directory).resolve()
+        if relative.is_absolute() or ".." in relative.parts or not (root / relative).parent.resolve().is_relative_to(root):
+            raise ValueError("native vocal reference must stay inside its bundle")
+        path = root / relative
     columns = [c["label"] for c in evidence["track"]["columns"]]
     speech, singing = columns.index("speech"), columns.index("singing")
     origin, hop = (evidence["frame_grid"][key] for key in ("origin_samples", "hop_samples"))
     spans = evidence["trusted_spans"]
     starts = [s["start"] for s in spans]
-    for frame, scores in _native_rows(root / relative, evidence["track"]):
+    for frame, scores in _native_rows(path, evidence["track"]):
         left, right = origin + frame * hop, min(evidence["samples"], origin + (frame + 1) * hop)
         index = bisect_right(starts, left) - 1
         trusted = index >= 0 and right <= spans[index]["end"]

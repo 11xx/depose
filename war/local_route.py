@@ -18,7 +18,8 @@ from ai_transcribe.passes import align, partial_windows, pass_record
 from ai_transcribe.project import project, read_worker_output
 from ai_transcribe.provider import ProviderPolicy, RouteObservation
 from ai_transcribe.segment import PlannedAudio, SegmentedAudio
-from ai_transcribe.surface import _infer
+from ai_transcribe.surface import _infer_stage as _infer
+from ai_transcribe.pipeline.retention import retain
 
 from local_corpus import LANGUAGES
 from local_scores import score
@@ -52,7 +53,7 @@ class MeasuredInference:
         sampler = self.factory(self.interval)
         try:
             with sampler:
-                return _infer(route, *args, **kwargs)
+                return (yield from _infer(route, *args, **kwargs))
         finally:
             self.resources[engine] = sampler.report()
 
@@ -151,12 +152,12 @@ def run_passes(clip, variant, assets, reference, plan, directory, settings, prep
         return run_retained(clip, variant, source, stages, reference, plan, directory, preparation, settings,
                             policy, measured, launcher, sampler_factory, runner)
     route = local_route(variant, stages, reference.duration)
-    context = EngineContext(policy, None, None, None, writer, directory, plan, reference,
+    context = EngineContext(policy, directory, plan, reference,
                             plan.record, plan.record, None, local_compute_type=variant["compute_type"],
                             languages=(LANGUAGES[clip["language"]],), timing="word" if variant["passes"] else "any")
     with sampler_factory(settings.get("sample_interval_seconds", .5)) as sampler:
         started = time.perf_counter()
-        result = TransformerEngine(measured, launcher).infer(route, context, None)
+        result = retain(writer, TransformerEngine(measured, launcher).infer(route, context, None))
         partial = partial_windows(result.rows) or result.status is not Processing.SUCCEEDED
         nonempty = any(r["record"] == "segment" and r["native"]["text"].strip() for r in result.rows)
         kind = ResultKind.PARTIAL if partial else ResultKind.NONEMPTY if nonempty else ResultKind.SUCCESSFUL_EMPTY

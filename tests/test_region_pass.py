@@ -4,7 +4,7 @@ from ai_transcribe.domain import (ErrorCode, Processing)
 from ai_transcribe.surface import provide
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
-from support.regions import low, region_map
+from support.regions import low, region_map_stage
 from support.region_pass import FakeAdapter, register
 
 
@@ -16,9 +16,9 @@ def test_invalid_partition_or_changed_pcm_refuses_inference(context, tmp_path, m
     adapter = FakeAdapter([low(30)], mutate=mutate)
     if not mutate:
         def invalid_map(reference, executable, **options):
-            speech_map = region_map(reference, [low(30)])
-            return replace(speech_map, references=())
-        adapter.classify = invalid_map
+            speech_map = yield from region_map_stage(reference, [low(30)])
+            return replace(speech_map, references=()), None
+        adapter.observe = invalid_map
 
     def forbidden(*args, **kwargs):
         pytest.fail("ASR dispatch after region integrity failure")

@@ -8,14 +8,14 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Protocol
 
+from .pipeline.effects import record_to
 from .domain import (ChunkPlan, Classification, EngineLimits, EvidenceRecord, IdKind,
                      OpaqueId, PlanInterval, Processing, Producer, Reference,
                      Selection, Sha256, SpeechMap, SpeechRegion, Status)
-from .evidence import EvidenceWriter
 from ._archive import open_reader
 from .local.worker import DECODING, WorkerRequest
 from .prepare import PreparedAudio
-from .stage_tools import invalid, observe, record
+from .stage_tools import invalid, observe
 
 MIN_REGION_SECONDS = 2.0
 
@@ -59,12 +59,14 @@ class SegmentedAudio:
     record: Reference
     reference_sha256: Sha256
     directory: Path | None = None
+    vocal_path: Path | None = None
 
 
 @dataclass(frozen=True)
 class PlannedAudio:
     plan: ChunkPlan
     record: Reference
+    vocal_track: dict | None = None
 
     def worker_request(self, reference: PreparedAudio, *, language: str | None = "auto") -> WorkerRequest:
         _same_reference(reference, self.plan.reference_sha256, self.plan.samples, self.plan.sample_rate)
@@ -76,8 +78,7 @@ class PlannedAudio:
             raise invalid("worker_request", "Plan requires valid worker request options") from exc
 
 
-def segment_audio(reference: PreparedAudio, writer: EvidenceWriter, *,
-                  segmenter: Segmenter | None = None) -> SegmentedAudio:
+def segment_audio_stage(reference: PreparedAudio, *, segmenter: Segmenter | None = None, vocal_path=None):
     _same_reference(reference, reference.content.sha256, reference.samples, reference.sample_rate)
     try:
         speech_map = (segmenter if segmenter is not None else FixedSegmenter()).segment(reference)
@@ -92,13 +93,13 @@ def segment_audio(reference: PreparedAudio, writer: EvidenceWriter, *,
     except (ValueError, TypeError, AttributeError) as exc:
         raise invalid("segmentation", "Segmenter must return a full-duration map of the prepared audio") from exc
     _same_reference(reference, reference.content.sha256, reference.samples, reference.sample_rate)
-    evidence = record(writer, EvidenceRecord(speech_map.id, "segmentation", speech_map.producer,
+    evidence = yield from record_to(EvidenceRecord(speech_map.id, "segmentation", speech_map.producer,
         {**{key: value for key, value in speech_map.options.items() if key not in {
             "label_regions", "active_labels", "region_observations", "disagreements", "passes", "vocal_track"}},
          "options_from": "data.speech_map"}, Status(Processing.SUCCEEDED), speech_map.references,
         {"speech_map": speech_map.to_dict(), "reference_pcm": reference.content.to_dict(),
          "samples": reference.samples, "sample_rate": reference.sample_rate}))
-    return SegmentedAudio(speech_map, evidence, reference.content.sha256, writer.directory)
+    return SegmentedAudio(speech_map, evidence, reference.content.sha256, vocal_path=vocal_path)
 
 
 def _same_reference(reference, digest, samples, sample_rate):
@@ -144,8 +145,8 @@ def _bound(seconds: float, reference: PreparedAudio) -> int:
     return sample
 
 
-def plan_chunks(reference: PreparedAudio, segmentation: SegmentedAudio, writer: EvidenceWriter, *,
-                limits: EngineLimits, padding_seconds: float = 1.0) -> PlannedAudio:
+def plan_chunks_stage(reference: PreparedAudio, segmentation: SegmentedAudio, *,
+                      limits: EngineLimits, padding_seconds: float = 1.0):
     _same_reference(reference, segmentation.reference_sha256, reference.samples, reference.sample_rate)
     speech_map = segmentation.speech_map
     if speech_map.duration != reference.duration:
@@ -201,9 +202,9 @@ def plan_chunks(reference: PreparedAudio, segmentation: SegmentedAudio, writer: 
                       "sample_bounds": "round(seconds*sample_rate)", **region_options},
                      limits, reference.content.sha256, reference.sample_rate, reference.samples,
                      reference.clock, tuple(chunks), tuple(parents))
-    evidence = record(writer, EvidenceRecord(plan.id, "chunk-plan", plan.producer, plan.options,
+    evidence = yield from record_to(EvidenceRecord(plan.id, "chunk-plan", plan.producer, plan.options,
         Status(Processing.SUCCEEDED), plan.references, {"plan": plan.to_dict()}))
-    return PlannedAudio(plan, evidence)
+    return PlannedAudio(plan, evidence, track)
 
 
 def _plan_vocal_track(plan, writer):
@@ -227,15 +228,14 @@ def _plan_vocal_track(plan, writer):
     return speech_map.options.get("vocal_track")
 
 
-def bound_plan(reference: PreparedAudio, base: PlannedAudio, writer: EvidenceWriter, *,
-               max_input_seconds: float) -> PlannedAudio:
+def bound_plan_stage(reference: PreparedAudio, base: PlannedAudio, *, max_input_seconds: float):
     source = base.plan
     _same_reference(reference, source.reference_sha256, source.samples, source.sample_rate)
     cap = _sample_option(max_input_seconds, source.sample_rate, "max_input_seconds")
     padding = source.options.get("padding_samples", 0)
     minimum = source.options.get("min_region_samples", minimum_samples(MIN_REGION_SECONDS, source.sample_rate))
     chunks, parents = [], list(source.parents)
-    track = _plan_vocal_track(source, writer)
+    track = base.vocal_track
     for chunk in source.chunks:
         if round((chunk.input_end - chunk.input_start) * source.sample_rate) <= cap:
             chunks.append(chunk)
@@ -256,6 +256,22 @@ def bound_plan(reference: PreparedAudio, base: PlannedAudio, writer: EvidenceWri
                    engine_limits=EngineLimits(PLANNER, max_input_seconds=max_input_seconds),
                    chunks=tuple(chunks), parents=tuple(parents),
                    options={**options, "source_plan_id": str(source.id), "max_input_seconds": max_input_seconds})
-    evidence = record(writer, EvidenceRecord(plan.id, "chunk-plan", PLANNER, plan.options, Status(Processing.SUCCEEDED),
+    evidence = yield from record_to(EvidenceRecord(plan.id, "chunk-plan", PLANNER, plan.options, Status(Processing.SUCCEEDED),
                                            plan.references, {"plan": plan.to_dict()}))
-    return PlannedAudio(plan, evidence)
+    return PlannedAudio(plan, evidence, track)
+
+
+def segment_audio(reference, writer, **options):
+    from .pipeline.retention import retain
+    return replace(retain(writer, segment_audio_stage(reference, **options)), directory=writer.directory)
+
+
+def plan_chunks(reference, segmentation, writer, **options):
+    from .pipeline.retention import retain
+    return retain(writer, plan_chunks_stage(reference, segmentation, **options))
+
+
+def bound_plan(reference, base, writer, **options):
+    from .pipeline.retention import retain
+    return retain(writer, bound_plan_stage(reference, replace(base, vocal_track=_plan_vocal_track(base.plan, writer)),
+                                           **options))

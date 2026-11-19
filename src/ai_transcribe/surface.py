@@ -1,25 +1,26 @@
 """Durable provider operations over the transcription evidence pipeline."""
 from __future__ import annotations
 
-import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .pipeline.retention import dispatch_pipeline, open_pipeline, submit_job
+from .pipeline.effects import Fallbacks, Finish, Integrity, Projection, publish_bytes, publish_file, record_to
 from ._archive import read_bytes
 from .adapters.local import (DEFAULT_ENGINE, WorkerOptions, composed_selector, local_adapter,
                              local_engines_with_segment_timing)
 from . import catalog
 from .catalog.openrouter import exact_id
-from .acquire import SuppliedProvenance, acquire_local, acquire_url
+from .acquire import SuppliedProvenance, acquire_local_stage, acquire_url_stage
 from .domain import (ContextCurrency, ErrorCode, EvidenceRecord, Fallback,
     IdKind, OpaqueId, Problem, Processing, ProviderEnvelope, ProviderFailure, Reference,
     ReferenceIntegrity, ResultKind, Selection, Sha256, Status, json_bytes)
-from .evidence import EvidenceWriter, _verified_bundle
+from .evidence import _verified_bundle
 from . import keys
 from .cloud import HTTPTransport, cloud_engine, continue_rate_limited, inference_transport
-from .cloud_generation import reconcile, enrich_result, cost_report
+from .cloud_generation import reconcile_stage, enrich_result, cost_report
 from .engines import CloudBudget, EngineContext, reporting
 from .jobs import AttemptOutcome, JobStore
 from .local.admission import admit_gpu
@@ -30,21 +31,21 @@ from .local.families import compute_types
 from .local.licensing import apache_text
 from .local.models import resolve_model
 from .local.preflight import preflight
-from .prepare import prepare_audio
+from .prepare import prepare_audio_stage as prepare_audio
 from .project import project
 from .provider import ProviderPolicy, _observe, native_timing, unverifiable_price
 from .feature_requests import required as required_features, supports as feature_supported
 from .request import SCHEMA, TABLE, Request, refusal
 from .resolution import RoutePlan, cloud_fallback_allowed, resolve_pass, first_refusal, with_routing_recovery
-from .segment import FixedSegmenter, plan_chunks, segment_audio
-from .stage_tools import invalid, json_object, published, record, subprocess_runner
+from .segment import FixedSegmenter, bound_plan_stage, plan_chunks_stage, segment_audio_stage
+from .stage_tools import invalid, json_object, subprocess_runner
 from .region_policy import policy_values
 from .regions import RegionSegmenter
-from .region_pass import classify_regions
-from .summary import PRODUCER, write_summary
-from .passes import (align, identify_language, pass_record, select_layers, layer_outcomes, partial_windows,
+from .region_pass import classify_regions_stage
+from .summary import PRODUCER, summarize
+from .passes import (align_stage, identify_language_stage, record_pass, select_layers_stage, layer_outcomes_stage, partial_windows,
                      controlled_partial, job_outcome, speaker_layer, word_confidence_layer, layer_incomplete)
-from .word_observations import publish as publish_word_observations
+from .word_observations import observe_words
 
 
 def route_selector(spec):
@@ -155,11 +156,6 @@ def _validate_hints(policy, engine, model):
         raise ValueError(f"{engine}:{model} cannot honor {', '.join(TABLE[key].flag for key in unsupported)}")
 
 
-def job_entry(request: Request, bundle_dir) -> dict:
-    """What the job store keeps of a job: the whole request, and where its bundle is written."""
-    return {**request.stored(), "bundle_dir": str(bundle_dir)}
-
-
 def submit(request: Request, *, bundle_dir=None, operation_key=None, store: JobStore | None = None):
     """Record a job for the request. Its bundle goes to `bundle_dir`, or to the request's `output.bundle_dir`."""
     if not isinstance(request, Request):
@@ -171,8 +167,7 @@ def submit(request: Request, *, bundle_dir=None, operation_key=None, store: JobS
     if store is None:
         with JobStore() as owned:
             return submit(request, bundle_dir=bundle_dir, operation_key=operation_key, store=owned)
-    receipt = store.submit(job_entry(request, Path(bundle_dir).expanduser().absolute()),
-                           operation_key=operation_key or request["output.operation_key"])
+    receipt = submit_job(store, request, bundle_dir, operation_key)
     return ProviderEnvelope("submit", receipt.job_id, receipt, store.job_status(receipt.job_id).status,
                             data={"request_sha256": str(receipt.request_sha256)})
 
@@ -302,11 +297,10 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"])
     try:
-        store.dispatch(identifier, route="provider-pipeline", request=snapshot.submission.request, authority=authority,
-                       require_unattempted=True,
-                       executor=lambda attempt: _execute(request, bundle_dir, policy, store, attempt, runner, worker,
-                                                         authority, http_transport, region_adapter, custodian_runner,
-                                                         reporting(progress)))
+        dispatch_pipeline(store, snapshot.submission, authority,
+                          lambda attempt: _execute(request, bundle_dir, policy, store, attempt, runner, worker,
+                                                   authority, http_transport, region_adapter, custodian_runner,
+                                                   reporting(progress)))
     except ProviderFailure as exc:
         if exc.problem.code not in (ErrorCode.INVALID_REQUEST, ErrorCode.DISPATCH_INDETERMINATE) or not store.job_status(identifier).attempts:
             raise
@@ -397,15 +391,15 @@ def _recovery_directory(bundle_dir, attempt):
 def _execute(request, bundle_dir, policy, store, attempt, runner, worker, authority, http_transport, region_adapter,
              custodian_runner, progress):
     try:
-        with EvidenceWriter(Path(bundle_dir), job_id=attempt.job_id, producer=PRODUCER) as writer:
-            with (tempfile.TemporaryDirectory(prefix=".provider-", dir=writer.directory.parent) as work,
-                  inference_transport(http_transport, HTTPTransport) as transport):
-                outcome = _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, writer, Path(work), authority,
-                                    transport, region_adapter, custodian_runner, progress)
-                if outcome.status.processing is Processing.SUCCEEDED:
-                    import shutil
-                    shutil.rmtree(_recovery_directory(bundle_dir, attempt), ignore_errors=True)
-                return outcome
+        recovery = _recovery_directory(bundle_dir, attempt)
+        with (open_pipeline(Path(bundle_dir), PRODUCER, store, attempt, authority) as (pipeline_runner, work),
+              inference_transport(http_transport, HTTPTransport) as transport):
+            outcome = pipeline_runner.run(_pipeline(request, policy, attempt.job_id, recovery, runner, worker,
+                pipeline_runner.observations, work, transport, region_adapter, custodian_runner, progress))
+            if outcome.status.processing is Processing.SUCCEEDED:
+                import shutil
+                shutil.rmtree(recovery, ignore_errors=True)
+            return outcome
     except ProviderFailure as exc:
         return AttemptOutcome(Status(Processing.FAILED), problems=(exc.problem,))
     except OSError:
@@ -413,7 +407,7 @@ def _execute(request, bundle_dir, policy, store, attempt, runner, worker, author
             "Pipeline requires writable bundle storage", arguments={"operation": "store open"}),))
 
 
-def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, writer, work, authority, http_transport,
+def _pipeline(request, policy, job_id, recovery, runner, worker, observations, work, http_transport,
               region_adapter, custodian_runner, progress):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
@@ -421,13 +415,13 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
     languages, retain_source, hold_only = request["hints.languages"], request["custody.retain_source"], request["custody.hold_only"]
     plans = []
     references = []
-    references.append(record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "request", PRODUCER,
-        {"schema": SCHEMA}, Status(Processing.SUCCEEDED), (), request.document())))
-    references.append(record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "request-retention",
+    references.append((yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "request", PRODUCER,
+        {"schema": SCHEMA}, Status(Processing.SUCCEEDED), (), request.document()))))
+    references.append((yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "request-retention",
         PRODUCER, {}, Status(Processing.SUCCEEDED), (),
         {"mode": request["evidence.requests"], "payload_storage": "bundle",
          "representation": "body" if request["evidence.requests"] == "full" else "audio-free-recipe",
-         "job_store_payload_storage": "artifact-reference"})))
+         "job_store_payload_storage": "artifact-reference"}))))
     cloud_budget = CloudBudget()
     lookup_transport = http_transport
     cloud_outputs = []
@@ -436,15 +430,15 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
     reconciliation_started = False
     pending_rows = ()
     try:
-        from .custody import keeping_client, keep_acquired
+        from .custody import keeping_client, keep_acquired_stage
         client, retention_reason = keeping_client(retain_source, hold_only, request.custody(), invoke=custodian_runner)
         retain_local = retain_source and client is None and not hold_only
         progress("acquire")
         if urlparse(request["source.location"]).scheme in ("http", "https"):
             preserve_download = retain_source or hold_only
-            download_work = _recovery_directory(bundle_dir, attempt) if preserve_download else work
+            download_work = recovery if preserve_download else work
             download_work.mkdir(parents=True, exist_ok=True)
-            acquired = acquire_url(request["source.location"], writer, work_directory=download_work, runner=runner,
+            acquired = yield from acquire_url_stage(request["source.location"], work_directory=download_work, runner=runner,
                                    cookies_from_browser=request["source.cookies_from_browser"], retain_source=retain_local,
                                    preserve_on_failure=preserve_download)
         else:
@@ -454,16 +448,16 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                 info = json_object(info_bytes, "info_json")
                 format_id = info.get("format_id")
                 provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
-            acquired = acquire_local(Path(request["source.location"]), writer, provenance=provenance, retain_source=retain_local, runner=runner)
-        acquisition_record = EvidenceRecord.from_bytes(read_bytes(writer.directory / acquired.record.path))
+            acquired = yield from acquire_local_stage(Path(request["source.location"]), provenance=provenance, retain_source=retain_local, runner=runner)
+        acquisition_record = acquired.observation
         tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()
-        acquisition_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
+        acquisition_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
             {}, Status(Processing.SUCCEEDED), (acquired.record,),
             {"acquired_at": time.time(), "tool": tool["package"], "tool_version": tool["version"],
              "format_id": acquired.format_id, "url": acquisition_record.options.get("url"),
              "supplier_asserted": bool(acquisition_record.data.get("provenance"))}))
         references.append(acquisition_ref)
-        acquired, source_custody, custody_ref = keep_acquired(acquired, writer, client=client,
+        acquired, source_custody, custody_ref = yield from keep_acquired_stage(acquired, client=client,
             keep=retain_source, only_hold=hold_only, reason=retention_reason)
         references.append(custody_ref)
         if source_custody["disposition"] == "not-kept":
@@ -472,10 +466,10 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
         derived_audio = acquired.facts.codec != "opus" or any(s.get("codec_type") != "audio" for s in acquired.facts.streams)
         retain_audio = not hold_only and retain_source and (source_custody["disposition"] != "held" or derived_audio)
         progress("prepare")
-        prepared = prepare_audio(acquired, writer, work_directory=work, runner=runner,
+        prepared = yield from prepare_audio(acquired, work_directory=work, runner=runner,
                                  retain_pcm=request["evidence.reference_pcm"], retain_audio=retain_audio)
-        segmentation = segment_audio(prepared, writer, segmenter=FixedSegmenter(request["audio.chunk_seconds"]))
-        planned = plan_chunks(prepared, segmentation, writer,
+        segmentation = yield from segment_audio_stage(prepared, segmenter=FixedSegmenter(request["audio.chunk_seconds"]))
+        planned = yield from plan_chunks_stage(prepared, segmentation,
                               limits=local_adapter(DEFAULT_ENGINE).limits())
         shared_planned = planned
         shared_segmentation = segmentation
@@ -506,15 +500,15 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
             route_plan = RoutePlan.from_dict(resolved.data)
             execution_policy = pass_policy.with_values({"routing.prefer": route_plan.policy["prefer"],
                                                         "routing.fallback": route_plan.policy["fallback"]})
-            snapshot = published(writer.add_bytes(json_bytes(pass_policy.catalog_view.snapshot), extension="json",
-                                                  role="catalog-snapshot"), "catalog")
-            route_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
+            snapshot = (yield from publish_bytes(json_bytes(pass_policy.catalog_view.snapshot), extension="json",
+                                                  role="catalog-snapshot", field="catalog"))
+            route_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
                 policy.scope(), resolved.status, (snapshot,), route_plan.to_dict()))
             references.append(route_ref)
             price_refs = {}
             for selected in route_plan.routes:
                 route = selected.route
-                price_refs[route.id] = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
+                price_refs[route.id] = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
                     policy.scope(), Status(Processing.SUCCEEDED), (snapshot, route_ref), route.price_evidence))
             failure = None
             previous = None
@@ -538,13 +532,13 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                         break
                     fallback = Fallback(previous, route.id, failure, replace(route.cost, price_evidence=price_refs[route.id]))
                     fallbacks.append(fallback)
-                    store.record_fallbacks(attempt.id, tuple(fallbacks))
+                    yield Fallbacks(tuple(fallbacks))
                 region_policy = policy_values(selected.region_policy)
                 detected = None
                 if region_policy.mode != "off":
                     if region_policy.provider not in region_results:
                         progress("regions", provider=region_policy.provider)
-                        region_result = classify_regions(writer, prepared, shared_planned, shared_segmentation,
+                        region_result = yield from classify_regions_stage(observations, prepared, shared_planned, shared_segmentation,
                             provider=region_policy.provider, paths=policy.paths, adapter=region_adapter, work_directory=work)
                         region_results[region_policy.provider] = region_result
                         passes.append(region_result.entry)
@@ -562,12 +556,12 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                     segmentation, execution_plan = shared_segmentation, shared_planned
                 elif region_result.problem is not None:
                     segmentation = detected
-                    execution_plan = plan_chunks(prepared, segmentation, writer,
+                    execution_plan = yield from plan_chunks_stage(prepared, segmentation,
                                                  limits=shared_planned.plan.engine_limits)
                 else:
                     map_key = canonical_bytes({"policy": selected.region_policy, "detected": detected.record.to_dict()})
                     if map_key not in region_maps:
-                        region_maps[map_key] = segment_audio(prepared, writer,
+                        region_maps[map_key] = yield from segment_audio_stage(prepared,
                             segmenter=RegionSegmenter(detected, region_policy, request["audio.chunk_seconds"]))
                     segmentation = region_maps[map_key]
                     skips_audio = any(r.selection is Selection.NOT_SELECTED for r in segmentation.speech_map.regions)
@@ -575,24 +569,23 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                     limits = planner_adapter.limits(skips_audio=skips_audio)
                     plan_key = (map_key, planner_adapter.engine)
                     if plan_key not in region_plans:
-                        region_plans[plan_key] = plan_chunks(prepared, segmentation, writer, limits=limits,
+                        region_plans[plan_key] = yield from plan_chunks_stage(prepared, segmentation, limits=limits,
                             padding_seconds=region_policy.padding_seconds if skips_audio else
                                             shared_planned.plan.options["padding_seconds"])
                     execution_plan = region_plans[plan_key]
                 language_pass, window_languages = None, None
                 transport = lookup_transport
-                engine = adapter.engine_runner(_infer, worker) if adapter else cloud_engine(route.backend, transport)
+                engine = adapter.engine_runner(_infer_stage, worker) if adapter else cloud_engine(route.backend, transport)
                 if execution_plan.plan.chunks and adapter and adapter.automatic_language_probe and not languages:
-                    from .segment import bound_plan
-                    execution_plan = bound_plan(prepared, execution_plan, writer, max_input_seconds=adapter.limit)
+                    execution_plan = yield from bound_plan_stage(prepared, execution_plan, max_input_seconds=adapter.limit)
                     progress("identify-language")
-                    window_languages, lid_entry, language_pass, lid_problems = identify_language(
-                        writer, execution_plan, segmentation, prepared, policy=execution_policy, work=work,
-                        worker=worker, infer_worker=_infer, profile=route.profile)
+                    window_languages, lid_entry, language_pass, lid_problems = yield from identify_language_stage(
+                        observations, execution_plan, segmentation, prepared, policy=execution_policy, work=work,
+                        worker=worker, infer_worker=_infer_stage, profile=route.profile)
                     lid_entry["source_plan_id"] = str(shared_planned.plan.id)
                     passes.append(lid_entry)
                     problems.extend(lid_problems)
-                context = EngineContext(execution_policy, store, attempt, authority, writer, work, execution_plan, prepared,
+                context = EngineContext(execution_policy, work, execution_plan, prepared,
                                         route_ref, price_refs[route.id], runner, cloud_budget,
                                         local_compute_type=request["routing.compute_type"] if primary is None else None,
                                         available_local_profiles=tuple(dict.fromkeys(r.profile for r in
@@ -606,7 +599,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                                         progress=progress)
                 if not execution_plan.plan.chunks:
                     from .engines import EngineResult
-                    abstention = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-abstention",
+                    abstention = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-abstention",
                         PRODUCER, {"route": route.id}, Status(Processing.ABSTAINED),
                         (segmentation.record, execution_plan.record), {"reason": "no selected cores"}))
                     result = EngineResult(execution_plan, abstention, (), Processing.ABSTAINED)
@@ -617,7 +610,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                                           "No identified language is available", arguments={"operation": "enrich"}))
                 else:
                     progress("transcribe", route=route.id)
-                    result = engine.infer(route, context, local_failure or failure)
+                    result = yield from engine.infer(route, context, local_failure or failure)
                     if route.backend != "local":
                         following = route_plan.routes[selected_index + 1:]
                         candidates = [(s.route, price_refs[s.route.id]) for s in following
@@ -625,8 +618,8 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                         def continued(previous_route, next_route, reason, price_ref):
                             fallbacks.append(Fallback(previous_route.id, next_route.id, reason,
                                 replace(next_route.cost, price_evidence=price_ref)))
-                            store.record_fallbacks(attempt.id, tuple(fallbacks))
-                        result = continue_rate_limited(route, result, context, candidates, transport, continued)
+                            yield Fallbacks(tuple(fallbacks))
+                        result = yield from continue_rate_limited(route, result, context, candidates, transport, continued)
                 failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status
                 planned = result.planned
                 pending_rows = rows
@@ -637,7 +630,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                     references.append(inference_ref)
                     continue
                 problems.extend(result.problems)
-                text_entry, text_pass = pass_record(writer, "transcribe", route.id, planned, segmentation,
+                text_entry, text_pass = yield from record_pass(observations, "transcribe", route.id, planned, segmentation,
                     status=Status(worker_status, ResultKind.NONE if worker_status is Processing.ABSTAINED else
                                   ResultKind.PARTIAL if partial_windows(rows) or worker_status is not Processing.SUCCEEDED
                                   else ResultKind.NONEMPTY if any(r["record"] == "segment" for r in rows) else ResultKind.SUCCESSFUL_EMPTY), inference=inference_ref,
@@ -652,26 +645,26 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                                 for r in rows)):
                     if not languages and window_languages is None:
                         progress("identify-language")
-                        window_languages, lid_entry, language_pass, lid_problems = identify_language(
-                            writer, planned, segmentation, prepared, policy=execution_policy, work=work,
-                            worker=worker, infer_worker=_infer)
+                        window_languages, lid_entry, language_pass, lid_problems = yield from identify_language_stage(
+                            observations, planned, segmentation, prepared, policy=execution_policy, work=work,
+                            worker=worker, infer_worker=_infer_stage)
                         lid_entry["source_plan_id"] = str(shared_planned.plan.id)
                         passes.append(lid_entry)
                         problems.extend(lid_problems)
                     progress("align")
-                    rows, align_entry, timing_pass, align_problems = align(writer, planned, segmentation, prepared, rows,
-                        policy=execution_policy, work=work, worker=worker, infer_worker=_infer, text_ref=text_pass,
+                    rows, align_entry, timing_pass, align_problems = yield from align_stage(observations, planned, segmentation, prepared, rows,
+                        policy=execution_policy, work=work, worker=worker, infer_worker=_infer_stage, text_ref=text_pass,
                         language=languages, profile=route.profile if route.backend == "local" else None,
                         window_languages=window_languages)
                     align_entry["source_plan_id"] = str(shared_planned.plan.id)
                     passes.append(align_entry)
                     route_passes.append(align_entry)
                     problems.extend(align_problems)
-                projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
+                projection = project(rows, planned.plan, segmentation.speech_map, job_id=job_id,
                                      references=(inference_ref, planned.record, segmentation.record),
                                      language=languages[0] if languages else None)
                 native_language = bool(adapter and adapter.native_language)
-                projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass,
+                projection = yield from select_layers_stage(projection, text_ref=text_pass, timing_ref=timing_pass,
                     language_ref=language_pass or (text_pass if languages or native_language else None),
                     language_basis="identified" if language_pass else "supplier-hint" if languages
                                    else "native" if native_language else None)
@@ -679,9 +672,10 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                     "route": route.id, "source_plan_id": str(shared_planned.plan.id),
                     **({"chunk_routes": result.chunk_routes} if result.chunk_routes else {})}))
                 if confidence_mode:
-                    projection, confidence_chunks[projection.header.id] = publish_word_observations(
-                        writer, projection, inference=inference_ref, local_route=route if route.backend == "local" else None)
-                projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
+                    projection, confidence_chunks[projection.header.id] = yield from observe_words(
+                        projection, inference=inference_ref, requests=result.observation.data.get("requests", ())
+                        if result.observation else (), local_route=route if route.backend == "local" else None)
+                projection_ref = yield from _publish_projection(projection)
                 processing, result_kind = job_outcome(route_passes, nonempty=bool(projection.utterances))
                 status = Status(processing, result_kind, context_currency=ContextCurrency.CURRENT)
                 break
@@ -704,12 +698,12 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                 if not problems:
                     problems.append(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "No executable route remains"))
             if projection is None:
-                projection = project(pending_rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
+                projection = project(pending_rows, planned.plan, segmentation.speech_map, job_id=job_id,
                                      references=tuple(dict.fromkeys((*references, planned.record, segmentation.record))),
                                      language=languages[0] if languages else None)
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
                     "source_plan_id": str(shared_planned.plan.id), "route": selection}))
-                projection_ref = published(writer.add_projection(projection.header, projection.records), "projection")
+                projection_ref = yield from _publish_projection(projection)
             if projection.header.options.get("route"):
                 completed_routes.add(projection.header.options["route"])
             pass_refs = tuple(r for r in (projection_ref, inference_ref, planned.record, segmentation.record) if r)
@@ -719,7 +713,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                 entry.update(projection_id=str(projection.header.id), projection=projection_ref.to_dict())
                 entry["references"].extend(r.to_dict() for r in pass_refs if r.to_dict() not in entry["references"])
             else:
-                entry, pass_ref = pass_record(writer, "transcribe", projection.header.options.get("route"), planned, segmentation,
+                entry, pass_ref = yield from record_pass(observations, "transcribe", projection.header.options.get("route"), planned, segmentation,
                     status=status, inference=inference_ref, consumed=(prepared.record,), outputs=(projection_ref,))
                 entry.update(projection_id=str(projection.header.id), projection=projection_ref.to_dict())
                 passes.append(entry)
@@ -733,13 +727,13 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
         reconciliation_started = True
         if cloud_budget.requests:
             progress("reconcile")
-        _reconcile_safely(writer, cloud_budget, lookup_transport,
+        yield from _reconcile_safely(cloud_budget, lookup_transport,
                           max_seconds=policy.cloud_retry["generation_lookup_max_seconds"], scaled=policy.timing != "any")
         for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in cloud_outputs:
             try:
-                enriched = enrich_result(result, context)
+                enriched = yield from enrich_result(result, context)
             except Exception as exc:
-                _generation_error(writer, exc)
+                yield from _generation_error(exc)
                 enriched = result
             inference, rows = enriched.evidence, enriched.rows
             needs_alignment = (policy.timing == "word" and enriched.status is Processing.SUCCEEDED
@@ -753,39 +747,40 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                     primary = (*primary[:4], inference, primary[5])
                 continue
             if text_ref:
-                text_entry, text_ref = pass_record(writer, "transcribe", entry["route"], enriched.planned, segments,
+                text_entry, text_ref = yield from record_pass(observations, "transcribe", entry["route"], enriched.planned, segments,
                     status=Status.from_dict(entry["status"]), inference=inference,
                     consumed=(context.prepared.record,), chunk_routes=enriched.chunk_routes)
                 timing_ref = None
                 if needs_alignment:
                     if not languages and window_languages is None:
                         progress("identify-language")
-                        window_languages, lid_entry, language_ref, lid_problems = identify_language(
-                            writer, enriched.planned, segments, context.prepared, policy=context.policy,
-                            work=work, worker=worker, infer_worker=_infer)
+                        window_languages, lid_entry, language_ref, lid_problems = yield from identify_language_stage(
+                            observations, enriched.planned, segments, context.prepared, policy=context.policy,
+                            work=work, worker=worker, infer_worker=_infer_stage)
                         lid_entry["source_plan_id"] = str(shared_planned.plan.id)
                         passes.append(lid_entry)
                         problems.extend(lid_problems)
                     progress("align")
-                    rows, align_entry, timing_ref, align_problems = align(writer, enriched.planned, segments,
-                        context.prepared, rows, policy=context.policy, work=work, worker=worker, infer_worker=_infer,
+                    rows, align_entry, timing_ref, align_problems = yield from align_stage(observations, enriched.planned, segments,
+                        context.prepared, rows, policy=context.policy, work=work, worker=worker, infer_worker=_infer_stage,
                         text_ref=text_ref, language=languages, window_languages=window_languages)
                     align_entry["source_plan_id"] = str(shared_planned.plan.id)
                     passes.append(align_entry)
                     problems.extend(align_problems)
-                updated = project(rows, enriched.planned.plan, segments.speech_map, job_id=attempt.job_id,
+                updated = project(rows, enriched.planned.plan, segments.speech_map, job_id=job_id,
                     references=(inference, enriched.planned.record, segments.record),
                     language=languages[0] if languages else None)
-                updated = select_layers(writer, updated, text_ref=text_ref, timing_ref=timing_ref,
+                updated = yield from select_layers_stage(updated, text_ref=text_ref, timing_ref=timing_ref,
                     language_ref=language_ref or (text_ref if languages else None),
                     language_basis="identified" if language_ref else "supplier-hint" if languages else None)
                 updated = replace(updated, header=replace(updated.header, options={**updated.header.options,
                     **{key: prior_projection.header.options[key] for key in
                        ("route", "source_plan_id", "chunk_routes") if key in prior_projection.header.options}}))
                 if confidence_mode:
-                    updated, confidence_chunks[updated.header.id] = publish_word_observations(
-                        writer, updated, inference=inference)
-                updated_ref = published(writer.add_projection(updated.header, updated.records), "projection")
+                    updated, confidence_chunks[updated.header.id] = yield from observe_words(
+                        updated, inference=inference, requests=enriched.observation.data.get("requests", ())
+                        if enriched.observation else ())
+                updated_ref = yield from _publish_projection(updated)
                 entry.update(text_entry)
                 entry.update(projection=updated_ref.to_dict(), projection_id=str(updated.header.id))
                 entry["references"].append(updated_ref.to_dict())
@@ -797,8 +792,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                 primary = (enriched.planned, segments, updated, updated_ref, inference, primary[5])
         if primary:
             planned, segmentation, projection, projection_ref, inference_ref, status = primary
-            speaker_requests = EvidenceRecord.from_bytes(read_bytes(writer.directory / inference_ref.path)).data.get(
-                "requests", ()) if inference_ref else ()
+            speaker_requests = observations.records[inference_ref.path].data.get("requests", ()) if inference_ref else ()
             speakers = speaker_layer("require" if policy.diarization else (policy.features or {}).get(
                 "speakers", {}).get("mode"), speaker_requests, text_available=any(
                 p["kind"] == "transcribe" and p["status"]["processing"] == "succeeded" for p in passes))
@@ -808,26 +802,26 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                                                 for p in passes if p["kind"] == "transcribe") or bool(projection.utterances),
                                                 partial=layer_incomplete(speakers) or layer_incomplete(confidence))
             status = replace(status, processing=processing, result_kind=result_kind)
-            passes_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
+            passes_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
                 {"primary_projection_id": str(projection.header.id) if projection else None}, status,
                 tuple(dict.fromkeys(r for p in passes for r in (Reference.from_dict(ref) for ref in p["references"]))),
                 {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))
             references.append(passes_ref)
-            references.append(layer_outcomes(writer, projection, timing=policy.timing, languages=languages, passes=passes,
-                                              speakers=speakers, word_confidence=confidence))
+            references.append((yield from layer_outcomes_stage(projection, timing=policy.timing, languages=languages,
+                passes=passes, speakers=speakers, word_confidence=confidence)))
     except KeyboardInterrupt as exc:
         if not reconciliation_started:
-            _reconcile_safely(writer, cloud_budget, lookup_transport, max_seconds=0)
+            yield from _reconcile_safely(cloud_budget, lookup_transport, max_seconds=0)
         reconciliation_started = True
         if cloud_budget.requests:
-            _generation_error(writer, exc)
+            yield from _generation_error(exc)
         status = Status(Processing.CANCELLED, ResultKind.PARTIAL, context_currency=ContextCurrency.CURRENT)
         if cloud_outputs and primary:
             planned, segmentation, projection, projection_ref, inference_ref, _ = primary
-            references.append(record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes",
+            references.append((yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes",
                 PRODUCER, {"primary_projection_id": str(projection.header.id)}, status,
                 tuple(dict.fromkeys(Reference.from_dict(ref) for p in passes for ref in p["references"])),
-                {"passes": passes, "source_plan_id": str(shared_planned.plan.id)})))
+                {"passes": passes, "source_plan_id": str(shared_planned.plan.id)}))))
     except (ProviderFailure, OSError, ValueError, KeyError, TypeError) as exc:
         problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(ErrorCode.INVALID_REQUEST,
             "Pipeline input or stage output is invalid", arguments={"operation": "submit"})
@@ -843,16 +837,15 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
         if cloud_budget.requests:
             progress("reconcile")
         try:
-            _reconcile_safely(writer, cloud_budget, lookup_transport,
+            yield from _reconcile_safely(cloud_budget, lookup_transport,
                               max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
         except KeyboardInterrupt as exc:
             if cloud_budget.requests:
-                _generation_error(writer, exc)
+                yield from _generation_error(exc)
             status = replace(status, processing=Processing.CANCELLED)
     progress("publish")
-    status = replace(status, reference_integrity=ReferenceIntegrity.MISSING if writer.manifest.gaps else ReferenceIntegrity.INTACT)
-    writer.manifest = replace(writer.manifest, status=status, fallbacks=tuple(fallbacks))
-    outcome_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-outcome", PRODUCER,
+    status = yield Integrity(status, tuple(fallbacks))
+    outcome_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-outcome", PRODUCER,
         policy.scope(), status, tuple(dict.fromkeys((*references, *cloud_budget.references, *((projection_ref,) if projection_ref else ()),
                                         *((inference_ref,) if inference_ref else ())))),
         {"status": status.to_dict(), "problems": [p.to_dict() for p in problems],
@@ -868,30 +861,30 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
          "pacing_chunks": cloud_budget.pacing_chunks,
          "pacing_allowance_seconds": cloud_budget.pacing_chunks * policy.cloud_retry["pacing_wait_seconds_per_chunk"],
          "actual_cost_usd": cloud_budget.actual_cost_usd if cloud_budget.reported_costs else 0.0}, tuple(fallbacks)))
-    write_summary(writer, acquired=acquired, acquisition_ref=acquisition_ref, prepared=prepared,
+    yield from summarize(observations, acquired=acquired, acquisition_ref=acquisition_ref, prepared=prepared,
                   segmentation=segmentation, planned=planned, projection=projection, projection_ref=projection_ref,
-                  inference_ref=inference_ref, outcome_ref=outcome_ref)
-    manifest = writer.finish()
-    return AttemptOutcome(manifest.status, tuple(r for r in (Reference("manifest.json"), custody_ref) if r), tuple(problems))
+                  inference_ref=inference_ref, outcome_ref=outcome_ref, status=status)
+    result_status = yield Finish()
+    return AttemptOutcome(result_status, tuple(r for r in (Reference("manifest.json"), custody_ref) if r), tuple(problems))
 
 
-def _reconcile_safely(writer, budget, transport, *, max_seconds, scaled=False):
+def _reconcile_safely(budget, transport, *, max_seconds, scaled=False):
     try:
-        reconcile(writer, budget, transport, max_seconds=max_seconds, scaled=scaled)
+        yield from reconcile_stage(budget, transport, max_seconds=max_seconds, scaled=scaled)
     except Exception as exc:
-        _generation_error(writer, exc)
+        yield from _generation_error(exc)
 
 
-def _generation_error(writer, exc):
+def _generation_error(exc):
     try:
-        record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-error", PRODUCER,
+        yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-error", PRODUCER,
             {}, Status(Processing.CANCELLED if isinstance(exc, KeyboardInterrupt) else Processing.UNAVAILABLE),
             (), {"failure_type": type(exc).__name__, "user_cancel": isinstance(exc, KeyboardInterrupt)}))
     except Exception:
         return
 
 
-def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, price_ref, fallback_reason, *,
+def _infer_stage(route, policy, worker, work, planned, prepared, route_ref, price_ref, fallback_reason, *,
            compute_type=None, available_local_profiles=(), recovery_preset="balanced", languages=(), transcripts=None,
            recovery_route=None, window_languages=None, mode=None, language_ref=None, progress=None):
     compute_type = compute_type or compute_types(route.engine, route.profile)[0]
@@ -902,7 +895,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     request_record = adapter.request(planned.plan, worker_request, WorkerOptions(transcripts, window_languages, mode))
     decoding = request_record["decoding"]
     request_path.write_bytes(json_bytes(request_record))
-    request_ref = published(writer.add_file(request_path, extension="json", role="worker-request"), "worker-request")
+    request_ref = (yield from publish_file(request_path, extension="json", role="worker-request", field="worker-request"))
     worker_log = work / f"worker-log-{OpaqueId.mint(IdKind.RECORD)}.txt"
     refs = [route_ref, price_ref, planned.record, request_ref]
     if language_ref is not None:
@@ -932,13 +925,13 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         model_verification = assets.model.get("verification")
         runtime_verification = assets.runtime.get("verification")
         for role, value in (("model-manifest", assets.model["manifest"]), ("runtime-identity", assets.runtime["record"])):
-            refs.append(published(writer.add_bytes(canonical_bytes(value), extension="json", role=role), role))
+            refs.append((yield from publish_bytes(canonical_bytes(value), extension="json", role=role)))
         licensing = assets.model["manifest"].get("licensing", {})
         if licensing.get("text_artifact") is not None:
-            refs.append(published(writer.add_file(apache_text()[1], extension="txt", role="licence-text"), "licence-text"))
+            refs.append((yield from publish_file(apache_text()[1], extension="txt", role="licence-text", field="licence-text")))
         if model_acquisition is not None:
-            refs.append(published(writer.add_bytes(canonical_bytes(model_acquisition), extension="json",
-                                                   role="model-acquisition"), "model-acquisition"))
+            refs.append((yield from publish_bytes(canonical_bytes(model_acquisition), extension="json",
+                                                   role="model-acquisition", field="model-acquisition")))
         if worker is launch_worker:
             options = {"log_path": worker_log, "model_name": route.model,
                        "gpu_memory_margin_mb": policy.gpu_memory_margin_mb,
@@ -976,11 +969,11 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     except KeyboardInterrupt:
         worker_status = Processing.CANCELLED
     if worker_output.exists():
-        refs.append(published(writer.add_file(worker_output, extension="jsonl", role="worker-output"), "worker-output"))
+        refs.append((yield from publish_file(worker_output, extension="jsonl", role="worker-output", field="worker-output")))
         reading = adapter.read(route.id, worker_output)
         rows = reading.stream
     if worker_log.exists():
-        refs.append(published(writer.add_file(worker_log, extension="txt", role="worker-log"), "worker-log"))
+        refs.append((yield from publish_file(worker_log, extension="txt", role="worker-log", field="worker-log")))
     terminal = next((row for row in reversed(rows) if row["record"] == "terminal"), None)
     if code == 130 or terminal and terminal["status"] == "interrupted":
         worker_status = Processing.CANCELLED
@@ -1007,7 +1000,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     language = (reading.evidence["requested_language"] or reading.evidence["native_language"]) if reading else None
     verified_row = next((row for row in rows if row["record"] == "model-verified"), {})
     model_verification = verified_row.get("verification", model_verification)
-    evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
+    evidence = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
         {"requested_device": route.profile, "requested_compute_type": compute_type},
         Status(Processing.UNAVAILABLE if failure else worker_status,
                ResultKind.PARTIAL if partial_windows(rows) else ResultKind.NONE), tuple(refs),
@@ -1024,3 +1017,11 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
          "started_at": started_at, "finished_at": time.time()},
         ()))
     return failure, evidence, rows, worker_status
+
+
+def _publish_projection(projection):
+    from .attribution import publish_attribution
+
+    header, rows = yield from publish_attribution(projection.header, projection.records,
+                                                  catalogue=projection.label_catalogue)
+    return (yield Projection(header, rows))

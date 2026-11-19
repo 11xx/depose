@@ -145,10 +145,10 @@ def late_metadata_job(context, monkeypatch, timing, missing):
     now = [0.0]
     def sleep(seconds):
         now[0] += seconds
-    class Lookup(cloud_generation.GenerationLookup):
+    class Lookup(cloud_generation.GenerationLookupStage):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, sleep=sleep, clock=lambda: now[0], **kwargs)
-    monkeypatch.setattr(cloud_generation, 'GenerationLookup', Lookup)
+    monkeypatch.setattr(cloud_generation, 'GenerationLookupStage', Lookup)
     monkeypatch.setattr(cloud_generation, '_next_query', 0.0)
     request, policy, store = context
     candidate = install_qualification(monkeypatch)

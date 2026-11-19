@@ -254,7 +254,7 @@ def _execute(request, attempt, policy, runner, worker):
 
 
 def _pipeline(request, attempt, policy, runner, worker, writer, records, work, manifest_ref):
-    from .surface import _infer
+    from .surface import _infer_stage
     projection_ref = Reference(request["projection"]["path"])
     header, source_rows = _projection(read_bytes(writer.directory / projection_ref.path))
     from .attribution import hydrate
@@ -317,7 +317,7 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
             windows = {c.id: {"language": None, "probability": None, "source": language_ref.to_dict()} for c in planned.plan.chunks}
         else:
             windows, entry, language_ref, failures = identify_language(writer, planned, segmentation, prepared, policy=policy,
-                work=work, worker=worker, infer_worker=_infer, route=RouteObservation.from_dict(request["language_route"]))
+                work=work, worker=worker, infer_worker=_infer_stage, route=RouteObservation.from_dict(request["language_route"]))
         passes.append(entry)
         problems.extend(failures)
     language = (request["language"],) if request["language"] else (inference.data["language"],) if inference.data.get("language") else ()
@@ -330,7 +330,7 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
                 status=Status(Processing.UNAVAILABLE), consumed=(text_ref, prepared.record), problems=failures)
         else:
             rows, entry, timing_ref, failures = align_pass(writer, planned, segmentation, prepared, rows, policy=policy,
-                work=work, worker=worker, infer_worker=_infer, text_ref=text_ref, language=language,
+                work=work, worker=worker, infer_worker=_infer_stage, text_ref=text_ref, language=language,
                 window_languages=windows, route=RouteObservation.from_dict(request["align_route"]), explicit=True)
         passes.append(entry)
         problems.extend(failures)

@@ -11,12 +11,12 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
 
+from .pipeline.effects import publish_bytes, record_to
 from .adapters.cloud import cloud_adapter, generation_route
 from .adapters.openrouter import generation_identity
-from ._archive import read_bytes
 from .cloud_pacing import _seconds
 from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderFailure, Status, json_bytes
-from .stage_tools import json_object, published, record
+from .stage_tools import json_object
 from .request import TABLE
 
 PRODUCER = Producer("ai-transcribe.cloud-generation", "1")
@@ -92,9 +92,9 @@ def _cost(value):
     return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
 
-class GenerationLookup:
-    def __init__(self, writer, transport, *, request_count=1, max_seconds=20.0, scaled=False, sleep=None, clock=None):
-        self.writer, self.transport = writer, transport
+class GenerationLookupStage:
+    def __init__(self, transport, *, request_count=1, max_seconds=20.0, scaled=False, sleep=None, clock=None):
+        self.transport = transport
         self.sleep, self.clock = sleep or time.sleep, clock or time.monotonic
         if max_seconds is not None:
             TABLE["cloud.generation_lookup_max_seconds"].accept(max_seconds)
@@ -160,8 +160,8 @@ class GenerationLookup:
                             entry.update(response=None, response_withheld="credential", response_bytes=len(body),
                                          response_headers={}, retry_after_seconds=asked)
                         else:
-                            ref = published(self.writer.add_bytes(body, extension="bin",
-                                            role="generation-response-body"), "generation-response")
+                            ref = (yield from publish_bytes(body, extension="bin",
+                                            role="generation-response-body", field="generation-response"))
                             refs.append(ref)
                             entry.update(response=ref.to_dict(), response_headers=headers)
                         entry.update(
@@ -216,7 +216,7 @@ class GenerationLookup:
         data = {"generation_id": generation_id, "state": state, "attempts": attempts,
                 "first_observed_available_at_utc": attempts[-1].get("observed_at_utc") if metadata else None,
                 "metadata": metadata}
-        ref = record(self.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-lookup",
+        ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-lookup",
             PRODUCER, {"max_attempts": ATTEMPTS, "await_missing": await_missing, "job_seconds": self.job_seconds,
                        "max_queries": self.max_queries, "min_interval_seconds": INTERVAL},
             Status(Processing.CANCELLED if self.cancelled else Processing.SUCCEEDED if metadata else Processing.UNAVAILABLE), tuple(refs), data))
@@ -226,22 +226,22 @@ class GenerationLookup:
         return data, ref
 
 
-def reconcile(writer, budget, transport, *, cached=None, max_seconds=20.0, scaled=False):
+def reconcile_stage(budget, transport, *, cached=None, max_seconds=20.0, scaled=False):
     """Finalize spend only after transcription dispatches have stopped."""
     try:
         for index, data, _ in budget.requests:
             if (generation_route(data["route"]) and budget.reported_costs[index] == 0
                     and data.get("cost_source") != "generation-total-cost"):
                 budget.reported_costs[index] = None
-        _reconcile_requests(writer, budget, transport, cached=cached, max_seconds=max_seconds, scaled=scaled)
+        yield from _reconcile_requests(budget, transport, cached=cached, max_seconds=max_seconds, scaled=scaled)
     finally:
         _update_budget(budget)
 
 
-def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds, scaled):
+def _reconcile_requests(budget, transport, *, cached=None, max_seconds, scaled):
     ids = {d.get("response_headers", {}).get("x-generation-id") for _, d, _ in budget.requests
            if generation_route(d["route"])}
-    lookup = GenerationLookup(writer, transport, request_count=len(ids - {None, ""}), max_seconds=max_seconds,
+    lookup = GenerationLookupStage(transport, request_count=len(ids - {None, ""}), max_seconds=max_seconds,
                               scaled=scaled)
     lookup.cache.update(cached or {})
     seen = set()
@@ -258,7 +258,7 @@ def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds, 
             generation_id = data.get("response_headers", {}).get("x-generation-id")
             if generation_id:
                 was_cached = generation_id in lookup.cache
-                evidence, ref = lookup.get(generation_id, await_missing=scaled and data.get("status") == "succeeded")
+                evidence, ref = yield from lookup.get(generation_id, await_missing=scaled and data.get("status") == "succeeded")
                 refs.append(ref)
                 data["generation"] = {**{k: v for k, v in evidence.items() if k != "metadata"},
                                       "lookup": ref.to_dict(), "cached": was_cached}
@@ -287,7 +287,7 @@ def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds, 
         data.update(provider_reported_cost_usd=actual, cost_source=source,
                     cost_confirmation="confirmed" if actual is not None else "unconfirmed")
         budget.reported_costs[index] = actual
-        enriched = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-request",
+        enriched = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-request",
             PRODUCER, {}, Status(Processing.SUCCEEDED), tuple(refs), data))
         budget.reconciled[data["attempt_id"]] = data, enriched
         budget.references.append(enriched)
@@ -327,7 +327,7 @@ def enrich_result(result, context):
     from dataclasses import replace
     from . import catalog
     from .cloud import route_suppliers
-    data = EvidenceRecord.from_bytes(read_bytes(context.writer.directory / result.evidence.path)).data
+    data = result.observation.data if result.observation else {}
     requests, refs, native = [], [result.evidence], {}
     chunks = {c.id: c for c in result.planned.plan.chunks}
     complete = {r["chunk"]["id"] for r in result.rows if r["record"] == "chunk-end" and r["status"] == "complete"}
@@ -340,7 +340,7 @@ def enrich_result(result, context):
         if (identifier in complete and request.get("status") == "succeeded"
                 and request.get("identity_source") == "generation-lookup"
                 and result.chunk_routes.get(identifier, request["route"]) == request["route"]):
-            raw = json_object(read_bytes(context.writer.directory / request["response"]["path"]), "response")
+            raw = result.responses[request["attempt_id"]]
             view = context.policy.catalog_view or catalog.read_view()
             backend, model = request["route"].split(":", 1)
             candidate = view.candidate(backend, model)
@@ -360,8 +360,8 @@ def enrich_result(result, context):
     if not any(ref != result.evidence for ref in refs):
         return result
     if tuple(rows) != result.rows:
-        refs.append(published(context.writer.add_bytes(b"".join(json_bytes(row) for row in rows),
-            extension="jsonl", role="engine-output"), "generation-engine-output"))
+        refs.append((yield from publish_bytes(b"".join(json_bytes(row) for row in rows),
+            extension="jsonl", role="engine-output", field="generation-engine-output")))
     routes = result.chunk_routes.values() or [r["route"] for r in requests]
     enriched = {**data, **cost_report(context.budget), "requests": requests,
                 "actual_cost_usd": context.budget.actual_cost_usd,
@@ -369,6 +369,22 @@ def enrich_result(result, context):
                 "reported_models": [r.get("reported_model") for r in requests],
                 "reported_providers": [r.get("reported_provider") for r in requests],
                 "timing_observations": [r["timing"] for r in requests if "timing" in r]}
-    ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-inference",
-        PRODUCER, {}, Status(result.status), tuple(dict.fromkeys(refs)), enriched))
-    return replace(result, evidence=ref, rows=tuple(rows))
+    observation = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-generation-inference",
+        PRODUCER, {}, Status(result.status), tuple(dict.fromkeys(refs)), enriched)
+    ref = yield from record_to(observation)
+    return replace(result, evidence=ref, rows=tuple(rows), observation=observation, responses={})
+
+
+class GenerationLookup(GenerationLookupStage):
+    def __init__(self, writer, transport, **options):
+        from .pipeline.retention import EvidenceSink, Runner
+        super().__init__(transport, **options)
+        self.runner = Runner(EvidenceSink(writer))
+
+    def get(self, *args, **options):
+        return self.runner.run(super().get(*args, **options))
+
+
+def reconcile(writer, budget, transport, **options):
+    from .pipeline.retention import retain
+    return retain(writer, reconcile_stage(budget, transport, **options))

@@ -1,3 +1,7 @@
+from ai_transcribe.pipeline.effects import publish_bytes
+from ai_transcribe.pipeline.retention import retain
+from ai_transcribe.domain import Sha256
+
 from math import gcd
 import struct
 
@@ -29,7 +33,7 @@ def audio(tmp_path):
         prepared.close()
 
 
-def region_map(reference, cells, *, aggregation="maximum", writer=None):
+def region_map_stage(reference, cells, *, aggregation="maximum", keep_track=False, track_path=None):
     regions, runs, start = [], [], 0
     hop = gcd(160, *(round(end * reference.sample_rate) for end, scores, classification in cells))
     for end, scores, classification in cells:
@@ -43,7 +47,7 @@ def region_map(reference, cells, *, aggregation="maximum", writer=None):
                      "trusted": {"speech", "singing"} <= scores.keys() and classification is not Classification.UNKNOWN})
         start = end
     evidence, refs = None, (reference.record,)
-    if writer is not None and aggregation == "maximum":
+    if keep_track and aggregation == "maximum":
         def chunks():
             yield b"PHTRK001" + struct.pack("<I", 2)
             for run in runs:
@@ -52,13 +56,15 @@ def region_map(reference, cells, *, aggregation="maximum", writer=None):
                     count = min(4096, run["end_frame"] - first)
                     yield struct.pack("<QI", first, count)
                     yield row * count
-        retained = writer.add_chunks(chunks(), extension="track", role="synthetic-vocal-track")
-        artifact = next(a for a in writer.manifest.files if a.path == retained.path)
+        body = b"".join(chunks())
+        retained = yield from publish_bytes(body, extension="track", role="synthetic-vocal-track")
+        if track_path is not None:
+            track_path.write_bytes(body)
         evidence = {"schema": "phonotope-vocal-track/1", "pass_id": "aed", "samples": reference.samples,
                     "sample_rate": reference.sample_rate, "reference": retained.to_dict(),
                     "frame_grid": {"origin_samples": 0, "hop_samples": hop, "window_samples": hop, "tail": "partial"},
                     "track": {"path": "example.track", "frames": runs[-1]["end_frame"],
-                              "bytes": artifact.bytes, "sha256": str(artifact.sha256),
+                              "bytes": len(body), "sha256": str(Sha256.of(body)),
                               "columns": [{"label": label, "native_name": "example:" + label,
                                            "kind": "sigmoid-uncalibrated"} for label in ("speech", "singing")]},
                     "trusted_spans": [{"start": r["first_frame"] * hop, "end": r["end_frame"] * hop}
@@ -66,6 +72,15 @@ def region_map(reference, cells, *, aggregation="maximum", writer=None):
         refs = (*refs, retained)
     return SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), reference.duration, DETECTOR,
                      refs, tuple(regions), {"score_aggregation": aggregation, "vocal_evidence": evidence})
+
+
+def region_map(reference, cells, *, aggregation="maximum", writer=None):
+    stage = region_map_stage(reference, cells, aggregation=aggregation, keep_track=writer is not None)
+    if writer is not None:
+        return retain(writer, stage)
+    with pytest.raises(StopIteration) as finished:
+        next(stage)
+    return finished.value.value
 
 
 class MapSegmenter:

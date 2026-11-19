@@ -10,9 +10,7 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .domain import Problem, Processing, Reference
-from .evidence import EvidenceWriter
-from .jobs import AttemptRecord, DispatchAuthority, JobStore
+from .domain import EvidenceRecord, Problem, Processing, Reference
 from .prepare import PreparedAudio
 from .provider import ProviderPolicy, RouteObservation
 from .segment import PlannedAudio
@@ -71,10 +69,6 @@ class CloudBudget:
 @dataclass(frozen=True)
 class EngineContext:
     policy: ProviderPolicy
-    store: JobStore
-    attempt: AttemptRecord
-    authority: DispatchAuthority | None
-    writer: EvidenceWriter
     work: Path
     planned: PlannedAudio
     prepared: PreparedAudio
@@ -106,6 +100,8 @@ class EngineResult:
     unavailable: Problem | None = None
     problems: tuple[Problem, ...] = ()
     chunk_routes: dict[str, str] = field(default_factory=dict)
+    observation: EvidenceRecord | None = None
+    responses: dict[str, dict] = field(default_factory=dict)
 
 
 class Engine(Protocol):
@@ -119,8 +115,8 @@ class LocalEngine:
     worker: Callable
 
     def infer(self, route, context, fallback_reason):
-        failure, evidence, rows, status = self.infer_worker(
-            route, context.policy, self.worker, context.writer, context.work,
+        failure, evidence, rows, status = yield from self.infer_worker(
+            route, context.policy, self.worker, context.work,
             context.planned, context.prepared, context.route_ref, context.price_ref, fallback_reason,
             compute_type=context.local_compute_type, available_local_profiles=context.available_local_profiles,
             recovery_preset=context.recovery_preset, languages=context.languages, progress=context.progress)

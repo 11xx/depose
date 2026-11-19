@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 from ..domain import ErrorCode, Problem
 from ..engines import EngineResult, yield_problems
-from ..segment import bound_plan
+from ..segment import bound_plan_stage
 from .families import COHERE_MAX_INPUT_SECONDS
 
 
@@ -41,11 +41,11 @@ class TransformerEngine:
     worker: object
 
     def infer(self, route, context, fallback_reason):
-        planned = bound_plan(context.prepared, context.planned, context.writer, max_input_seconds=COHERE_MAX_INPUT_SECONDS)
+        planned = yield from bound_plan_stage(context.prepared, context.planned, max_input_seconds=COHERE_MAX_INPUT_SECONDS)
         stages = route.stages
         asr_route = stage_route(route, stages[0])
-        failure, asr_ref, asr_rows, status = self.infer_worker(
-            asr_route, context.policy, self.worker, context.writer, context.work, planned, context.prepared,
+        failure, asr_ref, asr_rows, status = yield from self.infer_worker(
+            asr_route, context.policy, self.worker, context.work, planned, context.prepared,
             context.route_ref, context.price_ref, fallback_reason, compute_type=context.local_compute_type,
             available_local_profiles=context.available_local_profiles, recovery_preset=context.recovery_preset,
             languages=context.languages, recovery_route=route, window_languages=context.window_languages,

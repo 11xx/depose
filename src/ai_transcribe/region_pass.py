@@ -10,18 +10,17 @@ from .domain import (Classification, ErrorCode, Problem, Processing, Producer, P
                      Reference, ResultKind, SpeechMap, Status, Wire)
 from .local.assets import LocalError, LocalPaths
 from .local.executable import PinnedExecutable, verify_executable
-from .passes import pass_record, plan_pass
-from .evidence import EvidenceWriter
+from .passes import plan_pass, record_pass
 from .prepare import PreparedAudio
 from .phonotope import PhonotopeRegionsAdapter
-from .segment import FixedSegmenter, SegmentedAudio, _same_reference, segment_audio
+from .segment import FixedSegmenter, SegmentedAudio, _same_reference, segment_audio_stage
 
 OPTIONS = {"device": "cpu", "threads": 1}
 
 
 class RegionAdapter(Protocol):
-    def classify(self, reference: PreparedAudio, executable: PinnedExecutable, *,
-                 work_directory: Path, options: dict, writer: EvidenceWriter) -> SpeechMap:
+    def observe(self, reference: PreparedAudio, executable: PinnedExecutable, *,
+                work_directory: Path, options: dict):
         """Validate provider evidence against the exact PCM, sample count and clock."""
         ...
 
@@ -50,7 +49,7 @@ class ReturnedRegionMap:
         return self.speech_map
 
 
-def classify_regions(writer, prepared, planned, segmentation, *, provider="phonotope", paths=None,
+def classify_regions_stage(observations, prepared, planned, segmentation, *, provider="phonotope", paths=None,
                      adapter: RegionAdapter | None = None, work_directory):
     paths = paths or LocalPaths()
     executable, plan_ref, detected, problem = None, None, None, None
@@ -60,10 +59,10 @@ def classify_regions(writer, prepared, planned, segmentation, *, provider="phono
         _same_reference(prepared, prepared.content.sha256, prepared.samples, prepared.sample_rate)
         executable = verify_executable(provider, paths=paths)
         selected = RegionProvider(f"local:{provider}", executable.identity, executable.verification)
-        plan_ref = plan_pass(writer, "classify-regions", selected, planned, segmentation, prepared,
+        plan_ref = yield from plan_pass(observations, "classify-regions", selected, planned, segmentation, prepared,
                              options=OPTIONS)
-        speech_map = (adapter or PhonotopeRegionsAdapter()).classify(
-            prepared, executable, work_directory=work_directory, options=dict(OPTIONS), writer=writer)
+        speech_map, vocal_path = yield from (adapter or PhonotopeRegionsAdapter()).observe(
+            prepared, executable, work_directory=work_directory, options=dict(OPTIONS))
         current = verify_executable(provider, paths=paths)
         if current.identity != executable.identity:
             raise LocalError("executable-changed", "Executable registration changed during classification",
@@ -73,7 +72,7 @@ def classify_regions(writer, prepared, planned, segmentation, *, provider="phono
         speech_map = replace(speech_map, references=tuple(dict.fromkeys((*speech_map.references, plan_ref))),
             options={**speech_map.options, "execution": OPTIONS,
                      "executable_identity_digest": executable.identity["identity_digest"]})
-        detected = segment_audio(prepared, writer, segmenter=ReturnedRegionMap(speech_map))
+        detected = yield from segment_audio_stage(prepared, segmenter=ReturnedRegionMap(speech_map), vocal_path=vocal_path)
         state = Processing.SUCCEEDED
     except LocalError as exc:
         state = Processing.FAILED if exc.code == "regions-failed" else Processing.UNAVAILABLE
@@ -92,7 +91,7 @@ def classify_regions(writer, prepared, planned, segmentation, *, provider="phono
                        "recovery": "Retry classification or submit with regions off.",
                        "request_changes": {"regions.requires_regions": False, "regions.mode": "off"}})
     if plan_ref is None:
-        plan_ref = plan_pass(writer, "classify-regions", selected, planned, segmentation, prepared, options=OPTIONS)
+        plan_ref = yield from plan_pass(observations, "classify-regions", selected, planned, segmentation, prepared, options=OPTIONS)
     if state is Processing.FAILED and not integrity_failure:
         fallback = FixedSegmenter(segmentation.speech_map.options["region_seconds"]).segment(prepared)
         fallback = replace(fallback, producer=Producer("ai-transcribe.region-fallback", "1"),
@@ -100,12 +99,18 @@ def classify_regions(writer, prepared, planned, segmentation, *, provider="phono
             regions=tuple(replace(r, classification=Classification.UNKNOWN,
                                  selection_reason="detector failed: selected") for r in fallback.regions),
             options={**fallback.options, "detector_failure": problem.to_dict()})
-        detected = segment_audio(prepared, writer, segmenter=ReturnedRegionMap(fallback))
+        detected = yield from segment_audio_stage(prepared, segmenter=ReturnedRegionMap(fallback))
     partial = detected and any(p["outcome"]["status"] in ("failed", "unavailable")
                                for p in detected.speech_map.options.get("passes", []))
     status = Status(state, ResultKind.PARTIAL if state is Processing.SUCCEEDED and partial else
                    ResultKind.NONEMPTY if state is Processing.SUCCEEDED else ResultKind.NONE)
-    entry, pass_ref = pass_record(writer, "classify-regions", selected.id, planned, segmentation,
+    entry, pass_ref = yield from record_pass(observations, "classify-regions", selected.id, planned, segmentation,
         status=status, consumed=(prepared.record, plan_ref), outputs=(detected.record,) if detected else (),
         problems=(problem,) if problem else ())
     return RegionPass(detected, entry, pass_ref, problem, integrity_failure)
+
+
+def classify_regions(writer, *args, **options):
+    from .pipeline.retention import persisted_observations, retain
+    observations = persisted_observations(writer)
+    return retain(writer, classify_regions_stage(observations, *args, **options), observations)

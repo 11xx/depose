@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 import httpx
 
+from .pipeline.effects import Dispatch, LatestDispatch, publish_bytes, record_to
 from ._archive import read_bytes
 from .adapters.cloud import CLOUD, cloud_adapter
 from .adapters.contract import AudioPayload, HTTPRequest as HTTPRequest
@@ -28,7 +29,7 @@ from .engines import EngineResult
 from .jobs import AttemptOutcome
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
 from .provider import Audio, cloud_price, estimate_usd, unverifiable_price
-from .stage_tools import identity, invalid, json_object, published, record, run
+from .stage_tools import identity, invalid, json_object, run
 
 PRODUCER = Producer("ai-transcribe.cloud-engine", "1")
 RESPONSE_MAX_BYTES = 4 * 1024 * 1024
@@ -293,9 +294,9 @@ def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view):
     committed = float(context.budget.committed_usd)
     over_budget = check.passed and (context.budget.exceeds(estimate, context.policy.max_cost_usd)
         or first_chunk and context.budget.exceeds(cost.estimated_usd, context.policy.max_cost_usd))
-    snapshot_ref = published(context.writer.add_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot"), "catalog")
+    snapshot_ref = (yield from publish_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot", field="catalog"))
     price_data = {**price, "estimate": cost.to_dict(), "committed_usd": committed, "request_estimate_usd": estimate}
-    price_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
+    price_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
         context.policy.scope(), Status(Processing.SUCCEEDED if check.passed and not over_budget else Processing.UNAVAILABLE),
         (snapshot_ref,), price_data))
     refs.extend((snapshot_ref, price_ref))
@@ -329,7 +330,7 @@ def transport_plan(route, context):
                 "-af", filters, "-bitexact", "-flags:a", "+bitexact", *media.safe_codec_args, str(path)]
         result = run(context.runner, argv)
         audio = read_bytes(path)
-        log_ref = published(context.writer.add_bytes(result.stderr, extension="txt", role="transport-log"), "transport-log")
+        log_ref = (yield from publish_bytes(result.stderr, extension="txt", role="transport-log", field="transport-log"))
         references.append(log_ref)
         adaptation = {"interval": chunk.to_dict(), "adaptation": "reference-pcm-reencode",
                       "filters": filters, "codec": media.safe_codec, "format": media.safe_extension,
@@ -353,7 +354,7 @@ def transport_plan(route, context):
             for index, (left, right) in enumerate(bounds, 1):
                 child = PlanInterval(f"{chunk.id}.{index}", chunk.region_id, left / source.sample_rate,
                     right / source.sample_rate, left / source.sample_rate, right / source.sample_rate, root)
-                encode(child)
+                yield from encode(child)
             return
         chunks.append(chunk)
         adaptations.append(adaptation)
@@ -361,9 +362,9 @@ def transport_plan(route, context):
 
     try:
         for chunk in source.chunks:
-            encode(chunk)
+            yield from encode(chunk)
     except ProviderFailure as exc:
-        record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transport-refusal", ffmpeg,
+        yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transport-refusal", ffmpeg,
             {"min_region_seconds": min_seconds, "min_region_samples": minimum,
              "max_upload_bytes": media.max_chunk_bytes, "format": media.safe_extension},
             Status(Processing.FAILED), tuple(dict.fromkeys(references)),
@@ -376,7 +377,7 @@ def transport_plan(route, context):
         options={**source.options, "transport": route.id, "source_plan_id": str(source.id),
                  "min_region_seconds": min_seconds, "min_region_samples": minimum,
                  "subdivision": "size-ratio-balanced-sample-cores-with-minimum-duration"})
-    evidence = record(context.writer, EvidenceRecord(plan.id, "transport-plan", ffmpeg, plan.options,
+    evidence = yield from record_to(EvidenceRecord(plan.id, "transport-plan", ffmpeg, plan.options,
         Status(Processing.SUCCEEDED), plan.references,
         {"plan": plan.to_dict(), "adaptations": adaptations, "rejected_adaptations": rejected, "route": route.id}))
     _same_reference(context.prepared, source.reference_sha256, source.samples, source.sample_rate)
@@ -417,7 +418,7 @@ class CloudEngine:
                 data = {"route": route.id, "interval": request_data["interval"],
                         "attempt_number": request_data["attempt_number"], "wait_seconds": delay,
                         "wait_reason": "route-pacing", "wait_state": "scheduled"}
-                scheduled = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-pacing-wait",
+                scheduled = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-pacing-wait",
                     PRODUCER, options, Status(Processing.NOT_RUN), (), data))
                 refs.append(scheduled)
                 context.budget.pacing_wait_seconds += delay
@@ -433,8 +434,8 @@ class CloudEngine:
                 finally:
                     data = {**data, "wait_elapsed_seconds": max(0.0, time.monotonic() - started)}
                     request_data["pacing_wait"] = data
-                    refs.append(record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-pacing-wait",
-                        PRODUCER, options, Status(state), (scheduled,), data)))
+                    refs.append((yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-pacing-wait",
+                        PRODUCER, options, Status(state), (scheduled,), data))))
             dispatched = time.monotonic()
             dispatch_data = {"dispatch_job_offset_seconds": max(0.0, dispatched - context.budget.started_monotonic),
                              "dispatched_at_utc": datetime.fromtimestamp(time.time(), timezone.utc).isoformat()}
@@ -468,18 +469,19 @@ class CloudEngine:
     def infer(self, route, context, fallback_reason):
         from .stage_tools import json_object
 
-        planned, adaptations = transport_plan(route, context)
+        planned, adaptations = yield from transport_plan(route, context)
         context.budget.pacing_chunks += len(planned.plan.chunks)
         rows = [{"record": "audio", "sample_rate": planned.plan.sample_rate}]
         refs = [context.route_ref, context.price_ref, planned.record]
         requests = []
+        responses = {}
         status, unavailable, problems = Processing.SUCCEEDED, None, []
         started_at = time.time()
         candidate = _candidate(route, context)
         pinned_view = context.policy.catalog_view if candidate.explicit_only else None
         for index, (chunk, adaptation) in enumerate(zip(planned.plan.chunks, adaptations)):
             context.progress("chunk", route=route.id, chunk=index + 1, chunks=len(planned.plan.chunks))
-            request_estimate, price_ref, problem = _admit_price(
+            request_estimate, price_ref, problem = yield from _admit_price(
                 route, context, chunk, refs, first_chunk=index == 0, pinned_view=pinned_view)
             if problem is not None:
                 status = Processing.UNAVAILABLE
@@ -493,14 +495,14 @@ class CloudEngine:
                 raise invalid("transport", "Upload bytes differ from the transport plan")
             request = self.request(route, audio, adaptation["format"], context)
             if context.request_retention == "full":
-                request_ref = published(context.writer.add_bytes(request.body, extension="bin",
-                                                                role="http-request-body"), "http-request")
+                request_ref = (yield from publish_bytes(request.body, extension="bin",
+                                                                role="http-request-body", field="http-request"))
             else:
                 from .request_payload import recipe
                 request_recipe = recipe(request.body, request.content_type, plan=planned.record.path,
                                         chunk_id=chunk.id, audio=audio)
-                request_ref = published(context.writer.add_bytes(json_bytes(request_recipe), extension="json",
-                                                                role="http-request-recipe"), "http-request")
+                request_ref = (yield from publish_bytes(json_bytes(request_recipe), extension="json",
+                                                                role="http-request-recipe", field="http-request"))
             refs.append(request_ref)
             retryable = False
             headers, withheld_cost = {}, None
@@ -516,7 +518,7 @@ class CloudEngine:
                 nonlocal reading, raw, response_ref, unavailable, sent, retryable, headers, withheld_cost
                 sent = False
                 try:
-                    response, learned = self.paced_transport(route, request, context, request_data, refs)
+                    response, learned = yield from self.paced_transport(route, request, context, request_data, refs)
                     sent = True
                     # Decisions read the headers in memory; a withheld response records none of them.
                     headers = _response_headers(response.headers)
@@ -552,11 +554,10 @@ class CloudEngine:
                     request_data.update(http_status=response.status, response=None, response_withheld="credential",
                                         response_bytes=len(body), response_truncated=truncated,
                                         response_interrupted=response.interrupted)
-                    context.writer.manifest = replace(context.writer.manifest, gaps=(*context.writer.manifest.gaps,
-                        Gap(f"files/response-withheld-{attempt.id}.bin",
-                            withheld_problem(response, attempt_id=str(attempt.id), route=route.id))))
+                    yield Gap(f"files/response-withheld-{attempt.id}.bin",
+                            withheld_problem(response, attempt_id=str(attempt.id), route=route.id))
                 else:
-                    response_ref = published(context.writer.add_bytes(body, extension="bin", role="http-response-body"), "http-response")
+                    response_ref = (yield from publish_bytes(body, extension="bin", role="http-response-body", field="http-response"))
                     refs.append(response_ref)
                     request_data.update(http_status=response.status, response=response_ref.to_dict(),
                                         response_bytes=len(body), response_truncated=truncated,
@@ -564,9 +565,8 @@ class CloudEngine:
                 kept = (response_ref,) if response_ref else ()
                 if truncated or response.interrupted:
                     gap = f"files/response-tail-{attempt.id}.bin"
-                    context.writer.manifest = replace(context.writer.manifest, gaps=(*context.writer.manifest.gaps,
-                        Gap(gap, Problem.make(ErrorCode.INVALID_REQUEST, "HTTP response body is incomplete",
-                            arguments={"attempt_id": str(attempt.id), "operation": "job status"}))))
+                    yield Gap(gap, Problem.make(ErrorCode.INVALID_REQUEST, "HTTP response body is incomplete",
+                            arguments={"attempt_id": str(attempt.id), "operation": "job status"}))
                 if response.interrupted:
                     request_data["billing"] = "indeterminate"
                     raise httpx.ReadError("HTTP response interrupted")
@@ -630,7 +630,7 @@ class CloudEngine:
             waited = 0.0
             for number in range(1, max(options["retry_max_attempts"], options["retry_rate_limit_max_attempts"]) + 1):
                 if number > 1 and pinned_view is None:
-                    request_estimate, price_ref, problem = _admit_price(
+                    request_estimate, price_ref, problem = yield from _admit_price(
                         route, context, chunk, refs, first_chunk=False, pinned_view=None)
                     if problem is not None:
                         status = Processing.UNAVAILABLE
@@ -648,9 +648,9 @@ class CloudEngine:
                                 "estimated_cost_usd": request_estimate,
                                 "retry_policy": options, "dispatch_job_offset_seconds": None, "dispatched_at_utc": None}
                 try:
-                    child = context.store.dispatch(context.attempt.job_id, route=route.id,
-                        request={**request.snapshot(request_ref), "attempt_number": number, "plan_id": str(planned.plan.id), "chunk": chunk.to_dict()},
-                        parent_id=context.attempt.id, authority=context.authority, executor=execute)
+                    child = yield Dispatch(route.id,
+                        {**request.snapshot(request_ref), "attempt_number": number, "plan_id": str(planned.plan.id),
+                         "chunk": chunk.to_dict()}, execute)
                     status = child.outcome.status.processing
                     attempt_problems = child.outcome.problems
                 except KeyboardInterrupt:
@@ -671,12 +671,14 @@ class CloudEngine:
                                         request_sha256=str(child.request_sha256),
                                         authority=child.grant.authority if child.grant else None)
                 else:
-                    matches = [a for a in context.store.job_status(context.attempt.job_id).attempts
-                               if a.parent_id == context.attempt.id and a.request.get("payload_sha256") == request_data["payload_sha256"]]
-                    request_data.update(attempt_id=str(matches[-1].id) if matches else None,
-                        attempt_state=matches[-1].state.value if matches else None,
-                        request_sha256=str(matches[-1].request_sha256) if matches else None,
-                        authority=matches[-1].grant.authority if matches and matches[-1].grant else None)
+                    latest = yield LatestDispatch(request_data["payload_sha256"])
+                    request_data.update(attempt_id=str(latest.id) if latest else None,
+                        attempt_state=latest.state.value if latest else None,
+                        request_sha256=str(latest.request_sha256) if latest else None,
+                        authority=latest.grant.authority if latest and latest.grant else None)
+                if (raw is not None and status is Processing.SUCCEEDED
+                        and request_data["response_headers"].get("x-generation-id")):
+                    responses[request_data["attempt_id"]] = raw
                 request_data["status"] = status.value
                 request_data["problems"] = [p.to_dict() for p in attempt_problems]
                 chosen_wait, wait_reason = 0.0, ("success" if status is Processing.SUCCEEDED else
@@ -712,7 +714,7 @@ class CloudEngine:
                                     wait_state="not-scheduled")
                 wait_ref = None
                 if again:
-                    wait_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-retry-wait",
+                    wait_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-retry-wait",
                         PRODUCER, options, Status(Processing.NOT_RUN),
                         tuple(r for r in (planned.record, price_ref, request_ref, response_ref) if r),
                         {**request_data, "wait_state": "scheduled"}))
@@ -730,7 +732,7 @@ class CloudEngine:
                         request_data.update(status=status.value, retry_scheduled=False,
                                             wait_state="cancelled", problems=[])
                     request_data["wait_elapsed_seconds"] = max(0.0, time.monotonic() - wait_started)
-                request_evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-request", PRODUCER,
+                request_evidence = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-request", PRODUCER,
                     {}, Status(status), tuple(r for r in (planned.record, price_ref, request_ref, response_ref, wait_ref) if r), request_data))
                 refs.append(request_evidence)
                 requests.append(request_data)
@@ -748,8 +750,8 @@ class CloudEngine:
                          "status": "complete" if status is Processing.SUCCEEDED else "partial"})
             if status is not Processing.SUCCEEDED:
                 break
-        native_ref = published(context.writer.add_bytes(b"".join(json_bytes(row) for row in rows),
-            extension="jsonl", role="engine-output"), "engine-output")
+        native_ref = (yield from publish_bytes(b"".join(json_bytes(row) for row in rows),
+            extension="jsonl", role="engine-output", field="engine-output"))
         refs.append(native_ref)
         data = {"engine": route.engine, "backend": route.backend, "model": route.model, "route_kind": "cloud",
                 "speaker_scope": "chunk-local" if context.speakers else None,
@@ -771,9 +773,11 @@ class CloudEngine:
                 "timing_observations": [r["timing"] for r in requests if "timing" in r],
                 "requests": requests, "retry_policy": context.policy.cloud_retry,
                 "usage": [r.get("usage") for r in requests], "language": next((r.get("language") for r in requests if r.get("language")), None)}
-        evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
-            {}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data))
-        return EngineResult(planned, evidence, tuple(rows), status, unavailable, tuple(problems))
+        observation = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
+            {}, Status(status), tuple(dict.fromkeys((*refs, *context.budget.references))), data)
+        evidence = yield from record_to(observation)
+        return EngineResult(planned, evidence, tuple(rows), status, unavailable, tuple(problems),
+                            observation=observation, responses=responses)
 
 
 class OpenAIEngine(CloudEngine):
@@ -791,7 +795,7 @@ def cloud_engine(backend, transport):
 def continue_rate_limited(route, result, context, candidates, transport, on_fallback):
     """Retain completed chunks and retry only remaining cores on eligible cloud routes."""
     def inference_data(current):
-        return EvidenceRecord.from_bytes(read_bytes(context.writer.directory / current.evidence.path)).data
+        return current.observation.data if current.observation else {}
 
     def exhausted(current):
         data = inference_data(current)
@@ -823,19 +827,19 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
         plan = replace(source, id=OpaqueId.mint(IdKind.PLAN), producer=PRODUCER,
             chunks=remaining, parents=(), references=(result.planned.record, result.evidence),
             options={**source.options, "continuation_from_route": route.id})
-        plan_ref = record(context.writer, EvidenceRecord(plan.id, "cloud-continuation-plan", PRODUCER,
+        plan_ref = yield from record_to(EvidenceRecord(plan.id, "cloud-continuation-plan", PRODUCER,
             plan.options, Status(Processing.SUCCEEDED), plan.references, {"plan": plan.to_dict()}))
         seconds = sum(c.input_end - c.input_start for c in remaining)
         next_route = replace(next_route, cost=replace(next_route.cost, duration_seconds=seconds,
             estimated_usd=estimate_usd(seconds, next_route.cost.usd_per_minute)))
         failure = result.problems[-1] if result.problems else result.unavailable
-        on_fallback(route, next_route, failure, price_ref)
+        yield from on_fallback(route, next_route, failure, price_ref)
         next_context = replace(context, planned=PlannedAudio(plan, plan_ref), price_ref=price_ref)
         engine = cloud_engine(next_route.backend, transport)
         try:
-            result = engine.infer(next_route, next_context, failure)
+            result = yield from engine.infer(next_route, next_context, failure)
         except ProviderFailure as exc:
-            refusal = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-continuation-refusal",
+            refusal = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-continuation-refusal",
                 PRODUCER, {"route": next_route.id}, Status(Processing.FAILED), (plan_ref, price_ref),
                 {"problem": exc.problem.to_dict()}))
             result = EngineResult(next_context.planned, refusal, ({"record": "audio", "sample_rate": plan.sample_rate},),
@@ -854,7 +858,7 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
         chunks=chunks, parents=(), references=references,
         options={**context.planned.plan.options, "chunk_routes": chunk_routes,
                  "source_plan_id": str(context.planned.plan.id)})
-    plan_ref = record(context.writer, EvidenceRecord(plan.id, "cloud-continuation-plan", PRODUCER,
+    plan_ref = yield from record_to(EvidenceRecord(plan.id, "cloud-continuation-plan", PRODUCER,
         plan.options, Status(Processing.SUCCEEDED), references, {"plan": plan.to_dict()}))
     rows = (result.rows[0], *completed_rows, *result.rows[1:])
     state = Processing.FAILED if result.status is Processing.UNAVAILABLE else result.status
@@ -865,7 +869,7 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
     suppliers = route_suppliers(requests, chunk_routes.values())
     backends = list(dict.fromkeys(s["backend"] for s in suppliers))
     model = suppliers[0]["model"] if len(suppliers) == 1 else "mixed"
-    evidence = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-continuation", PRODUCER,
+    observation = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "cloud-continuation", PRODUCER,
         {}, Status(state), (*references, plan_ref),
         {**first_data, "chunk_routes": chunk_routes,
          "engine": first_data["engine"] if len(suppliers) == 1 else "mixed",
@@ -885,5 +889,8 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
                 "pacing_wait_seconds": context.budget.pacing_wait_seconds,
                 "pacing_chunks": context.budget.pacing_chunks,
                 "pacing_allowance_seconds": context.budget.pacing_chunks * context.policy.cloud_retry["pacing_wait_seconds_per_chunk"],
-         "problems": [p.to_dict() for p in problems]}))
-    return EngineResult(PlannedAudio(plan, plan_ref), evidence, rows, state, problems=problems, chunk_routes=chunk_routes)
+                      "problems": [p.to_dict() for p in problems]})
+    evidence = yield from record_to(observation)
+    responses = {key: raw for _, item in history for key, raw in item.responses.items()}
+    return EngineResult(PlannedAudio(plan, plan_ref), evidence, rows, state, problems=problems,
+                        chunk_routes=chunk_routes, observation=observation, responses=responses)

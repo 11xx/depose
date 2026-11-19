@@ -364,14 +364,13 @@ def _deposit_source(client, acquisition, path, *, captured_at=None):
             os.close(descriptor)
 
 
-def keep_acquired(acquired, writer, *, client, keep, only_hold=False, reason=None):
+def keep_acquired_stage(acquired, *, client, keep, only_hold=False, reason=None):
     from dataclasses import replace
     from .acquire import _extension
     from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, Status
-    from .evidence import read_bytes
-    from .stage_tools import import_file, record
+    from .pipeline.effects import publish_file, record_to
 
-    acquisition = EvidenceRecord.from_bytes(read_bytes(writer.directory / acquired.record.path))
+    acquisition = acquired.observation
     data = {"disposition": "cited", "identity": acquired.facts.content.to_dict()}
     failed = False
     hold_state = "not-deposited"
@@ -387,12 +386,14 @@ def keep_acquired(acquired, writer, *, client, keep, only_hold=False, reason=Non
         data = {"disposition": "not-kept", "identity": acquired.facts.content.to_dict(),
                 "reason": reason, "hold_state": hold_state, "recovery_source": str(acquired.path)}
     if keep and client is None and not only_hold:
-        source = acquired.source or import_file(writer, acquired.path, acquired.facts.content,
-                                               extension=_extension(acquired.path), role="acquired-media")
-        acquired = replace(acquired, source=source, path=writer.directory.absolute() / source.path)
+        if acquired.source is None:
+            saved = yield from publish_file(acquired.path, extension=_extension(acquired.path),
+                                            role="acquired-media", expected=acquired.facts.content)
+            acquired = replace(acquired, source=saved.reference, path=saved.path)
+        source = acquired.source
         data = {"disposition": "retained-locally", "identity": acquired.facts.content.to_dict(),
                 "source": source.to_dict(), "reason": reason, "hold_state": hold_state}
-    ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", Producer("ai-transcribe.custody", "1"),
+    ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", Producer("ai-transcribe.custody", "1"),
         {"keep_source": keep, "keep_source_in_hold": only_hold}, Status(Processing.FAILED if failed else Processing.SUCCEEDED),
         tuple(r for r in (acquired.record, acquired.source) if r), data))
     return acquired, data, ref
