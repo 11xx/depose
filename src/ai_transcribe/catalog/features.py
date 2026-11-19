@@ -24,7 +24,7 @@ class Documented:
 
     def __post_init__(self):
         date.fromisoformat(self.observed_on)
-        if self.transport not in ("openrouter", "openai", "local") or not self.statement or not self.sources:
+        if self.transport not in ("openrouter", "openai", "elevenlabs", "local") or not self.statement or not self.sources:
             raise ValueError("documentation needs a transport, statement and sources")
         if not all(source.startswith("https://") for source in self.sources):
             raise ValueError("documentation cites the documents read")
@@ -103,7 +103,7 @@ class FeatureSupport:
     def __post_init__(self):
         if self.feature not in FEATURES or self.status not in STATUSES:
             raise ValueError("unknown feature or support status")
-        if self.transport not in ("openrouter", "openai", "local"):
+        if self.transport not in ("openrouter", "openai", "elevenlabs", "local"):
             raise ValueError("unknown transport")
         if self.documented and self.documented.transport != self.transport:
             raise ValueError("documentation cannot cross transports")

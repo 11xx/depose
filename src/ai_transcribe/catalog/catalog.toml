@@ -21,7 +21,7 @@
 # `documented` by a statement read on a date; `unsupported`; or `unknown`.
 # `[cloud.advertised]` lists features a model page advertises that no retained request qualifies.
 
-snapshot_date = "2026-11-15"
+snapshot_date = "2026-11-19"
 dynamic_media = "openrouter-wav-small"
 use_cases = ["technical", "verbatim", "readable", "evidence", "medical"]
 use_case_aliases = { tech = "technical" }
@@ -71,6 +71,16 @@ safe_extension = "wav"
 safe_segment_format = "wav"
 safe_codec_args = ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]
 safe_bytes_per_second = 32000
+
+# Keep direct uploads within a conservative client-side chunk cap.
+[media.elevenlabs]
+copy_codecs = ["aac", "mp3"]
+max_chunk_bytes = 26214400
+safe_codec = "aac"
+safe_extension = "m4a"
+safe_segment_format = "mp4"
+safe_codec_args = ["-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "64k"]
+safe_bytes_per_second = 8000
 
 [shutdowns.openai-whisper]
 announced_on = "2026-08-26"
@@ -145,6 +155,33 @@ status = "unknown"
 parameters = { value = { kind = "enum", values = ["verbatim", "clean"] } }
 conflicts = ["sound_events"]
 note = "Medical clean policy is unverified on this transport."
+
+[claims.scribe-direct.sound_events]
+status = "documented"
+observed_on = "2026-11-19"
+statement = "tag_audio_events annotates non-speech events in the transcript."
+sources = ["https://elevenlabs.io/docs/api-reference/speech-to-text/convert"]
+
+[claims.scribe-direct.text_policy]
+status = "documented"
+observed_on = "2026-11-19"
+statement = "no_verbatim removes disfluencies and non-speech sounds."
+sources = ["https://elevenlabs.io/docs/api-reference/speech-to-text/convert"]
+parameters.value = { kind = "enum", values = ["verbatim", "clean"] }
+
+[claims.scribe-direct.seed]
+status = "documented"
+observed_on = "2026-11-19"
+statement = "seed is a best-effort reproducibility hint."
+sources = ["https://elevenlabs.io/docs/api-reference/speech-to-text/convert"]
+parameters.value = { kind = "int", minimum = 0, maximum = 2147483647 }
+
+[claims.scribe-direct.word_confidence]
+status = "documented"
+observed_on = "2026-11-19"
+statement = "Word tokens can report native logprob."
+sources = ["https://elevenlabs.io/docs/api-reference/speech-to-text/convert"]
+output_scope = "word"
 
 [[cloud]]
 backend = "openrouter"
@@ -662,6 +699,35 @@ sources = [
     "https://openrouter.ai/api/v1/models/google/gemini-3.5-transcribe/endpoints",
 ]
 
+[[cloud]]
+backend = "elevenlabs"
+model = "scribe_v3"
+label = "ElevenLabs Scribe v3 (direct)"
+aa_wer = "unranked"
+note = """
+The direct batch endpoint is documented. The 2026-11-19 ElevenLabs comparison reports 6.5%
+versus MAI-Transcribe-2's 7.5% WER over its 60-language cohort. This vendor comparison is
+separate from independent preset evidence. Default API access is ineligible for ZDR."""
+media = "elevenlabs"
+zdr = false
+claims = ["scribe-direct"]
+
+[cloud.capabilities]
+language_hints = "any"
+keywords = true
+timestamps = true
+diarization = true
+
+[cloud.price]
+description = "USD 0.20/audio-hour base; admit USD 0.25/hour with keyterms, minimum 20 seconds per POST above 100 terms."
+usd = 0.20
+per = "hour"
+observed_on = "2026-11-19"
+sources = [
+    "https://elevenlabs.io/pricing/api",
+    "https://elevenlabs.io/docs/api-reference/speech-to-text/convert",
+]
+
 [presets.balanced]
 summary = "Cost/quality balance for agent-readable transcripts."
 routes = [
@@ -671,6 +737,7 @@ routes = [
     "openai:gpt-transcribe",
     "openai:gpt-4o-mini-transcribe-2025-12-15",
     "openai:gpt-4o-transcribe",
+    "elevenlabs:scribe_v3",
 ]
 
 [presets.best]
@@ -682,6 +749,7 @@ routes = [
     "openai:gpt-4o-transcribe",
     "openrouter:mistralai/voxtral-mini-transcribe",
     "openai:gpt-4o-mini-transcribe-2025-12-15",
+    "elevenlabs:scribe_v3",
 ]
 
 [presets.cheap]

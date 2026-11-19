@@ -127,6 +127,8 @@ def _attempt(data, evidence):
         "window": interval.get("id"),
         "requested_provider": data.get("requested_provider") or timing.get("requested_provider"),
         "timing_basis": timing.get("basis"),
+        **({"language": data.get("language"), "language_probability": data.get("language_probability")}
+           if "native_word_confidence" in data else {}),
         "evidence": _ref(evidence),
     }
 
@@ -235,6 +237,25 @@ def _reading_cost(data, inference, supplied):
             "attempts": list({a["evidence"]["path"]: a["evidence"] for a, _ in supplied}.values())}
 
 
+def _audio_events(plan, supplied):
+    if plan is None:
+        return []
+    chunks = {chunk.id: chunk for chunk in plan.plan.chunks}
+    clock, sample_rate = plan.plan.clock, plan.plan.sample_rate
+    events = []
+    for attempt, native in supplied:
+        if native is None or attempt["status"] != "succeeded" or attempt["window"] not in chunks:
+            continue
+        chunk = chunks[attempt["window"]]
+        for event in native.get("audio_events", ()):
+            timing = {key: clock.offset + (chunk.input_start + event[key]) * sample_rate * clock.rate
+                      for key in ("start", "end") if key in event}
+            events.append({"text": event["text"], "speaker_id": event.get("speaker_id"),
+                           "native": event, **timing, "route": attempt["route"],
+                           "window": chunk.id, "evidence": attempt["evidence"]})
+    return events
+
+
 def _reported(attempts, key):
     values = {a[key] for a in attempts if isinstance(a[key], str) and a[key].strip()}
     observed = next(iter(values)) if len(values) == 1 else None
@@ -296,6 +317,7 @@ def _reading(artifact, header, rows, records, attempts, pass_entry, contribution
     flag_rows = [row.to_dict() for row in rows if isinstance(row, ReviewFlag)]
     projection = Projection(header, tuple(row for row in rows if isinstance(row, Utterance)), coverage, ())
     coverage_info = coverage_summary(projection, references=[{"path": artifact.path}], planned=plan)
+    audio_events = _audio_events(plan, supplied)
     return {
         "id": str(header.id), "member": artifact.to_dict(), "projection_schema": header.schema,
         "producer": producer, "status": pass_entry.get("status") or
@@ -313,6 +335,7 @@ def _reading(artifact, header, rows, records, attempts, pass_entry, contribution
                          "input_readings": [item["path"] for item in contribution.data["consumed"]
                                             if item["path"].startswith("projections/")]} if contribution else None,
         "utterances": utterances,
+        **({"audio_events": audio_events} if audio_events else {}),
         "coverage": {**coverage_info, "records": [row.to_dict() for row in coverage]},
         "review_flags": flag_rows,
     }

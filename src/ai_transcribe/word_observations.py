@@ -14,21 +14,19 @@ from .domain import (EvidenceRecord, IdKind, OpaqueId, Producer, Reference, Sha2
 
 SCHEMA = "ai-transcribe-word-observations/1"
 PRODUCER = Producer("ai-transcribe.word-observations", "1")
-# Only a word whose timing its producer supplied carries that producer's native field:
-# faster-whisper engine words their probability, accepted OpenRouter words the
-# provider's confidence. Aligned, untimed and derived words carry none.
-NATIVE = {TimingOrigin.ENGINE: ("probability", "engine-probability"),
-          TimingOrigin.CLOUD_WORD: ("confidence", "provider-0-1")}
-SCALES = dict(NATIVE.values())
+# Only a word whose timing its producer supplied carries that producer's native value.
+NATIVE = {TimingOrigin.ENGINE: ("probability",), TimingOrigin.CLOUD_WORD: ("confidence", "logprob")}
+SCALES = {"probability": "engine-probability", "confidence": "provider-0-1", "logprob": "provider-logprob"}
+
+
+def _valid(field, value):
+    return (type(value) in (int, float) and math.isfinite(value)
+            and (value <= 0 if field == "logprob" else 0 <= value <= 1))
 
 
 def native_confidence(word, origin):
     """The native `(field, value)` a producer supplied for one of its own words, or None."""
-    field = NATIVE.get(origin, (None,))[0]
-    value = word.get(field) if field else None
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
-        return None
-    return field, value
+    return next(((field, word[field]) for field in NATIVE.get(origin, ()) if _valid(field, word.get(field))), None)
 
 
 def _producers(projection, requests, local_route, catalog_view):
@@ -41,8 +39,8 @@ def _producers(projection, requests, local_route, catalog_view):
     if local_route is not None:
         candidate = next((row for row in catalog.LOCAL_CANDIDATES if row.engine == local_route.engine
                           and row.model == local_route.model), None)
-        producer = (local_route.id, local_route.model_digest or local_route.model,
-                    supports(candidate, "word_confidence", {}))
+        model = local_route.model_digest or local_route.model
+        producer = (local_route.id, model, supports(candidate, "word_confidence", {}), model)
         return {window: producer for window in windows}
     final = {r["interval"]["id"]: r for r in requests if r.get("status") == "succeeded"}
     routes = {f"{row.backend}:{row.model}": row
@@ -50,6 +48,9 @@ def _producers(projection, requests, local_route, catalog_view):
 
     def producer(request):
         route = request["route"]
+        if request.get("native_word_confidence") == "logprob":
+            model = request.get("reported_model")
+            return route, model, True, model or request.get("attempt_id")
         row = routes.get(route)
         timing = request.get("timing") or {}
         model = timing.get("reported_model")
@@ -60,7 +61,7 @@ def _producers(projection, requests, local_route, catalog_view):
                 transport=row.backend, model=model, provider=timing.get("reported_provider"),
                 options=timing.get("provider_options", {}), response_format=shape.response_format,
                 granularities=shape.granularities) for q in row.features["word_confidence"].qualifications)
-        return route, model, supported
+        return route, model, supported, model
 
     return {window: producer(final[window]) for window in windows if window in final}
 
@@ -76,9 +77,9 @@ def observe_words(projection, *, inference, requests=(), local_route=None, catal
     producers = _producers(projection, requests, local_route, catalog_view)
     observed = {}
     for utterance_id, index, window, field, value in projection.word_confidence:
-        route, model, supported = producers.get(window, (None, None, False))
-        if supported and model:
-            observed.setdefault(window, []).append((utterance_id, index, f"{route}@{model}", field, value))
+        route, _, supported, scope = producers.get(window, (None, None, False, None))
+        if supported and scope:
+            observed.setdefault(window, []).append((utterance_id, index, f"{route}@{scope}", field, value))
     units = projection.header.options.get("source_units", {})
     by_window = {}
     for utterance in projection.utterances:
@@ -99,7 +100,7 @@ def observe_words(projection, *, inference, requests=(), local_route=None, catal
     words, sources = [], {}
     for window in sorted(observed):
         for utterance_id, index, comparable, field, value in observed[window]:
-            route, model, _ = producers[window]
+            route, model, _, _ = producers[window]
             sources[comparable] = {"route": route, "model": model, "inference": inference.to_dict()}
             words.append({"utterance_id": utterance_id, "index": index, "confidence": {
                 "native_field": field, "value": value, "scale": SCALES[field],
@@ -139,9 +140,9 @@ def verify(header, rows, read):
         if type(index) is not int or not 0 <= index < len(words) or (item["utterance_id"], index) in seen:
             raise ValueError("Word observation addresses no distinct projected word")
         seen.add((item["utterance_id"], index))
-        field, scale = NATIVE.get(words[index].timing_origin, (None, None))
+        field = confidence["native_field"]
         value = confidence["value"]
-        if (confidence["native_field"] != field or confidence["scale"] != scale
+        if (field not in NATIVE.get(words[index].timing_origin, ()) or confidence["scale"] != SCALES[field]
                 or confidence["calibration"] != "uncalibrated" or confidence["comparable_within"] not in data["producers"]
-                or type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1):
+                or not _valid(field, value)):
             raise ValueError("Word observation must keep its producer's native value for a word it timed")

@@ -758,7 +758,7 @@ def _run(request, hashes, directory, store, policy, runner, worker, http_transpo
                 backends = set()
                 if not request["routing.offline"]:
                     engine = named_route(request)[0]
-                    backends.update(("openai", "openrouter") if request["routing.backend"] == "auto" and engine is None
+                    backends.update(keys.BACKENDS if request["routing.backend"] == "auto" and engine is None
                                     else (engine or request["routing.backend"],))
                     backends.update(route_selector(spec)[0] for spec in request["routing.also"])
                 credentials = {backend: keys.configured(backend) for backend in backends if backend in keys.BACKENDS}

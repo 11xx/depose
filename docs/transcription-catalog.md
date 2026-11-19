@@ -10,6 +10,7 @@ transcription and the local alignment stage have their own runtime contracts.
 | `openrouter:microsoft/mai-transcribe-2` | Leads balanced and best. Strong benchmark and technical-transcript evidence, qualified timing and Azure diarization, and a ZDR-listed endpoint. |
 | `openrouter:mistralai/voxtral-mini-transcribe` | Established balanced fallback with a verified media path and ZDR-listed EU endpoint. |
 | `openrouter:elevenlabs/scribe-v2` | Designated evidence route with qualified native timing and word confidence. A leading accuracy comparator. |
+| `elevenlabs:scribe_v3` | Direct recorded-audio route with a documented wire contract. Last in balanced and best where policy permits. |
 | `openai:gpt-transcribe` | Designated readable route and established direct option for prompt, keyword and language hints. |
 | `openai:gpt-4o-mini-transcribe-2025-12-15` | Lower-cost, faster direct fallback with prompt and language support. |
 | `openai:gpt-4o-transcribe` | Higher-accuracy direct plain-transcription fallback in the same family. |
@@ -39,6 +40,27 @@ requires retained observations of the actual transport and response.
 - [October roster observation](stt-roster-2026-10-21.md)
 - [November roster observation](stt-roster-2026-11-10.md)
 - [November price observation](stt-prices-2026-11-15.md)
+
+## Direct ElevenLabs Scribe v3
+
+Select `--model elevenlabs:scribe_v3` or add it with `--also elevenlabs:scribe_v3`.
+The direct route is eligible for recorded-audio use without a ZDR requirement.
+Dictation and notes require ZDR. The evidence use case continues to designate
+the qualified Scribe v2 route through OpenRouter.
+
+The 2026-11-19 [ElevenLabs API price table](https://elevenlabs.io/pricing/api)
+lists $0.20 per audio hour and a $0.050 per hour keyterm add-on. The
+[conversion reference](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
+specifies a 20% add-on and a per-request 20-second billing minimum above 100
+keyterms. Admission uses the higher total of $0.25 per hour with keyterms and
+applies the minimum separately to each POST, including chunks and retries.
+Additional passes draw from the same job budget. The plan estimates one
+upload of the source duration and dispatch checks each actual attempted upload.
+Provider credit counts establish no USD charge.
+
+The 2026-11-19 [ElevenLabs comparison](https://elevenlabs.io/speech-to-text-api)
+reports 6.5% WER for Scribe v3 and 7.5% for MAI-Transcribe-2 over the vendor's
+60-language cohort. The preset order uses separate independent evidence.
 
 ## Exact OpenRouter IDs
 
@@ -76,10 +98,9 @@ credentials. An atomic file under `$XDG_STATE_HOME/ai-transcribe` (default
 A failed lookup keeps the prior observation. If fetches overlap, the newer
 observation wins per model and the other verified prices are preserved.
 
-Refresh covers corroborated standard duration prices. Separately labeled
-AssemblyAI prompted and ElevenLabs keyterm audio rates apply to options the
-OpenRouter adapter does not send. Direct-provider rates
+Refresh covers corroborated standard duration prices. Direct-provider rates
 and rows with manually sourced promotions retain their sources and dates.
+OpenRouter refresh quotes its standard duration tariff.
 Public token prices cannot renew a duration estimate derived from billing.
 Comparisons use standard rates. Planned and dispatched costs use the
 documented promotional rate through its last day when applicable. Before each

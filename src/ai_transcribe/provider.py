@@ -17,6 +17,7 @@ from .domain import (
     ProviderFailure, Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none,
     cost_upper_bound, json_bytes,
 )
+from .adapters.cloud import CLOUD, input_error
 from .adapters.local import ALIGNMENT_ENGINE, DEFAULT_ENGINE, LOCAL, local_adapter
 from .adapters.openrouter_timing import provider_options
 from .cloud_retry import OPTIONS as RETRY_OPTIONS
@@ -188,7 +189,8 @@ def estimate_usd(duration_seconds: float, usd_per_minute: float) -> float:
 
 def _price(rate: float | None, description: str, local: bool, query: Audio,
            policy: ProviderPolicy, snapshot: dict, snapshot_digest: Sha256, *,
-           observed_on: str | None = None, sources: tuple[str, ...] = ()) -> tuple[dict, CostEstimate, EligibilityCheck]:
+           observed_on: str | None = None, sources: tuple[str, ...] = (),
+           billable_seconds: float | None = None) -> tuple[dict, CostEstimate, EligibilityCheck]:
     observed = observed_on or snapshot["date"]
     try:
         age = (date.fromisoformat(policy.scope()["as_of"]) - date.fromisoformat(observed)).days
@@ -197,7 +199,7 @@ def _price(rate: float | None, description: str, local: bool, query: Audio,
         fresh = False
     known = rate is not None and math.isfinite(rate) and rate >= 0
     verifiable = known and (local or fresh)
-    estimate = estimate_usd(query.duration_seconds, rate) if verifiable else None
+    estimate = estimate_usd(query.duration_seconds if billable_seconds is None else billable_seconds, rate) if verifiable else None
     if estimate is not None and not math.isfinite(estimate):
         estimate, verifiable = None, False
     cost = CostEstimate(query.duration_seconds, rate if verifiable else None, estimate, policy.max_cost_usd)
@@ -211,7 +213,7 @@ def _price(rate: float | None, description: str, local: bool, query: Audio,
 
 
 def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
-                snapshot_digest: Sha256) -> tuple[dict, CostEstimate, EligibilityCheck]:
+                snapshot_digest: Sha256, *, upload_seconds=None) -> tuple[dict, CostEstimate, EligibilityCheck]:
     """A cloud row's price evidence, estimate and price check at the rate charged on the policy's date.
 
     A promotion is charged through its last day and the standard rate after it. The evidence of a row
@@ -225,8 +227,22 @@ def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
     def per_minute(usd_per_1000min):
         return cost_upper_bound(Fraction(str(usd_per_1000min)) / 1000) if usd_per_1000min is not None else None
 
-    evidence, cost, check = _price(per_minute(charged.usd_per_1000min), row.price, False, query, policy, snapshot,
-                                   snapshot_digest, observed_on=charged.observed_on, sources=charged.sources)
+    rate = per_minute(charged.usd_per_1000min)
+    duration = query.duration_seconds
+    tariff = getattr(CLOUD.get(row.backend), "tariff", None)
+    terms = len(policy.request["hints.keywords"])
+    details = {}
+    if tariff is not None and charged.usd_per_1000min is not None:
+        exact = Fraction(str(charged.usd_per_1000min)) / 1000
+        adjusted, duration, details = tariff(exact, duration, terms)
+        rate = cost_upper_bound(adjusted)
+    evidence, cost, check = _price(rate, row.price, False, query, policy, snapshot,
+                                   snapshot_digest, observed_on=charged.observed_on, sources=charged.sources,
+                                   billable_seconds=duration)
+    if details:
+        evidence["tariff"] = {**details, "billable_seconds": duration}
+        if upload_seconds is not None:
+            evidence["tariff"]["request_billable_seconds"] = max(upload_seconds, details["minimum_billable_seconds"])
     if row.public_quote is not None:
         evidence["public_quote"] = row.public_quote
     if row.promotion is not None:
@@ -266,7 +282,8 @@ def _cloud_routes(query, policy, view):
         capabilities = row.capabilities
         segment = "native" if native_timing(row, "segment", policy) else "chunk-only"
         word = "native" if native_timing(row, "word", policy) else "unavailable"
-        supported = ((policy.timing != "segment" or segment == "native")
+        supported = (input_error(row.backend, request) is None
+                     and (policy.timing != "segment" or segment == "native")
                      and (policy.timing != "word" or word == "native" or _aligner_available(policy))
                      and (request["hints.prompt"] is None or capabilities.prompt)
                      and (not request["hints.keywords"] or capabilities.keywords)

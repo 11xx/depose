@@ -4,16 +4,21 @@ import json
 import re
 from dataclasses import replace
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
 import support
 from ai_transcribe import catalog
+from ai_transcribe.adapters.cloud import cloud_adapter
+from ai_transcribe.adapters.contract import AudioPayload
 from ai_transcribe.catalog import data, presets
 from ai_transcribe.catalog.features import support_matrix
 from ai_transcribe.cloud import _multipart
 from ai_transcribe.cloud_timing import normalize, structured_request
 from ai_transcribe.domain import Sha256
+from ai_transcribe.provider import ProviderPolicy
+from ai_transcribe.setups import resolve
 from support.project import fixture
 
 pytestmark = pytest.mark.production_catalog
@@ -66,8 +71,16 @@ def test_the_support_matrix_and_the_default_requests_are_the_retained_ones():
     requests = {}
     for row in catalog.cloud_candidates():
         kind = "diarized" if row.capabilities.diarization else "verbose_word" if row.capabilities.timestamps else "json"
-        requests[f"{row.backend}:{row.model}"] = structured_request(row) if row.backend == "openrouter" else {
-            "kind": kind, "sha256": str(Sha256.of(_multipart(row.model, kind, b"fixture-audio", "ogg").body))}
+        route = f"{row.backend}:{row.model}"
+        if row.backend == "openrouter":
+            requests[route] = structured_request(row)
+        elif row.backend == "openai":
+            requests[route] = {"kind": kind,
+                               "sha256": str(Sha256.of(_multipart(row.model, kind, b"fixture-audio", "ogg").body))}
+        else:
+            options = SimpleNamespace(policy=ProviderPolicy(resolve()), speakers=None, languages=(), keywords=())
+            wire = cloud_adapter(row.backend).request(row, AudioPayload(b"fixture-audio", "ogg"), options)
+            requests[route] = {"kind": "multipart", "sha256": str(Sha256.of(wire.body))}
     retained = json.loads((features / "default-requests.json").read_bytes())
     assert requests == {route: retained[route] for route in requests}
 

@@ -151,7 +151,7 @@ def _response_costs(response, whole, backend, *, wall):
     truncated = response.truncated or len(response.body) > RESPONSE_MAX_BYTES
     retry_after = response.headers.get("retry-after")
     return Computed(billing(replace(response, truncated=truncated), whole, backend),
-                    _reported_cost(whole) if whole is not None else None,
+                    _reported_cost(whole, backend) if whole is not None else None,
                     _seconds(retry_after, wall) if retry_after is not None else None)
 
 
@@ -230,9 +230,19 @@ class HTTPTransport:
             session.client.cookies.clear()
 
     def __call__(self, request: HTTPRequest) -> HTTPResponse:
-        secret = self.key(request.backend)
-        headers = {"Content-Type": request.content_type, "Accept-Encoding": "identity",
-                   "Authorization": f"Bearer {secret}"}
+        authorization = getattr(cloud_adapter(request.backend), "authorization", None)
+        secret = None
+
+        def key():
+            nonlocal secret
+            secret = self.key(request.backend)
+            return secret
+
+        try:
+            auth = authorization(request.url, key) if authorization else {"Authorization": f"Bearer {key()}"}
+        except ValueError as exc:
+            raise TransportUnavailable() from exc
+        headers = {"Content-Type": request.content_type, "Accept-Encoding": "identity", **auth}
         timeout = httpx.Timeout(120, connect=30)
         body_sent = self.transport is not None
 
@@ -301,8 +311,11 @@ def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view):
     view = pinned_view if pinned_view is not None else catalog.read_view()
     snapshot = view.snapshot
     candidate = view.candidate(route.backend, route.model)
-    price, cost, check = cloud_price(candidate, Audio(route.cost.duration_seconds), context.policy, snapshot, view.digest)
-    estimate = estimate_usd(chunk.input_end - chunk.input_start, cost.usd_per_minute) if check.passed else None
+    upload_seconds = chunk.input_end - chunk.input_start
+    price, cost, check = cloud_price(candidate, Audio(route.cost.duration_seconds), context.policy, snapshot,
+                                   view.digest, upload_seconds=upload_seconds)
+    billable = price.get("tariff", {}).get("request_billable_seconds", upload_seconds)
+    estimate = estimate_usd(billable, cost.usd_per_minute) if check.passed else None
     committed = float(context.budget.committed_usd)
     over_budget = check.passed and (context.budget.exceeds(estimate, context.policy.max_cost_usd)
         or first_chunk and context.budget.exceeds(cost.estimated_usd, context.policy.max_cost_usd))
@@ -422,7 +435,10 @@ def original_transport(route, context):
                    "path": path}]
 
 
-def _reported_cost(raw):
+def _reported_cost(raw, backend=None):
+    observe_cost = getattr(CLOUD.get(backend), "reported_cost_usd", None)
+    if observe_cost is not None:
+        return observe_cost(raw)
     usage = raw.get("usage")
     value = usage.get("cost", usage.get("total_cost")) if isinstance(usage, dict) else None
     value = raw.get("cost") if value is None else value
@@ -641,7 +657,9 @@ class CloudEngine:
                             if pace.interval > 0 and pace.learned == learned:
                                 pace.rate_limit_eligible = True
                     retryable = (response.status in TRANSIENT and treatment == "documented-unbilled"
-                                 or edge_retryable(response.status, treatment, route.backend))
+                                 or edge_retryable(response.status, treatment, route.backend)
+                                 or treatment == "unverified" and getattr(
+                                     self.adapter, "retry_unverified", lambda _: False)(response.status))
                     request_data.update(self.adapter.refusal(candidate, response.status, request.provider_options))
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
@@ -715,9 +733,9 @@ class CloudEngine:
                     attempt_problems = (exc.problem,)
                 if raw is not None:
                     request_data.update((reading or observations(route.id, raw)).observations(),
-                                        provider_reported_cost_usd=_reported_cost(raw))
+                                        provider_reported_cost_usd=_reported_cost(raw, route.backend))
                 if sent:
-                    actual = _reported_cost(raw) if raw is not None else withheld_cost
+                    actual = _reported_cost(raw, route.backend) if raw is not None else withheld_cost
                     cost_index = len(context.budget.reported_costs)
                     context.budget.reported_costs.append(actual)
                     context.budget.observe(request_estimate, actual)

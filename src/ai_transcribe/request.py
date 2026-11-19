@@ -253,7 +253,7 @@ FIELDS: tuple[Field, ...] = (
     Field("routing.offline", "boolean", False, "Local source and local engines only, with no model download",
           flag="--offline"),
     Field("routing.backend", "choice", "auto", "Restrict automatic selection to one backend; `auto` follows "
-          "routing.prefer", choices=("auto", "local", "openai", "openrouter"), flag="--backend"),
+          "routing.prefer", choices=("auto", "local", "openai", "openrouter", "elevenlabs"), flag="--backend"),
     Field("routing.preset", "text", "balanced", "Catalog preset whose candidates automatic selection tries",
           flag="--preset"),
     Field("routing.sort", "choice", "preset", "Order of a preset's cloud candidates: as the preset lists them, or "

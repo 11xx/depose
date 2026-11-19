@@ -69,7 +69,8 @@ def billing(response, raw, backend):
     costs = [raw.get("cost")]
     if isinstance(usage, dict):
         costs.extend((usage.get("cost"), usage.get("total_cost")))
-    if any(value is not None and (type(value) not in (int, float) or
+    adapter = CLOUD.get(backend)
+    if not hasattr(adapter, "reported_cost_usd") and any(value is not None and (type(value) not in (int, float) or
             not math.isfinite(value) or value != 0) for value in costs):
         return "reported-charge"
     if any(raw.get(key) for key in ("text", "segments", "words", "choices")):
@@ -78,6 +79,5 @@ def billing(response, raw, backend):
         return "unverified"
     if response.status in TRANSIENT and not isinstance(raw.get("error"), dict):
         return "unverified"
-    adapter = CLOUD.get(backend)
     return ("documented-unbilled" if adapter and adapter.failed_transient_unbilled and response.status in TRANSIENT
             else "unverified")

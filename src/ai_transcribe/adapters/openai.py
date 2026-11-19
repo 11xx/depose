@@ -5,9 +5,8 @@ from typing import Any
 
 from ..cloud_text import WordAssignmentError, assign_words, text_key, text_segments
 from ..cloud_turns import speaker_label
-from ..domain import Sha256, json_bytes
 from ..stage_tools import invalid
-from .contract import HTTPRequest
+from .multipart import multipart_request
 from .response import observations, speaker_evidence
 
 OPENAI_ENDPOINT = "https://api.openai.com/v1/audio/transcriptions"
@@ -58,15 +57,7 @@ def _openai_form_data(
 
 def multipart(model, response_kind, audio, extension, *, languages=(), prompt=None, keywords=()):
     fields = _openai_form_data(model=model, response_kind=response_kind, language=languages, prompt=prompt, keywords=keywords)
-    boundary = "ai-transcribe-" + str(Sha256.of(json_bytes(fields) + audio))
-    parts = []
-    for name, value in fields.items():
-        for item in value if isinstance(value, list) else (value,):
-            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{item}\r\n'.encode())
-    mime = {"m4a": "audio/mp4", "ogg": "audio/ogg", "wav": "audio/wav", "mp3": "audio/mpeg"}[extension]
-    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.{extension}"\r\nContent-Type: {mime}\r\n\r\n'.encode() + audio + b"\r\n")
-    parts.append(f"--{boundary}--\r\n".encode())
-    return HTTPRequest("openai", OPENAI_ENDPOINT, f"multipart/form-data; boundary={boundary}", b"".join(parts))
+    return multipart_request("openai", OPENAI_ENDPOINT, fields, audio, extension)
 
 
 def native(raw, chunk, request_data=None):

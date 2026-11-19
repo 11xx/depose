@@ -166,20 +166,28 @@ or text. Missing generation identity or inconsistent timing still degrades the
 observation explicitly. Diarization and keyword hints remain unsupported by this
 adapter; a provider feature does not silently enable an unverified output.
 
-Word times, chunk-local speaker labels, confidence observations and timed sound
-events are useful candidates for attributed evidence. Sound events need a
-separate observation track so laughter and footsteps do not become spoken words;
-speaker IDs need chunk scope until a separate pass links them across a recording.
-Provider confidence values require retained provenance rather than comparison
-across models. These outputs do not establish exhaustive sound-event coverage
-or reliable absence of an event.
+The direct [ElevenLabs conversion endpoint](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
+accepts recorded audio as multipart with `model_id=scribe_v3`. The first
+`--language` sets the primary language and subsequent hints set secondary
+languages. Repeat `--keyword` for up to 1,000 keyterms. A free-text prompt is
+unsupported. `--speakers` requests chunk-local diarization and the wire
+requests word timestamps. Segment boundaries can be derived from those
+word intervals. The provider's native word `logprob` retains its scale
+and can be exported with `--word-confidence optional`. If a response omits
+model identity, its log probabilities are scoped to that attempt.
 
-[ElevenLabs' direct API](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
-also offers entity detection and keyterm prompting. OpenRouter's accepted Scribe
-option list excludes both and ignores unlisted keys. Entity spans could support
-indexing and a derived redacted view while preserving original evidence, but
-require a supported transport and their own attribution contract. The medical
-variant targets clinical terminology; general-purpose benefit is unmeasured.
+The bundle retains the full provider response. Text comes from the
+authoritative transcript, and spacing and audio-event tokens are excluded
+from the lexical word list. The verified view includes observed audio events
+with their own source-clock times and dispatch evidence. Speaker IDs appear
+only when supplied. Language codes and any reported language probability
+remain attributed to the attempt.
+
+Speaker-count bounds, event tagging, text policy, seed, number formatting,
+and character timestamps are documented provider controls. Required requests
+for a layer or parameter without an available request contract are refused.
+Synthetic fixtures exercise the documented wire shape. Live feature
+qualification requires retained observations of actual dispatches.
 
 Eligibility is independent of qualification. Each route reports separate checks
 for offline mode, engine installation, model verification, credential presence,

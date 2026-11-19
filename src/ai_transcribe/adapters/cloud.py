@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from .contract import AudioPayload, HTTPRequest, ProviderAdapter
+from .elevenlabs import ELEVENLABS
 from .openai import OPENAI
 from .openrouter import OPENROUTER
 
@@ -20,7 +21,7 @@ class CloudAdapter(ProviderAdapter[Any, AudioPayload, Any, HTTPRequest, dict], P
     def plannable_layers(self, candidate, *, timing, speakers, mai_diarization): ...
 
 
-CLOUD: dict[str, CloudAdapter] = {"openai": OPENAI, "openrouter": OPENROUTER}
+CLOUD: dict[str, CloudAdapter] = {adapter.backend: adapter for adapter in (OPENAI, OPENROUTER, ELEVENLABS)}
 
 
 def cloud_adapter(backend):
@@ -31,3 +32,7 @@ def generation_route(route):
     backend, separator, _ = route.partition(":")
     adapter = CLOUD.get(backend) if separator else None
     return adapter is not None and adapter.generation_url is not None
+
+def input_error(backend, request):
+    validate = getattr(CLOUD.get(backend), "input_error", None)
+    return validate(request) if validate else None

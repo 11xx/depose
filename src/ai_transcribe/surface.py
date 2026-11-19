@@ -50,6 +50,7 @@ from .summary import PRODUCER, summarize
 from .passes import (align_stage, identify_language_stage, record_pass, select_layers_stage, layer_outcomes_stage, partial_windows,
                      controlled_partial, job_outcome, speaker_layer, word_confidence_layer, layer_incomplete)
 from .word_observations import observe_words
+from .adapters.cloud import input_error
 
 
 def route_selector(spec):
@@ -68,7 +69,8 @@ def route_selector(spec):
     else:
         model = spec
         engine = next((row.engine for row in catalog.LOCAL_CANDIDATES if row.model == model), None) or (
-            "openrouter" if "/" in model else "openai")
+            next((row.backend for row in catalog.cloud_candidates() if row.model == model), None)
+            or ("openrouter" if "/" in model else "openai"))
     if engine in {row.engine for row in catalog.LOCAL_CANDIDATES} and model:
         return engine, model, None
     if engine == "openrouter" and exact_id(model):
@@ -148,6 +150,8 @@ def _validate_hints(policy, engine, model):
     candidate = next((row for row in catalog.cloud_candidates() if row.backend == engine and row.model == model), None)
     if candidate is None and engine == "openrouter":
         return  # Exact-ID routes are admitted for plain text by the pass resolver.
+    if reason := input_error(engine, request):
+        raise ValueError(reason)
     capabilities = candidate.capabilities if candidate else None
     local = next((row for row in catalog.LOCAL_CANDIDATES if row.engine == engine and row.model == model), None)
     languages = request["hints.languages"]
