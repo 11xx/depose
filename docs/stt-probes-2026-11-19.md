@@ -14,7 +14,7 @@ Two 60-second mono clips contain twelve synthetic English passages spoken by two
 | Parakeet Ultra | 1 | 20 | 8 | 34 |
 | Parakeet TDT 0.6B v3 | 2 | 19 | 7 | 33 |
 
-The October comparison used an 8,416-second podcast, platform captions and blind range judgments. Its recording has no established public-domain license in the comparison record. These synthetic scripts provide a known reference on different material. Direct Scribe v3 returned HTTP 401 before producing a transcript because its key lacked the Speech to Text permission. The vendor separately reports 6.5% WER for Scribe v3 and 7.5% for MAI-Transcribe-2 on its 60-language comparison. [October technical comparison](stt-technical-2026-10-22.md) · [ElevenLabs comparison](https://elevenlabs.io/speech-to-text-api)
+The October comparison used an 8,416-second podcast, platform captions and blind range judgments. Its recording has no established public-domain license in the comparison record. These synthetic scripts provide a known reference on different material. Direct Scribe v3 has no measured score. Both submissions of the five-second baseline returned HTTP 401. The first response named a missing Speech to Text permission. After that permission was enabled, the second reported that Free Tier access was disabled. Neither submission returned text. The vendor separately reports 6.5% WER for Scribe v3 and 7.5% for MAI-Transcribe-2 on its 60-language comparison. [October technical comparison](stt-technical-2026-10-22.md) · [ElevenLabs comparison](https://elevenlabs.io/speech-to-text-api)
 
 ## Media and capabilities
 
@@ -51,4 +51,4 @@ Ten of the 27 timed attempts completed. All other attempts returned 429. The sma
 
 ## Billing and provenance
 
-OpenRouter received 97 requests. Its 58 successful responses reported USD 0.03919975 in total. Read-only generation lookups verified supplier and model identity for all 58. The remaining 27 rate limits and 12 validation refusals did not report a charge. A conservative ledger retains reservations for those attempts. Direct ElevenLabs rejected one upload with a missing-permission response and supplied no billing observation. The tested clips contained only locally synthesized speech, with a synthesized tone in the feature fixture.
+OpenRouter received 97 requests. Its 58 successful responses reported USD 0.03919975 in total. Read-only generation lookups verified supplier and model identity for all 58. The remaining 27 rate limits and 12 validation refusals did not report a charge. A conservative ledger retains reservations for those attempts. Neither direct ElevenLabs response included a credit charge. The tested clips contained only locally synthesized speech, with a synthesized tone in the feature fixture.
