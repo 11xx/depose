@@ -11,6 +11,7 @@ from .rows import (MediaPolicy, ModelCandidate, ModelCapabilities, Preset, Promo
 _SHIPPED = shipped()
 PRESET_SNAPSHOT_DATE = _SHIPPED.snapshot_date
 DICTATION_ROUTES = _SHIPPED.dictation_routes
+SETUP_ROUTES = {"protected": DICTATION_ROUTES, "evidence": _SHIPPED.evidence_routes}
 # Each use case designates one catalog model, the candidate with its unique highest
 # positive leaning; --for selects that model the way an explicit --model does.
 USE_CASES = _SHIPPED.use_cases
@@ -116,8 +117,9 @@ def _capability_tags(candidate: ModelCandidate) -> str:
         tags.append("diarize")
     if candidate.auto_requires_language_hint:
         tags.append("auto:language-required")
-    tags.extend(name for name, support in candidate.features.items()
-                if support.status == "qualified" and name not in ("timing",))
+    tags.extend("inline-events" if support.output_scope == "inline-text" else name
+                for name, support in candidate.features.items()
+                if support.status == "qualified" and name != "timing")
     return ",".join(tags) or "plain"
 
 

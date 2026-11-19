@@ -25,6 +25,7 @@ class HTTPRequest:
     content_type: str
     body: bytes
     provider_options: dict = field(default_factory=dict)
+    transcription_controls: dict | None = None
 
     def snapshot(self, payload_artifact):
         return {"backend": self.backend, "method": "POST", "url": self.url,

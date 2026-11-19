@@ -13,7 +13,7 @@ from .domain import (
     ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Recovery,
     ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none, json_bytes,
 )
-from .feature_requests import preferred as preferred_features, required as required_features, supports
+from .feature_requests import preferred as preferred_features, required as required_features, supports_request
 from .region_policy import route_region_policy
 from .provider import ProviderPolicy, RouteObservation, _observe, unverifiable_price
 
@@ -222,16 +222,20 @@ def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False)
                                   if sort == "speed" else 0, key))
         cloud = tuple(key for key in dict.fromkeys(identifiers) if key in by_id
                       and backend in ("auto", by_id[key].backend)
-                      and (not layer_pool or not ranked[key].explicit_only))
-        if policy.cloud_route_order:
-            cloud = tuple(key for key in policy.cloud_route_order if key in by_id
+                      and not ranked[key].explicit_only)
+        setup_order = request["routing.setup_order"] if backend in ("auto", "openrouter") else None
+        cloud_order = policy.cloud_route_order or catalog.presets.SETUP_ROUTES.get(setup_order, ())
+        if cloud_order and layer_pool and setup_order == "evidence":
+            cloud_order = (*cloud_order, *(key for key in cloud if key not in cloud_order))
+        if cloud_order:
+            cloud = tuple(key for key in cloud_order if key in by_id and not ranked[key].explicit_only
                           and backend in ("auto", by_id[key].backend))
         prefer = preferred_features(policy.features)
         if prefer:
             # Routes honoring more preferred features lead their kind; kinds keep their order.
             def honored(identifier):
                 row = _candidate(by_id[identifier], policy.catalog_view)
-                return -sum(supports(row, name, spec, timing=policy.timing) for name, spec in prefer.items())
+                return -sum(supports_request(row, name, spec, policy) for name, spec in prefer.items())
             local = tuple(sorted(local, key=honored))
             if not policy.cloud_route_order:
                 cloud = tuple(sorted(cloud, key=honored))
@@ -312,7 +316,7 @@ def _feature_decisions(route, policy):
         return None
     row = _candidate(route, policy.catalog_view)
     return {name: {"mode": spec.get("mode", "require"),
-                   "decision": "apply" if supports(row, name, spec, timing=policy.timing) else "unsupported"}
+                   "decision": "apply" if supports_request(row, name, spec, policy) else "unsupported"}
             for name, spec in policy.features.items()}
 
 

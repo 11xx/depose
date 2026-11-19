@@ -56,26 +56,28 @@ class Qualified:
     reported_model: str
     reported_provider: str
     provider_options: Mapping[str, object]
-    response_format: str
+    response_format: str | None
     granularities: tuple[str, ...]
     establishes: tuple[str, ...]
     observed_on: str
     fixture: str
     fixture_sha256: str
+    top_level: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self):
         date.fromisoformat(self.observed_on)
         Sha256.parse(self.fixture_sha256)
         path = PurePosixPath(self.fixture)
         if (self.transport != "openrouter" or not all((self.requested_model, self.requested_provider,
-                self.reported_model, self.reported_provider, self.establishes, self.response_format))
+                self.reported_model, self.reported_provider, self.establishes))
                 or not self.fixture or path.is_absolute() or ".." in path.parts):
             raise ValueError("qualification needs an exact transport, supplier identity and retained fixture")
         json_bytes(dict(self.provider_options))
 
-    def matches(self, *, transport, model, provider, options, response_format, granularities):
+    def matches(self, *, transport, model, provider, options, response_format, granularities, top_level=None):
         return (transport == self.transport and model == self.reported_model and provider == self.reported_provider
                 and json_bytes(options) == json_bytes(dict(self.provider_options))
+                and json_bytes(top_level or {}) == json_bytes(dict(self.top_level))
                 and response_format == self.response_format and tuple(granularities) == self.granularities)
 
 
@@ -119,7 +121,11 @@ class FeatureSupport:
             raise ValueError("contract support rests on the request contract, not a document")
 
     def to_dict(self):
-        return {**asdict(self), "available": self.status in AVAILABLE}
+        data = asdict(self)
+        for shape in data["qualifications"]:
+            if not shape["top_level"]:
+                del shape["top_level"]
+        return {**data, "available": self.status in AVAILABLE and self.output_scope != "inline-text"}
 
 
 @dataclass(frozen=True)
@@ -188,14 +194,20 @@ def cloud_support(candidate):
     details = tuple(detail for detail in ("segment", "word")
                     if candidate.timing_basis(detail) not in ("chunk-only", "unavailable"))
     result["timing"] = _timing(backend, details)
+    def qualification(shape, establishes):
+        return Qualified(backend, candidate.model, shape.requested_provider, shape.reported_model,
+                         shape.reported_provider, shape.provider_options, shape.response_format,
+                         shape.granularities, establishes, shape.observed_on, shape.fixture,
+                         shape.fixture_sha256, shape.top_level)
+
     timing = candidate.structured_timing
+    shapes = tuple(shape for shape in (timing, candidate.speaker_timing, candidate.clean_timing) if shape)
     if timing:
-        q = Qualified(backend, candidate.model, timing.requested_provider, timing.reported_model, timing.reported_provider,
-            timing.provider_options, timing.response_format, timing.granularities, ("native-timing",),
-            timing.observed_on, timing.fixture, timing.fixture_sha256)
-        result["timing"] = FeatureSupport("timing", backend, "qualified", qualifications=(q,),
+        result["timing"] = FeatureSupport("timing", backend, "qualified",
+            qualifications=tuple(qualification(shape, ("native-timing",)) for shape in shapes),
             parameters={"detail": Parameter("enum", values=timing.granularities)},
-            mapping="openrouter-structured/1", output_scope="word", affects=("words", "segments"))
+            mapping="openrouter-structured/1", output_scope="word" if "word" in timing.granularities else "segment",
+            affects=("words", "segments") if "word" in timing.granularities else ("segments",))
     for claim in candidate.claims:
         fields = dict(parameters=claim.parameters, mapping=claim.mapping, output_scope=claim.output_scope,
                       affects=claim.affects, conflicts=claim.conflicts, note=claim.note)
@@ -205,9 +217,34 @@ def cloud_support(candidate):
             result[claim.feature] = FeatureSupport(claim.feature, backend, claim.status, documented, **fields)
         elif timing:
             result[claim.feature] = FeatureSupport(claim.feature, backend, "qualified", qualifications=(
-                Qualified(**{**asdict(q), "establishes": claim.establishes}),), **fields)
+                qualification(timing, claim.establishes),), **fields)
+    if candidate.speaker_timing:
+        existing = result["speakers"].qualifications
+        measured = qualification(candidate.speaker_timing, ("labels-present", "chunk-scope"))
+        result["speakers"] = FeatureSupport("speakers", backend, "qualified",
+            qualifications=(*existing, measured), mapping="openrouter-structured/1", output_scope="chunk",
+            affects=("segments", "words"), note="One distinct word label on a two-voice clip; accuracy unmeasured.")
+    if candidate.clean_timing:
+        fields = result["text_policy"]
+        result["text_policy"] = FeatureSupport("text_policy", backend, "qualified",
+            qualifications=(qualification(candidate.clean_timing, ("filler-and-event-annotation-removed",)),),
+            mapping="openrouter-structured/1", parameters=fields.parameters, affects=fields.affects,
+            conflicts=fields.conflicts)
+        confidence = result["word_confidence"]
+        result["word_confidence"] = FeatureSupport("word_confidence", backend, "qualified",
+            qualifications=(*confidence.qualifications, qualification(candidate.clean_timing, ("native-confidence-shape",))),
+            mapping="openrouter-structured/1", output_scope="word", note=confidence.note)
+    for name, measured in candidate.request_qualifications.items():
+        original = result[name]
+        result[name] = FeatureSupport(name, backend, "qualified", qualifications=(measured,),
+            mapping="openrouter-structured/1", parameters=original.parameters,
+            output_scope="inline-text" if name == "sound_events" else original.output_scope,
+            affects=original.affects or ("text",), conflicts=original.conflicts,
+            note="Inline annotation in transcript text." if name == "sound_events" else "")
     if candidate.advertised:
         for name in candidate.advertised.features:
+            if result[name].status in AVAILABLE:
+                continue
             result[name] = FeatureSupport(name, backend, "documented",
                 Documented(backend, f"The model page advertises {name}; no request-shape qualification is retained.",
                            (candidate.advertised.source,), candidate.advertised.observed_on),

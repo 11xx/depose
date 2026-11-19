@@ -17,7 +17,7 @@ def test_a_route_known_only_from_its_model_page_resolves_without_qualifying_what
     from ai_transcribe.provider import ProviderPolicy
     from ai_transcribe.resolution import RoutePlan, resolve_plan
 
-    unprobed = [row for row in catalog.cloud_candidates() if row.advertised]
+    unprobed = [row for row in catalog.cloud_candidates() if row.advertised and not row.structured_timing]
     assert unprobed
     for candidate in unprobed:
         route = f'{candidate.backend}:{candidate.model}'

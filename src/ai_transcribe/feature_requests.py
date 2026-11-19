@@ -15,7 +15,7 @@ PARAMETERS = {
 NEEDS_VALUE = ("text_policy", "seed")
 # Features ai-transcribe applies on a supporting route. A qualified descriptor without an
 # applier leaves its feature unavailable to requests.
-APPLIED = frozenset({"speakers", "word_confidence"})
+APPLIED = frozenset({"speakers", "word_confidence", "text_policy"})
 
 
 def canonical(features):
@@ -74,10 +74,21 @@ def supports(candidate, name, spec, *, timing="any"):
     descriptor = candidate.features[name]
     admitted = not parameters or descriptor.status == "qualified" and all(
         _admits(descriptor.parameters.get(key), value) for key, value in parameters.items())
+    if name == "text_policy":
+        return candidate.backend == "openrouter" and descriptor.status == "qualified" and admitted
     if name == "speakers":
         # The diarization request contract governs speakers, which are segment labels.
         return candidate.backend != "local" and candidate.capabilities.diarization and timing != "word" and admitted
     return descriptor.status in AVAILABLE and admitted
+
+
+def supports_request(candidate, name, spec, policy):
+    if not supports(candidate, name, spec, timing=policy.timing):
+        return False
+    from .adapters.cloud import CLOUD
+
+    compatible = getattr(CLOUD.get(candidate.backend), "feature_compatible", None)
+    return compatible is None or compatible(candidate, name, spec, policy)
 
 
 def _admits(parameter, value):

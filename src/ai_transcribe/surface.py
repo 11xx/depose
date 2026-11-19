@@ -39,7 +39,7 @@ from .local.preflight import preflight
 from .prepare import prepare_audio_stage as prepare_audio
 from .project import project
 from .provider import ProviderPolicy, _observe, timing_basis, unverifiable_price
-from .feature_requests import required as required_features, supports as feature_supported
+from .feature_requests import required as required_features, supports_request as feature_supported
 from .request import RETENTION, SCHEMA, TABLE, Request, refusal
 from .resolution import RoutePlan, cloud_fallback_allowed, resolve_pass, first_refusal, with_routing_recovery
 from .segment import FixedSegmenter, bound_plan_stage, plan_chunks_stage, segment_audio_stage
@@ -199,7 +199,7 @@ def _validate_hints(policy, engine, model):
     ) if enabled and not supported]
     unsupported += ["features.max_speakers" if name == "speakers" else f"features.{name}"
                     for name, spec in required_features(policy.features).items()
-                    if not feature_supported(candidate or local, name, spec, timing=policy.timing)]
+                    if not feature_supported(candidate or local, name, spec, policy)]
     if unsupported:
         raise ValueError(f"{engine}:{model} cannot honor {', '.join(TABLE[key].flag for key in unsupported)}")
 

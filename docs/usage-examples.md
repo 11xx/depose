@@ -302,7 +302,8 @@ cannot be combined with word timing.
 ```bash
 ai-transcribe /path/to/recording.webm --speakers prefer
 ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2 --speakers optional
-ai-transcribe /path/to/recording.webm --speakers optional --seed 7 --set features.seed_mode=optional
+ai-transcribe /path/to/recording.webm --model openrouter:elevenlabs/scribe-v2 --text-policy clean
+ai-transcribe plan /path/to/recording.wav --model openrouter:elevenlabs/scribe-v2 --keyword Lorvessa
 ```
 
 Feature flags request `speakers`, `sound_events`, `text_policy`, `seed` and
@@ -320,13 +321,17 @@ on Scribe v2, Scribe v2 Medical and local faster-whisper: each word whose timing
 its producer supplied keeps that producer's native confidence in a
 [word-observation sidecar](evidence-provider.md#word-observations); values are
 uncalibrated and never comparable across producers. `--max-speakers N` bounds a
-speaker request and needs `--speakers`. `--sound-events [MODE]`,
-`--text-policy verbatim|clean` and `--seed N` complete the
-vocabulary; the last two are required unless `features.text_policy_mode` or
-`features.seed_mode` says `prefer` or `optional`. No route qualifies them or a
-speaker bound yet, so requiring one
-refuses, while preferring or allowing one changes nothing. Fields that
-contradict each other are refused.
+speaker request and needs `--speakers`. A speaker bound, a structured
+`--sound-events` layer, `--text-policy verbatim` and `--seed N` lack a qualified
+mapping. `--text-policy clean` applies on OpenRouter Scribe v2 using ElevenLabs
+supplier options. It uses a separate wire shape from the speaker and keyterm
+requests. The text policy and seed default to required unless their mode field
+says `prefer` or `optional`.
+
+OpenRouter Scribe v2 and Voxtral Mini and Small Transcribe 3 accept
+`--keyword` through the plain top-level keyterms request. The Scribe v2 charge
+includes the audio-second keyterm surcharge. Confirm the combined price with
+`plan` before supplying terms under a tight ceiling.
 
 A `[features]` table in the [settings file](../README.md#the-request) sets any of
 these for every call. A flag

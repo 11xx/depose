@@ -9,10 +9,10 @@ from .request import DICTIONARY_TERMS, EVIDENCE_OPTIONS, RETENTION, Request, TAB
 # A setup is request fields and nothing else. The settings file's `[setups.NAME]` is laid over
 # the built-in setup of the same name, and may define a setup of its own.
 BUILT_IN: dict[str, dict] = {
-    "cli": {},
-    "evidence": {},
-    "notes": {RETENTION: "receipt", "routing.zdr": True, "regions.mode": "observe"},
-    "dictation": {RETENTION: "receipt", "routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False,
+    "cli": {"routing.setup_order": "evidence"},
+    "evidence": {"routing.setup_order": "evidence"},
+    "notes": {"routing.setup_order": "protected", RETENTION: "receipt", "routing.zdr": True, "regions.mode": "observe"},
+    "dictation": {"routing.setup_order": "protected", RETENTION: "receipt", "routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False,
                   "regions.mode": "off"},
 }
 SUMMARIES = {
@@ -38,6 +38,9 @@ def resolve(*, setup: str | None = None, call: Mapping | None = None, settings=N
                                    "`ai-transcribe setup list` names them")
         layers += [BUILT_IN.get(setup, {}), settings.setups.get(setup, {})]
     layers.append(call or {})
+    if any("routing.preset" in layer for layer in layers) or next(
+            (layer["routing.sort"] for layer in reversed(layers) if "routing.sort" in layer), None) == "speed":
+        layers.append({"routing.setup_order": None})
     retention = next((layer[RETENTION] for layer in reversed(layers) if RETENTION in layer), "evidence")
     if retention in ("none", "receipt"):
         layers[0] = {key: value for key, value in settings.values.items() if key not in EVIDENCE_OPTIONS}

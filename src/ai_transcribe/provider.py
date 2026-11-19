@@ -19,10 +19,10 @@ from .domain import (
 )
 from .adapters.cloud import CLOUD, input_error
 from .adapters.local import ALIGNMENT_ENGINE, DEFAULT_ENGINE, LOCAL, local_adapter
-from .adapters.openrouter_timing import provider_options
+from .adapters.openrouter_timing import matching_shape, wire_contract
 from .cloud_retry import OPTIONS as RETRY_OPTIONS
 from .cloud_turns import OPTIONS as TEXT_OPTIONS
-from .feature_requests import requested as requested_features, required as required_features, supports
+from .feature_requests import requested as requested_features, required as required_features, supports_request
 from .request import Request
 from .local.assets import LocalError, LocalPaths
 from .local.models import model_status, resolve_model
@@ -267,11 +267,12 @@ def cloud_price(
         exact = Fraction(str(charged.usd_per_1000min)) / 1000
         if term_count is None:
             term_count = len(adapter.effective_keywords(row, policy.request))
-        adjusted, duration, details = tariff(exact, duration, term_count)
-        rate = cost_upper_bound(adjusted)
-        if upload_seconds is None:
+        adjusted, duration, details = tariff(row, exact, duration, term_count)
+        rate = cost_upper_bound(adjusted) if adjusted is not None else None
+        reserve = details or getattr(adapter, "always_reserve_uploads", False)
+        if reserve and upload_seconds is None:
             uploads = fixed_uploads(query.duration_seconds, policy.request["audio.chunk_seconds"])
-        if uploads and math.isfinite(rate):
+        if uploads and rate is not None and reserve:
             minimum = details.get("minimum_billable_seconds", 0)
             reservation = upload_reservation(uploads, rate, minimum)
             billed = sum(float(max(seconds, minimum)) * count for seconds, count in uploads)
@@ -302,6 +303,8 @@ def unverifiable_price(route_id: str, evidence: Mapping) -> str:
                     if route_id.startswith("openrouter:") else "re-observe that catalog row")
         return (f"The price of {route_id} was observed on {evidence['observed_on']}, outside the age limit; "
                 f"{recovery}, or raise --price-max-age-days")
+    if evidence.get("tariff", {}).get("reason") == "uncorroborated-keyterm-tariff":
+        return f"{route_id} has no corroborated keyterms tariff; verify the supplier and its audio-second add-on"
     if evidence.get("freshness") == "unknown":
         return f"{route_id} has no per-minute price in the catalog, so its cost cannot be estimated"
     return f"The price of {route_id} cannot be verified"
@@ -322,8 +325,7 @@ def _cloud_routes(query, policy, view):
     routes = []
     for row in view.rows:
         capabilities = row.capabilities
-        segment = timing_basis(row, "segment", policy)
-        word = timing_basis(row, "word", policy)
+        segment, word = timing_bases(row, policy)
         supported = (input_error(row.backend, request, row) is None
                      and (policy.timing != "segment" or segment != "chunk-only")
                      and (policy.timing != "word" or word == "native" or _aligner_available(policy))
@@ -364,17 +366,31 @@ def _cloud_routes(query, policy, view):
 
 def timing_basis(row, detail, policy):
     """The timing basis available with the options the request forwards on this route."""
+    segment, word = timing_bases(row, policy)
+    return segment if detail == "segment" else word
+
+
+def timing_bases(row, policy):
+    if row.backend != "openrouter":
+        return row.timing_basis("segment"), row.timing_basis("word")
+    if row.structured_timing is None:
+        return "chunk-only", "unavailable"
+    adapter = CLOUD[row.backend]
     spec = (policy.features or {}).get("speakers")
-    speakers = policy.diarization or spec is not None and supports(row, "speakers", spec, timing=policy.timing)
-    return row.timing_basis(detail, provider_options(row, speakers=speakers,
-                                                        mai_diarization=policy.mai_diarization))
+    speakers = policy.diarization or spec is not None and supports_request(row, "speakers", spec, policy)
+    payload = adapter.structured(row, policy, speakers=speakers, timing=policy.timing,
+                                 keywords=adapter.effective_keywords(row, policy.request))
+    shape = matching_shape(row, payload.get("provider", {}).get("options", {}), wire_contract(payload))
+    granularities = shape.granularities if shape else ()
+    return ("native" if "segment" in granularities else "chunk-only",
+            "native" if "word" in granularities else "unavailable")
 
 
 def _unsupported_features(row, policy):
     """Required features the route cannot honor; None when the request requires none."""
     required = required_features(policy.features)
     return tuple(name for name, spec in required.items()
-                 if not supports(row, name, spec, timing=policy.timing)) if required else None
+                 if not supports_request(row, name, spec, policy)) if required else None
 
 
 def _local_routes(query, policy, snapshot, snapshot_digest):

@@ -24,6 +24,10 @@
 snapshot_date = "2026-11-19"
 dynamic_media = "openrouter-wav-small"
 dictation_routes = ["openrouter:microsoft/mai-transcribe-2", "openrouter:elevenlabs/scribe-v2"]
+evidence_routes = [
+    "openrouter:microsoft/mai-transcribe-2", "openrouter:x-ai/grok-stt-2.0",
+    "openrouter:elevenlabs/scribe-v2",
+]
 use_cases = ["technical", "verbatim", "readable", "evidence", "medical"]
 use_case_aliases = { tech = "technical" }
 table_notes = [
@@ -60,6 +64,17 @@ safe_extension = "ogg"
 safe_segment_format = "ogg"
 safe_codec_args = ["-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k"]
 safe_bytes_per_second = 4000
+
+# Six short synthetic uploads establish these container and codec pairs.
+[media.openrouter-observed-six]
+copy_codecs = ["flac", "mp3", "opus", "pcm_s16le", "aac"]
+max_chunk_bytes = 10485760
+safe_codec = "opus"
+safe_extension = "ogg"
+safe_segment_format = "ogg"
+safe_codec_args = ["-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k"]
+safe_bytes_per_second = 4000
+copy_webm_opus = true
 
 # AssemblyAI and Meta accept only RIFF/WAVE through OpenRouter. Uncompressed 16 kHz mono fills
 # the conservative 10 MiB cap in about five minutes.
@@ -260,6 +275,18 @@ granularities = ["segment", "word"]
 fixture = "tests/fixtures/cloud/mai-qualification-429.json"
 fixture_sha256 = "c11bb39d70e0a56bd60f98f54c2405a3854daa5b0c5f861aedd4c4278781bf73"
 
+[cloud.speaker_timing]
+requested_model = "microsoft/mai-transcribe-2"
+requested_provider = "azure"
+response_format = "verbose_json"
+granularities = ["segment"]
+reported_model = "microsoft/mai-transcribe-2-20260903"
+reported_provider = "Azure"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/mai-speakers.json"
+fixture_sha256 = "fa1089141fd515e02d69f9e4ea092a518e71cc7d29c898cc756a00e85ccaaf02"
+top_level = { diarize = true }
+
 [[cloud]]
 backend = "openrouter"
 model = "mistralai/voxtral-mini-transcribe"
@@ -293,16 +320,15 @@ note = """\
 AA measured ElevenLabs' direct API: 2.2% WER, 67.3x on 2026-10-10. 2026-10-10: short live \
 probes accepted WAV, Ogg, MP3, FLAC, M4A and WebM; Portuguese without a hint remained \
 Portuguese. Native segment/word timing is qualified with ElevenLabs generation identity. \
-Audio-event tags are disabled for speech-only projections; diarization and event tracks are not \
-exposed. Entity detection and keyterms are not accepted OpenRouter options. ZDR-eligible \
-(ElevenLabs)."""
+The common diarize request exposed one word label on a two-voice clip. Keyterms use a \
+separate plain-text request with an audio-second surcharge. ZDR-eligible (ElevenLabs)."""
 media = "openrouter-compressed-wav"
 zdr = true
-capabilities = { language_hints = 1 }
+capabilities = { language_hints = 1, keywords = true, diarization = true }
 use_cases = { evidence = 2, technical = 1 }
 use_case_note = """\
 Native word confidence and qualified word/segment timing favor attributed transcription \
-evidence; speaker and event tracks remain unsupported. 2026-10-10, 17 EN/PT/ZH \
+evidence; speaker labels use a separate request. 2026-10-10, 17 EN/PT/ZH \
 speech/song/control recordings with subtitle references: English song text was more accurate \
 than MAI-2 and Voxtral Mini; Portuguese lyrics favored MAI. Speech did not show a general \
 Scribe advantage. OpenRouter short-chunk HTTP speed was 23.1x median, separate from AA's \
@@ -313,14 +339,15 @@ See docs/stt-technical-2026-10-22.md."""
 claims = ["scribe-relayed", "scribe-clean-text"]
 
 [cloud.price]
-description = "$0.0000611111111111/audio second on ElevenLabs; $3.666667/1000 min"
+description = "$0.0000611111111111/audio second; add $0.0000138888888889/second with keyterms"
 usd = 0.0000611111111111
 per = "second"
-observed_on = "2026-11-15"
+observed_on = "2026-11-19"
 sources = [
-    "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/elevenlabs/scribe-v2/endpoints",
+    "https://openrouter.ai/elevenlabs/scribe-v2",
 ]
+public_quote = { endpoints = { elevenlabs = "0.0000611111111111" }, keyterms_per_second = "0.0000138888888889" }
 
 [cloud.structured_timing]
 requested_model = "elevenlabs/scribe-v2"
@@ -333,6 +360,52 @@ observed_on = "2026-10-10"
 fixture = "tests/fixtures/cloud/scribe-v2-qualification-2026-10-10.json"
 fixture_sha256 = "f7b87c463b6f109ed3fec42d09b54b00adfc5c75ed0e1942cfc7d5df6d3a6854"
 provider_options = { elevenlabs = { tag_audio_events = false } }
+
+[cloud.speaker_timing]
+requested_model = "elevenlabs/scribe-v2"
+requested_provider = "elevenlabs"
+response_format = "verbose_json"
+granularities = ["segment"]
+reported_model = "elevenlabs/scribe-v2-20260929"
+reported_provider = "ElevenLabs"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/scribe-v2-speakers.json"
+fixture_sha256 = "98a2598b7889687052b9a872ac6d2b40cafa8fcd532a59b39a5a9e0adabfee4a"
+top_level = { diarize = true }
+
+[cloud.clean_timing]
+requested_model = "elevenlabs/scribe-v2"
+requested_provider = "elevenlabs"
+response_format = "verbose_json"
+granularities = ["word", "segment"]
+reported_model = "elevenlabs/scribe-v2-20260929"
+reported_provider = "ElevenLabs"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/scribe-v2-clean.json"
+fixture_sha256 = "4deb79d232e4540258f08acfe7d69ff8c61b409883daf8b919aa3d0fe5d0099c"
+provider_options = { elevenlabs = { no_verbatim = true, tag_audio_events = false } }
+
+[cloud.request_qualifications.vocabulary]
+requested_provider = "elevenlabs"
+reported_model = "elevenlabs/scribe-v2-20260929"
+reported_provider = "ElevenLabs"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/scribe-v2-keyterms.json"
+fixture_sha256 = "97fa31a95de991a8eac93fde0407eaf5fd051eabcc9823eae2f2a84f882aeaaa"
+establishes = ["keyterms-accepted", "sample-spelling"]
+top_level = { keyterms = ["Lorvessa"] }
+
+[cloud.request_qualifications.sound_events]
+requested_provider = "elevenlabs"
+response_format = "verbose_json"
+granularities = ["word", "segment"]
+reported_model = "elevenlabs/scribe-v2-20260929"
+reported_provider = "ElevenLabs"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/scribe-v2-events.json"
+fixture_sha256 = "ee564e466b0a0ae22bec67cce266cf6de1cdfba18d32524f9a77d7b5b059e1b0"
+establishes = ["inline-event-annotation"]
+provider_options = { elevenlabs = { tag_audio_events = true } }
 
 [[cloud]]
 backend = "openai"
@@ -472,9 +545,9 @@ aa_wer = "2.3%"
 speed_factor = 196.4
 note = """\
 2026-11-10: AA measured xAI direct, not OpenRouter, as Grok Voice Transcribe 2.0: 2.3% WER, \
-196.4x. Word timestamps and diarization are advertised but unqualified on this route. Media and \
-transcript quality are unprobed; conservative WAV uploads. Sole xAI endpoint is not ZDR-listed."""
-media = "openrouter-wav"
+196.4x. xAI returned verbose JSON with word timing; common diarization was rejected. Six short \
+formats and an unhinted Portuguese clip returned speech text. The sole endpoint is not ZDR-listed."""
+media = "openrouter-observed-six"
 zdr = false
 capabilities = { language_hints = 1 }
 
@@ -482,7 +555,7 @@ capabilities = { language_hints = 1 }
 description = "$0.0000277777777778/audio second on xAI; $1.666667/1000 min"
 usd = 0.0000277777777778
 per = "second"
-observed_on = "2026-11-15"
+observed_on = "2026-11-19"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/x-ai/grok-stt-2.0/endpoints",
@@ -493,6 +566,17 @@ observed_on = "2026-11-10"
 features = ["timing", "speakers"]
 source = "https://openrouter.ai/x-ai/grok-stt-2.0"
 
+[cloud.structured_timing]
+requested_model = "x-ai/grok-stt-2.0"
+requested_provider = "xai"
+response_format = "verbose_json"
+granularities = ["word", "segment"]
+reported_model = "x-ai/grok-stt-2.0-20260918"
+reported_provider = "xAI"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/grok-words.json"
+fixture_sha256 = "242fe911867f80eae9ca75f383fa13c753a91e4faa9dbbf61e7e09759f8590ad"
+
 [[cloud]]
 backend = "openrouter"
 model = "nvidia/nemotron-3.5-transcribe"
@@ -501,10 +585,9 @@ aa_wer = "3.4%"
 speed_factor = 63.9
 note = """\
 2026-11-10: open-weight. AA measured DeepInfra direct, not OpenRouter: 3.4% WER, 63.9x. \
-OpenRouter also routes to Prime Intellect, which AA did not measure. Speaker attribution and \
-prompt-guided vocabulary are advertised but unqualified on this route. Media and transcript \
-quality are unprobed; conservative WAV uploads. ZDR-listed (both)."""
-media = "openrouter-wav"
+OpenRouter also routes to Prime Intellect, which AA did not measure. PrimeIntellect returned speech text for six formats, an unhinted Portuguese clip and a \
+prompt request. Vocabulary bias and speaker attribution are unqualified. Both suppliers are ZDR-listed."""
+media = "openrouter-observed-six"
 zdr = true
 capabilities = { language_hints = 1 }
 
@@ -512,7 +595,7 @@ capabilities = { language_hints = 1 }
 description = "$1.000002/1000 min on PrimeIntellect; $1.998/1000 min on DeepInfra; estimates use the highest listed rate"
 usd = 0.0000333
 per = "second"
-observed_on = "2026-11-15"
+observed_on = "2026-11-19"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/nvidia/nemotron-3.5-transcribe/endpoints",
@@ -531,9 +614,9 @@ note = """\
 2026-11-10: open-weight post-training of Parakeet TDT 0.6B v3 for the same 25 European \
 languages. No independent AA result. Vendor Open ASR Leaderboard English WER: 5.80% versus the \
 base model's 6.26%. Segment and word timestamps are advertised but unqualified on this route. \
-Media and transcript quality are unprobed; conservative WAV uploads. ZDR-listed (Prime \
-Intellect)."""
-media = "openrouter-wav"
+PrimeIntellect returned speech text for six formats and Portuguese without a hint, \
+omitting the opening phrase of the Portuguese sample. ZDR-listed (PrimeIntellect)."""
+media = "openrouter-observed-six"
 zdr = true
 capabilities = { language_hints = 1 }
 
@@ -541,7 +624,7 @@ capabilities = { language_hints = 1 }
 description = "$0.0000166667/audio second on PrimeIntellect; $1.000002/1000 min"
 usd = 0.0000166667
 per = "second"
-observed_on = "2026-11-15"
+observed_on = "2026-11-19"
 sources = [
     "https://openrouter.ai/api/v1/models?output_modalities=transcription",
     "https://openrouter.ai/api/v1/models/moondream/parakeet-ultra/endpoints",
@@ -559,12 +642,11 @@ label = "Mistral Voxtral Mini Transcribe 3"
 aa_wer = "2.2%"
 speed_factor = 72.4
 note = """\
-2026-10-21: AA measured Mistral direct, not OpenRouter: 2.2% WER, 72.4x. Timestamps, \
-diarization and context biasing are advertised but unqualified on this route. Media and \
-transcript quality are unprobed; conservative WAV uploads. ZDR-listed (Mistral)."""
+2026-10-21: AA measured Mistral direct, not OpenRouter: 2.2% WER, 72.4x. Mistral returned native segments and accepted top-level keyterms on a separate plain \
+request. Word granularity and common diarization were rejected. Conservative WAV uploads. ZDR-listed (Mistral)."""
 media = "openrouter-wav"
 zdr = true
-capabilities = { language_hints = 1 }
+capabilities = { language_hints = 1, keywords = true }
 
 [cloud.price]
 description = "$3.499998/1000 min on Mistral; $3.850002/1000 min on Mistral; estimates use the highest listed rate"
@@ -581,6 +663,27 @@ observed_on = "2026-10-21"
 features = ["timing", "speakers", "vocabulary"]
 source = "https://openrouter.ai/mistralai/voxtral-mini-transcribe-3-0"
 
+[cloud.structured_timing]
+requested_model = "mistralai/voxtral-mini-transcribe-3-0"
+requested_provider = "mistral"
+response_format = "verbose_json"
+granularities = ["segment"]
+reported_model = "mistralai/voxtral-mini-transcribe-3-0-20261020"
+reported_provider = "Mistral"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/voxtral-mini-segments.json"
+fixture_sha256 = "55eb2c25f65afc27c8fb042e3c5117f3fdff0cb194b78071d25f96389db1fd26"
+
+[cloud.request_qualifications.vocabulary]
+requested_provider = "mistral"
+reported_model = "mistralai/voxtral-mini-transcribe-3-0-20261020"
+reported_provider = "Mistral"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/voxtral-mini-keyterms.json"
+fixture_sha256 = "a7054637c7e3b0437d8de8367e460e19b7687b752e5f64ac4cbc0860dfe7c6ad"
+establishes = ["keyterms-accepted", "sample-spelling"]
+top_level = { keyterms = ["Lorvessa"] }
+
 [[cloud]]
 backend = "openrouter"
 model = "mistralai/voxtral-small-transcribe-3-0"
@@ -588,12 +691,11 @@ label = "Mistral Voxtral Small Transcribe 3"
 aa_wer = "2.1%"
 speed_factor = 67.8
 note = """\
-2026-10-21: AA measured Mistral direct, not OpenRouter: 2.1% WER, 67.8x. Timestamps, \
-diarization and context biasing are advertised but unqualified on this route. Media and \
-transcript quality are unprobed; conservative WAV uploads. ZDR-listed (Mistral)."""
+2026-10-21: AA measured Mistral direct, not OpenRouter: 2.1% WER, 67.8x. Mistral returned native segments and accepted top-level keyterms on a separate plain \
+request. Word granularity and common diarization were rejected. Conservative WAV uploads. ZDR-listed (Mistral)."""
 media = "openrouter-wav"
 zdr = true
-capabilities = { language_hints = 1 }
+capabilities = { language_hints = 1, keywords = true }
 
 [cloud.price]
 description = "$4.000002/1000 min on Mistral; $4.399998/1000 min on Mistral; estimates use the highest listed rate"
@@ -609,6 +711,27 @@ sources = [
 observed_on = "2026-10-21"
 features = ["timing", "speakers", "vocabulary"]
 source = "https://openrouter.ai/mistralai/voxtral-small-transcribe-3-0"
+
+[cloud.structured_timing]
+requested_model = "mistralai/voxtral-small-transcribe-3-0"
+requested_provider = "mistral"
+response_format = "verbose_json"
+granularities = ["segment"]
+reported_model = "mistralai/voxtral-small-transcribe-3-0-20261020"
+reported_provider = "Mistral"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/voxtral-small-segments.json"
+fixture_sha256 = "9ee68384801d6f8fdb5942c032c165a1c4deb24e7d1e2602fd8da8ca0a6ffc5c"
+
+[cloud.request_qualifications.vocabulary]
+requested_provider = "mistral"
+reported_model = "mistralai/voxtral-small-transcribe-3-0-20261020"
+reported_provider = "Mistral"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/voxtral-small-keyterms.json"
+fixture_sha256 = "5b5cbd87e6616966c35359ba834ee99f1170a44d62afc8c634f3cafdc1c5b03c"
+establishes = ["keyterms-accepted", "sample-spelling"]
+top_level = { keyterms = ["Lorvessa"] }
 
 [[cloud]]
 backend = "openrouter"
@@ -710,13 +833,26 @@ sources = [
     "https://openrouter.ai/api/v1/models/google/gemini-3.5-transcribe/endpoints",
 ]
 
+[cloud.structured_timing]
+requested_model = "google/gemini-3.5-transcribe"
+requested_provider = "google-ai-studio"
+response_format = "verbose_json"
+granularities = ["word", "segment"]
+reported_model = "google/gemini-3.5-transcribe-20260827"
+reported_provider = "Google AI Studio"
+observed_on = "2026-11-19"
+fixture = "tests/fixtures/cloud/2026-11-19/gemini-words.json"
+fixture_sha256 = "9d2b444d0656e556a49337ccaf196132f17a76ce0799b186a6cf63a31e159558"
+
 [[cloud]]
 backend = "elevenlabs"
 model = "scribe_v3"
+explicit_only = true
 label = "ElevenLabs Scribe v3 (direct)"
 aa_wer = "unranked"
 note = """
-The direct batch endpoint is documented. The 2026-11-19 ElevenLabs comparison reports 6.5%
+Direct batch requests require an explicit model selector. Live qualification is incomplete.
+The 2026-11-19 ElevenLabs comparison reports 6.5%
 versus MAI-Transcribe-2's 7.5% WER over its 60-language cohort. This vendor comparison is
 separate from independent preset evidence. Default API access is ineligible for ZDR."""
 media = "elevenlabs"
@@ -744,12 +880,12 @@ sources = [
 summary = "Cost/quality balance for agent-readable transcripts."
 routes = [
     "openrouter:microsoft/mai-transcribe-2",
+    "openrouter:x-ai/grok-stt-2.0",
     "openrouter:mistralai/voxtral-mini-transcribe",
     "openrouter:elevenlabs/scribe-v2",
     "openai:gpt-transcribe",
     "openai:gpt-4o-mini-transcribe-2025-12-15",
     "openai:gpt-4o-transcribe",
-    "elevenlabs:scribe_v3",
 ]
 
 [presets.best]
@@ -757,11 +893,11 @@ summary = "Best plain transcript quality available to configured providers."
 routes = [
     "openrouter:microsoft/mai-transcribe-2",
     "openrouter:elevenlabs/scribe-v2",
+    "openrouter:x-ai/grok-stt-2.0",
     "openai:gpt-transcribe",
     "openai:gpt-4o-transcribe",
     "openrouter:mistralai/voxtral-mini-transcribe",
     "openai:gpt-4o-mini-transcribe-2025-12-15",
-    "elevenlabs:scribe_v3",
 ]
 
 [presets.cheap]
@@ -769,8 +905,9 @@ summary = "Lowest cost with acceptable general-purpose transcript quality."
 routes = [
     "openrouter:openai/whisper-large-v3-turbo",
     "openrouter:nvidia/parakeet-tdt-0.6b-v3",
-    "openrouter:microsoft/mai-transcribe-2",
+    "openrouter:x-ai/grok-stt-2.0",
     "openai:gpt-4o-mini-transcribe-2025-12-15",
+    "openrouter:microsoft/mai-transcribe-2",
 ]
 
 [presets.fast]
@@ -778,6 +915,7 @@ summary = "Fastest practical cloud transcription path."
 routes = [
     "openrouter:nvidia/parakeet-tdt-0.6b-v3",
     "openrouter:microsoft/mai-transcribe-2",
+    "openrouter:x-ai/grok-stt-2.0",
     "openai:gpt-4o-mini-transcribe-2025-12-15",
 ]
 

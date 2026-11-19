@@ -25,27 +25,20 @@ coverage gaps. Markdown, subtitles, segment JSONL and model disagreement views
 are conversions with source digests and loss inventories.
 
 OpenAI direct `whisper-1` supplies native cloud word and segment timing.
-OpenRouter timing requires a per-model qualification with the requested and
-reported provider, format, granularities, date and response fixture. MAI-Transcribe-2
-qualifies for word and segment timing when its generation lookup identifies
-`microsoft/mai-transcribe-2-20260903` from Azure. Unqualified routes remain
-chunk-only. Scribe v2 and Scribe v2 Medical qualify with their `20260929`
-revisions from ElevenLabs. Qualified responses with
-missing or inconsistent word timing retain valid segment timing with a recorded
-reason; invalid segment timing retains chunk-only text. MAI uses chunk-local
-speakers for [text regrouping](docs/cloud-text.md) and exposes labels only when
-speakers are requested and the generation lookup confirms the qualified supplier; a
-response without labels keeps its text, and the speakers layer records the
-omission. `--speakers` requires them and
-selects eligible diarization routes under the cost ceiling, in preset order;
-`--speakers prefer` moves speaker routes ahead within each kind and `--speakers
-optional` exposes labels wherever the selected route supplies them. Route reports
-identify speaker labels as chunk-local. `--word-confidence` selects Scribe or local
-faster-whisper and binds each producer-timed word's native, uncalibrated confidence
-to the transcript as an attributed sidecar. Other feature requests (`--sound-events`,
-`--text-policy`, `--seed`, `--max-speakers`) take the same modes and are refused
-when required, since no route qualifies them yet; see
-[feature requests](docs/usage-examples.md#feature-requests).
+OpenRouter qualifies timing by the exact control fields and the generation
+lookup's supplier and model. MAI-Transcribe 2, both OpenRouter Scribe v2
+variants, Grok STT 2.0 and Gemini 3.5 Transcribe have qualified word timing.
+Voxtral Mini and Small Transcribe 3 qualify for native segments. Valid segment
+timing survives missing or inconsistent words. A response with neither keeps
+chunk-only text.
+
+OpenRouter MAI-Transcribe 2 and Scribe v2 can request chunk-local speaker labels.
+A response without labels keeps its transcript and records the missing speaker
+coverage. `--word-confidence` retains each eligible producer-timed word's native,
+uncalibrated confidence. `--text-policy clean` uses the separate Scribe v2
+clean-text request. Timed event tracks, speaker-count bounds and deterministic
+seeds remain unqualified on those OpenRouter routes.
+See [feature requests](docs/usage-examples.md#feature-requests).
 See [cloud timing](docs/evidence-provider.md#cloud-execution).
 The [dated cloud roster](docs/stt-presets-2026-10-05.md) records prices and
 qualification observations; [Scribe comparisons](docs/stt-presets-2026-10-10.md)
@@ -53,8 +46,8 @@ cover its normal pricing, measured results and preset placement.
 The [October 21 roster](docs/stt-roster-2026-10-21.md) covers Voxtral Transcribe 3
 and Universal-3.6 Pro, including documented features and qualification limits.
 The [November 10 roster](docs/stt-roster-2026-11-10.md) covers Grok STT 2.0,
-Nemotron 3.5 Transcribe and Parakeet Ultra, and where the leading routes stand
-against MAI-Transcribe 2.
+Nemotron 3.5 Transcribe and Parakeet Ultra. The [November 19 qualification](docs/stt-roster-2026-11-19.md)
+records their observed media, capability boundaries and preset placement.
 The [technical comparison](docs/stt-technical-2026-10-22.md) records why
 MAI-Transcribe 2 is the technical model.
 
@@ -72,7 +65,9 @@ duration prices into local state. Duration estimates derived from token billing
 retain the billing observation date. Exact OpenRouter IDs outside the packaged
 catalog can be used with `--model` or `--also` for plain text when public
 metadata verifies a duration price. See [catalog selection and price refresh](docs/transcription-catalog.md).
-Whisper-1 carries an announced OpenAI API shutdown
+OpenRouter Scribe v2 keyterms add a duration surcharge to the base rate.
+Admission requires both corroborated prices and counts the terms sent to that
+route, including authorized dictionary terms. Whisper-1 carries an announced OpenAI API shutdown
 date of 2027-02-26 in route-resolution warnings.
 
 `--for <use case>` selects the one catalog model that use case designates, the

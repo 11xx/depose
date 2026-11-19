@@ -107,7 +107,12 @@ and seed are controls.
 `ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
 request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;
 `provide` uses `evidence`. Cloud dispatches under `notes` and `dictation` require
-zero data retention, including when an override sets `routing.zdr` to false. Both setups default
+zero data retention, including when an override sets `routing.zdr` to false. Their built-in
+cloud order is MAI-Transcribe 2 followed by OpenRouter Scribe v2. The `cli` and `evidence`
+cloud order is MAI-Transcribe 2, Grok STT 2.0, then OpenRouter Scribe v2. An explicit preset
+or speed sort uses preset routing. Local preference, backend restrictions, exact selectors,
+credentials, privacy and price still govern eligibility. Direct ElevenLabs requires an exact
+model selector. Both protected setups default
 to `receipt`. Set `--retention none` or put `retention = "none"` under
 `[setups.dictation.output]` for write-free dictation. Select `evidence` to keep a job and bundle.
 

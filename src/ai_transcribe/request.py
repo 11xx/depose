@@ -23,7 +23,7 @@ LAYERS = ("text", "segments", "words", "speakers", "confidence", "events", "lang
 DICTIONARY_TERMS = "hints.dictionary_terms"
 PLANNING_FIELDS = {"layers": (), "readings": None,
                    "source.observations": None, "source.observations_sha256": None,
-                   "routing.fixture_sha256": None, DICTIONARY_TERMS: ()}
+                   "routing.fixture_sha256": None, "routing.setup_order": None, DICTIONARY_TERMS: ()}
 
 
 def layer_specs(value):
@@ -268,6 +268,8 @@ FIELDS: tuple[Field, ...] = (
           "routing.prefer", choices=("auto", "local", "openai", "openrouter", "elevenlabs", "fixture"), flag="--backend"),
     Field("routing.preset", "text", "balanced", "Catalog preset whose candidates automatic selection tries",
           flag="--preset"),
+    Field("routing.setup_order", "choice", None, "Cloud order selected by a built-in setup",
+          choices=("protected", "evidence")),
     Field("routing.sort", "choice", "preset", "Order of a preset's cloud candidates: as the preset lists them, or "
           "fastest first", choices=("preset", "speed"), flag="--sort"),
     Field("routing.for", "text", None, "Use case whose designated catalog model is the route", flag="--for"),
@@ -402,7 +404,7 @@ class Request(Mapping):
             raise refusal("request", f"request: incomplete, without {missing[0]}" if missing
                           else f"request: unknown key {_shown(sorted(values.keys() - TABLE.keys())[0])}")
         self._values = {key: TABLE[key].accept(values[key]) for key in TABLE}
-        if setup in ("dictation", "notes"):
+        if setup in ("dictation", "notes") or self._values["routing.setup_order"] == "protected":
             self._values["routing.zdr"] = True
         _check(self._values)
         self._setup = setup
@@ -455,6 +457,8 @@ class Request(Mapping):
 
     def with_values(self, changes: Mapping) -> Request:
         """This request with `changes` laid over it as one more layer."""
+        if {"routing.preset", "routing.sort"} & changes.keys() and "routing.setup_order" not in changes:
+            changes = {"routing.setup_order": None, **changes}
         request = Request.over(self._values, changes, setup=self.setup)
         request._dictionary_rules = self._dictionary_rules
         return request

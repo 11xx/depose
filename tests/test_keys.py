@@ -1132,6 +1132,7 @@ NESTED_NAMES = {
     "problems": {"code", "field", "message", "recovery", "remaining_capabilities", "arguments", "operation",
                  "capabilities", "http_status", "route", "attempt_id", "bytes"},
     "provider_options": {"azure", "diarization", "enabled"},
+    "transcription_controls": {"response_format", "timestamp_granularities"},
     "request": {"path"},
     "retry_policy": {
         "generation_lookup_max_seconds", "pacing_max_interval_seconds", "pacing_wait_seconds_per_chunk",
@@ -1215,7 +1216,10 @@ def test_a_withheld_response_leaves_a_record_of_fixed_shape_in_the_tools_own_wor
     assert first["billing"] in BILLING_WORDS
     assert first["provider_reported_cost_usd"] == (None if body == "duplicated" else 0.003)
     # The whole record: no field beyond the fixed ones, no name or string below them that is not the tool's.
-    assert set(first) - {"timing", "wait_elapsed_seconds"} == RECORD_FIELDS
+    controls = first.get("transcription_controls")
+    if controls is not None:
+        assert controls == {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"]}
+    assert set(first) - {"timing", "wait_elapsed_seconds", "transcription_controls"} == RECORD_FIELDS
     assert [found for name, value in first.items()
             for found in foreign(value, NESTED_NAMES.get(name, set()), name)] == []
     # The pacer's memory after the job: numbers and the tool's words, and none of the headers it learned from.

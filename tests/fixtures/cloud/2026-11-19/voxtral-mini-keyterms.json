@@ -1,0 +1,29 @@
+{
+  "observed_on": "2026-11-19",
+  "provenance": "live-synthetic-speech",
+  "requested_model": "mistralai/voxtral-mini-transcribe-3-0",
+  "request_fields": {
+    "keyterms": [
+      "Lorvessa"
+    ]
+  },
+  "audio_sha256": "d30413b19dddabad1a9d3292f5cd3e3e490152ee51de64c0d8d33971f3c8bbb0",
+  "audio_seconds": 10.1624375,
+  "http_status": 200,
+  "response": {
+    "text": "Um, the blue folder contains seven receipts. The project name is Lorvessa. Call Lorvessa at 9:30. No, the train leaves at 9:40.",
+    "usage": {
+      "seconds": 10,
+      "total_tokens": 425,
+      "input_tokens": 8,
+      "output_tokens": 42,
+      "cost": 0.000583333
+    }
+  },
+  "generation": {
+    "model": "mistralai/voxtral-mini-transcribe-3-0-20261020",
+    "provider_name": "Mistral",
+    "api_type": "stt",
+    "total_cost": 0.000583333
+  }
+}

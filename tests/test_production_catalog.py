@@ -12,6 +12,7 @@ import support
 from ai_transcribe import catalog
 from ai_transcribe.adapters.cloud import cloud_adapter
 from ai_transcribe.adapters.contract import AudioPayload
+from ai_transcribe.adapters.openrouter_timing import wire_contract
 from ai_transcribe.catalog import data, presets
 from ai_transcribe.catalog.features import support_matrix
 from ai_transcribe.cloud import _multipart
@@ -157,8 +158,11 @@ def test_every_retained_qualification_fixture_still_matches_its_row():
         live = json.loads(retained)
         assert live["http_status"] == 200 and live["observed_on"] == qualification.observed_on
         assert live["requested_model"] == qualification.requested_model == row.model
-        assert live["requested_provider"] == qualification.requested_provider
-        assert tuple(live["granularities"]) == qualification.granularities
+        if "request_fields" in live:
+            assert tuple(live["request_fields"]["timestamp_granularities"]) == qualification.granularities
+        else:
+            assert live["requested_provider"] == qualification.requested_provider
+            assert tuple(live["granularities"]) == qualification.granularities
     for row in catalog.cloud_candidates():
         attempt = row.timing_qualification_attempt
         if attempt:
@@ -184,9 +188,11 @@ def test_every_retained_qualification_response_is_accepted_as_the_timing_its_row
         plan, _ = fixture()
         chunk = replace(plan.chunks[0], input_end=live["audio_seconds"], core_end=live["audio_seconds"])
         identity = {"model": qualification.reported_model, "provider": qualification.reported_provider}
-        native, timing = normalize(row, live["response"], chunk, identity=identity)
+        request = live.get("request_fields")
+        native, timing = normalize(row, live["response"], chunk, identity=identity,
+                                   contract=wire_contract(request) if request else None)
         assert timing.status == "accepted" and native, row.model
-        assert ("words" in native[0]) == ("word" in qualification.granularities), row.model
+        assert bool(native[0]["words"]) == ("word" in qualification.granularities), row.model
 
 
 def test_every_feature_qualification_matches_its_retained_request():
@@ -197,11 +203,18 @@ def test_every_feature_qualification_matches_its_retained_request():
                 retained = (support.REPOSITORY / qualification.fixture).read_bytes()
                 assert str(Sha256.of(retained)) == qualification.fixture_sha256, row.model
                 value = json.loads(retained)
-                options = value.get("provider_options", value.get("request", {}).get("provider", {}).get("options", {}))
+                request = value.get("request_fields", value.get("request", {}))
+                options = value.get("provider_options", request.get("provider", {}).get("options", {}))
+                controls = {key: val for key, val in value.get("request_fields", {}).items()
+                            if key not in ("provider", "response_format", "timestamp_granularities")}
+                assert controls == qualification.top_level
+                if "request_fields" in value:
+                    assert request.get("response_format") == qualification.response_format
+                    assert tuple(request.get("timestamp_granularities", ())) == qualification.granularities
                 assert options == qualification.provider_options, row.model
                 assert qualification.matches(
                     transport=row.backend, model=qualification.reported_model, provider=qualification.reported_provider,
-                    options=options, response_format=qualification.response_format,
+                    options=options, top_level=controls, response_format=qualification.response_format,
                     granularities=qualification.granularities), row.model
             if feature.documented:
                 assert all(source.startswith("https://") for source in feature.documented.sources), row.model

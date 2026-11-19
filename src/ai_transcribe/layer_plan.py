@@ -12,7 +12,7 @@ from .adapters.local import local_adapter
 from .catalog.features import AVAILABLE
 from .content_observations import preferences
 from .domain import ErrorCode, Problem, cost_upper_bound
-from .feature_requests import supports
+from .feature_requests import supports, supports_request
 from .local.assets import LocalError, LocalPaths
 from .local.executable import verify_executable
 from .provider import fixed_uploads, upload_reservation
@@ -100,9 +100,9 @@ def _supplies(route, row, policy, wanted, region_policy, region_available):
             supported.add("language")
     elif row is not None:
         spec = (policy.features or {}).get("speakers")
-        speakers = policy.diarization or spec is not None and supports(row, "speakers", spec, timing=policy.timing)
+        speakers = policy.diarization or spec is not None and supports_request(row, "speakers", spec, policy)
         supported.update(cloud_adapter(route.backend).plannable_layers(
-            row, timing=policy.timing, speakers=speakers, mai_diarization=policy.mai_diarization))
+            row, timing=policy.timing, speakers=speakers, mai_diarization=policy.mai_diarization, policy=policy))
     if ("regions" in wanted and region_policy["mode"] != "off"
             and region_available(region_policy["provider"])):
         supported.add("regions")

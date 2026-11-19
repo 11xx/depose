@@ -49,7 +49,8 @@ def resolve(form, ceiling):
         "source.location": "-", "source.info_json": None, "source.observations": None,
         "source.cookies_from_browser": None, "source.observations_sha256": None,
         "routing.model": pinned, "routing.also": (), "routing.for": None,
-        "routing.prefer": "local" if backend == "local" else "cloud", "routing.fallback": False, "routing.zdr": True,
+        "routing.prefer": "local" if backend == "local" else fields.get("routing.prefer", "cloud"),
+        "routing.fallback": False, "routing.zdr": True,
         "routing.backend": backend,
         "routing.profile": fields.get("routing.profile") if model == setup else None,
         "routing.compute_type": fields.get("routing.compute_type") if model == setup else None,
@@ -65,7 +66,7 @@ def resolve(form, ceiling):
         overrides["regions.mode"] = "off"
         overrides["regions.requires_regions"] = False
     request = setups.resolve(setup=setup, call=overrides, settings=configured)
-    order = DICTATION_ROUTES if not pinned and setup in ("dictation", "notes") else ()
+    order = DICTATION_ROUTES if not pinned and request["routing.setup_order"] == "protected" else ()
     return request, ProviderPolicy(request, cloud_route_order=order), configured.warm_seconds.get(setup, 0)
 
 

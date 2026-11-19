@@ -117,7 +117,7 @@ class ElevenLabsAdapter:
         return effective_keywords(candidate, request, self.dictionary_control(candidate) if candidate else None,
                                   deduplicate=True)
 
-    def plannable_layers(self, candidate, *, timing, speakers, mai_diarization):
+    def plannable_layers(self, candidate, *, timing, speakers, mai_diarization, policy=None):
         from ..catalog.features import AVAILABLE
 
         layers = set()
@@ -132,7 +132,9 @@ class ElevenLabsAdapter:
             raise ValueError("ElevenLabs transcription credentials require the direct endpoint")
         return {"xi-api-key": key()}
 
-    def tariff(self, rate, duration, term_count):
+    always_reserve_uploads = True
+
+    def tariff(self, candidate, rate, duration, term_count):
         if rate is None or not term_count:
             return rate, duration, {}
         minimum = KEYTERM_MINIMUM_SECONDS if term_count > KEYTERM_MINIMUM_THRESHOLD else 0

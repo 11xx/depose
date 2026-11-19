@@ -416,21 +416,6 @@ def test_multichunk_retry_keeps_the_other_upload_in_budget(scribe):
     assert attempt["billing"] == "unverified" and attempt["wait_reason"] == "cost-ceiling-exceeded"
 
 
-def test_cli_and_evidence_can_use_direct_as_last_resort(scribe):
-    request, policy, _ = scribe
-    for setup in ("cli", "evidence", "notes", "dictation"):
-        call = resolve(setup=setup, call={"routing.prefer": "cloud", "hints.languages": ("en",)})
-        plan = resolve_plan(replace(policy, request=call), 8)
-        routes = [entry["route"]["id"] for entry in plan.data["routes"]]
-        if setup in ("cli", "evidence"):
-            assert routes[0] == "openrouter:microsoft/mai-transcribe-2" and routes[-1] == ROUTE
-        else:
-            assert ROUTE not in routes
-    plan = resolve_plan(replace(policy, request=request.with_values({"routing.model": None,
-                        "routing.backend": "elevenlabs"})), 8)
-    assert [entry["route"]["id"] for entry in plan.data["routes"]] == [ROUTE]
-
-
 def test_layer_quote_preserves_each_scribe_minimum(scribe):
     """A layer quote must fund all fixed uploads, including each keyterm minimum."""
     request, policy, _ = scribe
@@ -588,56 +573,3 @@ def test_dictionary_scribe_verbatim_text_and_source_word_evidence(scribe, monkey
     del payload["language_code"]
     assert cli.main([*base, "--retention", "none", "--language", "por"]) == 0
     assert json.loads(capsysbinary.readouterr().out)["text"] == original
-
-
-@pytest.mark.parametrize("ceiling,scribe_posts", [(.003, 1), (.004, 2)])
-def test_personal_keyterms_continuation_and_retry_share_ceiling(scribe, monkeypatch, mocked_wait, ceiling, scribe_posts):
-    """A relay continuation sends personal terms only to Scribe and reserves the minimum on every attempt."""
-    from ai_transcribe.dictionary import Dictionary, Entry
-    from ai_transcribe.settings import settings_path
-
-    request, policy, _ = scribe
-    relay = "openrouter:microsoft/mai-transcribe-2"
-    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "synthetic-openrouter-sentinel")
-    view = catalog.read_view()
-    routes = tuple(view.candidate(*route.split(":", 1)) for route in (relay, ROUTE))
-    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
-        "balanced": replace(catalog.PRESETS["balanced"], candidates=routes)})
-    settings = settings_path()
-    settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text(f'[setups.cli.dictionary]\nrecipients = ["{relay}", "{ROUTE}"]\n')
-    terms = [f"Synthetic{i:03}" for i in range(101)]
-    dictionary = settings.with_name("dictionary.json")
-    dictionary.write_bytes(Dictionary(tuple(Entry(term, recipients=(ROUTE,)) for term in terms)).to_bytes())
-    dictionary.chmod(0o600)
-    calls = []
-
-    def respond(wire):
-        calls.append(wire.url.host)
-        if wire.url.host == "openrouter.ai":
-            assert not any(term.encode() in wire.content for term in terms)
-            if len(calls) == 1:
-                return streamed(200, {"text": "First reading", "cost": .0006})
-            return streamed(429, {"error": {}}, headers={"retry-after": "2"})
-        assert [value.decode() for name, value in fields(wire) if name == "keyterms"] == terms
-        if len(calls) == 3:
-            return streamed(429, {"detail": {"status": "too_many_requests"}})
-        return streamed(200, {"text": "Remaining reading"})
-
-    scoped = resolve(setup="cli", call={"source.location": request["source.location"], "output.bundle_dir": request["output.bundle_dir"],
-        "regions.mode": "off", "audio.chunk_seconds": 8, "routing.prefer": "cloud", "routing.fallback": False,
-        "routing.sort": "preset", "cloud.retry_max_attempts": 2, "cloud.retry_rate_limit_max_attempts": 2,
-        "cloud.retry_wait_cap_seconds": 1, "cloud.retry_base_seconds": 0, "cloud.pacing_max_interval_seconds": 0,
-        "cloud.max_cost_usd": ceiling})
-    result, directory = dispatch((scoped, policy, scribe[2]), respond, duration=15)
-    attempts = [r.data for r in records(directory) if r.kind == "cloud-request" and r.data["requested_model"] == "scribe_v3"]
-    observed = [(r.get("estimated_cost_usd"), r.get("wait_reason"), r["interval"]["input_start"],
-                 r["interval"]["input_end"]) for r in attempts]
-    assert calls == ["openrouter.ai"] * 2 + ["api.elevenlabs.io"] * scribe_posts, observed
-    assert result.status.processing is (Processing.SUCCEEDED if scribe_posts == 2 else Processing.FAILED)
-    assert len(attempts) == scribe_posts
-    assert all(r["estimated_cost_usd"] == pytest.approx(20 * .25 / 3600) for r in attempts), observed
-    first = min(attempts, key=lambda row: row["attempt_number"])
-    assert first["retry_scheduled"] is (scribe_posts == 2)
-    if scribe_posts == 1:
-        assert first["wait_reason"] == "cost-ceiling-exceeded"

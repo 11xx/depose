@@ -18,7 +18,7 @@ from pathlib import Path
 import tomllib
 
 from ..domain import cost_upper_bound
-from .features import FEATURES, Advertised, Claim, Parameter
+from .features import FEATURES, Advertised, Claim, Parameter, Qualified
 from .rows import (Aligner, Catalog, ContentPreference, GPUMemoryRequirement, LocalCandidate, MediaPolicy, ModelCandidate,
                    ModelCapabilities, Preset, Promotion, ShutdownAnnouncement, StructuredTimingQualification)
 
@@ -123,7 +123,7 @@ def _media(value, where):
     policy = MediaPolicy(frozenset(table.strings("copy_codecs")), table.take("max_chunk_bytes", kind=int),
                          table.take("safe_codec", kind=str), table.take("safe_extension", kind=str),
                          table.take("safe_segment_format", kind=str), table.strings("safe_codec_args"),
-                         table.take("safe_bytes_per_second", kind=int))
+                         table.take("safe_bytes_per_second", kind=int), table.take("copy_webm_opus", False, bool))
     table.done()
     return policy
 
@@ -177,6 +177,16 @@ def _price(value, where):
                                         promotion.strings("sources"),
                                         _day(promotion.take("observed_on"), promotion.where))
         promotion.done()
+    if "public_quote" in table.rest:
+        from .openrouter import PublicPrice
+        quote = _Table(table.take("public_quote"), f"{where} public quote")
+        endpoints = quote.take("endpoints", kind=dict)
+        keyterms = quote.take("keyterms_per_second", kind=str)
+        observed = PublicPrice(fields["price_observed_on"] + "T00:00:00+00:00", "second", endpoints, keyterms)
+        quote.done()
+        if observed.rate != fields["usd_per_1000min"]:
+            raise ValueError(f"{where} public quote must corroborate the base price")
+        fields["public_quote"] = {"usd_per": "second", "endpoints": endpoints, "keyterms_per_second": keyterms}
     table.done()
     if fields["usd_per_1000min"] is not None and not (
             fields["price_sources"] and all(source.startswith("https://") for source in fields["price_sources"])):
@@ -191,9 +201,25 @@ def _timing(value, where):
         table.take("response_format", kind=str), table.strings("granularities"),
         table.take("reported_model", kind=str), table.take("reported_provider", kind=str),
         _day(table.take("observed_on"), where), table.take("fixture", kind=str), table.take("fixture_sha256", kind=str),
-        _thaw(table.take("provider_options", {}, dict), sequence=list))
+        _thaw(table.take("provider_options", {}, dict), sequence=list),
+        _thaw(table.take("top_level", {}, dict), sequence=list))
     table.done()
     return qualification
+
+
+def _request_qualifications(table, backend, model):
+    result = {}
+    for feature, fields in table.take("request_qualifications", {}, dict).items():
+        shape = _Table(fields, f"{table.where} {feature} qualification")
+        result[feature] = Qualified(backend, model, shape.take("requested_provider", kind=str),
+            shape.take("reported_model", kind=str), shape.take("reported_provider", kind=str),
+            _thaw(shape.take("provider_options", {}, dict), sequence=list),
+            shape.take("response_format", None, str), shape.strings("granularities", []),
+            shape.strings("establishes"), _day(shape.take("observed_on"), shape.where),
+            shape.take("fixture", kind=str), shape.take("fixture_sha256", kind=str),
+            _thaw(shape.take("top_level", {}, dict), sequence=list))
+        shape.done()
+    return result
 
 
 def _content_preferences(table):
@@ -238,12 +264,18 @@ def _cloud(value, shared):
         zdr=table.take("zdr", None, bool),
         structured_timing=_timing(table.take("structured_timing"), f"{table.where} structured timing")
         if "structured_timing" in table.rest else None,
+        speaker_timing=_timing(table.take("speaker_timing"), f"{table.where} speaker timing")
+        if "speaker_timing" in table.rest else None,
+        clean_timing=_timing(table.take("clean_timing"), f"{table.where} clean timing")
+        if "clean_timing" in table.rest else None,
         shutdown=table.named("shutdown", shared["shutdowns"], None),
         timing_qualification_attempt=_thaw(table.take("timing_qualification_attempt", {}, dict)),
         auto_requires_language_hint=hint_observation is not None,
         language_hint_observation=hint_observation or {},
         claims=tuple(claim for name in table.strings("claims", [])
                      for claim in table.lookup("claims", name, shared["claims"])),
+        request_qualifications=_request_qualifications(table, backend, model),
+        explicit_only=table.take("explicit_only", False, bool),
         advertised=advertised, content_preferences=_content_preferences(table),
         **_price(table.take("price"), f"{table.where} price"))
     table.done()
@@ -294,6 +326,8 @@ def parse(text: str) -> Catalog:
                     lambda row: (row.backend, row.model), "cloud row")
     routes = {f"{backend}:{model}": row for (backend, model), row in cloud.items()}
     for route, row in routes.items():
+        if row.explicit_only and row.use_cases:
+            raise ValueError(f"{route} is explicit-only and cannot designate a use case")
         if not set(row.use_cases) <= set(use_cases) or not all(type(lean) is int for lean in row.use_cases.values()):
             raise ValueError(f"{route} leans toward a use case the catalog does not declare")
 
@@ -302,9 +336,20 @@ def parse(text: str) -> Catalog:
             raise ValueError(f"{where} names {route}, which is not a cloud row")
         return routes[route]
 
+    def automatic(route, where):
+        row = named(route, where)
+        if row.explicit_only:
+            raise ValueError(f"{where} cannot select explicit-only route {route}")
+        return row
+
+    evidence_routes = top.strings("evidence_routes", [])
+    if len(set(evidence_routes)) != len(evidence_routes):
+        raise ValueError("evidence_routes must name distinct routes")
+    for route in evidence_routes:
+        automatic(route, "evidence_routes")
     dictation_routes = top.strings("dictation_routes", [])
     if len(set(dictation_routes)) != len(dictation_routes) or any(
-            named(route, "dictation_routes").zdr is not True for route in dictation_routes):
+            automatic(route, "dictation_routes").zdr is not True for route in dictation_routes):
         raise ValueError("dictation_routes must name distinct ZDR routes")
     presets = {}
     for name, value in top.take("presets", kind=dict).items():
@@ -313,8 +358,8 @@ def parse(text: str) -> Catalog:
         table.done()
         if not members or len(set(members)) != len(members):
             raise ValueError(f"preset {name} names each of its routes once, and at least one")
-        presets[name] = Preset(name, summary, tuple(named(route, table.where) for route in members))
-    special = {mode: named(route, f"special mode {mode}") for mode, route in top.take("special", kind=dict).items()}
+        presets[name] = Preset(name, summary, tuple(automatic(route, table.where) for route in members))
+    special = {mode: automatic(route, f"special mode {mode}") for mode, route in top.take("special", kind=dict).items()}
     chosen = {id(row) for preset in presets.values() for row in preset.candidates} | {id(row) for row in special.values()}
     aliases = top.take("use_case_aliases", {}, dict)
     if not set(aliases.values()) <= set(use_cases):
@@ -328,7 +373,7 @@ def parse(text: str) -> Catalog:
                             lambda row: (row.engine, row.model), "local row").values()),
         unclassified_local_memory=_memory(top.take("unclassified_local_memory", kind=list), "unclassified local"),
         aligner=_aligner(top.take("aligner")), table_notes=top.strings("table_notes", []), dynamic_media=dynamic_media,
-        dictation_routes=dictation_routes)
+        dictation_routes=dictation_routes, evidence_routes=evidence_routes)
     top.done()
     return catalog
 

@@ -95,6 +95,20 @@ class CatalogView:
             row = asdict(candidate)
             if not row["capabilities"]["segment_timing_from_words"]:
                 del row["capabilities"]["segment_timing_from_words"]
+            for shape in ("structured_timing", "speaker_timing", "clean_timing"):
+                if row[shape] and not row[shape]["top_level"]:
+                    del row[shape]["top_level"]
+            for shape in ("speaker_timing", "clean_timing"):
+                if row[shape] is None:
+                    del row[shape]
+            if not row["request_qualifications"]:
+                del row["request_qualifications"]
+            for feature in row["features"].values():
+                for shape in feature["qualifications"]:
+                    if not shape["top_level"]:
+                        del shape["top_level"]
+            if not row["media_policy"]["copy_webm_opus"]:
+                del row["media_policy"]["copy_webm_opus"]
             if row["public_quote"] is None:
                 del row["public_quote"]
             if not row["explicit_only"]:

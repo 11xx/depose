@@ -97,15 +97,20 @@ and seed are controls.
 
 | Setup | For | Sets |
 |---|---|---|
-| `cli` | What the bare command uses. | nothing |
-| `evidence` | A bundle for a program that reads evidence. | nothing |
-| `notes` | The user's own speech, kept as notes. | `output.retention = receipt`, `routing.zdr = true`, `regions.mode = observe` |
-| `dictation` | The user's own speech, typed where the cursor is. | `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off` |
+| `cli` | What the bare command uses. | `routing.setup_order = evidence` |
+| `evidence` | A bundle for a program that reads evidence. | `routing.setup_order = evidence` |
+| `notes` | The user's own speech, kept as notes. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.zdr = true`, `regions.mode = observe` |
+| `dictation` | The user's own speech, typed where the cursor is. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off` |
 
 `ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
 request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;
 `provide` uses `evidence`. Cloud dispatches under `notes` and `dictation` require
-zero data retention, including when an override sets `routing.zdr` to false. Both setups default
+zero data retention, including when an override sets `routing.zdr` to false. Their built-in
+cloud order is MAI-Transcribe 2 followed by OpenRouter Scribe v2. The `cli` and `evidence`
+cloud order is MAI-Transcribe 2, Grok STT 2.0, then OpenRouter Scribe v2. An explicit preset
+or speed sort uses preset routing. Local preference, backend restrictions, exact selectors,
+credentials, privacy and price still govern eligibility. Direct ElevenLabs requires an exact
+model selector. Both protected setups default
 to `receipt`. Set `--retention none` or put `retention = "none"` under
 `[setups.dictation.output]` for write-free dictation. Select `evidence` to keep a job and bundle.
 
@@ -181,6 +186,7 @@ a list as `KEY=a,b`.
 | `routing.offline` | true or false | false | `--offline`, `--no-offline` | Local source and local engines only, with no model download |
 | `routing.backend` | auto, local, openai, openrouter, elevenlabs or fixture | `auto` | `--backend` | Restrict automatic selection to one backend; `auto` follows routing.prefer |
 | `routing.preset` | text | `balanced` | `--preset` | Catalog preset whose candidates automatic selection tries |
+| `routing.setup_order` | protected or evidence | unset |  | Cloud order selected by a built-in setup |
 | `routing.sort` | preset or speed | `preset` | `--sort` | Order of a preset's cloud candidates: as the preset lists them, or fastest first |
 | `routing.for` | text | unset | `--for` | Use case whose designated catalog model is the route |
 | `routing.model` | text | unset | `--model` | The route: a catalog model, BACKEND:MODEL, or local:ENGINE:PROFILE:MODEL |

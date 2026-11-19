@@ -58,6 +58,7 @@ class PublicPrice(Wire):
     observed_at: str
     unit: str
     endpoints: dict[str, str]
+    keyterms_per_second: str | None = None
 
     def __post_init__(self):
         observed = datetime.fromisoformat(self.observed_at)
@@ -66,6 +67,12 @@ class PublicPrice(Wire):
         for tag, amount in self.endpoints.items():
             if not 1 <= len(tag) <= 256 or re.fullmatch(_AMOUNT, amount) is None or Decimal(amount) <= 0:
                 raise ValueError("invalid endpoint duration rate")
+
+        if self.keyterms_per_second is not None and (
+                set(self.endpoints) != {"elevenlabs"}
+                or re.fullmatch(_AMOUNT, self.keyterms_per_second) is None
+                or Decimal(self.keyterms_per_second) <= 0):
+            raise ValueError("invalid keyterms tariff")
 
     @property
     def observed_on(self):
@@ -76,10 +83,13 @@ class PublicPrice(Wire):
         return duration_rate(max(map(Decimal, self.endpoints.values())), self.unit, "OpenRouter duration tariff")
 
     def apply(self, row):
+        evidence = {"usd_per": self.unit, "endpoints": dict(self.endpoints)}
+        if self.keyterms_per_second is not None:
+            evidence["keyterms_per_second"] = self.keyterms_per_second
         return replace(row, usd_per_1000min=self.rate, price_observed_on=self.observed_on,
                        price="Highest OpenRouter endpoint standard rate per audio second",
                        price_sources=sources(row.model),
-                       public_quote={"usd_per": self.unit, "endpoints": dict(self.endpoints)})
+                       public_quote=evidence)
 
 
 def _read(url: str, media_type: str) -> bytes:
@@ -148,6 +158,8 @@ def _confirm_audio_second(body: bytes, page_url: str, prices: dict[str, str]):
     # The page publishes the starting rate. Admission uses the highest endpoint rate.
     if rates["Audio Seconds"] != min(map(Decimal, prices.values())):
         raise PriceUnavailable("model page and endpoint prices disagree")
+    keyterms = rates.get("Keyterms Audio Seconds")
+    return format(keyterms, "f") if keyterms is not None and set(prices) == {"elevenlabs"} else None
 
 
 def _audio_offer(offer):
@@ -198,8 +210,8 @@ def quote(model: str) -> PublicPrice:
     observed_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="microseconds")
     try:
         prices = _endpoint_prices(_read(endpoint_url, "application/json"), model)
-        _confirm_audio_second(_read(page_url, "text/html"), page_url, prices)
-        return PublicPrice(observed_at, "second", prices)
+        keyterms = _confirm_audio_second(_read(page_url, "text/html"), page_url, prices)
+        return PublicPrice(observed_at, "second", prices, keyterms)
     except PriceUnavailable:
         raise
     except (KeyError, TypeError, ValueError, RecursionError, DecimalException):

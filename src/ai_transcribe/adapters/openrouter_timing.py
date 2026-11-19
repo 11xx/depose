@@ -31,25 +31,29 @@ class TimingObservation(Wire):
         return super().from_dict(value)
 
 
-def structured_request(candidate, *, mai_diarization=True, speakers=None):
-    """Structured fields a request forwards; MAI asks for diarization when speakers apply or text policy asks."""
+def structured_request(candidate, *, mai_diarization=True, speakers=None, timing="any", clean=False):
+    """Build the structured request for one observed shape."""
     if candidate.explicit_only:
         return {}
     qualification = candidate.structured_timing
+    if speakers and candidate.speaker_timing and timing != "word":
+        qualification = candidate.speaker_timing
+    if clean:
+        qualification = candidate.clean_timing
     if qualification:
         payload = {"response_format": qualification.response_format,
                    "timestamp_granularities": list(qualification.granularities),
-                   "provider": {"options": {qualification.requested_provider: {}}}}
-    elif candidate.backend == "openrouter" and candidate.model in MAI_DIARIZATION_MODELS:
-        payload = {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"],
-                   "provider": {"options": {"azure": {}}}}
-    else:
-        return {}
-    if qualification and qualification.requested_provider == "elevenlabs":
-        payload["provider"]["options"]["elevenlabs"]["tag_audio_events"] = False
-    if candidate.model in MAI_DIARIZATION_MODELS and (mai_diarization or speakers):
-        payload["provider"]["options"].setdefault("azure", {})["diarization"] = {"enabled": True}
-    return payload
+                   **qualification.top_level}
+        if qualification.provider_options:
+            payload["provider"] = {"options": dict(qualification.provider_options)}
+        if candidate.model in MAI_DIARIZATION_MODELS and not (mai_diarization or speakers):
+            payload["provider"] = {"options": {"azure": {}}}
+        return payload
+    if candidate.backend == "openrouter" and candidate.model in MAI_DIARIZATION_MODELS:
+        azure = {"diarization": {"enabled": True}} if mai_diarization or speakers else {}
+        return {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"],
+                "provider": {"options": {"azure": azure}}}
+    return {}
 
 
 def provider_options(candidate, *, mai_diarization=True, speakers=None):
@@ -57,13 +61,40 @@ def provider_options(candidate, *, mai_diarization=True, speakers=None):
         "provider", {}).get("options", {})
 
 
-def observation(candidate, raw, *, status="unavailable", reason=None, identity, options=None):
-    qualification = candidate.structured_timing
+def wire_contract(payload):
+    """Keep timing controls alongside supplier options without recording vocabulary."""
+    return {key: payload[key] for key in ("response_format", "timestamp_granularities", "diarize") if key in payload} | (
+        {"keyterms": True} if payload.get("keyterms") else {})
+
+
+def matches_contract(shape, options, contract):
+    if contract is None:
+        # Older retained timing records carry only supplier options.
+        return not shape.top_level and shape.admits(options)
+    controls = {key: value for key, value in contract.items()
+                if key not in ("response_format", "timestamp_granularities")}
+    return (contract.get("response_format") == shape.response_format
+            and tuple(contract.get("timestamp_granularities", ())) == shape.granularities
+            and shape.admits(options, top_level=controls))
+
+
+def matching_shape(candidate, options, contract):
+    shapes = (candidate.structured_timing, candidate.speaker_timing, candidate.clean_timing)
+    if contract is None and candidate.structured_timing and not candidate.structured_timing.provider_options:
+        return None
+    return next((shape for shape in shapes if shape and matches_contract(shape, options, contract)), None)
+
+
+def observation(candidate, raw, *, status="unavailable", reason=None, identity, options=None, qualification=None):
+    qualification = qualification or candidate.structured_timing
+    retained = asdict(qualification) if qualification else None
+    if retained and not retained["top_level"]:
+        del retained["top_level"]
     return TimingObservation(status, TimingOrigin.CHUNK_ONLY, reason, candidate.model,
         provider_options(candidate) if options is None else options,
         identity.get("model") if isinstance(identity.get("model"), str) else None,
         identity.get("provider") if isinstance(identity.get("provider"), str) else None,
-        asdict(qualification) if qualification else None)
+        retained)
 
 
 class _TimingInvalid(ValueError):
@@ -101,18 +132,18 @@ def _units(raw, field, text_field, duration, required, *, consistent=True):
     return values
 
 
-def normalize(candidate, raw, chunk, *, identity, options=None):
+def normalize(candidate, raw, chunk, *, identity, options=None, contract=None):
     """Accept consistent timing only for the qualified request options and generation-lookup identity.
 
     `options` are the provider options the request forwarded, defaulting to the route's own.
     """
     fallback = chunk_text(raw)
-    qualification = candidate.structured_timing
-    observed = observation(candidate, raw, identity=identity, options=options)
+    options = provider_options(candidate) if options is None else options
+    qualification = matching_shape(candidate, options, contract)
+    observed = observation(candidate, raw, identity=identity, options=options, qualification=qualification)
     if qualification is None:
-        return fallback, replace(observed, status="unqualified", reason="route-not-qualified")
-    if not qualification.admits(observed.provider_options):
-        return fallback, replace(observed, status="unqualified", reason="unqualified-option-combination")
+        reason = "unqualified-option-combination" if candidate.structured_timing else "route-not-qualified"
+        return fallback, replace(observed, status="unqualified", reason=reason)
     output = []
     try:
         for field, expected in (("provider", qualification.reported_provider), ("model", qualification.reported_model)):
@@ -130,8 +161,10 @@ def normalize(candidate, raw, chunk, *, identity, options=None):
         output = [{"text": s["text"], "start": s["start"], "end": s["end"], "words": [],
                    "word_joiner": " ", "_source_index": s["_source_index"],
                    "segment_timing_origin": TimingOrigin.CLOUD_SEGMENT.value} for s in segments]
-        words = _units(raw, "words", "word", duration, "word" in qualification.granularities,
-                       consistent=not segments)
+        words = (_units(raw, "words", "word", duration, True, consistent=not segments)
+                 if "word" in qualification.granularities else [])
+        if not output and not words and raw["text"].strip():
+            raise _TimingInvalid("missing-qualified-timing")
         if segments and words:
             if any(s.get("words") for s in segments):
                 segments = [{**s, "words": _units({"text": s["text"], "words": s.get("words")},

@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 from typing import NamedTuple
 
 from ..domain import Sha256, json_bytes
-from .features import Advertised, Claim, FeatureSupport, cloud_support, local_support
+from .features import Advertised, Claim, FeatureSupport, Qualified, cloud_support, local_support
 
 
 @dataclass(frozen=True)
@@ -37,6 +37,7 @@ class MediaPolicy:
     safe_codec_args: tuple[str, ...]
     # Data rate of the safe encoding, which sizes re-encoded chunks.
     safe_bytes_per_second: int
+    copy_webm_opus: bool = False
 
     @property
     def max_safe_chunk_seconds(self) -> int:
@@ -55,6 +56,7 @@ class StructuredTimingQualification:
     fixture: str
     fixture_sha256: str
     provider_options: Mapping[str, object] = field(default_factory=dict)
+    top_level: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self):
         date.fromisoformat(self.observed_on)
@@ -68,9 +70,10 @@ class StructuredTimingQualification:
                 or not self.fixture or path.is_absolute() or ".." in path.parts):
             raise ValueError("invalid structured timing qualification")
 
-    def admits(self, options: Mapping[str, object]) -> bool:
+    def admits(self, options: Mapping[str, object], *, top_level=None) -> bool:
         """Whether a request forwarding these provider options has the qualified shape."""
-        return json_bytes(dict(options)) == json_bytes(dict(self.provider_options))
+        return (json_bytes(dict(options)) == json_bytes(dict(self.provider_options))
+                and json_bytes(top_level or {}) == json_bytes(dict(self.top_level)))
 
 
 @dataclass(frozen=True)
@@ -166,6 +169,9 @@ class ModelCandidate:
     # non-ZDR routes; the CLI then falls back to the next candidate.
     zdr: bool | None = None
     structured_timing: StructuredTimingQualification | None = None
+    speaker_timing: StructuredTimingQualification | None = None
+    clean_timing: StructuredTimingQualification | None = None
+    request_qualifications: Mapping[str, Qualified] = field(default_factory=dict)
     price_observed_on: str = field(kw_only=True)
     price_sources: tuple[str, ...] = ()
     public_quote: Mapping[str, object] | None = None
@@ -192,8 +198,8 @@ class ModelCandidate:
         object.__setattr__(self, "features", cloud_support(self))
         if any(key != value.feature or value.transport != self.backend for key, value in self.features.items()):
             raise ValueError("feature descriptors must match the route transport and key")
-        if self.structured_timing is not None and (
-                self.backend != "openrouter" or self.structured_timing.requested_model != self.model):
+        if any(shape and (self.backend != "openrouter" or shape.requested_model != self.model)
+               for shape in (self.structured_timing, self.speaker_timing, self.clean_timing)):
             raise ValueError("structured timing qualification must name its OpenRouter model")
 
     def rate_on(self, day: str) -> Rate:
@@ -310,3 +316,4 @@ class Catalog:
     table_notes: tuple[str, ...]
     dynamic_media: MediaPolicy | None = None
     dictation_routes: tuple[str, ...] = ()
+    evidence_routes: tuple[str, ...] = ()

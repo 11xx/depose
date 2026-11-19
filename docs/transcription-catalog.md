@@ -10,21 +10,21 @@ transcription and the local alignment stage have their own runtime contracts.
 | `openrouter:microsoft/mai-transcribe-2` | Leads balanced and best. Strong benchmark and technical-transcript evidence, qualified timing and Azure diarization, and a ZDR-listed endpoint. |
 | `openrouter:mistralai/voxtral-mini-transcribe` | Established balanced fallback with a verified media path and ZDR-listed EU endpoint. |
 | `openrouter:elevenlabs/scribe-v2` | Designated evidence route with qualified native timing and word confidence. A leading accuracy comparator. |
-| `elevenlabs:scribe_v3` | Direct recorded-audio route with a documented wire contract. Last in balanced and best where policy permits. |
+| `elevenlabs:scribe_v3` | Direct recorded-audio route with a documented wire contract. Explicit selection only, with live qualification open. |
 | `openai:gpt-transcribe` | Designated readable route and established direct option for prompt, keyword and language hints. |
 | `openai:gpt-4o-mini-transcribe-2025-12-15` | Lower-cost, faster direct fallback with prompt and language support. |
 | `openai:gpt-4o-transcribe` | Higher-accuracy direct plain-transcription fallback in the same family. |
 | `openrouter:openai/whisper-large-v3-turbo` | Established cheap preset leader. |
 | `openrouter:nvidia/parakeet-tdt-0.6b-v3` | Established fast preset leader and comparison baseline for Parakeet Ultra. |
 | `openai:whisper-1` | Direct native segment and word timing. Route warnings carry its announced shutdown date. |
-| `openrouter:x-ai/grok-stt-2.0` | Leading accuracy, throughput and price comparator for MAI. Explicit candidate for media, timing and speaker probes. |
-| `openrouter:nvidia/nemotron-3.5-transcribe` | Low-cost comparator with a distinct advertised prompted-vocabulary path. Explicit media and vocabulary probe candidate. |
-| `openrouter:moondream/parakeet-ultra` | Comparison with the fast preset leader on closely related architectures. Publisher results warrant a probe. |
-| `openrouter:mistralai/voxtral-mini-transcribe-3-0` | Leading accuracy and price comparator for the Small variant. Candidate for timing, speakers and vocabulary probes. |
-| `openrouter:mistralai/voxtral-small-transcribe-3-0` | Near MAI on independent accuracy and a contender for timing, speaker and vocabulary probes. |
+| `openrouter:x-ai/grok-stt-2.0` | Non-ZDR fallback with qualified word timing and observed compact media. |
+| `openrouter:nvidia/nemotron-3.5-transcribe` | Six observed formats and text on one prompted PrimeIntellect request. Vocabulary bias is unqualified. |
+| `openrouter:moondream/parakeet-ultra` | Same-family comparator for the fast preset leader, with six observed formats and an unhinted Portuguese sample. |
+| `openrouter:mistralai/voxtral-mini-transcribe-3-0` | Mistral native segments, with a separately observed plain keyterms request. |
+| `openrouter:mistralai/voxtral-small-transcribe-3-0` | Mistral native segments, with a separately observed plain keyterms request. |
 | `openrouter:assemblyai/universal-3-6-pro` | Distinct supplier and media contract with a constrained WAV upload policy. Prompted pricing and feature claims are unqualified. |
 | `openrouter:elevenlabs/scribe-v2-medical` | Designated clinical route with qualified native timing and word confidence. |
-| `openrouter:google/gemini-3.5-transcribe` | Independent accuracy contender and explicit timing and speaker probe candidate. Its duration estimate comes from a dated billing observation. |
+| `openrouter:google/gemini-3.5-transcribe` | Qualified Google AI Studio word timing. Its price estimate comes from a dated token-billing observation. |
 
 The dated pricing and roster reports preserve public observations. MAI 1.5,
 Grok 1.0, earlier Voxtral and Universal releases, and Whisper Large are covered
@@ -40,13 +40,15 @@ requires retained observations of the actual transport and response.
 - [October roster observation](stt-roster-2026-10-21.md)
 - [November roster observation](stt-roster-2026-11-10.md)
 - [November price observation](stt-prices-2026-11-15.md)
+- [November measured qualification and placement](stt-roster-2026-11-19.md)
 
 ## Direct ElevenLabs Scribe v3
 
 Select `--model elevenlabs:scribe_v3` or add it with `--also elevenlabs:scribe_v3`.
-The direct route is eligible for recorded-audio use without a ZDR requirement.
-Dictation and notes require ZDR. The evidence use case continues to designate
-the qualified Scribe v2 route through OpenRouter.
+An exact layer pin can also select the direct route. Privacy and cost rules apply
+to every explicit selection. Automatic selection uses the OpenRouter and other
+eligible preset routes. Dictation and notes require ZDR. The evidence use case
+designates the qualified Scribe v2 route through OpenRouter.
 
 The 2026-11-19 [ElevenLabs API price table](https://elevenlabs.io/pricing/api)
 lists $0.20 per audio hour and a $0.050 per hour keyterm add-on. The
@@ -64,7 +66,7 @@ against the shared ceiling before sending a request. Each retry uses the
 current price and also leaves room for the remaining chunks.
 Provider credit counts establish no USD charge.
 
-Direct Scribe supplies native word intervals. The plan reports segment timing
+The direct adapter handles the documented native word intervals. The plan reports segment timing
 as `cloud-word-derived`, and segments with timed words take their bounds from
 those words. The result preserves provider text within each window, including
 whitespace across speaker turns. Verified speaker labels are chunk-local.
@@ -75,8 +77,8 @@ The 2026-11-19 [ElevenLabs comparison](https://elevenlabs.io/speech-to-text-api)
 reports 6.5% WER for Scribe v3 and 7.5% for MAI-Transcribe-2 over the vendor's
 60-language cohort. The preset order uses separate independent evidence.
 
-The layer planner can select Scribe for native words, word-derived segments and
-provider-labelled speakers. Its price ceiling includes each planned upload.
+An explicitly pinned direct reading can supply native words, word-derived segments
+and provider-labelled speakers. Its price ceiling includes each planned upload.
 
 ## Exact OpenRouter IDs
 

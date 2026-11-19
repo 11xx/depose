@@ -25,6 +25,7 @@ from support.settings import configure
 
 FIELD_SETUP = """
 [setups.field.routing]
+preset = "balanced"
 prefer = "cloud"
 fallback = false
 [setups.field.cloud]
@@ -51,14 +52,15 @@ def test_one_request_plans_alike_from_flags_a_document_and_a_setup(capsys, polic
     """The same fields reach the same request and the same plan however they arrive; a form that
     resolved a field differently would change both digests."""
     configure(FIELD_SETUP)
-    document = {"routing": {"prefer": "cloud", "fallback": False}, "cloud": {"max_cost_usd": 0.5},
+    document = {"routing": {"prefer": "cloud", "fallback": False, "preset": "balanced"}, "cloud": {"max_cost_usd": 0.5},
                 "hints": {"languages": ["en"]}}
     forms = {
-        "flags": planned(capsys, [source, "--prefer", "cloud", "--no-fallback", "--max-cost", "0.5", "--language", "en"], policy),
+        "flags": planned(capsys, [source, "--prefer", "cloud", "--no-fallback", "--preset", "balanced", "--max-cost", "0.5", "--language", "en"], policy),
         "document": planned(capsys, [source, "--request", "-"], policy, stdin=io.StringIO(json.dumps(document))),
         "setup": planned(capsys, [source, "--setup", "field"], policy),
         "set": planned(capsys, [source, "--set", "routing.prefer=cloud", "--set", "routing.fallback=false",
-                                "--set", "cloud.max_cost_usd=0.5", "--set", "hints.languages=en"], policy),
+                                "--set", "routing.preset=balanced", "--set", "cloud.max_cost_usd=0.5",
+                                "--set", "hints.languages=en"], policy),
     }
     assert {code for code, _ in forms.values()} == {0}
     assert len({result["plan"]["sha256"] for _, result in forms.values()}) == 1

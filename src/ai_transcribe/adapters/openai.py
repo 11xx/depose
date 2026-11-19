@@ -131,7 +131,7 @@ class OpenAIAdapter:
         return multipart(candidate.model, kind, source.body, source.extension, languages=options.languages,
                          prompt=options.prompt, keywords=options.keywords)
 
-    def plannable_layers(self, candidate, *, timing, speakers, mai_diarization):
+    def plannable_layers(self, candidate, *, timing, speakers, mai_diarization, policy=None):
         from ..catalog.features import AVAILABLE
 
         layers = set()

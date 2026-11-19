@@ -347,14 +347,14 @@ def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view, term_
     return estimate, retry_estimate, price_ref, problem, corroborated_model(route.id, price) is not None
 
 
-def guarded_estimate(route, context, upload_seconds):
+def guarded_estimate(route, context, upload_seconds, *, term_count=None):
     view = catalog.read_view()
     row = view.candidate(route.backend, route.model)
     policy = replace(context.policy, as_of=datetime.now().date().isoformat())
     if row is None or policy.require_zdr and row.zdr is not True:
         raise ProviderFailure(Problem.make(ErrorCode.ROUTE_EXHAUSTED, "Cloud route no longer satisfies data policy"))
     price, cost, check = cloud_price(row, Audio(upload_seconds), policy, view.snapshot, view.digest,
-                                     upload_seconds=upload_seconds)
+                                     upload_seconds=upload_seconds, term_count=term_count)
     if not check.passed:
         raise ProviderFailure(Problem.make(ErrorCode(check.reason), "Cloud dispatch price is outside policy"))
     billable = price.get("tariff", {}).get("request_billable_seconds", upload_seconds)
@@ -477,7 +477,7 @@ class CloudEngine:
         self.transport = transport
         self.sleep = sleep or time.sleep
 
-    def paced_transport(self, route, request, context, request_data, refs, *, public_price, upload_seconds):
+    def paced_transport(self, route, request, context, request_data, refs, *, public_price, upload_seconds, term_count):
         options = context.policy.cloud_retry
         pace = PACER.route(route.id)
         with pace.lock:
@@ -518,7 +518,7 @@ class CloudEngine:
             settle = None
             if guard := context.budget.dispatch_guard:
                 try:
-                    estimate = guarded_estimate(route, context, upload_seconds)
+                    estimate = guarded_estimate(route, context, upload_seconds, term_count=term_count)
                     estimate = max(estimate, request_data["estimated_cost_usd"])
                     if context.budget.exceeds(estimate, context.policy.max_cost_usd):
                         raise ProviderFailure(Problem.make(ErrorCode.COST_CEILING_EXCEEDED,
@@ -584,9 +584,10 @@ class CloudEngine:
         started_at = time.time()
         candidate = _candidate(route, context)
         wire_options = dictionary_options(candidate, context)
-        pinned_view = context.policy.catalog_view if candidate.explicit_only else None
+        pinned_view = context.policy.catalog_view if candidate.explicit_only and self.adapter.backend == GENERATION_BACKEND else None
         durations = ()
-        if len(planned.plan.chunks) > 1 and getattr(self.adapter, "tariff", None):
+        if len(planned.plan.chunks) > 1 and (getattr(self.adapter, "always_reserve_uploads", False)
+                or wire_options.keywords and getattr(self.adapter, "tariff", None)):
             rate = planned.plan.sample_rate
             durations = tuple((round(chunk.input_end * rate) - round(chunk.input_start * rate)) / rate
                               for chunk in planned.plan.chunks)
@@ -636,7 +637,8 @@ class CloudEngine:
                 try:
                     response, learned, settle = yield from self.paced_transport(
                         route, request, context, request_data, refs, public_price=public_price,
-                        upload_seconds=upload_seconds if upload_seconds is not None else chunk.input_end - chunk.input_start)
+                        upload_seconds=upload_seconds if upload_seconds is not None else chunk.input_end - chunk.input_start,
+                        term_count=len(wire_options.keywords))
                     sent = True
                     # Decisions read the headers in memory; a withheld response records none of them.
                     headers = _response_headers(response.headers)
@@ -754,6 +756,8 @@ class CloudEngine:
                             "interval": chunk.to_dict(),
                             "payload_sha256": str(Sha256.of(request.body)), "request": request_ref.to_dict(),
                             "request_retention": context.request_retention}
+            if request.transcription_controls is not None:
+                request_data["transcription_controls"] = request.transcription_controls
             rows.append({"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
                 "sample_start": round(chunk.input_start * planned.plan.sample_rate),
                 "sample_end": round(chunk.input_end * planned.plan.sample_rate)})
