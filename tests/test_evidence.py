@@ -488,3 +488,36 @@ def test_closure_diagnoses_inventory_binding_and_transcript_subjects(tmp_path):
     (directory / projection.path).write_bytes(saved_projection)
     changed_manifest(lambda value: None)
     assert verify_bundle(directory) == ()
+
+
+def test_bundle_verify_dispatches_by_record_kind_and_refuses_an_early_manifest(tmp_path):
+    from dataclasses import replace
+    from ai_transcribe.evidence import EvidenceWriter, verify_bundle
+
+    directory = tmp_path / "bundle"
+    manifest = bundle(directory)
+    member = manifest.records[0]
+    base = json.loads(read_bytes(directory / member.path))
+
+    def verify_variant(**changes):
+        data = json.dumps({**base, **changes}).encode()
+        (directory / member.path).write_bytes(data)
+        changed = replace(manifest, records=tuple(
+            replace(a, bytes=len(data), sha256=Sha256.of(data)) if a == member else a for a in manifest.records))
+        (directory / "manifest.json").write_bytes(changed.to_bytes())
+        return verify_bundle(directory)
+
+    problems = verify_variant(kind="evidence-pass", data={"kind": "unrecognized", "inputs": [], "outputs": []})
+    assert any(p.field.endswith(".pass") and "Unsupported evidence pass kind" in p.message for p in problems)
+    problems = verify_variant(kind="layer-selection", data={"schema": "unrecognized", "units": []})
+    assert any(p.field.endswith(".selection") and "Unsupported layer selection schema" in p.message for p in problems)
+    assert verify_variant(options={"schema": "phonotope-regions/1", "bundle": {"path": "files/example"}}) == ()
+
+    with EvidenceWriter(tmp_path / "premature", job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER) as output:
+        status = replace(output.manifest.status, reference_integrity=ReferenceIntegrity.INTACT)
+        prior = replace(output.manifest, status=status).to_bytes()
+        (output.directory / "manifest.json").write_bytes(prior)
+        with pytest.raises(ProviderFailure) as blocked:
+            output.finish()
+        assert blocked.value.problem.field == "manifest.json"
+        assert "Uninventoried bundle member" in blocked.value.problem.message
