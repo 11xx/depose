@@ -553,3 +553,120 @@ def test_route_report_distinguishes_planned_attempted_and_final_outcomes():
     assert only_local["cost_basis"] == "local" and only_local["speaker_scope"] is None
     cancelled = evidence("provider-outcome", {}, status=Processing.CANCELLED)
     assert run_report([cancelled])["cancelled"] is True
+
+
+def test_export_names_disambiguate_route_tails_and_stable_projection_identity():
+    from ai_transcribe.everyday import _names
+
+    def names(*routes):
+        ids = [f"projection-{index:032x}" for index in range(len(routes))]
+        rows = [{"projection_id": identifier, "route": route} for identifier, route in zip(ids, routes, strict=True)]
+        try:
+            result = _names(rows)
+        except AttributeError as error:
+            pytest.fail(f"An unavailable route did not receive its export name: {error}")
+        return tuple(result[identifier] for identifier in ids)
+
+    assert names("openai:family/EXAMPLE 1.2", "openrouter:./-.", None) == ("example-1.2", "model", "unavailable")
+    assert names("openai:one/shared", "openrouter:two/shared") == ("openai-one-shared", "openrouter-two-shared")
+    assert names("openai:one/shared", "openai:one/shared") == (
+        "openai-one-shared-00000000", "openai-one-shared-00000001",
+    )
+    assert names(None, None, "openai:unavailable") == (
+        "projection-00000000000000000000000000000000",
+        "projection-00000000000000000000000000000001", "openai-unavailable",
+    )
+
+
+def test_export_index_preserves_split_ownership_and_reads_retained_legacy_mapping(tmp_path):
+    from ai_transcribe.domain import ErrorCode, ProviderFailure
+    from ai_transcribe.everyday import _exports
+
+    def read_index():
+        try:
+            return _exports(tmp_path)
+        except (ProviderFailure, TypeError, KeyError) as error:
+            pytest.fail(f"A valid export index did not preserve its ownership: {error}")
+
+    path = tmp_path / "exports.json"
+    assert read_index() == {"sources": {}, "primary": None}
+    files = ["transcript.md", "segments.json", "meta.json", "usage.json"]
+    path.write_text(json.dumps({"bundle": "older", "files": files}))
+    assert read_index() == {"sources": dict.fromkeys(files, "older"),
+                                  "primary": {"bundle": "older", "projection_id": None}}
+    path.write_text(json.dumps({"bundle": "older", "files": ["segments.json"]}))
+    assert read_index() == {"sources": {"segments.json": "older"}, "primary": None}
+    sources = {**dict.fromkeys(files, "older"), "transcript-revision.md": "newer"}
+    primary = {"bundle": "older", "projection_id": "projection-" + "a" * 32}
+    path.write_text(json.dumps({"bundle": "newer", "sources": sources, "files": list(sources), "primary": primary}))
+    assert read_index() == {"sources": sources, "primary": primary}
+    for not_derived in ("transcript/archive.md", "unrelated.md"):
+        path.write_text(json.dumps({"sources": {not_derived: "older"}}))
+        with pytest.raises(ProviderFailure) as refusal:
+            _exports(tmp_path)
+        assert refusal.value.problem.code is ErrorCode.INVALID_REQUEST
+        assert refusal.value.problem.field == "exports.json"
+
+
+def test_usage_report_keeps_primary_supplier_authority_and_exact_cost_fields(tmp_path):
+    from types import SimpleNamespace
+    from ai_transcribe.domain import EvidenceRecord, IdKind, Producer, Status
+    from ai_transcribe.everyday import _reports
+
+    def record(kind, data):
+        return EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, Producer("example", "1"), {}, Status(), (), data)
+
+    job = OpaqueId.mint(IdKind.JOB)
+    bundle = OpaqueId.mint(IdKind.BUNDLE)
+    manifest = SimpleNamespace(job_id=job, id=bundle)
+    cloud, direct, local = "openrouter:example/model", "openai:example/direct", "local:cpu:example"
+    summary = record("transcription-summary", {"acquisition": {"info_json": None}, "source": {"title": "Owned metadata"}})
+    costs = {"actual_cost_usd": .03, "estimated_cost_usd": .06, "reserved_unconfirmed_cost_usd": .02,
+             "confirmed_cost_usd": .03, "conservative_cost_usd": .05,
+             "no_generation_created_unconfirmed_cost_usd": .01, "no_generation_created_unconfirmed_count": 1}
+    outcome = record("provider-outcome", costs)
+    provider_rows = [{"route": cloud, "reported_provider": "retained cloud"},
+                     {"route": direct, "reported_provider": "retained direct"}]
+    selected = record("inference", {"route_kind": "cloud", "model": "example/model", "engine": "openrouter",
+                                    "requests": provider_rows, "usage": [{"seconds": 1}]})
+    unrelated = record("inference", {"route_kind": "local", "model": "wrong", "engine": "local",
+                                     "usage": [{"seconds": 99}]})
+    passes = [
+        {"projection_id": "other", "route": local, "inference": {"path": f"records/{unrelated.id}.json"}, "status": {}},
+        {"projection_id": "selected", "route": cloud, "inference": {"path": f"records/{selected.id}.json"},
+         "status": {}, "chunk_routes": {"c0": cloud, "c1": direct}},
+    ]
+
+    def report(*, first=selected, actual=passes, additional=()):
+        try:
+            meta, result = _reports(tmp_path, manifest, (outcome, unrelated, first, *additional), summary, actual,
+                                    "selected", tmp_path)
+        except (AttributeError, TypeError) as error:
+            pytest.fail(f"A qualified primary report did not retain its usage evidence: {error}")
+        assert json.loads(meta.read_bytes()) == {"title": "Owned metadata"}
+        usage = json.loads(result.read_bytes())
+        assert costs.keys() <= usage.keys()
+        assert {key: usage[key] for key in costs} == costs
+        assert usage["total_cost"] == .03 and usage["job_id"] == str(job) and usage["bundle_id"] == str(bundle)
+        assert usage["references"] == [{"path": f"records/{outcome.id}.json"}]
+        return usage
+
+    mixed = report()
+    assert mixed["backend"] == mixed["model"] == "mixed"
+    assert mixed["chunks"] == [{"seconds": 1}]
+    assert [s["reported_providers"] for s in mixed["route_suppliers"]] == [["retained cloud"], ["retained direct"]]
+    [reduced] = passes[1:]
+    reduced = {**reduced, "chunk_routes": {}}
+    single = report(actual=[passes[0], reduced])
+    assert single["backend"] == "openrouter" and single["model"] == "example/model"
+    assert [s["route"] for s in single["route_suppliers"]] == [cloud]
+
+    recorded = [{"route": cloud, "backend": "openrouter", "model": "example/model",
+                 "reported_models": ["pinned"], "reported_providers": ["historical"]}]
+    qualified = replace(selected, data={**selected.data, "route_suppliers": recorded})
+    assert report(first=qualified)["route_suppliers"] == recorded
+    pass_evidence = record("transcription-passes", {"passes": [{**reduced, "kind": "transcribe"}]})
+    assert report(first=qualified, additional=(pass_evidence,))["route_suppliers"][0]["reported_providers"] != ["historical"]
+    no_match = report(actual=[passes[0], {**reduced, "inference": None}])
+    assert no_match["backend"] == "openrouter" and no_match["model"] is None and no_match["chunks"] == []
+    assert report(actual=[passes[0], {**reduced, "route": None}])["backend"] is None
