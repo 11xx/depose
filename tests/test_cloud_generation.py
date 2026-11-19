@@ -464,7 +464,10 @@ def test_generation_lookup_enforces_type_size_identity_and_response_contract(mon
         stage = cloud_generation.GenerationLookupStage(Transport() if transport else object(),
                                                         max_seconds=max_seconds, clock=lambda: 0, sleep=lambda _: None)
         execution = Runner(MemorySink())
-        result, record = execution.run(stage.get(identifier))
+        try:
+            result, record = execution.run(stage.get(identifier))
+        except (AttributeError, TypeError, ValueError) as error:
+            pytest.fail(f"Invalid generation identity lost its recorded refusal: {error}")
         assert execution.observations.records[record.path].data == result
         return result, called
 
@@ -682,3 +685,73 @@ def test_generation_lookup_uses_the_qualified_allowance():
     for count, expected in ((1, 15), (4, 16), (100, 300)):
         stage = GenerationLookupStage(object(), request_count=count, max_seconds=None, clock=lambda: 0)
         assert stage.job_seconds == expected
+
+
+def test_generation_reconciliation_distinguishes_retained_and_unconfirmed_zero():
+    from fractions import Fraction
+
+    from ai_transcribe import cloud_generation
+    from ai_transcribe.domain import Reference
+    from ai_transcribe.engines import CloudBudget
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.pipeline.runner import Runner
+
+    estimate = .125
+    budget = CloudBudget(reported_costs=[0, 0, 0, .25])
+    for index, route, source, headers in (
+        (0, "openai:gpt-transcribe", "response-usage", {}),
+        (1, "openrouter:example/steady", "generation-total-cost", {"x-generation-id": "gen-confirmed"}),
+        (2, "openrouter:example/steady", "response-usage", {}),
+        (3, "openrouter:example/steady", "response-usage", {}),
+    ):
+        budget.requests.append((index, {"route": route, "cost_source": source, "response_headers": headers,
+            "estimated_cost_usd": estimate, "http_status": 200, "attempt_id": str(index)},
+            Reference(f"records/request-{index}.json")))
+    Runner(MemorySink()).run(cloud_generation.reconcile_stage(budget, object(), max_seconds=0))
+    assert budget.reported_costs == [0, 0, None, .25]
+    assert budget.unconfirmed_usd == Fraction(1, 8) and budget.committed_usd == Fraction(3, 8)
+    assert budget.reconciled["3"][0]["generation"]["state"] == "no-generation-created"
+    result = cloud_generation.cost_report(budget)
+    assert result["no_generation_created_unconfirmed_count"] == 1
+    assert result["no_generation_created_unconfirmed_cost_usd"] == estimate
+    assert result["confirmed_cost_usd"] == .25
+    assert cloud_generation._cost(0) == 0 and cloud_generation._cost(.25) == .25
+    for value in (float("inf"), float("nan"), -1, True, "0.25"):
+        assert cloud_generation._cost(value) is None
+
+    try:
+        output = cloud_generation.export_request({"route": "openrouter:example/steady",
+            "provider_reported_cost_usd": 0, "generation": {"state": "unavailable", "metadata": []}})
+    except (AttributeError, KeyError, TypeError) as error:
+        pytest.fail(f"Malformed generation metadata escaped the public export filter: {error}")
+    assert output["generation"] == {"state": "unavailable"}
+
+
+def test_generation_startup_respects_the_initial_slot_and_small_scaled_limit():
+    from ai_transcribe import cloud_generation
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.pipeline.runner import Runner
+
+    class Canned:
+        def generation(self, identifier, *, timeout):
+            assert timeout == 2
+            return metadata(identifier)
+
+    now, waits = [0.0], []
+
+    def sleep(delay):
+        waits.append(delay)
+        now[0] += delay
+
+    with pytest.MonkeyPatch.context() as patch:
+        original = cloud_generation._next_query
+        patch.setattr(cloud_generation, "_next_query", original)
+        stage = cloud_generation.GenerationLookupStage(Canned(), max_seconds=.5, scaled=True,
+            clock=lambda: now[0], sleep=sleep)
+        assert stage.job_seconds >= cloud_generation.JOB_SECONDS
+        result, _ = Runner(MemorySink()).run(stage.get("gen-example"))
+        assert result["state"] == "available"
+        assert waits == [] and result["attempts"][0]["wait_seconds"] == 0
+    with pytest.raises(ProviderFailure) as invalid:
+        cloud_generation.GenerationLookupStage(Canned(), max_seconds=-1, clock=lambda: 0)
+    assert invalid.value.problem.field == "cloud.generation_lookup_max_seconds"
