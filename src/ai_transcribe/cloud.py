@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from fractions import Fraction
 
 import httpx
 
@@ -29,7 +30,7 @@ from .engines import EngineResult, ResponseSource
 from .jobs import AttemptOutcome
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
 from .provider import Audio, cloud_price, estimate_usd, unverifiable_price
-from .stage_tools import identity, invalid, json_object, run
+from .stage_tools import identity, invalid, json_object, observe, run
 
 PRODUCER = Producer("ai-transcribe.cloud-engine", "1")
 RESPONSE_MAX_BYTES = 4 * 1024 * 1024
@@ -384,6 +385,32 @@ def transport_plan(route, context):
     return PlannedAudio(plan, evidence), adaptations
 
 
+def original_transport(route, context):
+    """Select the smaller whole-file payload without changing its request or response contract."""
+    plan = context.planned
+    source = context.prepared
+    extension = context.original_format
+    media = cloud_adapter(route.backend).media(_candidate(route, context))
+    path = source.path
+    if source.content.bytes > media.safe_bytes_per_second * source.duration + 1024:
+        encoded = context.work / f"transport-{plan.plan.id}.{media.safe_extension}"
+        argv = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i", str(path),
+                "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-bitexact",
+                "-flags:a", "+bitexact", *media.safe_codec_args, str(encoded)]
+        try:
+            run(context.runner, argv)
+        except ProviderFailure:
+            encoded.unlink(missing_ok=True)
+        else:
+            if 0 < encoded.stat().st_size < source.content.bytes:
+                path, extension = encoded, media.safe_extension
+    content = observe(path)
+    if observe(source.path) != source.content or content.bytes > media.max_chunk_bytes:
+        raise invalid("transport", "Original upload changed or exceeds the upload cap")
+    return plan, [{"audio_sha256": str(content.sha256), "bytes": content.bytes, "format": extension,
+                   "path": path}]
+
+
 def _reported_cost(raw):
     usage = raw.get("usage")
     value = usage.get("cost", usage.get("total_cost")) if isinstance(usage, dict) else None
@@ -442,6 +469,7 @@ class CloudEngine:
             def mark_dispatched():
                 pace.last_dispatch = dispatched
                 request_data.update(dispatch_data)
+                context.budget.upload_estimate += Fraction(str(request_data["estimated_cost_usd"]))
             context.budget.commit(request_data["estimated_cost_usd"])
             try:
                 response = self.transport(request)
@@ -450,8 +478,10 @@ class CloudEngine:
                 raise
             except BaseException:
                 mark_dispatched()
+                context.budget.upload_size_unknown = True
                 raise
             mark_dispatched()
+            context.budget.upload_bytes = (context.budget.upload_bytes or 0) + len(request.body)
             learned = pace.observe(response.status, _response_headers(response.headers), options,
                                    monotonic=time.monotonic(), wall=time.time(), retained=not withheld(response))
             return response, learned
@@ -469,7 +499,10 @@ class CloudEngine:
     def infer(self, route, context, fallback_reason):
         from .stage_tools import json_object
 
-        planned, adaptations = yield from transport_plan(route, context)
+        if context.original_format is None:
+            planned, adaptations = yield from transport_plan(route, context)
+        else:
+            planned, adaptations = original_transport(route, context)
         context.budget.pacing_chunks += len(planned.plan.chunks)
         rows = [{"record": "audio", "sample_rate": planned.plan.sample_rate}]
         refs = [context.route_ref, context.price_ref, planned.record]
@@ -490,7 +523,8 @@ class CloudEngine:
                 else:
                     problems.append(problem)
                 break
-            audio = read_bytes(context.work / f"transport-{adaptation['audio_sha256']}.{adaptation['format']}")
+            audio = read_bytes(adaptation.get("path") or
+                               context.work / f"transport-{adaptation['audio_sha256']}.{adaptation['format']}")
             if str(Sha256.of(audio)) != adaptation["audio_sha256"] or len(audio) != adaptation["bytes"]:
                 raise invalid("transport", "Upload bytes differ from the transport plan")
             request = self.request(route, audio, adaptation["format"], context)

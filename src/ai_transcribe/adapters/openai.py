@@ -63,7 +63,7 @@ def multipart(model, response_kind, audio, extension, *, languages=(), prompt=No
     for name, value in fields.items():
         for item in value if isinstance(value, list) else (value,):
             parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{item}\r\n'.encode())
-    mime = {"m4a": "audio/mp4", "ogg": "audio/ogg", "wav": "audio/wav"}[extension]
+    mime = {"m4a": "audio/mp4", "ogg": "audio/ogg", "wav": "audio/wav", "mp3": "audio/mpeg"}[extension]
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.{extension}"\r\nContent-Type: {mime}\r\n\r\n'.encode() + audio + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
     return HTTPRequest("openai", OPENAI_ENDPOINT, f"multipart/form-data; boundary={boundary}", b"".join(parts))
@@ -113,6 +113,15 @@ class OpenAIAdapter:
 
     def media(self, candidate):
         return candidate.media_policy
+
+    def source_format(self, candidate, facts):
+        if facts.codec not in self.media(candidate).copy_codecs:
+            return None
+        if facts.container == "mp3" and facts.codec == "mp3":
+            return "mp3"
+        if "m4a" in facts.container.split(",") and facts.codec == "aac":
+            return "m4a"
+        return None
 
     def request(self, candidate, source, options):
         capabilities = candidate.capabilities

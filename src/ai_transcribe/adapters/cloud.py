@@ -15,6 +15,8 @@ class CloudAdapter(ProviderAdapter[Any, AudioPayload, Any, HTTPRequest, dict], P
 
     def refusal(self, candidate, status, options): ...
 
+    def source_format(self, candidate, facts): ...
+
 
 CLOUD: dict[str, CloudAdapter] = {"openai": OPENAI, "openrouter": OPENROUTER}
 

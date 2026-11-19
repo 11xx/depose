@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .pipeline.retention import dispatch_pipeline, open_pipeline, submit_job
+from .pipeline import raw
+from .pipeline.retention import MemorySink, dispatch_pipeline, open_pipeline, submit_job
+from .pipeline.runner import Runner
 from .pipeline.effects import Fallbacks, Finish, Integrity, Projection, publish_bytes, publish_file, record_to
 from ._archive import read_bytes
 from .adapters.local import (DEFAULT_ENGINE, WorkerOptions, composed_selector, local_adapter,
@@ -35,7 +37,7 @@ from .prepare import prepare_audio_stage as prepare_audio
 from .project import project
 from .provider import ProviderPolicy, _observe, native_timing, unverifiable_price
 from .feature_requests import required as required_features, supports as feature_supported
-from .request import SCHEMA, TABLE, Request, refusal
+from .request import RETENTION, SCHEMA, TABLE, Request, refusal
 from .resolution import RoutePlan, cloud_fallback_allowed, resolve_pass, first_refusal, with_routing_recovery
 from .segment import FixedSegmenter, bound_plan_stage, plan_chunks_stage, segment_audio_stage
 from .stage_tools import invalid, json_object, subprocess_runner
@@ -161,6 +163,8 @@ def submit(request: Request, *, bundle_dir=None, operation_key=None, store: JobS
     if not isinstance(request, Request):
         raise invalid("request", "A job takes a resolved request")
     request = admit(request)
+    if request[RETENTION] != "evidence":
+        raise refusal(RETENTION, "output.retention must be evidence for a durable job; use run")
     bundle_dir = bundle_dir or request["output.bundle_dir"]
     if bundle_dir is None:
         raise refusal("output.bundle_dir", "output.bundle_dir: a job needs a directory for its bundle")
@@ -293,6 +297,8 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
         from .correct import run_correction
         return run_correction(identifier, snapshot, store=store, authority=authority)
     request = job_request(snapshot.submission.request)
+    if request[RETENTION] != "evidence":
+        raise refusal(RETENTION, "output.retention must be evidence for a durable job; use run")
     bundle_dir = snapshot.submission.request["bundle_dir"]
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"])
@@ -308,6 +314,10 @@ def run(job_id, *, store: JobStore | None = None, authority=None, policy: Provid
 
 
 def provide(request: Request, *, wait=True, bundle_dir=None, operation_key=None, store: JobStore | None = None, **options):
+    if not isinstance(request, Request):
+        raise invalid("request", "A job takes a resolved request")
+    if request[RETENTION] != "evidence":
+        raise refusal(RETENTION, "output.retention must be evidence for provide; use run")
     if store is None:
         with JobStore() as owned:
             return provide(request, wait=wait, bundle_dir=bundle_dir, operation_key=operation_key, store=owned, **options)
@@ -407,6 +417,34 @@ def _execute(request, bundle_dir, policy, store, attempt, runner, worker, author
             "Pipeline requires writable bundle storage", arguments={"operation": "store open"}),))
 
 
+@dataclass(frozen=True)
+class RunValues:
+    attempt: AttemptOutcome
+    projection: object = None
+    inference: EvidenceRecord | None = None
+    layers: tuple[str, ...] = ()
+    plans: tuple[dict, ...] = ()
+    original_media: bool = False
+    duration: float | None = None
+    budget: CloudBudget | None = None
+
+
+def execute_private(request, work, *, authority=None, policy=None, runner=subprocess_runner, worker=launch_worker,
+                    http_transport=None, region_adapter=None, custodian_runner=None, progress=None):
+    keys.adopt_environment()
+    policy = replace(policy, request=request) if policy else ProviderPolicy(request)
+    policy = replace(policy, as_of=policy.scope()["as_of"])
+    sink = MemorySink(authority)
+    pipeline_runner = Runner(sink)
+    try:
+        sink.start(request.stored())
+    except ProviderFailure as exc:
+        return RunValues(AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(exc.problem,)))
+    with inference_transport(http_transport, HTTPTransport) as transport:
+        return pipeline_runner.run(_pipeline(request, policy, sink.job_id, work, runner, worker,
+            pipeline_runner.observations, work, transport, region_adapter, custodian_runner, reporting(progress)))
+
+
 def _pipeline(request, policy, job_id, recovery, runner, worker, observations, work, http_transport,
               region_adapter, custodian_runner, progress):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
@@ -416,7 +454,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
     plans = []
     references = []
     references.append((yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "request", PRODUCER,
-        {"schema": SCHEMA}, Status(Processing.SUCCEEDED), (), request.document()))))
+        {"schema": SCHEMA}, Status(Processing.SUCCEEDED), (), request.identity_document()))))
     references.append((yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "request-retention",
         PRODUCER, {}, Status(Processing.SUCCEEDED), (),
         {"mode": request["evidence.requests"], "payload_storage": "bundle",
@@ -429,6 +467,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
     download_work = None
     reconciliation_started = False
     pending_rows = ()
+    original_formats = {}
     try:
         from .custody import keeping_client, keep_acquired_stage
         client, retention_reason = keeping_client(retain_source, hold_only, request.custody(), invoke=custodian_runner)
@@ -465,16 +504,28 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                           + "; source remains at " + source_custody["recovery_source"])
         derived_audio = acquired.facts.codec != "opus" or any(s.get("codec_type") != "audio" for s in acquired.facts.streams)
         retain_audio = not hold_only and retain_source and (source_custody["disposition"] != "held" or derived_audio)
-        progress("prepare")
-        prepared = yield from prepare_audio(acquired, work_directory=work, runner=runner,
-                                 retain_pcm=request["evidence.reference_pcm"], retain_audio=retain_audio)
-        segmentation = yield from segment_audio_stage(prepared, segmenter=FixedSegmenter(request["audio.chunk_seconds"]))
-        planned = yield from plan_chunks_stage(prepared, segmentation,
-                              limits=local_adapter(DEFAULT_ENGINE).limits())
-        shared_planned = planned
-        shared_segmentation = segmentation
         duration = acquired.facts.duration
         policy = replace(policy, catalog_view=policy.catalog_view or catalog.read_view())
+        early_pass = None
+        if raw.eligible(request, policy, acquired.facts):
+            selection, pass_policy = next(pass_selections(policy, duration))
+            early_pass = resolve_pass(pass_policy, duration, route=selection)
+            resolved, pinned = early_pass
+            if resolved.data:
+                routes = RoutePlan.from_dict(resolved.data).routes
+                formats = {s.route.id: raw.source_format(acquired.facts, s, pinned.catalog_view) for s in routes}
+                if all(formats.values()):
+                    original_formats = formats
+        progress("prepare")
+        if original_formats:
+            prepared, segmentation, planned = yield from raw.plan_original(acquired)
+        else:
+            prepared = yield from prepare_audio(acquired, work_directory=work, runner=runner,
+                                 retain_pcm=request["evidence.reference_pcm"], retain_audio=retain_audio)
+            segmentation = yield from segment_audio_stage(prepared, segmenter=FixedSegmenter(request["audio.chunk_seconds"]))
+            planned = yield from plan_chunks_stage(prepared, segmentation, limits=local_adapter(DEFAULT_ENGINE).limits())
+        shared_planned = planned
+        shared_segmentation = segmentation
         selections = list(pass_selections(policy, duration))
         passes = []
         region_results, region_maps, region_plans = {}, {}, {}
@@ -493,7 +544,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             text_entry = None
             language_pass, window_languages = None, None
             status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
-            resolved, pass_policy = resolve_pass(pass_policy, duration, route=selection)
+            resolved, pass_policy = early_pass or resolve_pass(pass_policy, duration, route=selection)
             if resolved.data is None:
                 raise ProviderFailure(resolved.problems[0])
             plans.append(resolved.data)
@@ -596,7 +647,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                                         speakers=_speaker_mode(policy, selected),
                                         request_retention=request["evidence.requests"],
                                         window_languages=window_languages, language_ref=language_pass,
-                                        progress=progress)
+                                        progress=progress, original_format=original_formats.get(route.id))
                 if not execution_plan.plan.chunks:
                     from .engines import EngineResult
                     abstention = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-abstention",
@@ -861,11 +912,18 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
          "pacing_chunks": cloud_budget.pacing_chunks,
          "pacing_allowance_seconds": cloud_budget.pacing_chunks * policy.cloud_retry["pacing_wait_seconds_per_chunk"],
          "actual_cost_usd": cloud_budget.actual_cost_usd if cloud_budget.reported_costs else 0.0}, tuple(fallbacks)))
-    yield from summarize(observations, acquired=acquired, acquisition_ref=acquisition_ref, prepared=prepared,
+    if request[RETENTION] == "evidence":
+        yield from summarize(observations, acquired=acquired, acquisition_ref=acquisition_ref, prepared=prepared,
                   segmentation=segmentation, planned=planned, projection=projection, projection_ref=projection_ref,
                   inference_ref=inference_ref, outcome_ref=outcome_ref, status=status)
     result_status = yield Finish()
-    return AttemptOutcome(result_status, tuple(r for r in (Reference("manifest.json"), custody_ref) if r), tuple(problems))
+    if request[RETENTION] == "evidence":
+        return AttemptOutcome(result_status, tuple(r for r in (Reference("manifest.json"), custody_ref) if r), tuple(problems))
+    layers = next((r.data["layers"] for r in observations.records.values() if r.kind == "evidence-layers"), {})
+    return RunValues(AttemptOutcome(result_status, problems=tuple(problems)), projection,
+        observations.records.get(inference_ref.path) if inference_ref else None,
+        tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
+        tuple(plans), bool(original_formats), acquired.facts.duration if acquired else None, cloud_budget)
 
 
 def _reconcile_safely(budget, transport, *, max_seconds, scaled=False):

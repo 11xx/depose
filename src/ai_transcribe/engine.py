@@ -10,16 +10,21 @@ from urllib.parse import urlparse
 
 from . import catalog, everyday
 from .adapters.contract import join_utterances
-from .domain import ErrorCode, Problem, cost_upper_bound
+from .acquire import probe_media_stage
+from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, ResultKind, Status, cost_upper_bound
 from .evidence import _projection
 from .everyday import Outcome
 from .jobs import JobStore
 from .provider import ProviderPolicy
-from .request import Request
-from .resolution import resolve_plan
-from .result import REFUSALS, Bundle, Cost, Result, status_word
+from .pipeline import raw, usage
+from .pipeline.retention import MemorySink
+from .pipeline.runner import Runner
+from .pipeline.scratch import scoped, spooled_source
+from .request import RETENTION, Request
+from .resolution import RoutePlan, resolve_pass
+from .result import REFUSALS, Bundle, Cost, Result, refused, status_word
 from .stage_tools import invalid, json_object, run as run_tool, subprocess_runner
-from .surface import admit, pass_selections, plan_digest, provide
+from .surface import admit, execute_private, pass_selections, plan_digest, provide
 
 # Progress events that mark the start of a stage; `chunk` reports progress inside one.
 _WITHIN_STAGE = ("chunk",)
@@ -50,27 +55,98 @@ class StageTimer:
                 "total": round(time.monotonic() - self._started, 6)}
 
 
-def execute(request: Request, *, store: JobStore | None = None, progress=None, **seams) -> Outcome:
+def execute(request: Request, *, store: JobStore | None = None, progress=None, setup=None, audio=None, **seams) -> Outcome:
     """Run the request.
 
-    A request that names `output.bundle_dir` writes its bundle there. Any other writes into the
-    transcript directory of its source, renders the exports, and reuses a finished job for the
-    same request.
+    Evidence writes a bundle and job. With no explicit bundle directory it also renders exports
+    and reuses finished jobs in the source's transcript directory.
     """
     timer = StageTimer(progress)
     seams = {name: value for name, value in seams.items() if value is not None}
-    if request["output.bundle_dir"] is None:
-        outcome = everyday.transcribe(request, store=store, progress=timer, **seams)
-    else:
-        request = admit(request)
-        envelope = provide(request, store=store, progress=timer, **seams)
-        bundle = Path(request["output.bundle_dir"])
-        outcome = Outcome(envelope, request, bundle)
+    if request[RETENTION] != "evidence":
+        return _private(request, timer, setup, audio, seams)
+    with spooled_source(request, audio) as source:
+        if source["output.bundle_dir"] is None:
+            outcome = everyday.transcribe(source, store=store, progress=timer, **seams)
+        else:
+            source = admit(source)
+            envelope = provide(source, store=store, progress=timer, **seams)
+            outcome = Outcome(envelope, source, Path(source["output.bundle_dir"]))
     return replace(outcome, timings=timer.timings())
+
+
+def _private(request, timer, setup, audio, seams):
+    values = None
+    try:
+        with scoped(request) as work, spooled_source(request, audio) as spooled:
+            source = admit(spooled)
+            location = source["source.location"]
+            if urlparse(location).scheme not in ("http", "https"):
+                path, info, _ = everyday.inspect_source(location, source["source.info_json"], None)
+                source = source.with_values({"source.location": path, "source.info_json": info})
+            values = execute_private(source, work, progress=timer, **seams)
+            status, problems = values.attempt.status, values.attempt.problems
+            reading = _private_result(request if request["source.location"] == "-" else source, values)
+    except ProviderFailure as exc:
+        status, problems = None, (exc.problem,)
+        reading = refused("run", *problems)
+    except OSError:
+        status, problems = None, (Problem.make(ErrorCode.STORAGE_FAILURE, "Private scratch could not be used"),)
+        reading = refused("run", *problems)
+    except KeyboardInterrupt:
+        status, problems = Status(Processing.CANCELLED), ()
+        reading = Result("run", "cancelled")
+    timings = timer.timings()
+    reading = replace(reading, timings=timings)
+    if request[RETENTION] == "receipt":
+        try:
+            usage.append(reading, values, setup)
+        except OSError:
+            problem = Problem.make(ErrorCode.STORAGE_FAILURE, "Usage receipt could not be stored")
+            reading = replace(reading, status="failed", problems=(*reading.problems, problem))
+            problems = (*problems, problem)
+    return Outcome(ProviderEnvelope("run", status=status, problems=problems), request, timings=timings, reading=reading)
+
+
+def _private_result(request, values):
+    status, problems = values.attempt.status, values.attempt.problems
+    projection, inference = values.projection, values.inference
+    plan = _plan_document(values.plans, str(plan_digest(values.plans))) if values.plans else None
+    if plan is not None:
+        plan.update(retention=request[RETENTION], processing="raw" if values.original_media else "staged",
+                    require_zdr=request["routing.zdr"], max_cost_usd=request["cloud.max_cost_usd"])
+    data = inference.data if inference else {}
+    route = projection.header.options.get("route") if projection else None
+    if route is None and data.get("backend") and data.get("model"):
+        route = f"{data['backend']}:{data['model']}"
+    reported = _reported_model(data, route)
+    budget = values.budget
+    estimate = (cost_upper_bound(budget.upload_estimate)
+                if budget and (budget.upload_bytes is not None or budget.upload_size_unknown) else None)
+    if estimate is None and plan:
+        routes = plan["passes"][0]["routes"]
+        estimate = routes[0]["estimated_usd"] if routes else None
+    text = join_utterances(row.text for row in projection.utterances) if projection else None
+    if not text and status.processing is Processing.FAILED:
+        status = replace(status, result_kind=ResultKind.NONE)
+    return Result("run", status_word(status, problems), problems=problems, request_sha256=request.digest(), text=text,
+                  route=route, reported_model=reported, layers=values.layers, plan=plan,
+                  cost=Cost(estimate, budget.actual_cost_usd if budget else None))
+
+
+def _reported_model(data, route):
+    if route and route.startswith("local:"):
+        return data.get("model")
+    models = {item["reported_model"] for item in data.get("requests", ())
+              if item.get("route") == route and item.get("status") == "succeeded"
+              and isinstance(item.get("reported_model"), str) and item["reported_model"].strip()}
+    return models.pop() if len(models) == 1 else None
 
 
 def result(operation: str, outcome: Outcome) -> Result:
     """The result document of a run, read from the job's envelope and the bundle it wrote."""
+    if outcome.reading is not None:
+        return replace(outcome.reading, operation=operation)
     envelope = outcome.envelope
     common = {"problems": envelope.problems, "timings": outcome.timings, "request_sha256": outcome.request.digest()}
     status = status_word(envelope.status, envelope.problems)
@@ -93,14 +169,8 @@ def result(operation: str, outcome: Outcome) -> Result:
         text = join_utterances(row.text for row in rows if row.kind == "utterance")
         inference = primary["inference"] and next(
             (r for r in records if f"records/{r.id}.json" == primary["inference"]["path"]), None)
-        if inference and route and route.startswith("local:"):
-            reported = inference.data.get("model")
-        elif inference and route:
-            observed = {item["reported_model"] for item in inference.data.get("requests", ())
-                        if item.get("route") == route and item.get("status") == "succeeded"
-                        and isinstance(item.get("reported_model"), str) and item["reported_model"].strip()}
-            if len(observed) == 1:
-                reported = observed.pop()
+        if inference:
+            reported = _reported_model(inference.data, route)
     layers = next((r.data["layers"] for r in records if r.kind == "evidence-layers"), {})
     plans = [r.data for r in records if r.kind == "route-plan"]
     return Result(operation, status, text=text, route=route, reported_model=reported,
@@ -119,23 +189,38 @@ def recorded_request(bundle: Path) -> Request | None:
 
 def plan(request: Request, *, policy: ProviderPolicy | None = None, runner=None) -> Result:
     """Plan the request and dispatch nothing: each pass's routes in order, those not taken, and the estimated cost."""
+    with scoped(request):
+        return _plan(request, policy, runner or subprocess_runner)
+
+
+def _plan(request, policy, runner):
     request = admit(request)
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"], catalog_view=policy.catalog_view or catalog.read_view())
-    duration = source_duration(request, runner or subprocess_runner)
+    facts = None
+    if request[RETENTION] != "evidence" and urlparse(request["source.location"]).scheme not in ("http", "https"):
+        path, _, _ = everyday.inspect_source(request["source.location"], request["source.info_json"], runner)
+        facts, _ = Runner(MemorySink()).run(probe_media_stage(Path(path), runner=runner))
+    duration = facts.duration if facts else source_duration(request, runner)
     plans, problems = [], []
     charged_routes = {}
+    original = False
     for route, pass_policy in pass_selections(policy, duration):
         if route in charged_routes:
             continue
-        resolved = resolve_plan(pass_policy, duration, route=route)
+        resolved, pinned = resolve_pass(pass_policy, duration, route=route)
         problems.extend(resolved.problems)
         if resolved.data is not None:
             plans.append(resolved.data)
+            if facts and raw.eligible(request, policy, facts):
+                selected = RoutePlan.from_dict(resolved.data).routes
+                original = bool(selected) and all(raw.source_format(facts, s, pinned.catalog_view) for s in selected)
             if resolved.data["routes"]:
                 chosen = resolved.data["routes"][0]["route"]
                 charged_routes[chosen["id"]] = chosen["cost"]["estimated_usd"]
     document = _plan_document(plans, str(plan_digest(plans)))
+    document.update(retention=request[RETENTION], processing="raw" if original else "staged",
+                    require_zdr=request["routing.zdr"], max_cost_usd=policy.max_cost_usd)
     planned = bool(plans) and all(entry["routes"] for entry in document["passes"])
     estimates = list(charged_routes.values())
     total = None

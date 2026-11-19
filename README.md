@@ -97,6 +97,13 @@ make install
 ai-transcribe --help
 ```
 
+Use `ai-transcribe run --setup dictation --json -` to transcribe audio from
+standard input and return the result without retaining a job or recording. The
+`notes` setup also keeps a content-free usage receipt. Both setups require a
+zero-data-retention cloud route. Use `plan` with the same arguments to inspect
+the route and cost before dispatch, or select retention explicitly with
+`--retention none|receipt|evidence`. [Request and setup reference](docs/request.md#retention)
+
 `make install` uses uv, pipx or pip; `INSTALLER=uv|pipx|pip` selects one explicitly.
 For checkout development, use `uv sync` and `uv run ai-transcribe`.
 

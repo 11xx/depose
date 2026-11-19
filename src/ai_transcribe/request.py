@@ -136,6 +136,14 @@ _REGIONS = (
           flag="--region-padding-seconds"),
 )
 
+RETENTION = "output.retention"
+EVIDENCE_OPTIONS = {
+    "output.dir": None, "output.bundle_dir": None, "output.force": False, "output.primary": False,
+    "output.operation_key": None, "evidence.requests": "digest", "evidence.reference_pcm": False,
+    "custody.retain_source": False, "custody.hold_only": False,
+    "custody.custodian": None, "custody.root": None, "custody.archive_id": None,
+}
+
 FIELDS: tuple[Field, ...] = (
     Field("source.location", "text", None, "URL, local media or local .info.json to transcribe; `-` reads audio from "
           "standard input", flag="SOURCE"),
@@ -143,6 +151,8 @@ FIELDS: tuple[Field, ...] = (
     Field("source.cookies_from_browser", "text", None, "Browser whose cookies yt-dlp reads to fetch a URL",
           flag="--cookies-from-browser"),
 
+    Field(RETENTION, "choice", "evidence", "Keep a bundle and job, a usage receipt, or nothing after the call",
+          choices=("none", "receipt", "evidence"), flag="--retention"),
     Field("output.dir", "text", None, "Directory that holds one transcript directory per source, with its runs and "
           "readable exports; unset, the transcripts folder of the data directory", flag="--output-dir"),
     Field("output.bundle_dir", "text", None, "Write the evidence bundle exactly here and render no exports",
@@ -369,11 +379,18 @@ class Request(Mapping):
 
     @classmethod
     def from_document(cls, document) -> Request:
-        """A whole request read back; it resolves nothing, so a field it lacks is refused."""
-        return cls(flatten(document, "request"))
+        """Read a complete request, including evidence requests that predate the retention field."""
+        return cls({RETENTION: TABLE[RETENTION].default, **flatten(document, "request")})
+
+    def identity_document(self) -> dict:
+        """The canonical request for evidence and job identities."""
+        document = self.document()
+        if self[RETENTION] == TABLE[RETENTION].default:
+            del document["output"]["retention"]
+        return document
 
     def stored(self) -> dict:
-        return {"schema": SCHEMA, "request": self.document()}
+        return {"schema": SCHEMA, "request": self.identity_document()}
 
     @classmethod
     def from_stored(cls, value) -> Request:
@@ -382,7 +399,7 @@ class Request(Mapping):
         return cls.from_document(value["request"])
 
     def digest(self) -> Sha256:
-        return Sha256.of(json_bytes(self.document()))
+        return Sha256.of(json_bytes(self.identity_document()))
 
     def region_policy(self, engine: str) -> dict:
         """The region fields as they apply to one engine's routes."""
@@ -427,6 +444,11 @@ def _check(values):
         raise refusal("routing.offline", "routing.offline: a URL cannot be fetched offline")
     if remote and values["source.info_json"] is not None:
         raise refusal("source.info_json", "source.info_json: supplier metadata describes local media, not a URL")
+    if values[RETENTION] != "evidence":
+        conflicts = [key for key, default in EVIDENCE_OPTIONS.items() if values[key] != default]
+        if conflicts:
+            names = ", ".join(f"{key} ({TABLE[key].flag})" if TABLE[key].flag else key for key in conflicts)
+            raise refusal(conflicts[0], f"{RETENTION} {values[RETENTION]} conflicts with {names}")
     if values["output.bundle_dir"] is not None:
         for name in ("force", "primary"):
             if values[f"output.{name}"]:

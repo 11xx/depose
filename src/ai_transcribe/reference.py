@@ -28,7 +28,25 @@ written. A layer that sets a common `regions` field replaces what an earlier lay
 engine under `regions.ENGINE`.
 
 The resolved request holds every field and nothing about which layer set it. A bundle keeps it
-as its `request` record, and a job that is resumed runs the request it was submitted with.
+as its `request` record, and a job runs the request it was submitted with. Stored requests can
+omit the default `output.retention = evidence`.
+
+## Retention
+
+`run --retention none` returns the transcription in text or with `--json`. Media and intermediate
+files use private scratch that is removed when the call ends. `receipt` also appends a usage
+line to `$XDG_STATE_HOME/ai-transcribe/usage.jsonl` (default `~/.local/state`). The line holds
+the outcome and available measurements. Route and model identifiers are included when recognized
+as catalog values. `evidence` keeps the job and bundle and supports exports and source custody.
+
+The top-level settings for bundle output, request capture and source keeping apply to evidence
+runs. An evidence-only output or keeping option set by a named setup or the call conflicts
+with `none` and `receipt`. To use those options, select `evidence`.
+
+`plan` shows the effective retention, ZDR policy, route, estimated cost and whether the
+known input can use the single-utterance route. It dispatches no transcription or usage
+receipt. With regions and optional output layers off, a compatible audio-only clip of up to
+30 seconds and within one requested chunk can skip PCM preparation and padding.
 
 ## Setups
 

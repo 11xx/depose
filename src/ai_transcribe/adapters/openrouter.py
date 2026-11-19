@@ -23,6 +23,13 @@ class OpenRouterAdapter:
     def media(self, candidate):
         return candidate.media_policy
 
+    def source_format(self, candidate, facts):
+        if facts.codec not in self.media(candidate).copy_codecs:
+            return None
+        return {("ogg", "opus"): "ogg", ("ogg", "vorbis"): "ogg",
+                ("mp3", "mp3"): "mp3", ("flac", "flac"): "flac",
+                ("wav", "pcm_s16le"): "wav"}.get((facts.container, facts.codec))
+
     def request(self, candidate, source, options):
         # The standard quote is valid only for the request without supplier hints.
         if options.prompt or options.keywords:

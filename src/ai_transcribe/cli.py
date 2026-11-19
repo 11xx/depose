@@ -13,7 +13,7 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
     """
     from . import commands, engine, everyday, setups
     from .catalog.presets import format_presets
-    from .request import flag_values
+    from .request import RETENTION, flag_values
     from .result import envelope_exit_code
 
     if "--json" in argv:
@@ -38,10 +38,13 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
                                              promote=flags.get("output.primary", False)))
         else:
             request = commands.call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
-            with commands.spooled_source(request, audio) as request:
-                outcome = engine.execute(request, progress=everyday._progress if sys.stderr.isatty() else None, **seams)
-            everyday.report(outcome)
-            code.append(envelope_exit_code(outcome.envelope))
+            outcome = engine.execute(request, audio=audio, setup=arguments.setup or setups.DEFAULT,
+                                     progress=everyday._progress if sys.stderr.isatty() else None, **seams)
+            if request[RETENTION] == "evidence":
+                everyday.report(outcome)
+                code.append(envelope_exit_code(outcome.envelope))
+            else:
+                code.append(commands.emit(engine.result("run", outcome), False))
         return None
 
     result = commands.respond("run", action)

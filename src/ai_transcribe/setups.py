@@ -4,15 +4,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import settings as settings_file
-from .request import Request, TABLE, refusal
+from .request import EVIDENCE_OPTIONS, RETENTION, Request, TABLE, refusal
 
 # A setup is request fields and nothing else. The settings file's `[setups.NAME]` is laid over
 # the built-in setup of the same name, and may define a setup of its own.
 BUILT_IN: dict[str, dict] = {
     "cli": {},
     "evidence": {},
-    "notes": {"routing.zdr": True},
-    "dictation": {"routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False},
+    "notes": {RETENTION: "receipt", "routing.zdr": True, "regions.mode": "observe"},
+    "dictation": {RETENTION: "none", "routing.prefer": "cloud", "routing.zdr": True, "routing.fallback": False,
+                  "regions.mode": "off"},
 }
 SUMMARIES = {
     "cli": "What the bare command uses.",
@@ -36,7 +37,11 @@ def resolve(*, setup: str | None = None, call: Mapping | None = None, settings=N
             raise refusal("setup", f"setup: unknown setup {settings_file.shown_name(setup)}; "
                                    "`ai-transcribe setup list` names them")
         layers += [BUILT_IN.get(setup, {}), settings.setups.get(setup, {})]
-    return Request.over(*layers, call or {})
+    layers.append(call or {})
+    retention = next((layer[RETENTION] for layer in reversed(layers) if RETENTION in layer), "evidence")
+    if retention in ("none", "receipt"):
+        layers[0] = {key: value for key, value in settings.values.items() if key not in EVIDENCE_OPTIONS}
+    return Request.over(*layers)
 
 
 def names(settings=None) -> tuple[str, ...]:

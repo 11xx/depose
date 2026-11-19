@@ -25,7 +25,8 @@ from .cloud import route_suppliers
 from .cloud_generation import export_request
 from .domain import (ErrorCode, EvidenceManifest, EvidenceRecord, OpaqueId, Problem, Processing,
                      ProviderEnvelope, ProviderFailure, Recovery, SchemaError, Sha256, json_bytes)
-from .request import REGION_ENGINES, Request
+from .request import REGION_ENGINES, RETENTION, Request
+from .result import Result
 from .engines import reporting
 from .evidence import _artifact_path, _verify
 from .inputs import _safe_name, inspect_source, offline_source_id, output_directory
@@ -54,6 +55,7 @@ class Outcome:
     notes: tuple[str, ...] = ()
     records: tuple = ()
     timings: dict = field(default_factory=dict)
+    reading: Result | None = None
 
 
 def _signature_fields(request):
@@ -671,6 +673,10 @@ def transcripts_directory() -> Path:
 def transcribe(request: Request, *, store=None, policy=None, runner=None, worker=None, http_transport=None,
                progress=None) -> Outcome:
     """Run the request into the transcript directory of its source, reusing a finished job for the same request."""
+    if request[RETENTION] != "evidence":
+        from .engine import execute
+        return execute(request, policy=policy, runner=runner, worker=worker, http_transport=http_transport,
+                       progress=progress)
     runner, worker = runner or subprocess_runner, worker or launch_worker
     request = admit(request)
     if request["custody.hold_only"]:

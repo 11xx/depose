@@ -43,6 +43,9 @@ class CloudBudget:
     references: list[Reference] = field(default_factory=list)
     requests: list[tuple[int, dict, Reference]] = field(default_factory=list)
     reconciled: dict[str, tuple[dict, Reference]] = field(default_factory=dict)
+    upload_bytes: int | None = None
+    upload_size_unknown: bool = False
+    upload_estimate: Fraction = Fraction(0)
 
     @property
     def actual_cost_usd(self):
@@ -90,6 +93,7 @@ class EngineContext:
     request_retention: str = "digest"
     progress: Callable[..., None] = quiet
     response_work: Path | None = None
+    original_format: str | None = None
 
 
 @dataclass(frozen=True)

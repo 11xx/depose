@@ -26,13 +26,21 @@ Installer = Callable[[Path, dict, Path], dict]
 def runtime_lock(root: Path, *, exclusive: bool = False):
     """Keep the stable sidecar inode locked for runtime use or maintenance."""
     import fcntl
+    from ..pipeline.scratch import current
 
-    root.parent.mkdir(parents=True, exist_ok=True)
+    read_only = current() is not None and not exclusive
+    if not read_only:
+        root.parent.mkdir(parents=True, exist_ok=True)
     try:
         lock_path = contained(root.parent, f".{root.name}.use.lock")
     except ValueError as exc:
         raise LocalError("runtime-invalid", str(exc), "Inspect the runtime usage lock path.") from exc
-    with lock_path.open("a") as stream:
+    try:
+        stream = lock_path.open("r" if read_only else "a")
+    except FileNotFoundError as exc:
+        raise LocalError("engine-not-installed", "Runtime usage lock is missing",
+                         "Verify the installed runtime before transcribing.") from exc
+    with stream:
         try:
             mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
             fcntl.flock(stream.fileno(), mode | fcntl.LOCK_NB)
@@ -58,13 +66,14 @@ def load_lock(profile: str, *, locks: Path = LOCKS, engine: str = "faster-whispe
 
 
 def isolated_environment() -> dict[str, str]:
+    from ..pipeline.scratch import child_environment
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("PYTHON", "UV_", "PIP_", "HF_", "HUGGINGFACE_", "HUGGING_FACE_", "TRANSFORMERS_"))
            and not key.endswith(("_TOKEN", "_API_KEY", "_PASSWORD", "_SECRET"))
            and key not in ("VIRTUAL_ENV", "LD_LIBRARY_PATH")}
     env.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", TRANSFORMERS_OFFLINE="1",
                PYTHONDONTWRITEBYTECODE="1")
-    return env
+    return child_environment(env, private_home=True)
 
 
 def uv_installer(root: Path, lock: dict, requirements: Path) -> dict:

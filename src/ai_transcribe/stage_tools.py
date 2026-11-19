@@ -20,7 +20,11 @@ class Runner(Protocol):
 
 
 def subprocess_runner(argv: list[str]) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(argv, check=True, capture_output=True)
+    from .pipeline.scratch import child_environment, current
+    if current() is not None and argv[0] == "yt-dlp":
+        argv = [argv[0], "--no-cache-dir", *argv[1:]]
+    return subprocess.run(argv, check=True, capture_output=True,
+                          env=child_environment(private_home="--cookies-from-browser" not in argv))
 
 
 def invalid(field: str, message: str) -> ProviderFailure:

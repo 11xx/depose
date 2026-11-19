@@ -170,6 +170,22 @@ class LocalDispatchAuthority:
         return DispatchGrant(attempt.id, "standalone-local", secrets.token_hex(16))
 
 
+def authorize_attempt(attempt, authority):
+    """Validate the consumer's grant before invoking the supplied executor."""
+    authority = authority if authority is not None else LocalDispatchAuthority()
+    try:
+        grant = authority.authorize(attempt)
+    except ProviderFailure:
+        raise
+    except Exception:
+        raise ProviderFailure(Problem.make(ErrorCode.AUTHORITY_MISSING, "Authority failed before granting dispatch",
+            arguments={"attempt_id": str(attempt.id), "authority": "dispatch"})) from None
+    if not isinstance(grant, DispatchGrant) or grant.attempt_id != attempt.id:
+        raise ProviderFailure(Problem.make(ErrorCode.AUTHORITY_MISSING, "Authority did not grant this attempt",
+            arguments={"attempt_id": str(attempt.id), "authority": "dispatch"}))
+    return grant
+
+
 def default_job_directory() -> Path:
     state = os.environ.get("XDG_STATE_HOME")
     root = Path(state) if state and Path(state).is_absolute() else Path.home() / ".local" / "state"
@@ -454,20 +470,11 @@ class JobStore:
                  parent_id: OpaqueId | None = None) -> AttemptRecord:
         attempt = self.register_attempt(job_id, route=route, request=request, fallbacks=fallbacks,
                                         require_unattempted=require_unattempted, parent_id=parent_id)
-        authority = authority if authority is not None else LocalDispatchAuthority()
         try:
-            grant = authority.authorize(attempt)
-            if not isinstance(grant, DispatchGrant) or grant.attempt_id != attempt.id:
-                raise ProviderFailure(Problem.make(ErrorCode.AUTHORITY_MISSING, "Authority did not grant this attempt",
-                                                   arguments={"attempt_id": str(attempt.id), "authority": "dispatch"}))
+            grant = authorize_attempt(attempt, authority)
         except ProviderFailure as exc:
             return self.record_outcome(attempt.id, AttemptOutcome(Status(Processing.UNAVAILABLE),
                                                                   problems=(exc.problem,)), denied=True)
-        except Exception:
-            problem = Problem.make(ErrorCode.AUTHORITY_MISSING, "Authority failed before granting dispatch",
-                                   arguments={"attempt_id": str(attempt.id), "authority": "dispatch"})
-            return self.record_outcome(attempt.id, AttemptOutcome(Status(Processing.UNAVAILABLE),
-                                                                  problems=(problem,)), denied=True)
         with self._transaction() as connection:
             current = self._attempt(connection, attempt.id)
             if current.state is not AttemptState.INDETERMINATE or current.grant is not None:

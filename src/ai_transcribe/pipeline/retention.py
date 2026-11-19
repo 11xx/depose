@@ -1,13 +1,17 @@
-"""Evidence retention for the pipeline and an adapter for persisted callers."""
+"""Pipeline sinks and job dispatch boundaries."""
+import hashlib
 import tempfile
 from contextlib import contextmanager
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 
 from .._archive import read_bytes
-from ..domain import EvidenceRecord, Gap, ReferenceIntegrity
+from ..domain import (Artifact, EvidenceRecord, Gap, IdKind, OpaqueId, Processing, ProviderFailure,
+                      Reference, ReferenceIntegrity, Sha256, Status, json_bytes)
 from ..evidence import EvidenceWriter
-from ..stage_tools import invalid, published
+from ..jobs import AttemptOutcome, AttemptRecord, AttemptState, _indeterminate, authorize_attempt
+from ..stage_tools import invalid, observe, published
 from .effects import Bytes, Fallbacks, File, Finish, Integrity, LatestDispatch, Observations, Projection, Record, SavedFile
 from .runner import Runner
 
@@ -75,6 +79,85 @@ class EvidenceSink:
         attempts = self.store.job_status(self.attempt.job_id).attempts
         return next((a for a in reversed(attempts) if a.parent_id == self.attempt.id
                      and a.request.get("payload_sha256") == payload_sha256), None)
+
+
+class MemorySink:
+    """Acknowledge references without retaining the bytes they identify."""
+
+    def __init__(self, authority=None):
+        self.authority = authority
+        self.job_id = OpaqueId.mint(IdKind.JOB)
+        self.parent = self.latest = None
+        self.missing = False
+        self.status = None
+
+    def retain(self, effect):
+        if isinstance(effect, Bytes):
+            digest = Sha256.of(effect.body)
+            artifact = Artifact(f"files/sha256-{digest}.{effect.extension}", digest, len(effect.body), effect.role)
+            return Reference(artifact.path), artifact
+        if isinstance(effect, File):
+            content = observe(effect.path)
+            if effect.expected is not None and content != effect.expected:
+                if effect.mismatch is not None:
+                    raise ValueError(effect.mismatch)
+                raise invalid("source", "Media changed between observation and publication")
+            artifact = Artifact(f"files/sha256-{content.sha256}.{effect.extension}",
+                                content.sha256, content.bytes, effect.role)
+            return SavedFile(artifact, effect.path), artifact
+        if isinstance(effect, Record):
+            body = effect.value.to_bytes()
+            artifact = Artifact(effect.reference.path, Sha256.of(body), len(body), effect.value.kind)
+            return artifact, artifact
+        if isinstance(effect, Projection):
+            digest, length = hashlib.sha256(), 0
+            for value in chain((effect.header,), effect.rows):
+                body = value.to_bytes()
+                digest.update(body)
+                length += len(body)
+            path = f"projections/{effect.header.id}.jsonl"
+            return Reference(path), Artifact(path, Sha256.parse(digest.hexdigest()), length, "transcript")
+        if isinstance(effect, Gap):
+            self.missing = True
+        elif isinstance(effect, LatestDispatch):
+            attempt = self.latest
+            return (attempt if attempt and attempt.request.get("payload_sha256") == effect.payload_sha256 else None), None
+        elif isinstance(effect, Integrity):
+            self.status = replace(effect.status, reference_integrity=ReferenceIntegrity.MISSING
+                                  if self.missing else ReferenceIntegrity.INTACT)
+            return self.status, None
+        elif isinstance(effect, Finish):
+            return self.status, None
+        elif not isinstance(effect, Fallbacks):
+            raise TypeError(f"Unsupported pipeline effect {type(effect).__name__}")
+        return None, None
+
+    def start(self, request):
+        parent = self._attempt("provider-pipeline", request)
+        self.parent = replace(parent, grant=authorize_attempt(parent, self.authority))
+
+    def _attempt(self, route, request, parent_id=None):
+        return AttemptRecord(OpaqueId.mint(IdKind.ATTEMPT), self.job_id, route, request,
+                             Sha256.of(json_bytes(request)), parent_id=parent_id)
+
+    def dispatch(self, effect, execute):
+        if self.latest and self.latest.state is AttemptState.INDETERMINATE:
+            raise ProviderFailure(_indeterminate(self.latest))
+        attempt = self._attempt(effect.route, effect.request, self.parent.id)
+        self.latest = attempt
+        try:
+            grant = authorize_attempt(attempt, self.authority)
+        except ProviderFailure as exc:
+            outcome = AttemptOutcome(Status(Processing.UNAVAILABLE), problems=(exc.problem,))
+            self.latest = replace(attempt, state=AttemptState.DENIED, outcome=outcome)
+        else:
+            self.latest = attempt = replace(attempt, grant=grant)
+            try:
+                outcome = execute(attempt)
+            except Exception as exc:
+                raise ProviderFailure(_indeterminate(attempt)) from exc
+            self.latest = replace(attempt, state=AttemptState.COMPLETED, outcome=outcome)
+        return self.latest
 
 
 def submit_job(store, request, directory, operation_key):

@@ -20,7 +20,25 @@ written. A layer that sets a common `regions` field replaces what an earlier lay
 engine under `regions.ENGINE`.
 
 The resolved request holds every field and nothing about which layer set it. A bundle keeps it
-as its `request` record, and a job that is resumed runs the request it was submitted with.
+as its `request` record, and a job runs the request it was submitted with. Stored requests can
+omit the default `output.retention = evidence`.
+
+## Retention
+
+`run --retention none` returns the transcription in text or with `--json`. Media and intermediate
+files use private scratch that is removed when the call ends. `receipt` also appends a usage
+line to `$XDG_STATE_HOME/ai-transcribe/usage.jsonl` (default `~/.local/state`). The line holds
+the outcome and available measurements. Route and model identifiers are included when recognized
+as catalog values. `evidence` keeps the job and bundle and supports exports and source custody.
+
+The top-level settings for bundle output, request capture and source keeping apply to evidence
+runs. An evidence-only output or keeping option set by a named setup or the call conflicts
+with `none` and `receipt`. To use those options, select `evidence`.
+
+`plan` shows the effective retention, ZDR policy, route, estimated cost and whether the
+known input can use the single-utterance route. It dispatches no transcription or usage
+receipt. With regions and optional output layers off, a compatible audio-only clip of up to
+30 seconds and within one requested chunk can skip PCM preparation and padding.
 
 ## Setups
 
@@ -28,8 +46,8 @@ as its `request` record, and a job that is resumed runs the request it was submi
 |---|---|---|
 | `cli` | What the bare command uses. | nothing |
 | `evidence` | A bundle for a program that reads evidence. | nothing |
-| `notes` | The user's own speech, kept as notes. | `routing.zdr = true` |
-| `dictation` | The user's own speech, typed where the cursor is. | `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false` |
+| `notes` | The user's own speech, kept as notes. | `output.retention = receipt`, `routing.zdr = true`, `regions.mode = observe` |
+| `dictation` | The user's own speech, typed where the cursor is. | `output.retention = none`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off` |
 
 `ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
 request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named;
@@ -57,6 +75,7 @@ a list as `KEY=a,b`.
 
 | Key | Takes | Default | Flag | Meaning |
 |---|---|---|---|---|
+| `output.retention` | none, receipt or evidence | `evidence` | `--retention` | Keep a bundle and job, a usage receipt, or nothing after the call |
 | `output.dir` | text | unset | `--output-dir` | Directory that holds one transcript directory per source, with its runs and readable exports; unset, the transcripts folder of the data directory |
 | `output.bundle_dir` | text | unset | `--bundle-dir` | Write the evidence bundle exactly here and render no exports |
 | `output.force` | true or false | false | `--force`, `--no-force` | Start a separate job in the transcript directory and keep prior evidence and exports |

@@ -9,6 +9,7 @@ import stat
 import tempfile
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ MODEL_ACQUISITION = "model-acquisition.json"
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 REVISION = re.compile(r"[0-9a-fA-F]{40}\Z")
 VERIFICATION_SCHEMA = "ai-transcribe-asset-verification/1"
+verification_scratch = ContextVar("verification_scratch", default=None)
 STAT_FIELDS = ["path", "device", "inode", "mode", "size", "mtime_ns", "ctime_ns"]
 
 
@@ -238,9 +240,13 @@ class LocalPaths:
         self.config = config or Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ai-transcribe"
         self.runtimes = self.data / "local/runtimes"
         self.executables = self.data / "local/executables"
-        self.verifications = self.data / "local/verification"
+        self._verifications = self.data / "local/verification"
         self.models = self.cache / "models"
         self.names = self.config / "model-names.json"
         hf_home = Path(os.environ.get("HF_HOME", Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
                                      / "huggingface"))
         self.hub = hub or Path(os.environ.get("HF_HUB_CACHE", os.environ.get("HUGGINGFACE_HUB_CACHE", hf_home / "hub")))
+
+    @property
+    def verifications(self):
+        return verification_scratch.get() or self._verifications

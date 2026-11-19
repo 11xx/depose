@@ -399,6 +399,7 @@ def _tool(name: str) -> str | None:
 
 def _ask(argv, timeout: float, *, send: str | None = None) -> tuple[int, str]:
     """Run a store command with no terminal, no prompt and a deadline; its whole process group dies at the deadline."""
+    from .pipeline.scratch import child_environment
     adopt_environment()
     argv = list(argv)
     if argv[0] in STORE_TOOLS:
@@ -409,7 +410,7 @@ def _ask(argv, timeout: float, *, send: str | None = None) -> tuple[int, str]:
     environment = {name: value for name, value in os.environ.items() if name not in PROMPT_VARIABLES}
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL if send is None else subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-                               env=environment)
+                               env=child_environment(environment))
     try:
         output, _ = process.communicate(None if send is None else send.encode(), timeout=timeout)
     except subprocess.TimeoutExpired:

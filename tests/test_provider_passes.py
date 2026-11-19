@@ -29,7 +29,7 @@ def test_setup_applies_zdr_to_each_openrouter_pass(context, capsys, mocked_wait,
 
     code = commands.run_command([request["source.location"], "--setup", setup, "--regions", "off",
         "--model", "openrouter:microsoft/mai-transcribe-2", "--also", "openrouter:example/steady",
-        "--bundle-dir", str(directory), "--json"], policy=policy, store=store,
+        "--retention", "evidence", "--bundle-dir", str(directory), "--json"], policy=policy, store=store,
         runner=TransportTools(duration=1), http_transport=transport)
     result = json.loads(capsys.readouterr().out)
     assert (code, result["status"]) == (0, "succeeded"), result
@@ -57,12 +57,12 @@ def test_zdr_denies_catalog_ineligible_endpoint_before_dispatch(context, capsys)
     request, policy, store = context
     calls = []
     code = commands.run_command([request["source.location"], "--setup", "dictation", "--regions", "off",
-        "--model", "openai:gpt-transcribe", "--bundle-dir", request["output.bundle_dir"], "--json"],
+        "--model", "openai:gpt-transcribe", "--json"],
         policy=policy, store=store, runner=TransportTools(duration=1), http_transport=calls.append)
     result = json.loads(capsys.readouterr().out)
-    assert code == 4 and result["status"] == "unavailable", result
+    assert code == 4 and result["status"] == "unavailable", json.dumps(result)
     assert "data-policy-denied" in json.dumps(result)
-    assert not calls
+    assert result["bundle"] is None and not Path(request["output.bundle_dir"]).exists() and not calls
 
 
 @pytest.mark.parametrize("options,flag", [({"hints.prompt": "Example"}, "--prompt"),

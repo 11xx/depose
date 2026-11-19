@@ -3,16 +3,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import signal
 import sys
-import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
 
 from . import setups
 from .domain import ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Status
+from .pipeline.scratch import scoped, spooled_source
 from .request import SCHEMA, TABLE, Request, add_flags, assignments, flag_values, flatten, refusal, unknown_key
 from .result import Result, refused, render
 from .settings import settings_path, shown_name
@@ -89,19 +88,6 @@ def _stdin_conflict():
 
 
 @contextmanager
-def spooled_source(request: Request, stdin=None):
-    """The request with audio from standard input put in a private file for as long as the run takes."""
-    if request["source.location"] != "-":
-        yield request
-        return
-    with tempfile.TemporaryDirectory(prefix="ai-transcribe-stdin-") as directory:
-        path = Path(directory) / "standard-input"
-        with path.open("wb") as stream:
-            shutil.copyfileobj(stdin or sys.stdin.buffer, stream, length=64 * 1024)
-        yield request.with_values({"source.location": str(path)})
-
-
-@contextmanager
 def interruptible():
     """SIGTERM ends a command as an interrupt does. Signals reach the main thread, so only it installs the handler."""
     def interrupt(signum, frame):
@@ -148,8 +134,8 @@ def run_command(argv, *, stdin=None, audio=None, **seams) -> int:
     def action():
         arguments = parse(request_parser("ai-transcribe run", "Transcribe a source as the request says."), argv)
         from . import engine
-        with spooled_source(call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin), audio) as request:
-            return engine.result("run", engine.execute(request, **seams))
+        request = call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
+        return engine.result("run", engine.execute(request, audio=audio, setup=arguments.setup or setups.DEFAULT, **seams))
     return emit(respond("run", action), "--json" in argv)
 
 
@@ -158,8 +144,13 @@ def plan_command(argv, *, stdin=None, audio=None, **seams) -> int:
     def action():
         arguments = parse(request_parser("ai-transcribe plan", "Plan a request and dispatch nothing."), argv)
         from . import engine
-        with spooled_source(call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin), audio) as request:
-            return engine.plan(request, **seams)
+        request = call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
+        with scoped(request), spooled_source(request, audio) as source:
+            result = engine.plan(source, **seams)
+        if request["source.location"] == "-":
+            from dataclasses import replace
+            result = replace(result, request_sha256=request.digest())
+        return result
     return emit(respond("plan", action), "--json" in argv)
 
 
@@ -188,7 +179,7 @@ def setup_command(argv) -> int:
                                       sort_keys=True) if as_json else "\n".join(names))
         elif verb == "show" and len(words) == 1 and not words[0].startswith("-"):
             request = setups.resolve(setup=words[0])
-            printed.append(json.dumps(request.stored(), sort_keys=True, ensure_ascii=False) if as_json
+            printed.append(json.dumps({"schema": SCHEMA, "request": request.document()}, sort_keys=True, ensure_ascii=False) if as_json
                            else request_text(request))
         elif verb in ("list", "show"):
             raise invalid("arguments", f"usage: ai-transcribe setup {dict(SETUP_VERBS_BY_NAME)[verb]}")
@@ -210,7 +201,8 @@ SETUP_VERBS_BY_NAME = tuple((verb.split()[0], verb) for verb, _ in SETUP_VERBS)
 def settings_command(argv) -> int:
     """Inspect the effective request built from the settings file without selecting a setup."""
     parser = Parser(prog="ai-transcribe settings", description=settings_command.__doc__)
-    add_flags(parser, only={key for key in TABLE if key.startswith(("routing.", "cloud.", "local.", "regions."))})
+    add_flags(parser, only={key for key in TABLE if key == "output.retention"
+                           or key.startswith(("routing.", "cloud.", "local.", "regions."))})
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--json", action="store_true", help="Print the settings envelope")
     try:
