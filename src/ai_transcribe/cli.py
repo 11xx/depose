@@ -20,7 +20,7 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
         return commands.run_command(argv, stdin=stdin, audio=audio, **seams)
     parser = commands.request_parser("ai-transcribe", "Transcribe a URL or local media into retained evidence and readable exports.")
     parser.epilog = ("Commands: run, plan, setup, key, provide, enrich, correct, reconcile, evidence cat, evidence verify, "
-                     "jobs status, provider list, convert, custody, features, settings, local, models.")
+                     "jobs status, provider list, convert, custody, features, settings, local, model, models.")
     parser.add_argument("--render-only", action="store_true",
                         help="Export an existing source, directory or bundle without network or inference")
     parser.add_argument("--list-presets", action="store_true", help="Print the catalog's presets and use cases")
@@ -54,8 +54,11 @@ def bare(argv, *, stdin=None, audio=None, **seams) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    keys.adopt_environment()
     command = argv[0] if argv else None
+    if command == "model":
+        from .catalog.refresh import main as model_main
+        return model_main(argv[1:])
+    keys.adopt_environment()
     if command == "key":
         return keys.main(argv[1:])
     if command in ("run", "plan", "setup"):

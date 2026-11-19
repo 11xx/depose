@@ -1,0 +1,88 @@
+# Transcription routes and prices
+
+`ai-transcribe --list-presets` shows the curated cloud routes, their standard
+prices and any dated promotions. Presets use their configured route order and
+each use case selects its designated model. Local faster-whisper and Cohere
+transcription and the local alignment stage have their own runtime contracts.
+
+| Route | Reason for inclusion |
+|---|---|
+| `openrouter:microsoft/mai-transcribe-2` | Leads balanced and best. Strong benchmark and technical-transcript evidence, qualified timing and Azure diarization, and a ZDR-listed endpoint. |
+| `openrouter:mistralai/voxtral-mini-transcribe` | Established balanced fallback with a verified media path and ZDR-listed EU endpoint. |
+| `openrouter:elevenlabs/scribe-v2` | Designated evidence route with qualified native timing and word confidence. A leading accuracy comparator. |
+| `openai:gpt-transcribe` | Designated readable route and established direct option for prompt, keyword and language hints. |
+| `openai:gpt-4o-mini-transcribe-2025-12-15` | Lower-cost, faster direct fallback with prompt and language support. |
+| `openai:gpt-4o-transcribe` | Higher-accuracy direct plain-transcription fallback in the same family. |
+| `openrouter:openai/whisper-large-v3-turbo` | Established cheap preset leader. |
+| `openrouter:nvidia/parakeet-tdt-0.6b-v3` | Established fast preset leader and comparison baseline for Parakeet Ultra. |
+| `openai:whisper-1` | Direct native segment and word timing. Route warnings carry its announced shutdown date. |
+| `openrouter:x-ai/grok-stt-2.0` | Leading accuracy, throughput and price comparator for MAI. Explicit candidate for media, timing and speaker probes. |
+| `openrouter:nvidia/nemotron-3.5-transcribe` | Low-cost comparator with a distinct advertised prompted-vocabulary path. Explicit media and vocabulary probe candidate. |
+| `openrouter:moondream/parakeet-ultra` | Comparison with the fast preset leader on closely related architectures. Publisher results warrant a probe. |
+| `openrouter:mistralai/voxtral-mini-transcribe-3-0` | Leading accuracy and price comparator for the Small variant. Candidate for timing, speakers and vocabulary probes. |
+| `openrouter:mistralai/voxtral-small-transcribe-3-0` | Near MAI on independent accuracy and a contender for timing, speaker and vocabulary probes. |
+| `openrouter:assemblyai/universal-3-6-pro` | Distinct supplier and media contract with a constrained WAV upload policy. Prompted pricing and feature claims are unqualified. |
+| `openrouter:elevenlabs/scribe-v2-medical` | Designated clinical route with qualified native timing and word confidence. |
+| `openrouter:google/gemini-3.5-transcribe` | Independent accuracy contender and explicit timing and speaker probe candidate. Its duration estimate comes from a dated billing observation. |
+
+The dated pricing and roster reports preserve public observations. MAI 1.5,
+Grok 1.0, earlier Voxtral and Universal releases, and Whisper Large are covered
+by stronger or established variants in the same families. OpenRouter's
+relays of OpenAI models duplicate the direct choices or add token tariffs
+without a verified duration advantage. The dated comparisons do not establish
+Nova 3, Chirp 3, Muse, Fish, Qwen ASR or streaming Nemotron as preset leaders
+or as qualified routes for a distinct feature. Public descriptions and
+vendor benchmark claims are grounds for comparison. Feature qualification
+requires retained observations of the actual transport and response.
+
+- [October preset comparisons](stt-presets-2026-10-05.md)
+- [October roster observation](stt-roster-2026-10-21.md)
+- [November roster observation](stt-roster-2026-11-10.md)
+- [November price observation](stt-prices-2026-11-15.md)
+
+## Exact OpenRouter IDs
+
+An exact `namespace/model` or `openrouter:namespace/model` can be used as the
+primary `--model` or an additional `--also` pass. For IDs outside the curated
+catalog, ai-transcribe reads the exact model's OpenRouter endpoint listing and
+model page. It requires matching audio-transcription metadata and a model page
+that corroborates the per-audio-second unit. It estimates using the highest
+published endpoint rate, rounded upward, and records the quote and sources
+with its plan and evidence. The same estimate governs dispatch and retries,
+within the cost ceiling shared by all passes.
+
+These IDs are explicit-only. They request plain text with conservative
+mono WAV uploads and chunk timing. An explicit request for hints, structured
+features or ZDR needs a curated route with that support. Offline and
+cloud-disabled requests make no public metadata lookup. Token tariffs,
+discounts without a verifiable standard duration rate, and pages without a
+matching audio-second quote refuse with a reason. Public metadata proves
+neither media acceptance nor output quality.
+
+## Refresh public prices
+
+```sh
+ai-transcribe model refresh
+```
+
+The command reports updated prices, re-observed rates and the reason for
+each route it could not refresh. Bare `ai-transcribe model` prints help.
+Refresh exits successfully when it verifies at least one usable price and
+commits the observations, including when other routes could not be refreshed.
+The refresh reads only public OpenRouter metadata over HTTPS and takes no
+credentials. An atomic file under `$XDG_STATE_HOME/ai-transcribe` (default
+`~/.local/state/ai-transcribe`) makes verified prices visible to later processes.
+A failed lookup keeps the prior observation. If fetches overlap, the newer
+observation wins per model and the other verified prices are preserved.
+
+Refresh covers corroborated standard duration prices. Direct-provider rates
+and rows with manually sourced promotions retain their sources and dates.
+Public token prices cannot renew a duration estimate derived from billing.
+Comparisons use standard rates. Planned and dispatched costs use the
+documented promotional rate through its last day when applicable. Provider
+billing remains a separate observation.
+
+Stale public duration prices can be re-observed with `model refresh`. For
+manually dated rates, consult the original pricing or billing source. The
+request's `--price-max-age-days` controls the maximum permitted age, which
+defaults to 90 days.

@@ -8,7 +8,7 @@ from fractions import Fraction
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import everyday
+from . import catalog, everyday
 from .domain import ErrorCode, Problem, cost_upper_bound
 from .evidence import _projection
 from .everyday import Outcome
@@ -120,7 +120,7 @@ def plan(request: Request, *, policy: ProviderPolicy | None = None, runner=None)
     """Plan the request and dispatch nothing: each pass's routes in order, those not taken, and the estimated cost."""
     request = admit(request)
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
-    policy = replace(policy, as_of=policy.scope()["as_of"])
+    policy = replace(policy, as_of=policy.scope()["as_of"], catalog_view=policy.catalog_view or catalog.read_view())
     duration = source_duration(request, runner or subprocess_runner)
     plans, problems = [], []
     charged_routes = {}
@@ -153,13 +153,19 @@ def plan(request: Request, *, policy: ProviderPolicy | None = None, runner=None)
 
 
 def _plan_document(plans, digest) -> dict:
+    def public_price(route):
+        evidence = route["price_evidence"]
+        return {"price_evidence": evidence} if "public_quote" in evidence else {}
+
     return {"sha256": digest, "passes": [{
         "selection": entry["route"] or f"preset:{entry['preset']}",
         "duration_seconds": entry["duration_seconds"],
         "routes": [{"route": planned["route"]["id"], "activation": planned["activation"],
-                    "estimated_usd": planned["route"]["cost"]["estimated_usd"]} for planned in entry["routes"]],
+                    "estimated_usd": planned["route"]["cost"]["estimated_usd"],
+                    **public_price(planned["route"])} for planned in entry["routes"]],
         "skipped": [{"route": skipped["route"]["id"], "reason": skipped["reason"],
-                     "eligibility_reasons": skipped["eligibility_reasons"]} for skipped in entry["skipped"]],
+                     "eligibility_reasons": skipped["eligibility_reasons"],
+                     **public_price(skipped["route"])} for skipped in entry["skipped"]],
     } for entry in plans]}
 
 

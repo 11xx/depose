@@ -243,8 +243,9 @@ class HTTPTransport:
                 return self.received(secret, response, body)
 
 
-def _candidate(route):
-    return next(c for c in catalog.cloud_candidates() if c.backend == route.backend and c.model == route.model)
+def _candidate(route, context):
+    view = context.policy.catalog_view or catalog.read_view()
+    return view.candidate(route.backend, route.model)
 
 
 def _multipart(model, response_kind, audio, extension, *, languages=(), prompt=None, keywords=()):
@@ -262,7 +263,7 @@ def _multipart(model, response_kind, audio, extension, *, languages=(), prompt=N
 
 def transport_plan(route, context):
     source = context.planned.plan
-    media = _candidate(route).media_policy
+    media = _candidate(route, context).media_policy
     min_seconds = source.options.get("min_region_seconds", MIN_REGION_SECONDS)
     minimum = minimum_samples(min_seconds, source.sample_rate)
     _same_reference(context.prepared, source.reference_sha256, source.samples, source.sample_rate)
@@ -462,10 +463,11 @@ class CloudEngine:
         started_at = time.time()
         for index, (chunk, adaptation) in enumerate(zip(planned.plan.chunks, adaptations)):
             context.progress("chunk", route=route.id, chunk=index + 1, chunks=len(planned.plan.chunks))
-            snapshot = catalog.catalog_snapshot()
-            candidate = _candidate(route)
+            view = context.policy.catalog_view or catalog.read_view()
+            snapshot = view.snapshot
+            candidate = view.candidate(route.backend, route.model)
             price, cost, check = cloud_price(candidate, Audio(route.cost.duration_seconds), context.policy,
-                                             snapshot, Sha256.of(json_bytes(snapshot)))
+                                             snapshot, view.digest)
             request_estimate = estimate_usd(chunk.input_end - chunk.input_start, cost.usd_per_minute) if check.passed else None
             snapshot_ref = published(context.writer.add_bytes(json_bytes(snapshot), extension="json", role="catalog-snapshot"), "catalog")
             price_ref = record(context.writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "price-evidence", PRODUCER,
@@ -769,7 +771,7 @@ class CloudEngine:
 
 class OpenAIEngine(CloudEngine):
     def request(self, route, audio, extension, context):
-        capabilities = _candidate(route).capabilities
+        capabilities = _candidate(route, context).capabilities
         kind = "diarized" if context.speakers and capabilities.diarization else (
             "verbose_segment" if context.timing == "segment" else "verbose_word"
         ) if capabilities.timestamps else "json"
@@ -797,7 +799,7 @@ class OpenRouterEngine(CloudEngine):
             "data": base64.b64encode(audio).decode("ascii"), "format": extension}, "temperature": 0}
         if context.languages:
             payload["language"] = context.languages[0]
-        payload.update(structured_request(_candidate(route), speakers=context.speakers,
+        payload.update(structured_request(_candidate(route, context), speakers=context.speakers,
                                           mai_diarization=context.policy.mai_diarization))
         return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))
 

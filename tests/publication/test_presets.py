@@ -65,6 +65,6 @@ def test_catalog_models_are_listed_and_resolvable_but_never_preset() -> None:
 
 
 def test_assemblyai_wav_uploads_fit_below_the_observed_accepted_boundary():
-    row = builtin_candidate("assemblyai/universal-3-5-pro")
+    row = builtin_candidate("assemblyai/universal-3-6-pro")
     assert row is not None and row.media_policy.safe_extension == "wav"
     assert row.media_policy.max_chunk_bytes < 3_744_078

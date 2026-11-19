@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from ._archive import read_bytes
 from . import catalog
+from .catalog.openrouter import exact_id
 from .acquire import SuppliedProvenance, acquire_local, acquire_url
 from .domain import (ContextCurrency, ErrorCode, EvidenceRecord, Fallback,
     IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
@@ -33,7 +34,7 @@ from .project import project, read_worker_output
 from .provider import ProviderPolicy, _observe, native_timing, unverifiable_price
 from .feature_requests import required as required_features, supports as feature_supported
 from .request import SCHEMA, TABLE, Request, refusal
-from .resolution import RoutePlan, cloud_fallback_allowed, resolve_plan, first_refusal, with_routing_recovery
+from .resolution import RoutePlan, cloud_fallback_allowed, resolve_pass, first_refusal, with_routing_recovery
 from .segment import FixedSegmenter, plan_chunks, segment_audio
 from .stage_tools import invalid, json_object, published, record, subprocess_runner
 from .region_policy import policy_values
@@ -63,6 +64,8 @@ def route_selector(spec):
         engine = next((row.engine for row in catalog.LOCAL_CANDIDATES if row.model == model), None) or (
             "openrouter" if "/" in model else "openai")
     if engine in {row.engine for row in catalog.LOCAL_CANDIDATES} and model:
+        return engine, model, None
+    if engine == "openrouter" and exact_id(model):
         return engine, model, None
     if not any(row.backend == engine and row.model == model for row in catalog.cloud_candidates()):
         raise ValueError(f"Unknown catalog route: {spec}")
@@ -129,6 +132,8 @@ def admit(request: Request) -> Request:
 def _validate_hints(policy, engine, model):
     request = policy.request
     candidate = next((row for row in catalog.cloud_candidates() if row.backend == engine and row.model == model), None)
+    if candidate is None and engine == "openrouter":
+        return  # Exact-ID routes are admitted for plain text by the pass resolver.
     capabilities = candidate.capabilities if candidate else None
     local = next((row for row in catalog.LOCAL_CANDIDATES if row.engine == engine and row.model == model), None)
     languages = request["hints.languages"]
@@ -473,6 +478,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
         shared_planned = planned
         shared_segmentation = segmentation
         duration = acquired.facts.duration
+        policy = replace(policy, catalog_view=policy.catalog_view or catalog.read_view())
         selections = list(pass_selections(policy, duration))
         passes = []
         region_results, region_maps, region_plans = {}, {}, {}
@@ -491,14 +497,15 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
             text_entry = None
             language_pass, window_languages = None, None
             status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
-            resolved = resolve_plan(pass_policy, duration, route=selection)
+            resolved, pass_policy = resolve_pass(pass_policy, duration, route=selection)
             if resolved.data is None:
                 raise ProviderFailure(resolved.problems[0])
             plans.append(resolved.data)
             route_plan = RoutePlan.from_dict(resolved.data)
             execution_policy = pass_policy.with_values({"routing.prefer": route_plan.policy["prefer"],
                                                         "routing.fallback": route_plan.policy["fallback"]})
-            snapshot = published(writer.add_bytes(json_bytes(catalog.catalog_snapshot()), extension="json", role="catalog-snapshot"), "catalog")
+            snapshot = published(writer.add_bytes(json_bytes(pass_policy.catalog_view.snapshot), extension="json",
+                                                  role="catalog-snapshot"), "catalog")
             route_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "route-plan", PRODUCER,
                 policy.scope(), resolved.status, (snapshot,), route_plan.to_dict()))
             references.append(route_ref)

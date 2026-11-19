@@ -151,28 +151,9 @@ def _lock(directory):
 
 def _replace(path, body):
     root = disk.open_directory(path.absolute().parent, create=True)
-    temporary = f".export-{uuid4().hex}"
-    descriptor = None
     try:
-        try:
-            disk.read_regular(root, path.name)
-        except FileNotFoundError:
-            pass
-        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=root)
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor = None
-            handle.write(body)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path.name, src_dir_fd=root, dst_dir_fd=root)
-        os.fsync(root)
+        disk.replace_bytes_at(root, path.name, body)
     finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        try:
-            os.unlink(temporary, dir_fd=root)
-        except FileNotFoundError:
-            pass
         os.close(root)
 
 

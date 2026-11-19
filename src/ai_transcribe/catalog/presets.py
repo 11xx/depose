@@ -18,7 +18,6 @@ USE_CASE_CHOICES = (*USE_CASES, *USE_CASE_ALIASES)
 PRESETS: dict[str, Preset] = dict(_SHIPPED.presets)
 SPECIAL_CANDIDATES: dict[str, ModelCandidate] = dict(_SHIPPED.special)
 # Explicit models and designated use-case models can select catalog-only routes.
-# Together with preset routes these cover the dated OpenRouter roster.
 CATALOG_CANDIDATES: tuple[ModelCandidate, ...] = _SHIPPED.listed
 TABLE_NOTES = _SHIPPED.table_notes
 ALIGNER_MODEL = _SHIPPED.aligner.model
@@ -66,13 +65,18 @@ def _unique_preset_candidates() -> list[ModelCandidate]:
     return sorted(seen.values(), key=lambda c: (_wer_value(c.aa_wer), c.model))
 
 
-def _listed_candidates() -> list[ModelCandidate]:
+def _listed_candidates(*, public_prices=False) -> list[ModelCandidate]:
     """Preset models ranked by WER, then catalog-only models by price."""
+    preset_rows, listed = _unique_preset_candidates(), CATALOG_CANDIDATES
+    if public_prices:
+        from .refresh import effective_rows
+        rows = effective_rows((*preset_rows, *listed))
+        preset_rows, listed = rows[:len(preset_rows)], rows[len(preset_rows):]
     catalog = sorted(
-        CATALOG_CANDIDATES,
+        listed,
         key=lambda c: (c.usd_per_1000min is None, c.usd_per_1000min or 0.0, c.model),
     )
-    return [*_unique_preset_candidates(), *catalog]
+    return [*preset_rows, *catalog]
 
 
 def _wrap(text: str, width: int) -> list[str]:
@@ -137,6 +141,8 @@ def _render_table(headers: list[str], rows: list[list[str]], indent: str = "  ")
 
 
 def format_presets() -> str:
+    from . import use_case_routes
+    candidates = _listed_candidates(public_prices=True)
     lines = [f"STT preset snapshot: {PRESET_SNAPSHOT_DATE}", ""]
 
     lines.append("PRESETS (each --preset picks the first reachable model in its list)")
@@ -147,7 +153,7 @@ def format_presets() -> str:
     roles = _model_preset_roles()
     headers = ["MODEL", "BACKEND", "WER", "SPEED", "PRICE", "ZDR", "FEATURES", "SUITS", "PRESETS"]
     rows: list[list[str]] = []
-    for candidate in _listed_candidates():
+    for candidate in candidates:
         speed = f"{candidate.speed_factor:g}x" if candidate.speed_factor else "—"
         price = f"${candidate.usd_per_1000min:.2f}" if candidate.usd_per_1000min is not None else candidate.price
         if candidate.promotion is not None:
@@ -172,7 +178,6 @@ def format_presets() -> str:
     lines.extend(f"  {note}" for note in TABLE_NOTES)
     lines.append("")
 
-    from . import use_case_routes
     aliases = {use_case: alias for alias, use_case in USE_CASE_ALIASES.items()}
     lines.append("USE CASES (--for selects the designated model as --model does; eligibility still applies)")
     for use_case, route in use_case_routes().items():
@@ -180,7 +185,7 @@ def format_presets() -> str:
         lines.append(f"  {name:<17} {route}")
     lines.append("")
 
-    observed = [c for c in _listed_candidates() if c.use_case_note]
+    observed = [c for c in candidates if c.use_case_note]
     if observed:
         lines.append("SUITS (dated leanings; the highest positive leaning designates each use case's model)")
         for candidate in observed:

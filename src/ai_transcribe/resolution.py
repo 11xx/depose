@@ -5,9 +5,11 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from . import catalog
+from .catalog import openrouter
+from .catalog.rows import ModelCapabilities
 from .domain import (
     ContextCurrency, ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Recovery,
-    ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none,
+    ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none, json_bytes,
 )
 from .feature_requests import preferred as preferred_features, supports
 from .region_policy import route_region_policy
@@ -67,6 +69,54 @@ def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str 
     `route` names the pass's route; without it the pass takes the use case's designated model
     when the request names one, and otherwise chooses among the preset's candidates.
     """
+    return resolve_pass(policy, duration_seconds, route=route)[0]
+
+
+def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str | None):
+    """Return the plan and the pinned policy dispatch must use for this pass."""
+    policy = replace(policy, as_of=policy.scope()["as_of"],
+                     catalog_view=policy.catalog_view or catalog.read_view())
+    dynamic = bool(route and route.startswith("openrouter:") and
+                   policy.catalog_view.candidate("openrouter", route.partition(":")[2]) is None)
+    if dynamic:
+        if policy.request["routing.for"] is not None or policy.request["routing.backend"] not in ("auto", "openrouter"):
+            return _dynamic_refusal(policy, route, duration_seconds, "conflicts with the requested use case or backend"), policy
+        policy = policy.with_values({"routing.prefer": "cloud", "routing.fallback": False})
+        if policy.offline or not policy.allow_cloud:
+            return _dynamic_refusal(policy, route, duration_seconds, "requires cloud access, which this request disables"), policy
+        if policy.require_zdr:
+            return _dynamic_refusal(policy, route, duration_seconds, "has no qualified zero-data-retention policy"), policy
+        request = policy.request
+        if (policy.timing != "any" or policy.features or policy.diarization or policy.languages
+                or request["hints.prompt"] is not None or request["hints.keywords"]):
+            return _dynamic_refusal(policy, route, duration_seconds,
+                                    "supports only plain text here. Remove feature requests and hints"), policy
+        if catalog.DYNAMIC_MEDIA is None:
+            return _dynamic_refusal(policy, route, duration_seconds, "has no packaged plain-text media policy"), policy
+        model = route.partition(":")[2]
+        try:
+            quote = openrouter.quote(model)
+        except openrouter.PriceUnavailable as exc:
+            code = ErrorCode.INVALID_REQUEST if isinstance(exc, openrouter.NotTranscription) else ErrorCode.COST_UNVERIFIABLE
+            return _dynamic_refusal(policy, route, duration_seconds, str(exc), code=code), policy
+        row = catalog.ModelCandidate("openrouter", model, model, "", "unranked", None,
+                                     "Exact-ID plain transcription from public metadata",
+                                     ModelCapabilities(), catalog.DYNAMIC_MEDIA,
+                                     price_observed_on=quote.observed_on, explicit_only=True)
+        policy = replace(policy, catalog_view=catalog.CatalogView((*policy.catalog_view.rows, quote.apply(row))))
+    return _resolve_plan(policy, duration_seconds, route, dynamic), policy
+
+
+def _dynamic_refusal(policy, route, duration, reason, *, code=ErrorCode.INVALID_REQUEST):
+    digest = policy.catalog_view.digest
+    scope = Sha256.of(json_bytes({"duration_seconds": duration, "request_sha256": str(policy.request.digest()),
+                                 "policy": policy.scope(), "route": route, "catalog_sha256": str(digest)}))
+    plan = RoutePlan(duration, route, None, policy.scope(), digest, scope, (), ())
+    return ProviderEnvelope("plan resolve", status=Status(Processing.UNAVAILABLE), data=plan.to_dict(),
+                            problems=(Problem.make(code, f"{route}: {reason}", arguments={"route": route}),))
+
+
+def _resolve_plan(policy, duration_seconds, route, dynamic):
     request = policy.request
     use_case = catalog.presets.canonical_use_case(request["routing.for"])
     backend, sort = request["routing.backend"], request["routing.sort"]
@@ -87,7 +137,6 @@ def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str 
         kind = ("local" if route.startswith("local:") else "cloud") if route else (
             "local" if backend == "local" else "cloud")
         policy = policy.with_values({"routing.prefer": kind, "routing.fallback": False})
-    policy = replace(policy, as_of=policy.scope()["as_of"])
     if route is None:
         preset = request["routing.preset"]
         if preset not in catalog.PRESETS:
@@ -117,9 +166,9 @@ def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str 
     else:
         candidates = catalog.PRESETS[preset].candidates
         if policy.diarization:
-            pool = (*candidates, *catalog.cloud_candidates())
+            pool = (*candidates, *policy.catalog_view.rows)
             candidates = tuple({(row.backend, row.model): row for row in pool
-                                if row.capabilities.diarization}.values())
+                                if row.capabilities.diarization and not row.explicit_only}.values())
         elif policy.timing != "any":
             candidates = (*candidates, catalog.SPECIAL_CANDIDATES["timestamps"])
         if sort == "speed":
@@ -134,7 +183,7 @@ def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str 
         if prefer:
             # Routes honoring more preferred features lead their kind; kinds keep their order.
             def honored(identifier):
-                row = _candidate(by_id[identifier])
+                row = _candidate(by_id[identifier], policy.catalog_view)
                 return -sum(supports(row, name, spec, timing=policy.timing) for name, spec in prefer.items())
             local, cloud = tuple(sorted(local, key=honored)), tuple(sorted(cloud, key=honored))
         preferred, alternative = (local, cloud) if policy.prefer == "local" else (cloud, local)
@@ -181,6 +230,8 @@ def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str 
                      arguments={"selection": {"route": route, "preset": preset, "backend": backend, "use_case": use_case}},
                      remaining_capabilities=("provider list", "local status", "models verify")),
     )
+    if explicit and not ordered and (dynamic or by_id[route].price_evidence["freshness"] == "stale"):
+        problems = (route_refusal(by_id[route]),)
     if not ordered and not policy.fallback and not explicit:
         refusal = first_refusal(plan)
         problems = (with_routing_recovery(refusal[1] if refusal else problems[0], policy.prefer),)
@@ -192,19 +243,18 @@ def resolve_plan(policy: ProviderPolicy, duration_seconds: float, *, route: str 
     )
 
 
-def _candidate(route):
+def _candidate(route, view):
     if route.backend == "local":
         return next((row for row in catalog.LOCAL_CANDIDATES if row.engine == route.engine and row.model == route.model),
                     None)
-    return next((row for row in catalog.cloud_candidates() if row.backend == route.backend and row.model == route.model),
-                None)
+    return view.candidate(route.backend, route.model)
 
 
 def _feature_decisions(route, policy):
     """Each requested feature's mode and whether the route applies it; None without requested features."""
     if not policy.features:
         return None
-    row = _candidate(route)
+    row = _candidate(route, policy.catalog_view)
     return {name: {"mode": spec.get("mode", "require"),
                    "decision": "apply" if supports(row, name, spec, timing=policy.timing) else "unsupported"}
             for name, spec in policy.features.items()}

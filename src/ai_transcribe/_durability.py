@@ -74,6 +74,32 @@ def read_regular(parent: int, name: str) -> bytes:
         return source.read()
 
 
+def replace_bytes_at(root: int, name: str, body: bytes):
+    """Atomically replace a regular file with durable bytes in the open directory."""
+    temporary = f".ai-transcribe-{secrets.token_hex(16)}.partial"
+    descriptor = None
+    try:
+        try:
+            os.close(open_regular(root, name))
+        except FileNotFoundError:
+            pass
+        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=root)
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = None
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, name, src_dir_fd=root, dst_dir_fd=root)
+        os.fsync(root)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary, dir_fd=root)
+        except FileNotFoundError:
+            pass
+
+
 def _same_bytes(first: int, second: int) -> bool:
     os.lseek(first, 0, os.SEEK_SET)
     while True:

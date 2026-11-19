@@ -343,7 +343,8 @@ def enrich_result(result, context, transport):
                 and request.get("identity_source") == "generation-lookup"
                 and result.chunk_routes.get(identifier, request["route"]) == request["route"]):
             raw = json_object(read_bytes(context.writer.directory / request["response"]["path"]), "response")
-            candidate = next(c for c in catalog.cloud_candidates() if request["route"] == f"{c.backend}:{c.model}")
+            view = context.policy.catalog_view or catalog.read_view()
+            candidate = view.candidate(*request["route"].split(":", 1))
             native[identifier] = OpenRouterEngine(transport).native(candidate, raw, chunks[identifier], request, context)
         requests.append(request)
     rows = []

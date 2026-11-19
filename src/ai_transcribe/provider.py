@@ -48,6 +48,7 @@ class ProviderPolicy:
     as_of: str | None = None
     paths: LocalPaths | None = None
     credentials: Mapping[str, bool] | None = None
+    catalog_view: catalog.CatalogView | None = None
 
     def __post_init__(self):
         if not isinstance(self.request, Request):
@@ -223,6 +224,8 @@ def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
 
     evidence, cost, check = _price(per_minute(charged.usd_per_1000min), row.price, False, query, policy, snapshot,
                                    snapshot_digest, observed_on=charged.observed_on, sources=charged.sources)
+    if row.public_quote is not None:
+        evidence["public_quote"] = row.public_quote
     if row.promotion is not None:
         evidence["standard_usd_per_minute"] = per_minute(row.usd_per_1000min)
         evidence["promotion"] = {"usd_per_minute": per_minute(row.promotion.usd_per_1000min),
@@ -234,8 +237,10 @@ def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
 def unverifiable_price(route_id: str, evidence: Mapping) -> str:
     """What a caller is told when a route's price cannot be used for an estimate."""
     if evidence.get("freshness") == "stale":
+        recovery = ("run ai-transcribe model refresh for public duration prices, or re-observe the manual rate"
+                    if route_id.startswith("openrouter:") else "re-observe that catalog row")
         return (f"The price of {route_id} was observed on {evidence['observed_on']}, outside the age limit; "
-                "re-observe that catalog row or raise --price-max-age-days")
+                f"{recovery}, or raise --price-max-age-days")
     if evidence.get("freshness") == "unknown":
         return f"{route_id} has no per-minute price in the catalog, so its cost cannot be estimated"
     return f"The price of {route_id} cannot be verified"
@@ -250,11 +255,11 @@ def _aligner_available(policy):
         return False
 
 
-def _cloud_routes(query, policy, snapshot, snapshot_digest):
+def _cloud_routes(query, policy, view):
     credentials = _credentials(policy)
     request, languages = policy.request, policy.languages
     routes = []
-    for row in catalog.cloud_candidates():
+    for row in view.rows:
         capabilities = row.capabilities
         segment = "native" if native_timing(row, "segment", policy) else "chunk-only"
         word = "native" if native_timing(row, "word", policy) else "unavailable"
@@ -264,7 +269,7 @@ def _cloud_routes(query, policy, snapshot, snapshot_digest):
                      and (not request["hints.keywords"] or capabilities.keywords)
                      and (not policy.diarization or capabilities.diarization)
                      and (capabilities.language_hints is None or len(languages) <= capabilities.language_hints))
-        evidence, cost, price = cloud_price(row, query, policy, snapshot, snapshot_digest)
+        evidence, cost, price = cloud_price(row, query, policy, view.snapshot, view.digest)
         unsupported = _unsupported_features(row, policy)
         checks = (
             _check("offline", not policy.offline, "offline-mode"),
@@ -390,12 +395,12 @@ def _observe(policy: ProviderPolicy, duration_seconds: float, *, include_local: 
     """Every route the request could take for audio of this length, with why each is or is not eligible."""
     query = Audio(duration_seconds)
     policy = replace(policy, as_of=policy.scope()["as_of"])
-    snapshot = catalog.catalog_snapshot()
-    snapshot_digest = Sha256.of(json_bytes(snapshot))
+    view = policy.catalog_view or catalog.read_view()
+    snapshot, snapshot_digest = view.snapshot, view.digest
     try:
         local = _local_routes(query, policy, snapshot, snapshot_digest) if include_local else ()
         routes = (*local,
-                  *_cloud_routes(query, policy, snapshot, snapshot_digest))
+                  *_cloud_routes(query, policy, view))
     except LocalError as exc:
         raise ProviderFailure(Problem(ErrorCode.ENGINE_NOT_INSTALLED,
             "Packaged runtime locks could not be verified", "runtime.lock",

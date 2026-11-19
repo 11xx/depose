@@ -32,6 +32,8 @@ class TimingObservation(Wire):
 
 def structured_request(candidate, *, mai_diarization=True, speakers=None):
     """Structured fields a request forwards; MAI asks for diarization when speakers apply or text policy asks."""
+    if candidate.explicit_only:
+        return {}
     qualification = candidate.structured_timing
     if qualification:
         payload = {"response_format": qualification.response_format,

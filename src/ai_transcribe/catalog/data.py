@@ -79,17 +79,21 @@ def _day(value, where):
 def _usd_per_1000min(table, *, allow_zero=False):
     usd = Decimal(table.take("usd", kind=(int, Decimal)))
     per = table.take("per", kind=str)
+    return duration_rate(usd, per, table.where, allow_zero=allow_zero)
+
+
+def duration_rate(usd: Decimal, per: str, where: str, *, allow_zero=False) -> float:
     if (per not in UNITS_PER_1000MIN or not usd.is_finite() or usd.adjusted() > 308
             or usd < 0 or (not allow_zero and usd == 0)):
         sign = "nonnegative" if allow_zero else "positive"
-        raise ValueError(f"{table.where} needs a finite, {sign} `usd` per one of {', '.join(UNITS_PER_1000MIN)}")
+        raise ValueError(f"{where} needs a finite, {sign} `usd` per one of {', '.join(UNITS_PER_1000MIN)}")
     # Even in the smallest price unit, a positive rate below this threshold rounds to one micro-dollar.
     if 0 < usd < Decimal("1e-12"):
         return 1 / MICROS_PER_USD
     micros = math.ceil(Fraction(usd) * UNITS_PER_1000MIN[per] * MICROS_PER_USD)
     rate = cost_upper_bound(Fraction(micros, MICROS_PER_USD))
     if not math.isfinite(rate):
-        raise ValueError(f"{table.where} needs a finite normalized rate")
+        raise ValueError(f"{where} needs a finite normalized rate")
     return rate
 
 
@@ -295,6 +299,7 @@ def parse(text: str) -> Catalog:
     aliases = top.take("use_case_aliases", {}, dict)
     if not set(aliases.values()) <= set(use_cases):
         raise ValueError("a use-case alias names a use case the catalog does not declare")
+    dynamic_media = top.named("dynamic_media", shared["media"], None)
     catalog = Catalog(
         snapshot_date=_day(top.take("snapshot_date"), "the catalog's snapshot_date"),
         use_cases=use_cases, use_case_aliases=aliases, presets=presets, special=special,
@@ -302,7 +307,7 @@ def parse(text: str) -> Catalog:
         local=tuple(_unique([_local(row) for row in top.take("local", kind=list)],
                             lambda row: (row.engine, row.model), "local row").values()),
         unclassified_local_memory=_memory(top.take("unclassified_local_memory", kind=list), "unclassified local"),
-        aligner=_aligner(top.take("aligner")), table_notes=top.strings("table_notes", []))
+        aligner=_aligner(top.take("aligner")), table_notes=top.strings("table_notes", []), dynamic_media=dynamic_media)
     top.done()
     return catalog
 

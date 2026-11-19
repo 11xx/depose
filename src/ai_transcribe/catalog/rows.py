@@ -148,6 +148,8 @@ class ModelCandidate:
     structured_timing: StructuredTimingQualification | None = None
     price_observed_on: str = field(kw_only=True)
     price_sources: tuple[str, ...] = ()
+    public_quote: Mapping[str, object] | None = None
+    explicit_only: bool = False
     promotion: Promotion | None = None
     shutdown: ShutdownAnnouncement | None = None
     timing_qualification_attempt: Mapping[str, object] = field(default_factory=dict)
@@ -274,3 +276,4 @@ class Catalog:
     aligner: Aligner
     # Lines printed under the model table.
     table_notes: tuple[str, ...]
+    dynamic_media: MediaPolicy | None = None

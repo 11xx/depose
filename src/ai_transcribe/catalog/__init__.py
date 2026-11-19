@@ -1,7 +1,8 @@
 """Local and cloud transcription routes with deterministic catalog identity."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from functools import cached_property
 import math
 from typing import Any
 
@@ -19,6 +20,7 @@ ALIGNER_VARIABLE_MEMORY_MB = _SHIPPED.aligner.variable_memory_mb
 ALIGNER_FIXED_MEMORY_MB = ALIGNER_MEASURED_MEMORY_MB - ALIGNER_VARIABLE_MEMORY_MB
 ALIGNER_MEMORY = (_SHIPPED.aligner.memory,)
 LOCAL_CANDIDATES = _SHIPPED.local
+DYNAMIC_MEDIA = _SHIPPED.dynamic_media
 
 
 def aligner_memory_scaling(input_seconds):
@@ -77,20 +79,51 @@ def _json(value: Any) -> Any:
     return value
 
 
+@dataclass(frozen=True)
+class CatalogView:
+    """Cloud rows and their matching evidence for a plan and its dispatch."""
+
+    rows: tuple[ModelCandidate, ...]
+
+    def candidate(self, backend: str, model: str) -> ModelCandidate | None:
+        return next((row for row in self.rows if (row.backend, row.model) == (backend, model)), None)
+
+    @cached_property
+    def snapshot(self) -> dict[str, Any]:
+        cloud = []
+        for candidate in self.rows:
+            row = asdict(candidate)
+            if row["public_quote"] is None:
+                del row["public_quote"]
+            if not row["explicit_only"]:
+                del row["explicit_only"]
+            cloud.append(_json(row))
+        return {
+            "date": PRESET_SNAPSHOT_DATE,
+            "cloud": cloud,
+            "local": [_json(asdict(candidate)) for candidate in LOCAL_CANDIDATES],
+            "unclassified_local_gpu_memory": [_json(asdict(row)) for row in UNKNOWN_MEMORY],
+            "presets": {name: [f"{candidate.backend}:{candidate.model}" for candidate in preset.candidates]
+                        for name, preset in PRESETS.items()},
+            "use_case_aliases": dict(USE_CASE_ALIASES),
+        }
+
+    @cached_property
+    def digest(self) -> Sha256:
+        return Sha256.of(json_bytes(self.snapshot))
+
+
+def read_view() -> CatalogView:
+    from .refresh import effective_rows
+    return CatalogView(effective_rows(cloud_candidates()))
+
+
 def catalog_snapshot() -> dict[str, Any]:
-    return {
-        "date": PRESET_SNAPSHOT_DATE,
-        "cloud": [_json(asdict(candidate)) for candidate in cloud_candidates()],
-        "local": [_json(asdict(candidate)) for candidate in LOCAL_CANDIDATES],
-        "unclassified_local_gpu_memory": [_json(asdict(row)) for row in UNKNOWN_MEMORY],
-        "presets": {name: [f"{candidate.backend}:{candidate.model}" for candidate in preset.candidates]
-                    for name, preset in PRESETS.items()},
-        "use_case_aliases": dict(USE_CASE_ALIASES),
-    }
+    return read_view().snapshot
 
 
 def catalog_digest() -> Sha256:
-    return Sha256.of(json_bytes(catalog_snapshot()))
+    return read_view().digest
 
 
 # A catalog without one designated model per use case fails at import.
