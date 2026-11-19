@@ -8,6 +8,14 @@ from dataclasses import replace
 from ai_transcribe.domain import (Classification)
 
 
+@pytest.mark.parametrize("gap,skipped", [(2, [(0, 2), (98, 100)]),
+    (2 + 1 / 16000, [(0, 2), (3, 5 + 1 / 16000), (98, 100)])])
+def test_bridge_retains_only_interior_gaps_at_most_the_limit(audio, gap, skipped):
+    segmentation = selected(audio, [low(2), vocal(3), low(3 + gap), vocal(98), low(100)],
+                            policy=RegionPolicy(mode="gate", min_skip_seconds=1, padding_seconds=0))
+    assert [(r.start, r.end) for r in segmentation.speech_map.regions if r.selection is Selection.NOT_SELECTED] == skipped
+
+
 @pytest.mark.parametrize("vocal_end", [59 + 1 / 16000, 60])
 @pytest.mark.parametrize("cap", [35, 60])
 def test_gate_does_not_create_sliver_cores_at_fixed_boundaries(audio, vocal_end, cap):

@@ -1,7 +1,7 @@
 import pytest
 from ai_transcribe.domain import (EngineLimits, Selection)
 from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter
+from ai_transcribe.regions import RegionSegmenter, _skip_runs
 from ai_transcribe.segment import plan_chunks, segment_audio
 from support.regions import DETECTOR, selected, low, vocal
 from ai_transcribe.domain import (Classification, CoverageState)
@@ -143,9 +143,17 @@ def test_present_vocals_are_selected_even_with_low_native_scores(audio):
     assert all(r.selection is Selection.SELECTED for r in segmentation.speech_map.regions)
 
 
-@pytest.mark.parametrize("gap,skipped", [(2, [(0, 2), (98, 100)]),
-    (2 + 1 / 16000, [(0, 2), (3, 5 + 1 / 16000), (98, 100)])])
-def test_bridge_retains_only_interior_gaps_at_most_the_limit(audio, gap, skipped):
-    segmentation = selected(audio, [low(2), vocal(3), low(3 + gap), vocal(98), low(100)],
-                            policy=RegionPolicy(mode="gate", min_skip_seconds=1, padding_seconds=0))
-    assert [(r.start, r.end) for r in segmentation.speech_map.regions if r.selection is Selection.NOT_SELECTED] == skipped
+@pytest.mark.parametrize("extra_sample", [0, 1])
+def test_bridge_limit_keeps_low_edges_and_counts_reference_samples(extra_sample):
+    rate = 16_000
+    boundaries = [0, 2 * rate, 3 * rate, 5 * rate + extra_sample, 98 * rate, 100 * rate]
+    track = [
+        {"start": start, "end": end, "first_frame": start, "end_frame": end, "score": score}
+        for start, end, score in zip(boundaries[:-1], boundaries[1:], (.01, .9, .01, .9, .01), strict=True)
+    ]
+    policy = RegionPolicy(mode="gate", min_skip_seconds=1, padding_seconds=0)
+    skipped = _skip_runs(track, policy, rate)
+    expected = [(0, 2 * rate), (98 * rate, 100 * rate)]
+    if extra_sample:
+        expected.insert(1, (3 * rate, 5 * rate + extra_sample))
+    assert [(run["start"], run["end"]) for run in skipped] == expected
