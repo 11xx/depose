@@ -1,0 +1,262 @@
+"""Usage claims at the command, callable and stored-job boundaries."""
+import io
+import json
+
+import pytest
+
+from ai_transcribe import cli, commands, engine, everyday, surface
+from ai_transcribe.cloud import HTTPResponse
+from ai_transcribe.domain import Processing
+from ai_transcribe.setups import resolve
+from support.catalog import OPENROUTER_CHEAPEST
+from support.cloud import TransportTools
+from support.media_stages import FakeTools
+
+
+ROUTE = f"openrouter:{OPENROUTER_CHEAPEST.model}"
+AUDIO = b"synthetic audio only"
+
+
+@pytest.fixture
+def source(tmp_path):
+    path = tmp_path / "private-name.webm"
+    path.write_bytes(AUDIO)
+    return path
+
+
+@pytest.fixture
+def ledger(isolated_process):
+    return isolated_process.root / "state" / "ai-transcribe" / "usage.jsonl"
+
+
+def rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def reading(model=OPENROUTER_CHEAPEST.model, *, cost=0.001):
+    return HTTPResponse(200, json.dumps({"text": "Synthetic text.", "model": model, "language": "en",
+                                        "usage": {"cost": cost}}).encode())
+
+
+def test_notes_file_and_stdin_reading_and_tag(policy, source, ledger, capsys):
+    """Rejects text-only metadata, missing attribution and one receipt per stage or per rendering."""
+    sent = []
+
+    def transport(payload):
+        assert json.loads(payload.body)["provider"]["zdr"] is True
+        sent.append(len(payload.body))
+        return reading()
+
+    opts = ["--setup", "notes", "--regions", "off", "--model", ROUTE]
+    seams = dict(policy=policy, runner=TransportTools(duration=1), http_transport=transport)
+    assert commands.run_command([str(source), *opts], **seams) == 0
+    assert capsys.readouterr().out == "Synthetic text.\n"
+    assert commands.run_command(["-", *opts, "--no-zdr", "--caller-tag", "tray", "--json"],
+                                audio=io.BytesIO(AUDIO), **seams) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["requested_route"], result["route"], result["language"], result["duration_seconds"]) == (
+        ROUTE, ROUTE, "en", 1)
+    assert not result["partial"] and result["segments"][0]["text"].strip() == "Synthetic text."
+    assert result["cost"]["reported_usd"] == 0.001 and result["timings"]["total"] > 0
+    first, second = rows(ledger)
+    assert "caller_tag" not in first and second["caller_tag"] == "tray"
+    assert second["timings"] == result["timings"]
+    assert [item["bytes_sent"] for item in (first, second)] == sent
+    assert "Synthetic text" not in ledger.read_text() and source.name not in ledger.read_text()
+
+
+def test_failure_retry_and_interruption_preserve_missing_observations(policy, source, ledger):
+    """Rejects counting attempted-but-unconfirmed bytes or treating missing cost as zero."""
+    request = resolve(setup="notes", call={"source.location": str(source), "routing.model": ROUTE,
+        "regions.mode": "off", "cloud.retry_base_seconds": 0.0})
+    sent = []
+    responses = iter([HTTPResponse(429, b'{"error":{"message":"retry"}}', headers={"retry-after": "0"}), reading()])
+
+    def retry(payload):
+        sent.append(len(payload.body))
+        return next(responses)
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    def run(transport, request=request):
+        return engine.result("run", engine.execute(request, policy=policy, runner=TransportTools(duration=1),
+                                                   http_transport=transport))
+
+    assert run(retry).status == "succeeded"
+    assert run(interrupt).status == "cancelled"
+    assert run(lambda _: pytest.fail("missing source dispatched"),
+               request.with_values({"source.location": None})).status == "refused"
+    assert run(lambda _: HTTPResponse(400, b"synthetic diagnostics")).status == "failed"
+    success, cancelled, refused, failed = rows(ledger)
+    assert success["cloud_posts"] == len(sent) == 2 and success["bytes_sent"] == sum(sent)
+    assert "reported_usd" not in success
+    assert cancelled["outcome"] == "cancelled" and cancelled["cloud_posts"] == 1
+    assert "bytes_sent" not in cancelled and "reported_usd" not in cancelled
+    assert refused["outcome"] == "refused"
+    assert (refused["bytes_sent"], refused["estimated_usd"], refused["reported_usd"]) == (0, 0, 0)
+    assert failed["outcome"] == "failed" and failed["bytes_sent"] > 0
+    assert "reported_usd" not in failed and "synthetic diagnostics" not in ledger.read_text()
+
+
+def test_queued_stored_and_reused_provide(context, ledger):
+    """Rejects usage on queueing or inspection, double-accounting provide/run, and replaying an old charge."""
+    base, policy, store = context
+    request = resolve(setup="evidence", call={**base, "routing.model": ROUTE, "regions.mode": "off"})
+    posted = []
+
+    def transport(payload):
+        posted.append(len(payload.body))
+        return reading()
+
+    options = dict(store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    queued = surface.provide(request, wait=False, operation_key="one-evidence", **options)
+    assert surface.job_status(queued.job_id, store=store).status.processing is Processing.NOT_RUN
+    assert not ledger.exists()
+    first = surface.run(queued.job_id, **options)
+    replay = surface.provide(request, operation_key="one-evidence", **options)
+    assert first.status.processing is replay.status.processing is Processing.SUCCEEDED
+    surface.job_result(queued.job_id, store=store)
+    initial, cached = rows(ledger)
+    assert len(posted) == 1
+    assert (initial["surface"], initial["setup"], initial["bytes_sent"], initial["reported_usd"]) == (
+        "job run", "evidence", posted[0], 0.001)
+    assert (cached["surface"], cached["reused"], cached["bytes_sent"], cached["reported_usd"]) == ("provide", True, 0, 0)
+    assert cached["route"] == ROUTE and cached["audio_seconds"] == 1
+
+
+def test_everyday_reuse_and_render_only(context, ledger, tmp_path, capsys):
+    """A new tag labels the current call and leaves the completed evidence reusable."""
+    request, policy, store = context
+    request = request.with_values({"output.bundle_dir": None, "output.dir": str(tmp_path / "exports"),
+                                   "routing.model": ROUTE, "regions.mode": "off"})
+    posted = []
+
+    def transport(payload):
+        posted.append(len(payload.body))
+        return reading()
+
+    options = dict(store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
+    first = everyday.transcribe(request, **options)
+    second = engine.execute(request.with_values({"output.caller_tag": "tray"}), **options)
+    result = engine.result("run", second)
+    assert result.reused and first.bundle == second.bundle and result.cost.reported_usd == 0
+    assert result.text == "Synthetic text." and len(posted) == 1
+    assert cli.main(["--render-only", str(second.bundle), "--output-dir", request["output.dir"]]) == 0
+    capsys.readouterr()
+    initial, cached = rows(ledger)
+    assert (initial["surface"], cached["surface"], cached["reused"]) == ("everyday", "run", True)
+    assert "caller_tag" not in initial and cached["caller_tag"] == "tray"
+
+
+def test_multi_pass_call_keeps_primary_attribution_and_total_spend(context, ledger, capsys):
+    """Rejects pricing extra paid passes as though the reading's route supplied all of them."""
+    request, policy, store = context
+    primary, extra = "openrouter:microsoft/mai-transcribe-2", "openai:example-plain"
+    request = request.with_values({"routing.for": "technical", "routing.backend": "openrouter",
+                                   "routing.also": (extra,), "regions.mode": "off"})
+    replies = iter([reading("microsoft/mai-transcribe-2", cost=0.001), reading("example-plain", cost=0.002)])
+    result = engine.result("run", engine.execute(request, store=store, policy=policy, runner=FakeTools(duration=1),
+                           http_transport=lambda _: next(replies)))
+    assert result.route == primary and result.reported_model == "microsoft/mai-transcribe-2"
+    row, = rows(ledger)
+    assert row["route"] == primary and row["other_cloud_route"] is True
+    assert row["cloud_routes"] == [extra, primary] and row["cloud_posts"] == 2
+    assert result.cost.reported_usd == row["reported_usd"] == 0.003
+    assert cli.main(["usage", "--by", "route", "--json"]) == 0
+    group, = json.loads(capsys.readouterr().out)["groups"]
+    assert group["key"] == primary and group["route_attribution_excluded"] == 1
+    assert group["reported_usd_per_audio_hour"]["value"] is None
+
+
+def test_usage_groups_and_filters_a_known_new_and_legacy_ledger(ledger, capsys):
+    """The known-only numerator and paired audio denominator include legitimate zeros."""
+    ledger.parent.mkdir()
+    old = dict(time="2026-11-01T00:00:00Z", surface="run", route="openrouter:example/r",
+               setup="notes", outcome="succeeded", audio_seconds=60, bytes_sent=100,
+               reported_usd=0.03, timings={"total": 3})
+    tagged = dict(old, caller_tag="tray", other_cloud_route=False, cloud_posts=1)
+    missing = dict(tagged, time="2026-11-02T01:00:00+01:00", audio_seconds=120, reported_usd=None)
+    zero = dict(tagged, time="2026-11-03T00:00:00Z", audio_seconds=60, reported_usd=0)
+    reused = dict(tagged, time="2026-11-04T00:00:00Z", audio_seconds=900, reported_usd=0, reused=True)
+    excluded = dict(tagged, time="2026-12-01T00:00:00Z", reported_usd=9)
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in (old, tagged, missing, zero, reused, excluded)))
+    ledger.chmod(0o600)
+    before = ledger.read_bytes()
+    for grouping, count in (("setup", 5), ("route", 5), ("caller", 4)):
+        assert cli.main(["usage", "--by", grouping, "--since", "2026-11-01", "--until", "2026-12-01", "--json"]) == 0
+        groups = json.loads(capsys.readouterr().out)["groups"]
+        group = groups[0]
+        assert group["calls"] == count and group["reused_calls"] == 1
+        assert group["call_totals"]["reported_usd"]["missing_calls"] == 1
+    assert cli.main(["usage", "--by", "caller", "--caller", "tray", "--setup", "notes", "--route", old["route"],
+                     "--since", "2026-11-01", "--until", "2026-12-01", "--json"]) == 0
+    group, = json.loads(capsys.readouterr().out)["groups"]
+    assert group["call_totals"]["reported_usd"] == {"sum": 0.03, "known_calls": 3, "missing_calls": 1}
+    assert group["reported_usd_per_audio_hour"] == {"value": 0.9, "calls": 2, "audio_seconds": 120}
+    assert group["wall_seconds_per_audio_second"] == {"value": 0.0375, "calls": 3, "audio_seconds": 240}
+    assert group["call_totals"]["provider_inference_seconds"]["missing_calls"] == 4
+    assert ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize("input_mode", ["file", "stdin"])
+def test_dictation_defaults_to_one_receipt_with_separate_provider_time(
+        input_mode, policy, source, ledger, isolated_process, capsys, isolated_lookup_clock):
+    """Default dictation accounts for one raw ZDR upload. Explicit none leaves the private roots unchanged."""
+    from support.cloud_generation import DATED_MODEL, Transport, metadata
+
+    route = "openrouter:microsoft/mai-transcribe-2"
+    source.write_bytes(b"OggS" + AUDIO)
+
+    class OggTools(TransportTools):
+        def __call__(self, argv):
+            result = super().__call__(argv)
+            result.stdout = result.stdout.replace(b"matroska,webm", b"ogg")
+            return result
+
+    def args():
+        return [str(source) if input_mode == "file" else "-", "--setup", "dictation", "--model", route, "--json"]
+
+    def invoke(retention):
+        body = HTTPResponse(200, b'{"text":"Short example."}', headers={"x-generation-id": "gen-unit"})
+        transport = Transport([body], lookup=lambda identifier: metadata(identifier, cost=0.001, generation_time=80))
+
+        def post(payload):
+            from base64 import b64decode
+            document = json.loads(payload.body)
+            assert document["provider"]["zdr"] is True
+            assert b64decode(document["input_audio"]["data"]) == source.read_bytes()
+            return transport(payload)
+
+        post.generation = transport.generation
+        tools = OggTools(duration=1)
+        assert commands.run_command([*args(), *retention], audio=io.BytesIO(source.read_bytes()),
+                                    runner=tools, policy=policy, http_transport=post) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert transport.events == [("transcription", "openrouter"), ("lookup", "gen-unit")]
+        assert not any(argv[0] == "ffmpeg" for argv in tools.argv)
+        return result
+
+    result = invoke([])
+    assert result["plan"]["retention"] == "receipt" and result["plan"]["processing"] == "raw"
+    assert result["reported_model"] == DATED_MODEL and result["provider_inference_seconds"] == 0.08
+    assert result["timings"]["total"] > 0 and result["bundle"] is None
+    row, = rows(ledger)
+    assert row["setup"] == "dictation" and row["route"] == route and row["reported_model"] == DATED_MODEL
+    assert row["provider_inference_seconds"] == 0.08 and row["timings"] == result["timings"]
+
+    def snapshot():
+        return {path.relative_to(isolated_process.root): path.read_bytes() if path.is_file() else None
+                for path in isolated_process.root.rglob("*")}
+
+    before = snapshot()
+    assert [key for key, value in before.items() if value is not None] == [ledger.relative_to(isolated_process.root)]
+    opted_out = invoke(["--retention", "none"])
+    assert opted_out["plan"]["retention"] == "none" and opted_out["cost"] == result["cost"]
+    assert snapshot() == before
+    assert cli.main(["usage", "--by", "model", "--setup", "dictation", "--route", route, "--json"]) == 0
+    group, = json.loads(capsys.readouterr().out)["groups"]
+    assert group["key"] == DATED_MODEL
+    assert group["provider_seconds_per_audio_second"] == {"value": 0.08, "calls": 1, "audio_seconds": 1}
+    assert group["wall_seconds_per_audio_second"]["value"] == result["timings"]["total"]
+    assert snapshot() == before
