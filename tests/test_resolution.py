@@ -290,3 +290,57 @@ def test_ineligible_designated_model_refuses_with_its_reason_and_no_substitute(p
     assert {entry.reason for entry in skipped.values()} == {'not-requested'}
     route, problem = first_refusal(resolved)
     assert route == 'openrouter:microsoft/mai-transcribe-2' and problem.code is code
+
+
+def test_plan_orders_known_speeds_with_unknown_last_and_preserves_explicit_activation(policy, monkeypatch):
+    balanced = catalog.PRESETS["balanced"]
+    catalog_rows = (replace(synthetic.OPENROUTER_STEADY, speed_factor=None),
+                    synthetic.OPENROUTER_CHEAPEST, synthetic.OPENROUTER_MAI_2)
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS, "balanced": replace(balanced, candidates=catalog_rows)})
+    configured = policy.with_values({"routing.backend": "openrouter", "routing.sort": "speed"})
+    try:
+        response = resolve_plan(configured, 60)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        pytest.fail(f"Qualified routes lost their typed ranking: {error}")
+    assert not response.problems
+    resolved = RoutePlan.from_dict(response.data)
+    assert [choice.route.id for choice in resolved.routes] == [
+        "openrouter:microsoft/mai-transcribe-2", "openrouter:example/cheapest", "openrouter:example/steady",
+    ]
+    assert [choice.activation for choice in resolved.routes] == [
+        "initial", "cloud-route-unavailable", "cloud-route-unavailable",
+    ]
+    assert all(choice.route.backend == "openrouter" for choice in resolved.routes)
+
+    designated = resolve_plan(policy.with_values({"routing.for": "tech"}), 60)
+    assert not designated.problems
+    [selected] = RoutePlan.from_dict(designated.data).routes
+    assert selected.route.id == "openrouter:microsoft/mai-transcribe-2"
+    assert selected.activation == "initial" and selected.rationale.startswith("Designated technical model;")
+
+    refused = resolve_plan(policy, 60, route="local:faster-whisper:cuda:large-v3")
+    assert not RoutePlan.from_dict(refused.data).routes
+    [problem] = refused.problems
+    assert problem.code is ErrorCode.ROUTE_EXHAUSTED
+    assert problem.remaining_capabilities == ("model list", "local runtime status", "local model verify")
+
+    automatic = policy.with_values({"routing.sort": "speed", "routing.prefer": "cloud", "routing.fallback": False})
+    try:
+        response = resolve_plan(automatic, 60)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        pytest.fail(f"Qualified routes lost their typed ranking: {error}")
+    assert [choice.route.id for choice in RoutePlan.from_dict(response.data).routes] == [
+        "openrouter:microsoft/mai-transcribe-2", "openrouter:example/cheapest", "openrouter:example/steady",
+    ]
+
+    original = catalog.LOCAL_CANDIDATES
+    monkeypatch.setattr(catalog, "LOCAL_CANDIDATES", tuple(replace(row, auto_select=False) if row.model == "turbo" else row
+                                                         for row in original))
+    route_plan = RoutePlan.from_dict(resolve_plan(policy, 60).data)
+    skipped = {choice.route.id: choice.reason for choice in route_plan.skipped}
+    assert skipped["local:faster-whisper:cpu:turbo"] == "outside-preset"
+    assert skipped["local:faster-whisper:cpu:large-v3"] == "ineligible"
+
+    composed = RoutePlan.from_dict(resolve_plan(policy, 60, route="local:cohere-transcribe").data)
+    assert composed.route == "local:cohere-transcribe:cuda:cohere-transcribe"
+    assert not composed.routes

@@ -461,3 +461,161 @@ def test_price_evidence_uses_snapshot_date_and_refuses_unbounded_estimates():
     assert check.reason == "cost-unverifiable"
     evidence, _, check = quote(0, date="unspecified", local=True)
     assert evidence["freshness"] == "invariant" and check.passed
+
+
+def test_job_result_counts_selected_rows_only_after_verified_publication(tmp_path, monkeypatch):
+    from ai_transcribe.domain import (
+        Coverage, CoverageState, EvidenceRecord, IdKind, OpaqueId, Producer, Reference, ReferenceIntegrity,
+        ResultKind, ReviewFlag, Sha256, Status, TimingOrigin, TranscriptHeader, TranscriptWord, Utterance,
+    )
+    from ai_transcribe.evidence import EvidenceWriter
+    from ai_transcribe.jobs import AttemptOutcome, JobStore
+
+    producer = Producer("example", "1")
+    success = Status(Processing.SUCCEEDED, ResultKind.NONEMPTY, ReferenceIntegrity.INTACT)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    selected_reference = Reference("manifest.json")
+
+    def result(identifier, store=None):
+        try:
+            return job_result(identifier, store=store)
+        except (AttributeError, KeyError, TypeError, RecursionError, ProviderFailure) as error:
+            pytest.fail(f"Verified job input did not produce a typed result: {error}")
+
+    def record(writer, kind, data=None, *, identifier=IdKind.RECORD, references=()):
+        value = EvidenceRecord(OpaqueId.mint(identifier), kind, producer, {}, success, references, data or {})
+        writer.add_record(value)
+        return value
+
+    def publish(writer, inventories):
+        segmentation = record(writer, "segmentation", identifier=IdKind.SEGMENTATION)
+        plan = record(writer, "chunk-plan", identifier=IdKind.PLAN)
+        header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), writer.manifest.job_id, producer, (),
+                                  segmentation.id, plan.id, {})
+        text = Utterance(OpaqueId.mint(IdKind.RECORD), "selected text", 0, 1, TimingOrigin.ENGINE, (), (),
+                        (TranscriptWord("selected", 0, 1, TimingOrigin.ENGINE),))
+        gap = Coverage(OpaqueId.mint(IdKind.RECORD), 1, 2, CoverageState.NOT_ATTEMPTED, (), "synthetic gap")
+        review = ReviewFlag(OpaqueId.mint(IdKind.RECORD), text.id, producer, "synthetic review", ())
+        selected = writer.add_projection(header, (text, gap, review))
+        other_header = replace(header, id=OpaqueId.mint(IdKind.PROJECTION))
+        extra = writer.add_projection(other_header, (replace(text, id=OpaqueId.mint(IdKind.RECORD),
+            words=(TranscriptWord("first", 0, .5, TimingOrigin.ENGINE),
+                   TranscriptWord("second", .5, 1, TimingOrigin.ENGINE))),))
+        record(writer, "provider-outcome", {"source_recovery_directory": "original-recovery"})
+        record(writer, "source-custody", {"disposition": "retained-locally", "audit": "first"})
+        record(writer, "source-custody", {"disposition": "retained-locally", "audit": "current"})
+        record(writer, "provider-outcome", {"source_recovery_directory": "current-recovery"})
+        if inventories:
+            record(writer, "transcription-passes", {"passes": [{"projection": extra.to_dict()}]}, references=(extra,))
+            record(writer, "transcription-passes", {"passes": [
+                {"projection": selected.to_dict()}, {"projection": None},
+            ]}, references=(selected,))
+        return header, selected, other_header, extra
+
+    def submit(store, label, *, expected=None, **options):
+        directory = tmp_path / label
+        entry = {"bundle_dir": str(directory), **options}
+        if expected is not None:
+            entry["source_job_id"] = str(expected)
+        receipt = store.submit(entry)
+        return receipt, entry, directory
+
+    def complete(store, receipt, entry, *, handles=(selected_reference,)):
+        store.dispatch(receipt.job_id, route="synthetic publication", request=entry,
+                       executor=lambda _: AttemptOutcome(success, handles))
+
+    low = OpaqueId.parse("job-" + "0" * 32)
+    high = OpaqueId.parse("job-" + "f" * 32)
+    with JobStore() as store:
+        queued, _, empty = submit(store, "queued")
+        envelope = result(queued.job_id, store)
+        assert envelope.operation == "job result" and envelope.status.processing is Processing.NOT_RUN
+        assert not envelope.problems and not envelope.handles and not empty.exists()
+
+        for inventory in (False, True):
+            receipt, entry, directory = submit(store, f"publication-{inventory}")
+            with EvidenceWriter(directory, job_id=receipt.job_id, producer=producer, status=success) as writer:
+                retained = writer.add_bytes(b"original media", extension="bin", role="example")
+                publish(writer, inventory)
+                manifest = writer.finish()
+            complete(store, receipt, entry)
+            envelope = result(receipt.job_id, store)
+            assert result(str(receipt.job_id)) == envelope
+            assert not envelope.problems and envelope.status == manifest.status and envelope.operation == "job result"
+            assert envelope.data.get("bundle_id") == str(manifest.id)
+            assert envelope.data["manifest_sha256"] == str(Sha256.of(read_bytes(directory / "manifest.json")))
+            assert envelope.data["content_job_id"] == str(receipt.job_id)
+            assert envelope.data["source_recovery_directory"] == "current-recovery"
+            assert envelope.data["source_custody"] == {"disposition": "retained-locally", "audit": "current"}
+            assert envelope.data["artifacts"] == [a.to_dict() for a in (*manifest.files, *manifest.records, *manifest.projections)]
+            assert "projection_id" not in envelope.data and "corrected_projection_id" not in envelope.data
+            assert envelope.counts == {
+                "files": 1, "records": 8 if inventory else 6, "projections": 2, "gaps": 0,
+                "utterances": 1 if inventory else 2, "words": 1 if inventory else 3,
+                "coverage": 1, "review_flags": 1,
+            }
+            member = directory / retained.path
+            member.write_bytes(b"corrupt media!")
+            damaged = result(receipt.job_id, store)
+            assert damaged.status.reference_integrity is ReferenceIntegrity.CORRUPT
+            assert damaged.problems and all(problem.code is ErrorCode.BUNDLE_INVALID for problem in damaged.problems)
+            member.unlink()
+            missing = result(receipt.job_id, store)
+            assert missing.status.reference_integrity is ReferenceIntegrity.MISSING
+            assert missing.problems and all("missing" in problem.message.lower() for problem in missing.problems)
+
+        for index, (expected, observed) in enumerate(((low, high), (high, low))):
+            receipt, entry, directory = submit(store, f"wrong-job-{index}", expected=expected)
+            with EvidenceWriter(directory, job_id=observed, producer=producer, status=success) as writer:
+                writer.finish()
+            complete(store, receipt, entry)
+            envelope = result(receipt.job_id, store)
+            assert envelope.status.reference_integrity is ReferenceIntegrity.CORRUPT
+            [problem] = envelope.problems
+            assert problem.code is ErrorCode.BUNDLE_INVALID and problem.field == "manifest.job_id"
+
+        source_dir = tmp_path / "source"
+        with EvidenceWriter(source_dir, job_id=low, producer=producer, status=success) as writer:
+            writer.add_bytes(b"original media", extension="bin", role="example")
+            source_manifest = writer.finish()
+        source_bytes = read_bytes(source_dir / "manifest.json")
+        source_digest = Sha256.of(source_bytes)
+        for operation, mismatch in (("enrich", None), ("correct", None), ("enrich", "source"),
+                                    ("correct", "request"), ("correct", "operation-job"), ("enrich", "missing")):
+            expected = Sha256.of(b"independently authorized source") if mismatch == "source" else source_digest
+            receipt, entry, directory = submit(store, f"{operation}-{mismatch}", expected=low,
+                                               operation=operation, source_manifest_sha256=str(expected))
+            with EvidenceWriter(directory, job_id=low, producer=producer, status=success) as writer:
+                writer.add_bytes(b"original media", extension="bin", role="example")
+                source_ref = writer.add_bytes(source_bytes, extension="json", role="source-manifest")
+                primary, selected, corrected, extra = publish(writer, True)
+                summary_ref = Reference(f"records/{record(writer, 'summary').id}.json")
+                data = {
+                    "schema": "ai-transcribe-contribution/1",
+                    "operation_job_id": str(high if mismatch == "operation-job" else receipt.job_id),
+                    "request_sha256": str(Sha256.of(b"other request") if mismatch == "request" else receipt.request_sha256),
+                    "source": {"manifest": source_ref.to_dict(), "manifest_sha256": str(source_digest),
+                               "bundle_id": str(source_manifest.id), "job_id": str(low)},
+                    "consumed": [source_manifest.files[0].to_dict()],
+                    "projection": {"path": selected.path, "id": str(primary.id)}, "summary": summary_ref.to_dict(),
+                }
+                references = (source_ref, selected, summary_ref)
+                if operation == "correct":
+                    transform = writer.add_bytes(b"{}", extension="json", role="text-transformation")
+                    artifact = next(a for a in writer.manifest.projections if a.path == extra.path)
+                    data["correction"] = {"transformation": transform.to_dict(),
+                                          "projection": {**artifact.to_dict(), "id": str(corrected.id)}}
+                    references += (transform, extra)
+                if mismatch != "missing":
+                    record(writer, "contribution", data, references=references)
+                writer.finish()
+            complete(store, receipt, entry)
+            envelope = result(receipt.job_id, store)
+            if mismatch is None:
+                assert not envelope.problems and envelope.counts["words"] == 3
+                assert envelope.data.get("projection_id") == str(primary.id)
+                assert envelope.data.get("corrected_projection_id") == (str(corrected.id) if operation == "correct" else None)
+            else:
+                assert envelope.status.reference_integrity is ReferenceIntegrity.CORRUPT
+                [problem] = envelope.problems
+                assert problem.code is ErrorCode.BUNDLE_INVALID and problem.field == "contribution"
