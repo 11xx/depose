@@ -142,18 +142,21 @@ def test_production_pipeline_routes_values_and_admits_only_after_request_publica
         assert summary.data["acquisition"]["media"]["sha256"] == str(Sha256.of(source.read_bytes()))
 
 
-@pytest.mark.parametrize(("terminal", "error", "window_count", "completed", "expected"), [
-    ("partial", "generation-truncated", 3, 1, Processing.SUCCEEDED),
-    ("partial", "language-unsupported", 3, 1, Processing.SUCCEEDED),
-    ("partial", "generation-truncated", 2, 1, Processing.FAILED),
-    ("partial", "generation-truncated", 3, 0, Processing.FAILED),
-    ("partial", "worker-failure", 3, 1, Processing.FAILED),
-    ("partial", None, 3, 1, Processing.FAILED),
-    ("interrupted", None, 1, 0, Processing.CANCELLED),
+@pytest.mark.parametrize(("terminal", "error", "window_count", "completed", "exit_code", "foreign", "expected"), [
+    ("partial", "generation-truncated", 3, 1, 3, False, Processing.SUCCEEDED),
+    ("partial", "language-unsupported", 3, 1, 3, False, Processing.SUCCEEDED),
+    ("partial", "generation-truncated", 2, 1, 3, False, Processing.FAILED),
+    ("partial", "generation-truncated", 3, 0, 3, False, Processing.FAILED),
+    ("partial", "worker-failure", 3, 1, 3, False, Processing.FAILED),
+    ("partial", None, 3, 1, 3, False, Processing.FAILED),
+    ("interrupted", None, 1, 0, 3, False, Processing.CANCELLED),
+    ("partial", "generation-truncated", 3, 1, 1, False, Processing.FAILED),
+    ("failed", "generation-truncated", 3, 1, 3, False, Processing.FAILED),
+    ("partial", "generation-truncated", 3, 1, 3, True, Processing.FAILED),
 ], ids=["truncated", "unsupported", "missing-window", "none-complete", "terminal-error",
-        "missing-terminal-error", "interrupted"])
+        "missing-terminal-error", "interrupted", "wrong-exit", "wrong-terminal", "foreign-window"])
 def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
-        media, monkeypatch, terminal, error, window_count, completed, expected):
+        media, monkeypatch, terminal, error, window_count, completed, exit_code, foreign, expected):
     source, work = media
     request = resolve(call={"source.location": str(source), "regions.mode": "off"})
     policy = ProviderPolicy(request)
@@ -202,10 +205,12 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
             status = "complete" if index < completed else "partial"
             rows.append({"record": "chunk-end", "chunk": {"id": chunk["id"]},
                          "status": status, "error": {"code": "generation-truncated"}})
+        if foreign:
+            rows.append({"record": "chunk-end", "chunk": {"id": "unplanned"}, "status": "complete"})
         rows.append({"record": "terminal", "stage": "infer", "status": terminal,
                      **({"error": {"code": error}} if error is not None else {})})
         output_path.write_bytes(b"".join(json_bytes({"schema": "ai-transcribe-worker-output/1", **row}) for row in rows))
-        return 3
+        return exit_code
 
     monkeypatch.setattr("ai_transcribe.surface.launch_worker", worker)
     monkeypatch.setattr("ai_transcribe.local.launch.following", follow)
@@ -228,6 +233,13 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
     assert evidence.status.processing is expected and evidence.status.result_kind is ResultKind.PARTIAL
     assert evidence.options == {"requested_device": "cpu", "requested_compute_type": "float32"}
     data = evidence.data
+    assert data.keys() >= {
+        "engine", "engine_version", "model", "model_repo", "model_revision", "model_storage_kind",
+        "model_acquisition", "model_verification", "runtime_verification", "model_manifest_digest",
+        "loaded_model_manifest_digest", "device", "compute_type", "route_kind",
+        "estimated_cost_usd", "actual_cost_usd", "decoding", "started_at", "finished_at",
+        "gpu_admission", "load_error", "problem", "language", "fallback_reason",
+    }
     assert {field: data[field] for field in (
         "engine", "engine_version", "model", "model_repo", "model_revision", "model_storage_kind",
         "model_acquisition", "model_verification", "runtime_verification", "model_manifest_digest",
@@ -283,7 +295,7 @@ def test_local_stage_distinguishes_process_status_native_evidence_and_recovery(m
         def terminal(status, stage="infer", error=None):
             return {"record": "terminal", "status": status, "stage": stage, **({"error": error} if error else {})}
 
-        def run(*, code=0, rows=(), error=None, before=False, chosen=route):
+        def run(*, code=0, rows=(), error=None, before=False, chosen=route, chosen_policy=policy):
             observed = []
 
             def worker(request_path, output_path, **options):
@@ -296,11 +308,15 @@ def test_local_stage_distinguishes_process_status_native_evidence_and_recovery(m
                     raise error
                 return code
 
-            failure, ref, retained, status = execution.run(_infer_stage(
-                chosen, policy, worker, work, planned, prepared, planned.record, planned.record, None,
-                language_ref=language_ref, recovery_route=recovery_route, compute_type="float32",
-            ))
+            try:
+                failure, ref, retained, status = execution.run(_infer_stage(
+                    chosen, chosen_policy, worker, work, planned, prepared, planned.record, planned.record, None,
+                    language_ref=language_ref, recovery_route=recovery_route, compute_type="float32",
+                ))
+            except (AttributeError, KeyError, TypeError) as error:
+                pytest.fail(f"Worker evidence could not establish its typed outcome: {error}")
             evidence = execution.observations.records[ref.path]
+            assert {"model_verification", "load_error", "problem"} <= evidence.data.keys()
             assert language_ref in evidence.references
             retained_roles = {execution.observations.artifacts[r.path].role for r in evidence.references
                               if r.path in execution.observations.artifacts}
@@ -316,6 +332,7 @@ def test_local_stage_distinguishes_process_status_native_evidence_and_recovery(m
             (0, complete, succeeded),
             (1, complete, failed),
             (0, (complete[0],), failed),
+            (3, (complete[0],), failed),
             (0, (complete[0], terminal("failed")), failed),
             (0, (terminal("complete"),), failed),
             (0, (ending(chunk.id, "partial"), terminal("complete")), failed),
@@ -347,6 +364,7 @@ def test_local_stage_distinguishes_process_status_native_evidence_and_recovery(m
             generic = {"record": "load-failed", "error": {"code": "load-failure", "message": "generic load"}}
             exact = {"code": code, "message": stage + " identity"}
             failure, status, evidence, _ = run(code=2, rows=(generic, terminal("failed", stage, exact)))
+            assert failure is not None
             assert failure.code is ErrorCode(code) and failure.message == exact["message"]
             assert failure.recovery[0].arguments["route"] == recovery_route.id
             assert status is failed and evidence.data["load_error"] == exact
@@ -364,4 +382,203 @@ def test_local_stage_distinguishes_process_status_native_evidence_and_recovery(m
             "local-resources-unavailable", "synthetic out of memory", "Retry with a fresh job"), before=True,
         )
         assert refused.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
-        assert refused.recovery[0].arguments["request_changes"]["routing.profile"] == "cuda"
+        change = refused.recovery[0].arguments.get("request_changes")
+        assert change and change["routing.profile"] == "cuda"
+
+        language = {"record": "chunk-info", "chunk": {"id": chunk.id}, "native": {"language": "pt"}}
+        selected = ProviderPolicy(request.with_values({"layers": {"language": "optional"}}))
+        verification = {"kind": "full-sha256", "manifest_digest": digest}
+        verified = {"record": "model-verified", "verification": verification}
+        _, status, evidence, _ = run(rows=(language, verified, *complete), chosen_policy=selected)
+        assert status is succeeded
+        assert evidence.data["model_verification"] == verification
+        assert evidence.data["language_observations"] == [
+            {"window": chunk.id, "language": "pt", "sample_start": 0, "sample_end": 32000},
+        ]
+
+
+def test_cloud_dispatch_keeps_http_boundary_status_and_incomplete_response_evidence(media, monkeypatch):
+    from ai_transcribe import cloud
+    from ai_transcribe.domain import Gap
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.surface import _pipeline
+
+    source, temporary = media
+    original = b'{"text":"Example"}'
+    monkeypatch.setattr("ai_transcribe.cloud.RESPONSE_MAX_BYTES", len(original))
+
+    def execute(label, response, *, altered=None):
+        directory = temporary / label
+        directory.mkdir()
+        request = resolve(call={"source.location": str(source), "routing.model": "openai:gpt-transcribe",
+                                "regions.mode": "off", "evidence.requests": "full",
+                                "cloud.retry_max_attempts": 1, "routing.fallback": False})
+        policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openai": True},
+                                paths=LocalPaths(data=directory / "data", cache=directory / "cache", config=directory / "config"))
+        served, gaps = [], []
+
+        class ObservedSink(MemorySink):
+            def retain(self, effect):
+                if isinstance(effect, Gap):
+                    gaps.append(effect)
+                return super().retain(effect)
+
+        sink = ObservedSink()
+        runner = Runner(sink)
+        sink.start(request.stored())
+
+        def transport(request):
+            served.append(request)
+            return response
+
+        def worker(*args, **kwargs):
+            pytest.fail("A direct request cannot dispatch a local fallback")
+
+        def run():
+            return runner.run(_pipeline(request, policy, sink.job_id, directory / "recovery",
+                              TransportTools(duration=.25), worker, runner.observations, directory, transport,
+                              None, None, lambda *args, **kwargs: None))
+
+        if altered is not None:
+            plan_transport = cloud.transport_plan
+
+            def changed(route, context):
+                planned, adaptations = yield from plan_transport(route, context)
+                [adaptation] = adaptations
+                selected = directory / f"transport-{adaptation['audio_sha256']}.{adaptation['format']}"
+                return planned, [{**adaptation, "path": selected, **altered(adaptation)}]
+
+            with monkeypatch.context() as patch:
+                patch.setattr(cloud, "transport_plan", changed)
+                refused = run()
+            assert not served
+            assert refused.status.processing is Processing.FAILED
+            assert refused.problems[0].field == "transport"
+            assert "Upload bytes differ" in refused.problems[0].message
+            return
+
+        result = run()
+        assert len(served) == 1
+        [retained] = [record for record in runner.observations.records.values() if record.kind == "cloud-request"]
+        outcome = next(record for record in runner.observations.records.values() if record.kind == "provider-outcome")
+        return result, retained, outcome, gaps
+
+    for integer in (199, 200, 299, 300):
+        successful = 200 <= integer <= 299
+        result, retained, outcome, gaps = execute(f"visible-{integer}", HTTPResponse(integer, original))
+        data = retained.data
+        assert data["http_status"] == integer
+        assert data["response"] is not None and not data["response_truncated"]
+        assert data["status"] == ("succeeded" if successful else "failed")
+        assert ("billing" not in data) is successful
+        assert result.status.processing is (Processing.SUCCEEDED if successful else Processing.FAILED)
+        assert Reference(f"records/{retained.id}.json") in outcome.references
+        assert gaps == []
+
+        _, withheld, _, gaps = execute(f"withheld-{integer}", HTTPResponse(integer, original, credential=True))
+        assert withheld.data["billing"] == ("indeterminate" if successful else "output-present")
+        assert withheld.data["response"] is None and withheld.data["response_withheld"] == "credential"
+        assert len(gaps) == 1 and "response-withheld-" in gaps[0].path
+
+    for label, response, flag, billing in (
+        ("interrupted", HTTPResponse(200, original, interrupted=True), "response_interrupted", "indeterminate"),
+        ("truncated", HTTPResponse(200, original, truncated=True), "response_truncated", None),
+        ("oversized", HTTPResponse(200, original + b" "), "response_truncated", None),
+    ):
+        _, retained, _, gaps = execute(label, response)
+        assert retained.data[flag] is True and retained.data["response_bytes"] == len(original)
+        assert len(gaps) == 1 and "response-tail-" in gaps[0].path
+        if billing is None:
+            assert retained.data["status"] == "failed"
+            assert retained.data["problems"][0]["code"] == "invalid-request"
+        else:
+            assert retained.data.get("billing") == billing
+            assert retained.data["attempt_id"] and retained.data["attempt_state"] == "indeterminate"
+
+    execute("changed-digest", HTTPResponse(200, original), altered=lambda _: {"audio_sha256": "0" * 64})
+    execute("changed-count", HTTPResponse(200, original),
+            altered=lambda adaptation: {"bytes": adaptation["bytes"] + 1})
+
+
+def test_pipeline_records_source_authority_and_only_preserved_recovery_directories(media):
+    from pathlib import Path
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.surface import _pipeline
+    from support.hold_deposit import HoldCLI
+
+    source, scratch = media
+
+    def call(name, location, *, keep=False, held=False, load_error=False, missing_format=False):
+        directory = scratch / name
+        directory.mkdir()
+        work = directory / "work"
+        work.mkdir()
+        recovery = directory / "recovery"
+        cli = HoldCLI(directory / "archive") if held else None
+        if cli is not None:
+            cli.change_verification = lambda result: {**result, "holdings": []}
+        values = {"source.location": str(location), "routing.model": "openai:gpt-transcribe",
+                  "routing.fallback": False, "regions.mode": "off", "custody.retain_source": keep,
+                  "custody.hold_only": held, "evidence.requests": "full"}
+        if cli:
+            values.update({f"custody.{key}": value for key, value in cli.config.items()})
+        if missing_format:
+            data = directory / "metadata.json"
+            data.write_text('{"format_id": 234, "title": "fixture"}')
+            values["source.info_json"] = str(data)
+        request = resolve(call=values)
+        policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openai": True},
+                                paths=LocalPaths(data=directory / "data", cache=directory / "cache", config=directory / "config"))
+        sink = MemorySink()
+        sink.start(request.stored())
+        runner = Runner(sink)
+        tools = TransportTools(duration=.25)
+        dispatched = []
+        progress = []
+
+        def transport(request):
+            dispatched.append(request)
+            return HTTPResponse(500 if load_error else 200, b'{"text":"Fixture", "language":"en"}')
+
+        def worker(*args, **kwargs):
+            pytest.fail("A named cloud route started a local fallback")
+
+        outcome = runner.run(_pipeline(request, policy, sink.job_id, recovery, tools, worker, runner.observations,
+                             work, transport, None, cli, lambda phase, **options: progress.append(phase)))
+        records = tuple(runner.observations.records.values())
+        result = next(r for r in records if r.kind == "provider-outcome")
+        return outcome, result, records, dispatched, tools, progress, work, recovery
+
+    remote = "http://example.invalid/media"
+    outcome, result, records, requests, tools, progress, work, recovery = call("kept", remote, keep=True)
+    assert outcome.status.processing is Processing.SUCCEEDED and len(requests) == 1
+    assert result.data["source_recovery_directory"] is None
+    acquisition = next(r for r in records if r.kind == "provider-acquisition")
+    assert acquisition.data["url"] == remote and acquisition.data["tool"] == "yt-dlp"
+    tool = next(a for a in tools.argv if a[0] == "yt-dlp" and "-o" in a)
+    assert Path(tool[tool.index("-o") + 1]).is_relative_to(recovery)
+    assert progress.count("reconcile") == 1
+
+    outcome, result, records, requests, tools, progress, work, recovery = call("ephemeral", remote, load_error=True)
+    assert outcome.status.processing is not Processing.SUCCEEDED and len(requests) == 1
+    assert result.data["source_recovery_directory"] is None
+    tool = next(a for a in tools.argv if a[0] == "yt-dlp" and "-o" in a)
+    assert Path(tool[tool.index("-o") + 1]).is_relative_to(work)
+
+    outcome, result, records, requests, tools, progress, work, recovery = call("failed-hold", remote, held=True)
+    assert outcome.status.processing is Processing.FAILED and requests == []
+    assert result.data["source_recovery_directory"] == str(recovery)
+    assert "prepare" not in progress
+    custody = result.data["source_custody"]
+    assert custody["disposition"] == "not-kept" and custody["hold_state"] == "indeterminate"
+    retained = Path(custody["recovery_source"])
+    assert retained.is_relative_to(recovery) and retained.read_bytes() == tools.download_bytes
+
+    outcome, result, records, requests, *_ = call("missing", scratch / "absent.webm")
+    assert outcome.status.processing is Processing.FAILED and not requests
+    assert result.data["source_recovery_directory"] is None
+
+    outcome, result, records, requests, *_ = call("unqualified-format", source, missing_format=True)
+    assert outcome.status.processing is Processing.SUCCEEDED and len(requests) == 1
+    acquisition = next(r for r in records if r.kind == "provider-acquisition")
+    assert acquisition.data["format_id"] is None and acquisition.data["supplier_asserted"] is True
