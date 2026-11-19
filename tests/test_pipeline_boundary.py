@@ -1585,6 +1585,7 @@ def test_chunk_plans_preserve_exact_sample_caps_and_source_lineage(media):
         tiny = retained(plan_chunks_stage(reference, segmented, limits=EngineLimits(producer, max_input_samples=1),
                                           padding_seconds=0))
         assert tiny.plan.samples == 1
+        assert tiny.plan.options["min_region_seconds"] == 2
         assert geometry(tiny.plan) == [("chunk-1", None, 0, 1, 0, 1)]
 
 

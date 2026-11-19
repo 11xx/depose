@@ -180,7 +180,11 @@ def test_native_vocal_rows_and_score_statistics_use_clipped_sample_coverage(tmp_
     observed = [(0, 0, 4, .25, False), (1, 4, 8, .5, True),
                 (2, 8, 12, .125, False), (3, 12, 13, .75, True)]
     retained = detection("vocal.track")
-    assert list(_vocal_rows(retained)) == observed
+    try:
+        rows = list(_vocal_rows(retained))
+    except (IndexError, TypeError, ValueError) as error:
+        pytest.fail(f"Qualified detector track lost its exact native rows: {error}")
+    assert rows == observed
     explicit = detection("unused.track", directory=None, explicit=root / "vocal.track")
     assert list(_vocal_rows(explicit)) == observed
     with pytest.raises((ValueError, TypeError)) as missing:
@@ -231,7 +235,11 @@ def test_merged_region_labels_keep_the_strongest_observation_and_first_tie():
     tie = RegionLabel("speech", first, 0.8)
     music = RegionLabel("music", first, 0.2)
     regions = tuple(SimpleNamespace(labels=labels) for labels in ((weak, music), (strongest,), (tie,)))
-    assert _labels(regions) == (strongest, music)
+    try:
+        result = _labels(regions)
+    except (AttributeError, TypeError, ValueError) as error:
+        pytest.fail(f"Qualified region labels did not preserve a detectable supplier: {error}")
+    assert result == (strongest, music)
 
 
 def test_frame_track_keeps_exact_native_cells_and_vetoes_uncertain_audio(tmp_path):
@@ -340,3 +348,52 @@ def test_skip_runs_protect_untrusted_frames_and_pad_only_positive_spans():
     ]
     first_frame_interior = [cell(0, 1, .75), cell(1, 3, .125), cell(3, 4, .75)]
     assert _skip_runs(first_frame_interior, bridge_policy, 8) == []
+
+
+def test_retained_vocal_track_requires_the_original_map_and_supports_legacy_options(tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, ProviderFailure, Reference, Sha256, SpeechMap, Status
+    from ai_transcribe.segment import _plan_vocal_track
+    from support.evidence import writer
+
+    with writer(tmp_path / "bundle") as output:
+        metadata = {"samples": 1, "runs": []}
+        speech = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), 0, DETECTOR, (), (), {"vocal_track": metadata})
+        record = EvidenceRecord(speech.id, "segmentation", DETECTOR, {}, Status(), (), {"speech_map": speech.to_dict()})
+        ref = output.add_record(record)
+        assert ref == Reference(f"records/{speech.id}.json")
+        inventory = output.manifest
+        [artifact] = inventory.records
+        path = output.directory / ref.path
+
+        for options, expected in (({}, None), ({"vocal_track": True}, metadata),
+                                  ({"vocal_track_reference": ref.to_dict()}, metadata)):
+            try:
+                track = _plan_vocal_track(SimpleNamespace(segmentation_id=speech.id, options=options), output)
+            except (AttributeError, OSError, TypeError, ValueError, ProviderFailure) as error:
+                pytest.fail(f"Valid stored plan lost its native detector binding: {error}")
+            assert track == expected
+
+        def refuse(reference, reason):
+            plan = SimpleNamespace(segmentation_id=speech.id, options={"vocal_track_reference": reference.to_dict()})
+            with pytest.raises((AttributeError, OSError, ProviderFailure)) as error:
+                _plan_vocal_track(plan, output)
+            assert isinstance(error.value, ProviderFailure) and reason in str(error.value)
+
+        output.manifest = replace(inventory, records=())
+        refuse(ref, "must reference its retained region map")
+        output.manifest = inventory
+        wrong = output.add_record(replace(record, id=OpaqueId.mint(IdKind.SEGMENTATION)))
+        refuse(wrong, "must reference its retained region map")
+        for altered in (replace(artifact, bytes=artifact.bytes + 1), replace(artifact, sha256=Sha256.of(b"other"))):
+            output.manifest = replace(inventory, records=(altered,))
+            refuse(ref, "differs from its digest")
+
+        foreign = replace(speech, id=OpaqueId.mint(IdKind.SEGMENTATION))
+        for invalid in (replace(record, kind="other"), replace(record, data={"speech_map": foreign.to_dict()})):
+            body = invalid.to_bytes()
+            path.write_bytes(body)
+            output.manifest = replace(inventory, records=(replace(artifact, bytes=len(body), sha256=Sha256.of(body)),))
+            refuse(ref, "must describe its region map")

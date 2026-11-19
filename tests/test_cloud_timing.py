@@ -551,7 +551,10 @@ def test_timing_observation_preserves_explicit_options_and_typed_identity():
                            options={}, qualification=qualification)
     assert (explicit.reported_model, explicit.reported_provider, explicit.provider_options) == (None, None, {})
     assert explicit.qualification is not None and explicit.qualification.get("top_level") == {"diarize": True}
-    unqualified = observation(replace(candidate, structured_timing=None), {}, identity={})
+    try:
+        unqualified = observation(replace(candidate, structured_timing=None), {}, identity={})
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        pytest.fail(f"An unqualified route lost its timing observation: {error}")
     assert unqualified.qualification is None
 
 
@@ -561,18 +564,24 @@ def test_supplier_timing_units_distinguish_optional_missing_fields_and_typed_bou
     def units(raw, field="words", required=False):
         return _units(raw, field, "word" if field == "words" else "text", 1, required)
 
-    assert units({"text": "a", "words": []}) == []
-    assert units({"text": "", "words": []}, required=True) == []
+    def retained(raw, field="words", required=False):
+        try:
+            return units(raw, field, required)
+        except _TimingInvalid as error:
+            pytest.fail(f"Valid supplier timing units were refused: {error}")
+
+    assert retained({"text": "a", "words": []}) == []
+    assert retained({"text": "", "words": []}, required=True) == []
     blank = [{"text": " ", "start": 0, "end": 0.5}]
-    assert units({"text": "a", "segments": blank}, field="segments") == []
-    assert units({"text": "", "segments": blank}, field="segments", required=True) == []
+    assert retained({"text": "a", "segments": blank}, field="segments") == []
+    assert retained({"text": "", "segments": blank}, field="segments", required=True) == []
     nested = [{"text": "a", "start": 0, "end": 0.75}, {"text": "b", "start": 0, "end": 0.5}]
-    assert units({"text": "a b", "segments": nested}, field="segments") == [
+    assert retained({"text": "a b", "segments": nested}, field="segments") == [
         {**item, "_source_index": i} for i, item in enumerate(nested)
     ]
 
     same_bounds = [{"word": name, "start": 0, "end": 0.5} for name in ("a", "b")]
-    assert units({"text": "a b", "words": same_bounds}) == same_bounds
+    assert retained({"text": "a b", "words": same_bounds}) == same_bounds
 
     for field, value, reason in (
         ("words", (), "missing-or-invalid-words"),
@@ -601,9 +610,15 @@ def test_supplier_normalization_reports_exact_identity_and_retains_word_only_or_
     identity = {"model": candidate.model, "provider": "Azure"}
     segment = {"text": "hello", "start": 0.25, "end": 0.5}
     raw = {"text": "hello", "segments": [segment]}
-    output, accepted = normalize(candidate, raw, chunk, identity=identity)
+    def retained_normalization(*args, **options):
+        try:
+            return normalize(*args, **options)
+        except (AttributeError, KeyError, TypeError, UnboundLocalError, ValueError) as error:
+            pytest.fail(f"Supplier timing did not retain its qualified evidence or degraded result: {error}")
+
+    output, accepted = retained_normalization(candidate, raw, chunk, identity=identity)
     assert accepted.status == "accepted" and output[0]["start"] == 0.25
-    fallback, unqualified = normalize(replace(candidate, structured_timing=None), raw, chunk, identity=identity)
+    fallback, unqualified = retained_normalization(replace(candidate, structured_timing=None), raw, chunk, identity=identity)
     assert fallback == [{"text": "hello", "words": [], "word_joiner": " "}]
     assert (unqualified.status, unqualified.reason) == ("unqualified", "route-not-qualified")
     for changed_raw, observed_identity, reason in (
@@ -613,21 +628,25 @@ def test_supplier_normalization_reports_exact_identity_and_retains_word_only_or_
         (raw, {**identity, "provider": []}, "missing-reported-provider"),
         (raw, {**identity, "provider": " "}, "missing-reported-provider"),
     ):
-        output, degraded = normalize(candidate, changed_raw, chunk, identity=observed_identity)
+        output, degraded = retained_normalization(candidate, changed_raw, chunk, identity=observed_identity)
         assert (degraded.status, degraded.reason, output) == ("degraded", reason, fallback)
 
-    empty, accepted = normalize(candidate, {"text": "", "segments": []}, chunk, identity=identity)
+    empty, accepted = retained_normalization(candidate, {"text": "", "segments": []}, chunk, identity=identity)
     assert empty == [] and accepted.status == "accepted"
     words = [{"word": "hello", "start": 0.25, "end": 0.5}]
-    standalone, accepted = normalize(qualified(("word",)), {"text": "hello", "words": words}, chunk,
+    standalone, accepted = retained_normalization(qualified(("word",)), {"text": "hello", "words": words}, chunk,
                                      identity=identity)
     assert accepted.status == "accepted"
     assert standalone == [{"text": "hello", "words": words, "word_joiner": " ",
                            "segment_timing_origin": "cloud-word-derived", "word_timing_origin": "native-cloud-word"}]
     explicit_words = [{**words[0], "start": True, "end": 1}]
     invalid = {**raw, "words": words, "segments": [{**segment, "words": explicit_words}]}
-    retained, degraded = normalize(qualified(), invalid, chunk, identity=identity)
+    retained, degraded = retained_normalization(qualified(), invalid, chunk, identity=identity)
     assert degraded.reason == "out-of-range-words"
+    assert len(retained) == 1 and retained[0]["words"] == []
+    beyond_segment = {**raw, "words": [{**words[0], "start": .75, "end": .9}]}
+    retained, degraded = retained_normalization(qualified(), beyond_segment, chunk, identity=identity)
+    assert degraded.reason == "inconsistent-word-segment-timing"
     assert len(retained) == 1 and retained[0]["words"] == []
 
 

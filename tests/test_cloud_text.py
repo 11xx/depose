@@ -150,12 +150,20 @@ def test_supplier_text_segments_choose_valid_structure_or_preserve_fallback_line
     from ai_transcribe.domain import ProviderFailure
 
     structured = [{"text": "first "}, {"text": "\t"}, {"text": " final", "speaker": 7}]
-    assert text_segments({"segments": structured}) == [
+    try:
+        owned = text_segments({"segments": structured})
+    except ProviderFailure as error:
+        pytest.fail(f"Qualified structured text was refused: {error}")
+    assert owned == [
         {"text": "first ", "_source_index": 0}, {"text": " final", "speaker": 7, "_source_index": 2},
     ]
     fallback = [{"text": "plain", "_source_index": 0}, {"text": " fallback ", "_source_index": 2}]
     for invalid_segments in ([], 42, [False], [{"text": False}]):
-        assert text_segments({"text": "plain\n\n fallback ", "segments": invalid_segments}) == fallback
+        try:
+            output = text_segments({"text": "plain\n\n fallback ", "segments": invalid_segments})
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Available raw supplier text was lost on invalid optional segments: {error}")
+        assert output == fallback
     with pytest.raises((ProviderFailure, AttributeError, KeyError)) as invalid:
         text_segments({"text": 7, "segments": []})
     assert type(invalid.value) is ProviderFailure
@@ -178,13 +186,22 @@ def test_word_assignment_checks_exact_owner_and_does_not_drop_extra_words():
     right = word("second", 1, 1.5)
     inner = word(".", 0.5, 0.75)
     at_boundary = word(".", 1, 1)
-    assert assign_words([first, second], [left, middle]) == [[left], [middle]]
-    assert assign_words([first, second], [left, inner, right]) == [[left, inner], [right]]
-    assert assign_words([first, second], [left, at_boundary, right]) == [[left], [at_boundary, right]]
-    assert assign_words([segment("first second", 0, 2)], [left, right]) == [[left, right]]
+    def retained(segments, words):
+        try:
+            return assign_words(segments, words)
+        except (IndexError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Qualified flat or explicit words did not retain their expected ownership: {error}")
+
+    assert retained([first, second], [left, middle]) == [[left], [middle]]
+    assert retained([first, second], [left, inner, right]) == [[left, inner], [right]]
+    assert retained([first, second], [left, at_boundary, right]) == [[left], [at_boundary, right]]
+    assert retained([segment("first second", 0, 2)], [left, right]) == [[left, right]]
     exact = [{"word": "first", "start": 0, "end": 1}]
-    assert assign_words([{**first, "words": exact}], exact) == [exact]
+    assert retained([{**first, "words": exact}], exact) == [exact]
+    point = [word("first", .5, .5)]
+    assert retained([{**first, "words": point}], point) == [point]
     for segments, words, reason in (
+        ([first, {**second, "start": .75}], [left, right], "ambiguous-word-segment-overlap"),
         ([first], [word("first", 1, 1)], "inconsistent-word-segment-timing"),
         ([first], [left, right], "inconsistent-word-segment-text"),
         ([first, second], [left], "inconsistent-word-segment-text"),

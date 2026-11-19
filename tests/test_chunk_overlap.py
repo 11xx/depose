@@ -167,7 +167,11 @@ def test_middle_chunk_uses_only_text_retained_after_previous_boundary():
 
 def test_text_ownership_only_strips_leading_zeros_from_ascii_numbers():
     assert tokens("0007 00abc 00١", "en") == [("7", 0, 4), ("00abc", 5, 10), ("00١", 11, 14)]
-    assert tokens("zero", None) == [("zero", 0, 4)]
+    try:
+        ordinary = tokens("zero", None)
+    except (AttributeError, TypeError, ValueError) as error:
+        pytest.fail(f"Unspecified language could not tokenize literal text: {error}")
+    assert ordinary == [("zero", 0, 4)]
 
 
 def test_overlap_keeps_independent_repetition_and_trims_only_qualified_context():

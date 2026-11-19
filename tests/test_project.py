@@ -769,8 +769,12 @@ def test_unselected_classification_unknown_requires_detector_failure(classificat
 def test_review_numeric_observations_keep_native_float_semantics():
     from ai_transcribe.project import _number
 
-    assert _number({"native_type": "float", "value": "-0.125"}) == -0.125
-    assert _number(0.25) == 0.25
+    try:
+        native = _number({"native_type": "float", "value": "-0.125"})
+        scalar = _number(0.25)
+    except (AttributeError, TypeError, ValueError) as error:
+        pytest.fail(f"Qualified native diagnostic lost its numeric value: {error}")
+    assert native == -0.125 and scalar == 0.25
     with pytest.raises(TypeError):
         _number({"native_type": "unrecognized", "value": "0.25"})
 
@@ -793,11 +797,15 @@ def test_review_omissions_and_repeated_windows_use_observed_evidence():
 def test_source_interval_sets_merge_exactly_and_never_emit_empty_gaps():
     from ai_transcribe.project import _Intervals
 
-    observed = _Intervals(((3, 4), (None, None), (-1, 0), (-2, -1), (-1.8, -1.4),
-                           (1, 2), (2.5, 2.5), (7, 6)))
+    try:
+        observed = _Intervals(((3, 4), (None, None), (-1, 0), (-2, -1), (-1.8, -1.4),
+                               (1, 2), (2.5, 2.5), (7, 6)))
+        interior = list(observed.intersections(0, 3))
+        exterior = list(observed.intersections(4, 7))
+    except (IndexError, TypeError, ValueError) as error:
+        pytest.fail(f"Qualified retained intervals were refused: {error}")
     assert observed.spans == [(-2, 0), (1, 2), (3, 4)]
-    assert list(observed.intersections(0, 3)) == [(1, 2)]
-    assert list(observed.intersections(4, 7)) == []
+    assert interior == [(1, 2)] and exterior == []
     assert list(observed.intersections(-1, 3.5)) == [(-1, 0), (1, 2), (3, 3.5)]
     assert list(observed.gaps(-2, 4)) == [(0, 1), (2, 3)]
     assert list(observed.gaps(-3, 5)) == [(-3, -2), (0, 1), (2, 3), (4, 5)]
@@ -808,12 +816,17 @@ def test_review_policy_limits_numeric_thresholds_and_preserves_default_markers()
     from ai_transcribe.project import ReviewPolicy, _text_reviews
 
     for probability in (0, 1):
-        policy = ReviewPolicy(no_speech_threshold=probability, repetition_min_repeats=2, repetition_max_words=1)
+        try:
+            policy = ReviewPolicy(no_speech_threshold=probability, repetition_min_repeats=2, repetition_max_words=1)
+        except ValueError as error:
+            pytest.fail(f"Exact valid review thresholds were refused: {error}")
         assert policy.no_speech_threshold == probability
     for changes in (
         {"no_speech_threshold": -0.5}, {"no_speech_threshold": 1.5}, {"no_speech_threshold": float("nan")},
         {"low_logprob_threshold": float("inf")}, {"repetition_min_repeats": 2.5}, {"repetition_min_repeats": 1},
         {"repetition_max_words": 1.5}, {"repetition_max_words": 0}, {"marker_phrases": ("  ",)},
+        {"region_conflict_min_seconds": float("inf")}, {"region_conflict_min_seconds": 0},
+        {"omission_min_seconds": float("inf")}, {"omission_min_seconds": 0},
     ):
         with pytest.raises(ValueError, match="invalid review thresholds"):
             ReviewPolicy(**changes)
@@ -1207,3 +1220,105 @@ def test_projection_does_not_use_touching_detector_regions_to_fill_interior_cove
         expected = [(7, 7.5), (8.5, 9)] if classification is Classification.SPEECH else []
         assert [(gap.start, gap.end) for gap in result.coverage if gap.state is CoverageState.TRANSCRIBED_EMPTY] == expected
         assert [unit.text for unit in result.utterances] == ["retained"]
+
+
+def test_review_remaps_only_eligible_coverage_fragments_and_preserves_other_subjects():
+    from ai_transcribe.domain import Coverage, Utterance
+    from ai_transcribe.project import _trim_empty_coverage
+
+    empty = Coverage(OpaqueId.mint(IdKind.RECORD), 0, 4, CoverageState.TRANSCRIBED_EMPTY, (), "empty")
+    omitted = Coverage(OpaqueId.mint(IdKind.RECORD), 4, 5, CoverageState.NOT_SELECTED, (), "omitted")
+    short = Coverage(OpaqueId.mint(IdKind.RECORD), 5, 5.75, CoverageState.TRANSCRIBED_EMPTY, (), "short")
+    word = Utterance(OpaqueId.mint(IdKind.RECORD), "Source", 1, 2, TimingOrigin.ENGINE, (), ())
+    omission = "empty-output-in-vocal-region: retained witness"
+    conflict = "region-conflict: retained witness"
+    generic = "existing unrelated review"
+
+    def flag(reason, coverage=None):
+        return ReviewFlag(OpaqueId.mint(IdKind.RECORD), word.id if coverage is None else None,
+                          P, reason, (), coverage_id=coverage.id if coverage else None)
+
+    attached = flag("attached to text")
+    flags = (flag(omission, empty), flag(conflict, empty), flag(generic, empty),
+             flag(omission, omitted), flag(omission, short), attached)
+
+    def trim(vocal, conflicts):
+        try:
+            coverage, remapped = _trim_empty_coverage((empty, omitted, short), flags, (word,), 1, vocal, conflicts)
+        except (AttributeError, IndexError, TypeError, ValueError) as error:
+            pytest.fail(f"Valid coverage reviews lost their retained subject: {error}")
+        assert [(row.start, row.end) for row in coverage] == [(0, 1), (2, 4), (4, 5), (5, 5.75)]
+        assert coverage[0].id != empty.id and coverage[1].id != empty.id
+        assert coverage[2:] == (omitted, short)
+        assert attached in remapped
+        return {reason: [row.coverage_id for row in remapped if row.reason == reason]
+                for reason in (omission, conflict, generic)}, [row.id for row in coverage[:2]]
+
+    mapped, ids = trim(None, None)
+    assert mapped == {omission: ids, conflict: ids, generic: ids}
+    mapped, ids = trim(((0, 1),), ((conflict, ((2, 4),)),))
+    assert mapped == {omission: ids[:1], conflict: ids[1:], generic: ids}
+    mapped, ids = trim((), ())
+    assert mapped == {omission: [], conflict: [], generic: ids}
+
+
+def test_review_timing_only_rebinds_exact_speaker_words_and_qualified_overlap():
+    from ai_transcribe.domain import TranscriptWord, Utterance
+    from ai_transcribe.project import _owned_text, _speaker_units
+
+    authority = Reference("records/committed-observation.json")
+    hint = Reference("records/other-observation.json")
+
+    def text(value, start, finish, timing=TimingOrigin.CHUNK_ONLY, words=(), speaker=None):
+        return Utterance(OpaqueId.mint(IdKind.RECORD), value, start, finish, timing, (authority,), (),
+                         words=words, speaker=speaker)
+
+    first = text("Alpha", 0, 1, speaker="first")
+    second = text("Beta", 1, 2, speaker="second")
+    timed = TranscriptWord("Alpha", 0, .5, TimingOrigin.ALIGNED)
+    unknown = TranscriptWord("Beta", None, None, TimingOrigin.UNTIMED)
+    aligned = replace(text("Alpha Beta", 0, 2, timing=TimingOrigin.ALIGNED, words=(timed, unknown)), references=(hint,))
+
+    def rebind(originals, update):
+        try:
+            return _speaker_units(originals, update)
+        except (AttributeError, IndexError, TypeError, ValueError) as error:
+            pytest.fail(f"Qualified speaker evidence could not be retained independently: {error}")
+
+    mapped = rebind((first, second), aligned)
+    assert mapped is not None and len(mapped) == 2
+    moved, retained = mapped
+    assert moved.id != first.id and moved.speaker == "first" and moved.words == (timed,)
+    assert (moved.start, moved.end) == (0, .5) and moved.references == (authority, hint)
+    assert retained is second
+    assert rebind((replace(first, text="Omega"), second), aligned) is None
+    joined = replace(aligned, words=(TranscriptWord("AlphaBeta", 0, .5, TimingOrigin.ALIGNED),))
+    assert rebind((first, second), joined) is None
+
+    plan, _ = fixture()
+    first = text("Opening alpha beta gamma", 0, 2)
+    second = text("alpha beta gamma ending", 2, 4)
+    variants = (
+        (first, "bounded-local-alignment", "ending"),
+        (replace(first, timing_origin=TimingOrigin.ENGINE), "missing-incomplete-or-timed-output", second.text),
+        (replace(first, words=(TranscriptWord("Opening", 0, .5, TimingOrigin.ENGINE),)),
+         "missing-incomplete-or-timed-output", second.text),
+    )
+    for left, reason, right in variants:
+        rows, units, result = _owned_text((left, second),
+            {str(left.id): {"window": "c0"}, str(second.id): {"window": "c1"}}, plan, ("c0", "c1"), "en")
+        assert [row.text for row in rows] == [left.text, right]
+        assert {str(row.id) for row in rows} == set(units)
+        assert result["boundaries"][0]["reason"] == reason
+
+
+def test_repetition_detects_only_complete_phrases_within_configured_width():
+    from ai_transcribe.project import _loop
+
+    options = ReviewPolicy(repetition_max_words=1, repetition_min_repeats=2)
+    assert _loop(["alpha", "alpha"], options)
+    assert _loop(["alpha", "alpha", "different"], options)
+    assert _loop(["different", "alpha", "alpha"], options)
+    assert not _loop(["alpha"], options)
+    assert not _loop(["alpha", "beta", "alpha", "beta"], options)
+    assert _loop(["alpha", "beta", "alpha", "beta"], replace(options, repetition_max_words=2))
