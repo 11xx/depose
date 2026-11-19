@@ -341,22 +341,6 @@ def test_cpu_resource_failure_requests_system_memory_recovery(context, tmp_path)
     assert problem.recovery[0].arguments["requested_compute_type"] == "int8"
 
 
-def test_native_load_error_takes_precedence_over_generic_terminal_message(context, tmp_path):
-    request, policy, store = context
-    install_assets(policy, tmp_path, profile="cuda")
-    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda"})
-    raw_worker = load_failure_worker("CUDA failed with error out of memory")
-    def worker(request_path, output_path, **options):
-        code = raw_worker(request_path, output_path, **options)
-        rows = [json.loads(line) for line in read_bytes(output_path).splitlines()]
-        rows[-1]["error"] = {"message":"Model load failed"}
-        output_path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
-        return code
-    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker)
-    assert result.problems[0].code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
-    assert result.problems[0].message == "CUDA failed with error out of memory"
-
-
 @pytest.mark.parametrize("failure", ["before", "after-member", "diagnostic"])
 def test_compression_failure_keeps_valid_job_successful(context, monkeypatch, caplog, failure):
     from ai_transcribe import _archive as archive

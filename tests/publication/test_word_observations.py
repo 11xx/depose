@@ -77,17 +77,6 @@ def test_faster_whisper_rows_carry_engine_probability(context, tmp_path):
     assert verify_bundle(directory) == ()
 
 
-@pytest.mark.parametrize("mode,result_kind", [("require", "partial"), ("optional", "nonempty")])
-def test_degraded_timing_yields_no_word_observations(context, mode, result_kind):
-    # Rejects confidence taken from words whose timing was refused for a substituted supplier.
-    directory, result, _ = scribe_job(context, "elevenlabs/scribe-v2", mode, provider="Another provider")
-    header, utterances, sidecar, layer = bound(directory)
-    assert utterances and sidecar is None and "word_observations" not in header["options"]
-    assert all(not u["words"] for u in utterances)
-    assert layer["state"] == "unavailable" and layer["reason"] == "native-word-timing-unavailable"
-    assert result.status.result_kind.value == result_kind and verify_bundle(directory) == ()
-
-
 def test_converters_are_unchanged(context, tmp_path):
     # Rejects a converter that renders, reorders or versions output differently because confidence is bound.
     directory, _, _ = scribe_job(context, "elevenlabs/scribe-v2")

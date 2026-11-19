@@ -66,18 +66,6 @@ def test_native_word_timing_selects_qualified_mai_without_alignment(context):
     assert json.loads(calls[0].body)['timestamp_granularities'] == ['segment', 'word']
 
 
-def test_empty_primary_with_nonempty_extra_is_a_nonempty_job_without_fallback(context, tmp_path):
-    from ai_transcribe.domain import ResultKind
-    request, policy, store = context
-    install_assets(policy, tmp_path, profile="cpu")
-    result = provide(request.with_values({"routing.also": ("openai:gpt-transcribe",)}), store=store, policy=policy,
-        runner=FakeTools(duration=1), worker=lambda *args, **kwargs: fake_worker(*args, text=None, **kwargs),
-        http_transport=lambda payload: HTTPResponse(200, b'{"text":"Extra reading"}'))
-    assert result.status.result_kind is ResultKind.NONEMPTY
-    assert not result.data["fallbacks"]
-    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
-
-
 def test_chunk_request_defers_word_timing_without_loading_aligner(context, tmp_path, monkeypatch):
     from support.cohere_route import install, engine_worker
     request, policy, store = context

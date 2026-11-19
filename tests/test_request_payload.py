@@ -49,6 +49,15 @@ def test_recipe_validation_checks_skeleton_and_wire_length():
         validate(saved)
 
 
+@pytest.mark.parametrize(("length", "serial"), [(26, None), (27, 7)])
+def test_recipe_only_retains_serial_for_a_complete_ogg_header(length, serial):
+    audio = b"OggS\0" + bytes(9) + (7).to_bytes(4, "little") + bytes(length - 18)
+    body = json_bytes({"input_audio": {"data": base64.b64encode(audio).decode(), "format": "ogg"}})
+    saved = recipe(body, "application/json", plan=plan_path(), chunk_id="chunk-1")
+    assert saved["regeneration"].get("ogg_serial") == serial
+    assert assemble(saved, audio) == body
+
+
 def test_literal_historical_request_reconstruction_is_byte_preserving(tmp_path):
     with writer(tmp_path / "bundle") as output:
         ref = output.add_bytes(b'{"input_audio":{"data":"AA=="}}', extension="bin", role="http-request-body")

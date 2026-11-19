@@ -93,12 +93,16 @@ def test_historical_bundle_verifies_identity_and_member_binding(audio, tmp_path,
     assert verify_bundle(writer.directory)
 
 
-def test_generic_segmentation_bundle_options_do_not_claim_phonotope_identity(audio):
+@pytest.mark.parametrize("options", [
+    {"bundle": {"opaque": "example"}},
+    {"schema": "phonotope-regions/1"},
+], ids=["generic-bundle", "detector-map-without-native-bundle"])
+def test_segmentation_without_native_binding_verifies(audio, options):
     from ai_transcribe.segment import FixedSegmenter, segment_audio
     from support.regions import MapSegmenter
 
     reference, writer = audio
-    source = replace(FixedSegmenter().segment(reference), options={"bundle": {"opaque": "example"}})
+    source = replace(FixedSegmenter().segment(reference), options=options)
     segment_audio(reference, writer, segmenter=MapSegmenter(source))
     writer.finish()
     assert verify_bundle(writer.directory) == ()

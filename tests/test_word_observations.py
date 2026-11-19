@@ -60,3 +60,14 @@ def test_binding_refuses_tampering(context, change, rebound, reason):
         inventory(directory, projection_path, b"\n".join([json.dumps(header).encode(), *lines[1:]]) + b"\n")
     problems = [p for p in verify_bundle(directory) if p.field.endswith("header.word_observations")]
     assert problems and reason in problems[0].message
+
+
+@pytest.mark.parametrize("mode,result_kind", [("require", "partial"), ("optional", "nonempty")])
+def test_degraded_timing_yields_no_word_observations(context, mode, result_kind):
+    # Rejects confidence taken from words whose timing was refused for a substituted supplier.
+    directory, result, _ = scribe_job(context, "elevenlabs/scribe-v2", mode, provider="Another provider")
+    header, utterances, sidecar, layer = bound(directory)
+    assert utterances and sidecar is None and "word_observations" not in header["options"]
+    assert all(not u["words"] for u in utterances)
+    assert layer["state"] == "unavailable" and layer["reason"] == "native-word-timing-unavailable"
+    assert result.status.result_kind.value == result_kind and verify_bundle(directory) == ()

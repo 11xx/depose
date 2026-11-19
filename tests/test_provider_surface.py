@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Lock
 import pytest
+from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.evidence import read_bytes
 from ai_transcribe.domain import ErrorCode, EvidenceManifest, Processing
 from ai_transcribe.evidence import verify_bundle
@@ -17,6 +18,10 @@ from support.provider_surface import summary, fake_worker
 from support import catalog as synthetic
 from ai_transcribe.domain import ProviderFailure
 from ai_transcribe.local.runtime import install_runtime
+from ai_transcribe.local import admission
+from support.gpu_admission import measured
+from support.provider_list import fake_installer
+from support.provider_surface import records
 from support.provider_surface import load_failure_worker
 
 
@@ -32,6 +37,15 @@ def test_nonempty_bundle_refuses_before_acquisition_or_cloud(context):
     result = provide(request, store=store, policy=policy, runner=forbidden, http_transport=forbidden)
     assert result.problems[0].code is ErrorCode.PUBLICATION_CONFLICT
     assert list(directory.iterdir()) == [directory / "crash-remnant.bin"]
+
+
+def test_provide_uses_explicit_bundle_path_over_the_request_default(context, tmp_path):
+    request, _, store = context
+    destination = tmp_path / "caller-bundle"
+    submitted = provide(request, wait=False, bundle_dir=destination, store=store)
+    status = job_status(submitted.job_id, store=store)
+    assert status.status.processing is Processing.NOT_RUN
+    assert status.data["bundle_dir"] == str(destination)
 
 
 def test_submit_replay_and_run_are_durable_and_body_free(context, tmp_path):
@@ -295,3 +309,62 @@ def test_resource_recoveries_are_executable_new_submissions(context, tmp_path, t
     assert calls[0]["compute_type"] == ("int8_float16" if target == "cuda" else "int8")
     assert calls[0]["model_digest"] == model["manifest_digest"]
     assert verify_bundle(Path(changed["output.bundle_dir"])) == ()
+
+
+def test_native_load_error_takes_precedence_over_generic_terminal_message(context, tmp_path):
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cuda")
+    request = request.with_values({"routing.model": "faster-whisper:large-v3", "routing.profile": "cuda"})
+    raw_worker = load_failure_worker("CUDA failed with error out of memory")
+    def worker(request_path, output_path, **options):
+        code = raw_worker(request_path, output_path, **options)
+        rows = [json.loads(line) for line in read_bytes(output_path).splitlines()]
+        rows[-1]["error"] = {"message":"Model load failed"}
+        output_path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
+        return code
+    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=60), worker=worker)
+    assert result.problems[0].code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE
+    assert result.problems[0].message == "CUDA failed with error out of memory"
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_gpu_refusal_never_starts_worker_or_silently_switches_cpu(context, tmp_path, monkeypatch, fallback):
+    request, policy, store = context
+    install_assets(policy, tmp_path)
+    install_runtime("cpu", paths=policy.paths, installer=fake_installer)
+    monkeypatch.setattr(admission, "measure_gpu", lambda: measured(2700))
+    clouds = []
+    def transport(payload):
+        clouds.append(payload)
+        return HTTPResponse(200, b'{"text":"Example", "usage":{"cost":0.001}}')
+    result = provide(request.with_values({"routing.fallback": fallback}), store=store, policy=policy, runner=FakeTools(duration=60),
+                     worker=lambda *a, **k: pytest.fail("worker started despite admission refusal"), http_transport=transport)
+    assert bool(clouds) == fallback
+    assert result.status.processing is (Processing.SUCCEEDED if fallback else Processing.UNAVAILABLE)
+    evidence = next(r for r in records(Path(request["output.bundle_dir"])) if r.kind == "inference" and r.data["route_kind"] == "local")
+    assert evidence.data["gpu_admission"]["status"] == "refused"
+    assert evidence.data["gpu_admission"]["required_mb"] == 4712
+    assert evidence.data["gpu_admission"]["free_mb"] == 2700
+    assert evidence.options["requested_device"] == "cuda"
+    if fallback:
+        assert result.data["fallbacks"][-1]["reason"]["code"] == "local-resources-unavailable"
+    else:
+        problem = next(p for p in result.problems if p.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE)
+        changes = [r.arguments.get("request_changes", {}) for r in problem.recovery]
+        assert any(c.get("routing.compute_type") == "int8_float16" for c in changes)
+        assert any(c.get("routing.profile") == "cpu" for c in changes)
+        assert any(c.get("routing.prefer") == "cloud" for c in changes)
+        assert any(c.get("routing.fallback") is True for c in changes)
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()
+
+
+def test_empty_primary_with_nonempty_extra_is_a_nonempty_job_without_fallback(context, tmp_path):
+    from ai_transcribe.domain import ResultKind
+    request, policy, store = context
+    install_assets(policy, tmp_path, profile="cpu")
+    result = provide(request.with_values({"routing.also": ("openai:gpt-transcribe",)}), store=store, policy=policy,
+        runner=FakeTools(duration=1), worker=lambda *args, **kwargs: fake_worker(*args, text=None, **kwargs),
+        http_transport=lambda payload: HTTPResponse(200, b'{"text":"Extra reading"}'))
+    assert result.status.result_kind is ResultKind.NONEMPTY
+    assert not result.data["fallbacks"]
+    assert verify_bundle(Path(request["output.bundle_dir"])) == ()

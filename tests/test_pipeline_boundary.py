@@ -1,22 +1,26 @@
 """Witness engine stages and dispatch ordering with only a recording sink."""
 
+import json
+from contextlib import contextmanager, suppress
+from types import SimpleNamespace
+
 import pytest
 
 from ai_transcribe.acquire import acquire_local_stage
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import (
-    Artifact, EngineLimits, ErrorCode, IdKind, OpaqueId, Problem, Processing,
-    Producer, ProviderFailure, Reference, Sha256,
+    Artifact, CostEstimate, EngineLimits, ErrorCode, IdKind, OpaqueId, Problem, Processing,
+    Producer, ProviderFailure, Reference, ResultKind, Sha256, json_bytes,
 )
 from ai_transcribe.engines import quiet
 from ai_transcribe.local.assets import LocalPaths
 from ai_transcribe.pipeline.effects import Bytes, File, Finish, Integrity, Projection, Record, SavedFile
 from ai_transcribe.pipeline.runner import Runner
 from ai_transcribe.prepare import prepare_audio_stage
-from ai_transcribe.provider import ProviderPolicy
-from ai_transcribe.segment import bound_plan_stage, plan_chunks_stage, segment_audio_stage
+from ai_transcribe.provider import ProviderPolicy, RouteObservation
+from ai_transcribe.segment import FixedSegmenter, bound_plan_stage, plan_chunks_stage, segment_audio_stage
 from ai_transcribe.setups import resolve
-from ai_transcribe.surface import _pipeline
+from ai_transcribe.surface import _infer_stage, _pipeline
 from support.cloud import TransportTools
 
 
@@ -56,8 +60,6 @@ class RecordingSink:
         pytest.fail(f"Unexpected checkpoint {effect!r}")
 
     def dispatch(self, effect, execute):
-        from types import SimpleNamespace
-
         self.events.append("admit")
         attempt = SimpleNamespace(id=OpaqueId.mint(IdKind.ATTEMPT), state=SimpleNamespace(value="terminal"),
                                   request_sha256=Sha256.of(b"synthetic request"), grant=None)
@@ -137,3 +139,80 @@ def test_production_pipeline_routes_values_and_admits_only_after_request_publica
         summary = next(r for r in execution.observations.records.values() if r.kind == "transcription-summary")
         assert summary.data["inference"]["language"] == "en"
         assert summary.data["acquisition"]["media"]["sha256"] == str(Sha256.of(source.read_bytes()))
+
+
+@pytest.mark.parametrize(("terminal", "error", "window_count", "completed", "expected"), [
+    ("partial", "generation-truncated", 3, 1, Processing.SUCCEEDED),
+    ("partial", "language-unsupported", 3, 1, Processing.SUCCEEDED),
+    ("partial", "generation-truncated", 2, 1, Processing.FAILED),
+    ("partial", "generation-truncated", 3, 0, Processing.FAILED),
+    ("partial", "worker-failure", 3, 1, Processing.FAILED),
+    ("interrupted", None, 1, 0, Processing.CANCELLED),
+], ids=["truncated", "unsupported", "missing-window", "none-complete", "terminal-error", "interrupted"])
+def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
+        media, monkeypatch, terminal, error, window_count, completed, expected):
+    source, work = media
+    request = resolve(call={"source.location": str(source), "regions.mode": "off"})
+    policy = ProviderPolicy(request)
+    execution = Runner(RecordingSink([]))
+    digest = str(Sha256.of(b"model"))
+    route = RouteObservation("local:cpu", "local", "faster-whisper", "example", "cpu",
+                             digest, None, None, None, "native", "native", None,
+                             "unqualified", {}, CostEstimate(0, 0, 0, None), ())
+    acquisition = {"source": "synthetic registration"}
+    assets = SimpleNamespace(model={"manifest": {}, "acquisition": acquisition},
+                             runtime={"record": {"identity_digest": digest}})
+    monkeypatch.setattr("ai_transcribe.surface.preflight", lambda *args, **kwargs: assets)
+    windows = {"chunk-1": {"language": "pt"}}
+    progress = []
+
+    @contextmanager
+    def follow(path, observe):
+        yield
+        rows = [{"record": "chunk-start", "chunk": {"id": "unplanned"}},
+                *map(json.loads, path.read_bytes().splitlines())]
+        for row in rows:
+            before = len(progress)
+            with suppress(Exception):
+                observe(row)
+            planned_start = row["record"] == "chunk-start" and row["chunk"]["id"] != "unplanned"
+            assert len(progress) == before + planned_start
+
+    def worker(request_path, output_path, **options):
+        document = json.loads(request_path.read_bytes())
+        assert document["window_languages"] == windows
+        assert document["mode"] == "identify-language"
+        assert options["compute_type"] == "float32"
+        options["log_path"].write_text("synthetic worker diagnostic")
+        rows = []
+        for index, chunk in enumerate(document["chunks"][:window_count]):
+            rows.append({"record": "chunk-start", "chunk": {"id": chunk["id"]}})
+            status = "complete" if index < completed else "partial"
+            rows.append({"record": "chunk-end", "chunk": {"id": chunk["id"]},
+                         "status": status, "error": {"code": "generation-truncated"}})
+        rows.append({"record": "terminal", "stage": "infer", "status": terminal, "error": {"code": error}})
+        output_path.write_bytes(b"".join(json_bytes({"schema": "ai-transcribe-worker-output/1", **row}) for row in rows))
+        return 3
+
+    monkeypatch.setattr("ai_transcribe.surface.launch_worker", worker)
+    monkeypatch.setattr("ai_transcribe.local.launch.following", follow)
+    tools = TransportTools(duration=6)
+    acquired = execution.run(acquire_local_stage(source, retain_source=False, runner=tools))
+    with execution.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as prepared:
+        segmentation = execution.run(segment_audio_stage(prepared, segmenter=FixedSegmenter(2)))
+        planned = execution.run(plan_chunks_stage(prepared, segmentation, limits=EngineLimits(Producer("test", "1"))))
+        assert len(planned.plan.chunks) == 3
+        failure, ref, rows, status = execution.run(_infer_stage(
+            route, policy, worker, work, planned, prepared, planned.record, planned.record,
+            None, compute_type="float32", window_languages=windows, mode="identify-language",
+            progress=lambda phase, **details: progress.append((phase, details))))
+    assert failure is None
+    assert status is expected
+    assert progress == [("chunk", {"route": route.id, "chunk": index, "chunks": 3})
+                        for index in range(1, window_count + 1)]
+    assert rows[-1]["status"] == terminal
+    evidence = execution.observations.records[ref.path]
+    assert evidence.status.processing is expected and evidence.status.result_kind is ResultKind.PARTIAL
+    assert evidence.data["model_acquisition"] == acquisition
+    retained = {execution.observations.artifacts[ref.path].role for ref in evidence.references}
+    assert {"worker-request", "worker-output", "worker-log", "model-acquisition"} <= retained
