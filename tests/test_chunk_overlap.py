@@ -63,6 +63,28 @@ def test_normalized_token_spans_retain_unicode_source_offsets():
     assert [text[start:end] for _, start, end in result] == ["Ｅxample", "中", "文", "cafe\u0301"]
 
 
+def test_tokenization_keeps_cjk_boundary_scalars_as_individual_source_spans():
+    from unicodedata import category, normalize
+
+    for first, last in (
+        (0x3400, 0x9FFF), (0x20000, 0x323AF), (0xF900, 0xFAFF),
+        (0x3040, 0x30FF), (0xFF66, 0xFF9D), (0xAC00, 0xD7AF),
+    ):
+        for scalar in (first, last):
+            char = chr(scalar)
+            assert tokens(f"a{char}z") == [
+                ("a", 0, 1), (normalize("NFKC", char).casefold(), 1, 2), ("z", 2, 3),
+            ], f"U+{scalar:04X}"
+        for scalar in (first - 1, last + 1):
+            char = chr(scalar)
+            source = f"a{char}z"
+            expected = (
+                [(normalize("NFKC", source).casefold(), 0, 3)]
+                if category(char)[0] in "LNM" else [("a", 0, 1), ("z", 2, 3)]
+            )
+            assert tokens(source) == expected, f"U+{scalar:04X}"
+
+
 @pytest.mark.parametrize("language,left,right,expected", [
     ("en", "An example produces a single number between zero and ten, telling you what it thinks",
      "0 and 10, telling you what it thinks the digit is?", "the digit is?"),
