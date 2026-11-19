@@ -92,6 +92,10 @@ class Result(Wire):
     layer_observations: dict[str, Any] | None = absent_when_none()
     dictionary_correction: dict[str, Any] | None = absent_when_none()
 
+    export_path: str | None = absent_when_none()
+    execution: dict[str, Any] | None = absent_when_none()
+    diagnostics: tuple[str, ...] | None = absent_when_none()
+
     @property
     def exit_code(self) -> int:
         return EXIT_CODES[self.status]
@@ -180,8 +184,15 @@ def refused(operation: str, *problems: Problem) -> Result:
 def render(result: Result) -> tuple[str, str]:
     """What a person is shown of a result: the text for standard output, and the account for standard error."""
     lines = [f"ai-transcribe: {problem.code.value}: {problem.message}" for problem in result.problems]
-    lines.append(f"Status: {result.status}")
+    lines.extend(result.diagnostics or ())
+    lines.append(f"Status: {result.status}" + (" (reused job)" if result.reused else ""))
+    if result.requested_route:
+        lines.append(f"Requested route: {result.requested_route}")
     if result.plan:
+        if "fallback" in result.plan:
+            lines.append("Cross-kind fallback: " + ("allowed" if result.plan["fallback"] else "disabled"))
+        if (ceiling := result.plan.get("max_cost_usd")) is not None:
+            lines.append(f"Cost ceiling: ${ceiling:g}")
         for number, planned in enumerate(result.plan["passes"], 1):
             routes = " -> ".join(f"{entry['route']} (${entry['estimated_usd']:.6f})" if entry["estimated_usd"] is not None
                                  else entry["route"] for entry in planned["routes"])
@@ -193,13 +204,22 @@ def render(result: Result) -> tuple[str, str]:
             detail = (f"{layer['supplier']} ({layer['binding']})" if layer["supplier"] else layer["reason"])
             lines.append(f"  {name} ({layer['mode']}): {detail}")
     if result.route:
-        lines.append(f"Route: {result.route}" + (f" (reported model {result.reported_model})" if result.reported_model else ""))
+        lines.append(f"{'Planned route' if result.operation == 'plan' else 'Route'}: {result.route}" + (f" (reported model {result.reported_model})" if result.reported_model else ""))
     if result.layers:
         lines.append("Layers: " + ", ".join(result.layers))
     estimated, reported = result.cost.estimated_usd, result.cost.reported_usd
     if estimated is not None or reported is not None:
         lines.append("Cost: " + "; ".join(f"{name} ${amount:.6f}" for name, amount in (("estimated", estimated), ("reported", reported))
                                          if amount is not None))
+    if result.execution:
+        from .everyday import cost_lines
+
+        for fallback in result.execution["fallbacks"]:
+            label = "Recorded fallback" if result.reused else "Fallback decision"
+            lines.append(f"{label}: {fallback['from']} -> {fallback['to']} ({fallback['reason']})")
+        lines.extend(cost_lines(result.execution, reused=result.reused, bundle=result.bundle.path))
+    elif result.operation == "run" and not result.route and estimated == reported == 0:
+        lines.append("Task cost: $0 (no inference ran)")
     if result.timings:
         stages = sorted(result.timings, key=lambda stage: STAGES.index(stage) if stage in STAGES else len(STAGES) - 1)
         lines.append("Timings: " + ", ".join(f"{stage} {result.timings[stage]:.2f}s" for stage in stages))
@@ -209,4 +229,5 @@ def render(result: Result) -> tuple[str, str]:
         correction = result.dictionary_correction
         lines.append(f"Dictionary correction: {correction['bundle']['path']}" if "bundle" in correction
                      else f"Dictionary correction: {correction['state']}")
-    return (result.text + "\n" if result.text else ""), "\n".join(lines) + "\n"
+    output = result.export_path or result.text
+    return (output + "\n" if output else ""), "\n".join(lines) + "\n"

@@ -21,7 +21,7 @@ from .stage_tools import invalid
 CALL_OPTIONS = ("--setup", "--request", "--set", "--json")
 SETUP_VERBS = (
     ("list [--json]", "Name every setup a call can use: the built-in ones, then the settings file's own."),
-    ("show NAME [--json]", "Print the whole request the setup resolves to."),
+    ("show [NAME] [--json]", "Print a setup, or the effective settings when NAME is omitted."),
 )
 
 
@@ -133,14 +133,47 @@ def emit(result: Result, as_json: bool) -> int:
     return result.exit_code
 
 
-def run_command(argv, *, stdin=None, audio=None, surface="run", **seams) -> int:
-    """`ai-transcribe run [SOURCE|-]`: run the request and return the result document."""
+def emit_envelope(result: ProviderEnvelope, as_json: bool) -> int:
+    from .result import envelope_exit_code, status_word
+
+    if as_json:
+        print(result.to_bytes().decode(), end="")
+    else:
+        for problem in result.problems:
+            print(f"ai-transcribe: {problem.code.value}: {problem.message}", file=sys.stderr)
+        if path := (result.data or {}).get("bundle_dir"):
+            print(path)
+        print(f"{result.operation}: {status_word(result.status, result.problems)}", file=sys.stderr)
+    return envelope_exit_code(result)
+
+
+def run_command(argv, *, stdin=None, audio=None, prog="ai-transcribe run", **seams) -> int:
+    """Read a request, execute it, and render its result."""
+    from .progress import Progress
+
+    as_json = "--json" in argv
+    progress = None if as_json else Progress(sys.stderr)
+
     def action():
-        arguments = parse(request_parser("ai-transcribe run", "Transcribe a source as the request says."), argv)
+        parser = request_parser(prog, "Transcribe a source as the request says.")
+        if prog == "ai-transcribe":
+            from .cli import COMMANDS
+            parser.epilog = "Commands: " + ", ".join(COMMANDS) + ". Use COMMAND --help for details."
+        arguments = parse(parser, argv)
         from . import engine
         request = call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
-        return engine.result("run", engine.execute(request, audio=audio, surface=surface, **seams))
-    return emit(respond("run", action), "--json" in argv)
+        if prog == "ai-transcribe":
+            source = flag_values(arguments).get("source.location")
+            if source and source != "-" and not any(mark in source for mark in ("/", ".")) and not Path(source).exists():
+                raise invalid("arguments", "Unknown command or source; use --help or qualify a local path with ./")
+        return engine.result("run", engine.execute(request, audio=audio, progress=progress, **seams))
+
+    try:
+        result = respond("run", action)
+    finally:
+        if progress is not None:
+            progress.finish()
+    return emit(result, as_json)
 
 
 def plan_command(argv, *, stdin=None, audio=None, **seams) -> int:
@@ -171,35 +204,41 @@ def setup_command(argv) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(setup_help())
         return 0
-    verb, words = argv[0], [word for word in argv[1:] if word != "--json"]
     as_json = "--json" in argv
+    verb = argv[0]
     operation = f"setup {verb}" if verb in ("list", "show") else "setup"
-    printed = []
 
     def action():
-        if verb == "list" and not words:
+        parser = Parser(prog="ai-transcribe setup")
+        subcommands = parser.add_subparsers(dest="verb", required=True)
+        listing = subcommands.add_parser("list")
+        listing.add_argument("--json", action="store_true")
+        show = subcommands.add_parser("show")
+        show.add_argument("name", nargs="?")
+        show.add_argument("--json", action="store_true")
+        show.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+        add_flags(show, only={key for key in TABLE if key == "output.retention"
+                             or key.startswith(("routing.", "cloud.", "local.", "regions."))})
+        args = parser.parse_args(argv)
+        if args.verb == "list":
             names = setups.names()
-            printed.append(json.dumps({"setups": [{"name": name, "built_in": name in setups.BUILT_IN} for name in names]},
-                                      sort_keys=True) if as_json else "\n".join(names))
-        elif verb == "show" and len(words) == 1 and not words[0].startswith("-"):
-            request = setups.resolve(setup=words[0])
-            printed.append(json.dumps({"schema": SCHEMA, "request": request.document()}, sort_keys=True, ensure_ascii=False) if as_json
-                           else request_text(request))
-        elif verb in ("list", "show"):
-            raise invalid("arguments", f"usage: ai-transcribe setup {dict(SETUP_VERBS_BY_NAME)[verb]}")
+            print(json.dumps({"setups": [{"name": name, "built_in": name in setups.BUILT_IN} for name in names]},
+                             sort_keys=True) if args.json else "\n".join(names))
+            return 0
+        request = setups.resolve(setup=args.name, call={**flag_values(args), **assignments(args.set)})
+        if args.json:
+            document = {"schema": SCHEMA, "request": request.document()}
+            if args.name is None:
+                document["file"] = str(settings_path())
+            print(json.dumps(document, sort_keys=True, ensure_ascii=False))
         else:
-            # The word is not repeated: it is whatever was typed in a verb's place.
-            raise invalid("arguments", "unknown setup verb; `ai-transcribe setup` lists the verbs")
-        return Result(operation, "succeeded")
+            if args.name is None:
+                print(f"# Settings file: {settings_path()}")
+            print(request_text(request))
+        return 0
 
     result = respond(operation, action)
-    if printed:
-        print(printed[0])
-        return 0
-    return emit(result, as_json)
-
-
-SETUP_VERBS_BY_NAME = tuple((verb.split()[0], verb) for verb, _ in SETUP_VERBS)
+    return result if isinstance(result, int) else emit(result, as_json)
 
 
 def settings_command(argv) -> int:

@@ -1,39 +1,49 @@
 """Command shell for deterministic transcript conversions."""
 from __future__ import annotations
 
-import argparse
 import sys
 from pathlib import Path
 
+from .commands import Parser
+from .request import add_flags, flag_values
+from .stage_tools import invalid
+
 from .convert import FORMATS, convert, descriptor_path
 from .domain import ErrorCode, Processing, ProviderEnvelope, ProviderFailure, Status
-
-
-class Parser(argparse.ArgumentParser):
-    def error(self, message):
-        from .convert import _request_error
-        raise _request_error("arguments", message)
 
 
 def main(argv, *, prog="ai-transcribe convert"):
     from . import keys
     keys.adopt_environment()
     parser = Parser(prog=prog)
-    parser.add_argument("bundle", type=Path)
+    parser.description = "Convert a retained projection or regenerate the transcript directory's exports."
+    add_flags(parser, only={"source.location", "source.info_json", "output.dir", "output.primary"})
     parser.add_argument("--projection", help="Projection ID; defaults to the primary or latest contribution")
-    parser.add_argument("--format", choices=FORMATS, required=True)
+    parser.add_argument("--format", choices=FORMATS)
     parser.add_argument("--compare", action="append", default=[], help="Additional projection ID for diff-md")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--json", action="store_true")
     try:
         args = parser.parse_args(argv)
-        result = convert(args.bundle, projection=args.projection, format=args.format, output=args.output, comparisons=tuple(args.compare))
+        flags = flag_values(args)
+        source = flags.get("source.location")
+        if args.format is None:
+            if args.output or args.compare or args.projection or args.json or prog == "ai-transcribe convert":
+                raise invalid("arguments", "Conversion needs --format and --output")
+            from .everyday import render_only, transcripts_directory
+
+            return render_only(source, output_dir=flags.get("output.dir") or transcripts_directory(),
+                               info_json=flags.get("source.info_json"), promote=flags.get("output.primary", False))
+        if args.output is None or not source or set(flags) != {"source.location"}:
+            raise invalid("arguments", "Conversion needs a bundle and --output")
+        result = convert(Path(source), projection=args.projection, format=args.format, output=args.output,
+                         comparisons=tuple(args.compare))
     except ProviderFailure as exc:
         if "--json" in argv:
             envelope = ProviderEnvelope("convert", status=Status(Processing.FAILED), problems=(exc.problem,))
             print(envelope.to_bytes().decode("utf-8"), end="")
         else:
-            print(f"ai-transcribe convert: {exc.problem.code.value}: {exc}", file=sys.stderr)
+            print(f"{prog}: {exc.problem.code.value}: {exc}", file=sys.stderr)
         return 2 if exc.problem.code is ErrorCode.INVALID_REQUEST else 1
     if result.converter.options.get("chunk_only") and not args.json:
         print("Timing: chunk-only inference-window intervals are present", file=sys.stderr)

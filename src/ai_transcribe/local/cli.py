@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 from pathlib import Path
 
+from ..commands import Parser, emit, respond
 from .assets import LocalError, LocalPaths
 from .models import fetch_model, import_model, model_status, verify_model
 from .runtime import install_runtime, prune_runtimes, runtime_status
@@ -16,10 +16,10 @@ from .executable import executable_status, register_executable
 def main(argv: list[str]) -> int:
     from .. import keys
     keys.adopt_environment()
-    parser = argparse.ArgumentParser(prog="ai-transcribe")
-    groups = parser.add_subparsers(dest="group", required=True)
-    local = groups.add_parser("local", help="Manage owned engine runtimes")
-    commands = local.add_subparsers(dest="command", required=True)
+    parser = Parser(prog="ai-transcribe local", description="Manage local runtimes and pinned model manifests.")
+    groups = parser.add_subparsers(dest="group")
+    runtimes = groups.add_parser("runtime", help="Manage engine runtimes")
+    commands = runtimes.add_subparsers(dest="command")
     register = commands.add_parser("register", help="Pin an external executable and its reported version")
     register.add_argument("provider")
     register.add_argument("executable", type=Path)
@@ -32,8 +32,8 @@ def main(argv: list[str]) -> int:
     prune = commands.add_parser("prune", help="Remove runtimes selected by no current lock")
     prune.add_argument("--yes", action="store_true", help="Remove candidates; otherwise only list them")
     prune.add_argument("--engine", choices=ENGINES, default="faster-whisper")
-    models = groups.add_parser("models", help="Manage pinned model manifests")
-    commands = models.add_subparsers(dest="command", required=True)
+    models = groups.add_parser("model", help="Manage pinned model manifests")
+    commands = models.add_subparsers(dest="command")
     fetch = commands.add_parser("fetch")
     fetch.add_argument("--engine", choices=ENGINES, required=True)
     fetch.add_argument("--repo", required=True)
@@ -49,10 +49,29 @@ def main(argv: list[str]) -> int:
     importing.add_argument("--name")
     verify = commands.add_parser("verify")
     verify.add_argument("model", nargs="?", help="Pinned manifest digest or friendly name; omitted verifies all")
-    args = parser.parse_args(argv)
+    legacy_runtime = ("register", "install", "status", "prune")
+    if argv[:1] == ["models"]:
+        argv = ["model", *argv[1:]]
+    elif argv[:1] == ["local"]:
+        argv = argv[1:]
+        if argv and argv[0] in legacy_runtime:
+            argv = ["runtime", *argv]
+
+    def parse_local():
+        return parser.parse_args(argv)
+
+    args = respond("local", parse_local)
+    if not hasattr(args, "group"):
+        return emit(args, "--json" in argv)
+    if args.group is None:
+        parser.print_help()
+        return 0
+    if args.command is None:
+        (runtimes if args.group == "runtime" else models).print_help()
+        return 0
     try:
         paths = LocalPaths()
-        if args.group == "local":
+        if args.group == "runtime":
             if args.command == "register":
                 result = register_executable(args.provider, args.executable, paths=paths).identity
             elif args.command == "install":

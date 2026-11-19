@@ -101,6 +101,16 @@ same route, including the primary, produces one reading for that route. Legacy
 feature fields still control transcriber requests. Vocabulary, prompt, text policy
 and seed are controls.
 
+## Command output
+
+Bare sources and `run` use the same request and result. Human stdout holds
+the transcript or, when one was exported, its path. A refusal has no
+transcript on stdout. Use `--json` for one result document, with the export
+path when available. Human stderr reports status, routing and costs. On a
+terminal, each route updates one chunk line in place. Redirected stderr
+prints fallback decisions and the final account without cursor controls.
+Retained evidence preserves the underlying observations in either mode.
+
 ## Setups
 
 {setups}

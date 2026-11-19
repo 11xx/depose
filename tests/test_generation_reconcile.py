@@ -232,15 +232,15 @@ def test_a_request_disables_only_in_job_lookups_and_the_hint_names_the_bundle(co
     assert lookup.data["state"] == "lookup-disabled" and lookup.options["job_seconds"] == 0
     _cost(records(source), reused=False, bundle=Path("/srv/media/Example bundle"))
     assert capsys.readouterr().err.splitlines()[-1] == (
-        "Unconfirmed cost remains; run: ai-transcribe reconcile '/srv/media/Example bundle'")
+        "Unconfirmed cost remains; run: ai-transcribe evidence reconcile '/srv/media/Example bundle'")
     assert cli.main([str(source), "--render-only", "--output-dir", str(tmp_path / "exports")]) == 0
-    assert capsys.readouterr().err.splitlines()[-1].endswith(f"ai-transcribe reconcile {source}")
+    assert capsys.readouterr().err.splitlines()[-1].endswith(f"ai-transcribe evidence reconcile {source}")
     later = Transport(lookup=lambda identifier: metadata(identifier, 0))
     reconciled = reconcile_bundle(source, bundle_dir=tmp_path / "later", transport=later)
     assert later.events == [("lookup", "gen-example")]
     assert reconciled.data["actual_cost_usd"] == 0
     _cost(records(tmp_path / "later"), reused=False)
-    assert "ai-transcribe reconcile" not in capsys.readouterr().err
+    assert "ai-transcribe evidence reconcile" not in capsys.readouterr().err
     # Only the latest bound receipt can turn the original reservation into confirmed spend.
     assert cli.main(["evidence", "view", str(source)]) == 0
     prior, = json.loads(capsys.readouterr().out)["readings"]
@@ -268,5 +268,5 @@ def test_reuse_names_latest_reconciliation_bundle(context, tmp_path, capsys):
     assert f"Latest reconciliation bundle: {first}" not in stderr
     assert "Recorded job cost: unavailable" in stderr
     assert "Confirmed cost subtotal: $0.003 (incomplete)" in stderr
-    assert "ai-transcribe reconcile" not in stderr
+    assert "ai-transcribe evidence reconcile" not in stderr
     assert verify_bundle(latest) == ()

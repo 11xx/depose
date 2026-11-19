@@ -766,6 +766,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                         break
                     fallback = Fallback(previous, route.id, failure, replace(route.cost, price_evidence=price_refs[route.id]))
                     fallbacks.append(fallback)
+                    progress("fallback", previous=previous, route=route.id, reason=failure.code.value)
                     yield Fallbacks(tuple(fallbacks))
                 region_policy = policy_values(selected.region_policy)
                 detected = None
@@ -853,6 +854,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                         def continued(previous_route, next_route, reason, price_ref):
                             fallbacks.append(Fallback(previous_route.id, next_route.id, reason,
                                 replace(next_route.cost, price_evidence=price_ref)))
+                            progress("fallback", previous=previous_route.id, route=next_route.id, reason=reason.code.value)
                             yield Fallbacks(tuple(fallbacks))
                         result = yield from continue_rate_limited(route, result, context, candidates, transport, continued)
                 failure, inference_ref, rows, worker_status = result.unavailable, result.evidence, result.rows, result.status

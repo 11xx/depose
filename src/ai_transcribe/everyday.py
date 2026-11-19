@@ -290,6 +290,7 @@ def _route_report(records):
     reconciled = {r.data.get("attempt_id"): r.data for r in records if r.kind == "cloud-generation-request"}
     requests = [export_request(reconciled.get(r.get("attempt_id"), r)) for r in requests]
     outcome = _cost_outcome(records)
+    attempted = tried.copy()
     for fallback in outcome.fallbacks if outcome else ():
         if fallback.from_route not in tried:
             position = tried.index(fallback.to_route) if fallback.to_route in tried else len(tried)
@@ -319,7 +320,7 @@ def _route_report(records):
         r.data.get("request", {}).get("query", {}).get("diarization") for r in records if r.kind == "route-plan")
     speaker_scope = "chunk-local" if (diarized and inferences or any(
         r.data.get("speaker_scope") == "chunk-local" for r in inferences)) else None
-    return {"routes_tried": tried, "final_routes": final, "chunk_routes": chunks, "route_suppliers": route_suppliers(requests, final), "cost_basis": cost_basis,
+    return {"routes_tried": tried, "attempted_routes": attempted, "final_routes": final, "chunk_routes": chunks, "route_suppliers": route_suppliers(requests, final), "cost_basis": cost_basis,
             "route_warnings": [{"route": p["id"], "warning": warning} for p in plans for warning in p.get("warnings", ())],
             "selection_constraints": {p["id"]: p["selection_constraints"] for p in plans if p.get("selection_constraints")},
             "speaker_scope": speaker_scope,
@@ -485,60 +486,79 @@ def _render(bundle, directory, manifest, records, *, promote):
     return directory / ("transcript.md" if owns_primary else f"transcript-{names[primary]}.md")
 
 
-def _cost(records, *, reused, bundle=None):
+def run_report(records):
     report = _route_report(records)
+    requests = report.pop("requests")
     outcome = _cost_outcome(records)
-    from .custody import report_custody
-    report_custody(records)
+    report["reconciled"] = bool(outcome and outcome.kind == "cloud-cost-reconciliation")
+    report["has_cloud_requests"] = any(row.get("attempt_id") and row.get("dispatched_at_utc") for row in requests)
+    report["needs_reconciliation"] = any(r.get("response_headers", {}).get("x-generation-id") and
+        (r.get("provider_reported_cost_usd") is None or
+         r.get("provider_reported_cost_usd") == 0 and r.get("cost_source") != "generation-total-cost") for r in requests)
+    report["fallbacks"] = [{"from": item.from_route, "to": item.to_route, "reason": item.reason.code.value}
+                           for item in outcome.fallbacks] if outcome else []
+    for key in ("routes_tried", "route_suppliers", "selection_constraints", "chunk_routes"):
+        report.pop(key)
+    from .custody import custody_lines
+    report["custody"] = custody_lines(records)
+    return report
+
+
+def _cost(records, *, reused, bundle=None):
+    for line in cost_lines(run_report(records), reused=reused, bundle=bundle):
+        print(line, file=sys.stderr)
+
+
+def cost_lines(report, *, reused, bundle=None):
+    lines = list(report["custody"])
     for warning in report["route_warnings"]:
-        print(f"{warning['route']}: {warning['warning']}", file=sys.stderr)
-    print("Routes tried: " + (" -> ".join(report["routes_tried"]) or "none"), file=sys.stderr)
-    print("Final routes: " + (", ".join(report["final_routes"]) or "none"), file=sys.stderr)
+        lines.append(f"{warning['route']}: {warning['warning']}")
+    lines.append(("Recorded routes tried: " if reused else "Routes tried: ") + (" -> ".join(report["attempted_routes"]) or "none"))
+    lines.append("Final routes: " + (", ".join(report["final_routes"]) or "none"))
     if report["speaker_scope"]:
-        print("Speaker labels: chunk-local", file=sys.stderr)
-    for chunk in report["chunk_routes"]:
-        print(f"  {chunk['chunk']}: {chunk['route']}", file=sys.stderr)
-    print(f"Cloud retries: {report['retry_count']}; recorded waits: {report['wait_seconds']:g}s", file=sys.stderr)
+        lines.append("Speaker labels: chunk-local")
+    lines.append(f"Cloud retries: {report['retry_count']}; recorded waits: {report['wait_seconds']:g}s")
     if report["cancelled"]:
-        print("Job cancelled", file=sys.stderr)
+        lines.append("Job cancelled")
     for wait in report["waits"]:
-        print(f"  {wait['route']} / {wait['chunk']} / attempt {wait['attempt']}: "
+        lines.append(f"  {wait['route']} / {wait['chunk']} / attempt {wait['attempt']}: "
               f"{wait['seconds']:g}s ({wait['reason']})"
-              + (f"; cancelled after {wait['elapsed_seconds']:g}s" if wait["state"] == "cancelled" else ""), file=sys.stderr)
-    print(f"Reserved but unconfirmed spend: ${report['reserved_unconfirmed_cost_usd']}", file=sys.stderr)
+              + (f"; cancelled after {wait['elapsed_seconds']:g}s" if wait["state"] == "cancelled" else ""))
+    lines.append(f"Reserved but unconfirmed spend: ${report['reserved_unconfirmed_cost_usd']}")
     if report["confirmed_cost_usd"] is not None:
         incomplete = " (incomplete)" if report["actual_cost_usd"] is None else ""
-        print(f"Confirmed cost subtotal: ${report['confirmed_cost_usd']}{incomplete}; "
-              f"conservative total: ${report['conservative_cost_usd']}", file=sys.stderr)
+        lines.append(f"Confirmed cost subtotal: ${report['confirmed_cost_usd']}{incomplete}; "
+              f"conservative total: ${report['conservative_cost_usd']}")
     if report["no_generation_created_unconfirmed_count"]:
-        print(f"No generation created (unconfirmed): {report['no_generation_created_unconfirmed_count']} requests; "
-              f"${report['no_generation_created_unconfirmed_cost_usd']} reserved", file=sys.stderr)
+        lines.append(f"No generation created (unconfirmed): {report['no_generation_created_unconfirmed_count']} requests; "
+              f"${report['no_generation_created_unconfirmed_cost_usd']} reserved")
     if report["actual_cost_usd"] is None and report["reported_cost_subtotal_usd"] is not None:
-        print(f"Reported cost subtotal: ${report['reported_cost_subtotal_usd']} (incomplete)", file=sys.stderr)
+        lines.append(f"Reported cost subtotal: ${report['reported_cost_subtotal_usd']} (incomplete)")
     if reused:
         amount, detail = "$0", "reused job"
-        if bundle is not None and outcome and outcome.kind == "cloud-cost-reconciliation":
-            print(f"Latest reconciliation bundle: {bundle}", file=sys.stderr)
+        if bundle is not None and report.get("reconciled"):
+            lines.append(f"Latest reconciliation bundle: {bundle}")
         actual = report["actual_cost_usd"]
-        print(f"Recorded job cost: ${actual}" if actual is not None else "Recorded job cost: unavailable", file=sys.stderr)
+        lines.append(f"Recorded job cost: ${actual}" if actual is not None else "Recorded job cost: unavailable")
     else:
         actual = report["actual_cost_usd"]
-        estimate = outcome.data.get("estimated_cost_usd") if outcome else None
-        if actual is not None:
+        estimate = report["estimated_cost_usd"]
+        if not report["attempted_routes"] and not report["has_cloud_requests"]:
+            amount, detail = "$0", "no inference ran"
+        elif actual is not None:
             rounded = f"{actual:.6f}"
             amount = "$" + (rounded if float(rounded) == actual else str(actual))
         else:
             amount = f"${estimate:.6f}" if estimate is not None else "unavailable"
-        detail = report["cost_basis"] if actual is not None else "estimated; reported cost unavailable"
+        if report["attempted_routes"] or report["has_cloud_requests"]:
+            detail = report["cost_basis"] if actual is not None else "estimated; reported cost unavailable"
         if report["unbilled_error_count"]:
             detail += f"; {report['unbilled_error_count']} failed requests assumed unbilled; reservations retained"
-    print(f"Task cost: {amount} ({detail})", file=sys.stderr)
-    if any(r.get("response_headers", {}).get("x-generation-id") and
-           (r.get("provider_reported_cost_usd") is None or
-            r.get("provider_reported_cost_usd") == 0 and r.get("cost_source") != "generation-total-cost")
-           for r in report["requests"]):
+    lines.append(f"Task cost: {amount} ({detail})")
+    if report["needs_reconciliation"]:
         target = shlex.quote(str(bundle)) if bundle is not None else "<bundle>"
-        print(f"Unconfirmed cost remains; run: ai-transcribe reconcile {target}", file=sys.stderr)
+        lines.append(f"Unconfirmed cost remains; run: ai-transcribe evidence reconcile {target}")
+    return lines
 
 
 def _progress(phase, **detail):
@@ -641,13 +661,13 @@ def _resolve_render_source(source, output_dir, info_json):
     if not candidates and available:
         detail += ". Available directories: " + "; ".join(available)
     raise ProviderFailure(Problem(ErrorCode.INVALID_REQUEST, f"{message}. Candidates: {detail}", "source",
-        (Recovery("render-only", {"output_dir": str(output_dir), "source_ids": sorted(identifiers),
+        (Recovery("evidence export", {"output_dir": str(output_dir), "source_ids": sorted(identifiers),
                                   "candidates": candidates, "available": available}),)))
 
 
 def render_only(source, *, output_dir, info_json=None, promote=False):
     if not source:
-        raise invalid("source", "--render-only requires a source, output directory or evidence bundle")
+        raise invalid("source", "evidence export needs a source, output directory or evidence bundle")
     is_url = urlparse(source).scheme in ("http", "https")
     target = Path(source).expanduser().absolute()
     if not is_url and target.name == "transcript.bundle.json":

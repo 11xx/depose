@@ -143,16 +143,11 @@ def _render_table(headers: list[str], rows: list[list[str]], indent: str = "  ")
     return out
 
 
-def format_presets() -> str:
+def comparison() -> dict:
     from . import use_case_routes
+    from .features import support_matrix
+
     candidates = _listed_candidates(public_prices=True)
-    lines = [f"STT preset snapshot: {PRESET_SNAPSHOT_DATE}", ""]
-
-    lines.append("PRESETS (each --preset picks the first reachable model in its list)")
-    for preset in PRESETS.values():
-        lines.append(f"  {preset.name:<9} {preset.summary}")
-    lines.append("")
-
     roles = _model_preset_roles()
     headers = ["MODEL", "BACKEND", "WER", "SPEED", "PRICE", "ZDR", "FEATURES", "SUITS", "PRESETS"]
     rows: list[list[str]] = []
@@ -175,25 +170,41 @@ def format_presets() -> str:
                 " ".join(roles.get(candidate.model, [])) or "—",
             ]
         )
+    return {"schema": "ai-transcribe-model-comparison/1", "snapshot_date": PRESET_SNAPSHOT_DATE,
+            "presets": {name: {"summary": preset.summary,
+                               "routes": [f"{row.backend}:{row.model}" for row in preset.candidates]}
+                        for name, preset in PRESETS.items()},
+            "columns": headers, "rows": rows, "notes": TABLE_NOTES, "features": support_matrix(),
+            "use_cases": use_case_routes(), "aliases": USE_CASE_ALIASES,
+            "leanings": {row.model: row.use_case_note for row in candidates if row.use_case_note}}
+
+
+def format_presets(document=None) -> str:
+    document = comparison() if document is None else document
+    lines = [f"STT preset snapshot: {document['snapshot_date']}", ""]
+    lines.append("PRESETS (each --preset picks the first reachable model in its list)")
+    for name, preset in document["presets"].items():
+        lines.append(f"  {name:<9} {preset['summary']}")
+    lines.append("")
     lines.append("MODELS (preset models by WER, then catalog models by standard price; WER=word error rate, speed=xRT, "
                  "price=USD/1000min unless stated, a promotion beside it with its last day)")
-    lines.extend(_render_table(headers, rows))
-    lines.extend(f"  {note}" for note in TABLE_NOTES)
+    lines.extend(_render_table(document["columns"], document["rows"]))
+    lines.extend(f"  {note}" for note in document["notes"])
     lines.append("")
 
-    aliases = {use_case: alias for alias, use_case in USE_CASE_ALIASES.items()}
+    aliases = {use_case: alias for alias, use_case in document["aliases"].items()}
     lines.append("USE CASES (--for selects the designated model as --model does; eligibility still applies)")
-    for use_case, route in use_case_routes().items():
+    for use_case, route in document["use_cases"].items():
         name = f"{use_case} ({aliases[use_case]})" if use_case in aliases else use_case
         lines.append(f"  {name:<17} {route}")
     lines.append("")
 
-    observed = [c for c in candidates if c.use_case_note]
+    observed = document["leanings"]
     if observed:
         lines.append("SUITS (dated leanings; the highest positive leaning designates each use case's model)")
-        for candidate in observed:
-            lines.append(f"  {candidate.model}")
-            for line in _wrap(candidate.use_case_note, 74):
+        for model, note in observed.items():
+            lines.append(f"  {model}")
+            for line in _wrap(note, 74):
                 lines.append(f"    {line}")
         lines.append("")
 

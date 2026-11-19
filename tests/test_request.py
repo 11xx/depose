@@ -231,7 +231,7 @@ def test_bare_setup_prints_the_verbs_and_reads_no_settings_file(capsys):
     configure("this is not a settings file [")
     assert commands.setup_command([]) == 0
     shown = capsys.readouterr()
-    assert all(f"  {verb}" in shown.out for verb in ("list", "show NAME")) and not shown.err
+    assert all(f"  {verb}" in shown.out for verb in ("list", "show [NAME]")) and not shown.err
     assert commands.setup_command(["list"]) == 2 and "settings" in capsys.readouterr().err
 
 
@@ -385,7 +385,7 @@ def test_run_returns_the_result_document_and_the_text_is_rendered_from_it(contex
     assert code == 0 == result.exit_code and set(document) == {
         "schema", "operation", "status", "text", "layers", "route", "reported_model", "cost", "timings", "problems",
         "bundle", "request_sha256", "plan", "segments", "duration_seconds", "language", "partial",
-        "requested_route", "reused", "provider_inference_seconds"}
+        "requested_route", "reused", "provider_inference_seconds", "execution"}
     assert (result.schema, result.operation, result.status, result.text) == ("ai-transcribe-result/1", "run", "succeeded", "Example")
     assert result.duration_seconds == 1 and result.language == "en" and not result.partial
     assert [segment.text.strip() for segment in result.segments] == ["Example"]

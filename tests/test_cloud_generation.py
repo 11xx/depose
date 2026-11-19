@@ -365,7 +365,7 @@ def test_cancel_before_reconciliation_preserves_unconfirmed_zeros(context, tmp_p
     assert request["cost_confirmation"] == "unconfirmed"
     assert any(r.data.get("user_cancel") for r in retained if r.kind == "cloud-generation-error")
     _cost(retained, reused=False, bundle=directory)
-    assert ("ai-transcribe reconcile" in capsys.readouterr().err) is bool(generation_id)
+    assert ("ai-transcribe evidence reconcile" in capsys.readouterr().err) is bool(generation_id)
     render(directory, tmp_path / "exports")
     usage = json.loads(read_bytes(tmp_path / "exports/usage.json"))
     assert usage["route_report"]["confirmed_cost_usd"] == 0

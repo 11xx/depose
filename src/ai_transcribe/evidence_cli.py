@@ -35,10 +35,39 @@ def _delegate(operation, argv):
     return main(argv, prog=prog)
 
 
+def _job_result(job):
+    from .jobs import JobStore
+    from .provider import job_result
+
+    with JobStore(create=False) as store:
+        result = job_result(job, store=store)
+    if result.problems:
+        raise ProviderFailure(result.problems[0])
+    return result
+
+
+def bundle_argument(value):
+    """Resolve a job handle through verified store evidence, or use the supplied path."""
+    if value.startswith("job-") and "/" not in value:
+        job = _job_result(value)
+        digest = (job.data or {}).get("manifest_sha256")
+        if not digest:
+            raise invalid("bundle", "Job has no verified retained bundle")
+        return Path(job.data["bundle_dir"]), Sha256.parse(digest)
+    return Path(value), None
+
+
 def _path_parser(commands, operation, help_text):
     command = commands.add_parser(operation, help=help_text)
-    command.add_argument("bundle", type=Path)
+    command.add_argument("bundle")
     return command
+
+
+def _bound_bundle(args):
+    bundle, digest = bundle_argument(args.bundle)
+    if digest is not None and args.manifest_sha256 is not None and digest != args.manifest_sha256:
+        raise invalid("manifest_sha256", "Digest does not match the stored job")
+    return bundle, digest or args.manifest_sha256
 
 
 def _digest(value):
@@ -58,7 +87,7 @@ def _synthesize(args):
         if len(body) > limit:
             raise ValueError("Document exceeds 8 MiB")
         synthesis = Synthesis.from_bytes(body)
-        return publish_synthesis(args.bundle, args.bundle_dir, synthesis)
+        return publish_synthesis(Path(args.bundle), args.bundle_dir, synthesis)
     except ValueError as exc:
         raise invalid("synthesis", str(exc)) from exc
 
@@ -74,7 +103,8 @@ def main(argv):
         commands.add_parser(operation, help=description)
     verify = _path_parser(commands, "verify", "Verify logical closure")
     verify.add_argument("--json", action="store_true", help="Print the verified bundle identity and status")
-    view = _path_parser(commands, "view", "Print the verified consumer document")
+    view = _path_parser(commands, "view", "Print the verified consumer document for a bundle or job")
+    view.add_argument("--status", action="store_true", help="Print retained job status and attempt counts")
     read = _path_parser(commands, "read", "Write one verified member's logical bytes")
     cat = _path_parser(commands, "cat", "Alias for read")
     for command in (read, cat):
@@ -89,18 +119,32 @@ def main(argv):
         args = parser.parse_args(argv)
         if args.operation is None:
             parser.print_help()
+        elif args.operation == "view" and args.status:
+            from .jobs import JobStore
+            from .provider import job_status
+            from .result import envelope_exit_code
+
+            if args.manifest_sha256 is not None:
+                raise invalid("manifest_sha256", "--manifest-sha256 applies to the bundle view")
+            with JobStore(create=False) as store:
+                result = job_status(args.bundle, store=store)
+            sys.stdout.buffer.write(result.to_bytes())
+            return envelope_exit_code(result)
         elif args.operation in ("read", "cat"):
             with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as spool:
-                inspect_bundle(args.bundle, member=(args.path, spool), manifest_sha256=args.manifest_sha256)
+                bundle, pin = _bound_bundle(args)
+                inspect_bundle(bundle, member=(args.path, spool), manifest_sha256=pin)
                 spool.seek(0)
                 shutil.copyfileobj(spool, sys.stdout.buffer)
         elif args.operation == "view":
             from .evidence_view import view
-            sys.stdout.buffer.write(json_bytes(view(args.bundle, manifest_sha256=args.manifest_sha256)))
+            bundle, pin = _bound_bundle(args)
+            sys.stdout.buffer.write(json_bytes(view(bundle, manifest_sha256=pin)))
         elif args.operation == "synthesize":
             sys.stdout.buffer.write(json_bytes(_synthesize(args)))
         else:
-            body, manifest = inspect_bundle(args.bundle, manifest_sha256=args.manifest_sha256)
+            bundle, pin = _bound_bundle(args)
+            body, manifest = inspect_bundle(bundle, manifest_sha256=pin)
             if args.json:
                 sys.stdout.buffer.write(json_bytes({"bundle_id": str(manifest.id), "job_id": str(manifest.job_id),
                     "manifest_sha256": str(Sha256.of(body)), "status": manifest.status.to_dict()}))

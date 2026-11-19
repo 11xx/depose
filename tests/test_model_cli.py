@@ -28,3 +28,16 @@ def test_model_list_rejects_malformed_duration(capsys):
     assert cli.main(["model", "list", "--json", "--duration-seconds", "nan"]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["problems"][0]["code"] == "invalid-request"
+
+
+def test_model_compare_and_show_share_catalog_features(capsys):
+    assert cli.main(["model", "compare", "--json"]) == 0
+    comparison = json.loads(capsys.readouterr().out)
+    route = next(iter(comparison["features"]))
+    assert cli.main(["model", "show", route, "--json"]) == 0
+    detail = json.loads(capsys.readouterr().out)
+    assert detail["routes"] == {route: comparison["features"][route]}
+    assert cli.main(["model", "show", route]) == 0
+    assert route in capsys.readouterr().out
+    assert cli.main(["model", "show", "invalid-route", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["problems"][0]["code"] == "invalid-request"

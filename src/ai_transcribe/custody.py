@@ -681,32 +681,41 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
         data={"bundle_dir": str(destination), "source_custody": data, "custody_evidence": location.to_dict()})
 
 
-def report_custody(records):
-    import sys
+def custody_lines(records):
+    lines = []
     custody = next((r.data for r in reversed(records) if r.kind == "source-custody"), None)
     if custody:
-        print("Source: " + custody["disposition"], file=sys.stderr)
+        lines.append("Source: " + custody["disposition"])
         if custody.get("reason"):
-            print("Source keep reason: " + custody["reason"], file=sys.stderr)
+            lines.append("Source keep reason: " + custody["reason"])
         if custody.get("hold_state") == "indeterminate":
-            print("Hold state: indeterminate; the deposit may have committed", file=sys.stderr)
+            lines.append("Hold state: indeterminate; the deposit may have committed")
         if custody.get("recovery_source"):
-            print("Recovery source: " + custody["recovery_source"], file=sys.stderr)
+            lines.append("Recovery source: " + custody["recovery_source"])
         pcm = custody.get("pcm_retention", {})
         if pcm.get("status") == "failed":
-            print("Reference PCM: failed: " + pcm["reason"], file=sys.stderr)
+            lines.append("Reference PCM: failed: " + pcm["reason"])
         if custody.get("shared_bytes"):
-            print(f"Shared source bytes: {custody['shared_bytes']} ({custody['holding']['shared_with']})", file=sys.stderr)
+            lines.append(f"Shared source bytes: {custody['shared_bytes']} ({custody['holding']['shared_with']})")
+    return lines
+
+
+def report_custody(records):
+    import sys
+
+    for line in custody_lines(records):
+        print(line, file=sys.stderr)
 
 
 def main(argv, *, prog="ai-transcribe custody"):
     from . import keys
     keys.adopt_environment()
     from .domain import Processing, ProviderEnvelope, Status
-    from .provider_cli import Parser, exit_code
+    from .commands import Parser
+    from .result import envelope_exit_code
 
     parser = Parser(prog=prog)
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command")
     deposit = commands.add_parser("deposit", help="Deposit an existing bundle's source and publish separate custody evidence")
     deposit.add_argument("bundle")
     deposit.add_argument("--bundle-dir", help="Destination for the bundle containing custody evidence")
@@ -717,10 +726,25 @@ def main(argv, *, prog="ai-transcribe custody"):
     unregister.add_argument("attachment")
     unregister.add_argument("--confirm", action="store_true", help="Confirm unregistering valid held or retained source evidence")
     unregister.add_argument("--json", action="store_true")
+    compact = commands.add_parser("compact", help="Discard embedded cloud payload audio from the job store")
+    compact.add_argument("--store-dir", type=Path, help="Job-store directory")
+    compact.add_argument("--vacuum", action="store_true", help="Return free database pages to the filesystem")
+    compact.add_argument("--json", action="store_true", help="Print the compaction report as JSON")
     operation = "custody unregister" if argv and argv[0] == "unregister" else "custody deposit"
     try:
         args = parser.parse_args(argv)
-        result = (unregister_attachment(args.job, args.attachment, confirm=args.confirm) if args.command == "unregister" else
+        if args.command is None:
+            parser.print_help()
+            return 0
+        if args.command == "compact":
+            from .jobs import JobStore
+
+            operation = "custody compact"
+            with JobStore(args.store_dir, create=False) as store:
+                report = store.compact_payloads(vacuum=args.vacuum)
+            result = ProviderEnvelope(operation, status=Status(Processing.SUCCEEDED), data=report)
+        else:
+            result = (unregister_attachment(args.job, args.attachment, confirm=args.confirm) if args.command == "unregister" else
                   deposit_bundle(args.bundle, bundle_dir=args.bundle_dir, source_path=args.source_path))
         if result.data and result.data.get("reused"):
             import sys
@@ -730,4 +754,4 @@ def main(argv, *, prog="ai-transcribe custody"):
     except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         result = ProviderEnvelope(operation, status=Status(Processing.FAILED), problems=(invalid("custody", str(exc)).problem,))
     print(result.to_bytes().decode(), end="")
-    return exit_code(result)
+    return envelope_exit_code(result)

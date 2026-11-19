@@ -26,10 +26,12 @@ def test_cost_refusal_keeps_evidence_without_remote_dispatch(command, capsys):
     argv, _, _, _, tools, calls = command
     tools.duration = 600
     assert cli.main([*argv, "--model", "gpt-transcribe", "--max-cost", "0.01"]) == 4
-    path, stderr = transcript(capsys)
-    assert "cost-ceiling-exceeded" in stderr and not calls["http"]
-    _, bundle = current(path.parent)
-    assert verify_bundle(bundle) == ()
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "cost-ceiling-exceeded" in captured.err and not calls["http"] and not calls["worker"]
+    assert "Task cost: $0 (no inference ran)" in captured.err
+    manifest, = Path(argv[2]).rglob("manifest.json")
+    assert verify_bundle(manifest.parent) == ()
 
 
 def test_keys_and_preset_commands_do_not_acquire(command, capsys, monkeypatch):

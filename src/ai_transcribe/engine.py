@@ -43,7 +43,7 @@ def execute(request: Request, *, store: JobStore | None = None, progress=None, s
     timings = call.timer.timings()
     if outcome.reading is None:
         return replace(outcome, timings=timings, envelope=call.envelope(outcome.envelope, timings=timings),
-                       call_cost=call.cost if outcome.bundle or call.budget and call.budget.upload_count else None,
+                       call_cost=call.cost,
                        call_duration=call.duration, provider_inference_seconds=call.provider_inference_seconds)
     reading = replace(outcome.reading, timings=timings, requested_route=request["routing.model"],
                       provider_inference_seconds=call.provider_inference_seconds)
@@ -156,14 +156,19 @@ def result(operation: str, outcome: Outcome) -> Result:
         reported = reported_model(inference, route)
         language = reading_language(inference, header, {f"records/{r.id}.json": r for r in records})
     layers = next((r.data["layers"] for r in records if r.kind == "evidence-layers"), {})
-    plans = [r.data for r in records if r.kind == "route-plan"]
+    report = everyday.run_report(outcome.records or records)
+    plans = [r.data for r in records if r.kind == "route-plan" and "route" in r.data]
     plan = _plan_document(plans, cost.data.get("plan_sha256") if cost else None) if plans else None
     decision = next((r.data for r in records if r.kind == "layer-plan"), None)
     if decision:
         if plan is None:
             plan = _plan_document((), cost.data.get("plan_sha256") if cost else None)
         plan["layer_plan"] = decision
+    if plan is not None:
+        plan.update(fallback=outcome.request["routing.fallback"], max_cost_usd=outcome.request["cloud.max_cost_usd"])
+    export_path = str(outcome.transcript) if outcome.transcript and (text or status == "succeeded") else None
     return Result(operation, status, text=text, route=route, reported_model=reported,
+                  export_path=export_path, execution=report, diagnostics=outcome.notes or None,
                   segments=intervals, language=language, duration_seconds=duration,
                   partial=_partial(envelope.status, text),
                   layers=tuple(name for name, layer in layers.items() if layer.get("state") == "available"),
