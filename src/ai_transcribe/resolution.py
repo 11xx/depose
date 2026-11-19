@@ -13,7 +13,7 @@ from .domain import (
     ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Recovery,
     ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none, json_bytes,
 )
-from .feature_requests import preferred as preferred_features, supports
+from .feature_requests import preferred as preferred_features, required as required_features, supports
 from .region_policy import route_region_policy
 from .provider import ProviderPolicy, RouteObservation, _observe, unverifiable_price
 
@@ -113,7 +113,7 @@ def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str 
 
 
 def _fixture_pass(policy, duration):
-    script = fixture.Script.from_environment()
+    script = fixture.Script.from_environment(policy.request["routing.fixture_sha256"])
     layers = script.layers
     price = {"basis": "fixture-no-inference-charge", "fixture_sha256": script.digest,
              "fixture_layers": sorted(layers)}
@@ -123,9 +123,13 @@ def _fixture_pass(policy, duration):
         None, None, None, None, None, segment_timing, word_timing, None,
         "unqualified", price, CostEstimate(duration, 0.0, 0.0, policy.max_cost_usd), ())
     needed = {"segment": "segments", "word": "words"}.get(policy.timing)
+    required = set(required_features(policy.features))
+    if needed:
+        required.add(needed)
+    if policy.diarization:
+        required.add("speakers")
     problems = tuple(Problem.make(ErrorCode.INVALID_REQUEST, f"The fixture script cannot supply {name}")
-                     for name in (needed, "speakers" if policy.diarization else None)
-                     if name is not None and name not in layers)
+                     for name in sorted(required - layers))
     scope = policy.scope()
     digest = policy.catalog_view.digest
     scope_digest = Sha256.of(json_bytes({"policy": scope, "duration_seconds": duration,

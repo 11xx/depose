@@ -116,6 +116,8 @@ def admit(request: Request) -> Request:
         policy = ProviderPolicy(request)
         if backend == fixture.BACKEND or engine == fixture.BACKEND:
             _validate_fixture(request)
+        elif request["routing.fixture_sha256"] is not None:
+            raise ValueError("routing.fixture_sha256 needs the fixture backend")
         if engine:
             if backend not in ("auto", "local" if engine in local_engines else engine):
                 raise ValueError("routing.backend conflicts with routing.model")
@@ -150,8 +152,9 @@ def admit(request: Request) -> Request:
     except (ValueError, TypeError) as exc:
         raise invalid("request", str(exc)) from exc
     paths = {"routing.for": use_case}
-    if engine == fixture.BACKEND:
+    if backend == fixture.BACKEND or engine == fixture.BACKEND:
         paths["routing.backend"] = fixture.BACKEND
+        paths["routing.fixture_sha256"] = fixture.Script.from_environment(request["routing.fixture_sha256"]).digest
     for key in ("source.location", "source.info_json", "source.observations", "output.dir", "output.bundle_dir"):
         value = request[key]
         if value is not None and not (key == "source.location" and urlparse(value).scheme in ("http", "https")):

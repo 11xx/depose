@@ -66,6 +66,7 @@ ai-transcribe evidence view bundle
 
 A fixture reading exposes route `fixture:script` and zero model spend.
 Evidence binds the fixture script and its digest to the observed reading.
-Keep the script unchanged between planning and dispatch. Bundle readers can
+The resolved request pins the script SHA-256. Changing the file starts a fresh
+reading on the next run. A queued job requires the bytes it was submitted with. Bundle readers can
 verify and read the retained members without the fixture environment variable.
 `notes` writes a content-free receipt, and `--retention none` leaves no receipt.

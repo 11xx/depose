@@ -52,18 +52,19 @@ class Script:
     def layers(self):
         supplied = {"text"}
         segments = [s for w in self.windows for s in w["segments"]]
-        if all("start" in s or s.get("words") for s in segments):
+        if segments and all("start" in s or s.get("words") for s in segments):
             supplied.add("segments")
-        if all(s.get("words") for s in segments):
+        if segments and all(s.get("words") for s in segments):
             supplied.add("words")
-        if all(s.get("speaker") for s in segments):
+        if segments and all(s.get("speaker") for s in segments):
             supplied.add("speakers")
-        if all(w.get("language") for w in self.windows if not w.get("failed")):
+        completed = [w for w in self.windows if not w.get("failed")]
+        if completed and all(w.get("language") for w in completed):
             supplied.add("language")
         return supplied
 
     @classmethod
-    def from_environment(cls):
+    def from_environment(cls, expected_digest=None):
         path = os.environ.get(SCRIPT_ENV)
         if not path or not os.path.isabs(path):
             raise invalid("routing.backend", f"Set {SCRIPT_ENV} to the absolute path of a fixture script")
@@ -102,7 +103,10 @@ class Script:
                             _interval(word)
         except (ValueError, OverflowError) as exc:
             raise invalid("fixture", str(exc)) from exc
-        return cls(body, tuple(windows))
+        script = cls(body, tuple(windows))
+        if expected_digest is not None and script.digest != expected_digest:
+            raise invalid("routing.fixture_sha256", "The fixture script differs from the pinned request")
+        return script
 
 
 def _read(window, *, speakers):
@@ -118,9 +122,7 @@ def _read(window, *, speakers):
 
 class FixtureEngine:
     def infer(self, route, context, fallback_reason):
-        script = Script.from_environment()
-        if script.digest != route.price_evidence["fixture_sha256"]:
-            raise invalid("fixture", "The fixture script changed after planning")
+        script = Script.from_environment(route.price_evidence["fixture_sha256"])
         chunks = context.planned.plan.chunks
         if len(script.windows) != len(chunks):
             raise invalid("fixture", "Supply one scripted window for each planned chunk")

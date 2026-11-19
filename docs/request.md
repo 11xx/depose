@@ -184,6 +184,7 @@ a list as `KEY=a,b`.
 | `routing.sort` | preset or speed | `preset` | `--sort` | Order of a preset's cloud candidates: as the preset lists them, or fastest first |
 | `routing.for` | text | unset | `--for` | Use case whose designated catalog model is the route |
 | `routing.model` | text | unset | `--model` | The route: a catalog model, BACKEND:MODEL, or local:ENGINE:PROFILE:MODEL |
+| `routing.fixture_sha256` | text | unset |  | SHA-256 of the script selected by the fixture route |
 | `routing.also` | a list of text | none | `--also` | Further routes, each transcribing the same audio as a pass of its own |
 | `routing.profile` | cpu or cuda | unset | `--profile` | Device of an explicit local route |
 | `routing.compute_type` | float16, int8_float16, int8, bfloat16 or float32 | unset | `--compute-type` | Numeric precision of an explicit local route |

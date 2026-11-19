@@ -22,7 +22,8 @@ REGION_ENGINES = ("faster-whisper", "cohere-transcribe", "cloud")
 LAYERS = ("text", "segments", "words", "speakers", "confidence", "events", "language", "regions")
 DICTIONARY_TERMS = "hints.dictionary_terms"
 PLANNING_FIELDS = {"layers": (), "readings": None,
-                   "source.observations": None, "source.observations_sha256": None, DICTIONARY_TERMS: ()}
+                   "source.observations": None, "source.observations_sha256": None,
+                   "routing.fixture_sha256": None, DICTIONARY_TERMS: ()}
 
 
 def layer_specs(value):
@@ -272,6 +273,7 @@ FIELDS: tuple[Field, ...] = (
     Field("routing.for", "text", None, "Use case whose designated catalog model is the route", flag="--for"),
     Field("routing.model", "text", None, "The route: a catalog model, BACKEND:MODEL, or "
           "local:ENGINE:PROFILE:MODEL", flag="--model"),
+    Field("routing.fixture_sha256", "text", None, "SHA-256 of the script selected by the fixture route"),
     Field("routing.also", "list", (), "Further routes, each transcribing the same audio as a pass of its own",
           flag="--also"),
     Field("routing.profile", "choice", None, "Device of an explicit local route", choices=("cpu", "cuda"),
@@ -469,7 +471,7 @@ class Request(Mapping):
         """The request as a nested document, which is what is stored and digested."""
         document = {}
         for key, value in self._values.items():
-            if key == DICTIONARY_TERMS and not value:
+            if (key == DICTIONARY_TERMS and not value) or (key == "routing.fixture_sha256" and value is None):
                 continue
             *tables, name = key.split(".")
             table = document

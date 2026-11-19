@@ -113,3 +113,32 @@ def test_fixture_outcomes_use_pipeline_status(cli, window, code, status, text):
     script.write_text(json.dumps({"schema": SCHEMA, "windows": [window]}))
     result = json.loads(call("run", "--setup", "notes", "--backend", "fixture", "--json", source, exit_code=code))
     assert (result["status"], result["text"]) == (status, text)
+
+
+def test_changing_script_invalidates_cached_reading_and_queued_input(cli):
+    from ai_transcribe import surface
+    from ai_transcribe.jobs import JobStore
+
+    call, source, script = cli
+    args = ("run", "--setup", "evidence", "--backend", "fixture", "--json", source)
+    initial = json.loads(call(*args))
+    same = json.loads(call(*args))
+    assert initial["bundle"]["job_id"] == same["bundle"]["job_id"]
+    request = Request.over({"source.location": str(source), "routing.backend": "fixture",
+                            "output.bundle_dir": str(source.parent / "queued")})
+    with JobStore() as store:
+        submitted = surface.submit(request, store=store)
+        script.write_text(json.dumps({"schema": SCHEMA, "windows": [{"segments": [{"text": "Changed"}]}]}))
+        changed = json.loads(call(*args))
+        assert changed["text"] == "Changed" and changed["bundle"]["job_id"] != initial["bundle"]["job_id"]
+        outcome = surface.run(submitted.job_id, store=store)
+        assert any("fixture" in problem.message.lower() for problem in outcome.problems)
+        assert outcome.status.processing.value != "succeeded"
+
+
+@pytest.mark.parametrize("feature", ["sound_events", "word_confidence"])
+def test_fixture_refuses_an_unsupplied_required_feature(cli, feature):
+    call, source, _ = cli
+    result = json.loads(call("plan", "--setup", "notes", "--backend", "fixture", "--json", source,
+                             "--set", f"features.{feature}=require", exit_code=2))
+    assert any(feature in problem["message"] for problem in result["problems"])
