@@ -521,3 +521,193 @@ def test_bundle_verify_dispatches_by_record_kind_and_refuses_an_early_manifest(t
             output.finish()
         assert blocked.value.problem.field == "manifest.json"
         assert "Uninventoried bundle member" in blocked.value.problem.message
+
+
+def test_retained_detector_documents_bind_the_same_prepared_reference(tmp_path):
+    from copy import deepcopy
+    from ai_transcribe.domain import Artifact, SampleClock, Status
+    from ai_transcribe.evidence import _check_phonotope
+    from support.phonotope_fixture import bundle as detector_bundle, canonical
+
+    descriptor = {"samples": 800, "sample_rate": 16_000, "format": "s16le-mono", "pcm_sha256": "ab" * 32,
+                  "clock": SampleClock(-1, 1 / 16_000).to_dict()}
+    detector = tmp_path / "detector"
+    detector_bundle(detector, descriptor, "music")
+    original = json.loads(read_bytes(detector / "evidence.json"))
+    original_partition = json.loads(read_bytes(detector / "partition.json"))
+    manifest = json.loads(read_bytes(detector / "manifest.json"))
+    name_roles = {item["path"]: item["role"] for item in manifest["files"]}
+
+    def check(*, amend_evidence=None, amend_partition=None, amend_members=None, amend_binding=None,
+              amend_preparation=None, amend_segmentation=None):
+        evidence = deepcopy(original)
+        if amend_evidence:
+            amend_evidence(evidence)
+        partition = deepcopy(original_partition)
+        partition["evidence_sha256"] = str(Sha256.of(canonical(evidence)))
+        if amend_partition:
+            amend_partition(partition)
+        documents = {name: read_bytes(detector / name) for name in name_roles}
+        documents.update({"evidence.json": canonical(evidence), "partition.json": canonical(partition)})
+
+        def add(name, body, role):
+            sha = Sha256.of(body)
+            address = f"files/sha256-{sha}.{name.rsplit('.', 1)[-1]}"
+            entries[address] = (Artifact(address, sha, len(body), f"phonotope-{role}"), name)
+            contents[address] = body
+            return {"path": address}
+
+        entries, contents, members = {}, {}, []
+        files = {}
+        for name, body in documents.items():
+            files[name] = add(name, body, name_roles[name])
+            members.append({"path": name, "role": name_roles[name], "bytes": len(body), "sha256": str(Sha256.of(body))})
+        if amend_members:
+            amend_members(members)
+        manifest_bytes = canonical({**manifest, "files": members})
+        native = add("manifest.json", manifest_bytes, "manifest")
+        binding = {"manifest": native, "files": files, "evidence_sha256": str(Sha256.of(documents["evidence.json"])),
+                   "manifest_sha256": str(Sha256.of(manifest_bytes)), "samples": 800, "passes": 2}
+        preparation = {"output": {"sha256": descriptor["pcm_sha256"]}, "samples": 800,
+                       "sample_rate": 16_000, "clock": deepcopy(descriptor["clock"])}
+        segmentation = {"reference_pcm": {"sha256": descriptor["pcm_sha256"]},
+                        "samples": 800, "sample_rate": 16_000}
+        for values, edit in ((binding, amend_binding), (preparation, amend_preparation), (segmentation, amend_segmentation)):
+            if edit:
+                edit(values)
+        prepared = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "preparation", PRODUCER, {}, Status(), (), preparation)
+        reference = Reference(f"records/{prepared.id}.json")
+        contents[reference.path] = prepared.to_bytes()
+        value = EvidenceRecord(OpaqueId.mint(IdKind.SEGMENTATION), "segmentation", PRODUCER,
+                               {"bundle": binding}, Status(), (reference,), segmentation)
+        problems = []
+        _check_phonotope(value, entries, contents, problems)
+        return problems
+
+    assert check() == []
+    cases = (
+        ("inventory binding differs", {"amend_binding": lambda x: x["files"].pop("aed.track")}),
+        ("inventory binding differs", {"amend_binding": lambda x: x["files"].update(extra=x["files"]["evidence.json"])}),
+        ("member binding differs", {"amend_members": lambda x: x[0].update(sha256="0" * 64)}),
+        ("member binding differs", {"amend_members": lambda x: x[0].update(bytes=x[0]["bytes"] + 1)}),
+        ("member binding differs", {"amend_members": lambda x: x[0].update(role="partition")}),
+        ("document binding differs", {"amend_binding": lambda x: x.update(manifest_sha256="0" * 64)}),
+        ("document binding differs", {"amend_partition": lambda x: x.update(evidence_sha256="0" * 64)}),
+        ("document binding differs", {"amend_partition": lambda x: x.update(evidence_sha256="0" * 64),
+                                      "amend_binding": lambda x: x.update(evidence_sha256="0" * 64)}),
+        ("document binding differs", {"amend_partition": lambda x: x["input"].update(samples=799)}),
+        ("document binding differs", {"amend_partition": lambda x: x["fusion"].update(input_passes=[])}),
+        ("document binding differs", {"amend_partition": lambda x: x.update(partition=[])}),
+        ("reference identity differs", {"amend_preparation": lambda x: x["output"].update(sha256="0" * 64)}),
+        ("reference identity differs", {"amend_preparation": lambda x: x.update(samples=799)}),
+        ("reference identity differs", {"amend_preparation": lambda x: x.update(sample_rate=8_000)}),
+        ("reference identity differs", {"amend_preparation": lambda x: x["clock"].update(offset=0)}),
+        ("reference identity differs", {"amend_preparation": lambda x: x["clock"].update(rate=0.0001)}),
+        ("reference identity differs", {"amend_segmentation": lambda x: x["reference_pcm"].update(sha256="0" * 64)}),
+        ("reference identity differs", {"amend_segmentation": lambda x: x.update(samples=799)}),
+        ("reference identity differs", {"amend_segmentation": lambda x: x.update(sample_rate=8_000)}),
+        ("reference identity differs", {"amend_binding": lambda x: x.update(samples=799)}),
+        ("reference identity differs", {"amend_binding": lambda x: x.update(passes=3)}),
+        ("reference identity differs", {"amend_evidence": lambda x: x["input"].update(format="f32"),
+                                        "amend_partition": lambda x: x["input"].update(format="f32")}),
+    )
+    for message, edits in cases:
+        problems = check(**edits)
+        assert len(problems) == 1
+        assert problems[0].code is ErrorCode.BUNDLE_INVALID and message in problems[0].message
+
+
+def test_layer_selection_validates_projections_units_and_each_supplier():
+    from copy import deepcopy
+    from dataclasses import replace
+    from ai_transcribe.domain import Status, TimingOrigin, TranscriptWord, Utterance
+    from ai_transcribe.evidence import _check_selection
+
+    identifier = OpaqueId.mint(IdKind.RECORD)
+    reference = Reference(f"records/{OpaqueId.mint(IdKind.RECORD)}.json")
+    unknown = Reference(f"records/{OpaqueId.mint(IdKind.RECORD)}.json")
+    binding = Reference(f"records/{identifier}.json")
+    header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), OpaqueId.mint(IdKind.JOB), PRODUCER, (),
+                              OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN),
+                              {"layer_selection": binding.to_dict(), "region_attribution": reference.to_dict()})
+    projected = f"projections/{header.id}.jsonl"
+    word = TranscriptWord("example", 0, 1, TimingOrigin.ENGINE)
+    utterance = Utterance(OpaqueId.mint(IdKind.RECORD), "example", 0, 1, TimingOrigin.ENGINE, (), (),
+                          words=(word,), label_set="example")
+    supplier = reference.to_dict()
+    unit = {"utterance_id": str(utterance.id), "text": supplier, "timing": supplier, "language": supplier,
+            "speaker": {"source": supplier}, "region_labels": {"source": supplier, "label_set": "example"},
+            "words": [{"index": 0, "text": supplier, "timing": supplier}]}
+    word_row = utterance.to_bytes()
+    contents = {projected: header.to_bytes() + word_row}
+
+    def check(*, amend=None, files=contents):
+        data = {"schema": "ai-transcribe-layer-selection/2", "projection_id": str(header.id),
+                "units": [deepcopy(unit)]}
+        if amend:
+            amend(data)
+        value = EvidenceRecord(identifier, "layer-selection", PRODUCER, {}, Status(), (reference,), data)
+        problems = []
+        _check_selection(value, files, problems)
+        return problems
+
+    assert check() == []
+    second = replace(header, id=OpaqueId.mint(IdKind.PROJECTION))
+    other = f"projections/{second.id}.jsonl"
+    duplicate = {**contents, other: second.to_bytes() + word_row}
+    assert check(files=duplicate) == []
+    assert check(amend=lambda d: d.update(schema="ai-transcribe-layer-selection/1")) == []
+    legacy_record = EvidenceRecord(identifier, "example", PRODUCER, {}, Status()).to_bytes()
+    assert check(amend=lambda d: d.pop("projection_id"), files={**contents, binding.path: legacy_record}) == []
+    unrelated = replace(second, options={}).to_bytes() + b"{invalid-unrelated-row}\n"
+    assert check(amend=lambda d: d.pop("projection_id"), files={**contents, other: unrelated}) == []
+    assert check(amend=lambda d: d["units"][0]["region_labels"].pop("label_set")) == []
+
+    def verify(message, *, amend=None, files=contents):
+        problems = check(amend=amend, files=files)
+        assert len(problems) == 1
+        assert problems[0].code is ErrorCode.BUNDLE_INVALID and message in problems[0].message
+
+    verify("Unsupported layer selection schema", amend=lambda d: d.update(schema="unknown"))
+    verify("must belong to exactly one projection", amend=lambda d: d.pop("projection_id"), files=duplicate)
+    verify("projection identity differs", files={projected: second.to_bytes() + word_row})
+    verify("must describe every projected utterance", amend=lambda d: d["units"].append(deepcopy(unit)))
+    verify("must describe every projected utterance", amend=lambda d: d["units"][0].update(utterance_id=str(unknown)))
+    second_utterance = replace(utterance, id=OpaqueId.mint(IdKind.RECORD), start=1, end=2, words=())
+    two_rows = {projected: header.to_bytes() + word_row + second_utterance.to_bytes()}
+    verify("must describe every projected utterance", amend=lambda d: d["units"].append(deepcopy(unit)), files=two_rows)
+    verify("word count differs", amend=lambda d: d["units"][0].update(words=[]))
+    verify("word indexes differ", amend=lambda d: d["units"][0]["words"][0].update(index=1))
+    verify("Layer region attribution differs", amend=lambda d: d["units"][0]["region_labels"].update(label_set="wrong"))
+    verify("Layer region attribution differs", amend=lambda d: d["units"][0]["region_labels"].update(source=unknown.to_dict()))
+
+    for key in ("text", "timing", "language"):
+        verify("must be closure references", amend=lambda d: d["units"][0].update({key: unknown.to_dict()}))
+    verify("must be closure references", amend=lambda d: d["units"][0]["speaker"].update(source=unknown.to_dict()))
+    verify("must be closure references",
+           amend=lambda d: d["units"][0].update(region_labels={"source": unknown.to_dict()}))
+
+
+def test_evidence_pass_uses_declared_kinds_and_exact_input_and_output_members():
+    from ai_transcribe.domain import Artifact, Status
+    from ai_transcribe.evidence import _check_pass
+
+    sha = Sha256.of(b"example")
+    artifact = Artifact(f"files/sha256-{sha}.txt", sha, 7, "source")
+    inventory = {artifact.path: (artifact, "files[0]")}
+
+    def check(kind, *, inputs=(), outputs=()):
+        value = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "evidence-pass", PRODUCER, {}, Status(), (),
+                               {"kind": kind, "inputs": inputs, "outputs": outputs})
+        problems = []
+        _check_pass(value, inventory, problems)
+        return problems
+
+    for kind in ("transcribe", "align", "identify-language", "classify-regions", "identify-speakers"):
+        assert check(kind, inputs=[artifact.to_dict()], outputs=[artifact.to_dict()]) == []
+    problems = check("unrecognized")
+    assert len(problems) == 1 and "Unsupported evidence pass kind" in problems[0].message
+    for changed in ({**artifact.to_dict(), "path": "files/absent"}, {**artifact.to_dict(), "bytes": 8}):
+        problems = check("transcribe", outputs=[changed])
+        assert len(problems) == 1
+        assert problems[0].code is ErrorCode.BUNDLE_INVALID and "Pass artifact digest or identity differs" in problems[0].message
