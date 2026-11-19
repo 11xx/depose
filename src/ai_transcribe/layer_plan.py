@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import product
 
+from .adapters import fixture
 from .adapters.cloud import cloud_adapter
 from .adapters.local import local_adapter
 from .catalog.features import AVAILABLE
@@ -84,7 +85,9 @@ class LayerPlan:
 
 def _supplies(route, row, policy, wanted, region_policy, region_available):
     supported = {"text"}
-    if row is not None and route.backend == "local":
+    if route.backend == fixture.BACKEND:
+        supported.update(route.price_evidence["fixture_layers"])
+    elif row is not None and route.backend == "local":
         if row.features["timing"].status in AVAILABLE:
             if row.segment_timing == "native":
                 supported.add("segments")
@@ -107,7 +110,7 @@ def _supplies(route, row, policy, wanted, region_policy, region_available):
 
 
 def _cost(route, duration, request, region_policy):
-    if route.backend == "local":
+    if route.backend in ("local", fixture.BACKEND):
         return Fraction(0)
     rate = route.cost.usd_per_minute
     minimum = route.price_evidence.get("tariff", {}).get("minimum_billable_seconds", 0)
@@ -219,7 +222,7 @@ def _build(policy, duration, *, primary, pin_route, content):
             supplied = _supplies(route, row, pass_policy, wanted, regions, region_available)
             # A layer pin constrains only that layer; every pass still has its own text reading.
             matching_content = preferences(row, content, policy.as_of)
-            selected_policy = {**route_plan.policy, "prefer": "local" if route.backend == "local" else "cloud",
+            selected_policy = {**route_plan.policy, "prefer": "local" if route.backend in ("local", fixture.BACKEND) else "cloud",
                                "fallback": False}
             candidate = Candidate(replace(route_plan, route=route.id, policy=selected_policy,
                                           routes=(replace(selected, activation="initial"),)),

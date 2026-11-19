@@ -4,12 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from .adapters import fixture
 from .adapters.local import composed_selector, local_adapter
 from . import catalog
 from .catalog import openrouter
 from .catalog.rows import ModelCapabilities
 from .domain import (
-    ContextCurrency, ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Recovery,
+    ContextCurrency, CostEstimate, ErrorCode, Problem, Processing, ProviderEnvelope, ProviderFailure, Recovery,
     ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none, json_bytes,
 )
 from .feature_requests import preferred as preferred_features, supports
@@ -77,6 +78,9 @@ def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str 
     """Return the plan and the pinned policy dispatch must use for this pass."""
     policy = replace(policy, as_of=policy.scope()["as_of"],
                      catalog_view=policy.catalog_view or catalog.read_view())
+    if policy.request["routing.backend"] == fixture.BACKEND or route == fixture.ROUTE:
+        policy = policy.with_values({"routing.prefer": "local", "routing.fallback": False})
+        return _fixture_pass(policy, duration_seconds), policy
     dynamic = bool(route and route.startswith("openrouter:") and
                    policy.catalog_view.candidate("openrouter", route.partition(":")[2]) is None)
     if dynamic:
@@ -106,6 +110,34 @@ def resolve_pass(policy: ProviderPolicy, duration_seconds: float, *, route: str 
                                      price_observed_on=quote.observed_on, explicit_only=True)
         policy = replace(policy, catalog_view=catalog.CatalogView((*policy.catalog_view.rows, quote.apply(row))))
     return _resolve_plan(policy, duration_seconds, route, dynamic, layer_pool=layer_pool), policy
+
+
+def _fixture_pass(policy, duration):
+    script = fixture.Script.from_environment()
+    layers = script.layers
+    price = {"basis": "fixture-no-inference-charge", "fixture_sha256": script.digest,
+             "fixture_layers": sorted(layers)}
+    segment_timing = "native" if "segments" in layers else "chunk-only"
+    word_timing = "native" if "words" in layers else "unavailable"
+    route = RouteObservation(fixture.ROUTE, fixture.BACKEND, fixture.BACKEND, fixture.MODEL,
+        None, None, None, None, None, segment_timing, word_timing, None,
+        "unqualified", price, CostEstimate(duration, 0.0, 0.0, policy.max_cost_usd), ())
+    needed = {"segment": "segments", "word": "words"}.get(policy.timing)
+    problems = tuple(Problem.make(ErrorCode.INVALID_REQUEST, f"The fixture script cannot supply {name}")
+                     for name in (needed, "speakers" if policy.diarization else None)
+                     if name is not None and name not in layers)
+    scope = policy.scope()
+    digest = policy.catalog_view.digest
+    scope_digest = Sha256.of(json_bytes({"policy": scope, "duration_seconds": duration,
+                                        "route": fixture.ROUTE, **price}))
+    speaker_mode = policy.request["features.speakers"]
+    features = ({"speakers": {"mode": speaker_mode, "decision": "apply"}}
+                if speaker_mode != "off" and "speakers" in layers else None)
+    selected = PlannedRoute(route, "initial", "explicit fixture backend", {"mode": "off"}, features)
+    plan = RoutePlan(duration, fixture.ROUTE, None, scope, digest, scope_digest,
+                     () if problems else (selected,), ())
+    status = Status(Processing.UNAVAILABLE if problems else Processing.SUCCEEDED)
+    return ProviderEnvelope("plan resolve", status=status, problems=problems, data=plan.to_dict())
 
 
 def _dynamic_refusal(policy, route, duration, reason, *, code=ErrorCode.INVALID_REQUEST):

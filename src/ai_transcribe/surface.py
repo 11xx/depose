@@ -13,6 +13,7 @@ from .pipeline.retention import MemorySink, dispatch_pipeline, open_pipeline, su
 from .pipeline.runner import Runner
 from .pipeline.effects import Fallbacks, Finish, Integrity, Projection, publish_bytes, publish_file, record_to
 from ._archive import read_bytes
+from .adapters import fixture
 from .adapters.local import (DEFAULT_ENGINE, WorkerOptions, composed_selector, local_adapter,
                              local_engines_with_segment_timing, observed_local_model)
 from . import catalog
@@ -55,6 +56,8 @@ from .adapters.cloud import input_error
 
 def route_selector(spec):
     """Resolve a catalog model or explicit route without inspecting credentials."""
+    if spec == fixture.ROUTE:
+        return fixture.BACKEND, fixture.MODEL, None
     composed = composed_selector(spec)
     if composed is not None:
         return composed.engine, composed.engine, None
@@ -111,6 +114,8 @@ def admit(request: Request) -> Request:
             if request["routing.compute_type"] is not None and request["routing.compute_type"] not in compute_types(engine, profile):
                 raise ValueError("routing.compute_type is unsupported for the selected profile")
         policy = ProviderPolicy(request)
+        if backend == fixture.BACKEND or engine == fixture.BACKEND:
+            _validate_fixture(request)
         if engine:
             if backend not in ("auto", "local" if engine in local_engines else engine):
                 raise ValueError("routing.backend conflicts with routing.model")
@@ -123,6 +128,10 @@ def admit(request: Request) -> Request:
             if backend not in ("auto", designated_engine):
                 raise ValueError(f"routing.backend conflicts with {designated}, the routing.for {use_case} model")
             _validate_hints(policy, designated_engine, designated_model)
+        if not (backend == fixture.BACKEND or engine == fixture.BACKEND) and (
+                fixture.ROUTE in (*request["routing.also"], *(request["readings"] if isinstance(request["readings"], tuple) else ()))
+                or any(pin == fixture.ROUTE for _, (_, pin) in request["layers"])):
+            raise ValueError("Select the fixture as the primary backend")
         for spec in request["routing.also"]:
             _validate_hints(policy, *route_selector(spec)[:2])
         layer_pins = [(f"layers.{name}", pin) for name, (_, pin) in request["layers"] if pin and name != "regions"]
@@ -141,6 +150,8 @@ def admit(request: Request) -> Request:
     except (ValueError, TypeError) as exc:
         raise invalid("request", str(exc)) from exc
     paths = {"routing.for": use_case}
+    if engine == fixture.BACKEND:
+        paths["routing.backend"] = fixture.BACKEND
     for key in ("source.location", "source.info_json", "source.observations", "output.dir", "output.bundle_dir"):
         value = request[key]
         if value is not None and not (key == "source.location" and urlparse(value).scheme in ("http", "https")):
@@ -148,7 +159,22 @@ def admit(request: Request) -> Request:
     return request.with_values(paths)
 
 
+def _validate_fixture(request):
+    if urlparse(request["source.location"]).scheme in ("http", "https") or request["source.location"] == "-":
+        raise ValueError("The fixture backend needs an explicit local media file")
+    if (request["routing.for"] or request["routing.also"] or request["readings"] not in (None, 0)
+            or any(name == "regions" or pin not in (None, fixture.ROUTE)
+                   for name, (_, pin) in request["layers"])):
+        raise ValueError("The fixture backend accepts one reading, without production routes or region layers")
+    if (request["custody.hold_only"] or request.custody() or request["regions.requires_regions"] or request["regions.mode"] == "gate"):
+        raise ValueError("The fixture backend cannot gate regions or hold media")
+    if any(request[key] for key in ("hints.languages", "hints.prompt", "hints.keywords", "features.max_speakers")):
+        raise ValueError("The fixture backend does not accept model hints or speaker constraints")
+
+
 def _validate_hints(policy, engine, model):
+    if engine == fixture.BACKEND:
+        return
     request = policy.request
     candidate = next((row for row in catalog.cloud_candidates() if row.backend == engine and row.model == model), None)
     if candidate is None and engine == "openrouter":
@@ -421,6 +447,8 @@ def pass_selections(policy, duration_seconds):
 def _route(policy, duration_seconds, use_case, engine, model, profile):
     if use_case:
         return catalog.use_case_route(use_case)
+    if policy.request["routing.backend"] == fixture.BACKEND and not engine:
+        return fixture.ROUTE
     if not engine:
         return None
     if engine not in {row.engine for row in catalog.LOCAL_CANDIDATES}:
@@ -565,7 +593,10 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
     layer_observation = None
     try:
         from .custody import keeping_client, keep_acquired_stage
-        client, retention_reason = keeping_client(retain_source, hold_only, request.custody(), invoke=custodian_runner)
+        if request["routing.backend"] == fixture.BACKEND:
+            client, retention_reason = None, None
+        else:
+            client, retention_reason = keeping_client(retain_source, hold_only, request.custody(), invoke=custodian_runner)
         retain_local = retain_source and client is None and not hold_only
         progress("acquire")
         if urlparse(request["source.location"]).scheme in ("http", "https"):
@@ -694,6 +725,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 raise ProviderFailure(resolved.problems[0])
             plans.append(resolved.data)
             route_plan = RoutePlan.from_dict(resolved.data)
+            if request["routing.backend"] == fixture.BACKEND and resolved.problems:
+                raise ProviderFailure(resolved.problems[0])
             execution_policy = pass_policy.with_values({"routing.prefer": route_plan.policy["prefer"],
                 "routing.fallback": route_plan.policy["fallback"] and not decision})
             pass_confidence = confidence_mode or (decision.layers.get("confidence", {}).get("mode")
@@ -710,7 +743,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                     policy.scope(), Status(Processing.SUCCEEDED), (snapshot, route_ref), route.price_evidence))
             failure = None
             previous = None
-            if not decision and not any((entry.route.backend == "local") == (execution_policy.prefer == "local")
+            if not decision and not any((entry.route.backend in ("local", fixture.BACKEND)) == (execution_policy.prefer == "local")
                        for entry in route_plan.routes):
                 routing_refusal = first_refusal(route_plan)
                 if routing_refusal:
@@ -766,7 +799,13 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                     execution_plan = region_plans[plan_key]
                 language_pass, window_languages = None, None
                 transport = lookup_transport
-                engine = adapter.engine_runner(_infer_stage, worker) if adapter else cloud_engine(route.backend, transport)
+                scripted = route.backend == fixture.BACKEND
+                if scripted:
+                    engine = fixture.FixtureEngine()
+                elif adapter:
+                    engine = adapter.engine_runner(_infer_stage, worker)
+                else:
+                    engine = cloud_engine(route.backend, transport)
                 if execution_plan.plan.chunks and adapter and adapter.automatic_language_probe and not languages:
                     execution_plan = yield from bound_plan_stage(prepared, execution_plan, max_input_seconds=adapter.limit)
                     progress("identify-language")
@@ -804,7 +843,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 else:
                     progress("transcribe", route=route.id)
                     result = yield from engine.infer(route, context, local_failure or failure)
-                    if route.backend != "local":
+                    if not (adapter or scripted):
                         following = route_plan.routes[selected_index + 1:]
                         candidates = [(s.route, price_refs[s.route.id]) for s in following
                                       if s.route.backend != "local" and s.region_policy == selected.region_policy]
@@ -860,7 +899,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 projection = project(rows, planned.plan, segmentation.speech_map, job_id=job_id,
                                      references=(inference_ref, planned.record, segmentation.record),
                                      language=languages[0] if languages else None)
-                native_language = bool(adapter and adapter.native_language)
+                native_language = bool(adapter and adapter.native_language) or bool(
+                    scripted and result.observation and result.observation.data.get("language"))
                 projection = yield from select_layers_stage(projection, text_ref=text_pass, timing_ref=timing_pass,
                     language_ref=language_pass or (text_pass if languages or native_language else None),
                     language_basis="identified" if language_pass else "supplier-hint" if languages
@@ -919,7 +959,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 primary = (planned, segmentation, projection, projection_ref, inference_ref, status)
             if decision:
                 observations_by_reading[selection] = (planned, projection, projection_ref, inference_ref)
-            if inference_ref and route.backend != "local" and inference_ref == result.evidence:
+            if inference_ref and not (adapter or scripted) and inference_ref == result.evidence:
                 cloud_outputs.append((entry, result, context, segmentation, projection, text_pass if text_entry else None,
                                       language_pass, window_languages))
         if any(result.status is Processing.CANCELLED for _, result, *_ in cloud_outputs):
@@ -1000,7 +1040,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 observations_by_reading[entry["route"]] = (enriched.planned, updated, updated_ref, inference)
         if primary:
             planned, segmentation, projection, projection_ref, inference_ref, status = primary
-            speaker_requests = observations.records[inference_ref.path].data.get("requests", ()) if inference_ref else ()
+            inference_data = observations.records[inference_ref.path].data if inference_ref else {}
+            speaker_requests = inference_data.get("speaker_observations", inference_data.get("requests", ()))
             speakers = speaker_layer("require" if policy.diarization else (policy.features or {}).get(
                 "speakers", {}).get("mode"), speaker_requests, text_available=any(
                 p["kind"] == "transcribe" and p["status"]["processing"] == "succeeded" for p in passes))
@@ -1041,6 +1082,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                             arguments={"reason": layer.get("reason"), "route": layer.get("reading")}))
                         if result_kind is not ResultKind.NONE:
                             result_kind = ResultKind.PARTIAL
+            if inference_data.get("route_kind") == fixture.BACKEND and processing is Processing.FAILED and not projection.utterances:
+                result_kind = ResultKind.NONE
             status = replace(status, processing=processing, result_kind=result_kind)
             passes_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-passes", PRODUCER,
                 {"primary_projection_id": str(projection.header.id) if projection else None}, status,

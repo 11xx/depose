@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from decimal import Decimal
 
+from .adapters import fixture
 from .adapters.local import observed_local_model
 from .cloud_generation import _cost, export_request
 from .domain import ChunkPlan, Coverage, Reference, ReviewFlag, SchemaError, Sha256, Utterance
@@ -223,7 +224,7 @@ def _total(amounts):
 
 
 def _reading_cost(data, inference, supplied):
-    if data.get("route_kind") == "local":
+    if data.get("route_kind") in ("local", fixture.BACKEND):
         estimated = _cost(data.get("estimated_cost_usd"))
         actual = _cost(data.get("actual_cost_usd"))
     else:
@@ -274,6 +275,8 @@ def _reading(artifact, header, rows, records, attempts, pass_entry, contribution
     model = observed_local_model(data) if local else _reported(successful, "reported_model")
     recorded = _recorded_inference(summary, artifact, header)
     identity = {key: data.get(key) or (recorded or {}).get(key) for key in _PRODUCER_FIELDS.split()}
+    if data.get("route_kind") == fixture.BACKEND:
+        identity.update(fixture_sha256=data.get("fixture_sha256"), fixture_script=data.get("fixture_script"))
     producer = {**identity, "recorded_inference": recorded,
                 "projection": header.producer.to_dict(), "inference": _ref(inference), "route": route,
                 "requested_model": data.get("requested_model", data.get("model")),

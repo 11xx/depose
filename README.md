@@ -153,6 +153,9 @@ revisions in place of the placeholders, or import a model
 with its manifest. CPU runtimes are available through `--profile cpu`. See
 [local assets](docs/local-runtime.md) for installation and model contracts.
 
+For offline caller tests, the [scripted fixture backend](docs/fixture-engine.md)
+runs the transcription pipeline with synthetic readings.
+
 ## The request
 
 Every call is one request: a value for every field of one table. The

@@ -179,7 +179,7 @@ a list as `KEY=a,b`.
 | `routing.cloud` | true or false | true | `--cloud`, `--no-cloud` | Allow routes that send audio off the machine |
 | `routing.zdr` | true or false | false | `--zdr`, `--no-zdr` | Require catalog ZDR eligibility and send `provider.zdr: true` on OpenRouter uploads |
 | `routing.offline` | true or false | false | `--offline`, `--no-offline` | Local source and local engines only, with no model download |
-| `routing.backend` | auto, local, openai, openrouter or elevenlabs | `auto` | `--backend` | Restrict automatic selection to one backend; `auto` follows routing.prefer |
+| `routing.backend` | auto, local, openai, openrouter, elevenlabs or fixture | `auto` | `--backend` | Restrict automatic selection to one backend; `auto` follows routing.prefer |
 | `routing.preset` | text | `balanced` | `--preset` | Catalog preset whose candidates automatic selection tries |
 | `routing.sort` | preset or speed | `preset` | `--sort` | Order of a preset's cloud candidates: as the preset lists them, or fastest first |
 | `routing.for` | text | unset | `--for` | Use case whose designated catalog model is the route |

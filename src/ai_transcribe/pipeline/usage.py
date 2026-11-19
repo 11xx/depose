@@ -10,6 +10,7 @@ from math import isfinite
 from pathlib import Path
 
 from .. import _durability, catalog
+from ..adapters.fixture import ROUTE as FIXTURE_ROUTE
 from ..catalog.openrouter import corroborated_model
 from ..domain import ErrorCode, Problem, Processing, ProviderFailure, cost_upper_bound, json_bytes
 from ..request import CALLER_TAG, RETENTION
@@ -117,7 +118,7 @@ class Call:
             models.add(candidate.structured_timing.reported_model)
         if public_model:
             models.add(public_model)
-        if route not in cloud_routes and route not in local and not public_model:
+        if route != FIXTURE_ROUTE and route not in cloud_routes and route not in local and not public_model:
             route = None
         costs = self.cost
         measurements = {

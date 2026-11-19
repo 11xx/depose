@@ -127,6 +127,9 @@ def primary_reading(records):
 
 def reading_language(data, header, records):
     """Return a single language supplied by the primary reading or its bound language pass."""
+    from .adapters.fixture import BACKEND
+    if data.get("route_kind") == BACKEND:
+        return data.get("language")
     if data.get("route_kind") != "local":
         return consensus(item.get("language") for item in data.get("requests", ())
                          if item.get("status") == "succeeded")

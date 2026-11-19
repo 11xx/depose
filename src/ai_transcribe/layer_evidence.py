@@ -168,7 +168,7 @@ def observe_layers(decision, layer_plan_ref, prepared, readings, observations, p
             outcome.update(confidence)
             references.extend(Reference.from_dict(ref) for ref in confidence.get("suppliers", ()))
         elif name == "speakers":
-            requests = inference.data.get("requests", ())
+            requests = inference.data.get("speaker_observations", inference.data.get("requests", ()))
             outcome.update(speaker_layer(spec["mode"], requests, text_available=True))
             claims = _claims(planned.plan, projection, requests)
             basis = (prepared.content.sha256, prepared.samples, prepared.sample_rate, prepared.clock)

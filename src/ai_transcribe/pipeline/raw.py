@@ -2,6 +2,7 @@
 import math
 from fractions import Fraction
 
+from ..adapters import fixture
 from ..adapters.cloud import cloud_adapter
 from ..domain import EngineLimits, SampleClock
 from ..prepare import PreparedAudio
@@ -12,7 +13,7 @@ SAMPLE_RATE = 1000
 
 
 def eligible(request, policy, facts):
-    return (request[RETENTION] != "evidence"
+    return (request["routing.backend"] != fixture.BACKEND and request[RETENTION] != "evidence"
             and facts.duration <= min(30, request["audio.chunk_seconds"])
             and len(facts.streams) == 1
             and not request["routing.also"]
