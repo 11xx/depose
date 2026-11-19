@@ -98,6 +98,8 @@ def bundle(directory, descriptor, mode):
     passes, segments, cells = [energy], [], []
     failures = {"aed-failed": ("failed", "detector-failed"),
                 "aed-invalid-scores": ("failed", "invalid-scores"),
+                "aed-input-changed": ("failed", "input-changed"),
+                "aed-cancelled": ("failed", "cancelled"),
                 "aed-unavailable": ("unavailable", "provider-unavailable"),
                 "cuda-unavailable": ("unavailable", "provider-unavailable"),
                 "success-no-track": ("succeeded", None)}
@@ -163,6 +165,8 @@ def bundle(directory, descriptor, mode):
         passes.append(unrequested(learned, samples))
         cells = [{"span": span(0, samples), "labels": [
             {"pass_id": "energy", "label": "other", "mean": 1.0, "maximum": 1.0}]}]
+    if mode == "uncertain":
+        next(state for state in learned["states"] if state["label"] == "speech")["state"] = "uncertain"
     if mode == "aed-only":
         passes[0] = unrequested(energy, samples)
         (directory / "energy.track").unlink()

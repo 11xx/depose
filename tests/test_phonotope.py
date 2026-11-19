@@ -26,6 +26,35 @@ from support.phonotope_fixture import CPU_IDENTITY
 from support.phonotope import native_executable, retain_evidence_document
 
 
+def test_detector_bundle_accepts_the_supported_summary_and_evidence_shapes(tmp_path):
+    from subprocess import CompletedProcess
+    from ai_transcribe.domain import SampleClock
+    from ai_transcribe.phonotope import _bundle, _invoke
+    from support.phonotope_fixture import canonical, summary
+
+    reference = SimpleNamespace(samples=480_000, sample_rate=16_000, clock=SampleClock(0, 1 / 16_000),
+                                content=SimpleNamespace(sha256="ab" * 32))
+    descriptor = {"samples": reference.samples, "sample_rate": reference.sample_rate, "format": "s16le-mono",
+                  "pcm_sha256": reference.content.sha256, "clock": reference.clock.to_dict()}
+    for mode in ("conflict", "cpu-identity", "energy", "partial", "aed-unavailable", "tail",
+                 "aed-invalid-scores", "presence", "uncertain", "aed-input-changed", "aed-cancelled"):
+        directory = tmp_path / mode
+        bundle(directory, descriptor, mode)
+        reported = summary(directory)
+        envelope = canonical({"schema": "phonotope-cli/1", "status": "ok", "operation": "verify", "result": reported})
+
+        def verify(arguments, *, timeout):
+            assert arguments == ["verify", str(directory), "--json"]
+            return CompletedProcess(arguments, 0, stdout=envelope)
+
+        verified = _invoke(SimpleNamespace(run=verify), ["verify", str(directory), "--json"], "verify", 30)
+        assert verified == reported
+        document, body, inventory = _bundle(directory, verified, reference)
+        assert document == json.loads(read_bytes(directory / "evidence.json"))
+        assert body == read_bytes(directory / "manifest.json")
+        assert inventory == json.loads(body)["files"]
+
+
 def test_native_frame_view_rejects_changed_track_bytes(audio, tmp_path):
     from ai_transcribe.phonotope import _map
 
