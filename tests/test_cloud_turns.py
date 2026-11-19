@@ -208,3 +208,92 @@ def test_turn_assembly_preserves_qualified_rows_and_limits_provider_spans_to_reg
     assert result == [{"text": "qualified", "_source_index": 0, "start": 0.125, "end": 0.25,
                        "speaker": "chunk c1 speaker 0", "speaker_scope": "chunk-local", "speaker_id": 0}]
     assert evidence["reason"] == "qualified-timing-keeps-provider-segments"
+
+
+def test_turn_regrouping_requires_two_recurrent_speakers_and_exact_input_bounds():
+    from ai_transcribe.cloud_turns import regroup
+
+    plan, _ = fixture()
+    chunk = replace(plan.chunks[0], core_end=1, input_end=1)
+    options = {"regroup_max_gap_seconds": .375, "regroup_max_fragment_seconds": .25}
+    baseline = [
+        {"text": "one", "speaker": "a", "start": 0, "end": .125},
+        {"text": "two", "speaker": "b", "start": 0, "end": .25},
+        {"text": "three", "speaker": "a", "start": .5, "end": .625},
+        {"text": "four", "speaker": "b", "start": .625, "end": .875},
+    ]
+
+    def read(segments):
+        try:
+            return regroup({"segments": segments}, chunk, options)
+        except (IndexError, TypeError, KeyError, ValueError) as error:
+            pytest.fail(f"Regrouping failed to preserve qualified source fragments: {error}")
+
+    for final_start, final_end in ((.625, .875), (.625, .625)):
+        segments = [*baseline[:3], {**baseline[-1], "start": final_start, "end": final_end}]
+        turns, evidence = read(segments)
+        assert turns == [
+            {"text": "one three", "speaker": "a", "start": 0, "end": .625, "fragment_indices": [0, 2]},
+            {"text": "two four", "speaker": "b", "start": 0, "end": final_end, "fragment_indices": [1, 3]},
+        ]
+        assert evidence == {
+            "rule": "chunk-local-alternating-fragments/1", "speaker_scope": "chunk-local",
+            "options": options, "input_segments": 4, "output_turns": 2,
+            "groups": [{"source_indices": [0, 1, 2, 3], "turns": turns}],
+        }
+
+    for offset, change in (
+        (0, {"speaker": None}), (0, {"speaker": "  "}), (0, {"speaker": False}),
+        (0, {"speaker": {"name": "a"}}), (0, {"text": "one."}),
+        (0, {"start": -.125}), (2, {"start": True, "end": 1}),
+        (0, {"start": False}), (0, {"end": True}),
+        (0, {"start": "0"}), (0, {"end": "0.125"}),
+        (2, {"speaker": "c"}), (2, {"start": .625, "end": .75}),
+        (1, {"end": .125}), (2, {"end": .875}),
+    ):
+        segments = [{**item, **change} if i == offset else item for i, item in enumerate(baseline)]
+        turns, evidence = read(segments)
+        assert evidence["groups"] == []
+        assert [item["text"] for item in turns] == [item["text"] for item in segments]
+        assert [item["fragment_indices"] for item in turns] == [[0], [1], [2], [3]]
+
+    for voices, starts in ((("a", "a", "b", "b"), (0, .125, .25, .375)),
+                           (("a", "b", "a", "b"), (0, .25, .125, .375)),
+                           (("a", "b", "c", "a", "b"), (0, .125, .25, .375, .5))):
+        segments = [{"text": str(i), "speaker": voice, "start": onset, "end": onset + .125}
+                    for i, (voice, onset) in enumerate(zip(voices, starts, strict=True))]
+        turns, evidence = read(segments)
+        assert evidence["groups"] == []
+        assert [item["fragment_indices"] for item in turns] == [[i] for i in range(len(starts))]
+
+    for final_end in (1, 1.125):
+        segments = [baseline[0], {**baseline[1], "start": .25, "end": .5}, baseline[2],
+                    {**baseline[-1], "start": .875 if final_end > 1 else .75, "end": final_end}]
+        turns, evidence = read(segments)
+        expected_indices = [[0, 2], [1, 3]] if final_end == 1 else [[0], [1], [2], [3]]
+        assert [item["fragment_indices"] for item in turns] == expected_indices
+        assert bool(evidence["groups"]) is (final_end == 1)
+
+    segments = [baseline[0], {**baseline[1], "end": .125},
+                {**baseline[2], "start": .375, "end": .625},
+                {**baseline[3], "start": .4375, "end": .5},
+                {"text": "five", "speaker": "a", "start": .9375, "end": 1}]
+    turns, evidence = read(segments)
+    assert [item["fragment_indices"] for item in turns] == [[0, 2], [1, 3], [4]]
+    assert evidence["groups"][0]["source_indices"] == [0, 1, 2, 3]
+
+    whitespace = [{**item, "speaker": "  "} if item["speaker"] == "a" else item for item in baseline]
+    turns, evidence = read(whitespace)
+    assert [item["fragment_indices"] for item in turns] == [[0], [1], [2], [3]]
+    assert evidence["groups"] == []
+
+    third = {"text": "outside", "speaker": "c", "start": .625, "end": .75}
+    turns, evidence = read([*baseline, third])
+    assert [item["fragment_indices"] for item in turns] == [[0, 2], [1, 3], [4]]
+    assert evidence["groups"][0]["source_indices"] == [0, 1, 2, 3]
+
+    at_gap = [baseline[0], {**baseline[1], "end": .125}, baseline[2],
+              {**baseline[-1], "start": .5, "end": .625}]
+    turns, evidence = read(at_gap)
+    assert [item["fragment_indices"] for item in turns] == [[0, 2], [1, 3]]
+    assert evidence["groups"][0]["source_indices"] == [0, 1, 2, 3]

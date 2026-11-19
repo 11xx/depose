@@ -225,3 +225,111 @@ def test_merged_region_labels_keep_the_strongest_observation_and_first_tie():
     music = RegionLabel("music", first, 0.2)
     regions = tuple(SimpleNamespace(labels=labels) for labels in ((weak, music), (strongest,), (tie,)))
     assert _labels(regions) == (strongest, music)
+
+
+def test_frame_track_keeps_exact_native_cells_and_vetoes_uncertain_audio(tmp_path):
+    from types import SimpleNamespace
+    from ai_transcribe.domain import IdKind, OpaqueId, SpeechMap, SpeechRegion
+    from ai_transcribe.regions import _frame_track
+    from support.phonotope_fixture import track
+
+    columns = [{"label": name, "kind": "sigmoid-uncalibrated"} for name in ("speech", "singing")]
+    scores = [(0, .125), (.25, 0), (0, .25), (.125, 0), (.375, 0), (.5, 0), (.125, 0), (.125, 0)]
+    native = track(tmp_path, "vocal.track", columns, scores)
+    evidence = {"schema": "phonotope-vocal-track/1", "frame_grid": {"origin_samples": 0, "hop_samples": 2},
+                "samples": 15, "sample_rate": 8, "track": native, "reference": {"path": "vocal.track"},
+                "trusted_spans": [{"start": 0, "end": 12}, {"start": 14, "end": 15}]}
+    selected = Selection.SELECTED
+    non_speech = Classification.NON_SPEECH
+    regions = tuple(
+        SpeechRegion(OpaqueId.mint(IdKind.RECORD), start, end, kind, selection, "synthetic classification")
+        for start, end, kind, selection in (
+            (0, .5, non_speech, selected), (.5, .75, Classification.UNKNOWN, selected),
+            (.75, 1, non_speech, Selection.UNKNOWN), (1, 1.25, Classification.SPEECH, selected),
+            (1.25, 1.875, non_speech, selected),
+        )
+    )
+    mapped = SpeechMap(OpaqueId.mint(IdKind.SEGMENTATION), 1.875, DETECTOR, (), regions)
+    reference = SimpleNamespace(samples=15, sample_rate=8)
+    policy = RegionPolicy(vocal_threshold=.25)
+
+    def read(supplied, *, veto=True):
+        options = {} if supplied is None else {"vocal_evidence": supplied}
+        from dataclasses import replace
+        detected = SimpleNamespace(speech_map=replace(mapped, options=options),
+                                   vocal_path=tmp_path / "vocal.track")
+        return _frame_track(detected, reference, policy, veto=veto)
+
+    def cells(veto):
+        try:
+            rows = read(evidence, veto=veto)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Qualified native frames did not retain their partition: {error}")
+        return [(r["start"], r["end"], r["first_frame"], r["end_frame"], r["decision"],
+                 r["minimum"], r["maximum"], r["score"]) for r in rows]
+
+    edges = [(0, 2, 0, 1, "trusted-low", .125, .125, .125),
+             (2, 4, 1, 2, "trusted-high", .25, .25, .25)]
+    tail = [(12, 14, 6, 7, "untrusted-or-vetoed", .125, .125, None),
+            (14, 15, 7, 8, "trusted-low", .125, .125, .125)]
+    assert cells(True) == [*edges,
+        (4, 10, 2, 5, "untrusted-or-vetoed", .125, .375, None),
+        (10, 12, 5, 6, "trusted-high", .5, .5, .5), *tail]
+    assert cells(False) == [*edges,
+        (4, 8, 2, 4, "untrusted-or-vetoed", .125, .25, None),
+        (8, 12, 4, 6, "trusted-high", .375, .5, .5), *tail]
+
+    from dataclasses import replace
+    separated = replace(mapped, regions=(
+        *mapped.regions[:2], replace(mapped.regions[2], selection=selected),
+        mapped.regions[3], mapped.regions[4],
+    ), options={"vocal_evidence": evidence})
+    detected = SimpleNamespace(speech_map=separated, vocal_path=tmp_path / "vocal.track")
+    assert [(r["first_frame"], r["end_frame"], r["decision"]) for r in _frame_track(detected, reference, policy)] == [
+        (0, 1, "trusted-low"), (1, 2, "trusted-high"), (2, 3, "untrusted-or-vetoed"),
+        (3, 4, "trusted-low"), (4, 5, "untrusted-or-vetoed"), (5, 6, "trusted-high"),
+        (6, 7, "untrusted-or-vetoed"), (7, 8, "trusted-low"),
+    ]
+
+    for supplied in (None, {}, {**evidence, "schema": "invalid"}):
+        try:
+            assert read(supplied) == []
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Missing or unsupported native frame evidence did not fall back: {error}")
+    for field, value in (("samples", 16), ("sample_rate", 4)):
+        with pytest.raises(ValueError, match="vocal frames must describe the prepared reference"):
+            read({**evidence, field: value})
+
+
+def test_skip_runs_protect_untrusted_frames_and_pad_only_positive_spans():
+    from ai_transcribe.regions import _skip_runs
+
+    def cell(left, right, score):
+        return {"start": left, "end": right, "first_frame": left, "end_frame": right, "score": score}
+
+    track = [cell(0, 1, .125), cell(1, 3, .125), cell(3, 4, None), cell(4, 7, .25),
+             cell(7, 9, .125), cell(9, 12, .75), cell(12, 15, .125)]
+    policy = RegionPolicy(vocal_threshold=.25, min_skip_seconds=.25, bridge_seconds=.25, padding_seconds=.125)
+    try:
+        result = _skip_runs(track, policy, 8)
+    except (IndexError, KeyError, TypeError, ValueError) as error:
+        pytest.fail(f"Qualified native skip runs did not retain their exact bounds: {error}")
+    assert result == [
+        {"start": 1, "end": 2, "candidate_span": {"start": 0, "end": 3}, "candidate_frame_range": [0, 3]},
+        {"start": 13, "end": 14, "candidate_span": {"start": 12, "end": 15}, "candidate_frame_range": [12, 15]},
+    ]
+    from dataclasses import replace
+    assert _skip_runs([cell(0, 2, .125)], replace(policy, bridge_seconds=0), 8) == []
+    assert _skip_runs([cell(0, 1, .125)], replace(policy, bridge_seconds=0, padding_seconds=0), 8) == []
+    assert _skip_runs([cell(0, 2, .125)], replace(policy, bridge_seconds=0, padding_seconds=0), 8) == [
+        {"start": 0, "end": 2, "candidate_span": {"start": 0, "end": 2}, "candidate_frame_range": [0, 2]},
+    ]
+
+    bridge_policy = replace(policy, padding_seconds=0)
+    bridge_track = [cell(0, 2, .125), cell(2, 3, .75), cell(3, 5, .125),
+                    cell(5, 6, .75), cell(6, 9, .125), cell(9, 10, .75), cell(10, 12, .125)]
+    assert [(r["start"], r["end"]) for r in _skip_runs(bridge_track, bridge_policy, 8)] == [
+        (0, 2), (6, 9), (10, 12),
+    ]
+    first_frame_interior = [cell(0, 1, .75), cell(1, 3, .125), cell(3, 4, .75)]
+    assert _skip_runs(first_frame_interior, bridge_policy, 8) == []

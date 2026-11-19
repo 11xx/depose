@@ -893,3 +893,109 @@ def test_projected_words_preserve_owned_fragments_metadata_and_exact_supplier_bo
     assert {(f.reason.partition(":")[0], f.utterance_id) for f in result.flags} >= {
         ("alignment-unmatched-unit", owned.id), ("text-in-non-vocal-region", boundary.id),
     }
+
+def test_projection_rejects_cores_that_cross_their_selected_region():
+    plan, speech_map = fixture()
+    left, right = plan.chunks
+    for chunks in ((replace(left, core_end=2.25),), (replace(right, core_start=1.75),)):
+        with pytest.raises((ProviderFailure, TypeError, KeyError, AttributeError)) as caught:
+            projection(replace(plan, chunks=chunks), speech_map, [])
+        problem = getattr(caught.value, "problem", None)
+        assert problem is not None
+        assert problem.field == "projection"
+        assert problem.message == "Executable cores must belong to selected map regions"
+
+
+def test_projection_keeps_optional_native_bounds_and_requires_both_review_thresholds():
+    plan, speech_map = fixture([Classification.NON_SPEECH])
+    [chunk] = plan.chunks
+    policy = ReviewPolicy(no_speech_threshold=.6, low_logprob_threshold=-1)
+    rows = [
+        segment(chunk, "no speech data", no_speech_prob=None, avg_logprob=-2),
+        segment(chunk, "no log probability", no_speech_prob=.9, avg_logprob=None),
+        segment(chunk, "threshold probability", no_speech_prob=.6, avg_logprob=-2),
+        segment(chunk, "threshold logarithm", no_speech_prob=.9, avg_logprob=-1),
+        segment(chunk, "qualified review", no_speech_prob=.9, avg_logprob=-2),
+        segment(chunk, " ", start=0, end=.5),
+        segment(chunk, "missing start", start=None, end=1),
+        segment(chunk, "missing end", start=1, end=None),
+        segment(chunk, "words", words=[
+            {"word": "left missing", "start": None, "end": 1.25},
+            {"word": "right missing", "start": .75, "end": None},
+        ]),
+    ]
+    try:
+        result = projection(plan, speech_map, [start(chunk), *rows, end(chunk)], review=policy, text_ownership=False)
+    except (AttributeError, KeyError, TypeError, ValueError, ProviderFailure) as error:
+        pytest.fail(f"Qualified optional native evidence did not project: {error}")
+    assert [u.text for u in result.utterances] == [row["native"]["text"] for row in rows]
+    assert [(u.start, u.end, u.timing_origin) for u in result.utterances[-3:]] == [
+        (5, 7, TimingOrigin.CHUNK_ONLY), (5, 7, TimingOrigin.CHUNK_ONLY), (5.25, 5.75, TimingOrigin.ENGINE),
+    ]
+    assert [(w.text, w.start, w.end, w.timing_origin) for w in result.utterances[-1].words] == [
+        ("left missing", None, None, TimingOrigin.UNTIMED), ("right missing", None, None, TimingOrigin.UNTIMED),
+    ]
+    by_id = {u.id: u.text for u in result.utterances}
+    reviewed = [(flag.reason.partition(":")[0], by_id[flag.utterance_id]) for flag in result.flags
+                if flag.utterance_id in by_id]
+    assert [text for reason, text in reviewed if reason == "no-speech-low-logprob"] == ["qualified review"]
+    assert [text for reason, text in reviewed if reason == "text-in-non-vocal-region"] == [
+        row["native"]["text"] for row in rows if row["native"]["text"].strip()
+    ]
+
+
+def test_projection_keeps_active_labels_but_never_activates_absent_detector_labels():
+    plan, speech_map = fixture(clock=SampleClock(-1, .01))
+    left, right = plan.chunks
+    first, last = speech_map.regions
+    labels = tuple(RegionLabel(name, P, .8) for name in ("speech", "singing", "music", "silence", "other", "traffic"))
+    first = replace(first, labels=labels)
+    last = replace(last, labels=labels)
+    rows = [start(left), segment(left, "first", start=1, end=2), end(left),
+            start(right), segment(right, "second", start=1, end=1), end(right)]
+    for allowed in ("speech", "singing", "music", "silence", "other"):
+        mapped = replace(speech_map, options={"label_regions": [first.to_dict(), last.to_dict()],
+                                            "active_labels": {str(first.id): [allowed]}})
+        try:
+            result = projection(plan, mapped, rows, text_ownership=False)
+        except (AttributeError, KeyError, TypeError, ValueError, ProviderFailure) as error:
+            pytest.fail(f"Qualified optional native evidence did not project: {error}")
+        earlier, boundary = result.utterances
+        assert earlier.region_ids == (first.id,) and boundary.region_ids == (last.id,)
+        assert [label.label for label in earlier.labels] == [allowed, "traffic"]
+        assert boundary.labels == labels
+        assert result.vocal_intervals == (((-1, 1),) if allowed in ("speech", "singing") else ())
+
+
+def test_projection_gap_reviews_use_positive_overlap_and_classified_evidence():
+    plan, speech_map = fixture([Classification.UNKNOWN, Classification.NON_SPEECH],
+                               [Selection.SELECTED, Selection.NOT_SELECTED])
+    [chunk] = plan.chunks
+    first, last = speech_map.regions
+    middle = replace(first, id=OpaqueId.mint(IdKind.RECORD), start=.5, end=1.5, classification=Classification.SPEECH)
+    before = replace(first, end=.5)
+    after = replace(last, start=1.5, end=2)
+    farther = replace(last, start=2)
+    mapped = replace(speech_map, options={
+        "region_policy": {},
+        "label_regions": [r.to_dict() for r in (before, middle, after, farther)],
+        "disagreements": [conflict("presence", "speech", 50, 150)],
+        "selection_decisions": {str(last.id): {"reason": "synthetic decision"}},
+    })
+    rows = [start(chunk), segment(chunk, "inside", start=.5, end=1.5), end(chunk)]
+    try:
+        result = projection(plan, mapped, rows, text_ownership=False)
+    except (AttributeError, KeyError, TypeError, ValueError, ProviderFailure) as error:
+        pytest.fail(f"Qualified optional native evidence did not project: {error}")
+    assert [(c.start, c.end, c.state) for c in result.coverage] == [
+        (5, 5.5, CoverageState.CLASSIFICATION_UNKNOWN),
+        (5, 5.5, CoverageState.TRANSCRIBED_EMPTY),
+        (6.5, 7, CoverageState.TRANSCRIBED_EMPTY),
+        (7, 9, CoverageState.NOT_SELECTED),
+    ]
+    excluded = result.coverage[-1]
+    assert excluded.decision == {"reason": "synthetic decision", "context_only": [{"window": chunk.id, "start": 7, "end": 8}]}
+    [item] = result.utterances
+    asserted_conflicts = [(flag.utterance_id, flag.coverage_id) for flag in result.flags
+                          if flag.reason.startswith("region-conflict:")]
+    assert asserted_conflicts == [(item.id, None)]
