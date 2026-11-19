@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import catalog, everyday
+from .adapters.contract import join_utterances
 from .domain import ErrorCode, Problem, cost_upper_bound
 from .evidence import _projection
 from .everyday import Outcome
@@ -89,7 +90,7 @@ def result(operation: str, outcome: Outcome) -> Result:
     if primary:
         route = primary["route"]
         _, rows = _projection(everyday._artifact_bytes(outcome.bundle, manifest, primary["projection"]["path"]))
-        text = " ".join(row.text.strip() for row in rows if row.kind == "utterance" and row.text.strip())
+        text = join_utterances(row.text for row in rows if row.kind == "utterance")
         inference = primary["inference"] and next(
             (r for r in records if f"records/{r.id}.json" == primary["inference"]["path"]), None)
         if inference and route and route.startswith("local:"):

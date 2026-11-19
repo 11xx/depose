@@ -1,11 +1,15 @@
 """Observation fields on cloud transcription responses."""
 from ..cloud_text import text_segments
-from .contract import Reading
+from .contract import Reading, join_utterances
 
 
-def observations(route, raw, *, segments=(), evidence=None):
+def observations(route, raw, *, segments=None, evidence=None):
     events = raw.get("events")
-    return Reading(route, text=raw.get("text"), segments=tuple(segments),
+    text = raw.get("text")
+    if not isinstance(text, str):
+        # Use response order even when the timed projection regroups turns by speaker.
+        text = join_utterances(s["text"] for s in text_segments(raw)) if segments is not None else None
+    return Reading(route, text=text, segments=tuple(segments or ()),
                    events=tuple(e for e in events if isinstance(e, dict)) if isinstance(events, list) else (),
                    language=raw.get("language"), usage=raw.get("usage"), reported_model=raw.get("model"),
                    reported_provider=raw.get("provider"), evidence=evidence or {})

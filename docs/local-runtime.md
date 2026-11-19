@@ -544,6 +544,12 @@ after alignment, while retaining the full hypothesis and its text. It does not
 trim text, stop generation or change an EOS-complete window's outcome.
 Repetitive lyrics and chants remain supplied content.
 
+The adapter reading joins separate worker utterances at their segment boundaries.
+It supplies a language when the window records agree and each window supplying
+text carries a language annotation. Transformer hypothesis and alignment records
+describe the language used for that window. The retained language source
+distinguishes a language identified in an earlier pass from a supplied hint.
+
 Every hypothesis retains the full generated sequence, generated-token count
 excluding the prompt but including EOS, the bound, `limit_reached`,
 `eos_reached` and `stop_reason`. A bound hit without EOS emits a typed

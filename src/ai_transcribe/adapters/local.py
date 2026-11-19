@@ -10,7 +10,7 @@ from ..local.families import ALIGNER_MAX_INPUT_SECONDS, COHERE_MAX_INPUT_SECONDS
 from ..local.transformer_worker import ALIGN_DECODING, COHERE_DECODING
 from ..local.worker import LID_DECODING, WorkerRequest
 from ..stage_tools import invalid, json_object
-from .contract import ProviderAdapter, Reading
+from .contract import ProviderAdapter, Reading, join_utterances
 
 DEFAULT_ENGINE = "faster-whisper"
 LANGUAGE_PROBE = DEFAULT_ENGINE
@@ -75,14 +75,25 @@ class LocalAdapter(ProviderAdapter[ChunkPlan, WorkerRequest, WorkerOptions, dict
 
     def read(self, route, response, **context):
         rows = read_worker_output(response)
-        segments = tuple(row["native"] for row in rows if row["record"] == "segment")
+        segment_rows = [row for row in rows if row["record"] == "segment"]
+        segments = tuple(row["native"] for row in segment_rows)
         loaded = next((row for row in rows if row["record"] == "loaded"), {})
         requested_language = next((row.get("language") for row in rows if row["record"] == "request"), None)
-        language = next((row["native"].get("language") for row in rows if row["record"] == "chunk-info"), None)
-        text = [segment["text"] for segment in segments if isinstance(segment.get("text"), str)]
-        return Reading(route, text="".join(text) if text else None, segments=segments,
-                       language=language, reported_model=loaded.get("model_manifest_digest"),
-                       evidence={"loaded": loaded, "requested_language": requested_language}, stream=rows)
+        info = [row for row in rows if row["record"] == "chunk-info"]
+        hypotheses = [row for row in rows if row["record"] in ("hypothesis", "alignment")]
+        # The response annotation describes the worker's language for that window.
+        # Its retained language_source distinguishes identified input from a hint.
+        annotations = [(row["chunk"]["id"], row.get("language")) for row in hypotheses]
+        annotations += [(row["chunk"]["id"], row["native"].get("language")) for row in info]
+        languages = {value if isinstance(value, str) and value.strip() else None for _, value in annotations}
+        if {row["chunk"]["id"] for row in segment_rows} - {identifier for identifier, _ in annotations}:
+            languages.add(None)
+        language = next(iter(languages)) if len(languages) == 1 else None
+        text = join_utterances(s["text"] for s in segments if isinstance(s.get("text"), str))
+        return Reading(route, text=text or None, segments=segments,
+                       language=language, reported_model=loaded.get("model_manifest_digest"), stream=rows,
+                       evidence={"loaded": loaded, "requested_language": requested_language,
+                                 "native_language": info[0]["native"].get("language") if info else None})
 
 
 LOCAL = {

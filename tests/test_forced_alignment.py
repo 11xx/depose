@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from ai_transcribe.adapters.local import local_adapter
 from ai_transcribe.local import transformer_worker as worker
 from ai_transcribe.local.assets import write_json
 from ai_transcribe.local.runtime import load_lock
@@ -37,6 +38,9 @@ def test_align_exact_pcm_text_with_null_units_and_raw_predictions(job, tmp_path,
     assert units[0]["matched"] and not units[1]["matched"]
     assert units[1]["start"] is None and units[1]["reason"]
     assert next(row for row in rows if row["record"] == "segment")["native"]["timing_origin"] == "aligned"
+    reading = local_adapter("qwen3-align").read("local:qwen3-align", job["output_path"])
+    assert (reading.text, reading.language, reading.stream) == ("Example missing", "pt", tuple(rows))
+    assert reading.segments[0]["words"] == units
 
 
 def test_alignment_failure_has_its_own_typed_outcome(job, tmp_path, monkeypatch):

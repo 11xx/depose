@@ -1004,7 +1004,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     if any(row["record"] == "chunk-start" for row in rows):
         failure = None
     loaded = reading.evidence["loaded"] if reading else {}
-    language = (reading.evidence["requested_language"] or reading.language) if reading else None
+    language = (reading.evidence["requested_language"] or reading.evidence["native_language"]) if reading else None
     verified_row = next((row for row in rows if row["record"] == "model-verified"), {})
     model_verification = verified_row.get("verification", model_verification)
     evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,

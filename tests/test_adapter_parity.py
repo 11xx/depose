@@ -2,16 +2,22 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from ai_transcribe.adapters.local import local_adapter
+from ai_transcribe.adapters.openai import OPENAI
+from ai_transcribe.adapters.openrouter import OPENROUTER
 from ai_transcribe.cloud import HTTPResponse
 from ai_transcribe.domain import Sha256, json_bytes
 from ai_transcribe.engine import execute, result as result_document
 from ai_transcribe.evidence import read_bytes, verify_bundle
 from ai_transcribe.everyday import render
+from ai_transcribe.local import transformer_worker
 from ai_transcribe.provider import provide
 from support.cloud import TransportTools
+from support.cohere_route import engine_worker, install
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker, records, summary
@@ -130,6 +136,89 @@ def test_local_stream_reading(context, tmp_path):
         "language": data["inference"]["language"], "layers": {name: value.get("state") if value else None
                                                                for name, value in layers.items()},
     })
+
+
+@pytest.mark.landing_cases("openai:example-timed-None")
+@pytest.mark.parametrize("top_level", [None, "  Native\n text.  "])
+@pytest.mark.parametrize("route", ["openai:example-timed", "openrouter:example/steady"])
+def test_cloud_reading_preserves_supplied_text_and_segment_boundaries(context, route, top_level):
+    from ai_transcribe.catalog import cloud_candidates
+
+    request, policy, store = context
+    raw = {"segments": [{"text": "First."}, {"text": " Second."}]}
+    if top_level is not None:
+        raw["text"] = top_level
+    wire = json_bytes(raw)
+    backend, model = route.split(":", 1)
+    candidate = next(row for row in cloud_candidates() if row.backend == backend and row.model == model)
+    adapter = OPENAI if backend == "openai" else OPENROUTER
+    reading = adapter.read(route, raw, candidate=candidate, interval=SimpleNamespace(input_start=0, input_end=2),
+                           request_data={})
+    assert reading.text == (top_level if top_level is not None else "First. Second.")
+    assert reading.reported_model is reading.reported_provider is reading.language is None
+    assert not reading.events and all(not s["words"] for s in reading.segments)
+
+    outcome = execute(request.with_values({"routing.model": route}), store=store, policy=policy,
+                      runner=TransportTools(duration=2), http_transport=lambda _: HTTPResponse(200, wire))
+    document = result_document("run", outcome)
+    assert (document.status, document.text, document.reported_model) == ("succeeded", "First. Second.", None)
+    directory = Path(request["output.bundle_dir"])
+    original = next(r.data for r in records(directory) if r.kind == "cloud-request")
+    assert read_bytes(directory / original["response"]["path"]) == wire
+    assert verify_bundle(directory) == ()
+
+
+def test_transformer_reading_uses_emitted_windows(context, tmp_path, monkeypatch):
+    request, policy, store = context
+    install(policy, tmp_path)
+    calls = []
+    worker = engine_worker(policy, tmp_path, monkeypatch, calls)
+    texts = iter(("First.", "Second."))
+
+    class Backend:
+        def infer(self, audio, language):
+            assert language == "en"
+            text = next(texts)
+            return {"text": text, "raw": [text]}
+
+    monkeypatch.setattr(transformer_worker, "load_backend", lambda *args: Backend())
+    request = request.with_values({"routing.model": "local:cohere-transcribe", "routing.offline": True,
+                                   "hints.languages": ("en",)})
+    outcome = execute(request, store=store, policy=policy, worker=worker, runner=FakeTools(duration=36))
+    document = result_document("run", outcome)
+    assert (document.status, document.text) == ("succeeded", "First. Second.")
+    assert calls == ["cohere-transcribe"]
+
+    directory = Path(request["output.bundle_dir"])
+    files = json.loads(read_bytes(directory / "manifest.json"))["files"]
+    path = directory / next(item["path"] for item in files if item.get("role") == "worker-output")
+    stream = read_bytes(path)
+    rows = [json.loads(line) for line in stream.splitlines()]
+    adapter = local_adapter("cohere-transcribe")
+    reading = adapter.read(document.route, path)
+    assert (reading.text, reading.language, reading.stream) == ("First. Second.", "en", tuple(rows))
+    assert [s["text"] for s in reading.segments] == ["First.", "Second."]
+    assert not reading.events and all(not s["words"] for s in reading.segments)
+    assert reading.reported_model == next(r["model_manifest_digest"] for r in rows if r["record"] == "loaded")
+    assert reading.reported_provider is None
+    assert read_bytes(path) == stream and verify_bundle(directory) == ()
+    selection = next(r.data for r in records(directory) if r.kind == "layer-selection")
+    assert {u["language_basis"] for u in selection["units"]} == {"supplier-hint"}
+
+    # Conflicting or missing window annotations cannot establish a shared language.
+    hypotheses = [r for r in rows if r["record"] == "hypothesis"]
+    assert len(hypotheses) == 2 and all(r["language_source"] is None for r in hypotheses)
+    variant = tmp_path / "variant.jsonl"
+    for first, second in (("en", "pt"), ("en", None), (None, None)):
+        for row, value in zip(hypotheses, (first, second)):
+            if value is None:
+                row.pop("language", None)
+            else:
+                row["language"] = value
+        variant.write_bytes(b"".join(json_bytes(r) for r in rows if r["record"] != "loaded"))
+        reading = adapter.read(document.route, variant)
+        assert reading.language is reading.reported_model is None
+        assert reading.text == "First. Second."
 
 
 def compare(name, observed):

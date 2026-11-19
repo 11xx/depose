@@ -7,6 +7,11 @@ from typing import Protocol, TypeVar
 from ..domain import Sha256
 
 
+def join_utterances(texts):
+    """Collect nonblank utterances with the same boundaries as result text."""
+    return " ".join(text for text in (part.strip() for part in texts) if text)
+
+
 @dataclass(frozen=True)
 class AudioPayload:
     body: bytes
@@ -35,6 +40,7 @@ class Reading:
     Segments use the retained engine-output fields shared with installed workers.
     A missing field carries no observation. The projection maps intervals through
     the source clock, and the bundle keeps the original response or worker stream.
+    Language can describe an emitted hypothesis without implying language detection.
     """
 
     route: str

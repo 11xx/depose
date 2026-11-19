@@ -5,6 +5,11 @@ nonempty line of top-level text supplies one utterance. Flat word arrays supply
 timing only; they cannot supply chunk-only transcript text. Provider boundaries
 remain separate when speaker ownership is absent.
 
+The adapter reading preserves supplied top-level text verbatim. For a
+segment-only response, it joins the segment text in response order with
+utterance boundaries. The original response and the separately projected
+utterances keep their native text.
+
 MAI-Transcribe-2 requests `verbose_json`, segment and word granularities, and
 `provider.options.azure.diarization.enabled = true`. Diarization supplies
 chunk-local IDs for text assembly; it does not qualify native timing or establish
