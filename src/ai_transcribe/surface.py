@@ -344,8 +344,6 @@ def _reuse(identifier, store, call):
 def _replay_checkpoint(identifier, store, progress, measurement):
     call = measurement or usage.Call(Request.over({RETENTION: "evidence"}), "job run", progress, None)
     envelope = replace(job_result(identifier, store=store), operation="run")
-    if envelope.status.processing is not Processing.SUCCEEDED:
-        return envelope
     records = _replay_records(envelope)
     if not records or not any(record.kind == "transcription-passes" for record in records):
         return envelope

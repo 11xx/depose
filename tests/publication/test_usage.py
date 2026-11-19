@@ -10,7 +10,8 @@ import pytest
 from ai_transcribe import cli, commands, engine, everyday, surface
 from ai_transcribe.catalog import openrouter
 from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import IdKind, OpaqueId, Processing
+from ai_transcribe.domain import EvidenceManifest, IdKind, OpaqueId, Processing, ResultKind
+from ai_transcribe.evidence import read_bytes
 from ai_transcribe.jobs import AttemptOutcome
 from ai_transcribe.setups import resolve
 from support import FIXTURES
@@ -194,8 +195,9 @@ def test_exact_id_usage_follows_admitted_posts_and_verified_primary_reading(
     assert diagnostics not in ledger.read_text()
 
 
-def test_job_run_accounts_for_verified_checkpoint_without_redispatch(context, ledger, monkeypatch, tmp_path):
-    """A completed legacy job contributes one reuse row only when run."""
+@pytest.mark.parametrize("processing", [Processing.SUCCEEDED, Processing.CANCELLED])
+def test_job_run_accounts_for_verified_checkpoint_without_redispatch(context, ledger, monkeypatch, tmp_path, processing):
+    """Running a verified checkpoint records its reuse, even when the archived run was interrupted."""
     _, _, store = context
     with tarfile.open(FIXTURES / "checkpoint-6c685d7.tar.gz") as archive:
         archive.extractall(tmp_path, filter="data")
@@ -206,8 +208,14 @@ def test_job_run_accounts_for_verified_checkpoint_without_redispatch(context, le
     with monkeypatch.context() as patch:
         patch.setattr(OpaqueId, "mint", lambda kind: job if kind is IdKind.JOB else mint(kind))
         assert store.submit(saved).job_id == job
-    store.dispatch(job, route="provider-pipeline", request=saved,
-                   executor=lambda _: AttemptOutcome.from_dict(snapshot["outcome"]))
+    outcome = AttemptOutcome.from_dict(snapshot["outcome"])
+    if processing is Processing.CANCELLED:
+        path = tmp_path / "evidence" / "manifest.json"
+        manifest = EvidenceManifest.from_bytes(read_bytes(path))
+        status = replace(manifest.status, processing=processing, result_kind=ResultKind.PARTIAL)
+        path.write_bytes(replace(manifest, status=status).to_bytes())
+        outcome = replace(outcome, status=status)
+    store.dispatch(job, route="provider-pipeline", request=saved, executor=lambda _: outcome)
 
     def redispatch(*args, **kwargs):
         pytest.fail("completed job redispatched")
@@ -216,10 +224,10 @@ def test_job_run_accounts_for_verified_checkpoint_without_redispatch(context, le
     verified = surface.job_result(job, store=store)
     assert not ledger.exists()
     replay = surface.run(job, store=store, worker=redispatch, http_transport=redispatch)
-    assert replay.status.processing is Processing.SUCCEEDED
+    assert replay.status.processing is processing
     assert replay.data["manifest_sha256"] == verified.data["manifest_sha256"]
     row, = rows(ledger)
-    assert row["surface"] == "job run" and row["outcome"] == "succeeded" and row["reused"]
+    assert row["surface"] == "job run" and row["outcome"] == processing.value and row["reused"]
     assert row["route"] == "local:faster-whisper:cpu:large-v3"
     assert row["reported_model"] == "large-v3" and row["audio_seconds"] == 1
     assert all(row[key] == 0 for key in ("cloud_posts", "bytes_sent", "estimated_usd", "reported_usd"))

@@ -321,7 +321,7 @@ A resolved transcription with `receipt` or `evidence` appends one line to
 `$XDG_STATE_HOME/ai-transcribe/usage.jsonl` (default `~/.local/state`). The line
 covers the whole call, including retries, additional transcription passes,
 refusal or cancellation after request resolution, and running an existing
-transcription job from verified evidence, including completed historical jobs.
+transcription job from verified evidence, including a historical run that ended in cancellation.
 Queuing a job, planning, inspecting and rendering an existing bundle
 with `--render-only` add no transcription usage. Retention `none` exposes
 measurements in the result and writes no ledger. A hard kill or storage
