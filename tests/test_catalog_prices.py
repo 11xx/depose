@@ -3,12 +3,12 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe import catalog
-from ai_transcribe.catalog import presets
-from ai_transcribe.catalog.rows import Promotion
-from ai_transcribe.domain import ErrorCode
-from ai_transcribe.engines import CloudBudget
-from ai_transcribe.resolution import first_refusal
+from depose import catalog
+from depose.catalog import presets
+from depose.catalog.rows import Promotion
+from depose.domain import ErrorCode
+from depose.engines import CloudBudget
+from depose.resolution import first_refusal
 from support import catalog as synthetic
 from support.provider_list import rows
 from support.resolution import plan

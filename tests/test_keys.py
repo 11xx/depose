@@ -16,9 +16,9 @@ import httpx
 import pytest
 from support.everyday import run_with
 
-from ai_transcribe import cli, keys
-from ai_transcribe.domain import ProviderFailure
-from ai_transcribe.setups import resolve
+from depose import cli, keys
+from depose.domain import ProviderFailure
+from depose.setups import resolve
 
 SENTINEL = "sk-example-SENTINEL-0123456789abcdefghij"
 BACKENDS = ("openai", "openrouter", "elevenlabs")
@@ -28,7 +28,7 @@ ITEM = "service_ai-transcribe_provider_{backend}"
 
 def content(path: Path) -> bytes:
     """A file's bytes as stored, followed by its logical bytes when it is a compressed evidence file."""
-    from ai_transcribe._archive import PREFIX, read_bytes
+    from depose._archive import PREFIX, read_bytes
     stored = path.read_bytes()
     return stored + read_bytes(path) if stored.startswith(PREFIX) else stored
 
@@ -74,10 +74,10 @@ else echo "(@ao [], @ao [])"; fi
             (self.bin / tool).symlink_to(real)
         monkeypatch.setenv("PATH", f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin")
         monkeypatch.setattr(keys, "_tool", lambda name: shutil.which(name, path=str(self.bin)))
-        self.home = Path(os.environ["XDG_DATA_HOME"]) / "ai-transcribe"
+        self.home = Path(os.environ["XDG_DATA_HOME"]) / "depose"
         monkeypatch.setattr(keys, "data_directory", lambda: self.home)
         self.registry, self.key_files = self.home / "keys.toml", self.home / "keys"
-        self.settings = Path(os.environ["XDG_CONFIG_HOME"]) / "ai-transcribe" / "settings.toml"
+        self.settings = Path(os.environ["XDG_CONFIG_HOME"]) / "depose" / "settings.toml"
         self.settings.parent.mkdir(parents=True)
 
     def log_tools(self):
@@ -178,7 +178,7 @@ SOURCES = [recorded_pass, recorded_secret_service, recorded_file, recorded_comma
 def test_a_key_dispatch_finds_is_never_absent_in_a_plan(stores, configure):
     # Claim: planning and dispatch read one configuration. Rejects a plan-time check that knows fewer sources
     # than the resolver, which reports credential-absent for a key a request would be sent with.
-    from ai_transcribe.provider import ProviderBounds, ProviderPolicy, _credentials, provider_list
+    from depose.provider import ProviderBounds, ProviderPolicy, _credentials, provider_list
     assert _credentials(ProviderPolicy(resolve())) == dict.fromkeys(BACKENDS, "credential-absent")
     with pytest.raises(keys.KeyUnavailable) as absent:
         keys.resolve("openai")
@@ -264,7 +264,7 @@ def tone(path, seconds=1):
 def test_a_key_used_for_a_whole_transcription_reaches_no_file_output_or_child(stores, tmp_path, monkeypatch, capfd):
     # Claim: a key never leaks. Rejects a run that leaves the one-off variable in the environment its
     # children inherit, or writes the key into a bundle, the job store, a recipe or a log line.
-    from ai_transcribe.cloud import HTTPTransport
+    from depose.cloud import HTTPTransport
     stores.log_tools()
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", SENTINEL)
     sent = []
@@ -272,7 +272,7 @@ def test_a_key_used_for_a_whole_transcription_reaches_no_file_output_or_child(st
     def provider(request):
         sent.append(request.headers["authorization"])
         return httpx.Response(200, stream=httpx.ByteStream(b'{"text":"An example","usage":{"cost":0.001}}'))
-    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport",
+    monkeypatch.setattr("depose.surface.HTTPTransport",
                         lambda: HTTPTransport(transport=httpx.MockTransport(provider)))
     assert cli.main([str(tone(tmp_path / "tone.wav")), "--model", "openrouter:microsoft/mai-transcribe-2",
                      "--request-retention", "full", "--output-dir", str(tmp_path / "output")]) == 0
@@ -284,7 +284,7 @@ def test_a_key_used_for_a_whole_transcription_reaches_no_file_output_or_child(st
     assert holding(tmp_path, SENTINEL) == []
     assert SENTINEL not in os.environ.values()
     assert SENTINEL not in subprocess.run(["env"], capture_output=True, text=True, check=True).stdout
-    from ai_transcribe.local.runtime import isolated_environment
+    from depose.local.runtime import isolated_environment
     assert SENTINEL not in isolated_environment().values()
 
 
@@ -303,7 +303,7 @@ def test_a_locked_store_refuses_a_transcription_instead_of_hanging_it(stores, tm
 
 def test_a_transport_asks_a_backends_store_once(stores):
     # Rejects a job that waits out the store's timeout again for every chunk it sends.
-    from ai_transcribe.cloud import HTTPRequest, HTTPTransport, KeyRefused
+    from depose.cloud import HTTPRequest, HTTPTransport, KeyRefused
     assert keys.main(["use", "openai", f"pass:{ENTRY}"]) == 0
 
     def send():
@@ -385,7 +385,7 @@ def test_the_bare_group_prints_its_verbs_and_asks_no_store(stores, capsys):
     for arguments in (["key"], ["key", "--help"]):
         assert cli.main(arguments) == 0
         captured = capsys.readouterr()
-        assert captured.out.startswith("usage: ai-transcribe key VERB") and captured.err == ""
+        assert captured.out.startswith("usage: depose key VERB") and captured.err == ""
         for verb in ("list", "set BACKEND", "use BACKEND STORE", "forget BACKEND", "timeout SECONDS"):
             assert f"\n  {verb}" in captured.out
         assert str(stores.registry) in captured.out and SENTINEL not in captured.out
@@ -402,7 +402,7 @@ def test_keys_is_not_a_command_and_no_unknown_verb_asks_a_store(stores, capsys):
     for arguments in (["keys"], ["keys", "list"], ["keys", "set", "openai"], ["key", "keys"], ["key", SENTINEL]):
         assert cli.main(arguments) == 2
         captured = capsys.readouterr()
-        assert captured.out == "" and "ai-transcribe: invalid-request" in captured.err and SENTINEL not in captured.err
+        assert captured.out == "" and "depose: invalid-request" in captured.err and SENTINEL not in captured.err
     assert stores.called() == before
     assert stores.holding() == ["store/pass-example_openai-key", "store/ss-" + ITEM.format(backend="openrouter")]
 
@@ -446,7 +446,7 @@ def test_the_registry_is_private_owned_data_that_never_holds_a_key(stores, capsy
     assert keys.main(["use", "openrouter", f"pass:{ENTRY}"]) == 0
     assert keys.main(["use", "elevenlabs", "command", "example-helper", "--print"]) == 0
     assert keys.main(["timeout", "2.5"]) == 0
-    assert stores.registry == Path(os.environ["XDG_DATA_HOME"]) / "ai-transcribe" / "keys.toml"
+    assert stores.registry == Path(os.environ["XDG_DATA_HOME"]) / "depose" / "keys.toml"
     assert mode(stores.home) == 0o700 and mode(stores.registry) == 0o600
     assert mode(stores.key_files) == 0o700 and mode(stores.key_files / "openai") == 0o600
     text = stores.registry.read_text()
@@ -456,13 +456,13 @@ def test_the_registry_is_private_owned_data_that_never_holds_a_key(stores, capsy
         "openai": "file", "openrouter": f"pass:{ENTRY}", "elevenlabs": "command"}
     assert sorted(path.name for path in stores.home.rglob("*")) == ["keys", "keys.toml", "openai"]  # no scratch left
     # Claim: with the file store, the key is in exactly one place on disk.
-    assert stores.holding() == ["home/data/ai-transcribe/keys/openai"]
+    assert stores.holding() == ["home/data/depose/keys/openai"]
     out = capsys.readouterr().out
     assert "unencrypted on this disk" in out and SENTINEL not in out
     (stores.key_files / "openai").chmod(0o644)
     with pytest.raises(ValueError) as exposed:  # a key file other users can read is not trusted
         keys.resolve("openai")
-    assert "readable by other users" in str(exposed.value) and "ai-transcribe key forget openai" in str(exposed.value)
+    assert "readable by other users" in str(exposed.value) and "depose key forget openai" in str(exposed.value)
 
 
 def test_keys_set_without_a_store_or_a_secret_service_refuses_and_writes_nothing(stores, capsys):
@@ -513,12 +513,12 @@ def test_keys_forget_removes_the_record_and_only_a_file_stores_key(stores, capsy
 def test_a_settings_file_with_a_keys_table_is_refused_without_its_values(stores, capsys, tmp_path, text):
     # Claim: settings know nothing about keys, not even a pointer to one. Rejects reading a keys table from
     # settings, and a refusal that repeats anything the table holds.
-    from ai_transcribe.settings import read as read_settings
+    from depose.settings import read as read_settings
     stores.settings.write_text(text)
     with pytest.raises(ProviderFailure) as refused:
         read_settings()
     message = str(refused.value)
-    assert str(stores.settings) in message and "ai-transcribe key set" in message and "ai-transcribe key use" in message
+    assert str(stores.settings) in message and "depose key set" in message and "depose key use" in message
     assert cli.main([str(tmp_path / "example.wav")]) == 2
     for output in (message, *capsys.readouterr()):
         assert SENTINEL not in output and "entry-name" not in output and "echo" not in output
@@ -579,7 +579,7 @@ MASKED = SENTINEL[:6] + "..." + SENTINEL[-4:]
 def test_a_response_that_could_carry_the_key_is_never_retained(stores, media_tools_in_process, tmp_path, monkeypatch, capfd, answer):
     # Claim: no provider response puts a key, or a part of one, in evidence. Rejects retaining the body of an
     # authentication failure, where providers repeat a masked key, and any response that contains the key sent.
-    from ai_transcribe.cloud import HTTPTransport
+    from depose.cloud import HTTPTransport
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", SENTINEL)
     sent = []
 
@@ -588,7 +588,7 @@ def test_a_response_that_could_carry_the_key_is_never_retained(stores, media_too
         response = answer()
         return httpx.Response(response.status_code, headers=dict(response.headers),
                               stream=httpx.ByteStream(response.content))
-    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport",
+    monkeypatch.setattr("depose.surface.HTTPTransport",
                         lambda: HTTPTransport(transport=httpx.MockTransport(provider)))
     assert cli.main([str(tone(tmp_path / "tone.wav")), "--model", "openrouter:microsoft/mai-transcribe-2",
                      "--set", "cloud.retry_max_attempts=1", "--output-dir", str(tmp_path / "output")]) != 0
@@ -605,7 +605,7 @@ def test_a_response_that_could_carry_the_key_is_never_retained(stores, media_too
 def package_mains():
     import ast
     root = Path(keys.__file__).parent
-    return [".".join(("ai_transcribe", *path.relative_to(root).with_suffix("").parts))
+    return [".".join(("depose", *path.relative_to(root).with_suffix("").parts))
             for path in sorted(root.rglob("*.py"))
             if any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in ast.parse(path.read_text()).body)]
 
@@ -632,14 +632,32 @@ def test_every_main_removes_the_one_off_key_before_anything_else(module, monkeyp
     monkeypatch.setattr(argparse.ArgumentParser, "parse_known_args", parsing)
     for backend in BACKENDS:
         monkeypatch.setenv(f"AI_TRANSCRIBE_{backend.upper()}_API_KEY", SENTINEL)
+        monkeypatch.setenv(keys.BACKENDS[backend].variable, MASKED)
     try:
         entry(["--help"])
     except (SystemExit, Exception):
         pass
     subprocess.run(["true"], check=True)
-    assert len(seen) >= 2 or module == "ai_transcribe.keys"  # the group's own parser is by hand
-    assert all(SENTINEL not in environment.values() for environment in seen)
-    assert SENTINEL not in os.environ.values() and SENTINEL not in "".join(capsys.readouterr())
+    assert len(seen) >= 2 or module == "depose.keys"  # the group's own parser is by hand
+    for secret in (SENTINEL, MASKED):
+        assert all(secret not in environment.values() for environment in seen)
+        assert secret not in os.environ.values()
+    captured = "".join(capsys.readouterr())
+    assert SENTINEL not in captured and MASKED not in captured
+
+
+def test_canonical_key_wins_and_both_inputs_are_scrubbed(monkeypatch):
+    backend = keys.BACKENDS["openrouter"]
+    legacy = "AI_TRANSCRIBE_OPENROUTER_API_KEY"
+    monkeypatch.setenv(legacy, SENTINEL)
+    monkeypatch.setenv(backend.variable, MASKED)
+    assert keys.resolve("openrouter").value == MASKED
+    assert legacy not in os.environ and backend.variable not in os.environ
+
+    monkeypatch.setenv(legacy, SENTINEL)
+    monkeypatch.setenv(backend.variable, "")
+    assert keys.source("openrouter") is None
+    assert legacy not in os.environ and backend.variable not in os.environ
 
 
 WORKER_DRIVER = """
@@ -653,14 +671,14 @@ class Recording(subprocess.Popen):
         super().__init__(*args, **options)
 subprocess.Popen = Recording
 worker = importlib.import_module(name)  # imported with the key still in the environment
-from ai_transcribe.local import gpu
+from depose.local import gpu
 worker.run_worker = lambda *args, **options: 0 if gpu.measure_gpu() else 1  # the worker's own probe starts a child
 sys.exit(worker.main(["--request", "example", "--output", "example", "--model", "example", "--hub-cache", "example",
                       "--model-manifest-digest", "example", "--device", "cpu", "--compute-type", "int8"]))
 """
 
 
-@pytest.mark.parametrize("module", ["ai_transcribe.local.worker", "ai_transcribe.local.transformer_worker"])
+@pytest.mark.parametrize("module", ["depose.local.worker", "depose.local.transformer_worker"])
 def test_a_worker_started_directly_gives_its_children_no_key(module, tmp_path):
     # Claim: a worker run as its own process, without the launcher, starts no child that has the key.
     # Rejects a child started before the removal, and an environment captured when the worker was imported.
@@ -702,7 +720,7 @@ def test_private_files_never_follow_a_planted_link(stores, capsys):
         assert victim.read_text() == "untouched\n" and planted.is_symlink()
         planted.unlink()
     stores.registry.write_bytes(recorded)
-    assert stores.holding() == ["home/data/ai-transcribe/keys/openai"] and keys.resolve("openai").value == SENTINEL
+    assert stores.holding() == ["home/data/depose/keys/openai"] and keys.resolve("openai").value == SENTINEL
     victim.write_text(SENTINEL + "\n")
     victim.chmod(0o600)
     (stores.key_files / "openai").unlink()
@@ -813,7 +831,7 @@ def test_a_key_inside_an_argument_is_refused_and_command_arguments_are_never_sho
 def test_settings_errors_never_repeat_a_name_that_could_be_a_key(stores, text, told):
     # Claim: a table or field name in settings is untrusted text. Rejects a diagnostic that quotes a
     # key-shaped name, and a keys-table refusal that depends on the table coming first.
-    from ai_transcribe.settings import read as read_settings
+    from depose.settings import read as read_settings
     stores.settings.write_text(text)
     with pytest.raises(ProviderFailure) as refused:
         read_settings()
@@ -835,7 +853,7 @@ def test_key_use_refuses_the_file_store_so_forget_deletes_only_what_set_wrote(st
     existing.write_text("example-existing-key\n")
     existing.chmod(0o600)
     assert keys.main(["use", "openai", "file"]) == 2
-    assert "ai-transcribe key set openai --store file" in capsys.readouterr().err
+    assert "depose key set openai --store file" in capsys.readouterr().err
     assert keys.main(["forget", "openai"]) == 0
     assert existing.read_text() == "example-existing-key\n" and not stores.registry.exists()
     stores.registry.write_text('[stores.openai]\nstore = "file"\n')
@@ -875,7 +893,7 @@ RECORDS = {"pass": f'store = "pass:{ENTRY}"', "secret-service": 'store = "secret
 def test_planning_reports_a_recorded_store_that_cannot_run_as_dispatch_would(stores, store, reason):
     # Claim: a plan calls a key available only when its store can be asked. Rejects a plan that counts a
     # recorded store whose helper is missing, or whose key file is, and one that then falls through.
-    from ai_transcribe.provider import ProviderBounds, ProviderPolicy, _credentials, provider_list
+    from depose.provider import ProviderBounds, ProviderPolicy, _credentials, provider_list
     stores.secret("openai", "example-other-key")
     os.environ["AI_TRANSCRIBE_OPENAI_API_KEY"] = "example-one-off-key"
     stores.home.mkdir(parents=True, mode=0o700)
@@ -919,7 +937,7 @@ def test_a_store_child_cannot_open_the_terminal_its_parent_controls():
     import termios
     master, slave = pty.openpty()
     probe = "if (: < /dev/tty) 2>/dev/null; then echo has-terminal; else echo no-terminal; fi"
-    code = ("import subprocess\nfrom ai_transcribe import keys\n"
+    code = ("import subprocess\nfrom depose import keys\n"
             f"print(subprocess.run(['/bin/sh', '-c', {probe!r}], capture_output=True, text=True).stdout.strip())\n"
             f"print(keys._ask(['/bin/sh', '-c', {probe!r}], 5)[1].strip())\n")
 
@@ -939,7 +957,7 @@ def test_a_store_child_cannot_open_the_terminal_its_parent_controls():
 
 def cloud_requests(root: Path) -> list[dict]:
     """Every retained cloud-request record under the root, in dispatch order."""
-    from ai_transcribe._archive import PREFIX, read_bytes
+    from depose._archive import PREFIX, read_bytes
     found = []
     for path in root.rglob("records/*.json"):
         value = json.loads(read_bytes(path) if path.read_bytes().startswith(PREFIX) else path.read_bytes())
@@ -950,7 +968,7 @@ def cloud_requests(root: Path) -> list[dict]:
 
 def run_against(monkeypatch, tmp_path, answers, *arguments):
     """Transcribe a tone with automatic cloud routing against a fake provider; the POSTs it received and the exit code."""
-    from ai_transcribe.cloud import HTTPTransport
+    from depose.cloud import HTTPTransport
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", SENTINEL)
     posts, waits = [], []
 
@@ -958,9 +976,9 @@ def run_against(monkeypatch, tmp_path, answers, *arguments):
         posts.append(json.loads(request.content)["model"])
         status, headers, body = answers[min(len(posts), len(answers)) - 1]
         return httpx.Response(status, headers=headers, stream=httpx.ByteStream(json.dumps(body).encode()))
-    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport",
+    monkeypatch.setattr("depose.surface.HTTPTransport",
                         lambda: HTTPTransport(transport=httpx.MockTransport(provider)))
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", waits.append)
+    monkeypatch.setattr("depose.cloud.time.sleep", waits.append)
     code = cli.main([str(tone(tmp_path / "tone.wav")), "--prefer", "cloud", "--output-dir", str(tmp_path / "output"),
                      *arguments])
     return posts, waits, code
@@ -1022,8 +1040,8 @@ def test_a_key_in_any_wire_header_withholds_the_body(stores, media_tools_in_proc
 
 def test_the_transport_screens_wire_bytes_before_it_filters_truncates_or_decodes():
     # Rejects a screen that runs after the header allowlist, after the size limit, or only on raw bytes.
-    from ai_transcribe import cloud
-    from ai_transcribe.cloud_generation import MAX_BYTES
+    from depose import cloud
+    from depose.cloud_generation import MAX_BYTES
     request = cloud.HTTPRequest("openrouter", "https://example.invalid/v1", "application/json", b"{}")
     os.environ["AI_TRANSCRIBE_OPENROUTER_API_KEY"] = SENTINEL
     escaped = json.dumps({"error": SENTINEL}).replace("-", "\\u002d").encode()
@@ -1051,10 +1069,10 @@ def test_the_transport_screens_wire_bytes_before_it_filters_truncates_or_decodes
 def test_a_generation_lookup_decides_from_a_response_it_does_not_retain(tmp_path):
     # Claim: the cost lookup follows the same rule. Rejects retaining a credential-bearing answer, and losing
     # the cost it reported.
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.cloud_generation import GenerationLookup
-    from ai_transcribe.domain import IdKind, OpaqueId, Producer
-    from ai_transcribe.evidence import EvidenceWriter
+    from depose.cloud import HTTPResponse
+    from depose.cloud_generation import GenerationLookup
+    from depose.domain import IdKind, OpaqueId, Producer
+    from depose.evidence import EvidenceWriter
     answers = {"gen-denied": HTTPResponse(401, f'{{"error": "{MASKED}"}}'.encode()),
                "gen-charged": HTTPResponse(200, json.dumps({"data": {
                    "id": "gen-charged", "api_type": "stt", "total_cost": 0.004, "provider_name": MASKED}}).encode(),
@@ -1084,7 +1102,7 @@ def test_a_generation_lookup_decides_from_a_response_it_does_not_retain(tmp_path
 def test_a_file_that_does_not_parse_is_reported_by_position_only(stores, capsys, tmp_path, text):
     # Claim: no message is built from a parser's own words about a file a person wrote. Rejects repeating a
     # decode error, which quotes the name it tripped on.
-    from ai_transcribe.settings import read as read_settings
+    from depose.settings import read as read_settings
     stores.settings.write_text(text)
     with pytest.raises(ProviderFailure) as refused:
         read_settings()
@@ -1189,7 +1207,7 @@ def test_a_withheld_response_leaves_a_record_of_fixed_shape_in_the_tools_own_wor
     # Claim: what survives a withheld response, in its record and in the pacer's memory, is computed by the tool
     # under the tool's names. Rejects any copy of what the provider sent: a header by name or value, a member
     # name, a string; and any field beyond the fixed ones.
-    from ai_transcribe import cloud
+    from depose import cloud
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", SENTINEL)
     posts, sent = [], EVERYWHERE_BODIES[body].encode()
 
@@ -1198,9 +1216,9 @@ def test_a_withheld_response_leaves_a_record_of_fixed_shape_in_the_tools_own_wor
         clean = len(posts) > 1
         return httpx.Response(200 if clean else status, headers={} if clean else EVERYWHERE_HEADERS, stream=httpx.ByteStream(
             b'{"text": "An example", "usage": {"cost": 0.001}}' if clean else sent))
-    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport",
+    monkeypatch.setattr("depose.surface.HTTPTransport",
                         lambda: cloud.HTTPTransport(transport=httpx.MockTransport(provider)))
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("depose.cloud.time.sleep", lambda seconds: None)
     cli.main([str(tone(tmp_path / "tone.wav")), "--prefer", "cloud", "--output-dir", str(tmp_path / "output")])
     for part in (SENTINEL, MASKED, SUFFIX, SUFFIX.upper(), SENTINEL[3:]):
         assert stores.holding(part) == []
@@ -1256,7 +1274,7 @@ def test_the_same_decisions_come_out_whether_a_response_is_kept_or_withheld(shap
     # rate-limit wait from a reduced copy of the response, which reads a null, a non-number or an absent
     # member differently from the whole.
     from dataclasses import replace
-    from ai_transcribe import cloud
+    from depose import cloud
     for status, headers in ((200, {}), (401, {}), (429, {"retry-after": "7"}), (500, {}), (520, {})):
         for backend in ("openrouter", "openai"):
             kept = cloud.HTTPResponse(status, json.dumps(shape).encode(), headers=headers)
@@ -1292,7 +1310,7 @@ def test_a_null_beside_a_number_gives_the_same_charge_kept_or_withheld(stores, m
 def test_the_screen_sees_every_member_of_a_body():
     # Claim: the key screen walks the whole body. Rejects a parse that keeps the last of two same-named
     # members, skips names, or stops at a depth.
-    from ai_transcribe.cloud import carries
+    from depose.cloud import carries
     escaped = SENTINEL.replace("-", "\\u002d")
     bodies = [
         '{"note": "' + escaped + '", "note": null}',
@@ -1312,10 +1330,10 @@ def test_the_screen_sees_every_member_of_a_body():
 def test_a_withheld_generation_answer_keeps_fixed_fields_only(tmp_path):
     # Claim: the cost lookup keeps, of a withheld answer, the tool's own list of numeric fields. Rejects
     # keeping a field because its name merely looks plain: a provider can make a name out of a key.
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.cloud_generation import WITHHELD_FIELDS, GenerationLookup
-    from ai_transcribe.domain import IdKind, OpaqueId, Producer
-    from ai_transcribe.evidence import EvidenceWriter
+    from depose.cloud import HTTPResponse
+    from depose.cloud_generation import WITHHELD_FIELDS, GenerationLookup
+    from depose.domain import IdKind, OpaqueId, Producer
+    from depose.evidence import EvidenceWriter
     suffix = "abcdef0123456789" * 4
     data = {"id": "gen-example", "api_type": "stt", "total_cost": 0.004, "upstream_inference_cost": 0.001, "latency": 12,
             "generation_time": 34, "cancelled": False, suffix: 1, "model": MASKED, "provider_name": suffix,

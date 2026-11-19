@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 import json
 from pathlib import Path
 
 import pytest
 
-from ai_transcribe.domain import ErrorCode, Processing, ResultKind
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provider_list, provide
+from depose.domain import ErrorCode, Processing, ResultKind
+from depose.evidence import verify_bundle
+from depose.provider import provider_list, provide
 from support.media_stages import FakeTools
 from support.provider_surface import records
 from support.cohere_route import install, engine_worker
@@ -19,7 +19,7 @@ def test_alignment_has_separate_gpu_admission_and_keeps_asr_when_refused(context
     install(policy, tmp_path, "cuda")
     request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "routing.profile": "cuda", "routing.compute_type": "bfloat16", "hints.languages": ("pt-BR",), "features.timestamps": "word"})
     observations = iter((9000, 3000))
-    monkeypatch.setattr("ai_transcribe.local.admission.measure_gpu", lambda: {
+    monkeypatch.setattr("depose.local.admission.measure_gpu", lambda: {
         "device_selector": "0", "device_index": 0, "device_uuid": "GPU-example",
         "free_mb": next(observations), "total_mb": 10000, "reason": None})
     calls = []
@@ -92,12 +92,12 @@ def test_generation_truncation_is_typed_and_preserves_partial_projection(context
 
 def test_missing_stage_lock_is_a_typed_listing_refusal(context, monkeypatch):
     request, policy, store = context
-    from ai_transcribe.local.runtime import load_lock
+    from depose.local.runtime import load_lock
     def missing(profile, *, engine):
         if engine == "cohere-transcribe":
             raise FileNotFoundError("example missing lock")
         return load_lock(profile, engine=engine)
-    monkeypatch.setattr("ai_transcribe.provider.load_lock", missing)
+    monkeypatch.setattr("depose.provider.load_lock", missing)
     result = provider_list(policy, 3)
     assert result.status.processing is Processing.UNAVAILABLE
     assert result.problems[0].code is ErrorCode.ENGINE_NOT_INSTALLED

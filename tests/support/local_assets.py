@@ -4,10 +4,10 @@ import hashlib
 
 import pytest
 
-from ai_transcribe.local.assets import (
+from depose.local.assets import (
     MODEL_MANIFEST, LocalPaths, write_json,
 )
-from ai_transcribe.local.models import (
+from depose.local.models import (
     RemoteFile, build_manifest,
 )
 

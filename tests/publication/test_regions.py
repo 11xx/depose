@@ -1,11 +1,11 @@
 import pytest
-from ai_transcribe.domain import (EngineLimits, Selection)
-from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter
-from ai_transcribe.segment import plan_chunks, segment_audio
+from depose.domain import (EngineLimits, Selection)
+from depose.region_policy import RegionPolicy
+from depose.regions import RegionSegmenter
+from depose.segment import plan_chunks, segment_audio
 from support.regions import DETECTOR, region_map, MapSegmenter, selected, low, vocal
 from dataclasses import replace
-from ai_transcribe.domain import (Classification)
+from depose.domain import (Classification)
 
 
 @pytest.mark.parametrize("gap,skipped", [(2, [(0, 2), (98, 100)]),

@@ -4,15 +4,15 @@ from support.catalog import OPENROUTER_MAI_2
 import support
 
 FIXTURES = support.FIXTURES / "cloud"
-from ai_transcribe import cli
-from ai_transcribe.domain import ErrorCode, ProviderFailure
-from ai_transcribe.commands import parse, request_parser
-from ai_transcribe.feature_requests import requested
-from ai_transcribe.provider import ProviderBounds, provider_list
-from ai_transcribe.request import flag_values
-from ai_transcribe.resolution import RoutePlan, resolve_plan
-from ai_transcribe.setups import resolve
-from ai_transcribe.surface import admit
+from depose import cli
+from depose.domain import ErrorCode, ProviderFailure
+from depose.commands import parse, request_parser
+from depose.feature_requests import requested
+from depose.provider import ProviderBounds, provider_list
+from depose.request import flag_values
+from depose.resolution import RoutePlan, resolve_plan
+from depose.setups import resolve
+from depose.surface import admit
 from support.provider_list import install_assets
 from support.feature_requests import routes
 
@@ -33,7 +33,7 @@ def flags(argv):
 ])
 def test_feature_flags_expand_into_the_canonical_request(argv, expected, diarization):
     arguments = parse(request_parser("example", "example"), ["example.wav", *argv])
-    from ai_transcribe.request import assignments
+    from depose.request import assignments
     request = resolve(call={**flag_values(arguments), **assignments(arguments.set)})
     features, required_speakers = requested(request)
     assert (features, required_speakers) == (expected, diarization)

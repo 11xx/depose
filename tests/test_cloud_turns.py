@@ -2,17 +2,17 @@ import json
 from dataclasses import replace
 from pathlib import Path
 import pytest
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 from support.catalog import OPENROUTER_MAI_2
-from ai_transcribe.cloud import HTTPResponse, OpenRouterEngine
-from ai_transcribe.cloud_turns import regroup
-from ai_transcribe.domain import Classification, Processing
-from ai_transcribe.evidence import verify_bundle
+from depose.cloud import HTTPResponse, OpenRouterEngine
+from depose.cloud_turns import regroup
+from depose.domain import Classification, Processing
+from depose.evidence import verify_bundle
 from support.media_stages import FakeTools
 from support.project import end, fixture, projection, start
 from support.provider_surface import records
 from support.cloud_turns import DEFAULTS, FIXTURES, response
-from ai_transcribe.provider import provide
+from depose.provider import provide
 from support.provider_surface import summary
 from support.cloud_turns import ConfirmedMai
 
@@ -34,7 +34,7 @@ def cloud_rows(interval, raw):
 
 
 def test_alignment_merge_preserves_restored_regrouped_window_order():
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = speech_windows()
     left, right = plan.chunks
@@ -108,7 +108,7 @@ def test_chunk_local_ids_are_hidden_or_explicitly_scoped(context, diarize):
 
 
 def test_automatic_diarization_reports_chunk_local_speakers(context, tmp_path, capsys):
-    from ai_transcribe.everyday import _cost, _route_report, render
+    from depose.everyday import _cost, _route_report, render
 
     request, policy, store = context
     request = request.with_values({"routing.backend": "openrouter", "features.speakers": "require"})
@@ -152,7 +152,7 @@ def test_ambiguous_or_nonoverlapping_short_exchanges_keep_boundaries(change):
 
 def test_regroup_retains_exact_spacing_between_provider_fragments():
     from types import SimpleNamespace
-    from ai_transcribe.cloud_turns import regroup
+    from depose.cloud_turns import regroup
 
     chunk = SimpleNamespace(id="c1", input_start=10, input_end=11)
     limits = {"regroup_max_gap_seconds": 0.5, "regroup_max_fragment_seconds": 0.5}
@@ -172,7 +172,7 @@ def test_regroup_retains_exact_spacing_between_provider_fragments():
 
 def test_speaker_scope_preserves_only_valid_chunk_local_labels():
     from types import SimpleNamespace
-    from ai_transcribe.cloud_turns import speaker_label
+    from depose.cloud_turns import speaker_label
 
     chunk = SimpleNamespace(id="c1")
     for candidate, enabled in ((None, True), (False, True), ("  ", True), (7, False)):
@@ -187,8 +187,8 @@ def test_speaker_scope_preserves_only_valid_chunk_local_labels():
 
 def test_turn_assembly_preserves_qualified_rows_and_limits_provider_spans_to_regrouped_turns():
     from types import SimpleNamespace
-    from ai_transcribe.cloud_turns import assemble
-    from ai_transcribe.domain import TimingOrigin
+    from depose.cloud_turns import assemble
+    from depose.domain import TimingOrigin
 
     chunk = SimpleNamespace(id="c1", input_start=10, input_end=11)
     limits = {"regroup_max_gap_seconds": 0.5, "regroup_max_fragment_seconds": 0.5}
@@ -211,7 +211,7 @@ def test_turn_assembly_preserves_qualified_rows_and_limits_provider_spans_to_reg
 
 
 def test_turn_regrouping_requires_two_recurrent_speakers_and_exact_input_bounds():
-    from ai_transcribe.cloud_turns import regroup
+    from depose.cloud_turns import regroup
 
     plan, _ = fixture()
     chunk = replace(plan.chunks[0], core_end=1, input_end=1)

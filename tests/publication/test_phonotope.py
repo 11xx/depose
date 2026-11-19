@@ -5,13 +5,13 @@ import subprocess
 import time
 from pathlib import Path
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import ErrorCode, Processing, ResultKind, Selection
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.convert import convert, verify_conversion
-from ai_transcribe.local.executable import PinnedExecutable
-from ai_transcribe.region_pass import PhonotopeRegionsAdapter
-from ai_transcribe.surface import provide
+from depose.evidence import read_bytes
+from depose.domain import ErrorCode, Processing, ResultKind, Selection
+from depose.evidence import verify_bundle
+from depose.convert import convert, verify_conversion
+from depose.local.executable import PinnedExecutable
+from depose.region_pass import PhonotopeRegionsAdapter
+from depose.surface import provide
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker, records
@@ -23,7 +23,7 @@ from support.phonotope import native_executable, retain_evidence_document
 
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_job_releases_observed_vocal_track(context, tmp_path, monkeypatch, interrupt):
-    from ai_transcribe.regions import RegionSegmenter
+    from depose.regions import RegionSegmenter
 
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
@@ -51,7 +51,7 @@ def test_job_releases_observed_vocal_track(context, tmp_path, monkeypatch, inter
 
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_compat_classify_releases_only_its_detector_scratch(audio, tmp_path, interrupt):
-    from ai_transcribe.local.assets import LocalPaths
+    from depose.local.assets import LocalPaths
 
     reference, writer = audio
     pinned = executable(tmp_path, LocalPaths(config=tmp_path / "config"), "ok")
@@ -222,7 +222,7 @@ def test_region_projections_lyrics_and_empty_vocal_reviews(context, tmp_path, mo
     directory = Path(request["output.bundle_dir"])
     rows = projections(directory)[0][1]
     [r for r in rows if r["kind"] == "utterance"]
-    from ai_transcribe.convert import read_projection
+    from depose.convert import read_projection
     _, recovered = read_projection(directory)
     assert any(l.label == "singing" for u in recovered if u.kind == "utterance" for l in u.labels) == (mode == "singing")
     assert any(r["kind"] == "review-flag" and r["reason"].startswith("text-in-non-vocal-region") for r in rows) == (mode == "music")
@@ -260,7 +260,7 @@ def test_observe_empty_vocal_review_and_conversion_have_coverage_subject(context
 
 @pytest.mark.skipif(not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into real CPU detection")
 def test_real_phonotope_and_synthetic_contract_bundles(audio, tmp_path, command_timeout):
-    from ai_transcribe.local.assets import LocalPaths
+    from depose.local.assets import LocalPaths
 
     prepared, writer = audio
     LocalPaths(data=tmp_path / "local", cache=tmp_path / "cache", config=tmp_path / "config", hub=tmp_path / "hub")
@@ -314,7 +314,7 @@ def test_retained_prerelease_document_is_refused_as_contract_mismatch(audio, tmp
 @pytest.mark.skipif(not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into native energy-only evidence")
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_real_unrequested_aed_resolved_device(audio, tmp_path, command_timeout, device):
-    from ai_transcribe.phonotope import _bundle, _invoke
+    from depose.phonotope import _bundle, _invoke
 
     reference, _ = audio
     pinned = native_executable(command_timeout)
@@ -355,7 +355,7 @@ def test_resolved_devices_and_null_cpu_identity_survive_ingestion(context, tmp_p
 
 @pytest.mark.parametrize("mode", ["gpu-device-cpu-identity", "null-success-device", "empty-device"])
 def test_retained_device_mismatch_reports_the_settled_error(audio, tmp_path, mode):
-    from ai_transcribe.phonotope import EVIDENCE, _json, retained_document
+    from depose.phonotope import EVIDENCE, _json, retained_document
 
     reference, writer = audio
     directory = tmp_path / "invalid-device"
@@ -374,10 +374,10 @@ def test_retained_device_mismatch_reports_the_settled_error(audio, tmp_path, mod
 
 
 def test_sparse_native_spikes_do_not_select_whole_partition_cells(audio, tmp_path):
-    from ai_transcribe.local.assets import LocalPaths
-    from ai_transcribe.regions import RegionSegmenter
-    from ai_transcribe.region_policy import RegionPolicy
-    from ai_transcribe.segment import segment_audio
+    from depose.local.assets import LocalPaths
+    from depose.regions import RegionSegmenter
+    from depose.region_policy import RegionPolicy
+    from depose.segment import segment_audio
     from support.regions import MapSegmenter
 
     reference, writer = audio

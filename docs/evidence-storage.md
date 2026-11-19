@@ -1,8 +1,8 @@
 # Retained evidence storage
 
 Everyday outputs live beneath `--output-dir` (default:
-`$XDG_DATA_HOME/ai-transcribe/transcripts`, falling back to
-`~/.local/share/ai-transcribe/transcripts`). Each source directory holds readable
+`$XDG_DATA_HOME/depose/transcripts`, falling back to
+`~/.local/share/depose/transcripts`). Each source directory holds readable
 exports and `runs/run-<id>/evidence/`. Provider calls use their explicit
 `--bundle-dir`. An evidence directory contains:
 
@@ -35,15 +35,15 @@ omitted from their header.
 Browse either representation without inference or credentials:
 
 ```sh
-ai-transcribe evidence cat /srv/media/job/evidence manifest.json
-ai-transcribe evidence cat /srv/media/job/evidence records/plan-<id>.json
-ai-transcribe evidence verify /srv/media/job/evidence
+depose evidence cat /srv/media/job/evidence manifest.json
+depose evidence cat /srv/media/job/evidence records/plan-<id>.json
+depose evidence verify /srv/media/job/evidence
 ```
 
 `cat` writes logical bytes to stdout after bundle verification and accepts only
 an inventoried member or `manifest.json`. For a compressed member, the standard
 `zstd -dc /srv/media/job/evidence/manifest.json` also emits logical bytes.
-Python callers use `ai_transcribe.evidence.read_bytes(path)`.
+Python callers use `depose.evidence.read_bytes(path)`.
 Conversion, enrichment, reconciliation and benchmark consumers use this read
 path; literal historical bundles require no migration. Versions without the zstd
 storage reader treat compressed bundles as corrupt. Versions without store-version
@@ -120,9 +120,9 @@ non-Opus sources whose encoding toolchain may change: the prepared Opus is
 retained with the evidence.
 
 ```sh
-ai-transcribe /srv/media/recording.webm --keep-source
-ai-transcribe /srv/media/recording.webm --keep-source-in-hold
-ai-transcribe evidence enrich JOB_ID --align --language en --source-path /srv/media/recording.webm
+depose /srv/media/recording.webm --keep-source
+depose /srv/media/recording.webm --keep-source-in-hold
+depose evidence enrich JOB_ID --align --language en --source-path /srv/media/recording.webm
 ```
 
 Python `reconstruct_request` and `reconstruct_snapshot` accept `source_path` and
@@ -142,7 +142,7 @@ archive_id = "00000000-0000-0000-0000-000000000001"
 Omit `custodian`, `root` and `archive_id` together to disable custodian lookup.
 Ai-transcribe requires no mediahold installation when it is unconfigured.
 A configured lookup calls `mediahold resolve --root ROOT --request - --json`,
-with `mediahold.request/1`, the expected archive UUID, caller `ai-transcribe`,
+with `mediahold.request/1`, the expected archive UUID, caller `depose`,
 the recorded subject, null profile and `media` requirement. It accepts
 `mediahold.result/1` containing `mediahold.resolve/1` captures and hashes
 matching managed or external holdings itself. Resolve does not establish
@@ -153,7 +153,7 @@ fallback during source discovery.
 
 Only keep requests and `custody deposit` request a deposit. Neither a cited
 transcription, rendering, enrichment nor request reconstruction deposits media.
-Deposits use caller `ai-transcribe` and the acquisition's `custody_subject` in
+Deposits use caller `depose` and the acquisition's `custody_subject` in
 `ai-transcribe/sources`. Mediahold owns content deduplication; the consumer
 copies sources into a temporary staging file and does not link hold files.
 Availability admission validates the configured archive UUID and schema and
@@ -179,7 +179,7 @@ Stream durations are finite non-negative numbers or null for unknown values,
 including ffprobe `N/A`. Portable extensions contain at most 12 characters.
 URL acquisitions supply their canonical URL and `origin: "web"` with `fetched`
 time authority. Local sources supply `canonical_url: null`, `origin: "local"`
-and `import` time authority, using ai-transcribe's recorded acquisition clock.
+and `import` time authority, using depose's recorded acquisition clock.
 Local deposits require mediahold's local-origin capture contract. A local
 supplier's info JSON does not turn its acquisition into a web fetch.
 
@@ -195,7 +195,7 @@ consumer. Source files remain untouched.
 The `deposit:2` request policy and acquisition ID bind a replay-safe operation
 key. Capture time, producer, metadata and staging path remain identical across repetitions for the same
 acquisition and archive, including after relocating the bundle. Consumer staging
-lives under `$XDG_CACHE_HOME/ai-transcribe/custody/ACQUISITION_ID/` (default
+lives under `$XDG_CACHE_HOME/depose/custody/ACQUISITION_ID/` (default
 `~/.cache`); its location does not depend on the bundle directory. Staging bytes
 are removed after each attempt; empty staging directories preserve the per-acquisition concurrency lock location.
 Repeating a deposit returns its historical receipt and requires fresh custody
@@ -204,8 +204,8 @@ verification before success is reported.
 For an existing bundle:
 
 ```sh
-ai-transcribe evidence custody deposit /srv/media/evidence --source-path /srv/media/recording.webm
-ai-transcribe evidence custody deposit /srv/media/evidence --bundle-dir /srv/media/held-evidence --json
+depose evidence custody deposit /srv/media/evidence --source-path /srv/media/recording.webm
+depose evidence custody deposit /srv/media/evidence --bundle-dir /srv/media/held-evidence --json
 ```
 
 The command uses digest-checked source discovery and publishes a thin evidence
@@ -229,7 +229,7 @@ registrations through the default job store.
 Remove an attachment from discovery with:
 
 ```sh
-ai-transcribe evidence custody unregister JOB_ID /srv/media/held-evidence --confirm --json
+depose evidence custody unregister JOB_ID /srv/media/held-evidence --confirm --json
 ```
 
 Unregistering removes only the job-store registration. Evidence bundles, held
@@ -379,8 +379,8 @@ The compressor stored 239 podcast members and 48 short-job members as frames.
 
 ## Job-store compaction
 
-Runtime state lives under `$XDG_STATE_HOME/ai-transcribe/jobs/jobs.sqlite3`,
-falling back to `~/.local/state/ai-transcribe/jobs/jobs.sqlite3`. Cloud snapshots
+Runtime state lives under `$XDG_STATE_HOME/depose/jobs/jobs.sqlite3`,
+falling back to `~/.local/state/depose/jobs/jobs.sqlite3`. Cloud snapshots
 contain payload digests, sizes and bundle recipe references. Opening the store,
 reading job status, resuming work and reconciling costs do not compact rows or
 redispatch indeterminate attempts.
@@ -388,9 +388,9 @@ redispatch indeterminate attempts.
 Explicit maintenance removes embedded `payload_base64` from historical rows:
 
 ```sh
-ai-transcribe evidence custody compact --json
-ai-transcribe evidence custody compact --store-dir /srv/media/job-state --json
-ai-transcribe evidence custody compact --store-dir /srv/media/job-state --vacuum --json
+depose evidence custody compact --json
+depose evidence custody compact --store-dir /srv/media/job-state --json
+depose evidence custody compact --store-dir /srv/media/job-state --vacuum --json
 ```
 
 The command opens an existing store and refuses missing paths or uninitialized
@@ -411,7 +411,7 @@ that space to the filesystem. It is a separate SQLite operation after the
 compaction transaction; a failed vacuum leaves compacted records valid and can
 be retried with the same command.
 
-`ai_transcribe.request_payload.reconstruct_snapshot(bundle, snapshot)` reads a
+`depose.request_payload.reconstruct_snapshot(bundle, snapshot)` reads a
 verified historical full body when available or regenerates from the source
 and recipe, checking the payload digest. Ogg recipes preserve the stream serial
 and restore page checksums for historical encodings with random serials.

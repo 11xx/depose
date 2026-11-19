@@ -6,7 +6,7 @@ import pytest
 
 from support import REPOSITORY
 
-PACKAGE = REPOSITORY / "src" / "ai_transcribe"
+PACKAGE = REPOSITORY / "src" / "depose"
 # These functions implement the native side of the installed worker protocol.
 # The whole local package forms part of the installed runtime digest.
 WORKER_CONTRACTS = {

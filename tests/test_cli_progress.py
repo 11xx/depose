@@ -2,8 +2,8 @@ import io
 
 import pytest
 
-from ai_transcribe import cli, engine
-from ai_transcribe.result import Result
+from depose import cli, engine
+from depose.result import Result
 
 
 class Terminal(io.StringIO):

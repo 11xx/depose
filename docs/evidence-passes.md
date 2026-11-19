@@ -51,7 +51,7 @@ Language identification and recognition consume that route's selected windows.
 The transcription summary's `regions` group names the classification passes,
 their providers, statuses and retained pass-record references.
 
-`ai_transcribe.region_pass.RegionAdapter.observe` receives the prepared audio,
+`depose.region_pass.RegionAdapter.observe` receives the prepared audio,
 verified executable, private work directory and execution options. It yields
 publication requests for native artifacts and returns an attributed
 `SpeechMap` with their acknowledged references and an optional path to the
@@ -179,7 +179,7 @@ labels and states; a positive vocal observation stays selected.
 Register a regular executable by absolute path:
 
 ```sh
-ai-transcribe local runtime register phonotope /opt/phonotope/bin/phonotope
+depose local runtime register phonotope /opt/phonotope/bin/phonotope
 ```
 
 The opt-in integration test runs CPU detection and verifies synthetic bundles
@@ -381,12 +381,12 @@ MAI-Transcribe-2 supplies text and qualified native word timing; Qwen3 alignment
 is a separate local timing layer:
 
 ```bash
-ai-transcribe /srv/media/recording.webm \
+depose /srv/media/recording.webm \
   --model openrouter:microsoft/mai-transcribe-2 --language pt --timestamps word
-ai-transcribe /srv/media/recording.webm \
+depose /srv/media/recording.webm \
   --model openrouter:microsoft/mai-transcribe-2 --timestamps chunk
-ai-transcribe evidence enrich JOB_ID --align --language pt
-ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
+depose evidence enrich JOB_ID --align --language pt
+depose /srv/media/recording.webm --model local:cohere-transcribe
 ```
 
 The first request keeps native MAI-Transcribe-2 words where the generation lookup

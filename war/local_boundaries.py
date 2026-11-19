@@ -1,7 +1,7 @@
 """Boundary reference provenance and the limit of each comparison claim."""
 from __future__ import annotations
 
-from ai_transcribe.domain import Sha256
+from depose.domain import Sha256
 
 
 def validate_reference(reference):

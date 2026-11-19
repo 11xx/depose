@@ -5,17 +5,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 from support.catalog import OPENROUTER_MAI_2
-from ai_transcribe.cloud import HTTPResponse, OpenAIEngine, OpenRouterEngine
-from ai_transcribe.cloud_timing import normalize, structured_request
-from ai_transcribe.cloud_turns import assemble, regroup
+from depose.cloud import HTTPResponse, OpenAIEngine, OpenRouterEngine
+from depose.cloud_timing import normalize, structured_request
+from depose.cloud_turns import assemble, regroup
 from support.cloud_turns import DEFAULTS
-from ai_transcribe.domain import Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
-from ai_transcribe.domain import ProviderFailure
-from ai_transcribe.setups import resolve
+from depose.domain import Processing
+from depose.evidence import verify_bundle
+from depose.provider import provide
+from depose.domain import ProviderFailure
+from depose.setups import resolve
 from support.cloud_timing import qualified
 from support.media_stages import FakeTools
 from support.project import end, fixture, projection, start

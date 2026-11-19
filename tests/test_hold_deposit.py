@@ -1,17 +1,17 @@
 import pytest
-from ai_transcribe.domain import Processing
+from depose.domain import Processing
 from support.hold_deposit import HoldCLI
 from support.hold_deposit import transcribe
 import copy
 import json
 from dataclasses import replace
 from pathlib import Path
-from ai_transcribe.custody import deposit_bundle, resolve_source
-from ai_transcribe.domain import ProviderFailure, Sha256
-from ai_transcribe.everyday import _records
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.provider import provide
-from ai_transcribe.settings import settings_path
+from depose.custody import deposit_bundle, resolve_source
+from depose.domain import ProviderFailure, Sha256
+from depose.everyday import _records
+from depose.evidence import read_bytes, verify_bundle
+from depose.provider import provide
+from depose.settings import settings_path
 from support.media_stages import FakeTools
 from support.hold_deposit import ARCHIVE_ID
 from support.hold_deposit import custody_record
@@ -189,15 +189,15 @@ def test_invalid_receipts_fall_back_without_trusting_custody(context, tmp_path, 
 
 
 def test_custody_cli_deposit_reports_contribution_and_shared_bytes(context, tmp_path, monkeypatch, capsys):
-    from ai_transcribe.cli import main
-    from ai_transcribe.custody import report_custody
+    from depose.cli import main
+    from depose.custody import report_custody
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
     cli.shared = True
     settings = settings_path()
     settings.parent.mkdir(parents=True)
     settings.write_text(f'[custody]\ncustodian = "mediahold"\nroot = "{cli.root}"\narchive_id = "{ARCHIVE_ID}"\n')
-    monkeypatch.setattr("ai_transcribe.mediahold.subprocess.run", cli)
+    monkeypatch.setattr("depose.mediahold.subprocess.run", cli)
     destination = tmp_path / "custody-evidence"
     assert main(["evidence", "custody", "deposit", context[0]["output.bundle_dir"], "--bundle-dir", str(destination), "--json"]) == 0
     envelope = json.loads(capsys.readouterr().out)
@@ -212,7 +212,7 @@ def test_custody_cli_deposit_reports_contribution_and_shared_bytes(context, tmp_
 @pytest.mark.landing_cases("-1", "inf")
 @pytest.mark.parametrize("duration", ["NaN", "inf", "-1"])
 def test_invalid_stream_duration_is_refused(duration):
-    from ai_transcribe.custody import _stream
+    from depose.custody import _stream
     with pytest.raises(ValueError, match="finite and non-negative"):
         _stream({"index": 0, "codec_type": "audio", "duration": duration})
 
@@ -232,7 +232,7 @@ def test_url_deposit_failures_keep_bytes_and_record_uncertain_custody(context, t
     elif failure == "staging":
         def unavailable(*a, **k):
             raise OSError("consumer staging is unavailable")
-        monkeypatch.setattr("ai_transcribe.custody._deposit_source", unavailable)
+        monkeypatch.setattr("depose.custody._deposit_source", unavailable)
     else:
         invoke = cli
         def unavailable(argv, **options):
@@ -272,7 +272,7 @@ def test_url_deposit_failures_keep_bytes_and_record_uncertain_custody(context, t
 
 
 def test_job_enrichment_uses_registered_thin_custody_after_local_source_is_removed(context, tmp_path, monkeypatch):
-    from ai_transcribe.provider import enrich, job_result
+    from depose.provider import enrich, job_result
     from support.cohere_route import install, engine_worker
     request, policy, store = context
     install(policy, tmp_path)
@@ -319,7 +319,7 @@ def test_staging_cleanup_failure_releases_the_replay_lock(context, tmp_path, mon
 @pytest.mark.landing_cases("False")
 @pytest.mark.parametrize("held", [False, True])
 def test_pcm_encoder_refusal_preserves_completed_source_custody(context, tmp_path, held, capsys):
-    from ai_transcribe.custody import report_custody
+    from depose.custody import report_custody
     assert transcribe(context, tools=FakeTools(codec="aac", duration=1)).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
     tools = FakeTools(codec="aac", duration=1)
@@ -353,7 +353,7 @@ def test_pcm_encoder_refusal_preserves_completed_source_custody(context, tmp_pat
 
 
 def test_pcm_only_encoder_refusal_fails_custody_without_changing_original_job(context):
-    from ai_transcribe.result import envelope_exit_code as exit_code
+    from depose.result import envelope_exit_code as exit_code
     original = transcribe(context, tools=FakeTools(codec="aac", duration=1))
     assert original.status.processing is Processing.SUCCEEDED
     snapshot = context[2].job_status(original.job_id)
@@ -441,8 +441,8 @@ def test_local_fallback_moves_to_available_hold_and_preserves_evidence(context, 
 @pytest.mark.parametrize("held", [False, True])
 @pytest.mark.parametrize("alias", ["symlink", "parent"])
 def test_unregister_cli_requires_confirmation_and_preserves_evidence(context, tmp_path, capsys, held, alias):
-    from ai_transcribe.cli import main
-    from ai_transcribe.jobs import JobStore
+    from depose.cli import main
+    from depose.jobs import JobStore
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
     deposited = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config if held else {}, custodian_runner=cli, only_hold=held)
@@ -476,8 +476,8 @@ def test_unregister_cli_requires_confirmation_and_preserves_evidence(context, tm
 
 def test_unregister_isolates_an_alias_that_stops_resolving(context, tmp_path):
     """A registration whose alias turns cyclic must not block unregistering others, and is removable by spelling."""
-    from ai_transcribe.custody import unregister_attachment
-    from ai_transcribe.jobs import CustodyLocation
+    from depose.custody import unregister_attachment
+    from depose.jobs import CustodyLocation
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     deposited = deposit_bundle(context[0]["output.bundle_dir"], custody={}, custodian_runner=HoldCLI(tmp_path / "hold"),
                                store=context[2], only_hold=False)
@@ -499,7 +499,7 @@ def test_unregister_isolates_an_alias_that_stops_resolving(context, tmp_path):
 
 
 def test_enrichment_frozen_attachment_still_refuses_changes(context, tmp_path):
-    from ai_transcribe.provider import enrich, run
+    from depose.provider import enrich, run
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
     deposited = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config, custodian_runner=cli, store=context[2])
@@ -525,7 +525,7 @@ def test_held_nonopus_preserves_prepared_audio_only_for_keep_fallback_policy(con
 
 def test_source_deposit_refusal_retains_whether_the_request_started(monkeypatch, tmp_path):
     from types import SimpleNamespace
-    from ai_transcribe import custody
+    from depose import custody
 
     client = SimpleNamespace(deposit_started=True)
     source = tmp_path / "source"
@@ -545,9 +545,9 @@ def test_source_deposit_refusal_retains_whether_the_request_started(monkeypatch,
 
 
 def _synthetic_hold_exchange(tmp_path, *, format_id="opus", case_sensitive=True, body=b"a"):
-    from ai_transcribe.custody import subject
-    from ai_transcribe.mediahold import Client
-    from ai_transcribe.stage_tools import observe
+    from depose.custody import subject
+    from depose.mediahold import Client
+    from depose.stage_tools import observe
 
     cli = HoldCLI(tmp_path / "hold")
     (cli.root / "archive.json").write_text(json.dumps({
@@ -638,8 +638,8 @@ def test_managed_locators_preserve_relative_paths_and_refuse_unbound_holdings(tm
 
 
 def test_custodian_verification_checks_only_bound_bytes_and_preserves_typed_refusals(tmp_path, monkeypatch):
-    from ai_transcribe.mediahold import CustodyError
-    from ai_transcribe.stage_tools import observe
+    from depose.mediahold import CustodyError
+    from depose.stage_tools import observe
 
     client, cli, request, receipt = _synthetic_hold_exchange(tmp_path)
     artifact = client.validate_receipt(receipt, request)
@@ -669,14 +669,14 @@ def test_custodian_verification_checks_only_bound_bytes_and_preserves_typed_refu
     with pytest.raises(CustodyError, match="custody bytes differ from receipt"):
         client.verify(request, artifact)
     path.write_bytes(b"a")
-    monkeypatch.setattr("ai_transcribe.stage_tools.observe", lambda path: replace(original, bytes=2))
+    monkeypatch.setattr("depose.stage_tools.observe", lambda path: replace(original, bytes=2))
     with pytest.raises(CustodyError, match="custody bytes differ from receipt"):
         client.verify(request, artifact)
 
 
 def test_custodian_command_distinguishes_exit_status_and_closed_success_envelopes(tmp_path):
     from subprocess import CompletedProcess
-    from ai_transcribe.mediahold import Client, CustodyError, HoldUnavailable
+    from depose.mediahold import Client, CustodyError, HoldUnavailable
 
     client = Client.__new__(Client)
     client.root = tmp_path
@@ -714,8 +714,8 @@ def test_custodian_command_distinguishes_exit_status_and_closed_success_envelope
 def test_hold_resolution_filters_identity_and_accepts_only_declared_holding_kinds(tmp_path):
     from subprocess import CompletedProcess
     from types import SimpleNamespace
-    from ai_transcribe.custody import _holdings, subject
-    from ai_transcribe.stage_tools import ByteObservation
+    from depose.custody import _holdings, subject
+    from depose.stage_tools import ByteObservation
 
     root = tmp_path / "archive"
     root.mkdir()
@@ -778,8 +778,8 @@ def test_hold_resolution_filters_identity_and_accepts_only_declared_holding_kind
 
 def test_custody_settings_and_retained_source_identity_are_closed(tmp_path):
     from types import SimpleNamespace
-    from ai_transcribe.custody import _retained_identity, validate_settings
-    from ai_transcribe.domain import Artifact
+    from depose.custody import _retained_identity, validate_settings
+    from depose.domain import Artifact
 
     config = {"custodian": "mediahold", "root": str(tmp_path),
               "archive_id": "abcdefab-cdef-abcd-efab-cdefabcdef00", "retain_source": True}
@@ -821,9 +821,9 @@ def test_custody_settings_and_retained_source_identity_are_closed(tmp_path):
 
 def test_custody_attachment_binds_a_single_thin_bundle_to_its_original_job(tmp_path):
     from types import SimpleNamespace
-    from ai_transcribe.custody import _custody_attachment
-    from ai_transcribe.domain import ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId, Problem, Producer, Status, TranscriptHeader
-    from ai_transcribe.evidence import EvidenceWriter
+    from depose.custody import _custody_attachment
+    from depose.domain import ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId, Problem, Producer, Status, TranscriptHeader
+    from depose.evidence import EvidenceWriter
 
     producer = Producer("fixture", "1")
     job = OpaqueId.mint(IdKind.JOB)
@@ -891,9 +891,9 @@ def test_custody_attachment_binds_a_single_thin_bundle_to_its_original_job(tmp_p
 
 
 def _custody_replay_input(directory, source, *, retain=False):
-    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status
-    from ai_transcribe.evidence import EvidenceWriter
-    from ai_transcribe.stage_tools import observe
+    from depose.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from depose.evidence import EvidenceWriter
+    from depose.stage_tools import observe
 
     producer = Producer("synthetic capture", "1")
     job = OpaqueId.mint(IdKind.JOB)
@@ -917,9 +917,9 @@ def _custody_replay_input(directory, source, *, retain=False):
 
 
 def _custody_replay_attachment(source, manifest, acquisition, target, *, source_bytes=None, pcm_bytes=None, data=None):
-    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Status
-    from ai_transcribe.evidence import EvidenceWriter
-    from ai_transcribe.jobs import CustodyLocation
+    from depose.domain import EvidenceRecord, IdKind, OpaqueId, Status
+    from depose.evidence import EvidenceWriter
+    from depose.jobs import CustodyLocation
 
     original = read_bytes(source / "manifest.json")
     digest = Sha256.of(original)
@@ -948,7 +948,7 @@ def _custody_replay_attachment(source, manifest, acquisition, target, *, source_
 
 def test_source_resolution_selects_only_matching_acquisition_bytes_from_each_location(tmp_path):
     import subprocess
-    from ai_transcribe.domain import IdKind, OpaqueId
+    from depose.domain import IdKind, OpaqueId
 
     original = tmp_path / "recorded.webm"
     body = b"source-capture"
@@ -1014,8 +1014,8 @@ def test_source_resolution_selects_only_matching_acquisition_bytes_from_each_loc
         })
 
     current = held("held")
-    from ai_transcribe.domain import EvidenceRecord, Reference, Status
-    from ai_transcribe.evidence import EvidenceWriter
+    from depose.domain import EvidenceRecord, Reference, Status
+    from depose.evidence import EvidenceWriter
     legacy = tmp_path / "legacy-holding"
     with EvidenceWriter(legacy, job_id=manifest.job_id, producer=manifest.producer) as writer:
         writer.add_record(acquisition)
@@ -1075,8 +1075,8 @@ def test_prior_custody_can_be_reused_only_for_verified_source_and_pcm(tmp_path):
     from io import BytesIO
     from types import SimpleNamespace
     import wave
-    from ai_transcribe.custody import satisfied_attachment
-    from ai_transcribe.domain import IdKind, OpaqueId
+    from depose.custody import satisfied_attachment
+    from depose.domain import IdKind, OpaqueId
 
     body = b"captured"
     source = tmp_path / "source.webm"
@@ -1138,8 +1138,8 @@ def test_prior_custody_can_be_reused_only_for_verified_source_and_pcm(tmp_path):
 
 
 def _acquisition_for_deposit(path):
-    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status
-    from ai_transcribe.stage_tools import observe
+    from depose.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from depose.stage_tools import observe
 
     return EvidenceRecord(OpaqueId.mint(IdKind.ACQUISITION), "acquisition", Producer("capture", "1"),
         {"source_type": "local"}, Status(), (), {
@@ -1151,9 +1151,9 @@ def _acquisition_for_deposit(path):
 
 
 def test_deposit_request_preserves_subject_source_format_and_capture_authority(tmp_path):
-    from ai_transcribe.custody import _deposit_request, _stream, subject
-    from ai_transcribe.mediahold import Client
-    from ai_transcribe.stage_tools import observe
+    from depose.custody import _deposit_request, _stream, subject
+    from depose.mediahold import Client
+    from depose.stage_tools import observe
 
     path = tmp_path / "source.webm"
     path.write_bytes(b"synthetic media")
@@ -1206,9 +1206,9 @@ def test_deposit_request_preserves_subject_source_format_and_capture_authority(t
 def test_deposit_staging_checks_original_and_staged_bytes_before_custodian(tmp_path, monkeypatch):
     import fcntl
     import os
-    from ai_transcribe import _durability as disk
-    from ai_transcribe.custody import DepositFailure, _deposit_source, deposit_source
-    from ai_transcribe.mediahold import Client
+    from depose import _durability as disk
+    from depose.custody import DepositFailure, _deposit_source, deposit_source
+    from depose.mediahold import Client
 
     path = tmp_path / "source.webm"
     body = b"actual captured media"
@@ -1217,7 +1217,7 @@ def test_deposit_staging_checks_original_and_staged_bytes_before_custodian(tmp_p
     cli = HoldCLI(tmp_path / "hold")
     client = Client(cli.config, invoke=cli)
     stage = tmp_path / "stage"
-    monkeypatch.setattr("ai_transcribe.custody.staging_directory", lambda _: stage)
+    monkeypatch.setattr("depose.custody.staging_directory", lambda _: stage)
     timestamp = "2026-01-01T00:00:00Z"
 
     def refused(acquisition, field, substring, **options):
@@ -1293,12 +1293,12 @@ def test_deposit_staging_checks_original_and_staged_bytes_before_custodian(tmp_p
 
 
 def test_bundle_custody_publishes_a_thin_attachment_and_replays_only_its_requested_destination(tmp_path, monkeypatch):
-    from ai_transcribe.acquire import acquire_local
-    from ai_transcribe.custody import DepositFailure, deposit_bundle, deposit_source, reference_audio, resolve_source
-    from ai_transcribe.domain import ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer, Status
-    from ai_transcribe.evidence import EvidenceWriter
-    from ai_transcribe.jobs import JobStore
-    from ai_transcribe.prepare import prepare_audio
+    from depose.acquire import acquire_local
+    from depose.custody import DepositFailure, deposit_bundle, deposit_source, reference_audio, resolve_source
+    from depose.domain import ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from depose.evidence import EvidenceWriter
+    from depose.jobs import JobStore
+    from depose.prepare import prepare_audio
 
     source = tmp_path / "source.m4a"
     source.write_bytes(b"original bytes")
@@ -1352,8 +1352,8 @@ def test_bundle_custody_publishes_a_thin_attachment_and_replays_only_its_request
             return resolve_source(*args, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr("ai_transcribe.custody.reference_audio", from_expected_source)
-            patch.setattr("ai_transcribe.custody.resolve_source", qualified_resolver)
+            patch.setattr("depose.custody.reference_audio", from_expected_source)
+            patch.setattr("depose.custody.resolve_source", qualified_resolver)
             local = deposit("local", keep_source=True, keep_pcm=True)
         assert local.status.processing is Processing.SUCCEEDED and clean_recovery()
         data = local.data["source_custody"]
@@ -1372,7 +1372,7 @@ def test_bundle_custody_publishes_a_thin_attachment_and_replays_only_its_request
         assert saved.data["bundle_dir"] == str(tmp_path / "separate") and not saved.data.get("reused")
 
         with monkeypatch.context() as patch:
-            patch.setattr("ai_transcribe.custody.reference_audio", from_expected_source)
+            patch.setattr("depose.custody.reference_audio", from_expected_source)
             pcm_only = deposit("only-pcm", keep_source=False, keep_pcm=True, source_path=source)
         assert pcm_only.status.processing is Processing.SUCCEEDED
         assert pcm_only.data["source_custody"]["pcm_retention"] == {"status": "retained"}
@@ -1386,8 +1386,8 @@ def test_bundle_custody_publishes_a_thin_attachment_and_replays_only_its_request
             return resolve_source(*args, custodian_runner=custodian_runner, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr("ai_transcribe.custody.deposit_source", recorded_time)
-            patch.setattr("ai_transcribe.custody.resolve_source", configured_resolver)
+            patch.setattr("depose.custody.deposit_source", recorded_time)
+            patch.setattr("depose.custody.resolve_source", configured_resolver)
             held = deposit("held", keep_source=True, only_hold=True, custody=cli.config, custodian_runner=cli)
         assert held.status.processing is Processing.SUCCEEDED and clean_recovery()
         data = held.data["source_custody"]
@@ -1400,7 +1400,7 @@ def test_bundle_custody_publishes_a_thin_attachment_and_replays_only_its_request
             raise DepositFailure("synthetic custody refused after start", indeterminate=True)
 
         with monkeypatch.context() as patch:
-            patch.setattr("ai_transcribe.custody.deposit_source", failed)
+            patch.setattr("depose.custody.deposit_source", failed)
             failure = deposit("failure", keep_source=True, keep_pcm=True, only_hold=True,
                               custody=cli.config, custodian_runner=cli)
         assert failure.status.processing is Processing.FAILED
@@ -1431,7 +1431,7 @@ def test_bundle_custody_publishes_a_thin_attachment_and_replays_only_its_request
 
         observed = []
         with monkeypatch.context() as patch:
-            patch.setattr("ai_transcribe.evidence.read_bytes", changing_manifest)
+            patch.setattr("depose.evidence.read_bytes", changing_manifest)
             with pytest.raises(ProviderFailure) as refusal:
                 deposit_bundle(directory, bundle_dir=tmp_path / "changed", store=jobs, custody={}, keep_source=False)
         assert refusal.value.problem.field == "source"
@@ -1473,10 +1473,10 @@ def test_bundle_custody_publishes_a_thin_attachment_and_replays_only_its_request
 def test_custody_registration_requires_matching_source_job_and_successful_retention(tmp_path):
     from dataclasses import replace
 
-    from ai_transcribe.custody import valid_attachment
-    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Processing, Sha256, Status
-    from ai_transcribe.evidence import EvidenceWriter
-    from ai_transcribe.jobs import CustodyLocation
+    from depose.custody import valid_attachment
+    from depose.domain import EvidenceRecord, IdKind, OpaqueId, Processing, Sha256, Status
+    from depose.evidence import EvidenceWriter
+    from depose.jobs import CustodyLocation
 
     original = tmp_path / "recorded.webm"
     original.write_bytes(b"example retained capture")
@@ -1523,8 +1523,8 @@ def test_custody_registration_requires_matching_source_job_and_successful_retent
 def test_mediahold_availability_checks_closed_schema_and_bound_archive_identity(tmp_path):
     from subprocess import CompletedProcess
 
-    from ai_transcribe import mediahold
-    from ai_transcribe.domain import json_bytes
+    from depose import mediahold
+    from depose.domain import json_bytes
 
     mediahold._closed({"required": True, "allowed": 1}, {"required"}, {"allowed"})
     for data in ([], {"allowed": 1}, {"required": True, "foreign": 1}):
@@ -1574,9 +1574,9 @@ def test_hold_deposit_keeps_incomplete_and_unavailable_authority_as_distinct_ref
     from subprocess import CompletedProcess
     from types import SimpleNamespace
 
-    from ai_transcribe import custody, mediahold
-    from ai_transcribe.domain import json_bytes
-    from ai_transcribe.stage_tools import observe
+    from depose import custody, mediahold
+    from depose.domain import json_bytes
+    from depose.stage_tools import observe
 
     hold = HoldCLI(tmp_path / "hold")
     source = tmp_path / "example.bin"
@@ -1629,9 +1629,9 @@ def test_hold_deposit_keeps_incomplete_and_unavailable_authority_as_distinct_ref
 
 
 def test_custody_attachment_list_qualifies_source_digest_and_both_failure_coordinates(tmp_path, monkeypatch):
-    from ai_transcribe import custody
-    from ai_transcribe.domain import Artifact, EvidenceRecord, IdKind, OpaqueId, Producer, Status
-    from ai_transcribe.jobs import CustodyLocation
+    from depose import custody
+    from depose.domain import Artifact, EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from depose.jobs import CustodyLocation
     from support.evidence import bundle
 
     directory = tmp_path / "source"
@@ -1678,7 +1678,7 @@ def test_custody_attachment_list_qualifies_source_digest_and_both_failure_coordi
 
 
 def test_mediahold_requests_distinguish_default_requirements_and_receipt_operation_id(tmp_path):
-    from ai_transcribe import mediahold
+    from depose import mediahold
 
     hold = HoldCLI(tmp_path / "hold")
     client = mediahold.Client(hold.config, invoke=hold)

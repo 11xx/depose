@@ -1,11 +1,11 @@
 import shutil
 import subprocess
 import pytest
-from ai_transcribe.acquire import acquire_local
-from ai_transcribe.custody import reference_audio
-from ai_transcribe.domain import Sha256
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.prepare import prepare_audio
+from depose.acquire import acquire_local
+from depose.custody import reference_audio
+from depose.domain import Sha256
+from depose.evidence import verify_bundle
+from depose.prepare import prepare_audio
 from support.evidence import writer
 from support.custody import records
 

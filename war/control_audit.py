@@ -8,12 +8,12 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.attribution import read_map
-from ai_transcribe.domain import ChunkPlan, EvidenceManifest, EvidenceRecord, Selection, ProviderFailure
-from ai_transcribe.evidence import verify_bundle, _projection
-from ai_transcribe.everyday import _artifact_bytes
-from ai_transcribe.region_policy import RegionPolicy
+from depose.evidence import read_bytes
+from depose.attribution import read_map
+from depose.domain import ChunkPlan, EvidenceManifest, EvidenceRecord, Selection, ProviderFailure
+from depose.evidence import verify_bundle, _projection
+from depose.everyday import _artifact_bytes
+from depose.region_policy import RegionPolicy
 
 from local_regions import control_core_metrics, detector_tail_seconds
 from local_scores import score

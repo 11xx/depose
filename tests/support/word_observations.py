@@ -1,9 +1,9 @@
 import json
 from dataclasses import replace
 from pathlib import Path
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.provider import provide
+from depose.cloud import HTTPResponse
+from depose.evidence import read_bytes
+from depose.provider import provide
 from support.media_stages import FakeTools
 from support.provider_surface import records, summary
 import support

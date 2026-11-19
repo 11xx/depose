@@ -1,6 +1,6 @@
 import json
 
-from ai_transcribe import cli
+from depose import cli
 
 
 def test_model_list_reports_eligibility_and_paginates(capsys):

@@ -2,9 +2,9 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe.convert import convert, verify_conversion
-from ai_transcribe.domain import EvidenceRecord, RegionLabel, SampleClock, Status, TimingOrigin
-from ai_transcribe.evidence import EvidenceWriter, read_bytes
+from depose.convert import convert, verify_conversion
+from depose.domain import EvidenceRecord, RegionLabel, SampleClock, Status, TimingOrigin
+from depose.evidence import EvidenceWriter, read_bytes
 from support.project import P, end, fixture, projection, segment, start
 
 
@@ -36,8 +36,8 @@ def test_lyrics_requires_singing_coverage_in_source_time(tmp_path, format, marke
 
 @pytest.mark.parametrize("bounds,origin", [((None, None), TimingOrigin.UNTIMED), ((3, 3), TimingOrigin.ENGINE)])
 def test_untimed_and_zero_duration_passages_have_no_coverage(bounds, origin):
-    from ai_transcribe.convert import _lyrics
-    from ai_transcribe.project import _Intervals
+    from depose.convert import _lyrics
+    from depose.project import _Intervals
     plan, speech_map = fixture()
     chunk = plan.chunks[0]
     row = projection(plan, speech_map, [start(chunk), segment(chunk), end(chunk)]).utterances[0]
@@ -45,8 +45,8 @@ def test_untimed_and_zero_duration_passages_have_no_coverage(bounds, origin):
 
 
 def test_overlapping_singing_intervals_are_counted_once():
-    from ai_transcribe.convert import _lyrics
-    from ai_transcribe.project import _Intervals
+    from depose.convert import _lyrics
+    from depose.project import _Intervals
     plan, speech_map = fixture()
     chunk = plan.chunks[0]
     row = projection(plan, speech_map, [start(chunk), segment(chunk), end(chunk)]).utterances[0]

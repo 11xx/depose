@@ -3,8 +3,8 @@ import math
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud_pacing import RoutePace
+from depose.evidence import read_bytes
+from depose.cloud_pacing import RoutePace
 from support.cloud_retry import DEFAULTS
 import support
 

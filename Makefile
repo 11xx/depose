@@ -9,8 +9,8 @@ INSTALLER ?= $(shell command -v uv >/dev/null 2>&1 && echo uv \
 
 help:
 	@echo "Targets:"
-	@echo "  install     Install the ai-transcribe command on PATH (editable, via $(INSTALLER))"
-	@echo "  uninstall   Remove the installed ai-transcribe command"
+	@echo "  install     Install the depose command on PATH (editable, via $(INSTALLER))"
+	@echo "  uninstall   Remove the installed depose command"
 	@echo "  dev         Sync the development environment (uv)"
 	@echo "  test        Run the test suite with no network reachable"
 	@echo "  check-deps  Verify required system commands (yt-dlp, ffmpeg, ffprobe)"
@@ -23,16 +23,16 @@ else ifeq ($(INSTALLER),pipx)
 else
 	python3 -m pip install --user --editable .
 endif
-	@command -v ai-transcribe >/dev/null 2>&1 \
-		|| echo "note: ai-transcribe is installed but not on PATH yet (try 'uv tool update-shell' or add the installer's bin dir to PATH)"
+	@command -v depose >/dev/null 2>&1 \
+		|| echo "note: depose is installed but not on PATH yet (try 'uv tool update-shell' or add the installer's bin dir to PATH)"
 
 uninstall:
 ifeq ($(INSTALLER),uv)
-	uv tool uninstall ai-transcribe
+	uv tool uninstall depose
 else ifeq ($(INSTALLER),pipx)
-	pipx uninstall ai-transcribe
+	pipx uninstall depose
 else
-	python3 -m pip uninstall -y ai-transcribe
+	python3 -m pip uninstall -y depose
 endif
 
 dev:

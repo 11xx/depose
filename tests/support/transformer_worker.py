@@ -6,10 +6,10 @@ import wave
 import numpy as np
 import pytest
 
-from ai_transcribe.local import transformer_worker as worker
-from ai_transcribe.local.assets import MODEL_MANIFEST, write_json
-from ai_transcribe.local.families import MODEL_PINS, REQUIRED
-from ai_transcribe.local.models import build_manifest
+from depose.local import transformer_worker as worker
+from depose.local.assets import MODEL_MANIFEST, write_json
+from depose.local.families import MODEL_PINS, REQUIRED
+from depose.local.models import build_manifest
 
 
 def model(tmp_path, engine="cohere-transcribe"):
@@ -22,7 +22,7 @@ def model(tmp_path, engine="cohere-transcribe"):
     repo, revision = MODEL_PINS[engine]
     manifest = build_manifest(root, repo=repo, revision=revision, engine=engine)
     write_json(root / MODEL_MANIFEST, manifest)
-    from ai_transcribe.local.assets import digest
+    from depose.local.assets import digest
     return root, digest(manifest)
 
 

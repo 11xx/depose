@@ -2,11 +2,11 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import pytest
-from ai_transcribe import catalog
-from ai_transcribe.domain import ErrorCode, Processing
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.provider import provide
-from ai_transcribe.resolution import resolve_plan
+from depose import catalog
+from depose.domain import ErrorCode, Processing
+from depose.evidence import read_bytes
+from depose.provider import provide
+from depose.resolution import resolve_plan
 from support import FIXTURES
 from support.catalog import OPENROUTER_MAI_2
 from support.cloud_turns import ConfirmedMai
@@ -14,7 +14,7 @@ from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import records, summary
 from support.feature_requests import routes
-from ai_transcribe.resolution import RoutePlan
+from depose.resolution import RoutePlan
 
 
 @pytest.mark.parametrize("prefer", ["local", "cloud"])

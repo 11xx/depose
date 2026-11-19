@@ -1,9 +1,9 @@
 import json
 from dataclasses import replace
 import pytest
-from ai_transcribe import cli, provider
-from ai_transcribe.catalog.features import Documented, FeatureSupport, support_matrix
-from ai_transcribe.provider import ProviderBounds, provider_list
+from depose import cli, provider
+from depose.catalog.features import Documented, FeatureSupport, support_matrix
+from depose.provider import ProviderBounds, provider_list
 from support import catalog as synthetic
 
 
@@ -39,7 +39,7 @@ def test_documented_support_names_the_document_read():
         for value in features.values():
             assert value['documented'] is None or all(s.startswith('https://') for s in value['documented']['sources'])
     with pytest.raises(ValueError):
-        Documented('openai', 'Existing catalog request contract', ('ai-transcribe catalog',), '2026-10-05')
+        Documented('openai', 'Existing catalog request contract', ('depose catalog',), '2026-10-05')
     with pytest.raises(ValueError):
         FeatureSupport('timing', 'openai', 'contract', Documented('openai', 'example', ('https://example.com',), '2026-10-13'))
 
@@ -57,7 +57,7 @@ def test_descriptors_refuse_unattributed_or_cross_transport_qualification():
 
 
 def test_discovery_does_not_resolve_credentials_or_dispatch(monkeypatch, capsys, policy):
-    monkeypatch.setattr('ai_transcribe.keys.resolve', lambda *a, **k: pytest.fail('credential access'))
+    monkeypatch.setattr('depose.keys.resolve', lambda *a, **k: pytest.fail('credential access'))
     assert cli.main(['model', 'show', 'openrouter:elevenlabs/scribe-v2', '--json']) == 0
     result = json.loads(capsys.readouterr().out)
     assert result['schema'] == 'ai-transcribe-feature-catalog/1'

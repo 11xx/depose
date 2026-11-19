@@ -2,11 +2,11 @@ import json
 from pathlib import Path
 import httpx
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide, run
+from depose.evidence import read_bytes
+from depose.cloud import HTTPResponse
+from depose.domain import Processing
+from depose.evidence import verify_bundle
+from depose.provider import provide, run
 from support.provider_surface import summary
 from support.cloud import TransportTools
 from support.cloud import cloud_request
@@ -15,12 +15,12 @@ from support.cloud import cloud_request
 @pytest.mark.parametrize("reason", ["engine-not-installed", "model-not-verified", "preflight-unavailable", "worker-start-failed"])
 def test_local_unavailability_executes_cloud_and_fills_summary(context, tmp_path, reason):
     from support.provider_list import install_assets
-    from ai_transcribe.local.assets import LocalError
+    from depose.local.assets import LocalError
     request, policy, store = context
     if reason != "engine-not-installed":
         model = install_assets(policy, tmp_path, profile="cpu")
         if reason == "model-not-verified":
-            from ai_transcribe.local.runtime import install_runtime
+            from depose.local.runtime import install_runtime
             from support.provider_list import fake_installer
             install_runtime("cuda", paths=policy.paths, installer=fake_installer)
             (policy.paths.models / model["manifest_digest"] / "model.bin").write_bytes(b"corrupt")

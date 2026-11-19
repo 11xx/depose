@@ -1,8 +1,8 @@
 from pathlib import Path
-from ai_transcribe.convert import read_projection
-from ai_transcribe.correct import correct
-from ai_transcribe.domain import EvidenceRecord
-from ai_transcribe.evidence import read_bytes
+from depose.convert import read_projection
+from depose.correct import correct
+from depose.domain import EvidenceRecord
+from depose.evidence import read_bytes
 from support.correct import RULE, rules, transcribe, contribution
 from support.correct import transformation, utterances
 

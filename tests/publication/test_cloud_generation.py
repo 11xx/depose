@@ -2,12 +2,12 @@ import json
 import weakref
 from pathlib import Path
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.everyday import _route_report
-from ai_transcribe.provider import provide
+from depose.evidence import read_bytes
+from depose.cloud import HTTPResponse
+from depose.domain import Processing
+from depose.evidence import verify_bundle
+from depose.everyday import _route_report
+from depose.provider import provide
 from support.cloud import TransportTools
 from support.cloud_timing import response
 from support.provider_surface import records, summary
@@ -18,8 +18,8 @@ pytestmark = pytest.mark.usefixtures("isolated_lookup_clock")
 
 
 def test_generation_lookup_does_not_own_earlier_decoded_bodies(context, monkeypatch):
-    from ai_transcribe import cloud
-    from ai_transcribe.domain import Sha256
+    from depose import cloud
+    from depose.domain import Sha256
 
     class Metadata(str):
         pass
@@ -66,7 +66,7 @@ def test_generation_lookup_does_not_own_earlier_decoded_bodies(context, monkeypa
 
 
 def test_generation_reinterprets_the_successful_attempts_across_continuation(context, monkeypatch, mocked_wait):
-    from ai_transcribe.adapters.openrouter import OpenRouterAdapter
+    from depose.adapters.openrouter import OpenRouterAdapter
     from support.cloud_continuation import request_options
     from support.cloud_retry import two_clouds
     from support.media_stages import FakeTools
@@ -207,7 +207,7 @@ def test_unqualified_route_stays_chunk_timed(context):
 def test_enrichment_interrupt_records_user_cancel(context, monkeypatch, charge):
     def interrupt(*args):
         raise KeyboardInterrupt
-    monkeypatch.setattr("ai_transcribe.surface.enrich_result", interrupt)
+    monkeypatch.setattr("depose.surface.enrich_result", interrupt)
     transport = Transport(lookup=lambda identifier: metadata(identifier, charge))
     result, directory = execute(context, transport)
     assert result.status.processing is Processing.CANCELLED and result.counts["utterances"] == 1

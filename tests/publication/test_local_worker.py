@@ -4,9 +4,9 @@ import json
 import os
 from pathlib import Path
 import pytest
-from ai_transcribe.local import worker
-from ai_transcribe.local.assets import write_json
-from ai_transcribe.local.launch import launch_worker
+from depose.local import worker
+from depose.local.assets import write_json
+from depose.local.launch import launch_worker
 import shlex
 import shutil
 import signal
@@ -14,11 +14,11 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from ai_transcribe.local.assets import MODEL_MANIFEST, LocalError, LocalPaths, read_json
-from ai_transcribe.local.models import import_model
-from ai_transcribe.local.runtime import LOCKS, install_runtime, prune_runtimes, runtime_lock, verify_runtime
-from ai_transcribe.pipeline.scratch import scoped
-from ai_transcribe.setups import resolve
+from depose.local.assets import MODEL_MANIFEST, LocalError, LocalPaths, read_json
+from depose.local.models import import_model
+from depose.local.runtime import LOCKS, install_runtime, prune_runtimes, runtime_lock, verify_runtime
+from depose.pipeline.scratch import scoped
+from depose.setups import resolve
 from support.local_assets import asset_identity
 from support import local_worker
 from support.local_worker import Segment, FakeEngine, run, records
@@ -85,7 +85,7 @@ class WhisperModel:
 
 @pytest.mark.parametrize("free,completed", [([1024, 511], 1), ([511], 0), ([512, 512], 2), ([None, None], 2)])
 def test_cuda_yields_between_chunks_without_discarding_completed_output(job, monkeypatch, free, completed):
-    from ai_transcribe.local import gpu
+    from depose.local import gpu
     observations = iter(free)
     monkeypatch.setattr(gpu, "measure_gpu", lambda: {"free_mb": next(observations), "total_mb": 8192,
         "device_index": 0, "device_uuid": "GPU-example", "device_selector": "GPU-example", "reason": None})
@@ -106,7 +106,7 @@ def test_cuda_yields_between_chunks_without_discarding_completed_output(job, mon
 
 
 def test_cpu_boundary_does_not_query_gpu(job, monkeypatch):
-    from ai_transcribe.local import gpu
+    from depose.local import gpu
     monkeypatch.setattr(gpu, "measure_gpu", lambda: pytest.fail("CPU queried CUDA"))
     monkeypatch.setattr(worker, "load_engine", lambda: FakeEngine([(Segment(),), (Segment(),)]))
     assert run(job) == 0
@@ -289,7 +289,7 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
 
     class Process:
         def __init__(self, command, env, start_new_session, pass_fds, stdout=None, stderr=None):
-            assert command[:5] == [runtime["python"], "-I", "-B", "-m", "ai_transcribe.local.worker"]
+            assert command[:5] == [runtime["python"], "-I", "-B", "-m", "depose.local.worker"]
             assert command[command.index("--model") + 1] == model["path"]
             assert command[command.index("--model-manifest-digest") + 1] == model["manifest_digest"]
             assert command[command.index("--verification-dir") + 1] == str(paths.verifications)
@@ -341,7 +341,7 @@ def test_launcher_uses_verified_owned_interpreter_and_empty_cache(job, monkeypat
 
     monkeypatch.setenv("PYTHONPATH", "/example/unrelated")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/example/unrelated")
-    monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", Process)
+    monkeypatch.setattr("depose.local.launch.subprocess.Popen", Process)
     if outcome == "startup-error":
         with pytest.raises(LocalError, match="worker cannot start"):
             launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
@@ -392,7 +392,7 @@ def test_launcher_child_keeps_lease_after_launcher_failure(job, monkeypatch, com
         def wait(self):
             raise RuntimeError("example launcher failure")
 
-    monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", Process)
+    monkeypatch.setattr("depose.local.launch.subprocess.Popen", Process)
     try:
         with pytest.raises(RuntimeError, match="launcher failure"):
             launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
@@ -414,12 +414,12 @@ def test_launcher_child_keeps_lease_after_launcher_failure(job, monkeypatch, com
 
 
 def test_launcher_refuses_runtime_selection_changed_during_preflight(job, monkeypatch):
-    from ai_transcribe.local.preflight import LocalAssets
+    from depose.local.preflight import LocalAssets
 
     paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
     changed = LocalAssets(runtime={"record": {"lock_digest": "b" * 64}}, model={})
-    monkeypatch.setattr("ai_transcribe.local.launch.preflight", lambda *args, **kwargs: changed)
-    monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", lambda *args, **kwargs: pytest.fail("started"))
+    monkeypatch.setattr("depose.local.launch.preflight", lambda *args, **kwargs: changed)
+    monkeypatch.setattr("depose.local.launch.subprocess.Popen", lambda *args, **kwargs: pytest.fail("started"))
     with pytest.raises(LocalError, match="lock changed during preflight"):
         launch_worker(job.request_path, job.output, profile="cpu", model_digest=job.manifest_digest,
                       compute_type="int8", paths=paths)
@@ -428,7 +428,7 @@ def test_launcher_refuses_runtime_selection_changed_during_preflight(job, monkey
 
 def test_launcher_does_not_start_without_offline_preflight(job, monkeypatch):
     paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
-    monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", lambda *args, **kwargs: pytest.fail("started"))
+    monkeypatch.setattr("depose.local.launch.subprocess.Popen", lambda *args, **kwargs: pytest.fail("started"))
     with pytest.raises(LocalError, match="engine-not-installed"):
         launch_worker(job.request_path, job.output, profile="cpu", model_digest=job.manifest_digest,
                       compute_type="int8", paths=paths)
@@ -436,7 +436,7 @@ def test_launcher_does_not_start_without_offline_preflight(job, monkeypatch):
 
 
 def test_transcription_preflight_requires_digest_instead_of_name(job):
-    from ai_transcribe.local.preflight import preflight
+    from depose.local.preflight import preflight
 
     with pytest.raises(LocalError, match="pinned manifest digest"):
         preflight("cpu", "example-model")
@@ -454,7 +454,7 @@ def test_owned_worker_subprocess_with_fake_engine(job, monkeypatch, command_time
         (site / "faster_whisper.py").write_text(f"PAUSE={interrupt!r}\n" + FAKE_MODULE)
         binary = root / "env/bin/python"
         binary.parent.mkdir(parents=True)
-        bootstrap = f"import sys,runpy;sys.path.insert(0,{str(site)!r});runpy.run_module('ai_transcribe.local.worker',run_name='__main__')"
+        bootstrap = f"import sys,runpy;sys.path.insert(0,{str(site)!r});runpy.run_module('depose.local.worker',run_name='__main__')"
         binary.write_text("#!/bin/sh\nshift 4\nexec " + shlex.quote(sys.executable) + " -I -B -c " +
                           shlex.quote(bootstrap) + ' "$@"\n')
         binary.chmod(0o700)
@@ -478,7 +478,7 @@ def test_owned_worker_subprocess_with_fake_engine(job, monkeypatch, command_time
             def wait(self, timeout=None):
                 return super().wait(command_timeout if timeout is None else timeout)
 
-        monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", Launched)
+        monkeypatch.setattr("depose.local.launch.subprocess.Popen", Launched)
         scope = scoped(resolve(setup="notes")) if mode == "receipt" else nullcontext()
         try:
             with scope as work:
@@ -501,7 +501,7 @@ def test_owned_worker_subprocess_with_fake_engine(job, monkeypatch, command_time
                     process.kill()
                     process.wait()
     else:
-        command = [runtime["python"], "-I", "-B", "-m", "ai_transcribe.local.worker",
+        command = [runtime["python"], "-I", "-B", "-m", "depose.local.worker",
                    "--request", str(job.request_path), "--output", str(job.output), "--model", model["path"],
                    "--model-manifest-digest", model["manifest_digest"], "--hub-cache", str(job.hub),
                    "--verification-dir", str(paths.verifications),
@@ -530,8 +530,8 @@ def test_owned_worker_subprocess_with_fake_engine(job, monkeypatch, command_time
 
 @pytest.mark.parametrize("damage", ["unchanged", "mode", "replacement", "corrupt"])
 def test_worker_verifies_persistent_model_before_loading(job, monkeypatch, damage):
-    from ai_transcribe.local import assets
-    from ai_transcribe.local.models import verify_manifest
+    from depose.local import assets
+    from depose.local.models import verify_manifest
 
     verification_dir = job.tmp_path / "data/local/verification"
     before = verify_manifest(job.root, read_json(job.root / MODEL_MANIFEST), job.manifest_digest,

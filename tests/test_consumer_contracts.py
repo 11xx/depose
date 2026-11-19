@@ -12,7 +12,7 @@ from support.provider_surface import subprocess_assets
 
 
 def run(arguments, env, timeout, *, request=None):
-    return subprocess.run([sys.executable, "-m", "ai_transcribe", *arguments], env=env, capture_output=True,
+    return subprocess.run([sys.executable, "-m", "depose", *arguments], env=env, capture_output=True,
                           text=True, timeout=timeout, input=None if request is None else json.dumps(request))
 
 

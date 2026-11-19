@@ -8,22 +8,22 @@ import wave
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import EvidenceRecord
-from ai_transcribe.jobs import JobStore
-from ai_transcribe.local.assets import LocalPaths, MODEL_MANIFEST, write_json
-from ai_transcribe.local.models import build_manifest, import_model
-from ai_transcribe.local.runtime import install_runtime
-from ai_transcribe.provider import ProviderPolicy
-from ai_transcribe.setups import resolve
+from depose.evidence import read_bytes
+from depose.domain import EvidenceRecord
+from depose.jobs import JobStore
+from depose.local.assets import LocalPaths, MODEL_MANIFEST, write_json
+from depose.local.models import build_manifest, import_model
+from depose.local.runtime import install_runtime
+from depose.provider import ProviderPolicy
+from depose.setups import resolve
 
 
 @pytest.fixture
 def context(tmp_path, monkeypatch):
-    from ai_transcribe.cloud import TransportUnavailable
+    from depose.cloud import TransportUnavailable
     def unavailable(request):
         raise TransportUnavailable
-    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport", lambda **options: unavailable)
+    monkeypatch.setattr("depose.surface.HTTPTransport", lambda **options: unavailable)
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     source = tmp_path / "example.webm"
     source.write_bytes(b"example native opus")
@@ -109,8 +109,8 @@ class WhisperModel:
 
 def subprocess_assets(tmp_path, pause, *, fail=False, load_fail=False):
     env = {**os.environ, **{f"XDG_{key}_HOME": str(tmp_path / key.lower()) for key in ("DATA", "CACHE", "CONFIG", "STATE")}}
-    paths = LocalPaths(data=tmp_path / "data" / "ai-transcribe", cache=tmp_path / "cache" / "ai-transcribe",
-                       config=tmp_path / "config" / "ai-transcribe")
+    paths = LocalPaths(data=tmp_path / "data" / "depose", cache=tmp_path / "cache" / "depose",
+                       config=tmp_path / "config" / "depose")
     root = tmp_path / "model"
     root.mkdir()
     for name, content in {"model.bin": b"example", "config.json": b"{}", "tokenizer.json": b'{"model":{}}',
@@ -125,7 +125,7 @@ def subprocess_assets(tmp_path, pause, *, fail=False, load_fail=False):
         (site / "faster_whisper.py").write_text(f"PAUSE={pause!r}\nFAIL={fail!r}\nLOAD_FAIL={load_fail!r}\n" + FAKE_ENGINE)
         binary = directory / "env/bin/python"
         binary.parent.mkdir(parents=True)
-        bootstrap = f"import sys,runpy;sys.path.insert(0,{str(site)!r});runpy.run_module('ai_transcribe.local.worker',run_name='__main__')"
+        bootstrap = f"import sys,runpy;sys.path.insert(0,{str(site)!r});runpy.run_module('depose.local.worker',run_name='__main__')"
         binary.write_text("#!/bin/sh\nshift 4\nexec " + shlex.quote(sys.executable) + " -I -B -c " + shlex.quote(bootstrap) + ' "$@"\n')
         binary.chmod(0o700)
         return {"python_path": "env/bin/python", "site_packages": site.relative_to(directory).as_posix(),

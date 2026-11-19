@@ -8,7 +8,7 @@ import os
 import stat
 from pathlib import Path
 
-from ai_transcribe.domain import EvidenceManifest, Sha256
+from depose.domain import EvidenceManifest, Sha256
 
 TEXT_SUFFIXES = {'.json', '.jsonl', '.toml', '.md', '.txt'}
 MAX_TEXT_BYTES = 4 * 1024 * 1024

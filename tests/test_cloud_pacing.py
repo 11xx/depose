@@ -1,13 +1,13 @@
 from datetime import datetime
 from pathlib import Path
 import pytest
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.cloud_pacing import RoutePace
-from ai_transcribe.cloud_retry import attempt_limit
+from depose.cloud import HTTPResponse
+from depose.cloud_pacing import RoutePace
+from depose.cloud_retry import attempt_limit
 from support.cloud_retry import DEFAULTS
-from ai_transcribe.domain import Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
+from depose.domain import Processing
+from depose.evidence import verify_bundle
+from depose.provider import provide
 from support.cloud_retry import cloud
 from support.media_stages import FakeTools
 from support.provider_surface import records
@@ -85,7 +85,7 @@ def test_pacing_between_chunks_has_timestamps_and_retained_headers(context, mock
     assert all(datetime.fromisoformat(r["dispatched_at_utc"]).utcoffset().total_seconds() == 0 for r in requests)
     assert requests[-1]["response_headers"] == {"x-generation-id": "example-generation"}
     assert requests[-1]["pacing"]["learned_headers"] == {"retry-after": "2"}
-    from ai_transcribe.everyday import _route_report
+    from depose.everyday import _route_report
     report = _route_report(records(directory))
     assert report["wait_seconds"] == 6
     assert [w["reason"] for w in report["waits"]] == ["retry-after", "route-pacing", "route-pacing"]
@@ -168,11 +168,11 @@ def test_long_retry_after_keeps_bounded_spacing_and_full_cooldown():
 @pytest.mark.parametrize("failure", ["credentials", "connect", "connect-timeout"])
 def test_known_undispatched_failures_leave_timestamps_and_pacing_clock_untouched(context, monkeypatch, failure):
     import httpx
-    from ai_transcribe import cloud as adapter
-    from ai_transcribe.cloud import TransportUnavailable
+    from depose import cloud as adapter
+    from depose.cloud import TransportUnavailable
     request, policy, store = context
     clock = [10.0]
-    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("depose.cloud.time.monotonic", lambda: clock[0])
     pace = adapter.PACER.route("openrouter:microsoft/mai-transcribe-2")
     pace.last_dispatch = 1
     pace.last_accepted_dispatch = 1
@@ -216,9 +216,9 @@ def test_a_series_of_responses_paces_the_same_kept_or_withheld(context, monkeypa
     import json
     import re
     import httpx
-    from ai_transcribe import cloud as adapter
-    from ai_transcribe._archive import read_bytes
-    from ai_transcribe.cloud_pacing import RoutePacer
+    from depose import cloud as adapter
+    from depose._archive import read_bytes
+    from depose.cloud_pacing import RoutePacer
     from test_cloud_retry import two_clouds
     request, policy, store = context
     two_clouds(monkeypatch)

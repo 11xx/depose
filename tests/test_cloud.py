@@ -3,19 +3,19 @@ from dataclasses import replace
 from pathlib import Path
 import httpx
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import ErrorCode, Processing, Sha256, json_bytes
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.jobs import AttemptState, DispatchGrant
-from ai_transcribe.provider import provide, run
+from depose.evidence import read_bytes
+from depose.cloud import HTTPResponse
+from depose.domain import ErrorCode, Processing, Sha256, json_bytes
+from depose.evidence import verify_bundle
+from depose.jobs import AttemptState, DispatchGrant
+from depose.provider import provide, run
 from support.media_stages import FakeTools
 from support.provider_surface import records, summary
 from support.cloud import TransportTools
 from support.cloud import cloud_request
 import base64
-from ai_transcribe.cloud import RESPONSE_MAX_BYTES
-from ai_transcribe.domain import EvidenceManifest
+from depose.cloud import RESPONSE_MAX_BYTES
+from depose.domain import EvidenceManifest
 
 
 def test_openai_exact_payload_grant_response_and_summary(context):
@@ -36,7 +36,7 @@ def test_openai_exact_payload_grant_response_and_summary(context):
         assert child.grant is not None and child.parent_id is not None
         assert "payload_base64" not in child.request
         assert child.request["payload_bytes"] == len(payload.body)
-        from ai_transcribe.request_payload import assemble
+        from depose.request_payload import assemble
         saved = json.loads(read_bytes(Path(request["output.bundle_dir"]) / child.request["payload_artifact"]["path"]))
         audio = payload.body.split(b'filename="audio.m4a"', 1)[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
         assert assemble(saved, audio) == payload.body
@@ -85,7 +85,7 @@ def test_timeout_retains_indeterminate_attempt_and_never_resends(context):
 
 
 def test_remote_authority_denial_sends_nothing(context):
-    from ai_transcribe.domain import Problem, ProviderFailure
+    from depose.domain import Problem, ProviderFailure
     request, policy, store = context
     class Authority:
         def authorize(self, attempt):
@@ -102,7 +102,7 @@ def test_remote_authority_denial_sends_nothing(context):
                                        ("missing", ErrorCode.COST_UNVERIFIABLE),
                                        ("ceiling", ErrorCode.COST_CEILING_EXCEEDED)])
 def test_price_is_rechecked_before_each_request(context, monkeypatch, change, code):
-    from ai_transcribe import catalog
+    from depose import catalog
     request, policy, store = context
     original = catalog.cloud_candidates
     calls = []
@@ -305,7 +305,7 @@ def test_cloud_projection_preserves_available_timing(context, native, origin, wo
 
 
 def test_upload_subdivision_retains_parent_intervals_and_projection_lineage(context, monkeypatch):
-    from ai_transcribe import catalog
+    from depose import catalog
     request, policy, store = context
     model = "example/wave-only"
     original = catalog.cloud_candidates
@@ -376,7 +376,7 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
     assert float(probe["format"].get("start_time", 0)) == 0
     assert probe["streams"][0]["codec_name"] == adaptation["codec"]
     preparation = next(r for r in records(directory) if r.kind == "preparation")
-    from ai_transcribe.custody import reference_audio
+    from depose.custody import reference_audio
     work = tmp_path / "regenerated-reference"
     work.mkdir()
     reference = reference_audio(directory, EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json")),
@@ -387,7 +387,7 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
                     "-map_metadata", "-1", "-af", adaptation["filters"], "-bitexact", "-flags:a", "+bitexact",
                     *adaptation["codec_args"], str(regenerated)], check=True, timeout=command_timeout)
     assert read_bytes(regenerated) == audio
-    from ai_transcribe.request_payload import reconstruct_request, reconstruct_snapshot
+    from depose.request_payload import reconstruct_request, reconstruct_snapshot
     manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     artifact = next(a for a in manifest.files if a.role == "http-request-recipe")
     assert reconstruct_request(directory, artifact.path) == payloads[0].body
@@ -397,7 +397,7 @@ def test_real_ffmpeg_transports_reference_intervals_with_fake_http(context, tmp_
 
 
 def test_transport_balances_three_children_above_the_minimum(context, monkeypatch):
-    from ai_transcribe import catalog
+    from depose import catalog
     request, policy, store = context
     model = "example/wave-only"
     original = catalog.cloud_candidates
@@ -428,7 +428,7 @@ def test_transport_balances_three_children_above_the_minimum(context, monkeypatc
 @pytest.mark.landing_cases("1-20000")
 @pytest.mark.parametrize("duration,cap", [(1, 20000), (3.5, 100000), (4.0135, 64044)])
 def test_transport_refuses_uploads_that_require_subminimum_children(context, monkeypatch, duration, cap):
-    from ai_transcribe import catalog
+    from depose import catalog
     request, policy, store = context
     model = "example/wave-only"
     original = catalog.cloud_candidates
@@ -510,7 +510,7 @@ def test_openrouter_uses_measured_catalog_contract(context, model, extension, ca
 
 
 def test_http_response_parser_obeys_the_exact_complete_body_boundary():
-    from ai_transcribe.cloud import HTTPResponse, RESPONSE_MAX_BYTES, parsed
+    from depose.cloud import HTTPResponse, RESPONSE_MAX_BYTES, parsed
 
     body = b'{"text":"Complete example"}'
     assert parsed(HTTPResponse(200, body)) == {"text": "Complete example"}
@@ -523,7 +523,7 @@ def test_http_response_parser_obeys_the_exact_complete_body_boundary():
 
 
 def test_generic_reported_cost_requires_a_finite_nonnegative_number():
-    from ai_transcribe.cloud import _reported_cost
+    from depose.cloud import _reported_cost
 
     assert _reported_cost({"usage": {"cost": 0, "total_cost": 1}, "cost": 2}) == 0
     assert _reported_cost({"usage": {"total_cost": .25}, "cost": 2}) == .25
@@ -535,7 +535,7 @@ def test_generic_reported_cost_requires_a_finite_nonnegative_number():
 def test_cost_budget_observes_unknown_and_preserves_conservative_reservations():
     from fractions import Fraction
 
-    from ai_transcribe.engines import CloudBudget
+    from depose.engines import CloudBudget
 
     budget = CloudBudget()
     budget.commit(.25)
@@ -559,8 +559,8 @@ def test_cost_budget_observes_unknown_and_preserves_conservative_reservations():
 def test_response_cost_and_credential_decisions_keep_only_public_typed_values(monkeypatch):
     import httpx
 
-    from ai_transcribe import cloud
-    from ai_transcribe.adapters.openrouter import generation_identity
+    from depose import cloud
+    from depose.adapters.openrouter import generation_identity
 
     exact = b'{"error":{}}'
     monkeypatch.setattr(cloud, "RESPONSE_MAX_BYTES", len(exact))

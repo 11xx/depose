@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe import cli
-from ai_transcribe.cloud import HTTPResponse
+from depose.evidence import read_bytes
+from depose import cli
+from depose.cloud import HTTPResponse
 from support.media_stages import FakeTools
 
 

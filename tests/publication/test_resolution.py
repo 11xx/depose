@@ -1,7 +1,7 @@
 from dataclasses import replace
 import pytest
-from ai_transcribe import catalog
-from ai_transcribe.resolution import RoutePlan, resolve_plan
+from depose import catalog
+from depose.resolution import RoutePlan, resolve_plan
 from support.provider_list import install_assets
 from support import catalog as synthetic
 from support.resolution import plan

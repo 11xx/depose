@@ -1,12 +1,12 @@
 from dataclasses import replace
 
-from ai_transcribe import catalog
-from ai_transcribe.catalog import presets
-from ai_transcribe.domain import Sha256, json_bytes
+from depose import catalog
+from depose.catalog import presets
+from depose.domain import Sha256, json_bytes
 
 
 import pytest
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 
 # What must hold of the shipped catalog beyond the landing path's invariants.
 pytestmark = pytest.mark.production_catalog
@@ -14,8 +14,8 @@ pytestmark = pytest.mark.production_catalog
 
 def test_a_route_known_only_from_its_model_page_resolves_without_qualifying_what_the_page_advertises():
     """Explicit selection reaches a route admitted from a model page; nothing the page advertises is available on it."""
-    from ai_transcribe.provider import ProviderPolicy
-    from ai_transcribe.resolution import RoutePlan, resolve_plan
+    from depose.provider import ProviderPolicy
+    from depose.resolution import RoutePlan, resolve_plan
 
     unprobed = [row for row in catalog.cloud_candidates() if row.advertised and not row.structured_timing]
     assert unprobed

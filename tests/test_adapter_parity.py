@@ -6,16 +6,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe.adapters.local import local_adapter
-from ai_transcribe.adapters.openai import OPENAI
-from ai_transcribe.adapters.openrouter import OPENROUTER
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Sha256, json_bytes
-from ai_transcribe.engine import execute, result as result_document
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.everyday import render
-from ai_transcribe.local import transformer_worker
-from ai_transcribe.provider import provide
+from depose.adapters.local import local_adapter
+from depose.adapters.openai import OPENAI
+from depose.adapters.openrouter import OPENROUTER
+from depose.cloud import HTTPResponse
+from depose.domain import Sha256, json_bytes
+from depose.engine import execute, result as result_document
+from depose.evidence import read_bytes, verify_bundle
+from depose.everyday import render
+from depose.local import transformer_worker
+from depose.provider import provide
 from support.cloud import TransportTools
 from support.cohere_route import engine_worker, install
 from support.media_stages import FakeTools
@@ -40,7 +40,7 @@ def test_retained_provider_readings(context, name, tmp_path, isolated_lookup_clo
     generation = fixture.get("generation")
     raw = fixture.get("response", fixture)
     if "provider" in raw and generation is None:
-        from ai_transcribe import catalog
+        from depose import catalog
 
         candidate = qualified(("segment",) if name == "segments-only" else ("segment", "word"))
         original = catalog.cloud_candidates
@@ -142,7 +142,7 @@ def test_local_stream_reading(context, tmp_path):
 @pytest.mark.parametrize("top_level", [None, "  Native\n text.  "])
 @pytest.mark.parametrize("route", ["openai:example-timed", "openrouter:example/steady"])
 def test_cloud_reading_preserves_supplied_text_and_segment_boundaries(context, route, top_level):
-    from ai_transcribe.catalog import cloud_candidates
+    from depose.catalog import cloud_candidates
 
     request, policy, store = context
     raw = {"segments": [{"text": "First."}, {"text": " Second."}]}

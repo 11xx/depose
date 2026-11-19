@@ -1,6 +1,6 @@
-from ai_transcribe.cloud_turns import default_options
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud import HTTPResponse
+from depose.cloud_turns import default_options
+from depose.evidence import read_bytes
+from depose.cloud import HTTPResponse
 import support
 import json
 

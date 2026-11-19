@@ -1,5 +1,5 @@
 from dataclasses import replace
-from ai_transcribe import catalog
+from depose import catalog
 
 
 def one_cloud(monkeypatch, rate=.0075):

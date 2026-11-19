@@ -5,14 +5,14 @@ from dataclasses import replace
 import json
 import time
 
-from ai_transcribe.domain import (EngineLimits, Processing, Producer, ResultKind,
+from depose.domain import (EngineLimits, Processing, Producer, ResultKind,
                                  Selection, Status)
-from ai_transcribe.passes import pass_record
-from ai_transcribe.local.assets import LocalError
-from ai_transcribe.region_pass import classify_regions
-from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter, _frame_track, _skip_runs
-from ai_transcribe.segment import plan_chunks, segment_audio
+from depose.passes import pass_record
+from depose.local.assets import LocalError
+from depose.region_pass import classify_regions
+from depose.region_policy import RegionPolicy
+from depose.regions import RegionSegmenter, _frame_track, _skip_runs
+from depose.segment import plan_chunks, segment_audio
 
 from local_scores import interval_audit, score
 

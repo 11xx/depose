@@ -3,14 +3,14 @@ import socket
 import subprocess
 from decimal import localcontext
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.convert import (ConversionDescriptor, convert, descriptor_path,
+from depose.evidence import read_bytes
+from depose.convert import (ConversionDescriptor, convert, descriptor_path,
                                   UntimedProjectionError, UnrepresentableTimingError, verify_conversion)
-from ai_transcribe.domain import ErrorCode, EvidenceManifest, ProviderFailure, Sha256, TimingOrigin
-from ai_transcribe.evidence import verify_bundle
+from depose.domain import ErrorCode, EvidenceManifest, ProviderFailure, Sha256, TimingOrigin
+from depose.evidence import verify_bundle
 from support.convert import FIXTURE, TIMED, OUTPUTS, rewrite_projection
 from support.convert import UNTIMED, chunk_turns, snapshot
-from ai_transcribe.domain import Problem, json_bytes
+from depose.domain import Problem, json_bytes
 
 
 SYNTHESIZED = "projection-00000000000000000000000000000006"
@@ -98,7 +98,7 @@ def test_untimed_non_timed_formats_preserve_null_timing(bundle, tmp_path, format
 def test_closure_is_verified_before_projection_selection_or_render(bundle, tmp_path, monkeypatch):
     manifest = EvidenceManifest.from_bytes(read_bytes(bundle / "manifest.json"))
     (bundle / manifest.files[0].path).write_bytes(b"corrupt unrelated evidence")
-    monkeypatch.setattr("ai_transcribe.convert._md", lambda *args: pytest.fail("rendered invalid closure"))
+    monkeypatch.setattr("depose.convert._md", lambda *args: pytest.fail("rendered invalid closure"))
     output = tmp_path / "absent" / "transcript.md"
     with pytest.raises(ProviderFailure) as failure:
         convert(bundle, projection="invalid", format="md", output=output)
@@ -191,8 +191,8 @@ def test_conversion_requires_no_inference_credentials_network_or_subprocess(bund
         pytest.fail("conversion reached an external operation")
     monkeypatch.setattr(socket, "socket", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
-    monkeypatch.setattr("ai_transcribe.keys.resolve", forbidden)
-    monkeypatch.setattr("ai_transcribe.surface.provide", forbidden)
+    monkeypatch.setattr("depose.keys.resolve", forbidden)
+    monkeypatch.setattr("depose.surface.provide", forbidden)
     convert(bundle, projection=TIMED, format="md", output=tmp_path / "transcript.md")
 
 
@@ -308,7 +308,7 @@ def test_timestamp_rounding_is_independent_of_callers_decimal_context(bundle, tm
 
 
 def test_interrupted_pair_is_detectable_and_completes_on_rerun(bundle, tmp_path, monkeypatch):
-    from ai_transcribe import _durability as disk
+    from depose import _durability as disk
 
     output = tmp_path / "transcript.md"
     original = disk.publish_chunks
@@ -398,7 +398,7 @@ def test_markdown_nonzero_coverage_range_has_distinct_endpoints(bundle, tmp_path
 
 
 def test_retained_whole_second_coverage_range_remains_verifiable(bundle, tmp_path):
-    from ai_transcribe.convert import _load, _render
+    from depose.convert import _load, _render
 
     def gap(rows):
         next(r for r in rows if r.get("state") == "failed").update(start=60.125, end=60.25)
@@ -475,7 +475,7 @@ def test_chunk_turn_without_text_retains_speaker_or_review(bundle, tmp_path, con
 
 
 def test_retained_empty_chunk_turn_conversion_remains_verifiable(bundle, tmp_path):
-    from ai_transcribe.convert import _load, _render
+    from depose.convert import _load, _render
     def empty(rows):
         chunk_turns(rows)
         rows[2].update(text="", speaker=None)
@@ -506,7 +506,7 @@ def declare_gap(bundle, role):
 def test_region_evidence_gap_leaves_singing_coverage_unknown(bundle, tmp_path, role):
     """A region record declared as a manifest gap leaves singing coverage unknown: every format, legacy converter
     and projection read proceeds, and version 9 omits lyrics instead of refusing or falling back to labels."""
-    from ai_transcribe.convert import _load, _render, read_projection
+    from depose.convert import _load, _render, read_projection
     rewrite_projection(bundle, TIMED, chunk_turns)
     declare_gap(bundle, role)
     for format in OUTPUTS:

@@ -4,10 +4,10 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from ai_transcribe import catalog
-from ai_transcribe.cloud import HTTPTransport
-from ai_transcribe.generation_reconcile import reconcile_bundle
-from ai_transcribe.provider import provide
+from depose import catalog
+from depose.cloud import HTTPTransport
+from depose.generation_reconcile import reconcile_bundle
+from depose.provider import provide
 from support.cloud import TransportTools
 from support.cloud_continuation import request_options
 from support.cloud_generation import metadata
@@ -42,8 +42,8 @@ def monitored_client(monkeypatch, handler):
     monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "synthetic-direct-key")
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "synthetic-router-key")
     monkeypatch.setattr(transport, "client", create)
-    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport", lambda: transport)
-    monkeypatch.setattr("ai_transcribe.generation_reconcile.HTTPTransport", lambda: transport)
+    monkeypatch.setattr("depose.surface.HTTPTransport", lambda: transport)
+    monkeypatch.setattr("depose.generation_reconcile.HTTPTransport", lambda: transport)
     return wire, clients
 
 
@@ -123,7 +123,7 @@ def test_local_work_opens_no_inference_client(context, monkeypatch, tmp_path):
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     wire, clients = monitored_client(monkeypatch, lambda _: pytest.fail("local inference attempted HTTP"))
-    monkeypatch.setattr("ai_transcribe.cloud.HTTPTransport.client", lambda *a: pytest.fail("opened inference client"))
+    monkeypatch.setattr("depose.cloud.HTTPTransport.client", lambda *a: pytest.fail("opened inference client"))
     result = provide(request.with_values({"routing.offline": True}), store=store, policy=policy,
                      runner=FakeTools(duration=1), worker=fake_worker)
     assert result.status.processing.value == "succeeded"
@@ -131,8 +131,8 @@ def test_local_work_opens_no_inference_client(context, monkeypatch, tmp_path):
 
 
 def test_dispatch_snapshot_binds_public_headers_and_exact_payload_without_provider_options():
-    from ai_transcribe.adapters.contract import HTTPRequest
-    from ai_transcribe.domain import Artifact, Sha256
+    from depose.adapters.contract import HTTPRequest
+    from depose.domain import Artifact, Sha256
 
     payload = b"synthetic signed input"
     digest = Sha256.of(payload)
@@ -151,7 +151,7 @@ def test_dispatch_snapshot_binds_public_headers_and_exact_payload_without_provid
 def test_generation_transport_requires_identity_and_honors_exact_limits(monkeypatch):
     from types import SimpleNamespace
 
-    from ai_transcribe import cloud, cloud_generation
+    from depose import cloud, cloud_generation
 
     monkeypatch.setattr(cloud_generation, "MAX_BYTES", 4)
     monkeypatch.setattr(cloud, "time", SimpleNamespace(monotonic=lambda: next(clock)))
@@ -186,8 +186,8 @@ def test_generation_transport_requires_identity_and_honors_exact_limits(monkeypa
 
 
 def test_post_wire_preserves_headers_and_distinguishes_exact_response_cap(monkeypatch):
-    from ai_transcribe import cloud
-    from ai_transcribe.adapters.contract import HTTPRequest
+    from depose import cloud
+    from depose.adapters.contract import HTTPRequest
 
     monkeypatch.setattr(cloud, "RESPONSE_MAX_BYTES", 4)
     monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "synthetic-key")

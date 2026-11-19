@@ -3,13 +3,13 @@ import json
 from pathlib import Path
 import httpx
 import pytest
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.cloud_retry import wait
+from depose.cloud import HTTPResponse
+from depose.cloud_retry import wait
 from support.cloud_retry import DEFAULTS
-from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
-from ai_transcribe.setups import resolve
+from depose.domain import ErrorCode, Processing, ProviderFailure
+from depose.evidence import verify_bundle
+from depose.provider import provide
+from depose.setups import resolve
 from support.media_stages import FakeTools
 from support.provider_surface import records
 from support.cloud_retry import cloud, two_clouds
@@ -107,7 +107,7 @@ def test_retry_after_above_cap_is_not_shortened(value):
 
 
 def test_rounding_cannot_admit_an_over_budget_retry(context, monkeypatch):
-    from ai_transcribe import catalog
+    from depose import catalog
 
     request, policy, store = context
     candidates = catalog.cloud_candidates()
@@ -271,8 +271,8 @@ def test_retry_after_above_cap_advances_to_next_cloud_without_sleep(context, mon
 
 
 def test_retry_billing_keeps_incomplete_payloads_and_recognizes_native_output():
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.cloud_retry import billing
+    from depose.cloud import HTTPResponse
+    from depose.cloud_retry import billing
 
     assert billing(HTTPResponse(429, b"", interrupted=True), {"error": {}}, "openrouter") == "indeterminate"
     assert billing(HTTPResponse(429, b""), {"error": {}}, "openrouter") == "documented-unbilled"
@@ -283,7 +283,7 @@ def test_retry_billing_keeps_incomplete_payloads_and_recognizes_native_output():
 
 
 def test_retry_reset_headers_require_complete_values_and_distinguish_epoch_seconds():
-    from ai_transcribe.cloud_pacing import _seconds
+    from depose.cloud_pacing import _seconds
 
     now = 999_999_990
     assert _seconds("999999999", now) == 999_999_999
@@ -295,8 +295,8 @@ def test_retry_reset_headers_require_complete_values_and_distinguish_epoch_secon
 
 
 def test_route_pace_keeps_the_exact_acceptance_and_interval_basis():
-    from ai_transcribe.cloud_pacing import RoutePace
-    from ai_transcribe.cloud_retry import default_options
+    from depose.cloud_pacing import RoutePace
+    from depose.cloud_retry import default_options
 
     options = {**default_options(), "pacing_max_interval_seconds": 2}
     reset = {"x-ratelimit-reset-requests": "4", "x-ratelimit-remaining-requests": "2"}
@@ -335,7 +335,7 @@ def test_route_pace_keeps_the_exact_acceptance_and_interval_basis():
 
 
 def test_retry_wait_uses_finite_header_delays_and_literal_job_limits():
-    from ai_transcribe.cloud_retry import wait
+    from depose.cloud_retry import wait
 
     options = {**DEFAULTS, "retry_base_seconds": 2, "retry_wait_cap_seconds": 3}
     assert wait({}, 1, options, now=0, jitter=.5) == (1, "exponential-jitter")

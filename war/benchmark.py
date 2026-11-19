@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run small ai-transcribe benchmark matrices.")
+    parser = argparse.ArgumentParser(description="Run small depose benchmark matrices.")
     parser.add_argument(
         "--config",
         type=Path,
@@ -103,7 +103,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--force-transcribe",
         action="store_true",
-        help="Pass --force to ai-transcribe and ignore existing success markers",
+        help="Pass --force to depose and ignore existing success markers",
     )
     return parser.parse_args(argv)
 
@@ -116,7 +116,7 @@ def load_config(path: Path) -> dict[str, Any]:
 
 def build_plan(config: dict[str, Any], args: argparse.Namespace) -> list[PlanItem]:
     settings = config.get("settings", {})
-    command = shlex.split(str(settings.get("command") or "uv run ai-transcribe run"))
+    command = shlex.split(str(settings.get("command") or "uv run depose run"))
     output_root = resolve_path(settings.get("output_root") or "war/runs")
     default_profile = args.profile or str(settings.get("profile") or "balanced-best")
     default_timestamps = str(settings.get("default_timestamps") or "chunk")

@@ -2,9 +2,9 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe.domain import (Classification, CoverageState, IdKind, OpaqueId, ProviderFailure, Reference, RegionLabel,
+from depose.domain import (Classification, CoverageState, IdKind, OpaqueId, ProviderFailure, Reference, RegionLabel,
     ReviewFlag, SampleClock, Selection, TimingOrigin)
-from ai_transcribe.project import ReviewPolicy, read_worker_output
+from depose.project import ReviewPolicy, read_worker_output
 from support.project import P, fixture, start, segment, end, projection
 
 
@@ -289,7 +289,7 @@ def test_material_omission_across_chunk_boundary_reviews_both_fragments(duration
 
 
 def test_timing_merge_clips_empty_coverage_and_rebinds_its_review():
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture([Classification.SPEECH] * 2)
     a, b = plan.chunks
@@ -310,7 +310,7 @@ def test_timing_merge_clips_empty_coverage_and_rebinds_its_review():
 
 
 def test_timing_merge_retains_a_subthreshold_gap_without_an_omission_alarm():
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture([Classification.SPEECH] * 2)
     a, b = plan.chunks
@@ -334,7 +334,7 @@ def test_timing_merge_retains_a_subthreshold_gap_without_an_omission_alarm():
 
 
 def test_timing_merge_drops_omission_review_when_retained_words_cover_the_vocals():
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture([Classification.SPEECH] * 2)
     template = speech_map.regions[0]
@@ -356,7 +356,7 @@ def test_timing_merge_drops_omission_review_when_retained_words_cover_the_vocals
 
 def test_timing_merge_drops_conflict_review_when_retained_words_remove_the_conflict():
     """A clipped empty span keeps no detector-conflict review once the conflict lies outside it."""
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture([Classification.SPEECH] * 2)
     speech_map = replace(speech_map, options={"disagreements": [conflict("presence", "speech", 150, 200)]})
@@ -373,7 +373,7 @@ def test_timing_merge_drops_conflict_review_when_retained_words_remove_the_confl
 
 def test_timing_merge_rebinds_each_conflict_review_only_to_fragments_within_its_span():
     """Each conflict review follows only the fragments its own disagreement span intersects."""
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture([Classification.SPEECH] * 2)
     speech_map = replace(speech_map, options={"disagreements": [
@@ -500,7 +500,7 @@ def test_repetition_review_uses_text_after_prefix_cut():
 
 
 def test_rejected_speaker_alignment_keeps_flags_on_restored_units():
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture()
     a, b = plan.chunks
@@ -528,7 +528,7 @@ def test_rejected_speaker_alignment_keeps_flags_on_restored_units():
 
 @pytest.mark.parametrize("speaker_fallback", [False, True])
 def test_restored_segment_flags_keep_exact_targets_and_counts(speaker_fallback):
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture([Classification.SPEECH, Classification.SPEECH])
     a, b = plan.chunks
@@ -560,7 +560,7 @@ def test_restored_segment_flags_keep_exact_targets_and_counts(speaker_fallback):
 
 
 def test_timing_merge_combines_repeated_reviews_without_losing_references():
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture()
     interval = plan.chunks[0]
@@ -576,7 +576,7 @@ def test_timing_merge_combines_repeated_reviews_without_losing_references():
 
 
 def test_aligned_window_without_owned_utterances_has_missing_output_boundary():
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture()
     a, b = plan.chunks
@@ -620,7 +620,7 @@ def test_empty_output_boundary_distinguishes_completion(empty_side, status, empt
 
 @pytest.mark.parametrize("aligned_empty", [False, True])
 def test_timing_merge_preserves_empty_completed_window_reason(aligned_empty):
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture([Classification.UNCLASSIFIED] * 3)
     a, b, c = plan.chunks
@@ -767,7 +767,7 @@ def test_unselected_classification_unknown_requires_detector_failure(classificat
 
 
 def test_review_numeric_observations_keep_native_float_semantics():
-    from ai_transcribe.project import _number
+    from depose.project import _number
 
     try:
         native = _number({"native_type": "float", "value": "-0.125"})
@@ -780,8 +780,8 @@ def test_review_numeric_observations_keep_native_float_semantics():
 
 
 def test_review_omissions_and_repeated_windows_use_observed_evidence():
-    from ai_transcribe.domain import Coverage, CoverageState, IdKind, OpaqueId, TimingOrigin, Utterance
-    from ai_transcribe.project import ReviewPolicy, _Intervals, _omission_intervals, _text_reviews
+    from depose.domain import Coverage, CoverageState, IdKind, OpaqueId, TimingOrigin, Utterance
+    from depose.project import ReviewPolicy, _Intervals, _omission_intervals, _text_reviews
 
     coverage = (Coverage(OpaqueId.mint(IdKind.RECORD), 0, 2, CoverageState.TRANSCRIBED_EMPTY, (), "fixture"),)
     vocals = _Intervals(((0, 0.75), (1, 2)))
@@ -795,7 +795,7 @@ def test_review_omissions_and_repeated_windows_use_observed_evidence():
 
 
 def test_source_interval_sets_merge_exactly_and_never_emit_empty_gaps():
-    from ai_transcribe.project import _Intervals
+    from depose.project import _Intervals
 
     try:
         observed = _Intervals(((3, 4), (None, None), (-1, 0), (-2, -1), (-1.8, -1.4),
@@ -812,8 +812,8 @@ def test_source_interval_sets_merge_exactly_and_never_emit_empty_gaps():
 
 
 def test_review_policy_limits_numeric_thresholds_and_preserves_default_markers():
-    from ai_transcribe.domain import IdKind, OpaqueId, TimingOrigin, Utterance
-    from ai_transcribe.project import ReviewPolicy, _text_reviews
+    from depose.domain import IdKind, OpaqueId, TimingOrigin, Utterance
+    from depose.project import ReviewPolicy, _text_reviews
 
     for probability in (0, 1):
         try:
@@ -838,8 +838,8 @@ def test_review_policy_limits_numeric_thresholds_and_preserves_default_markers()
 
 
 def test_projection_refuses_unqualified_worker_clocks_and_chunk_lifecycles():
-    from ai_transcribe.domain import ErrorCode
-    from ai_transcribe.project import project
+    from depose.domain import ErrorCode
+    from depose.project import project
 
     plan, speech_map = fixture([Classification.SPEECH])
     [chunk] = plan.chunks
@@ -892,7 +892,7 @@ def test_projection_refuses_unqualified_worker_clocks_and_chunk_lifecycles():
 
 
 def test_projected_words_preserve_owned_fragments_metadata_and_exact_supplier_bounds():
-    from ai_transcribe.project import project
+    from depose.project import project
 
     plan, speech_map = fixture([Classification.SPEECH, Classification.NON_SPEECH], clock=SampleClock(-2, .02))
     first, second = plan.chunks
@@ -1048,7 +1048,7 @@ def test_projection_gap_reviews_use_positive_overlap_and_classified_evidence():
 
 
 def test_timing_merge_preserves_prior_text_without_an_independently_qualified_alignment():
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture([Classification.SPEECH])
     [chunk] = plan.chunks
@@ -1072,7 +1072,7 @@ def test_timing_merge_preserves_prior_text_without_an_independently_qualified_al
 
 
 def test_timing_merge_retains_speaker_identity_and_recomputes_reviews_for_joined_text():
-    from ai_transcribe.project import merge_timing
+    from depose.project import merge_timing
 
     plan, speech_map = fixture([Classification.SPEECH, Classification.SPEECH])
     left, right = plan.chunks
@@ -1223,8 +1223,8 @@ def test_projection_does_not_use_touching_detector_regions_to_fill_interior_cove
 
 
 def test_review_remaps_only_eligible_coverage_fragments_and_preserves_other_subjects():
-    from ai_transcribe.domain import Coverage, Utterance
-    from ai_transcribe.project import _trim_empty_coverage
+    from depose.domain import Coverage, Utterance
+    from depose.project import _trim_empty_coverage
 
     empty = Coverage(OpaqueId.mint(IdKind.RECORD), 0, 4, CoverageState.TRANSCRIBED_EMPTY, (), "empty")
     omitted = Coverage(OpaqueId.mint(IdKind.RECORD), 4, 5, CoverageState.NOT_SELECTED, (), "omitted")
@@ -1263,8 +1263,8 @@ def test_review_remaps_only_eligible_coverage_fragments_and_preserves_other_subj
 
 
 def test_review_timing_only_rebinds_exact_speaker_words_and_qualified_overlap():
-    from ai_transcribe.domain import TranscriptWord, Utterance
-    from ai_transcribe.project import _owned_text, _speaker_units
+    from depose.domain import TranscriptWord, Utterance
+    from depose.project import _owned_text, _speaker_units
 
     authority = Reference("records/committed-observation.json")
     hint = Reference("records/other-observation.json")
@@ -1313,7 +1313,7 @@ def test_review_timing_only_rebinds_exact_speaker_words_and_qualified_overlap():
 
 
 def test_repetition_detects_only_complete_phrases_within_configured_width():
-    from ai_transcribe.project import _loop
+    from depose.project import _loop
 
     options = ReviewPolicy(repetition_max_words=1, repetition_min_repeats=2)
     assert _loop(["alpha", "alpha"], options)

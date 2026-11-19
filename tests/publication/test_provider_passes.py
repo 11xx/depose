@@ -1,11 +1,11 @@
 from pathlib import Path
 import json
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
+from depose.evidence import read_bytes
+from depose.cloud import HTTPResponse
+from depose.domain import Processing
+from depose.evidence import verify_bundle
+from depose.provider import provide
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker, records
@@ -82,10 +82,10 @@ def test_chunk_request_defers_word_timing_without_loading_aligner(context, tmp_p
 
 @pytest.mark.parametrize("later", [False, True])
 def test_mai_with_twenty_nine_placements_and_one_null_unit_is_successful_partial(context, tmp_path, monkeypatch, later):
-    from ai_transcribe.domain import ResultKind
-    from ai_transcribe.local import transformer_worker
-    from ai_transcribe.local.models import verify_model
-    from ai_transcribe.provider import enrich
+    from depose.domain import ResultKind
+    from depose.local import transformer_worker
+    from depose.local.models import verify_model
+    from depose.provider import enrich
     from support.cohere_route import install
     request, policy, store = context
     install(policy, tmp_path)

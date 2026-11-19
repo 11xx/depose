@@ -1,4 +1,4 @@
-from ai_transcribe.everyday import _records
+from depose.everyday import _records
 import copy
 import json
 import shutil
@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.mediahold import request_digest
-from ai_transcribe.provider import provide
+from depose.cloud import HTTPResponse
+from depose.mediahold import request_digest
+from depose.provider import provide
 from support.media_stages import FakeTools
 
 

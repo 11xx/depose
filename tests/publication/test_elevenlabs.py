@@ -9,14 +9,14 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ai_transcribe import catalog, cli, commands, engine
-from ai_transcribe.cloud import HTTPRequest, HTTPTransport, TransportUnavailable
-from ai_transcribe.domain import Processing, ProviderFailure
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.provider import provide
-from ai_transcribe.request_payload import reconstruct_request
-from ai_transcribe.resolution import resolve_plan
-from ai_transcribe.setups import resolve
+from depose import catalog, cli, commands, engine
+from depose.cloud import HTTPRequest, HTTPTransport, TransportUnavailable
+from depose.domain import Processing, ProviderFailure
+from depose.evidence import read_bytes, verify_bundle
+from depose.provider import provide
+from depose.request_payload import reconstruct_request
+from depose.resolution import resolve_plan
+from depose.setups import resolve
 from support.cloud import TransportTools
 from support.isolation import PRIVATE_DIRECTORIES
 from support.provider_surface import records
@@ -332,7 +332,7 @@ def test_private_public_run_and_usage(scribe, isolated_process, capsys, retentio
     assert result["cost"]["reported_usd"] is None
     artifacts = {entry.relative_to(isolated_process.root) for leaf in PRIVATE_DIRECTORIES.values()
                  for entry in (isolated_process.root / leaf).rglob("*") if entry.is_file()}
-    ledger = Path("state/ai-transcribe/usage.jsonl")
+    ledger = Path("state/depose/usage.jsonl")
     assert artifacts == ({ledger} if retention == "receipt" else set())
     if retention == "receipt":
         assert cli.main(["usage", "--by", "route", "--json"]) == 0
@@ -458,8 +458,8 @@ def test_layered_scribe_keeps_native_scalar_and_supplier(scribe, capsysbinary):
 
 def test_personal_keyterms_quote_validation_and_post_budget(scribe, monkeypatch, capsysbinary):
     """Only a permitted route's deduplicated effective keyterms affect its wire and per-POST price."""
-    from ai_transcribe.dictionary import Dictionary, Entry
-    from ai_transcribe.settings import settings_path
+    from depose.dictionary import Dictionary, Entry
+    from depose.settings import settings_path
 
     request, policy, store = scribe
     settings = settings_path()

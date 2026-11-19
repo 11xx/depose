@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 import zstandard as zstd
 
-from ai_transcribe import _archive as archive, _durability as disk
-from ai_transcribe.domain import EvidenceManifest, Sha256
-from ai_transcribe.evidence import verify_bundle
+from depose import _archive as archive, _durability as disk
+from depose.domain import EvidenceManifest, Sha256
+from depose.evidence import verify_bundle
 from support.evidence import bundle, writer
 
 
@@ -155,7 +155,7 @@ def test_archival_reader_rejects_symlink_and_logical_overrun(tmp_path):
 
 
 def test_cli_read_and_verify_read_both_storage_forms(tmp_path, capsys, monkeypatch):
-    from ai_transcribe.cli import main
+    from depose.cli import main
 
     directory = tmp_path / 'bundle'
     with monkeypatch.context() as patch:
@@ -211,10 +211,10 @@ def test_readers_accept_symlinked_ancestors_and_refuse_final_symlink(tmp_path):
 
 @pytest.mark.parametrize("storage", ["literal", "known", "unknown"])
 def test_manifest_cap_applies_to_all_consumers(tmp_path, monkeypatch, storage):
-    from ai_transcribe.cli import main
-    from ai_transcribe.convert import read_projection
-    from ai_transcribe.everyday import _records
-    from ai_transcribe.domain import ProviderFailure
+    from depose.cli import main
+    from depose.convert import read_projection
+    from depose.everyday import _records
+    from depose.domain import ProviderFailure
 
     directory = tmp_path / "bundle"
     bundle(directory)
@@ -256,7 +256,7 @@ def test_media_allowlist_keeps_each_extension_literal(tmp_path, extension):
 
 
 def test_manifest_reader_distinguishes_storage_window_and_logical_limits(tmp_path, monkeypatch):
-    from ai_transcribe import _archive as archive
+    from depose import _archive as archive
 
     limit = 1024
     monkeypatch.setattr(archive, "MANIFEST_MAX_BYTES", limit)
@@ -302,7 +302,7 @@ def test_manifest_reader_distinguishes_storage_window_and_logical_limits(tmp_pat
 def test_compress_member_refuses_replacement_races_and_keeps_exact_threshold(tmp_path, monkeypatch):
     import random
 
-    from ai_transcribe import _archive as archive, _durability
+    from depose import _archive as archive, _durability
 
     def member(name, body):
         path = tmp_path / name
@@ -367,9 +367,9 @@ def test_compress_member_refuses_replacement_races_and_keeps_exact_threshold(tmp
 
 
 def test_compress_closure_checks_both_boundaries_and_obeys_manifest_inventory(tmp_path, monkeypatch):
-    from ai_transcribe import _archive as archive, _durability
+    from depose import _archive as archive, _durability
     from dataclasses import replace
-    from ai_transcribe.domain import Artifact, ErrorCode, ProviderFailure
+    from depose.domain import Artifact, ErrorCode, ProviderFailure
 
     def observe(name, *, damage=None):
         directory = tmp_path / name
@@ -418,7 +418,7 @@ def test_logical_chunks_enforces_prefix_length_and_qualifies_compressed_ending()
     from io import BytesIO
     from types import SimpleNamespace
 
-    from ai_transcribe import _archive
+    from depose import _archive
 
     plain = b"exact bytes"
     assert b"".join(_archive.logical_chunks(BytesIO(plain), limit=len(plain))) == plain
@@ -444,7 +444,7 @@ def test_regular_archive_descriptor_refuses_directory_member(tmp_path):
     import os
     from contextlib import suppress
 
-    from ai_transcribe import _durability
+    from depose import _durability
 
     (tmp_path / "not-a-file").mkdir()
     (tmp_path / "member").write_bytes(b"data")
@@ -467,8 +467,8 @@ def test_regular_archive_descriptor_refuses_directory_member(tmp_path):
 def test_deferred_compression_keeps_a_digest_bound_diagnostic_outside_the_bundle(tmp_path):
     import json
 
-    from ai_transcribe import _archive, _durability
-    from ai_transcribe.domain import Sha256
+    from depose import _archive, _durability
+    from depose.domain import Sha256
     from support.evidence import bundle
 
     root = tmp_path / "evidence"

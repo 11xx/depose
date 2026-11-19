@@ -2,21 +2,21 @@ from dataclasses import replace
 from pathlib import Path
 import httpx
 import pytest
-from ai_transcribe import catalog, cli
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import ErrorCode, Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
-from ai_transcribe.resolution import RoutePlan, resolve_plan
-from ai_transcribe.settings import settings_path
+from depose import catalog, cli
+from depose.cloud import HTTPResponse
+from depose.domain import ErrorCode, Processing
+from depose.evidence import verify_bundle
+from depose.provider import provide
+from depose.resolution import RoutePlan, resolve_plan
+from depose.settings import settings_path
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker, records
 from support.everyday import transcript, current
 from support.routing_policy import one_cloud
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud import TransportUnavailable
-from ai_transcribe.domain import EvidenceManifest
+from depose.evidence import read_bytes
+from depose.cloud import TransportUnavailable
+from depose.domain import EvidenceManifest
 
 
 def test_preference_orders_kinds_and_no_fallback_restricts_kind(policy, tmp_path):

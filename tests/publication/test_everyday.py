@@ -5,13 +5,13 @@ import re
 import sys
 import pytest
 from support.everyday import run_with
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe import cli, everyday
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.convert import verify_conversion
-from ai_transcribe.domain import EvidenceManifest, OpaqueId, Processing, Sha256
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.inputs import output_directory
+from depose.evidence import read_bytes
+from depose import cli, everyday
+from depose.cloud import HTTPResponse
+from depose.convert import verify_conversion
+from depose.domain import EvidenceManifest, OpaqueId, Processing, Sha256
+from depose.evidence import verify_bundle
+from depose.inputs import output_directory
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker, records
@@ -155,7 +155,7 @@ def test_failing_progress_output_leaves_the_job_outcome_unchanged(command, capsy
     tools.duration = 5
     def broken(phase, **detail):
         raise OSError("terminal closed")
-    monkeypatch.setattr("ai_transcribe.progress.Progress.__call__", lambda self, *a, **kw: broken(*a, **kw))
+    monkeypatch.setattr("depose.progress.Progress.__call__", lambda self, *a, **kw: broken(*a, **kw))
     monkeypatch.setattr(sys, "stderr", TerminalStream())
     assert cli.main([*argv, *CHUNKED_CLOUD]) == 0
     path, _ = transcript(capsys)
@@ -261,7 +261,7 @@ def test_everyday_subprocess_runs_owned_fake_engine_and_exports_without_gpu(tmp_
     import sys
     from support.provider_surface import subprocess_assets
     env, source, info = subprocess_assets(tmp_path, False)
-    command = [sys.executable, "-m", "ai_transcribe", str(source), "--info-json", str(info),
+    command = [sys.executable, "-m", "depose", str(source), "--info-json", str(info),
                "--model", "faster-whisper:large-v3", "--profile", "cpu", "--offline"]
     result = subprocess.run(command, env=env, capture_output=True, timeout=command_timeout)
     assert result.returncode == 0, result.stderr.decode()
@@ -269,14 +269,14 @@ def test_everyday_subprocess_runs_owned_fake_engine_and_exports_without_gpu(tmp_
     _, bundle = current(path.parent)
     assert "Example" in read_bytes(path).decode("utf-8") and b"Task cost: $0.000000" in result.stderr
     assert verify_bundle(bundle) == verify_conversion(bundle, path) == ()
-    rerender = subprocess.run([sys.executable, "-m", "ai_transcribe", "evidence", "export", str(bundle / "manifest.json")],
+    rerender = subprocess.run([sys.executable, "-m", "depose", "evidence", "export", str(bundle / "manifest.json")],
                              env=env, capture_output=True, timeout=command_timeout)
     assert rerender.returncode == 0 and rerender.stdout == result.stdout
 
 
 def test_default_root_uses_xdg_data_fallback(monkeypatch):
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
-    assert everyday.transcripts_directory() == Path.home() / ".local/share/ai-transcribe/transcripts"
+    assert everyday.transcripts_directory() == Path.home() / ".local/share/depose/transcripts"
 
 
 @pytest.mark.parametrize("source_form", ["media", "file-uri", "info-json", "explicit-info", "deleted-media"])
@@ -387,7 +387,7 @@ def test_everyday_reports_known_subtotal_when_a_chunk_cost_is_missing(context, t
 
 
 def test_retry_settings_and_flags_preserve_job_reuse(command, capsys):
-    from ai_transcribe.settings import settings_path
+    from depose.settings import settings_path
     argv, request, policy, store, tools, calls = command
     path = settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -408,7 +408,7 @@ def test_retry_settings_and_flags_preserve_job_reuse(command, capsys):
 
 @pytest.mark.parametrize("changed", [False, True])
 def test_request_submits_when_recorded_job_is_missing(command, tmp_path, monkeypatch, capsys, changed):
-    from ai_transcribe.jobs import JobStore
+    from depose.jobs import JobStore
     argv, request, policy, store, tools, calls = command
     args = [*argv, "--model", "openai:gpt-transcribe"]
     assert cli.main(args) == 0
@@ -428,7 +428,7 @@ def test_request_submits_when_recorded_job_is_missing(command, tmp_path, monkeyp
 
 
 def test_signature_lookup_preserves_other_store_failures(command, monkeypatch, capsys):
-    from ai_transcribe.domain import ErrorCode, Problem, ProviderFailure
+    from depose.domain import ErrorCode, Problem, ProviderFailure
     argv, request, policy, store, tools, calls = command
     args = [*argv, "--model", "openai:gpt-transcribe"]
     assert cli.main(args) == 0
@@ -445,7 +445,7 @@ def test_signature_lookup_preserves_other_store_failures(command, monkeypatch, c
 @pytest.mark.parametrize("configured,flag,expected", [(False, "--keep-source", True),
     (True, "--no-keep-source", False), (True, None, True)])
 def test_source_retention_setting_and_flags_are_recorded(command, tmp_path, capsys, configured, flag, expected):
-    from ai_transcribe.settings import settings_path
+    from depose.settings import settings_path
     argv, _, policy, _, tools, _ = command
     tools.codec = "aac"
     settings = settings_path()
@@ -484,7 +484,7 @@ def test_request_retention_policy_changes_start_distinct_cloud_jobs(command, cap
 
 def test_hold_only_flag_change_reuses_job_and_registers_custody(command, tmp_path, monkeypatch, capsys):
     from support.hold_deposit import HoldCLI
-    from ai_transcribe.settings import settings_path
+    from depose.settings import settings_path
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     argv, _, _, store, _, calls = command
     args = [*argv, "--model", "openai:gpt-transcribe"]
@@ -494,7 +494,7 @@ def test_hold_only_flag_change_reuses_job_and_registers_custody(command, tmp_pat
     hold = HoldCLI(tmp_path / "hold")
     settings_path().parent.mkdir(parents=True, exist_ok=True)
     settings_path().write_text(f'[custody]\ncustodian = "mediahold"\nroot = "{hold.root}"\narchive_id = "{hold.config["archive_id"]}"\n')
-    monkeypatch.setattr("ai_transcribe.mediahold.subprocess.run", hold)
+    monkeypatch.setattr("depose.mediahold.subprocess.run", hold)
     assert cli.main([*args, "--keep-source-in-hold"]) == 0
     output, report = transcript(capsys)
     assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
@@ -522,7 +522,7 @@ def test_saved_request_that_no_longer_validates_is_not_reusable(command, monkeyp
     argv, _, _, _, _, calls = command
     assert cli.main([*argv, "--for", "readable", "--keyword", "TERM"]) == 0
     first, _ = current(transcript(capsys)[0].parent)
-    from ai_transcribe import catalog
+    from depose import catalog
     monkeypatch.setattr(catalog, "use_case_route", lambda use_case: "openrouter:microsoft/mai-transcribe-2")
     assert cli.main([*argv, "--model", "openai:gpt-transcribe", "--keyword", "TERM"]) == 0
     path, stderr = transcript(capsys)

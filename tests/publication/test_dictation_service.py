@@ -11,11 +11,11 @@ from http.client import HTTPResponse as ClientResponse
 import httpx
 import pytest
 
-from ai_transcribe import dictation, keys
-from ai_transcribe.cli import main
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.dictation_http import ENDPOINT
-from ai_transcribe.pipeline import usage
+from depose import dictation, keys
+from depose.cli import main
+from depose.cloud import HTTPResponse
+from depose.dictation_http import ENDPOINT
+from depose.pipeline import usage
 
 pytestmark = pytest.mark.production_catalog
 TOKEN = b"synthetic-private-bearer-for-test-only"
@@ -174,7 +174,7 @@ def test_429_waits_then_falls_back(service, monkeypatch):
     (directory / "settings.toml").write_text(
         "[setups.dictation.cloud]\nretry_max_attempts = 2\nretry_rate_limit_max_attempts = 2\npacing_max_interval_seconds = 0\n")
     waits = []
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", waits.append)
+    monkeypatch.setattr("depose.cloud.time.sleep", waits.append)
     limited = HTTPResponse(429, b'{"error":{"message":"limited"}}', headers={"retry-after": "2"})
     fake = Fake(limited, limited, success())
     assert call(service(fake), model="dictation")[0] == 200
@@ -237,7 +237,7 @@ def test_local_success_is_write_free_and_warm_model_expires(service, tmp_path, m
 
 def test_refreshed_tariff_is_checked_before_the_first_post(service, monkeypatch):
     from dataclasses import replace
-    from ai_transcribe import catalog, cloud
+    from depose import catalog, cloud
 
     old = catalog.read_view()
     fresh = catalog.CatalogView(tuple(

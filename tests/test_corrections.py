@@ -2,10 +2,10 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe.corrections import (
+from depose.corrections import (
     LITERAL_TOKENIZER, LITERAL_UNICODE_POLICY, CorrectionRule, CorrectionRules, correct_text,
 )
-from ai_transcribe.domain import Sha256
+from depose.domain import Sha256
 
 SOURCE = str(Sha256.of(b'projection'))
 

@@ -2,10 +2,10 @@ import json
 from pathlib import Path
 import httpx
 import pytest
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide, run
+from depose.cloud import HTTPResponse
+from depose.domain import Processing
+from depose.evidence import verify_bundle
+from depose.provider import provide, run
 from support.media_stages import FakeTools
 from support.provider_surface import records
 from support.cloud_retry import cloud, two_clouds

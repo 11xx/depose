@@ -6,11 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.custody import deposit_bundle
-from ai_transcribe.domain import Processing, ProviderFailure
-from ai_transcribe.everyday import _records
-from ai_transcribe.evidence import verify_bundle
+from depose.cloud import HTTPResponse
+from depose.custody import deposit_bundle
+from depose.domain import Processing, ProviderFailure
+from depose.everyday import _records
+from depose.evidence import verify_bundle
 from support.media_stages import FakeTools
 from support.hold_deposit import HoldCLI
 from support.hold_deposit import transcribe
@@ -60,15 +60,15 @@ def test_hold_failure_after_admission_refuses_without_local_source(context, tmp_
 
 
 def test_cli_hold_only_refuses_before_url_metadata_or_acquisition(tmp_path, monkeypatch, capsys):
-    from ai_transcribe.cli import main
-    monkeypatch.setattr("ai_transcribe.everyday.inspect_source", lambda *a, **k: pytest.fail("inspected source before hold admission"))
+    from depose.cli import main
+    monkeypatch.setattr("depose.everyday.inspect_source", lambda *a, **k: pytest.fail("inspected source before hold admission"))
     assert main(["https://www.example.com/watch/example", "--keep-source-in-hold", "--output-dir", str(tmp_path / "output")]) == 2
     assert "before acquisition" in capsys.readouterr().err
     assert not (tmp_path / "output").exists()
 
 
 def test_a_job_runs_under_the_custody_its_request_recorded(context, tmp_path):
-    from ai_transcribe.provider import submit, run
+    from depose.provider import submit, run
     cli = HoldCLI(tmp_path / "hold")
     request, policy, store = context
     submitted = submit(request.with_values({"routing.model": "openai:gpt-transcribe", "custody.retain_source": True,
@@ -118,7 +118,7 @@ def test_verification_ignores_unrelated_unavailable_holding(context, tmp_path):
 
 @pytest.mark.parametrize("suffix,expected", [("abcdefghijkl", "abcdefghijkl"), ("abcdefghijklm", "bin")])
 def test_source_extensions_follow_mediahold_portable_limit(suffix, expected):
-    from ai_transcribe.acquire import _extension
+    from depose.acquire import _extension
     assert _extension(Path("/srv/media/source." + suffix)) == expected
 
 
@@ -127,7 +127,7 @@ def test_deposit_replay_survives_bundle_relocation(context, tmp_path):
     directory = Path(context[0]["output.bundle_dir"])
     cli = HoldCLI(tmp_path / "hold")
     first = deposit_bundle(directory, custody=cli.config, custodian_runner=cli)
-    from ai_transcribe.custody import unregister_attachment
+    from depose.custody import unregister_attachment
     unregister_attachment(first.job_id, first.data["bundle_dir"], confirm=True)
     moved = tmp_path / "relocated-evidence"
     shutil.copytree(directory, moved)
@@ -156,7 +156,7 @@ def test_bundle_deposit_failure_preserves_reacquired_download(context, tmp_path)
 
 @pytest.mark.parametrize("retained", [False, True])
 def test_thin_deposit_is_registered_against_immutable_job(context, tmp_path, retained):
-    from ai_transcribe.provider import job_result
+    from depose.provider import job_result
     original = transcribe(context, values={"custody.retain_source": retained})
     directory = Path(context[0]["output.bundle_dir"])
     before = context[2].job_status(original.job_id)
@@ -172,14 +172,14 @@ def test_thin_deposit_is_registered_against_immutable_job(context, tmp_path, ret
     assert found.data["bundle_dir"] == str(directory)
     assert found.data["source_custody"]["disposition"] == "held"
     assert found.data["custody_evidence"][0]["bundle_dir"] == deposited.data["bundle_dir"]
-    from ai_transcribe.jobs import JobStore
+    from depose.jobs import JobStore
     with JobStore(context[2].directory, create=False) as reopened:
         assert job_result(original.job_id, store=reopened).data["custody_evidence"] == found.data["custody_evidence"]
 
 
 def test_changed_thin_evidence_is_a_warning_and_not_transcript_corruption(context, tmp_path):
-    from ai_transcribe.provider import job_result, enrich
-    from ai_transcribe.domain import ReferenceIntegrity
+    from depose.provider import job_result, enrich
+    from depose.domain import ReferenceIntegrity
     original = transcribe(context)
     cli = HoldCLI(tmp_path / "hold")
     deposited = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config, custodian_runner=cli, store=context[2])
@@ -217,7 +217,7 @@ def test_bad_current_hold_does_not_satisfy_cached_keep(context, tmp_path):
 
 @pytest.mark.parametrize("held", [False, True])
 def test_store_unregister_resolves_registered_aliases_and_requires_confirmation(context, tmp_path, held):
-    from ai_transcribe.jobs import CustodyLocation
+    from depose.jobs import CustodyLocation
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
     deposited = deposit_bundle(context[0]["output.bundle_dir"], custody=cli.config if held else {},
@@ -238,7 +238,7 @@ def test_store_unregister_resolves_registered_aliases_and_requires_confirmation(
 
 @pytest.mark.parametrize("kind", ["missing", "invalid", "failed"])
 def test_unregister_cli_allows_unavailable_or_failed_attachments_without_confirmation(context, tmp_path, capsys, kind):
-    from ai_transcribe.cli import main
+    from depose.cli import main
     assert transcribe(context).status.processing is Processing.SUCCEEDED
     cli = HoldCLI(tmp_path / "hold")
     if kind == "failed":
@@ -258,14 +258,14 @@ def test_unregister_cli_allows_unavailable_or_failed_attachments_without_confirm
 
 @pytest.mark.parametrize("args", [[], ["invalid-job", "/srv/media/evidence"], ["--unknown"]])
 def test_unregister_cli_labels_parse_and_identity_errors(capsys, args):
-    from ai_transcribe.cli import main
+    from depose.cli import main
     assert main(["evidence", "custody", "unregister", *args, "--json"]) != 0
     result = json.loads(capsys.readouterr().out)
     assert result["operation"] == "custody unregister" and result["status"]["processing"] == "failed"
 
 
 def test_unregister_cli_matches_unresolvable_paths_by_spelling_and_labels_errors(context, tmp_path, capsys):
-    from ai_transcribe.cli import main
+    from depose.cli import main
     original = transcribe(context)
     assert original.status.processing is Processing.SUCCEEDED
     path = tmp_path / "loop"

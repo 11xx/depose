@@ -7,16 +7,16 @@ from pathlib import Path
 import pytest
 
 import support
-from ai_transcribe import catalog, commands, engine, reference, setups
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import ErrorCode, EvidenceManifest, EvidenceRecord, Problem, Processing, ProviderFailure, ResultKind, Status
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.commands import parse_run_request
-from ai_transcribe.request import FIELDS, SCHEMA, TABLE, Request, assignments
-from ai_transcribe.resolution import RoutePlan, resolve_plan
-from ai_transcribe.result import Bundle, Cost, Result, render, status_word
-from ai_transcribe.setups import resolve
-from ai_transcribe.surface import plan_digest, run, submit
+from depose import catalog, commands, engine, reference, setups
+from depose.cloud import HTTPResponse
+from depose.domain import ErrorCode, EvidenceManifest, EvidenceRecord, Problem, Processing, ProviderFailure, ResultKind, Status
+from depose.evidence import read_bytes, verify_bundle
+from depose.commands import parse_run_request
+from depose.request import FIELDS, SCHEMA, TABLE, Request, assignments
+from depose.resolution import RoutePlan, resolve_plan
+from depose.result import Bundle, Cost, Result, render, status_word
+from depose.setups import resolve
+from depose.surface import plan_digest, run, submit
 from support.catalog import OPENROUTER_CHEAPEST, OPENROUTER_RELAY
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
@@ -105,7 +105,7 @@ def test_each_layer_overrides_the_one_before(monkeypatch):
 
 def test_every_flag_run_accepts_is_generated_from_the_table():
     """A flag declared beside the table would be one the table's documentation, validation and digest never saw."""
-    parser = commands.request_parser("ai-transcribe run", "")
+    parser = commands.request_parser("depose run", "")
     generated = {option for field in FIELDS if field.flag and field.flag.startswith("--")
                  for option in ((field.flag, "--no-" + field.flag[2:]) if field.kind == "boolean" else (field.flag,))}
     actions = [action for action in parser._actions if action.dest != "help"]
@@ -385,7 +385,7 @@ def test_plan_reads_audio_from_standard_input_and_leaves_no_copy(capsys, policy,
     assert code == 0 and result["status"] == "planned" and result["route"].startswith("local:")
     assert result["cost"] == {"estimated_usd": 0.0, "reported_usd": None} and not result["bundle"] and result["text"] is None
     assert not list(Path(support.FIXTURES.parents[1]).glob("standard-input")) and not [
-        path for path in Path(__import__("tempfile").gettempdir()).iterdir() if path.name.startswith("ai-transcribe-stdin-")]
+        path for path in Path(__import__("tempfile").gettempdir()).iterdir() if path.name.startswith("depose-stdin-")]
 
 
 def test_run_returns_the_result_document_and_the_text_is_rendered_from_it(context, tmp_path, capsys):
@@ -494,7 +494,7 @@ def test_explicit_extra_pass_is_independent_of_the_primary_use_case(context, cap
 
 
 def test_settings_inspects_effective_values_without_a_source(capsys):
-    from ai_transcribe.cli import main
+    from depose.cli import main
 
     path = configure(CURRENT_SETTINGS)
     code = main(["setup", "show", "--json", "--max-cost", "0.1", "--set", "cloud.retry_max_attempts=4"])
@@ -516,7 +516,7 @@ def test_what_a_person_sees_is_rendered_from_the_result_document_alone():
     text, account = render(Result.from_bytes(result.to_bytes()))
     assert text == "Example words\n"
     assert account.splitlines() == [
-        "ai-transcribe: cost-ceiling-exceeded: Cloud estimate exceeds the ceiling", "Status: partial",
+        "depose: cost-ceiling-exceeded: Cloud estimate exceeds the ceiling", "Status: partial",
         "Route: openrouter:example/steady (reported model example/steady-20260101)", "Layers: text, timing",
         "Cost: estimated $0.012000", "Timings: transcribe 1.50s, total 2.00s",
         "Job: job-" + "0" * 32, "Bundle: /srv/bundles/example"]
@@ -554,7 +554,7 @@ def test_run_translates_flags_over_the_evidence_setup(monkeypatch, source, tmp_p
 def test_table_flags_preserve_shell_input_types_and_only_advertise_selected_fields():
     from argparse import ArgumentParser, Namespace
     from contextlib import redirect_stderr
-    from ai_transcribe.request import add_flags, flag_values
+    from depose.request import add_flags, flag_values
 
     def values(parser, args):
         with redirect_stderr(io.StringIO()):
@@ -597,7 +597,7 @@ def test_table_flags_preserve_shell_input_types_and_only_advertise_selected_fiel
 
 
 def test_request_layers_and_qualified_region_overrides_survive_resolution():
-    from ai_transcribe.request import Request
+    from depose.request import Request
 
     older = {"regions.mode": "observe", "regions.cloud.mode": "gate",
              "regions.faster-whisper.padding_seconds": 2,
@@ -623,7 +623,7 @@ def test_request_layers_and_qualified_region_overrides_survive_resolution():
 
 
 def test_request_boundaries_require_paired_identities_and_reject_only_conflicting_fields(tmp_path):
-    from ai_transcribe.request import CALLER_TAG, Request
+    from depose.request import CALLER_TAG, Request
 
     archive_id = "abcdefab-cdef-abcd-efab-cdefabcdef00"
     custody = {"custody.custodian": "mediahold", "custody.root": str(tmp_path), "custody.archive_id": archive_id}
@@ -675,7 +675,7 @@ def test_request_boundaries_require_paired_identities_and_reject_only_conflictin
 
 
 def test_request_storage_preserves_wire_fields_but_elides_only_identity_defaults():
-    from ai_transcribe.domain import Sha256, json_bytes
+    from depose.domain import Sha256, json_bytes
 
     plain = Request.over({"source.location": "/example/audio.wav"})
     def document(request, *, identity=False):
@@ -711,8 +711,8 @@ def test_request_storage_preserves_wire_fields_but_elides_only_identity_defaults
 
 
 def test_checkpoint_translation_validates_frozen_policy_and_preserves_requested_features():
-    from ai_transcribe import legacy_request
-    from ai_transcribe.request import REGION_ENGINES
+    from depose import legacy_request
+    from depose.request import REGION_ENGINES
 
     defaults = Request.over({})
     saved = {"source": "/example/checkpoint.wav", "info_json": None,
@@ -771,7 +771,7 @@ def test_field_accept_refuses_untyped_diarization_and_unknown_timing_choice():
 def test_run_command_warns_and_finishes_progress_only_for_human_output(monkeypatch):
     from contextlib import redirect_stderr, redirect_stdout
 
-    from ai_transcribe import progress
+    from depose import progress
 
     events = []
 

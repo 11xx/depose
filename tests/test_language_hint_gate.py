@@ -1,9 +1,9 @@
 from dataclasses import replace
-from ai_transcribe.resolution import RoutePlan, resolve_plan
+from depose.resolution import RoutePlan, resolve_plan
 import pytest
-from ai_transcribe import catalog, everyday
-from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Processing, Status
-from ai_transcribe.provider import ProviderBounds, provider_list
+from depose import catalog, everyday
+from depose.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Processing, Status
+from depose.provider import ProviderBounds, provider_list
 from support import catalog as synthetic
 
 

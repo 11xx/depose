@@ -1,10 +1,10 @@
 import json
 from pathlib import Path
 import pytest
-from ai_transcribe.convert import convert, verify_conversion
-from ai_transcribe.domain import Processing, TimingOrigin
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.provider import provide
+from depose.convert import convert, verify_conversion
+from depose.domain import Processing, TimingOrigin
+from depose.evidence import read_bytes, verify_bundle
+from depose.provider import provide
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker
@@ -35,7 +35,7 @@ def test_scribe_words_carry_attributed_uncalibrated_native_confidence(context, m
     assert layer["state"] == "available" and layer["requested"] == "require" and layer["scope"] == "word"
     assert layer["suppliers"] == [{"path": header["options"]["word_observations"]["path"]}]
     assert verify_bundle(directory) == ()
-    from ai_transcribe.cli import main
+    from depose.cli import main
     assert main(["evidence", "view", str(directory)]) == 0
     view = json.loads(capsysbinary.readouterr().out)
     observed = [word["confidence"] for utterance in view["utterances"] for word in utterance["words"]]
@@ -92,8 +92,8 @@ def test_converters_are_unchanged(context, tmp_path):
 
 def test_corrected_projection_carries_no_word_observations(context, tmp_path):
     # Rejects confidence carried onto corrected words, which their producer never scored.
-    from ai_transcribe.convert import read_projection
-    from ai_transcribe.correct import correct
+    from depose.convert import read_projection
+    from depose.correct import correct
     from support.correct import RULE, contribution, rules, transcribe
     source = transcribe(context, tmp_path, worker=probability_worker(" whispr then"), duration=1, values={"features.word_confidence": "require"})
     destination = Path(correct(source, rules(RULE), store=context[2]).data["bundle_dir"])
@@ -107,10 +107,10 @@ def test_corrected_projection_carries_no_word_observations(context, tmp_path):
 def test_enriched_projection_carries_no_word_observations(context, tmp_path, monkeypatch):
     # Rejects a merged projection that carries the source projection's binding, which names another projection.
     from types import SimpleNamespace
-    from ai_transcribe.convert import read_projection
-    from ai_transcribe.local import worker as whisper_worker
-    from ai_transcribe.local.models import verify_model
-    from ai_transcribe.provider import enrich
+    from depose.convert import read_projection
+    from depose.local import worker as whisper_worker
+    from depose.local.models import verify_model
+    from depose.provider import enrich
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     original = provide(request.with_values({"features.word_confidence": "require"}), store=store, policy=policy,

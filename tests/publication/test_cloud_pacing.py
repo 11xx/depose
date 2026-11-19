@@ -1,10 +1,10 @@
 from pathlib import Path
 import pytest
-from ai_transcribe.cloud import HTTPResponse
+from depose.cloud import HTTPResponse
 from support.cloud_retry import DEFAULTS
-from ai_transcribe.domain import Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
+from depose.domain import Processing
+from depose.evidence import verify_bundle
+from depose.provider import provide
 from support.cloud_retry import cloud
 from support.media_stages import FakeTools
 from support.provider_surface import records
@@ -18,11 +18,11 @@ def test_sixty_chunks_complete_with_separate_scaling_pacing_allowance(context, m
     import math
     request, policy, store = context
     clock, available, statuses, waits = [0.0], [0.0], [], []
-    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("depose.cloud.time.monotonic", lambda: clock[0])
     def sleep(seconds):
         waits.append(seconds)
         clock[0] += seconds
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", sleep)
+    monkeypatch.setattr("depose.cloud.time.sleep", sleep)
     def transport(payload):
         dispatched = clock[0]
         status = 200 if dispatched + 1e-8 >= available[0] else 429

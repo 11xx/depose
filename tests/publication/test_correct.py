@@ -1,12 +1,12 @@
 import json
 from pathlib import Path
 import pytest
-from ai_transcribe.convert import convert, read_projection, verify_conversion
-from ai_transcribe.correct import correct
-from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure, ResultKind
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.everyday import render
-from ai_transcribe.provider import provide
+from depose.convert import convert, read_projection, verify_conversion
+from depose.correct import correct
+from depose.domain import ErrorCode, Processing, ProviderFailure, ResultKind
+from depose.evidence import read_bytes, verify_bundle
+from depose.everyday import render
+from depose.provider import provide
 from support.cohere_route import engine_worker, install
 from support.media_stages import FakeTools
 from support.provider_surface import fake_worker
@@ -14,7 +14,7 @@ from support.region_pass import FakeAdapter, register
 from support.regions import low, vocal
 from support.correct import RULE, rules, worker_with, transcribe, contribution
 from support.correct import tree, offline, transformation, utterances
-from ai_transcribe.provider import job_result
+from depose.provider import job_result
 
 
 def test_protected_spans_are_left_alone(context, tmp_path):
@@ -148,7 +148,7 @@ def test_normalized_exports_replay_and_transcript_keeps_the_untransformed_select
 def test_sibling_corrections_keep_their_own_exports_in_one_render_directory(context, tmp_path):
     """Sibling corrections rendered into the shared `corrections/rendered/` each keep distinct per-route and
     normalized exports and their index ownership; a suffix shared by siblings lets the last overwrite the rest."""
-    from ai_transcribe.everyday import render_only
+    from depose.everyday import render_only
     source = transcribe(context, tmp_path)
     words = ("Whisper", "Whispers", "Whisperer")
     bundles = [Path(correct(source, rules({**RULE, "replacement": word}), store=context[2]).data["bundle_dir"])
@@ -172,8 +172,8 @@ def test_sibling_corrections_keep_their_own_exports_in_one_render_directory(cont
 
 def test_cli_correct_prints_handles_offline_and_refuses_invalid_rules(context, tmp_path, monkeypatch, capsys):
     """The command publishes through the provider envelope; render-only adds normalized exports."""
-    from ai_transcribe.cli import main
-    from ai_transcribe.evidence_view import view
+    from depose.cli import main
+    from depose.evidence_view import view
     source = transcribe(context, tmp_path)
     document = tmp_path / "rules.json"
     document.write_bytes(rules(RULE))

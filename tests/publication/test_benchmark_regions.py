@@ -3,10 +3,10 @@ import json
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import Classification, ErrorCode, Problem, ProviderFailure
-from ai_transcribe.local.assets import LocalError, LocalPaths
-from ai_transcribe.evidence import verify_bundle
+from depose.evidence import read_bytes
+from depose.domain import Classification, ErrorCode, Problem, ProviderFailure
+from depose.local.assets import LocalError, LocalPaths
+from depose.evidence import verify_bundle
 import local_benchmark as bench
 from support.local_benchmark import manifest, no_gpu_sampler, FakeMedia
 from local_corpus import load_corpus
@@ -14,7 +14,7 @@ from support.phonotope import executable as phonotope_executable, detection
 from support.regions import region_map_stage, low, vocal, region_map, MapSegmenter
 from local_scores import interval_audit
 from support.benchmark_regions import Adapter, registered
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 
 
 @pytest.mark.parametrize("cells,options,floor", [
@@ -26,8 +26,8 @@ from ai_transcribe.setups import resolve
      {"min_skip_seconds": 1, "padding_seconds": 0, "bridge_seconds": 2}, 3),
 ])
 def test_control_floor_preserves_uncertainty_minimum_padding_and_bridging(audio, cells, options, floor):
-    from ai_transcribe.region_policy import RegionPolicy
-    from ai_transcribe.segment import segment_audio
+    from depose.region_policy import RegionPolicy
+    from depose.segment import segment_audio
     from local_regions import control_core_metrics
 
     reference, writer = audio
@@ -42,7 +42,7 @@ def test_control_floor_preserves_uncertainty_minimum_padding_and_bridging(audio,
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_matrix_releases_native_detector_scratch(tmp_path, owned, monkeypatch, interrupt):
     import local_regions
-    from ai_transcribe.phonotope import PhonotopeRegionsAdapter
+    from depose.phonotope import PhonotopeRegionsAdapter
 
     paths, install = owned
     install()
@@ -87,7 +87,7 @@ def test_matrix_releases_native_detector_scratch(tmp_path, owned, monkeypatch, i
 
 
 def test_missing_vocal_evidence_does_not_supply_a_zero_floor(audio):
-    from ai_transcribe.region_policy import RegionPolicy
+    from depose.region_policy import RegionPolicy
     from local_regions import control_core_metrics
     reference, _ = audio
     metrics = control_core_metrics(None, reference, RegionPolicy(mode="gate"), reference.samples)
@@ -445,7 +445,7 @@ def test_stratum_totals_keep_failed_diagnostics_and_missing_audits_separate():
 
 
 def test_cohere_observe_and_gate_dispatch_passes_on_same_map(tmp_path, monkeypatch):
-    from ai_transcribe.provider import ProviderPolicy
+    from depose.provider import ProviderPolicy
     from support.cohere_route import install, engine_worker
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
@@ -540,9 +540,9 @@ def test_invalid_regions_prevent_preflight_and_dispatch(tmp_path, monkeypatch, m
 @pytest.mark.parametrize("uncertainty", ["classification", "selection", "vocal"])
 def test_control_floor_disables_only_trusted_vocal_presence_vetoes(audio, uncertainty):
     from dataclasses import replace
-    from ai_transcribe.domain import Selection
-    from ai_transcribe.region_policy import RegionPolicy
-    from ai_transcribe.segment import segment_audio
+    from depose.domain import Selection
+    from depose.region_policy import RegionPolicy
+    from depose.segment import segment_audio
     from local_regions import control_core_metrics
 
     reference, writer = audio
@@ -559,7 +559,7 @@ def test_control_floor_disables_only_trusted_vocal_presence_vetoes(audio, uncert
 
 def test_control_insertion_counts_use_verified_projections_instead_of_report_counts(tmp_path):
     import control_audit
-    from ai_transcribe.evidence import _projection
+    from depose.evidence import _projection
     from support.evidence import bundle
 
     directory = tmp_path / "media"

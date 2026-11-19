@@ -9,16 +9,16 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.local import assets, snapshot as snapshots
-from ai_transcribe.local.assets import LocalError, LocalPaths, digest, read_json, write_json
-from ai_transcribe.local.models import fetch_model, verify_manifest, verify_model
-from ai_transcribe.local.runtime import install_runtime, verify_runtime
-from ai_transcribe.provider import ProviderPolicy, provider_list
-from ai_transcribe.resolution import resolve_plan
+from depose.local import assets, snapshot as snapshots
+from depose.local.assets import LocalError, LocalPaths, digest, read_json, write_json
+from depose.local.models import fetch_model, verify_manifest, verify_model
+from depose.local.runtime import install_runtime, verify_runtime
+from depose.provider import ProviderPolicy, provider_list
+from depose.resolution import resolve_plan
 from support.hf_snapshot import register
 from support.local_assets import FakeFetcher, REPO, REVISION, fake_installer
 import support
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 
 
 def records(paths):
@@ -119,9 +119,9 @@ def test_fresh_process_reuses_record_without_hashing_asset_bytes(paths, snapshot
     code = """
 import json, sys
 from pathlib import Path
-from ai_transcribe.local import assets, snapshot
-from ai_transcribe.local.models import verify_model
-from ai_transcribe.local.runtime import verify_runtime
+from depose.local import assets, snapshot
+from depose.local.models import verify_model
+from depose.local.runtime import verify_runtime
 kind, data, cache, config, hub, selector = sys.argv[1:]
 paths = assets.LocalPaths(data=Path(data), cache=Path(cache), config=Path(config), hub=Path(hub))
 def forbidden(path):
@@ -247,7 +247,7 @@ def test_concurrent_process_writers_publish_complete_records(tmp_path, command_t
     code = """
 import json, sys, time
 from pathlib import Path
-from ai_transcribe.local.assets import verify_files, read_json
+from depose.local.assets import verify_files, read_json
 root, directory, request, ready, gate, force = map(Path, sys.argv[1:7])
 ready.touch()
 deadline = time.monotonic() + float(sys.argv[7])

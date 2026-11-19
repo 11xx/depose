@@ -1,4 +1,4 @@
-from ai_transcribe.resolution import RoutePlan
+from depose.resolution import RoutePlan
 
 
 def routes(response):

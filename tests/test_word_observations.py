@@ -1,8 +1,8 @@
 import json
 from dataclasses import replace
 import pytest
-from ai_transcribe.domain import Sha256, TimingOrigin
-from ai_transcribe.evidence import read_bytes, verify_bundle
+from depose.domain import Sha256, TimingOrigin
+from depose.evidence import read_bytes, verify_bundle
 from support.project import end, fixture, projection, start
 from support.provider_surface import summary
 from support.word_observations import scribe_job, bound
@@ -26,7 +26,7 @@ def test_aligned_words_never_inherit_asr_confidence():
 
 def inventory(directory, path, body):
     """Write a retained artifact and keep the manifest inventory consistent with it."""
-    from ai_transcribe.domain import EvidenceManifest
+    from depose.domain import EvidenceManifest
     (directory / path).write_bytes(body)
     manifest = EvidenceManifest.from_bytes(read_bytes(directory / "manifest.json"))
     folder = path.split("/")[0]
@@ -45,7 +45,7 @@ def inventory(directory, path, body):
 ])
 def test_binding_refuses_tampering(context, change, rebound, reason):
     # Rejects a sidecar edited after publication, or rebound to words or a projection it does not describe.
-    from ai_transcribe.domain import json_bytes
+    from depose.domain import json_bytes
     directory, _, _ = scribe_job(context, "elevenlabs/scribe-v2")
     header, _, sidecar, _ = bound(directory)
     change(sidecar["data"])

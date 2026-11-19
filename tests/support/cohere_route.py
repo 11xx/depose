@@ -3,10 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 
-from ai_transcribe.local import transformer_worker
-from ai_transcribe.local.assets import LocalError
-from ai_transcribe.local.models import import_model, verify_model
-from ai_transcribe.local.runtime import install_runtime
+from depose.local import transformer_worker
+from depose.local.assets import LocalError
+from depose.local.models import import_model, verify_model
+from depose.local.runtime import install_runtime
 from support.local_assets import fake_installer
 from support.transformer_worker import model
 

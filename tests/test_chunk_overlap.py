@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe.chunk_overlap import own_chunk_text, tokens
+from depose.chunk_overlap import own_chunk_text, tokens
 
 
 def chunks(shared=2):
@@ -175,7 +175,7 @@ def test_text_ownership_only_strips_leading_zeros_from_ascii_numbers():
 
 
 def test_overlap_keeps_independent_repetition_and_trims_only_qualified_context():
-    from ai_transcribe.chunk_overlap import own_chunk_text
+    from depose.chunk_overlap import own_chunk_text
 
     cases = (
         ("a a gamma 1 a a gamma 1 a a gamma 1 delta a a gamma 1 echo 1 a",
@@ -229,7 +229,7 @@ def test_overlap_keeps_independent_repetition_and_trims_only_qualified_context()
     (3, "the delta you finish", "delta you finish delta you finish", "ambiguous-local-alignment", (3, 0, 0), None),
 ])
 def test_overlap_evidence_retains_the_exact_boundary_and_reason(shared, left, right, reason, counts, removed):
-    from ai_transcribe.chunk_overlap import own_chunk_text
+    from depose.chunk_overlap import own_chunk_text
 
     text = {"a": left, "b": right}
     try:

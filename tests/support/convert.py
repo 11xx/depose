@@ -1,9 +1,9 @@
 import json
 import shutil
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import Sha256, json_bytes
-from ai_transcribe.evidence import verify_bundle
+from depose.evidence import read_bytes
+from depose.domain import Sha256, json_bytes
+from depose.evidence import verify_bundle
 import support
 
 

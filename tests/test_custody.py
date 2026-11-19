@@ -4,11 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.acquire import acquire_local, acquire_url
-from ai_transcribe.custody import resolve_source, validate_settings
-from ai_transcribe.domain import ProviderFailure, Sha256
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.prepare import prepare_audio
+from depose.acquire import acquire_local, acquire_url
+from depose.custody import resolve_source, validate_settings
+from depose.domain import ProviderFailure, Sha256
+from depose.evidence import verify_bundle
+from depose.prepare import prepare_audio
 from support.evidence import writer
 from support.media_stages import FakeTools
 from support.custody import records
@@ -117,7 +117,7 @@ def test_invalid_custody_settings(value):
 
 
 def test_nonidentical_reencode_refusal_names_recorded_encoder(tmp_path):
-    from ai_transcribe.custody import prepared_input
+    from depose.custody import prepared_input
 
     source = tmp_path / "source.wav"
     source.write_bytes(b"original")

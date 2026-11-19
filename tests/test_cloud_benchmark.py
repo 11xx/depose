@@ -1,7 +1,7 @@
 from dataclasses import replace
 from decimal import Decimal
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.evidence import verify_bundle
+from depose.cloud import HTTPResponse
+from depose.evidence import verify_bundle
 from support.local_benchmark import no_gpu_sampler
 import cloud_benchmark as cloud
 import local_benchmark as bench
@@ -9,7 +9,7 @@ from support.cloud_benchmark import GenerationTransport, config, corpus, run, sp
 
 
 def test_unconfirmed_lookup_keeps_the_conservative_estimate(tmp_path, monkeypatch):
-    monkeypatch.setattr("ai_transcribe.cloud_generation.time.sleep", lambda _: None)
+    monkeypatch.setattr("depose.cloud_generation.time.sleep", lambda _: None)
     report, = run(tmp_path, config("openrouter:elevenlabs/scribe-v2"), GenerationTransport(b'{"cost":0}', None))
     assert [r["state"] for r in spend_rows(tmp_path)] == ["dispatching", "completed"]
     observed, = report["cloud"]["requests"]
@@ -20,7 +20,7 @@ def test_unconfirmed_lookup_keeps_the_conservative_estimate(tmp_path, monkeypatc
 
 
 def test_transport_upload_subdivision_stays_inside_reserved_cost(tmp_path, monkeypatch):
-    from ai_transcribe import catalog
+    from depose import catalog
     from support.cloud import TransportTools
 
     candidates = catalog.cloud_candidates()

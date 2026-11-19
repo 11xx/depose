@@ -1,7 +1,7 @@
 # WAR Benchmark Workspace
 
 This directory contains a reusable benchmark harness for comparing
-`ai-transcribe` presets, backends, timestamp modes, and chunk settings.
+`depose` presets, backends, timestamp modes, and chunk settings.
 Generated outputs and local input configs are ignored by git so benchmark
 transcripts, source URLs, local paths, and provider logs stay out of published
 history.
@@ -62,7 +62,7 @@ preset differences; otherwise verified local assets take priority.
 
 ## Direct-Use Recommendations
 
-Use these as starting points when benchmarking `ai-transcribe` directly:
+Use these as starting points when benchmarking `depose` directly:
 
 | Category | Suggested preset/settings | Why |
 |---|---|---|
@@ -84,7 +84,7 @@ Each variant directory contains:
 - `command.json`: exact command and effective settings;
 - `stdout.txt` and `stderr.txt`: process logs;
 - `result.json`: elapsed time, exit status, transcript path, bundle path, usage;
-- `output/`: the `ai-transcribe` output root for that variant.
+- `output/`: the `depose` output root for that variant.
 
 The runner also writes:
 

@@ -11,9 +11,9 @@ from types import SimpleNamespace
 import pytest
 
 import support
-from ai_transcribe import keys
-from ai_transcribe.local.assets import LocalError, LocalPaths
-from ai_transcribe.local.preflight import preflight
+from depose import keys
+from depose.local.assets import LocalError, LocalPaths
+from depose.local.preflight import preflight
 from support.isolation import (KEY_STORE_COMMANDS, KEY_VARIABLES, NO_SESSION_BUS, OWNED_RUNTIME_INPUTS, PRIVATE_DIRECTORIES,
                                NetworkRefused)
 from support.provider_list import install_assets
@@ -131,8 +131,8 @@ def machine(tmp_path_factory):
     hub = home / ".cache/huggingface/hub"
     hub.mkdir(parents=True)
     (hub.parent / "token").write_text("example-token\n")
-    paths = LocalPaths(data=home / ".local/share/ai-transcribe", cache=home / ".cache/ai-transcribe",
-                       config=home / ".config/ai-transcribe", hub=hub)
+    paths = LocalPaths(data=home / ".local/share/depose", cache=home / ".cache/depose",
+                       config=home / ".config/depose", hub=hub)
     with pytest.MonkeyPatch.context() as patch:
         for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "HF_HUB_CACHE",
                      "HUGGINGFACE_HUB_CACHE"):
@@ -167,7 +167,7 @@ def test_an_owned_runtime_test_reaches_no_credential_the_machine_holds(machine, 
     assert not list((isolated_process.root / "config").iterdir())
     linked = {str(path.relative_to(isolated_process.root)) for leaf in ("data", "cache")
               for path in (isolated_process.root / leaf).rglob("*") if path.is_symlink()}
-    assert linked == {"data/ai-transcribe/local", "cache/ai-transcribe/models"}
+    assert linked == {"data/depose/local", "cache/depose/models"}
     assert os.environ.get("HF_HOME") is None and os.environ.get("HF_HUB_CACHE") == str(machine.paths.hub)
     for name in ("AI_TRANSCRIBE_OPENROUTER_API_KEY", "OPENROUTER_API_KEY", "PASSWORD_STORE_DIR", "AI_TRANSCRIBE_NO_FALLBACK"):
         assert os.environ.get(name) is None

@@ -8,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe import catalog, commands, engine
-from ai_transcribe.adapters.openrouter import OPENROUTER
-from ai_transcribe.adapters.openrouter_timing import wire_contract
-from ai_transcribe.catalog.openrouter import PublicPrice
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Processing, cost_upper_bound
-from ai_transcribe.provider import provide
-from ai_transcribe.setups import resolve
+from depose import catalog, commands, engine
+from depose.adapters.openrouter import OPENROUTER
+from depose.adapters.openrouter_timing import wire_contract
+from depose.catalog.openrouter import PublicPrice
+from depose.cloud import HTTPResponse
+from depose.domain import Processing, cost_upper_bound
+from depose.provider import provide
+from depose.setups import resolve
 from support import FIXTURES
 from support.cloud import TransportTools
 from support.cloud_generation import Transport, metadata
@@ -259,8 +259,8 @@ def test_effective_keyterms_share_the_additional_reading_ceiling(context):
 
 @pytest.mark.parametrize("scribe_posts", [1, 2])
 def test_continuation_prices_only_authorized_keyterms(context, mocked_wait, scribe_posts):
-    from ai_transcribe.dictionary import Dictionary, Entry
-    from ai_transcribe.settings import settings_path
+    from depose.dictionary import Dictionary, Entry
+    from depose.settings import settings_path
 
     request, policy, store = context
     configure(f'[setups.cli.dictionary]\nrecipients = ["{SCRIBE}"]\n')

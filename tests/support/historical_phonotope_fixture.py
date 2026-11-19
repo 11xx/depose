@@ -32,7 +32,7 @@ def historical_bundle(directory, descriptor, mode="music"):
 
 class HistoricalAdapter:
     def observe(self, reference, executable, *, work_directory, options):
-        from ai_transcribe.phonotope import EVIDENCE, _map, retained_document
+        from depose.phonotope import EVIDENCE, _map, retained_document
 
         directory = Path(work_directory) / "historical"
         historical_bundle(directory, {"pcm_sha256": str(reference.content.sha256), "samples": reference.samples,
@@ -40,14 +40,14 @@ class HistoricalAdapter:
         evidence, state = retained_document((directory / "evidence.json").read_bytes(), EVIDENCE)
         assert state == "historical"
         manifest = json.loads((directory / "manifest.json").read_bytes())
-        from ai_transcribe.pipeline.effects import publish_file
+        from depose.pipeline.effects import publish_file
         retained = {}
         for member in manifest["files"]:
             ref = yield from publish_file(directory / member["path"],
                 extension="track" if member["role"] == "track" else "json", role="phonotope-" + member["role"])
             retained[member["path"]] = ref.to_dict()
         manifest_ref = yield from publish_file(directory / "manifest.json", extension="json", role="phonotope-manifest")
-        from ai_transcribe.domain import Reference
+        from depose.domain import Reference
         refs = tuple(Reference.from_dict(r) for r in retained.values())
         result = _map({name: directory / name for name in retained}, evidence,
                       reference, (*refs, manifest_ref), track_references=retained)
@@ -56,6 +56,6 @@ class HistoricalAdapter:
             "manifest": manifest_ref.to_dict(), "files": retained, **summary(directory)}}), directory / vocal["track"]["path"] if vocal else None
 
     def classify(self, reference, executable, *, work_directory, options, writer):
-        from ai_transcribe.pipeline.retention import retain
+        from depose.pipeline.retention import retain
         result, _ = retain(writer, self.observe(reference, executable, work_directory=work_directory, options=options))
         return result

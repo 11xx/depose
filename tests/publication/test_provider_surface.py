@@ -7,17 +7,17 @@ import sys
 import time
 from pathlib import Path
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import ErrorCode, EvidenceManifest, Processing, ProviderFailure
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import job_result, provide, submit
-from ai_transcribe.setups import resolve
-from ai_transcribe.surface import admit
+from depose.evidence import read_bytes
+from depose.domain import ErrorCode, EvidenceManifest, Processing, ProviderFailure
+from depose.evidence import verify_bundle
+from depose.provider import job_result, provide, submit
+from depose.setups import resolve
+from depose.surface import admit
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import records, summary, fake_worker, subprocess_assets, load_failure_worker
 import hashlib
-from ai_transcribe.domain import ResultKind
+from depose.domain import ResultKind
 
 
 @pytest.mark.parametrize("metadata,platform,extractor_key", [
@@ -124,7 +124,7 @@ def default_sigint():
 def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, interrupt, fail, load_fail, expected):
     env, source, info = subprocess_assets(tmp_path, interrupt is not None, fail=fail, load_fail=load_fail)
     directory = tmp_path / "bundle"
-    command = [sys.executable, "-m", "ai_transcribe", "run", "--setup", "evidence", str(source), "--bundle-dir", str(directory),
+    command = [sys.executable, "-m", "depose", "run", "--setup", "evidence", str(source), "--bundle-dir", str(directory),
                "--model", "faster-whisper:large-v3", "--info-json", str(info), "--offline", "--json"]
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                preexec_fn=default_sigint)
@@ -162,15 +162,15 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, i
     assert any(artifact["role"] == "worker-log" for artifact in manifest["files"])
     if not load_fail:
         assert "Example" in result["text"]
-    status = subprocess.run([sys.executable, "-m", "ai_transcribe", "evidence", "view", manifest["job_id"], "--status"],
+    status = subprocess.run([sys.executable, "-m", "depose", "evidence", "view", manifest["job_id"], "--status"],
                             env=env, capture_output=True, timeout=command_timeout)
     assert json.loads(status.stdout)["status"] == manifest["status"]
-    view = subprocess.run([sys.executable, "-m", "ai_transcribe", "evidence", "view", manifest["job_id"]],
+    view = subprocess.run([sys.executable, "-m", "depose", "evidence", "view", manifest["job_id"]],
                           env=env, capture_output=True, timeout=command_timeout)
     view = json.loads(view.stdout)
     utterances = view["utterances"]
     assert len(utterances) == sum(len(utterance["words"]) for utterance in utterances) == (0 if load_fail else 1)
-    listed = subprocess.run([sys.executable, "-m", "ai_transcribe", "model", "list", "--json"], env=env,
+    listed = subprocess.run([sys.executable, "-m", "depose", "model", "list", "--json"], env=env,
                             capture_output=True, timeout=command_timeout)
     assert listed.returncode == 0 and json.loads(listed.stdout)["operation"] == "model list"
     before = read_bytes(directory / "manifest.json")
@@ -181,7 +181,7 @@ def test_cli_subprocess_acceptance_and_interruption(tmp_path, command_timeout, i
 
 
 def test_cli_invalid_arguments_use_json_envelope(tmp_path, command_timeout):
-    command = [sys.executable, "-m", "ai_transcribe", "run", "--setup", "evidence", "example.wav", "--bundle-dir", str(tmp_path / "bundle"),
+    command = [sys.executable, "-m", "depose", "run", "--setup", "evidence", "example.wav", "--bundle-dir", str(tmp_path / "bundle"),
                "--engine", "faster-whisper", "--json"]
     process = subprocess.run(command, capture_output=True, timeout=command_timeout)
     assert process.returncode == 2
@@ -276,7 +276,7 @@ def test_invalid_profile_compute_selections_are_typed(context, changes):
 
 
 def test_provide_accepts_local_resource_recovery_options():
-    from ai_transcribe.commands import parse_run_request
+    from depose.commands import parse_run_request
     request = parse_run_request(["--setup", "evidence", "example.wav", "--bundle-dir", "example-bundle", "--model", "faster-whisper:large-v3", "--profile", "cuda", "--compute-type", "int8_float16", "--json"])
     assert (request["routing.model"], request["routing.profile"], request["routing.compute_type"]) == (
         "faster-whisper:large-v3", "cuda", "int8_float16")
@@ -284,7 +284,7 @@ def test_provide_accepts_local_resource_recovery_options():
 
 @pytest.mark.parametrize('value,canonical', [('evidence', 'evidence'), ('medical', 'medical'), ('tech', 'technical')])
 def test_a_job_keeps_the_canonical_name_of_its_use_case(value, canonical):
-    from ai_transcribe.commands import parse_run_request
+    from depose.commands import parse_run_request
     request = parse_run_request(["--setup", "evidence", 'example.wav', '--bundle-dir', 'example-bundle', '--for', value, '--json'])
     assert admit(request)["routing.for"] == canonical
 
@@ -328,9 +328,9 @@ def test_cpu_resource_failure_requests_system_memory_recovery(context, tmp_path)
 
 @pytest.mark.parametrize("failure", ["before", "after-member", "diagnostic"])
 def test_compression_failure_keeps_valid_job_successful(context, monkeypatch, caplog, failure):
-    from ai_transcribe import _archive as archive
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.domain import Sha256
+    from depose import _archive as archive
+    from depose.cloud import HTTPResponse
+    from depose.domain import Sha256
 
     request, policy, store = context
     request = request.with_values({"routing.model": "openai:gpt-transcribe"})

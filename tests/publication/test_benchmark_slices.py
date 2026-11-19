@@ -2,12 +2,12 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import EngineLimits, EvidenceRecord, IdKind, OpaqueId, Producer
-from ai_transcribe.evidence import EvidenceWriter, verify_bundle
-from ai_transcribe.acquire import acquire_local
-from ai_transcribe.prepare import prepare_audio
-from ai_transcribe.segment import plan_chunks, segment_audio
+from depose.evidence import read_bytes
+from depose.domain import EngineLimits, EvidenceRecord, IdKind, OpaqueId, Producer
+from depose.evidence import EvidenceWriter, verify_bundle
+from depose.acquire import acquire_local
+from depose.prepare import prepare_audio
+from depose.segment import plan_chunks, segment_audio
 from support.local_benchmark import FakeMedia, manifest
 
 from local_corpus import load_corpus
@@ -57,7 +57,7 @@ def test_slice_pcm_clock_and_planning_evidence(tmp_path):
             segmentation = segment_audio(reference, writer)
             plan = plan_chunks(reference, segmentation, writer, limits=EngineLimits(Producer("example", "1")))
             assert sum(c.input_end - c.input_start for c in plan.plan.chunks) == planned_seconds(10)
-            from ai_transcribe.enrich import _prepared
+            from depose.enrich import _prepared
 
             records = [EvidenceRecord.from_bytes(read_bytes(p)) for p in (writer.directory / "records").glob("*.json")]
             reused = _prepared(writer, records, plan, tmp_path, FakeMedia())

@@ -2,12 +2,12 @@ import time
 from dataclasses import replace
 
 from support.catalog import OPENROUTER_MAI_2
-from ai_transcribe.cloud import OpenRouterEngine, _native
-from ai_transcribe.convert import convert, verify_conversion
-from ai_transcribe.domain import (Classification, EvidenceRecord, IdKind, OpaqueId, Producer,
+from depose.cloud import OpenRouterEngine, _native
+from depose.convert import convert, verify_conversion
+from depose.domain import (Classification, EvidenceRecord, IdKind, OpaqueId, Producer,
                                  RegionLabel, SpeechRegion, Status)
-from ai_transcribe.evidence import EvidenceWriter
-from ai_transcribe.passes import select_layers
+from depose.evidence import EvidenceWriter
+from depose.passes import select_layers
 from support.project import end, fixture, projection, start
 
 

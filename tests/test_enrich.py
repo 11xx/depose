@@ -2,14 +2,14 @@ from dataclasses import replace
 from pathlib import Path
 import json
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import enrich, provide
+from depose.evidence import read_bytes
+from depose.domain import ErrorCode, Processing, ProviderFailure
+from depose.evidence import verify_bundle
+from depose.provider import enrich, provide
 from support.cohere_route import install, engine_worker
 from support.media_stages import FakeTools
 from support.provider_surface import records
-from ai_transcribe.provider import job_result
+from depose.provider import job_result
 from support.enrich import tree
 import support
 
@@ -43,7 +43,7 @@ def test_corrupt_source_refuses_before_job_or_inference(context, tmp_path, monke
 
 
 def test_contribution_verifier_checks_source_binding_after_valid_closure_hashes(context, tmp_path, monkeypatch):
-    from ai_transcribe.domain import IdKind, OpaqueId, Sha256, json_bytes
+    from depose.domain import IdKind, OpaqueId, Sha256, json_bytes
     request, policy, store = context
     install(policy, tmp_path)
     request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
@@ -80,10 +80,10 @@ def test_contribution_verifier_checks_source_binding_after_valid_closure_hashes(
 @pytest.mark.landing_cases("left-False", "both-False", "both-True")
 @pytest.mark.parametrize("aligned,legacy", [("left", False), ("right", False), ("both", False), ("both", True)])
 def test_enrich_rebuilds_padded_text_when_neighbour_timing_changes(context, tmp_path, monkeypatch, aligned, legacy):
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.local import transformer_worker
-    from ai_transcribe.local.models import verify_model
-    import ai_transcribe.surface as surface
+    from depose.cloud import HTTPResponse
+    from depose.local import transformer_worker
+    from depose.local.models import verify_model
+    import depose.surface as surface
 
     request, policy, store = context
     install(policy, tmp_path)
@@ -179,13 +179,13 @@ def test_later_alignment_binds_source_reuses_pcm_and_replays_job(context, tmp_pa
 
 
 def test_alignment_preserves_exact_speaker_text_units(context, tmp_path, monkeypatch):
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.local import transformer_worker
-    from ai_transcribe.local.models import verify_model
-    from ai_transcribe.convert import convert
+    from depose.cloud import HTTPResponse
+    from depose.local import transformer_worker
+    from depose.local.models import verify_model
+    from depose.convert import convert
     request, policy, store = context
     install(policy, tmp_path)
-    from ai_transcribe import catalog
+    from depose import catalog
     candidates = catalog.cloud_candidates
     monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(replace(c, usd_per_1000min=6)
         if c.model == "example-speakers" else c for c in candidates()))
@@ -218,7 +218,7 @@ def test_alignment_preserves_exact_speaker_text_units(context, tmp_path, monkeyp
     descriptor = convert(destination, format="vtt", output=tmp_path / "speakers.vtt")
     assert "<v chunk chunk-1 speaker A>Example</v>" in read_bytes(tmp_path / "speakers.vtt").decode("utf-8")
     assert "<v chunk chunk-1 speaker B>text</v>" in read_bytes(tmp_path / "speakers.vtt").decode("utf-8")
-    from ai_transcribe.convert import unit_provenance
+    from depose.convert import unit_provenance
     units = unit_provenance(destination, descriptor)
     assert len(units) == 2 and all(u["source"]["source_utterance_id"] for u in units.values())
     assert all(u["source"]["speaker_scope"] == "chunk-local" for u in units.values())
@@ -228,7 +228,7 @@ def test_alignment_preserves_exact_speaker_text_units(context, tmp_path, monkeyp
 @pytest.mark.landing_cases("False")
 @pytest.mark.parametrize("retain_pcm", [False, True])
 def test_existing_mai_cloud_windows_align_later_with_exact_text_and_stage_provenance(context, tmp_path, monkeypatch, retain_pcm):
-    from ai_transcribe.cloud import HTTPResponse
+    from depose.cloud import HTTPResponse
     request, policy, store = context
     install(policy, tmp_path)
     request = request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", "evidence.reference_pcm": retain_pcm})

@@ -1,7 +1,7 @@
 import pytest
-from ai_transcribe.domain import Selection
-from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter, _frame_track, _skip_runs
+from depose.domain import Selection
+from depose.region_policy import RegionPolicy
+from depose.regions import RegionSegmenter, _frame_track, _skip_runs
 
 
 @pytest.mark.landing_cases("failed-native-prefix", "speech-and-singing", "uncertain-low-band", "zero-frame-snip")

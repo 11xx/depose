@@ -1,15 +1,15 @@
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 import json
 from dataclasses import replace
 
 import pytest
 
-from ai_transcribe.compact import pack, unpack
-from ai_transcribe.convert import convert, read_projection, unit_provenance, verify_conversion
-from ai_transcribe.domain import (Classification, EvidenceRecord, IdKind, OpaqueId, Producer,
+from depose.compact import pack, unpack
+from depose.convert import convert, read_projection, unit_provenance, verify_conversion
+from depose.domain import (Classification, EvidenceRecord, IdKind, OpaqueId, Producer,
                                  RegionLabel, SpeechMap, Status)
-from ai_transcribe.evidence import EvidenceWriter, verify_bundle
-from ai_transcribe.passes import select_layers
+from depose.evidence import EvidenceWriter, verify_bundle
+from depose.passes import select_layers
 from support.project import end, fixture, projection, segment, start
 
 
@@ -70,7 +70,7 @@ def test_attribution_tampering_is_rejected_even_with_updated_manifest_digest(tmp
     data["data"]["sets"][key]["indices"][0] = 1
     body = (json.dumps(data) + "\n").encode()
     path.write_bytes(body)
-    from ai_transcribe.domain import Sha256
+    from depose.domain import Sha256
     manifest = replace(manifest, records=tuple(replace(a, sha256=Sha256.of(body), bytes=len(body))
                                               if a.path == binding["path"] else a for a in manifest.records))
     (directory / "manifest.json").write_bytes(manifest.to_bytes())
@@ -102,8 +102,8 @@ def test_compact_envelopes_reject_expansion_mismatch():
 
 
 def test_shared_map_options_recover_the_original_logical_map(tmp_path):
-    from ai_transcribe.attribution import read_map
-    from ai_transcribe.domain import Reference
+    from depose.attribution import read_map
+    from depose.domain import Reference
     _, source = fixture([Classification.SPEECH])
     source = replace(source, options={"active_labels": {str(source.regions[0].id): ["speech"]},
                                      "disagreements": []})
@@ -124,7 +124,7 @@ def test_shared_map_options_recover_the_original_logical_map(tmp_path):
 
 @pytest.mark.parametrize("format,name", [("md", "transcript.md"), ("segments-jsonl", "segments.jsonl")])
 def test_retained_version_five_conversion_verifies(tmp_path, format, name):
-    from ai_transcribe.convert import _load, _render, descriptor_path
+    from depose.convert import _load, _render, descriptor_path
     directory, original, _ = attributed_bundle(tmp_path)
     source, header, rows = _load(directory, original.header.id)
     body, descriptor = _render(source, header, rows, format, name, version="5")

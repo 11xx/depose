@@ -1,12 +1,12 @@
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 import json
 from dataclasses import replace
 
 
-from ai_transcribe.domain import (TranscriptHeader)
-from ai_transcribe.local.executable import register_executable
+from depose.domain import (TranscriptHeader)
+from depose.local.executable import register_executable
 from support.provider_surface import records
-from ai_transcribe.pipeline.effects import publish_bytes
+from depose.pipeline.effects import publish_bytes
 from support.regions import region_map_stage
 
 

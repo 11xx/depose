@@ -7,9 +7,9 @@ import sys
 from pathlib import Path
 
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import SpeechMap
-from ai_transcribe.local.executable import register_executable
+from depose.evidence import read_bytes
+from depose.domain import SpeechMap
+from depose.local.executable import register_executable
 
 
 def executable(tmp_path, paths, mode):
@@ -37,7 +37,7 @@ def native_executable(version_timeout):
 
 
 def retain_evidence_document(writer, body):
-    from ai_transcribe.domain import Artifact, Sha256
+    from depose.domain import Artifact, Sha256
 
     manifest = writer.finish()
     digest = Sha256.of(body)

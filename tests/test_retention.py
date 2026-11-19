@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe import catalog, cli, commands, engine
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import IdKind, OpaqueId
-from ai_transcribe.jobs import DispatchGrant
-from ai_transcribe.setups import resolve
+from depose import catalog, cli, commands, engine
+from depose.cloud import HTTPResponse
+from depose.domain import IdKind, OpaqueId
+from depose.jobs import DispatchGrant
+from depose.setups import resolve
 from support.catalog import OPENROUTER_CHEAPEST, OPENROUTER_RELAY
 from support.cloud import TransportTools
 from support.isolation import PRIVATE_DIRECTORIES
@@ -34,8 +34,8 @@ class OggTools(TransportTools):
 def source(tmp_path, monkeypatch):
     def no_storage(*args, **kwargs):
         pytest.fail("A private call opened the evidence writer or job store")
-    monkeypatch.setattr("ai_transcribe.evidence.EvidenceWriter.__init__", no_storage)
-    monkeypatch.setattr("ai_transcribe.jobs.JobStore.__init__", no_storage)
+    monkeypatch.setattr("depose.evidence.EvidenceWriter.__init__", no_storage)
+    monkeypatch.setattr("depose.jobs.JobStore.__init__", no_storage)
     source = tmp_path / "synthetic-source-name.ogg"
     source.write_bytes(AUDIO)
     return source
@@ -96,7 +96,7 @@ def test_dictation_plans_and_sends_one_original_upload(capsys, policy, source, i
     assert not any(argv[0] == "ffmpeg" for argv in tools.argv)
     if retention == "receipt":
         ledger, = contents(isolated_process)
-        assert ledger == Path("state/ai-transcribe/usage.jsonl")
+        assert ledger == Path("state/depose/usage.jsonl")
         denied, success_row = [json.loads(line) for line in (isolated_process.root / ledger).read_text().splitlines()]
         assert denied["bytes_sent"] == 0
         assert success_row["outcome"] == "succeeded" and success_row["route"] == ROUTE
@@ -172,7 +172,7 @@ def test_receipt_appends_only_completed_measurements(policy, source, isolated_pr
     with ThreadPoolExecutor(max_workers=3) as threads:
         assert all(result.status == "succeeded" for result in threads.map(execute, range(3)))
     path, = contents(isolated_process)
-    assert path == Path("state/ai-transcribe/usage.jsonl")
+    assert path == Path("state/depose/usage.jsonl")
     lines = (isolated_process.root / path).read_text().splitlines()
     assert len(lines) == 4
     for line in lines:

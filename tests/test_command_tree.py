@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from ai_transcribe import cli, engine
+from depose import cli, engine
 
 GROUPS = {
     "evidence": ("verify", "read", "view", "export", "correct", "enrich", "reconcile", "custody"),
@@ -20,7 +20,7 @@ def test_group_help_discovery_and_no_settings_reads(monkeypatch, capsys):
         pytest.fail("help tried to read settings or execute a request")
 
     monkeypatch.setattr(engine, "execute", forbidden)
-    monkeypatch.setattr("ai_transcribe.settings.read", forbidden)
+    monkeypatch.setattr("depose.settings.read", forbidden)
     assert cli.main([]) == 0
     root = capsys.readouterr()
     advertised = " ".join(root.out.split()).split("Commands: ", 1)[1].split(".", 1)[0].split(", ")
@@ -53,7 +53,7 @@ def test_unknown_commands_and_retired_options_refuse_before_acquisition(monkeypa
 
 
 def test_bare_and_run_use_the_same_request_and_output(monkeypatch, capsys):
-    from ai_transcribe.result import Result
+    from depose.result import Result
 
     requests = []
 

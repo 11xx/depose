@@ -1,9 +1,9 @@
-# ai-transcribe
+# depose
 
 Local-first transcription with cited source media, evidence bundles and readable exports.
 
 A transcript alone cannot show which audio was transcribed, which engine produced
-each passage, or where a run stopped. ai-transcribe keeps those facts beside the
+each passage, or where a run stopped. depose keeps those facts beside the
 text so a recording can be checked, compared and transcribed again.
 
 The command acquires URL or local media, retains native Opus or a recorded Opus
@@ -51,7 +51,7 @@ records their observed media, capability boundaries and preset placement.
 The [technical comparison](docs/stt-technical-2026-10-22.md) records why
 MAI-Transcribe 2 is the technical model.
 
-The catalog is one data file, `src/ai_transcribe/catalog/catalog.toml`: every
+The catalog is one data file, `src/depose/catalog/catalog.toml`: every
 route, its price with the observation date and sources, its media policy
 and what is known of each feature on it. A price has a standard rate and, where
 one applies, a promotion with its last day. Estimates and the cost ceiling use
@@ -60,9 +60,9 @@ upward as needed. `model compare` compares standard rates and prints a
 promotion beside its standard rate. A price is usable for
 `--price-max-age-days` (90 by default) after its observation, and a route whose
 price has lapsed is refused as `cost-unverifiable`, naming the route and the
-observation date. Run `ai-transcribe model list` to see the observed routes and
+observation date. Run `depose model list` to see the observed routes and
 eligibility. With `--json` it emits the bounded route inventory, including
-policy, estimates, eligibility checks and a cursor for the next page. Run `ai-transcribe model refresh` to verify public OpenRouter
+policy, estimates, eligibility checks and a cursor for the next page. Run `depose model refresh` to verify public OpenRouter
 duration prices into local state. Duration estimates derived from token billing
 retain the billing observation date. Exact OpenRouter IDs outside the packaged
 catalog can be used with `--model` or `--also` for plain text when public
@@ -82,8 +82,8 @@ Backend, credential, data-policy, budget and capability checks still do, and an
 ineligible designated model is refused with its reason, never replaced:
 
 ```bash
-ai-transcribe --for evidence /path/to/recording.wav
-ai-transcribe --for medical /path/to/clinical-dictation.wav
+depose --for evidence /path/to/recording.wav
+depose --for medical /path/to/clinical-dictation.wav
 ```
 
 ## Install
@@ -92,10 +92,10 @@ Python 3.11 or later, `yt-dlp`, `ffmpeg` and `ffprobe` are required. From a chec
 
 ```bash
 make install
-ai-transcribe --help
+depose --help
 ```
 
-Use `ai-transcribe run --setup dictation --json -` to transcribe audio from
+Use `depose run --setup dictation --json -` to transcribe audio from
 standard input. Dictation and notes keep a content-free usage receipt by
 default and require a zero-data-retention cloud route. Use `--retention none`
 for a call that leaves no persistent files, or `--retention evidence` to
@@ -106,7 +106,8 @@ For hyprwhspr, see the [socket-activated dictation service](docs/dictation-servi
 for user units, recovery and spending limits.
 
 `make install` uses uv, pipx or pip; `INSTALLER=uv|pipx|pip` selects one explicitly.
-For checkout development, use `uv sync` and `uv run ai-transcribe`.
+For checkout development, use `uv sync` and `uv run depose`.
+For existing installations, see [Moving from ai-transcribe](docs/rename.md).
 
 The checks a change must pass, with their commands and time budgets, are declared in
 `.arc/gates.toml`: a lint gate, the landing tests directly under `tests/`, and the
@@ -130,20 +131,20 @@ test marked `production_catalog` reads the shipped one. The opt-in hardware smok
 test is marked `owned_runtime`: inside its private directories it is given links to
 the machine's owned runtimes and imported models, the hub cache location and its
 `AI_TRANSCRIBE_SMOKE_*` inputs, and nothing else of the machine. Tests wait up to `AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT`
-seconds (default 120) for each child process they start, such as `ai-transcribe`,
+seconds (default 120) for each child process they start, such as `depose`,
 a helper script, FFmpeg or phonotope; a test that checks a child's own documented
 deadline waits that deadline instead. Owned local runtimes target Linux x86_64
 and include their pinned Python and engine libraries.
 Model installation is explicit:
 
 ```bash
-ai-transcribe local runtime install faster-whisper --profile cuda
-ai-transcribe local model fetch --engine faster-whisper --repo example/whisper-model \
+depose local runtime install faster-whisper --profile cuda
+depose local model fetch --engine faster-whisper --repo example/whisper-model \
   --revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --name large-v3
-ai-transcribe local model verify large-v3
-ai-transcribe local model fetch --engine faster-whisper --repo example/whisper-turbo \
+depose local model verify large-v3
+depose local model fetch --engine faster-whisper --repo example/whisper-turbo \
   --revision bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --name turbo
-ai-transcribe local model verify turbo
+depose local model verify turbo
 ```
 
 Use compatible converted large-v3 and large-v3-turbo repositories and immutable
@@ -170,7 +171,7 @@ every field and nothing about which layer set it. A bundle keeps it, and a job
 that is resumed runs the request it was submitted with, whatever the settings
 file says by then.
 
-`$XDG_CONFIG_HOME/ai-transcribe/settings.toml` holds the same tables of keys as
+`$XDG_CONFIG_HOME/depose/settings.toml` holds the same tables of keys as
 a request document; `XDG_CONFIG_HOME` defaults to `~/.config`. Malformed TOML,
 an unknown key and a value its field does not take are refused with the file
 and the key.
@@ -200,11 +201,11 @@ A setup is request fields under a name. Four are built in:
 
 `[setups.NAME]` in the settings file is laid over the built-in setup of that
 name, or defines a setup of the operator's own, as `lecture` above.
-`ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME`
+`depose setup list` names every setup and `depose setup show NAME`
 prints the whole request one resolves to; `--json` prints it as a request
 document.
 
-`ai-transcribe setup show --json` prints the settings file path and resolved
+`depose setup show --json` prints the settings file path and resolved
 top-level values under `file` and `request`. It accepts request overrides
 for inspection, including `--max-cost`, region flags and `--set`.
 Pass a setup name to include its values.
@@ -218,11 +219,11 @@ with `--set`, as in `--set cloud.retry_max_attempts=1`.
 ## Run, plan and the result
 
 ```bash
-ai-transcribe run /srv/media/recording.webm --json
-ai-transcribe run /srv/media/recording.webm --setup notes --caller-tag tray --json
-ai-transcribe plan /srv/media/recording.webm --prefer cloud --json
-ai-transcribe run --request request.json
-ffmpeg -i /srv/media/recording.webm -f wav - | ai-transcribe run - --setup dictation --json
+depose run /srv/media/recording.webm --json
+depose run /srv/media/recording.webm --setup notes --caller-tag tray --json
+depose plan /srv/media/recording.webm --prefer cloud --json
+depose run --request request.json
+ffmpeg -i /srv/media/recording.webm -f wav - | depose run - --setup dictation --json
 ```
 
 `run` transcribes its request and `plan` dispatches nothing: it reports the
@@ -302,14 +303,14 @@ Without it, `run` writes a transcript directory under `output.dir` with the
 bundle and the readable exports, and reuses a finished job for the same
 request and source.
 
-The bare command, `ai-transcribe SOURCE`, is equivalent to `run` over the
+The bare command, `depose SOURCE`, is equivalent to `run` over the
 `cli` setup. Human stdout contains the transcript text or its export path
 when available. A refusal prints no transcript path. Use `--json` for one
 result document. Routing, progress and the cost account go to human stderr.
 A terminal updates each route's chunk progress on one line. Redirected
 stderr keeps fallback decisions and the final account as plain lines.
 
-Use `ai-transcribe --help` to discover the command tree.
+Use `depose --help` to discover the command tree.
 
 | Command | Purpose |
 |---|---|
@@ -323,7 +324,7 @@ Use `ai-transcribe --help` to discover the command tree.
 
 ## Personal dictionary
 
-Use `ai-transcribe dictionary add TERM` to keep a term for future calls.
+Use `depose dictionary add TERM` to keep a term for future calls.
 A setup can authorize specific routes to receive vocabulary. The dictionary
 can also correct explicit mishearings locally, including in the `notes` setup.
 See the [personal dictionary guide](docs/personal-dictionary.md) for the
@@ -332,9 +333,9 @@ file format, recipient policy and verified correction contributions.
 ## Usage report
 
 ```bash
-ai-transcribe usage --by route --since 2026-11-01 --until 2026-12-01
-ai-transcribe usage --by model --setup dictation
-ai-transcribe usage --by setup --caller tray --json
+depose usage --by route --since 2026-11-01 --until 2026-12-01
+depose usage --by model --setup dictation
+depose usage --by setup --caller tray --json
 ```
 
 `--by route|model|setup|caller` groups the ledger by reading route, observed
@@ -344,7 +345,7 @@ dispatched route. Use `--route`, `--model`, `--setup` and `--caller` to filter e
 timestamps, interpreted as UTC when no offset is given.
 
 A resolved transcription with `receipt` or `evidence` appends one line to
-`$XDG_STATE_HOME/ai-transcribe/usage.jsonl` (default `~/.local/state`). The line
+`$XDG_STATE_HOME/depose/usage.jsonl` (default `~/.local/state`). The line
 covers the whole call, including retries, additional transcription passes,
 refusal or cancellation after request resolution, and running an existing
 transcription job from verified evidence, including a historical run that ended in cancellation.
@@ -397,7 +398,7 @@ with `mode = "gate"` and `requires_regions = true` under
 produce that qualification evidence.
 The [region policy reference](docs/evidence-provider.md#requests-jobs-and-bundles)
 describes thresholds and provider registration.
-Register a region executable with `ai-transcribe local runtime register phonotope
+Register a region executable with `depose local runtime register phonotope
 /opt/phonotope/bin/phonotope`. The shared `classify-regions` pass verifies the
 prepared audio identity and clock and retains the complete detector bundle.
 Energy-only evidence observes sound without establishing vocal absence.
@@ -405,11 +406,11 @@ Energy-only evidence observes sound without establishing vocal absence.
 Local-first and cloud-first one-off requests use the same shared ceiling:
 
 ```bash
-ai-transcribe /srv/media/recording.webm --prefer local --max-cost 0.20
-ai-transcribe /srv/media/recording.webm --prefer cloud --max-cost 0.20
-ai-transcribe /srv/media/recording.webm --prefer cloud --no-fallback
-ai-transcribe /srv/media/recording.webm --prefer cloud --fallback
-ai-transcribe /srv/media/recording.webm --backend local
+depose /srv/media/recording.webm --prefer local --max-cost 0.20
+depose /srv/media/recording.webm --prefer cloud --max-cost 0.20
+depose /srv/media/recording.webm --prefer cloud --no-fallback
+depose /srv/media/recording.webm --prefer cloud --fallback
+depose /srv/media/recording.webm --backend local
 ```
 
 Set `routing.prefer = "cloud"` for a cloud-first default. With fallback enabled,
@@ -442,15 +443,15 @@ the backstop. See [local resources](docs/local-runtime.md#gpu-memory-admission).
 Cloud backends `openai`, `openrouter` and `elevenlabs` each take one API key.
 A key lives in a store. `settings.toml` holds nothing about keys; which store
 holds each key is recorded by the `key` commands in
-`$XDG_DATA_HOME/ai-transcribe/keys.toml`, a file that never contains a key.
+`$XDG_DATA_HOME/depose/keys.toml`, a file that never contains a key.
 
 ```bash
-ai-transcribe key list                                   # each backend's store and whether its key resolves
-ai-transcribe key list --check --json                    # also ask each provider; remaining credit where reported
-ai-transcribe key set openrouter                         # hidden prompt, or one line on standard input
-ai-transcribe key set openai --store pass:example/openai-key
-ai-transcribe key use elevenlabs pass:example/elevenlabs-key   # a key the store already holds
-ai-transcribe key forget openai
+depose key list                                   # each backend's store and whether its key resolves
+depose key list --check --json                    # also ask each provider; remaining credit where reported
+depose key set openrouter                         # hidden prompt, or one line on standard input
+depose key set openai --store pass:example/openai-key
+depose key use elevenlabs pass:example/elevenlabs-key   # a key the store already holds
+depose key forget openai
 ```
 
 Stores are `pass:ENTRY`, `secret-service`, `file` (the key unencrypted on this
@@ -458,7 +459,8 @@ disk, never chosen implicitly, written only by `key set`) and `command ARGV...`
 (read-only; its arguments are recorded and must not carry a secret). A backend
 with no recorded store uses the Secret Service item
 `service ai-transcribe provider BACKEND`, then the environment variable
-`AI_TRANSCRIBE_<BACKEND>_API_KEY`, meant for one-off use.
+`DEPOSE_<BACKEND>_API_KEY`, meant for one-off use. The corresponding
+`AI_TRANSCRIBE_<BACKEND>_API_KEY` is accepted when the canonical variable is absent.
 
 A store is asked without a terminal and under a timeout; a store that stays
 silent or refuses produces `credential-unavailable` instead of a prompt.
@@ -468,15 +470,15 @@ and a provider response that could repeat the key is never retained. [Everyday u
 ## Transcribe and compare
 
 ```bash
-ai-transcribe 'https://example.invalid/watch/VIDEO_ID'
-ai-transcribe /path/to/audio.webm --language en --also openai:gpt-transcribe
-ai-transcribe evidence export 'https://example.invalid/watch/VIDEO_ID'
+depose 'https://example.invalid/watch/VIDEO_ID'
+depose /path/to/audio.webm --language en --also openai:gpt-transcribe
+depose evidence export 'https://example.invalid/watch/VIDEO_ID'
 ```
 
 Outputs live under
-`$XDG_DATA_HOME/ai-transcribe/transcripts/<domain>/<uploader> __ <date> __ <title> [<id>]/`,
+`$XDG_DATA_HOME/depose/transcripts/<domain>/<uploader> __ <date> __ <title> [<id>]/`,
 with `~/.local/share` as the XDG default. V1 directories remain under
-`$XDG_DATA_HOME/ai-transcribe/<domain>/` and are left untouched.
+`$XDG_DATA_HOME/depose/<domain>/` and are left untouched.
 An explicit `--output-dir` selects the root beneath which domain directories live.
 The command prints `transcript.md`, routes tried, retries and waits, final
 transcription routes and task cost. While a job runs and stderr is a terminal,
@@ -497,8 +499,8 @@ and exports. Later runs add per-model files beside the first run's
 cost refusals and the directory layout.
 
 Retained evidence lives under each source's `runs/run-<id>/evidence/` beneath
-`--output-dir`. Use `ai-transcribe evidence view BUNDLE` for verified readings
-and `ai-transcribe evidence read BUNDLE PATH` for a member's logical bytes.
+`--output-dir`. Use `depose evidence view BUNDLE` for verified readings
+and `depose evidence read BUNDLE PATH` for a member's logical bytes.
 See the [consumer interface](docs/evidence-view.md) and
 [retained evidence storage](docs/evidence-storage.md).
 Cloud request retention defaults to `--request-retention digest`, keeping payload
@@ -509,12 +511,12 @@ is recorded per job and bundle; changing it creates a separate job.
 ## Read and export evidence
 
 ```bash
-ai-transcribe run --setup evidence /path/to/audio.webm --bundle-dir /path/to/evidence \
+depose run --setup evidence /path/to/audio.webm --bundle-dir /path/to/evidence \
   --model faster-whisper:large-v3 --offline --json
-ai-transcribe evidence view JOB_ID
-ai-transcribe evidence view JOB_ID --status
-ai-transcribe model list --json
-ai-transcribe evidence export /path/to/evidence --projection PROJECTION_ID \
+depose evidence view JOB_ID
+depose evidence view JOB_ID --status
+depose model list --json
+depose evidence export /path/to/evidence --projection PROJECTION_ID \
   --format vtt --output /path/to/transcript.vtt
 ```
 
@@ -526,8 +528,8 @@ through `--help`; `model compare` prints the cloud catalog and selection order.
 ## Correct spellings
 
 ```bash
-ai-transcribe evidence correct JOB_ID --rules /path/to/rules.json
-ai-transcribe evidence export /path/to/correction
+depose evidence correct JOB_ID --rules /path/to/rules.json
+depose evidence export /path/to/correction
 ```
 
 `correct` applies a literal one-token rule document to a complete, verified
@@ -544,7 +546,7 @@ for the rule format and guarantees.
 MAI-Transcribe-2 supplies qualified native word timing:
 
 ```bash
-ai-transcribe /srv/media/recording.webm \
+depose /srv/media/recording.webm \
   --model openrouter:microsoft/mai-transcribe-2 --language pt --timestamps word
 ```
 
@@ -561,9 +563,9 @@ unavailable and the text and any accepted native words are retained.
 To add local alignment to an existing cloud job:
 
 ```bash
-ai-transcribe /srv/media/recording.webm \
+depose /srv/media/recording.webm \
   --model openrouter:microsoft/mai-transcribe-2 --timestamps chunk
-ai-transcribe evidence enrich JOB_ID --align --language pt
+depose evidence enrich JOB_ID --align --language pt
 ```
 
 The job handle is printed during transcription. Enrichment aligns every window,
@@ -580,7 +582,7 @@ Runtime and model installation remain explicit; transcription performs neither.
 Convert a contribution's selected projection:
 
 ```bash
-ai-transcribe evidence export /srv/media/contribution --format vtt \
+depose evidence export /srv/media/contribution --format vtt \
   --output /srv/media/exports/transcript.vtt
 ```
 
@@ -590,7 +592,7 @@ timing quality and the per-unit evidence suppliers.
 Cohere can consume an explicit language hint or an attributed language pass:
 
 ```bash
-ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe
+depose /srv/media/recording.webm --model local:cohere-transcribe
 ```
 
 Without `--language`, verified faster-whisper assets supply language evidence
@@ -601,8 +603,8 @@ identified languages have explicit outcomes.
 Inspect dated route feature evidence without credentials or inference.
 
 ```sh
-ai-transcribe model show openrouter:elevenlabs/scribe-v2
-ai-transcribe model compare --json
+depose model show openrouter:elevenlabs/scribe-v2
+depose model compare --json
 ```
 
 Qualified descriptors bind exact retained request shapes. Contract descriptors

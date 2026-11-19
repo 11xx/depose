@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe import catalog
-from ai_transcribe.adapters.fixture import ROUTE, SCHEMA, SCRIPT_ENV
-from ai_transcribe.provider import ProviderPolicy
-from ai_transcribe.request import Request
-from ai_transcribe.resolution import resolve_pass
+from depose import catalog
+from depose.adapters.fixture import ROUTE, SCHEMA, SCRIPT_ENV
+from depose.provider import ProviderPolicy
+from depose.request import Request
+from depose.resolution import resolve_pass
 
 SEGMENT = {"text": "Fixture words", "start": 0.1, "end": 0.8, "speaker": "speaker-a",
            "words": [{"word": "Fixture", "start": 0.1, "end": 0.3},
@@ -33,7 +33,7 @@ def cli(tmp_path, monkeypatch, command_timeout):
     monkeypatch.setenv("PYTHONPATH", src)
 
     def call(*args, exit_code=0):
-        result = subprocess.run([sys.executable, "-m", "ai_transcribe", *map(str, args)], capture_output=True,
+        result = subprocess.run([sys.executable, "-m", "depose", *map(str, args)], capture_output=True,
                                 timeout=command_timeout)
         assert result.returncode == exit_code, (result.stdout, result.stderr)
         return result.stdout
@@ -59,7 +59,7 @@ def test_explicit_fixture_uses_layer_planner_and_public_result_and_verified_memb
     assert simple["segments"] == [{"text": "Fixture words", "start": 0.1, "end": 0.8,
                                    "speaker": "speaker-a", "timing_origin": "engine"}]
     assert simple["cost"] == {"estimated_usd": 0, "reported_usd": 0}
-    ledger = Path(os.environ["XDG_STATE_HOME"]) / "ai-transcribe" / "usage.jsonl"
+    ledger = Path(os.environ["XDG_STATE_HOME"]) / "depose" / "usage.jsonl"
     receipt = json.loads(ledger.read_bytes())
     assert (receipt["route"], receipt["bytes_sent"], receipt["cloud_posts"]) == (ROUTE, 0, 0)
     call("run", "--setup", "notes", "--backend", "fixture", "--retention", "none", "--json", source)
@@ -116,8 +116,8 @@ def test_fixture_outcomes_use_pipeline_status(cli, window, code, status, text):
 
 
 def test_changing_script_invalidates_cached_reading_and_queued_input(cli):
-    from ai_transcribe import surface
-    from ai_transcribe.jobs import JobStore
+    from depose import surface
+    from depose.jobs import JobStore
 
     call, source, script = cli
     args = ("run", "--setup", "evidence", "--backend", "fixture", "--json", source)

@@ -1,8 +1,8 @@
 import json
 from pathlib import Path
 import pytest
-from ai_transcribe import catalog
-from ai_transcribe.domain import Sha256
+from depose import catalog
+from depose.domain import Sha256
 import support
 
 

@@ -4,9 +4,9 @@ from decimal import Decimal
 
 import pytest
 
-from ai_transcribe.catalog.data import parse
-from ai_transcribe.domain import ErrorCode
-from ai_transcribe.resolution import first_refusal
+from depose.catalog.data import parse
+from depose.domain import ErrorCode
+from depose.resolution import first_refusal
 from support.resolution import plan
 
 DOCUMENT = '''
@@ -118,7 +118,7 @@ def test_a_data_file_becomes_rows_priced_per_1000_minutes_in_the_unit_its_source
 
 
 def test_listed_rate_cannot_round_below_a_callers_ceiling(policy, monkeypatch):
-    from ai_transcribe import catalog
+    from depose import catalog
 
     document = DOCUMENT.replace("usd = 0.004\nper = \"minute\"", "usd = 0.000010000004\nper = \"second\"")
     row, = parse(document).listed

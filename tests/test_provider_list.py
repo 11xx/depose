@@ -3,8 +3,8 @@ from dataclasses import replace
 import pytest
 from support import catalog as synthetic
 from support.provider_list import rows
-from ai_transcribe.domain import ErrorCode
-from ai_transcribe.provider import ProviderBounds, provider_list
+from depose.domain import ErrorCode
+from depose.provider import ProviderBounds, provider_list
 from support.provider_list import install_assets
 
 
@@ -47,7 +47,7 @@ def test_unknown_stale_and_future_prices_fail_closed(policy):
 
 
 def test_credential_presence_does_not_execute_configured_commands(policy, monkeypatch, tmp_path):
-    from ai_transcribe import keys
+    from depose import keys
     assert keys.main(["use", "openai", "command", "sh", "example-credential-command"]) == 0
     monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: pytest.fail("command executed"))
     monkeypatch.setattr("subprocess.Popen", lambda *args, **kwargs: pytest.fail("command executed"))
@@ -66,7 +66,7 @@ def test_native_timing_does_not_claim_openrouter_word_support(policy):
 
 
 def test_catalog_date_cannot_refresh_a_stale_individual_price(policy, monkeypatch):
-    from ai_transcribe import catalog
+    from depose import catalog
     original = catalog.cloud_candidates
     monkeypatch.setattr(catalog, 'cloud_candidates', lambda: tuple(
         replace(row, price_observed_on='2020-01-01') if row.backend == 'openrouter' else row

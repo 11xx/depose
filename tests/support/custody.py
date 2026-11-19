@@ -1,5 +1,5 @@
-from ai_transcribe.domain import EvidenceRecord
-from ai_transcribe.evidence import read_bytes
+from depose.domain import EvidenceRecord
+from depose.evidence import read_bytes
 
 
 def records(output):

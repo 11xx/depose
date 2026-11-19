@@ -1,7 +1,7 @@
 
 from retention_inventory import inventory
 
-from ai_transcribe.domain import EvidenceManifest, IdKind, OpaqueId, Producer, Processing, Status
+from depose.domain import EvidenceManifest, IdKind, OpaqueId, Producer, Processing, Status
 import pytest
 
 

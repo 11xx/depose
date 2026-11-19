@@ -9,17 +9,17 @@ from types import SimpleNamespace
 import pytest
 
 import support
-from ai_transcribe import catalog
-from ai_transcribe.adapters.cloud import cloud_adapter
-from ai_transcribe.adapters.contract import AudioPayload
-from ai_transcribe.adapters.openrouter_timing import wire_contract
-from ai_transcribe.catalog import data, presets
-from ai_transcribe.catalog.features import support_matrix
-from ai_transcribe.cloud import _multipart
-from ai_transcribe.cloud_timing import normalize, structured_request
-from ai_transcribe.domain import Sha256
-from ai_transcribe.provider import ProviderPolicy
-from ai_transcribe.setups import resolve
+from depose import catalog
+from depose.adapters.cloud import cloud_adapter
+from depose.adapters.contract import AudioPayload
+from depose.adapters.openrouter_timing import wire_contract
+from depose.catalog import data, presets
+from depose.catalog.features import support_matrix
+from depose.cloud import _multipart
+from depose.cloud_timing import normalize, structured_request
+from depose.domain import Sha256
+from depose.provider import ProviderPolicy
+from depose.setups import resolve
 from support.project import fixture
 
 pytestmark = pytest.mark.production_catalog
@@ -171,7 +171,7 @@ def test_every_retained_qualification_fixture_still_matches_its_row():
 
 def test_every_timing_qualification_matches_the_options_its_route_forwards():
     # Rejects a catalog qualification whose route forwards another shape, which could never accept timing.
-    from ai_transcribe.cloud_timing import provider_options
+    from depose.cloud_timing import provider_options
 
     qualified_rows = [row for row in catalog.cloud_candidates() if row.structured_timing]
     assert qualified_rows

@@ -1,6 +1,6 @@
 # Transcription routes and prices
 
-`ai-transcribe model compare` shows the curated cloud routes, their standard
+`depose model compare` shows the curated cloud routes, their standard
 prices and any dated promotions. Presets use their configured route order and
 each use case selects its designated model. Local faster-whisper and Cohere
 transcription and the local alignment stage have their own runtime contracts.
@@ -84,7 +84,7 @@ and provider-labelled speakers. Its price ceiling includes each planned upload.
 
 An exact `namespace/model` or `openrouter:namespace/model` can be used as the
 primary `--model` or an additional `--also` pass. For IDs outside the curated
-catalog, ai-transcribe reads the exact model's OpenRouter endpoint listing and
+catalog, depose reads the exact model's OpenRouter endpoint listing and
 model page. It requires matching audio-transcription metadata and a model page
 whose exact-ID JSON-LD offer corroborates the starting price in USD per audio
 second. It estimates using the highest
@@ -103,16 +103,16 @@ neither media acceptance nor output quality.
 ## Refresh public prices
 
 ```sh
-ai-transcribe model refresh
+depose model refresh
 ```
 
 The command reports updated prices, re-observed rates and the reason for
-each route it could not refresh. Bare `ai-transcribe model` prints help.
+each route it could not refresh. Bare `depose model` prints help.
 Refresh exits successfully when it verifies at least one usable price and
 commits the observations, including when other routes could not be refreshed.
 The refresh reads only public OpenRouter metadata over HTTPS and takes no
-credentials. An atomic file under `$XDG_STATE_HOME/ai-transcribe` (default
-`~/.local/state/ai-transcribe`) makes verified prices visible to later processes.
+credentials. An atomic file under `$XDG_STATE_HOME/depose` (default
+`~/.local/state/depose`) makes verified prices visible to later processes.
 A failed lookup keeps the prior observation. If fetches overlap, the newer
 observation wins per model and the other verified prices are preserved.
 
@@ -126,7 +126,7 @@ curated upload attempt, the cost guard reads the current local catalog and
 overlay, checks the job's cost ceiling, and records the price and catalog
 digest used for that decision. Provider billing remains a separate observation.
 
-`ai-transcribe model list` displays the current routes and their eligibility.
+`depose model list` displays the current routes and their eligibility.
 `model list --json` emits an `ai-transcribe-provider/1` inventory with
 `operation: "model list"`, route checks, estimates, policy and pagination.
 The listing reads local observations without refreshing prices or running inference.

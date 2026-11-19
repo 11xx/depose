@@ -5,16 +5,16 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe import catalog
+from depose.evidence import read_bytes
+from depose import catalog
 from support.catalog import OPENROUTER_MAI_2
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.cloud_timing import TimingObservation, normalize
-from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure, SampleClock, Sha256, TimingOrigin
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
-from ai_transcribe.resolution import RoutePlan, resolve_plan
-from ai_transcribe.surface import admit
+from depose.cloud import HTTPResponse
+from depose.cloud_timing import TimingObservation, normalize
+from depose.domain import ErrorCode, Processing, ProviderFailure, SampleClock, Sha256, TimingOrigin
+from depose.evidence import verify_bundle
+from depose.provider import provide
+from depose.resolution import RoutePlan, resolve_plan
+from depose.surface import admit
 from support.media_stages import FakeTools
 from support.project import end, fixture, projection, start
 from support.provider_surface import records, summary
@@ -34,7 +34,7 @@ def install_qualification(monkeypatch, granularities=('segment', 'word')):
 
 @pytest.mark.parametrize('model', ['elevenlabs/scribe-v2', 'elevenlabs/scribe-v2-medical'])
 def test_live_scribe_fixtures_qualify_native_words_and_reject_supplier_substitution(model):
-    from ai_transcribe.catalog.presets import builtin_candidate
+    from depose.catalog.presets import builtin_candidate
 
     candidate = builtin_candidate(model)
     qualification = candidate.structured_timing
@@ -118,8 +118,8 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
 @pytest.mark.parametrize("retention", ["private", "retained"])
 def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(context, monkeypatch, tmp_path, retention):
     """Each confirmed chunk of a word-timed job keeps native words, not only the first 64 lookups."""
-    monkeypatch.setattr('ai_transcribe.cloud_generation._next_query', 0.0)
-    monkeypatch.setattr('ai_transcribe.cloud_generation.time.sleep', lambda _: None)
+    monkeypatch.setattr('depose.cloud_generation._next_query', 0.0)
+    monkeypatch.setattr('depose.cloud_generation.time.sleep', lambda _: None)
     request, policy, store = context
     candidate = install_qualification(monkeypatch)
     request = request.with_values({"routing.model": f"openrouter:{candidate.model}", "features.timestamps": 'word', "audio.chunk_seconds": 2})
@@ -133,7 +133,7 @@ def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(co
             return HTTPResponse(200, json.dumps({'data': {'id': identifier, 'api_type': 'stt',
                 'model': served['model'], 'provider_name': served['provider']}}).encode())
     if retention == "private":
-        from ai_transcribe.surface import execute_private
+        from depose.surface import execute_private
 
         private = request.with_values({"output.retention": "none", "output.bundle_dir": None})
         result = execute_private(private, tmp_path, policy=policy, runner=FakeTools(duration=65 * 2),
@@ -152,7 +152,7 @@ def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(co
 
 def late_metadata_job(context, monkeypatch, timing, missing):
     """Run a one-chunk job whose generation lookup returns 404 `missing` times, on a fake clock."""
-    from ai_transcribe import cloud_generation
+    from depose import cloud_generation
     now = [0.0]
     def sleep(seconds):
         now[0] += seconds
@@ -382,7 +382,7 @@ def test_direct_diarized_segment_request_requires_diarization(context):
 
 def planned_routes(context, values):
     """Run a job without a usable transport and return the route IDs its recorded plan takes in order."""
-    from ai_transcribe.cloud import TransportUnavailable
+    from depose.cloud import TransportUnavailable
     request, policy, store = context
     request = request.with_values(values)
     def unavailable(payload):
@@ -502,7 +502,7 @@ def test_response_identity_cannot_qualify_timing_without_lookup():
 
 
 def test_structured_request_selects_only_the_requested_qualification():
-    from ai_transcribe.adapters.openrouter_timing import structured_request
+    from depose.adapters.openrouter_timing import structured_request
 
     candidate = qualified()
     base = candidate.structured_timing
@@ -537,7 +537,7 @@ def test_structured_request_selects_only_the_requested_qualification():
 
 
 def test_timing_observation_preserves_explicit_options_and_typed_identity():
-    from ai_transcribe.adapters.openrouter_timing import observation
+    from depose.adapters.openrouter_timing import observation
 
     candidate = qualified()
     model = candidate.model
@@ -559,7 +559,7 @@ def test_timing_observation_preserves_explicit_options_and_typed_identity():
 
 
 def test_supplier_timing_units_distinguish_optional_missing_fields_and_typed_bounds():
-    from ai_transcribe.adapters.openrouter_timing import _TimingInvalid, _units
+    from depose.adapters.openrouter_timing import _TimingInvalid, _units
 
     def units(raw, field="words", required=False):
         return _units(raw, field, "word" if field == "words" else "text", 1, required)
@@ -603,7 +603,7 @@ def test_supplier_timing_units_distinguish_optional_missing_fields_and_typed_bou
 
 def test_supplier_normalization_reports_exact_identity_and_retains_word_only_or_empty_results():
     from types import SimpleNamespace
-    from ai_transcribe.adapters.openrouter_timing import normalize
+    from depose.adapters.openrouter_timing import normalize
 
     chunk = SimpleNamespace(input_start=10, input_end=11)
     candidate = qualified(("segment",))
@@ -652,7 +652,7 @@ def test_supplier_normalization_reports_exact_identity_and_retains_word_only_or_
 
 def test_direct_openai_timing_only_admits_typed_owned_supplier_words():
     from types import SimpleNamespace
-    from ai_transcribe.adapters.openai import native
+    from depose.adapters.openai import native
 
     chunk = SimpleNamespace(input_start=3, input_end=5)
     original = {"word": "Example", "start": 0, "end": 2.1, "speaker": "A",
@@ -702,7 +702,7 @@ def test_direct_openai_timing_only_admits_typed_owned_supplier_words():
 
 
 def test_routed_speaker_options_export_only_a_qualified_request_fragment():
-    from ai_transcribe.adapters.openrouter_speakers import forwarded_speaker_options
+    from depose.adapters.openrouter_speakers import forwarded_speaker_options
 
     for options, controls, expected in (
         ({}, None, {}),
@@ -723,7 +723,7 @@ def test_routed_speaker_options_export_only_a_qualified_request_fragment():
 def test_direct_speaker_request_retains_observed_and_forwarded_counts():
     from types import SimpleNamespace
 
-    from ai_transcribe.adapters.openai import OPENAI
+    from depose.adapters.openai import OPENAI
 
     candidate = SimpleNamespace(capabilities=SimpleNamespace(diarization=True))
     raw = {"segments": [{"text": "First.", "start": 0, "end": 1, "speaker": "Person"},

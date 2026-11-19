@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.domain import ErrorCode, ProviderEnvelope, json_bytes
-from ai_transcribe.provider import ProviderBounds, provider_list
+from depose.domain import ErrorCode, ProviderEnvelope, json_bytes
+from depose.provider import ProviderBounds, provider_list
 from support.provider_list import install_assets
 from support.provider_list import rows
 
@@ -61,11 +61,11 @@ def test_unnamed_manifest_is_listed_by_digest(policy, tmp_path):
 
 
 def test_worker_drift_refuses_listing_and_launch(policy, tmp_path, monkeypatch):
-    from ai_transcribe.local.assets import LocalError
-    from ai_transcribe.local.launch import launch_worker
+    from depose.local.assets import LocalError
+    from depose.local.launch import launch_worker
 
     model = install_assets(policy, tmp_path)
-    monkeypatch.setattr("ai_transcribe.local.runtime._worker_digest", lambda: "b" * 64)
+    monkeypatch.setattr("depose.local.runtime._worker_digest", lambda: "b" * 64)
     monkeypatch.setattr("subprocess.Popen", lambda *a, **kw: pytest.fail("stale worker started"))
     assert rows(policy)["local:faster-whisper:cuda:large-v3"]["reasons"] == ["engine-not-installed"]
     with pytest.raises(LocalError, match="packaged worker"):
@@ -75,14 +75,14 @@ def test_worker_drift_refuses_listing_and_launch(policy, tmp_path, monkeypatch):
 
 def test_invalid_packaged_lock_returns_typed_listing_and_plan(policy, tmp_path, monkeypatch):
     import shutil
-    from ai_transcribe.local.runtime import LOCKS, runtime_status
-    from ai_transcribe.resolution import resolve_plan
-    from ai_transcribe.domain import Processing
+    from depose.local.runtime import LOCKS, runtime_status
+    from depose.resolution import resolve_plan
+    from depose.domain import Processing
 
     locks = tmp_path / "locks"
     shutil.copytree(LOCKS, locks)
     (locks / "faster-whisper-cpu.txt").write_text("invalid requirements")
-    monkeypatch.setattr("ai_transcribe.provider.runtime_status", lambda paths: runtime_status(paths, locks=locks))
+    monkeypatch.setattr("depose.provider.runtime_status", lambda paths: runtime_status(paths, locks=locks))
     for result in (provider_list(policy, 600), resolve_plan(policy, 600)):
         assert result.status.processing is Processing.UNAVAILABLE
         assert result.problems[0].code is ErrorCode.ENGINE_NOT_INSTALLED

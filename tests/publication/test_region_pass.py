@@ -1,17 +1,17 @@
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 import json
 from pathlib import Path
 import pytest
-from ai_transcribe.domain import (ErrorCode, Processing, ResultKind)
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.local.assets import LocalError
-from ai_transcribe.surface import provide
+from depose.domain import (ErrorCode, Processing, ResultKind)
+from depose.evidence import verify_bundle
+from depose.local.assets import LocalError
+from depose.surface import provide
 from support.media_stages import FakeTools
 from support.provider_surface import fake_worker, records
 from support.provider_list import install_assets
 from support.regions import low, vocal
 from support.cohere_route import install, engine_worker
-from ai_transcribe.cloud import HTTPResponse
+from depose.cloud import HTTPResponse
 from support.region_pass import FakeAdapter, register, projections
 
 

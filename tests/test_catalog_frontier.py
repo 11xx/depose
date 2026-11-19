@@ -11,12 +11,12 @@ from threading import Event, Thread
 import httpx
 import pytest
 
-from ai_transcribe import cli, commands, engine
-from ai_transcribe.catalog import openrouter, presets, refresh
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import ErrorCode, Processing, Sha256
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.provider import provide
+from depose import cli, commands, engine
+from depose.catalog import openrouter, presets, refresh
+from depose.cloud import HTTPResponse
+from depose.domain import ErrorCode, Processing, Sha256
+from depose.evidence import read_bytes, verify_bundle
+from depose.provider import provide
 from support.catalog import OPENROUTER_RELAY, OPENROUTER_STEADY
 from support.cloud import TransportTools
 from support.provider_surface import records
@@ -201,8 +201,8 @@ def test_exact_id_refusals_name_the_reason(context, public, mode):
 _CHILD = """
 import json
 import sys
-from ai_transcribe import catalog, cli
-from ai_transcribe.catalog import openrouter
+from depose import catalog, cli
+from depose.catalog import openrouter
 from support.catalog import OPENROUTER_RELAY
 
 catalog.PRESETS = {}
@@ -228,11 +228,11 @@ def test_model_refresh_is_visible_in_another_process_and_failed_refresh_keeps_th
         return subprocess.run([sys.executable, "-c", _CHILD], input=json.dumps(responses),
                               env=environment, timeout=command_timeout, text=True, capture_output=True, check=False)
 
-    assert cli.main(["model"]) == 0 and "usage: ai-transcribe model" in capsys.readouterr().out
+    assert cli.main(["model"]) == 0 and "usage: depose model" in capsys.readouterr().out
     assert commands.plan_command(argv, policy=policy, runner=runner) == 4
     problem, = json.loads(capsys.readouterr().out)["problems"]
     assert problem["code"] == "cost-unverifiable"
-    assert "ai-transcribe model refresh" in problem["message"]
+    assert "depose model refresh" in problem["message"]
     success = command({endpoint_url: endpoints(model, ["0.001", "0.002"]).decode(), page_url: page(model, "1e-3").decode()})
     assert success.returncode == 0 and "rate updated" in success.stdout
     assert commands.plan_command(argv, policy=policy, runner=runner) == 0

@@ -9,13 +9,13 @@ from datetime import date
 
 import pytest
 
-from ai_transcribe import cli, commands, engine, everyday, surface
-from ai_transcribe.catalog import openrouter
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import EvidenceManifest, IdKind, OpaqueId, Processing, ResultKind
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.jobs import AttemptOutcome
-from ai_transcribe.setups import resolve
+from depose import cli, commands, engine, everyday, surface
+from depose.catalog import openrouter
+from depose.cloud import HTTPResponse
+from depose.domain import EvidenceManifest, IdKind, OpaqueId, Processing, ResultKind
+from depose.evidence import read_bytes
+from depose.jobs import AttemptOutcome
+from depose.setups import resolve
 from support import FIXTURES
 from support.catalog import OPENROUTER_CHEAPEST
 from support.cloud import TransportTools
@@ -36,7 +36,7 @@ def source(tmp_path):
 
 @pytest.fixture
 def ledger(isolated_process):
-    return isolated_process.root / "state" / "ai-transcribe" / "usage.jsonl"
+    return isolated_process.root / "state" / "depose" / "usage.jsonl"
 
 
 def rows(path):
@@ -82,7 +82,7 @@ def test_missing_local_source_reports_zero_without_an_export(prefix, tmp_path, l
     args = [*prefix, str(tmp_path / "absent.wav"), "--backend", "fixture", "--output-dir", str(output)]
 
     def invoke(*options):
-        result = subprocess.run([sys.executable, "-m", "ai_transcribe", *args, *options],
+        result = subprocess.run([sys.executable, "-m", "depose", *args, *options],
                                 capture_output=True, text=True, timeout=command_timeout)
         assert result.returncode == 2, (result.stdout, result.stderr)
         return result

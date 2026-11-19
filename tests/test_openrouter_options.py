@@ -4,12 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe.adapters.contract import AudioPayload
-from ai_transcribe.adapters.openrouter import OPENROUTER
-from ai_transcribe.adapters.openrouter_options import documented_hints, documented_scribe_options
-from ai_transcribe.catalog import presets
-from ai_transcribe.domain import ProviderFailure
-from ai_transcribe.feature_requests import supports
+from depose.adapters.contract import AudioPayload
+from depose.adapters.openrouter import OPENROUTER
+from depose.adapters.openrouter_options import documented_hints, documented_scribe_options
+from depose.catalog import presets
+from depose.domain import ProviderFailure
+from depose.feature_requests import supports
 
 pytestmark = pytest.mark.production_catalog
 

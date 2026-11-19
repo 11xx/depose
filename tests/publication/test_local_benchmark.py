@@ -1,4 +1,4 @@
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 import copy
 import json
 import subprocess
@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe.domain import SampleClock
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.local.assets import LocalPaths
+from depose.domain import SampleClock
+from depose.evidence import verify_bundle
+from depose.local.assets import LocalPaths
 
 import benchmark as cloud
 import local_benchmark as bench
@@ -17,7 +17,7 @@ from local_corpus import load_corpus
 from local_resources import ResourceSampler, gpu_memory
 from local_scores import align, error_counts, normalize, score
 from support.local_benchmark import manifest, FakeMedia, no_gpu_sampler
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 
 
 def word(text, start, end, timing="word"):
@@ -207,7 +207,7 @@ def test_nvidia_query_uses_mib(monkeypatch):
 @pytest.mark.parametrize("model,compute,peak", [("large-v3", "float16", 4200),
     ("large-v3", "int8_float16", 2300), ("turbo", "float16", 3000)])
 def test_benchmark_admission_uses_catalog_model(tmp_path, owned, monkeypatch, model, compute, peak):
-    from ai_transcribe.local import admission
+    from depose.local import admission
     from support.gpu_admission import measured
 
     paths, install = owned
@@ -230,7 +230,7 @@ def test_benchmark_admission_uses_catalog_model(tmp_path, owned, monkeypatch, mo
 
 def test_serial_route_adapter_uses_real_pcm_and_retains_stage_evidence(tmp_path, monkeypatch):
     from support.cohere_route import install as install_stages, engine_worker
-    from ai_transcribe.provider import ProviderPolicy
+    from depose.provider import ProviderPolicy
     from support.media_stages import FakeTools
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
@@ -356,7 +356,7 @@ def test_invalid_worker_evidence_never_qualifies(tmp_path, owned, defect):
 def test_uninstalled_runtime_refuses_before_output_or_worker(tmp_path, owned):
     paths, _ = owned
     path, _ = manifest(tmp_path)
-    from ai_transcribe.local.assets import LocalError
+    from depose.local.assets import LocalError
     with pytest.raises(LocalError, match="engine-not-installed"):
         bench.run_matrix(load_corpus(path, repository=tmp_path / "repository"), {"repeats": 1},
                          tmp_path / "results", paths=paths,
@@ -404,7 +404,7 @@ def test_cloud_benchmark_recognizes_successful_provider_manifest(tmp_path):
 def test_cohere_pass_is_optional_and_retains_text_on_alignment_failure(tmp_path, monkeypatch, passes):
     from support.cohere_route import install, engine_worker
     from support.media_stages import FakeTools
-    from ai_transcribe.provider import ProviderPolicy
+    from depose.provider import ProviderPolicy
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     policy = ProviderPolicy(resolve(), paths=paths, credentials={})
@@ -427,8 +427,8 @@ def test_cohere_pass_is_optional_and_retains_text_on_alignment_failure(tmp_path,
 @pytest.mark.parametrize("compact_maps", [False, True])
 @pytest.mark.parametrize("passes", [[], ["qwen3-align"]])
 def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(context, tmp_path, monkeypatch, passes, compact_maps):
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.provider import provide
+    from depose.cloud import HTTPResponse
+    from depose.provider import provide
     from support.cohere_route import install, engine_worker
     from support.enrich import tree
     from support.media_stages import FakeTools
@@ -450,8 +450,8 @@ def test_retained_cloud_arm_reuses_verified_evidence_without_cloud_dispatch(cont
     before = tree(source)
     if compact_maps:
         import local_route
-        from ai_transcribe.attribution import read_map
-        from ai_transcribe.convert import read_projection
+        from depose.attribution import read_map
+        from depose.convert import read_projection
         header, _ = read_projection(source)
         expected = read_map(f"records/{header.segmentation_id}.json", lambda path: read_bytes(source / path))
         assert expected.options["label_regions"]
@@ -521,7 +521,7 @@ def test_missing_retained_mapping_is_explicitly_skipped(tmp_path):
 def test_truncated_cohere_never_dispatches_alignment(tmp_path, monkeypatch):
     from support.cohere_route import install, engine_worker
     from support.media_stages import FakeTools
-    from ai_transcribe.provider import ProviderPolicy
+    from depose.provider import ProviderPolicy
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     policy = ProviderPolicy(resolve(), paths=paths, credentials={})

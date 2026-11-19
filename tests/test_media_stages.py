@@ -6,14 +6,14 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.acquire import SuppliedProvenance, acquire_local, acquire_url
-from ai_transcribe.domain import (ChunkPlan, Classification, EngineLimits, ErrorCode,
+from depose.evidence import read_bytes
+from depose.acquire import SuppliedProvenance, acquire_local, acquire_url
+from depose.domain import (ChunkPlan, Classification, EngineLimits, ErrorCode,
                                  EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure,
                                  RegionLabel, SchemaError, Selection, Sha256, SpeechMap, SpeechRegion)
-from ai_transcribe.evidence import EvidenceWriter, verify_bundle
-from ai_transcribe.prepare import prepare_audio
-from ai_transcribe.segment import FixedSegmenter, plan_chunks, segment_audio
+from depose.evidence import EvidenceWriter, verify_bundle
+from depose.prepare import prepare_audio
+from depose.segment import FixedSegmenter, plan_chunks, segment_audio
 from support.media_stages import audio_format, FakeTools
 
 PRODUCER = Producer("example-caller", "1")
@@ -21,7 +21,7 @@ URL = "https://example.invalid/watch/VIDEO_ID"
 
 
 def test_compact_clock_diagnostics_reconstruct_frames_without_debug_noise():
-    from ai_transcribe.prepare import _decode_reports
+    from depose.prepare import _decode_reports
     frames = []
     lines = []
     for number in range(10000):
@@ -513,7 +513,7 @@ def test_fixed_segmenter_refuses_unusable_minimum_duration(prepared, writer, sec
 
 
 def test_decoder_clock_preserves_runs_and_checks_compensation():
-    from ai_transcribe.prepare import _decode_reports
+    from depose.prepare import _decode_reports
 
     def frame(number, pts, rate=10, samples=4):
         return f"[Parsed_ashowinfo_0 @ fixture] n:{number} pts:{pts} pts_time:0 rate:{rate} nb_samples:{samples}"
@@ -558,7 +558,7 @@ def test_decoder_clock_preserves_runs_and_checks_compensation():
 
 
 def test_reference_wave_reader_retains_only_complete_mono_pcm(tmp_path):
-    from ai_transcribe.prepare import _wav_samples
+    from depose.prepare import _wav_samples
 
     path = tmp_path / "reference.wav"
 
@@ -583,7 +583,7 @@ def test_reference_wave_reader_retains_only_complete_mono_pcm(tmp_path):
 
 
 def test_partition_reserves_minimum_tail_and_retains_sample_boundaries():
-    from ai_transcribe.segment import partition_samples
+    from depose.segment import partition_samples
 
     for start, end, cap, minimum, expected in (
         (5, 9, 2, 2, [(5, 7), (7, 9)]),
@@ -601,11 +601,11 @@ def test_partition_reserves_minimum_tail_and_retains_sample_boundaries():
 
 def test_sample_clock_options_and_worker_request_preserve_reference_identity(tmp_path):
     from types import SimpleNamespace
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.pipeline.runner import Runner
-    from ai_transcribe.segment import FixedSegmenter, plan_chunks_stage, segment_audio_stage
-    from ai_transcribe.stage_tools import observe
-    from ai_transcribe.domain import Reference, SampleClock
+    from depose.pipeline.retention import MemorySink
+    from depose.pipeline.runner import Runner
+    from depose.segment import FixedSegmenter, plan_chunks_stage, segment_audio_stage
+    from depose.stage_tools import observe
+    from depose.domain import Reference, SampleClock
 
     path = tmp_path / "reference.wav"
     path.write_bytes(b"example reference")
@@ -663,8 +663,8 @@ def test_sample_clock_options_and_worker_request_preserve_reference_identity(tmp
 
 def test_plan_vocal_track_uses_only_its_bound_retained_segmentation(tmp_path):
     from types import SimpleNamespace
-    from ai_transcribe.domain import Artifact, Status
-    from ai_transcribe.segment import _plan_vocal_track
+    from depose.domain import Artifact, Status
+    from depose.segment import _plan_vocal_track
 
     segmentation_id = OpaqueId.mint(IdKind.SEGMENTATION)
     path = f"records/{segmentation_id}.json"
@@ -705,7 +705,7 @@ def test_plan_vocal_track_uses_only_its_bound_retained_segmentation(tmp_path):
 
 def test_preparation_retains_exact_audio_renditions_and_removes_only_scratch(tmp_path):
     from pathlib import Path
-    from ai_transcribe.prepare import prepare_audio
+    from depose.prepare import prepare_audio
 
     for name, codec, video, source_saved, keep_audio, keep_pcm, bitrate in (
         ("native", "opus", False, False, True, True, 1),
@@ -770,11 +770,11 @@ def test_preparation_retains_exact_audio_renditions_and_removes_only_scratch(tmp
                 assert verify_bundle(writer.directory) == ()
             assert not list(directory.glob("prepare-*"))
 
-    from ai_transcribe.acquire import acquire_local_stage
-    from ai_transcribe.pipeline.effects import File
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.pipeline.runner import Runner
-    from ai_transcribe.prepare import prepare_audio_stage
+    from depose.acquire import acquire_local_stage
+    from depose.pipeline.effects import File
+    from depose.pipeline.retention import MemorySink
+    from depose.pipeline.runner import Runner
+    from depose.prepare import prepare_audio_stage
 
     class ObservedSink(MemorySink):
         def retain(self, effect):
@@ -797,7 +797,7 @@ def test_preparation_retains_exact_audio_renditions_and_removes_only_scratch(tmp
 
 def test_preparation_rejects_independent_digest_clock_stream_and_bitrate_failures(tmp_path, monkeypatch):
     from pathlib import Path
-    from ai_transcribe.prepare import prepare_audio
+    from depose.prepare import prepare_audio
 
     for case, field, reason in (
         ("before", "source", "differs before preparation"),
@@ -854,7 +854,7 @@ def test_preparation_rejects_independent_digest_clock_stream_and_bitrate_failure
                 if case == "decode-io":
                     def broken_wav(path):
                         raise OSError("reading fixture WAV failed")
-                    patch.setattr("ai_transcribe.prepare._wav_samples", broken_wav)
+                    patch.setattr("depose.prepare._wav_samples", broken_wav)
                 prepare_audio(acquired, writer, work_directory=directory, runner=command, opus_kbps=bitrate)
             error = refusal.value
             assert type(error) is ProviderFailure
@@ -864,7 +864,7 @@ def test_preparation_rejects_independent_digest_clock_stream_and_bitrate_failure
 
 
 def test_decoder_default_clock_bounds_keep_exact_gap_and_jitter_contract():
-    from ai_transcribe.prepare import _decode_reports, clock_tolerance
+    from depose.prepare import _decode_reports, clock_tolerance
 
     assert clock_tolerance({"time_base": "1/1000"}, 16000) == 320
     assert clock_tolerance({"time_base": "1/10"}, 16000) == 1600
@@ -888,8 +888,8 @@ def test_decoder_default_clock_bounds_keep_exact_gap_and_jitter_contract():
 
 def test_prepared_media_replay_binds_recorded_sources_renditions_and_clock(tmp_path):
     from pathlib import Path
-    from ai_transcribe.custody import prepared_input, reference_audio
-    from ai_transcribe.everyday import _records
+    from depose.custody import prepared_input, reference_audio
+    from depose.everyday import _records
 
     source = tmp_path / "source.m4a"
     source.write_bytes(b"original audio")
@@ -976,8 +976,8 @@ def test_prepared_media_replay_binds_recorded_sources_renditions_and_clock(tmp_p
 
 def test_reference_replay_distinguishes_cached_pcm_role_digest_and_sample_count(tmp_path):
     from io import BytesIO
-    from ai_transcribe.custody import reference_audio
-    from ai_transcribe.domain import Status
+    from depose.custody import reference_audio
+    from depose.domain import Status
 
     def wav(body):
         stream = BytesIO()
@@ -1033,8 +1033,8 @@ def test_reference_replay_distinguishes_cached_pcm_role_digest_and_sample_count(
 
 
 def test_prepared_replay_qualifies_both_digest_and_size_of_retained_input(tmp_path):
-    from ai_transcribe.custody import prepared_input
-    from ai_transcribe.domain import Status
+    from depose.custody import prepared_input
+    from depose.domain import Status
 
     body = b"exact retained rendition"
     digest = Sha256.of(body)
@@ -1079,8 +1079,8 @@ def test_prepared_replay_qualifies_both_digest_and_size_of_retained_input(tmp_pa
 def test_media_tool_outcomes_require_success_status_and_captured_byte_streams():
     from subprocess import CompletedProcess
 
-    from ai_transcribe.domain import ErrorCode, ProviderFailure
-    from ai_transcribe.stage_tools import run
+    from depose.domain import ErrorCode, ProviderFailure
+    from depose.stage_tools import run
 
     command = ["example-tool", "--examine"]
     success = CompletedProcess(command, 0, b"synthetic output", b"")
@@ -1102,8 +1102,8 @@ def test_media_observation_binds_regular_bytes_and_both_file_identities(tmp_path
     import os
     from types import SimpleNamespace
 
-    from ai_transcribe import stage_tools
-    from ai_transcribe.domain import ErrorCode, ProviderFailure, Sha256
+    from depose import stage_tools
+    from depose.domain import ErrorCode, ProviderFailure, Sha256
 
     path = tmp_path / "media.bin"
     data = b"synthetic source bytes"
@@ -1161,8 +1161,8 @@ def test_media_observation_binds_regular_bytes_and_both_file_identities(tmp_path
 
 
 def test_media_metadata_refuses_nonobjects_duplicate_keys_and_nonfinite_values():
-    from ai_transcribe.domain import ErrorCode, ProviderFailure
-    from ai_transcribe.stage_tools import json_object
+    from depose.domain import ErrorCode, ProviderFailure
+    from depose.stage_tools import json_object
 
     assert json_object(b'{"duration":0,"optional":null}', "info_json") == {"duration": 0, "optional": None}
     for body in (b"[]", b"1", b"null", b"true", b'{"a":1,"a":2}', b'{"x":NaN}', b'{"x":1e400}', b"\xff"):
@@ -1177,8 +1177,8 @@ def test_tool_diagnostics_and_imports_keep_typed_refusals_and_exact_identity(tmp
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from ai_transcribe.domain import ErrorCode, ProviderFailure, Sha256
-    from ai_transcribe.stage_tools import _reason, identity, import_file, observe, published
+    from depose.domain import ErrorCode, ProviderFailure, Sha256
+    from depose.stage_tools import _reason, identity, import_file, observe, published
     from support.evidence import writer
 
     try:
@@ -1216,8 +1216,8 @@ def test_tool_diagnostics_and_imports_keep_typed_refusals_and_exact_identity(tmp
 
 
 def test_local_reading_reports_the_observed_language_without_echoing_the_hint(tmp_path):
-    from ai_transcribe.adapters.local import local_adapter
-    from ai_transcribe.domain import json_bytes
+    from depose.adapters.local import local_adapter
+    from depose.domain import json_bytes
 
     output = tmp_path / "worker.jsonl"
 

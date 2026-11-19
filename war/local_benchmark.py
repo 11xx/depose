@@ -15,19 +15,19 @@ import tomllib
 from contextlib import ExitStack
 from pathlib import Path
 
-from ai_transcribe.acquire import acquire_local
-from ai_transcribe.domain import EngineLimits, IdKind, OpaqueId, Producer, ProviderFailure
-from ai_transcribe.evidence import EvidenceWriter
-from ai_transcribe.local.assets import LocalError
-from ai_transcribe.local.launch import launch_worker
-from ai_transcribe.local.models import verify_model
-from ai_transcribe.local.preflight import preflight
-from ai_transcribe.local.worker import DECODING, WORKER_SCHEMA
-from ai_transcribe.local.families import compute_types
-from ai_transcribe.prepare import prepare_audio
-from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.segment import plan_chunks, segment_audio
-from ai_transcribe.stage_tools import subprocess_runner
+from depose.acquire import acquire_local
+from depose.domain import EngineLimits, IdKind, OpaqueId, Producer, ProviderFailure
+from depose.evidence import EvidenceWriter
+from depose.local.assets import LocalError
+from depose.local.launch import launch_worker
+from depose.local.models import verify_model
+from depose.local.preflight import preflight
+from depose.local.worker import DECODING, WORKER_SCHEMA
+from depose.local.families import compute_types
+from depose.prepare import prepare_audio
+from depose.region_policy import RegionPolicy
+from depose.segment import plan_chunks, segment_audio
+from depose.stage_tools import subprocess_runner
 
 from local_corpus import LANGUAGES, load_corpus, number
 from local_resources import ResourceSampler
@@ -84,7 +84,7 @@ def variants(settings):
                   "retained:cloud": "retained-cloud"}.get(route)
         cloud = route.startswith(("openrouter:", "openai:"))
         if cloud:
-            from ai_transcribe.surface import route_selector
+            from depose.surface import route_selector
 
             engine, cloud_model, _ = route_selector(route)
         if engine is None:

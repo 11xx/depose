@@ -1,8 +1,8 @@
 # The request
 
 Every call is one request: every field below with a value. This page is generated from the
-field table in `src/ai_transcribe/request.py` and the built-in setups in
-`src/ai_transcribe/setups.py`; `python -m ai_transcribe.reference > docs/request.md` rewrites it.
+field table in `src/depose/request.py` and the built-in setups in
+`src/depose/setups.py`; `python -m depose.reference > docs/request.md` rewrites it.
 
 ## Where a value comes from
 
@@ -112,7 +112,7 @@ Retained evidence preserves the underlying observations in either mode.
 | `notes` | The user's own speech, kept as notes. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.zdr = true`, `regions.mode = observe` |
 | `dictation` | The user's own speech, typed where the cursor is. | `routing.setup_order = protected`, `output.retention = receipt`, `routing.prefer = cloud`, `routing.zdr = true`, `routing.fallback = false`, `regions.mode = off`, `regions.requires_regions = false` |
 
-`ai-transcribe setup list` names every setup and `ai-transcribe setup show NAME` prints the
+`depose setup list` names every setup and `depose setup show NAME` prints the
 request one resolves to. `run`, `plan` and the bare command use `cli` when no setup is named.
 Select `--setup evidence` for evidence consumers. Cloud dispatches under `notes` and `dictation` require
 zero data retention, including when an override sets `routing.zdr` to false. Their built-in
@@ -124,7 +124,7 @@ model selector. Both protected setups default
 to `receipt`. Set `--retention none` or put `retention = "none"` under
 `[setups.dictation.output]` for write-free dictation. Select `evidence` to keep a job and bundle.
 
-`ai-transcribe setup show --json` prints the settings file path and the effective request in
+`depose setup show --json` prints the settings file path and the effective request in
 `file` and `request` when no setup name is given. Use `--set` for retry and pacing overrides.
 
 ## Fields

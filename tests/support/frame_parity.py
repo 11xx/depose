@@ -1,8 +1,8 @@
 import json
 from types import SimpleNamespace
 import pytest
-from ai_transcribe.domain import Reference, SampleClock, Sha256
-from ai_transcribe.phonotope import _bundle, _map
+from depose.domain import Reference, SampleClock, Sha256
+from depose.phonotope import _bundle, _map
 from support.frame_parity_fixture import replay_native, synthetic_bundle
 from support.phonotope_fixture import summary
 import support

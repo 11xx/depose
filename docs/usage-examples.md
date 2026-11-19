@@ -1,6 +1,6 @@
 # Everyday transcription
 
-`ai-transcribe SOURCE [options]` submits a provider job and exports its rich
+`depose SOURCE [options]` submits a provider job and exports its rich
 projections. Sources are HTTP/HTTPS URLs supported by yt-dlp, local media files,
 or yt-dlp `.info.json` sidecars with media beside them. Paths and URLs below are
 placeholders.
@@ -8,11 +8,11 @@ placeholders.
 ## Install and local assets
 
 ```bash
-uv tool install -e /path/to/ai-transcribe
-ai-transcribe local runtime install faster-whisper --profile cpu
-ai-transcribe local model import /path/to/converted-model --name large-v3
-ai-transcribe local model verify large-v3
-ai-transcribe local runtime status
+uv tool install -e /path/to/depose
+depose local runtime install faster-whisper --profile cpu
+depose local model import /path/to/converted-model --name large-v3
+depose local model verify large-v3
+depose local runtime status
 ```
 
 An import requires a pinned `model-manifest.json`. Fetching a model requires an
@@ -26,16 +26,16 @@ respect to model assets and never downloads missing weights.
 ## Everyday usage and selection
 
 ```bash
-ai-transcribe 'https://example.invalid/watch/VIDEO_ID'
-ai-transcribe /path/to/recording.webm
-ai-transcribe /path/to/recording.info.json
-ai-transcribe /path/to/recording.webm --info-json /path/to/source.info.json
-ai-transcribe /path/to/recording.webm --for technical
-ai-transcribe /path/to/recording.webm --for evidence
-ai-transcribe /path/to/clinical-dictation.wav --for medical
-ai-transcribe /path/to/recording.webm --model faster-whisper:large-v3 --profile cpu --offline
-ai-transcribe /path/to/recording.webm --backend openai --preset balanced --max-cost 0.20
-ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2
+depose 'https://example.invalid/watch/VIDEO_ID'
+depose /path/to/recording.webm
+depose /path/to/recording.info.json
+depose /path/to/recording.webm --info-json /path/to/source.info.json
+depose /path/to/recording.webm --for technical
+depose /path/to/recording.webm --for evidence
+depose /path/to/clinical-dictation.wav --for medical
+depose /path/to/recording.webm --model faster-whisper:large-v3 --profile cpu --offline
+depose /path/to/recording.webm --backend openai --preset balanced --max-cost 0.20
+depose /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2
 ```
 
 Local media and supplier info JSON, whether selected with `--info-json` or
@@ -103,8 +103,8 @@ backend's key from the first of:
 
 1. the store recorded for the backend in the key registry;
 2. the Secret Service item with attributes `service ai-transcribe provider BACKEND`;
-3. the environment variable `AI_TRANSCRIBE_OPENAI_API_KEY`,
-   `AI_TRANSCRIBE_OPENROUTER_API_KEY` or `AI_TRANSCRIBE_ELEVENLABS_API_KEY`,
+3. the environment variable `DEPOSE_OPENAI_API_KEY`,
+   `DEPOSE_OPENROUTER_API_KEY` or `DEPOSE_ELEVENLABS_API_KEY`,
    meant for one-off use.
 
 A recorded store is final: when it refuses or stays silent, the request is
@@ -117,7 +117,7 @@ refused, and no later source is tried. Variables other tools read, such as
 |---|---|---|
 | `pass:ENTRY` | first line of `pass show ENTRY` | `pass insert`, the key on standard input |
 | `secret-service` | the item `service ai-transcribe provider BACKEND`, through `secret-tool` | the same item |
-| `file` | `$XDG_DATA_HOME/ai-transcribe/keys/BACKEND`, mode 0600 | the same file |
+| `file` | `$XDG_DATA_HOME/depose/keys/BACKEND`, mode 0600 | the same file |
 | `command ARGV...` | first line the command prints | never; the store is read-only |
 
 The `file` store keeps the key unencrypted on this disk, for a machine with no
@@ -140,8 +140,8 @@ recorded in the registry, which is not secret, so they must not carry one.
 ### The registry
 
 `settings.toml` holds nothing about keys; a `keys` table there is refused. The
-record of which store holds each key is ai-transcribe's own data, in
-`$XDG_DATA_HOME/ai-transcribe/keys.toml` (`XDG_DATA_HOME` defaults to
+record of which store holds each key is depose's own data, in
+`$XDG_DATA_HOME/depose/keys.toml` (`XDG_DATA_HOME` defaults to
 `~/.local/share`), mode 0600, in a directory created with mode 0700. Only the
 `key` commands write it:
 
@@ -167,20 +167,20 @@ refused when the registry is read; `key forget` removes such a record.
 ### The `key` commands
 
 ```bash
-ai-transcribe key
-ai-transcribe key list
-ai-transcribe key list --json
-ai-transcribe key list --check
-ai-transcribe key set openrouter
-ai-transcribe key set openai --store pass:example/openai-key
-printf '%s\n' "$EXAMPLE_KEY" | ai-transcribe key set elevenlabs --store file
-ai-transcribe key use openai pass:example/openai-key
-ai-transcribe key use elevenlabs command example-key-helper --print
-ai-transcribe key forget openai
-ai-transcribe key timeout 3
+depose key
+depose key list
+depose key list --json
+depose key list --check
+depose key set openrouter
+depose key set openai --store pass:example/openai-key
+printf '%s\n' "$EXAMPLE_KEY" | depose key set elevenlabs --store file
+depose key use openai pass:example/openai-key
+depose key use elevenlabs command example-key-helper --print
+depose key forget openai
+depose key timeout 3
 ```
 
-`ai-transcribe key` alone prints the verbs and the registry's location, and
+`depose key` alone prints the verbs and the registry's location, and
 reads no store.
 
 `key list` resolves every backend and prints its store and whether a key resolved.
@@ -242,24 +242,24 @@ authorization header of a provider request. A provider's answer is kept out of
 evidence when it could repeat the key: the body of an HTTP 401 or 403, and any
 response with the whole key anywhere in its headers or body. Nothing is
 copied from such a response: its record holds the status, the length and what
-ai-transcribe computed from it, such as the billing treatment, the reported
+depose computed from it, such as the billing treatment, the reported
 cost and the wait a rate limit asked for, and no header, name or text the
 provider sent. What the response decides is decided before it is dropped. Any
 other response keeps its body and its rate-limit and identifier headers, so a
 provider that put only part of a key in one of those would have that part
 retained. The key is absent from the registry,
 settings, bundles, request recipes and retained request bodies, the job store,
-exports, and standard output and error. ai-transcribe removes the one-off
+exports, and standard output and error. depose removes the one-off
 variable from its own environment at startup, so ffmpeg, ffprobe, yt-dlp, local
 workers and every other child process start without it.
 
 ## Hints, timing and segmentation
 
 ```bash
-ai-transcribe /path/to/recording.webm --model gpt-transcribe \
+depose /path/to/recording.webm --model gpt-transcribe \
   --prompt 'Example support conversation' --keyword TERM --language en --language pt
-ai-transcribe /path/to/recording.webm --language pt --timestamps word
-ai-transcribe /path/to/recording.webm --model whisper-1 --timestamps segment
+depose /path/to/recording.webm --language pt --timestamps word
+depose /path/to/recording.webm --model whisper-1 --timestamps segment
 ```
 
 Presets filter candidates by capabilities. Explicit models and extra routes
@@ -300,10 +300,10 @@ cannot be combined with word timing.
 ## Feature requests
 
 ```bash
-ai-transcribe /path/to/recording.webm --speakers prefer
-ai-transcribe /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2 --speakers optional
-ai-transcribe /path/to/recording.webm --model openrouter:elevenlabs/scribe-v2 --text-policy clean
-ai-transcribe plan /path/to/recording.wav --model openrouter:elevenlabs/scribe-v2 --keyword Lorvessa
+depose /path/to/recording.webm --speakers prefer
+depose /path/to/recording.webm --model openrouter:microsoft/mai-transcribe-2 --speakers optional
+depose /path/to/recording.webm --model openrouter:elevenlabs/scribe-v2 --text-policy clean
+depose plan /path/to/recording.wav --model openrouter:elevenlabs/scribe-v2 --keyword Lorvessa
 ```
 
 Feature flags request `speakers`, `sound_events`, `text_policy`, `seed` and
@@ -350,7 +350,7 @@ failed, unattempted, empty and unselected regions without deleting yielded text.
 ## Compare readings
 
 ```bash
-ai-transcribe /path/to/recording.webm --also openai:gpt-transcribe \
+depose /path/to/recording.webm --also openai:gpt-transcribe \
   --also openrouter:microsoft/mai-transcribe-2
 ```
 
@@ -365,7 +365,7 @@ not compared automatically.
 ## Evidence and output layout
 
 ```text
-$XDG_DATA_HOME/ai-transcribe/transcripts/<domain>/<uploader> __ <date> __ <title> [<id>]/
+$XDG_DATA_HOME/depose/transcripts/<domain>/<uploader> __ <date> __ <title> [<id>]/
   current.json
   exports.json
   transcript.md                    # primary projection of the primary run
@@ -384,12 +384,12 @@ $XDG_DATA_HOME/ai-transcribe/transcripts/<domain>/<uploader> __ <date> __ <title
       records/<id>.json
       projections/<id>.jsonl
     exports/render-<id>/            # retained conversion outputs and descriptors
-    corrections/<digest>/           # ai-transcribe evidence correct contributions
+    corrections/<digest>/           # depose evidence correct contributions
     corrections/rendered/           # evidence export of a correction, with *.normalized.* exports
 ```
 
 `XDG_DATA_HOME` defaults to `~/.local/share`; `--output-dir` changes the output
-root. V1 directories remain under `$XDG_DATA_HOME/ai-transcribe/<domain>/` and
+root. V1 directories remain under `$XDG_DATA_HOME/depose/<domain>/` and
 are left untouched. `current.json` names the latest submitted job, while `exports.json` names
 the bundle behind each visible export and the primary run.
 
@@ -407,7 +407,7 @@ run's primary pass the directory's primary. Every run's evidence and render
 outputs remain under `runs/`. A job that fails before projection can
 leave earlier visible exports in place. Evidence manifests publish last and
 are verified before rendering. The job store lives under
-`$XDG_STATE_HOME/ai-transcribe/jobs/`, with `~/.local/state` as the state default.
+`$XDG_STATE_HOME/depose/jobs/`, with `~/.local/state` as the state default.
 
 Source media is cited by SHA-256, size, container, streams and acquisition
 provenance. Native Opus is decoded verbatim; other inputs use a recorded Opus
@@ -433,13 +433,13 @@ otherwise the conservative estimate, and prints zero for a reused job.
 ## Reuse and re-render
 
 ```bash
-ai-transcribe /path/to/recording.webm
-ai-transcribe /path/to/recording.webm --force
-ai-transcribe evidence export 'https://example.invalid/watch/VIDEO_ID'
-ai-transcribe evidence export /path/to/recording.webm
-ai-transcribe evidence export /path/to/recording.info.json
-ai-transcribe evidence export /path/to/output-directory
-ai-transcribe evidence export /path/to/evidence/manifest.json
+depose /path/to/recording.webm
+depose /path/to/recording.webm --force
+depose evidence export 'https://example.invalid/watch/VIDEO_ID'
+depose evidence export /path/to/recording.webm
+depose evidence export /path/to/recording.info.json
+depose evidence export /path/to/output-directory
+depose evidence export /path/to/evidence/manifest.json
 ```
 
 A request matching the current job reuses its result without inference. Local

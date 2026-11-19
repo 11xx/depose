@@ -2,10 +2,10 @@ import json
 from dataclasses import replace
 
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.catalog.presets import StructuredTimingQualification
+from depose.evidence import read_bytes
+from depose.catalog.presets import StructuredTimingQualification
 from support.catalog import OPENROUTER_MAI_2
-from ai_transcribe.domain import Sha256
+from depose.domain import Sha256
 import support
 
 

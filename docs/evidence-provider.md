@@ -5,7 +5,7 @@ alignment and language passes, and immutable contribution bundles.
 [Evidence for programs](evidence-view.md) defines the verified command
 interface and attributed external synthesis contributions.
 
-`ai_transcribe.domain` defines stdlib dataclasses and string enums. Wire objects
+`depose.domain` defines stdlib dataclasses and string enums. Wire objects
 support `to_dict`, `to_bytes`, `from_dict`, and `from_bytes`. JSON uses UTF-8,
 finite numbers, unique object keys, and deterministic key order. Wire class field
 declarations and resolved type hints are cached per process. Readers reject
@@ -79,7 +79,7 @@ it does not contain acquired media or transcript bodies.
 
 ## Route catalog
 
-`ai_transcribe.catalog` reads every route from one data file, `catalog.toml`
+`depose.catalog` reads every route from one data file, `catalog.toml`
 in that package: cloud rows, local rows, presets, special modes, use cases and
 what is known of each feature on a route. `catalog.data` validates the file
 into the typed rows of `catalog.rows`; no code in the package names a model, a
@@ -99,8 +99,8 @@ observations and do not change catalog identity.
 ## Model listing
 
 ```python
-from ai_transcribe.provider import ProviderBounds, ProviderPolicy, provider_list
-from ai_transcribe.setups import resolve
+from depose.provider import ProviderBounds, ProviderPolicy, provider_list
+from depose.setups import resolve
 
 policy = ProviderPolicy(resolve(call={"cloud.price_max_age_days": 30}))
 page = provider_list(policy, 600, bounds=ProviderBounds(limit=20))
@@ -247,9 +247,9 @@ packaged locks and requirements. Listing and planning preserve the same refusal.
 ## Route plans
 
 ```python
-from ai_transcribe.provider import ProviderPolicy
-from ai_transcribe.resolution import RoutePlan, resolve_plan
-from ai_transcribe.setups import resolve
+from depose.provider import ProviderPolicy
+from depose.resolution import RoutePlan, resolve_plan
+from depose.setups import resolve
 
 policy = ProviderPolicy(resolve(call={"routing.preset": "balanced", "cloud.price_max_age_days": 30}))
 envelope = resolve_plan(policy, 600)
@@ -373,9 +373,9 @@ estimate; these types do not perform routing or authorize expenditure.
 ## Provider operations
 
 ```python
-from ai_transcribe.jobs import JobStore
-from ai_transcribe.provider import submit, run, job_status, job_result, provide
-from ai_transcribe.setups import resolve
+from depose.jobs import JobStore
+from depose.provider import submit, run, job_status, job_result, provide
+from depose.setups import resolve
 
 with JobStore("/path/to/job-store") as store:
     request = resolve(setup="evidence", call={
@@ -534,16 +534,16 @@ integrity independently of processing. Envelopes carry a manifest handle and
 bundle directory, never transcript bodies. Reading the projection is explicit.
 
 ```bash
-ai-transcribe run --setup evidence /path/to/media.webm --bundle-dir /path/to/bundle \
+depose run --setup evidence /path/to/media.webm --bundle-dir /path/to/bundle \
   --info-json /path/to/media.info.json --model faster-whisper:large-v3 \
   --offline --json
-ai-transcribe run --setup evidence 'https://example.invalid/media' --bundle-dir /path/to/bundle \
+depose run --setup evidence 'https://example.invalid/media' --bundle-dir /path/to/bundle \
   --preset balanced --max-cost 0.20 --price-max-age-days 90 --json
-ai-transcribe run --setup evidence /path/to/media.webm --bundle-dir /path/to/retry-bundle \
+depose run --setup evidence /path/to/media.webm --bundle-dir /path/to/retry-bundle \
   --model faster-whisper:large-v3 --profile cuda \
   --compute-type int8_float16 --offline --json
-ai-transcribe evidence view JOB_ID --status
-ai-transcribe model list --json
+depose evidence view JOB_ID --status
+depose model list --json
 ```
 
 The command surface prints one JSON document with `--json`. `run` emits an
@@ -657,7 +657,7 @@ nonsecret headers, payload SHA-256 and length, a bundle recipe reference, plan
 and interval. Runtime snapshots contain no upload media. The bundle retains an
 `http-request-recipe` JSON skeleton with the audio replaced by its digest and
 length, exact wire prefix and suffix, and a transport-plan regeneration reference.
-`ai_transcribe.request_payload.reconstruct_request(bundle, path)` reproduces the
+`depose.request_payload.reconstruct_request(bundle, path)` reproduces the
 HTTP bytes offline and checks both upload-audio and payload digests. Literal
 historical `http-request-body` artifacts remain readable and verifiable. Upload audio exists in job scratch
 through dispatch; the bundle retains its SHA-256 and length in each transport
@@ -895,7 +895,7 @@ retention. The summary is never the sole source of a fact.
 ## Transcript conversions
 
 ```python
-from ai_transcribe.convert import convert, verify_conversion
+from depose.convert import convert, verify_conversion
 
 descriptor = convert(
     "/path/to/bundle", projection="projection-00000000000000000000000000000001",
@@ -905,13 +905,13 @@ assert verify_conversion("/path/to/bundle", "/path/to/exports/transcript.md") ==
 ```
 
 ```bash
-ai-transcribe evidence export /path/to/bundle --projection PROJECTION_ID \
+depose evidence export /path/to/bundle --projection PROJECTION_ID \
   --format md --output /path/to/exports/transcript.md --json
-ai-transcribe evidence export /path/to/bundle --projection PROJECTION_ID \
+depose evidence export /path/to/bundle --projection PROJECTION_ID \
   --format segments-jsonl --output /path/to/exports/segments.jsonl
-ai-transcribe evidence export /path/to/bundle --projection PROJECTION_ID \
+depose evidence export /path/to/bundle --projection PROJECTION_ID \
   --format vtt --output /path/to/exports/transcript.vtt
-ai-transcribe evidence export /path/to/bundle --projection PROJECTION_ID \
+depose evidence export /path/to/bundle --projection PROJECTION_ID \
   --format srt --output /path/to/exports/transcript.srt
 ```
 
@@ -1014,12 +1014,12 @@ typed code, field and recovery operation where recovery is possible.
 
 ## Transcript corrections
 
-`ai_transcribe.correct.correct(source, rules)` applies an explicit
+`depose.correct.correct(source, rules)` applies an explicit
 `ai-transcribe-correction-rules/1` document to one complete, verified
 projection and publishes a contribution with a separately identified corrected
 projection. It uses no provider, credential or network, and it refuses a
 selected window that failed, was truncated or never ran.
-`ai-transcribe evidence correct JOB_ID --rules RULES.json` is the command form.
+`depose evidence correct JOB_ID --rules RULES.json` is the command form.
 [Transcript corrections](transcript-corrections.md) defines the rules, the
 completeness check, the transformation record, the normalized exports and the
 guarantees about timed words and confidence.
@@ -1051,7 +1051,7 @@ retain their rendering and verification rules.
 
 ## Acquisition
 
-`ai_transcribe.acquire.acquire_local(path, writer, provenance=..., retain_source=False)`
+`depose.acquire.acquire_local(path, writer, provenance=..., retain_source=False)`
 observes the entire regular file's SHA-256 and byte length. `MediaFacts` retains
 duration, container, all stream facts, the first audio stream, ffprobe identity,
 effective arguments and a reference to the verbatim ffprobe JSON. The duration
@@ -1089,7 +1089,7 @@ ffprobe and ffmpeg; failures expose a `ProviderFailure` with a recovery operatio
 
 ## Prepared audio and reference samples
 
-`ai_transcribe.prepare.prepare_audio(acquired, writer, work_directory=...,
+`depose.prepare.prepare_audio(acquired, writer, work_directory=...,
 retain_pcm=False, retain_audio=False, opus_kbps=64)` prepares audio-only native
 Opus bytes unchanged. `retain_audio=True` retains the prepared media.
 Containers with non-audio streams and Opus are remuxed without re-encoding to
@@ -1153,7 +1153,7 @@ are relative to reference sample zero.
 
 ## Segmentation and chunk plans
 
-`ai_transcribe.segment.Segmenter.segment(prepared)` returns a `SpeechMap` over
+`depose.segment.Segmenter.segment(prepared)` returns a `SpeechMap` over
 reference samples. `segment_audio(prepared, writer, segmenter=...)` validates
 full-duration coverage, unique region IDs and prepared-audio lineage, then
 publishes a `segmentation` record. `SpeechMap.options` holds effective detector
@@ -1269,7 +1269,7 @@ construction. Invalid stage inputs raise typed problems with recovery operations
 
 ## Publication and closure
 
-`ai_transcribe.project.project(rows, plan, speech_map, job_id=..., references=...,
+`depose.project.project(rows, plan, speech_map, job_id=..., references=...,
 review=ReviewPolicy(...))` builds a transcript projection from native worker
 records. Word midpoint ownership uses half-open core intervals. Native word
 times are lifted through the worker's recorded sample offset and the reference
@@ -1387,7 +1387,7 @@ the projector's review policy.
 unterminated final record. The raw worker artifact retains those bytes, and
 absence of completion leaves the corresponding core incomplete.
 
-`ai_transcribe.evidence.EvidenceWriter(directory, job_id=..., producer=...)`
+`depose.evidence.EvidenceWriter(directory, job_id=..., producer=...)`
 accepts bytes, chunk iterators, files, producer records and transcript projections.
 Use it as a context manager and call `finish()` to publish the manifest. File
 imports and byte imports preserve the supplied bytes, including JSON whitespace.
@@ -1431,10 +1431,10 @@ producer payloads stay opaque; their closure edges belong in `references`.
 
 ## Job receipts and dispatch
 
-`ai_transcribe.jobs.JobStore(directory)` stores durable submissions and attempts
+`depose.jobs.JobStore(directory)` stores durable submissions and attempts
 in `jobs.sqlite3` with SQLite transactions, FULL synchronization and directory
 barriers. The library accepts a caller-provided directory. Its default is
-`$XDG_STATE_HOME/ai-transcribe/jobs`, or `~/.local/state/ai-transcribe/jobs` when
+`$XDG_STATE_HOME/depose/jobs`, or `~/.local/state/depose/jobs` when
 XDG state home is absent or relative. Opening the store, submitting a request,
 and reading status do not run engines or contact providers.
 
@@ -1489,7 +1489,7 @@ job snapshot, independently of outcome status.
 only divergent spans and nearby reference words. The CLI equivalent is:
 
 ```bash
-ai-transcribe evidence export /path/to/bundle --projection PRIMARY_PROJECTION_ID \
+depose evidence export /path/to/bundle --projection PRIMARY_PROJECTION_ID \
   --compare OTHER_PROJECTION_ID --format diff-md --output /path/to/transcript.diff.md
 ```
 
@@ -1587,7 +1587,7 @@ measurements do not qualify ASR word retention or insertion reduction.
 `--regions`, `--requires-regions` / `--no-requires-regions`, `--region-provider`
 and `--region-vocal-threshold`, `--region-min-skip-seconds`,
 `--region-bridge-seconds`, `--region-padding-seconds` set the common fields.
-`ai-transcribe setup show NAME` prints every family's fields without loading assets.
+`depose setup show NAME` prints every family's fields without loading assets.
 
 ## Serial local ASR and alignment
 
@@ -1599,7 +1599,7 @@ automatic preset selection; the default local priority is large-v3, then turbo.
 The [pass contract](evidence-passes.md) defines layer selection and contributions.
 
 ```bash
-ai-transcribe /srv/media/recording.webm --model local:cohere-transcribe \
+depose /srv/media/recording.webm --model local:cohere-transcribe \
   --language pt-BR --profile cuda --compute-type bfloat16 --timestamps word
 ```
 
@@ -1655,14 +1655,14 @@ cannot establish that the text was audible.
 ## Enrichment operations
 
 ```python
-from ai_transcribe.provider import enrich
+from depose.provider import enrich
 
 result = enrich("/srv/media/evidence", align=True, language="pt")
 ```
 
 ```bash
-ai-transcribe evidence enrich JOB_ID --align --language pt --json
-ai-transcribe evidence enrich /srv/media/evidence --identify-language --profile cpu --json
+depose evidence enrich JOB_ID --align --language pt --json
+depose evidence enrich /srv/media/evidence --identify-language --profile cpu --json
 ```
 
 `enrich` accepts a verified source job or bundle and explicit alignment and/or
@@ -1732,7 +1732,7 @@ and ordering are independent catalog choices.
 
 ## Feature discovery
 
-`ai-transcribe model compare --json` reports a closed feature vocabulary per catalog
+`depose model compare --json` reports a closed feature vocabulary per catalog
 route. `model show openrouter:elevenlabs/scribe-v2 --json` returns one catalog entry.
 These commands read local catalog observations without checking credentials or dispatching inference.
 `model list --json` includes the same descriptors alongside eligibility.

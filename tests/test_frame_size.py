@@ -1,9 +1,9 @@
 import struct
 import pytest
-from ai_transcribe.domain import EngineLimits, ProviderFailure
-from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter
-from ai_transcribe.segment import bound_plan, plan_chunks, segment_audio
+from depose.domain import EngineLimits, ProviderFailure
+from depose.region_policy import RegionPolicy
+from depose.regions import RegionSegmenter
+from depose.segment import bound_plan, plan_chunks, segment_audio
 from support.regions import MapSegmenter, low, selected
 from support.frame_size import PRODUCER
 

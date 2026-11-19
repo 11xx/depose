@@ -3,9 +3,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from ai_transcribe.domain import Coverage, CoverageState, ErrorCode, Processing, ResultKind
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.surface import provide
+from depose.domain import Coverage, CoverageState, ErrorCode, Processing, ResultKind
+from depose.evidence import read_bytes, verify_bundle
+from depose.surface import provide
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker, records
@@ -95,7 +95,7 @@ def test_whisper_unskipped_modes_preserve_fixed_inputs(context, tmp_path, mode, 
 
 
 def test_region_policy_rejects_invalid_selection_bounds():
-    from ai_transcribe.region_policy import RegionPolicy
+    from depose.region_policy import RegionPolicy
 
     for mode, required, threshold in (("off", False, 0.0), ("observe", True, 1.0), ("gate", True, 0.5)):
         policy = RegionPolicy(mode=mode, requires_regions=required, vocal_threshold=threshold,
@@ -122,9 +122,9 @@ def test_region_policy_rejects_invalid_selection_bounds():
 
 
 def test_route_region_policy_applies_registry_and_engine_defaults(tmp_path, monkeypatch):
-    from ai_transcribe.local.assets import LocalPaths
-    from ai_transcribe.region_policy import route_region_policy
-    from ai_transcribe.request import Request
+    from depose.local.assets import LocalPaths
+    from depose.region_policy import route_region_policy
+    from depose.request import Request
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "default"))
     paths = LocalPaths(data=tmp_path / "explicit")

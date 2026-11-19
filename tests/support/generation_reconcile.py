@@ -1,6 +1,6 @@
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Processing
-from ai_transcribe.everyday import _records
+from depose.cloud import HTTPResponse
+from depose.domain import Processing
+from depose.everyday import _records
 from support.cloud_generation import Transport, execute, metadata
 
 

@@ -11,8 +11,8 @@ from pathlib import Path
 
 import zstandard as zstd
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe._archive import MEDIA
+from depose.evidence import read_bytes
+from depose._archive import MEDIA
 
 
 

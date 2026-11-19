@@ -1,6 +1,6 @@
 
 
-from ai_transcribe.settings import settings_path
+from depose.settings import settings_path
 
 
 def configure(text):

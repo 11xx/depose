@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.local.assets import LocalError, LocalPaths, file_digest
-from ai_transcribe.cli import main
-from ai_transcribe.local.executable import executable_status, register_executable, verify_executable
+from depose.local.assets import LocalError, LocalPaths, file_digest
+from depose.cli import main
+from depose.local.executable import executable_status, register_executable, verify_executable
 
 
 @pytest.fixture
@@ -83,7 +83,7 @@ def test_symlink_retarget_and_registration_tampering_are_refused(executable):
 
 def test_cli_registration_and_status(executable, monkeypatch, capsys):
     path, paths = executable
-    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("depose.local.cli.LocalPaths", lambda: paths)
     assert main(["local", "runtime", "register", "phonotope", str(path)]) == 0
     assert json.loads(capsys.readouterr().out)["kind"] == "pinned-executable"
     assert main(["local", "runtime", "status", "--verify"]) == 0

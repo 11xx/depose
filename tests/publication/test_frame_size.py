@@ -5,14 +5,14 @@ import subprocess
 import numpy as np
 import pytest
 
-from ai_transcribe.acquire import acquire_local
-from ai_transcribe.domain import EngineLimits, IdKind, OpaqueId
-from ai_transcribe.evidence import EvidenceWriter, verify_bundle
-from ai_transcribe.phonotope import _bundle, _map
-from ai_transcribe.prepare import prepare_audio
-from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter
-from ai_transcribe.segment import bound_plan, plan_chunks, segment_audio
+from depose.acquire import acquire_local
+from depose.domain import EngineLimits, IdKind, OpaqueId
+from depose.evidence import EvidenceWriter, verify_bundle
+from depose.phonotope import _bundle, _map
+from depose.prepare import prepare_audio
+from depose.region_policy import RegionPolicy
+from depose.regions import RegionSegmenter
+from depose.segment import bound_plan, plan_chunks, segment_audio
 from support.frame_parity_fixture import synthetic_bundle, write_documents
 from support.phonotope_fixture import summary, track
 from support.media_stages import FakeTools

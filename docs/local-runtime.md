@@ -5,7 +5,7 @@ and owned model files or manifests for borrowed snapshots. Asset management is e
 consume verified assets. Status, verification and preflight require no network
 and do not import an engine or load a model.
 
-`ai_transcribe.provider.provider_list` uses those observations for local route
+`depose.provider.provider_list` uses those observations for local route
 eligibility. CPU and CUDA runtime identities and model manifest digests are
 reported separately from hardware readiness. Catalog names `large-v3` and
 `turbo` refer to locally assigned friendly names; unnamed manifests can be
@@ -35,17 +35,17 @@ both runtime and model observations. Cached observations do not establish
 hardware readiness or authorize dispatch.
 
 ```bash
-ai-transcribe local runtime install faster-whisper --profile cuda
-ai-transcribe local runtime install faster-whisper --profile cpu
-ai-transcribe local runtime status
-ai-transcribe local runtime status --verify
-ai-transcribe local runtime prune
-ai-transcribe local runtime prune --yes
-ai-transcribe local model fetch --engine faster-whisper --repo example/whisper-model \
+depose local runtime install faster-whisper --profile cuda
+depose local runtime install faster-whisper --profile cpu
+depose local runtime status
+depose local runtime status --verify
+depose local runtime prune
+depose local runtime prune --yes
+depose local model fetch --engine faster-whisper --repo example/whisper-model \
   --revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --name example-model
-ai-transcribe local model import /path/to/converted-model --name example-model
-ai-transcribe local model verify example-model
-ai-transcribe local model verify
+depose local model import /path/to/converted-model --name example-model
+depose local model verify example-model
+depose local model verify
 ```
 
 `local install` explicitly downloads Python and wheels, using `uv` to install
@@ -83,10 +83,10 @@ exits; a leftover lock file does not indicate use. Sidecar lock files remain at
 stable paths outside runtime inventories and are retained by pruning.
 
 Runtime locations are
-`$XDG_DATA_HOME/ai-transcribe/local/runtimes/faster-whisper/<lock-digest>/`.
+`$XDG_DATA_HOME/depose/local/runtimes/faster-whisper/<lock-digest>/`.
 `env/bin/python` runs the worker; `interpreter/` contains the owned Python
 distribution. `runtime.json` records installation identity. Each lock in
-`src/ai_transcribe/local/locks/` has an input `.in`, hashed requirements `.txt`
+`src/depose/local/locks/` has an input `.in`, hashed requirements `.txt`
 and a JSON descriptor pinning the Python build, archive hash, distribution
 versions and requirements hash. The lock digest is SHA-256 over canonical JSON
 (UTF-8, sorted keys, compact separators, no non-finite numbers).
@@ -97,8 +97,8 @@ Resolve requirements explicitly with:
 uv pip compile --no-config --default-index https://pypi.org/simple \
   --python-version 3.12.15 --python-platform x86_64-unknown-linux-gnu \
   --only-binary :all: --generate-hashes --no-header --no-annotate \
-  src/ai_transcribe/local/locks/faster-whisper-cuda.in \
-  -o src/ai_transcribe/local/locks/faster-whisper-cuda.txt
+  src/depose/local/locks/faster-whisper-cuda.in \
+  -o src/depose/local/locks/faster-whisper-cuda.txt
 ```
 
 Use the corresponding CPU filenames for that profile. Updating a lock also
@@ -123,8 +123,8 @@ lock identity without requiring manual deletion.
 An external provider is registered explicitly by absolute executable path:
 
 ```bash
-ai-transcribe local runtime register phonotope /srv/tools/phonotope
-ai-transcribe local runtime status --verify
+depose local runtime register phonotope /srv/tools/phonotope
+depose local runtime status --verify
 ```
 
 Registration pins the resolved regular file, SHA-256, reported `--version`
@@ -150,7 +150,7 @@ the whole repository at an explicit 40-hex commit, checking repository identity,
 remote sizes, LFS SHA-256 or Git blob identities, and the complete local file
 inventory before publication. A failed or partial download publishes no model
 or friendly name. Model files live at
-`$XDG_CACHE_HOME/ai-transcribe/models/<manifest-digest>/`; the digest is SHA-256
+`$XDG_CACHE_HOME/depose/models/<manifest-digest>/`; the digest is SHA-256
 over the canonical manifest. Downloads and imports stage on the same filesystem
 and publish without replacing an existing model.
 Publication fsyncs every staged file and directory before rename, then fsyncs
@@ -161,8 +161,8 @@ bytes at the selected digest. Quarantine entries are excluded from the inventory
 listing and require deliberate operator cleanup.
 
 `models import DIR` requires `DIR/model-manifest.json`. A supplier can create
-it offline with `ai_transcribe.local.models.build_manifest(directory, repo=...,
-revision=...)` and `ai_transcribe.local.assets.write_json`. This observes the
+it offline with `depose.local.models.build_manifest(directory, repo=...,
+revision=...)` and `depose.local.assets.write_json`. This observes the
 files and records supplier-asserted repository provenance; it does not verify
 that an imported model originated at that remote revision. A supplied manifest
 must match every file before anything is copied. Symlinks, path traversal,
@@ -184,7 +184,7 @@ assets are `model.bin`, `config.json`, `tokenizer.json`,
 `vocabulary.txt`. The tokenizer must be a nonempty JSON object and is checked
 independently of the weights. Other model files are retained and hashed too.
 
-Friendly names in `$XDG_CONFIG_HOME/ai-transcribe/model-names.json` refer only
+Friendly names in `$XDG_CONFIG_HOME/depose/model-names.json` refer only
 to manifest digests. They never name a moving remote branch or tag. Resolve
 a friendly name when preparing a request and retain that digest throughout
 execution. `verify_model()` verifies the entire manifest and returns its path
@@ -241,9 +241,9 @@ when verified CPU assets exist, freeing GPU memory, or cloud.
 For example:
 
 ```bash
-ai-transcribe /srv/media/recording.webm --model faster-whisper:large-v3 \
+depose /srv/media/recording.webm --model faster-whisper:large-v3 \
   --profile cuda --compute-type int8_float16
-ai-transcribe /srv/media/recording.webm --model faster-whisper:large-v3 --profile cpu
+depose /srv/media/recording.webm --model faster-whisper:large-v3 --profile cpu
 ```
 
 The provider never silently changes device or precision after a resource
@@ -262,7 +262,7 @@ uses the conservative catalog requirement.
 
 ## Faster-whisper worker requests and output
 
-`ai_transcribe.local.launch.launch_worker(request_path, output_path,
+`depose.local.launch.launch_worker(request_path, output_path,
 profile=..., model_digest=..., compute_type=...)` runs an attempt inside the
 verified runtime. It validates the request, creates a fresh empty hub cache,
 sets offline hub flags and launches the owned interpreter with `-I -B`.
@@ -635,12 +635,12 @@ ASR and alignment workers run as separate processes, serially.
 Install both runtime families explicitly and register the two pinned models:
 
 ```bash
-ai-transcribe local runtime install cohere-transcribe --profile cuda
-ai-transcribe local runtime install qwen3-align --profile cuda
-ai-transcribe local model borrow --engine cohere-transcribe \
+depose local runtime install cohere-transcribe --profile cuda
+depose local runtime install qwen3-align --profile cuda
+depose local model borrow --engine cohere-transcribe \
   --repo CohereLabs/cohere-transcribe-03-2026 \
   --revision b1eacc2686a3d08ceaae5f24a88b1d519620bc09 --name cohere-transcribe
-ai-transcribe local model fetch --engine qwen3-align \
+depose local model fetch --engine qwen3-align \
   --repo Qwen/Qwen3-ForcedAligner-0.6B-hf \
   --revision c07281df297b9905d24a508279258cccf987a064 --name qwen3-align
 ```
@@ -678,8 +678,8 @@ uv pip compile --no-config --default-index https://pypi.org/simple \
   --index-strategy unsafe-best-match --emit-index-url \
   --python-version 3.12.15 --python-platform x86_64-unknown-linux-gnu \
   --only-binary :all: --generate-hashes --no-header --no-annotate \
-  src/ai_transcribe/local/locks/cohere-transcribe-cuda.in \
-  -o src/ai_transcribe/local/locks/cohere-transcribe-cuda.txt
+  src/depose/local/locks/cohere-transcribe-cuda.in \
+  -o src/depose/local/locks/cohere-transcribe-cuda.txt
 ```
 
 CPU uses the `/whl/cpu` index and CPU filenames. The Qwen family uses

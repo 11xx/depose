@@ -1,22 +1,22 @@
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe import cli, everyday
-from ai_transcribe.domain import EvidenceManifest, OpaqueId, Sha256
-from ai_transcribe.evidence import verify_bundle
+from depose.evidence import read_bytes
+from depose import cli, everyday
+from depose.domain import EvidenceManifest, OpaqueId, Sha256
+from depose.evidence import verify_bundle
 from support.provider_list import install_assets
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 from support.everyday import run_with
 from support.everyday import current, transcript, tree
 import json
 import tarfile
 import wave
-from ai_transcribe.inputs import output_directory
+from depose.inputs import output_directory
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.convert import verify_conversion
-from ai_transcribe.domain import Processing
+from depose.cloud import HTTPResponse
+from depose.convert import verify_conversion
+from depose.domain import Processing
 from support.media_stages import FakeTools
 from support.provider_surface import fake_worker, records
 import httpx
@@ -58,7 +58,7 @@ def test_cached_corrupt_bundle_refuses_without_new_inference(command, tmp_path, 
 
 
 def test_source_lookup_never_reads_uncontained_record_artifacts(tmp_path, monkeypatch):
-    from ai_transcribe.domain import Artifact, ErrorCode, EvidenceManifest, IdKind, Producer, ProviderFailure, Status
+    from depose.domain import Artifact, ErrorCode, EvidenceManifest, IdKind, Producer, ProviderFailure, Status
     manifest = EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), OpaqueId.mint(IdKind.JOB), Producer("example", "1"),
                                 Status(), records=(Artifact("records/../../outside.json", Sha256.of(b"example"), 7, "record"),))
     monkeypatch.setattr(everyday.disk, "open_directory", lambda *args, **kwargs: pytest.fail("uncontained path was opened"))
@@ -78,8 +78,8 @@ def test_concurrent_identical_commands_execute_one_job(command, tmp_path):
 def test_unattempted_submission_resumes_safely_from_output_index(command, tmp_path, capsys):
     argv, _, policy, store, tools, calls = command
     install_assets(policy, tmp_path, profile="cpu")
-    from ai_transcribe.inputs import inspect_source
-    from ai_transcribe.surface import admit, submit
+    from depose.inputs import inspect_source
+    from depose.surface import admit, submit
     source, info, metadata = inspect_source(argv[0], None, tools)
     directory = output_directory(Path(argv[2]), metadata)
     bundle = directory / "runs" / "run-example" / "evidence"
@@ -98,10 +98,10 @@ def test_unattempted_submission_resumes_safely_from_output_index(command, tmp_pa
 def test_finished_checkpoint_job_reuses_verified_evidence_before_dispatch(context, tmp_path, monkeypatch, capsys):
     """Replay a finished checkpoint job, but dispatch anew for changed media or a changed request."""
     from shutil import move
-    from ai_transcribe.domain import IdKind, json_bytes
-    from ai_transcribe.inputs import inspect_source
-    from ai_transcribe.jobs import AttemptOutcome
-    from ai_transcribe.provider import job_status
+    from depose.domain import IdKind, json_bytes
+    from depose.inputs import inspect_source
+    from depose.jobs import AttemptOutcome
+    from depose.provider import job_status
     from support import FIXTURES
 
     _, policy, store = context
@@ -177,8 +177,8 @@ def test_finished_checkpoint_job_reuses_verified_evidence_before_dispatch(contex
 
 def test_modern_directory_reuses_pre_layer_signature(context, tmp_path):
     """A finished paid job survives absent planning fields in its original directory signature."""
-    from ai_transcribe import engine
-    from ai_transcribe.domain import json_bytes
+    from depose import engine
+    from depose.domain import json_bytes
     from support.cloud import TransportTools
 
     request, policy, store = context
@@ -230,7 +230,7 @@ def test_local_worker_that_exits_without_output_reports_its_typed_problem(contex
     install_assets(policy, tmp_path, profile="cpu")
     run_with(monkeypatch, store=store, policy=policy, runner=FakeTools(duration=1), worker=lambda *args, **options: 1)
     assert cli.main([request["source.location"], "--output-dir", str(tmp_path / "output"), "--backend", "local"]) == 4
-    assert "ai-transcribe: worker-start-failed: Local worker produced no start evidence" in capsys.readouterr().err
+    assert "depose: worker-start-failed: Local worker produced no start evidence" in capsys.readouterr().err
 
 
 def test_use_case_runs_its_designated_cloud_model_instead_of_the_local_route(command, tmp_path, capsys):
@@ -248,13 +248,13 @@ def test_use_case_runs_its_designated_cloud_model_instead_of_the_local_route(com
 
 
 def test_everyday_reports_retries_fallback_exact_cost_and_reuse(context, tmp_path, monkeypatch, capsys):
-    from ai_transcribe import catalog
+    from depose import catalog
     request, policy, store = context
     models = ("microsoft/mai-transcribe-2", "example/steady")
     rows = tuple(next(row for row in catalog.cloud_candidates() if row.model == model) for model in models)
     monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
         "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", lambda _: None)
+    monkeypatch.setattr("depose.cloud.time.sleep", lambda _: None)
     calls = []
     def transport(payload):
         model = json.loads(payload.body)["model"]
@@ -300,7 +300,7 @@ def test_retry_wait_interrupt_preserves_cancelled_job_and_exports(context, tmp_p
         return HTTPResponse(http_status, b'{"error":{}}', headers={"retry-after": "2"})
     def interrupt(_):
         raise KeyboardInterrupt
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
+    monkeypatch.setattr("depose.cloud.time.sleep", interrupt)
     run_with(monkeypatch, store=store, policy=policy, runner=FakeTools(duration=1), http_transport=transport)
     assert cli.main([request["source.location"], "--output-dir", str(tmp_path / "output"), "--model", "openrouter:microsoft/mai-transcribe-2"]) != 0
     captured = capsys.readouterr()
@@ -344,7 +344,7 @@ def test_pcm_retention_change_reuses_job_and_retains_only_reference_pcm(command,
     output, report = transcript(capsys)
     assert current(output.parent)[0]["job_id"] == first["job_id"] and len(calls["http"]) == 1
     result = everyday.job_result(first["job_id"], store=store)
-    from ai_transcribe.everyday import _records
+    from depose.everyday import _records
     manifest, _ = _records(Path(result.data["custody_evidence"][-1]["bundle_dir"]))
     assert "reference-pcm" in {a.role for a in manifest.files}
     assert not {"acquired-media", "retained-audio"} & {a.role for a in manifest.files}
@@ -354,8 +354,8 @@ def test_pcm_retention_change_reuses_job_and_retains_only_reference_pcm(command,
 @pytest.mark.parametrize("kind", ["deleted", "failed"])
 def test_optional_custody_failure_warns_without_breaking_paid_job_reuse(command, tmp_path, monkeypatch, capsys, kind):
     from support.hold_deposit import HoldCLI
-    from ai_transcribe.custody import deposit_bundle, unregister_attachment
-    from ai_transcribe.domain import ReferenceIntegrity
+    from depose.custody import deposit_bundle, unregister_attachment
+    from depose.domain import ReferenceIntegrity
     argv, _, _, store, _, calls = command
     args = [*argv, "--model", "openai:gpt-transcribe"]
     assert cli.main(args) == 0
@@ -387,8 +387,8 @@ def test_cloud_fallback_uses_mock_http_and_reports_job_cost(command, capsys, mon
     argv, request, policy, store, tools, calls = command
     requests = []
     monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "example-test-key")
-    from ai_transcribe.cloud import HTTPTransport
-    monkeypatch.setattr("ai_transcribe.surface.HTTPTransport", HTTPTransport)
+    from depose.cloud import HTTPTransport
+    monkeypatch.setattr("depose.surface.HTTPTransport", HTTPTransport)
     real_client = httpx.Client
     def handler(request):
         requests.append(request)
@@ -424,14 +424,14 @@ def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command,
     monkeypatch.setenv("XDG_DATA_HOME", str(data))
     metadata = json.loads(read_bytes(Path(request["source.info_json"])))
     metadata["timestamp"] = Path(request["source.location"]).stat().st_mtime
-    old_directory = output_directory(data / "ai-transcribe", metadata)
+    old_directory = output_directory(data / "depose", metadata)
     old_directory.mkdir(parents=True)
     (old_directory / "transcript.bundle.json").write_bytes(b"unread v1 bundle")
     (old_directory / "transcript.md").write_bytes(b"retained v1 transcript")
     original = tree(old_directory)
     assert cli.main([request["source.location"]]) == 0
     path, _ = transcript(capsys)
-    assert path.parent == output_directory(data / "ai-transcribe" / "transcripts", metadata)
+    assert path.parent == output_directory(data / "depose" / "transcripts", metadata)
     assert tree(old_directory) == original
     assert len(calls["worker"]) == 1 and not calls["http"]
     assert cli.main(["evidence", "export", request["source.location"]]) == 0
@@ -445,7 +445,7 @@ def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command,
 
 def test_render_only_source_reports_ambiguous_and_missing_candidates(command, tmp_path, capsys, monkeypatch):
     import shutil
-    from ai_transcribe.domain import ErrorCode, ProviderFailure
+    from depose.domain import ErrorCode, ProviderFailure
     argv, request, policy, _, tools, calls = command
     install_assets(policy, tmp_path, profile="cpu")
     assert cli.main(argv) == 0
@@ -471,8 +471,8 @@ def test_render_only_source_reports_ambiguous_and_missing_candidates(command, tm
 
 
 def test_route_report_distinguishes_planned_attempted_and_final_outcomes():
-    from ai_transcribe.domain import CostEstimate, ErrorCode, EvidenceRecord, Fallback, IdKind, OpaqueId, Problem, Producer, Status
-    from ai_transcribe.everyday import _route_report, run_report
+    from depose.domain import CostEstimate, ErrorCode, EvidenceRecord, Fallback, IdKind, OpaqueId, Problem, Producer, Status
+    from depose.everyday import _route_report, run_report
 
     def evidence(kind, data, *, options=None, status=Processing.SUCCEEDED, fallbacks=()):
         return EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, Producer("example", "1"),
@@ -556,7 +556,7 @@ def test_route_report_distinguishes_planned_attempted_and_final_outcomes():
 
 
 def test_export_names_disambiguate_route_tails_and_stable_projection_identity():
-    from ai_transcribe.everyday import _names
+    from depose.everyday import _names
 
     def names(*routes):
         ids = [f"projection-{index:032x}" for index in range(len(routes))]
@@ -579,8 +579,8 @@ def test_export_names_disambiguate_route_tails_and_stable_projection_identity():
 
 
 def test_export_index_preserves_split_ownership_and_reads_retained_legacy_mapping(tmp_path):
-    from ai_transcribe.domain import ErrorCode, ProviderFailure
-    from ai_transcribe.everyday import _exports
+    from depose.domain import ErrorCode, ProviderFailure
+    from depose.everyday import _exports
 
     def read_index():
         try:
@@ -610,8 +610,8 @@ def test_export_index_preserves_split_ownership_and_reads_retained_legacy_mappin
 
 def test_usage_report_keeps_primary_supplier_authority_and_exact_cost_fields(tmp_path):
     from types import SimpleNamespace
-    from ai_transcribe.domain import EvidenceRecord, IdKind, Producer, Status
-    from ai_transcribe.everyday import _reports
+    from depose.domain import EvidenceRecord, IdKind, Producer, Status
+    from depose.everyday import _reports
 
     def record(kind, data):
         return EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, Producer("example", "1"), {}, Status(), (), data)
@@ -673,8 +673,8 @@ def test_usage_report_keeps_primary_supplier_authority_and_exact_cost_fields(tmp
 
 
 def test_run_report_requires_a_supplier_generation_and_unconfirmed_cost_before_reconciliation():
-    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status
-    from ai_transcribe.everyday import run_report
+    from depose.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status
+    from depose.everyday import run_report
 
     def evidence(kind, data):
         return EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, Producer("example", "1"), {}, Status(), (), data)
@@ -713,7 +713,7 @@ def test_run_report_requires_a_supplier_generation_and_unconfirmed_cost_before_r
 
 
 def test_cost_lines_keep_reuse_paid_and_unconfirmed_subtotals_distinct(tmp_path):
-    from ai_transcribe.everyday import cost_lines, run_report
+    from depose.everyday import cost_lines, run_report
 
     report = run_report([])
     idle = cost_lines(report, reused=False)
@@ -735,7 +735,7 @@ def test_cost_lines_keep_reuse_paid_and_unconfirmed_subtotals_distinct(tmp_path)
     assert "Task cost: $0 (reused job)" in reused and "Recorded job cost: unavailable" in reused
     assert "Reported cost subtotal: $0.002 (incomplete)" in reused
     assert not any("Latest reconciliation bundle" in line for line in reused)
-    assert reused[-1] == "Unconfirmed cost remains; run: ai-transcribe evidence reconcile <bundle>"
+    assert reused[-1] == "Unconfirmed cost remains; run: depose evidence reconcile <bundle>"
     route = tmp_path / "released result"
     current = cost_lines(unconfirmed, reused=True, bundle=route, include_hint=False)
     assert f"Latest reconciliation bundle: {route}" in current and current[-1] == "Task cost: $0 (reused job)"
@@ -743,8 +743,8 @@ def test_cost_lines_keep_reuse_paid_and_unconfirmed_subtotals_distinct(tmp_path)
 
 
 def test_render_owns_primary_aliases_and_correction_by_verified_reading(tmp_path, monkeypatch):
-    from ai_transcribe import everyday
-    from ai_transcribe.domain import EvidenceManifest, EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure, Status, TranscriptHeader
+    from depose import everyday
+    from depose.domain import EvidenceManifest, EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure, Status, TranscriptHeader
 
     directory = tmp_path / "exports-visible"
     a = tmp_path / "run-abcd1234-old" / "bundle"
@@ -865,8 +865,8 @@ def test_render_owns_primary_aliases_and_correction_by_verified_reading(tmp_path
 def test_everyday_run_reuses_only_verified_job_handles_and_keeps_exact_custody(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ai_transcribe import custody
-    from ai_transcribe.domain import (
+    from depose import custody
+    from depose.domain import (
         ErrorCode, EvidenceRecord, IdKind, Problem, Producer, ProviderEnvelope, ProviderFailure, Status, json_bytes,
     )
 
@@ -993,8 +993,8 @@ def test_everyday_run_reuses_only_verified_job_handles_and_keeps_exact_custody(t
 def test_everyday_run_admits_new_or_unattempted_work_with_exact_credentials_and_durable_index(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ai_transcribe.domain import IdKind, ProviderEnvelope, Status, json_bytes
-    from ai_transcribe.provider import ProviderPolicy
+    from depose.domain import IdKind, ProviderEnvelope, Status, json_bytes
+    from depose.provider import ProviderPolicy
 
     request = resolve(call={"source.location": "/example/input.webm"})
     previous, submitted = OpaqueId.mint(IdKind.JOB), OpaqueId.mint(IdKind.JOB)
@@ -1068,7 +1068,7 @@ def test_everyday_retention_routes_only_its_own_accounting_context(monkeypatch):
     from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from ai_transcribe import engine
+    from depose import engine
 
     qualified = resolve(call={"source.location": "/example/input.webm"})
     one = SimpleNamespace()

@@ -1,4 +1,4 @@
-from ai_transcribe.resolution import RoutePlan, resolve_plan
+from depose.resolution import RoutePlan, resolve_plan
 
 
 def plan(policy, *, duration=600, route=None):

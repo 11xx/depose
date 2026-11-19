@@ -5,12 +5,12 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from ai_transcribe import commands, engine
-from ai_transcribe.cli import main
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import EvidenceManifest, EvidenceRecord, IdKind, OpaqueId, Processing, Producer, Reference, ResultKind, Sha256, Status, json_bytes
-from ai_transcribe.evidence import EvidenceWriter, read_bytes
-from ai_transcribe.enrich import _copy_source
+from depose import commands, engine
+from depose.cli import main
+from depose.cloud import HTTPResponse
+from depose.domain import EvidenceManifest, EvidenceRecord, IdKind, OpaqueId, Processing, Producer, Reference, ResultKind, Sha256, Status, json_bytes
+from depose.evidence import EvidenceWriter, read_bytes
+from depose.enrich import _copy_source
 from support.cloud import TransportTools
 from support.convert import TIMED, UNTIMED, snapshot
 from support.media_stages import FakeTools

@@ -3,11 +3,11 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 from support.catalog import OPENROUTER_MAI_2
-from ai_transcribe.cloud import _native
-from ai_transcribe.cloud_timing import normalize
-from ai_transcribe.domain import TimingOrigin
+from depose.cloud import _native
+from depose.cloud_timing import normalize
+from depose.domain import TimingOrigin
 from support.cloud_timing import qualified
 from support.project import end, fixture, projection, start
 import support
@@ -146,8 +146,8 @@ def test_word_text_order_and_time_ownership_are_independent_guards(explicit):
 
 
 def test_supplier_text_segments_choose_valid_structure_or_preserve_fallback_lines():
-    from ai_transcribe.cloud_text import text_segments
-    from ai_transcribe.domain import ProviderFailure
+    from depose.cloud_text import text_segments
+    from depose.domain import ProviderFailure
 
     structured = [{"text": "first "}, {"text": "\t"}, {"text": " final", "speaker": 7}]
     try:
@@ -171,7 +171,7 @@ def test_supplier_text_segments_choose_valid_structure_or_preserve_fallback_line
 
 
 def test_word_assignment_checks_exact_owner_and_does_not_drop_extra_words():
-    from ai_transcribe.cloud_text import WordAssignmentError, assign_words
+    from depose.cloud_text import WordAssignmentError, assign_words
 
     def word(text, start, end):
         return {"word": text, "start": start, "end": end}

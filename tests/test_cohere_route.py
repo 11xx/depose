@@ -3,12 +3,12 @@ import json
 from pathlib import Path
 
 import pytest
-from ai_transcribe.domain import ErrorCode, Processing, ResultKind
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.local.models import verify_model
-from ai_transcribe.provider import ProviderBounds, provide, provider_list
-from ai_transcribe.resolution import RoutePlan, resolve_plan
-from ai_transcribe.surface import route_selector
+from depose.domain import ErrorCode, Processing, ResultKind
+from depose.evidence import read_bytes, verify_bundle
+from depose.local.models import verify_model
+from depose.provider import ProviderBounds, provide, provider_list
+from depose.resolution import RoutePlan, resolve_plan
+from depose.surface import route_selector
 from support.provider_list import install_assets
 from support.cohere_route import engine_worker, install
 from support.media_stages import FakeTools
@@ -52,7 +52,7 @@ def test_unset_language_records_unavailable_identification_without_loading_coher
 @pytest.mark.parametrize("mixed", [False, True])
 def test_language_pass_supplies_cohere_windows_and_keeps_unsupported_outcomes(context, tmp_path, monkeypatch, mixed):
     from types import SimpleNamespace
-    from ai_transcribe.local import worker as whisper_worker
+    from depose.local import worker as whisper_worker
     request, policy, store = context
     install(policy, tmp_path)
     whisper = tmp_path / "whisper"

@@ -5,9 +5,9 @@ import re
 import wave
 from dataclasses import replace
 
-from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, SampleClock, Status
-from ai_transcribe.segment import FixedSegmenter, minimum_samples
-from ai_transcribe.stage_tools import import_file, observe, record
+from depose.domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, SampleClock, Status
+from depose.segment import FixedSegmenter, minimum_samples
+from depose.stage_tools import import_file, observe, record
 
 from local_corpus import number
 

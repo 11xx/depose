@@ -11,10 +11,10 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe import catalog
-from ai_transcribe.catalog import presets
-from ai_transcribe.catalog.features import Advertised, Claim, Parameter
-from ai_transcribe.catalog.rows import (MediaPolicy, ModelCandidate, ModelCapabilities, Preset,
+from depose import catalog
+from depose.catalog import presets
+from depose.catalog.features import Advertised, Claim, Parameter
+from depose.catalog.rows import (MediaPolicy, ModelCandidate, ModelCapabilities, Preset,
                                         ShutdownAnnouncement, StructuredTimingQualification)
 
 SNAPSHOT_DATE = "2026-10-05"

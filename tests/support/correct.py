@@ -1,13 +1,13 @@
-from ai_transcribe.convert import read_projection
-from ai_transcribe.domain import EvidenceRecord, Utterance
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.provider import provide
+from depose.convert import read_projection
+from depose.domain import EvidenceRecord, Utterance
+from depose.evidence import read_bytes
+from depose.provider import provide
 import json
 from pathlib import Path
 
 
-from ai_transcribe.corrections import SCHEMA, TOKENIZER, UNICODE_POLICY
-from ai_transcribe.domain import EvidenceManifest
+from depose.corrections import SCHEMA, TOKENIZER, UNICODE_POLICY
+from depose.domain import EvidenceManifest
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker
@@ -55,8 +55,8 @@ def offline(monkeypatch):
         calls.append(args)
         raise AssertionError("corrections must not reach networks, credentials or processes")
     for target in ("socket.socket.connect", "socket.create_connection", "socket.getaddrinfo", "httpx.Client.send",
-                   "subprocess.Popen", "ai_transcribe.keys.resolve", "ai_transcribe.keys.source",
-                   "ai_transcribe.keys._ask"):
+                   "subprocess.Popen", "depose.keys.resolve", "depose.keys.source",
+                   "depose.keys._ask"):
         monkeypatch.setattr(target, refuse)
     return calls
 

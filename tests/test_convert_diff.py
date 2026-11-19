@@ -2,11 +2,11 @@ import json
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.convert import convert, descriptor_path, verify_conversion
-from ai_transcribe.domain import (ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer,
+from depose.evidence import read_bytes
+from depose.convert import convert, descriptor_path, verify_conversion
+from depose.domain import (ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer,
                                  ProviderFailure, Reference, Status, TranscriptHeader, TimingOrigin, Utterance)
-from ai_transcribe.evidence import EvidenceWriter
+from depose.evidence import EvidenceWriter
 
 PRODUCER = Producer("example-engine", "1")
 

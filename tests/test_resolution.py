@@ -2,15 +2,15 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe import catalog
-from ai_transcribe.domain import ErrorCode, ProviderEnvelope, ProviderFailure, Sha256, json_bytes
-from ai_transcribe.provider import ProviderBounds, provider_list
-from ai_transcribe.resolution import RoutePlan, cloud_fallback_allowed, resolve_plan
+from depose import catalog
+from depose.domain import ErrorCode, ProviderEnvelope, ProviderFailure, Sha256, json_bytes
+from depose.provider import ProviderBounds, provider_list
+from depose.resolution import RoutePlan, cloud_fallback_allowed, resolve_plan
 from support.provider_list import install_assets
 from support import catalog as synthetic
 from support.resolution import plan
-from ai_transcribe.resolution import first_refusal
-from ai_transcribe.surface import admit
+from depose.resolution import first_refusal
+from depose.surface import admit
 
 
 def test_local_first_then_eligible_preset_order(policy, tmp_path):
@@ -197,10 +197,10 @@ def test_catalog_without_one_top_positive_leaning_fails_use_case_validation(poli
         admit(policy.request.with_values({"source.location": 'example.wav', "routing.for": use_case}))
 
 
-def test_best_never_plans_mai_transcribe_1_5_even_when_mai_2_is_ineligible(policy, monkeypatch):
+def test_best_never_plans_mdepose_1_5_even_when_mai_2_is_ineligible(policy, monkeypatch):
     # Rejects a `best` preset that falls back from MAI-Transcribe 2 to 1.5.
-    from ai_transcribe import resolution
-    from ai_transcribe.provider import EligibilityCheck
+    from depose import resolution
+    from depose.provider import EligibilityCheck
 
     observe = resolution._observe
 
@@ -221,9 +221,9 @@ def test_best_never_plans_mai_transcribe_1_5_even_when_mai_2_is_ineligible(polic
         assert skipped['openrouter:example/predecessor'] == 'outside-preset'
 
 
-def test_explicit_model_plans_mai_transcribe_1_5(policy):
+def test_explicit_model_plans_mdepose_1_5(policy):
     # Rejects dropping MAI-Transcribe 1.5 from the catalog along with its preset role.
-    from ai_transcribe.surface import route_selector
+    from depose.surface import route_selector
 
     engine, model, _ = route_selector('openrouter:example/predecessor')
     response, resolved = plan(policy, route=f'{engine}:{model}')
@@ -347,11 +347,11 @@ def test_plan_orders_known_speeds_with_unknown_last_and_preserves_explicit_activ
 
 
 def test_local_route_selector_preserves_model_digest_engine_and_runtime_profile(tmp_path, monkeypatch):
-    from ai_transcribe import surface
-    from ai_transcribe.domain import CostEstimate, ErrorCode, ProviderFailure, Sha256
-    from ai_transcribe.local.assets import LocalError, LocalPaths
-    from ai_transcribe.provider import EligibilityCheck, ProviderPolicy, RouteObservation
-    from ai_transcribe.setups import resolve
+    from depose import surface
+    from depose.domain import CostEstimate, ErrorCode, ProviderFailure, Sha256
+    from depose.local.assets import LocalError, LocalPaths
+    from depose.provider import EligibilityCheck, ProviderPolicy, RouteObservation
+    from depose.setups import resolve
 
     explicit = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     default = LocalPaths(data=tmp_path / "def-data", cache=tmp_path / "def-cache", config=tmp_path / "def-config")
@@ -407,9 +407,9 @@ def test_local_route_selector_preserves_model_digest_engine_and_runtime_profile(
 
 
 def test_local_facts_require_exact_candidate_and_actionable_first_refusal():
-    from ai_transcribe.domain import CostEstimate
-    from ai_transcribe.provider import EligibilityCheck, RouteObservation
-    from ai_transcribe.resolution import SkippedRoute, _candidate, first_refusal, route_refusal
+    from depose.domain import CostEstimate
+    from depose.provider import EligibilityCheck, RouteObservation
+    from depose.resolution import SkippedRoute, _candidate, first_refusal, route_refusal
 
     model = catalog.LOCAL_CANDIDATES[0]
     base = RouteObservation("local:sample", "local", model.engine, model.model, "cpu", "digest",
@@ -448,8 +448,8 @@ def test_local_facts_require_exact_candidate_and_actionable_first_refusal():
 
 
 def test_provider_scope_checks_observation_date_and_boolean_credential_presence():
-    from ai_transcribe.provider import ProviderPolicy
-    from ai_transcribe.request import Request
+    from depose.provider import ProviderPolicy
+    from depose.request import Request
 
     request = Request.over({})
     policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openai": False, "openrouter": True})
@@ -463,9 +463,9 @@ def test_provider_scope_checks_observation_date_and_boolean_credential_presence(
 
 
 def test_cloud_candidates_keep_backend_identity_and_unbounded_hints(tmp_path):
-    from ai_transcribe import provider
-    from ai_transcribe.provider import Audio, ProviderPolicy
-    from ai_transcribe.setups import resolve
+    from depose import provider
+    from depose.provider import Audio, ProviderPolicy
+    from depose.setups import resolve
 
     view = catalog.read_view()
     unlimited = next(row for row in view.rows if row.backend == "openai" and row.capabilities.language_hints is None)

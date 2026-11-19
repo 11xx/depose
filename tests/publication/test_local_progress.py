@@ -4,10 +4,10 @@ import json
 import sys
 import time
 
-from ai_transcribe import cli, surface
-from ai_transcribe.adapters import local as adapter
-from ai_transcribe.domain import Processing
-from ai_transcribe.evidence import read_bytes
+from depose import cli, surface
+from depose.adapters import local as adapter
+from depose.domain import Processing
+from depose.evidence import read_bytes
 from support.everyday import run_with
 from support.media_stages import FakeTools
 from support.provider_list import install_assets

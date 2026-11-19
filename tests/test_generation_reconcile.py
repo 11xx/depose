@@ -1,15 +1,15 @@
 import json
 from pathlib import Path
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe import cli
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.cloud_generation import GenerationLookup
-from ai_transcribe.domain import IdKind, OpaqueId, Processing, Producer, ProviderFailure
-from ai_transcribe.evidence import EvidenceWriter, verify_bundle
-from ai_transcribe.generation_reconcile import reconcile_bundle
-from ai_transcribe.everyday import _route_report, render
-from ai_transcribe.result import envelope_exit_code as exit_code
+from depose.evidence import read_bytes
+from depose import cli
+from depose.cloud import HTTPResponse
+from depose.cloud_generation import GenerationLookup
+from depose.domain import IdKind, OpaqueId, Processing, Producer, ProviderFailure
+from depose.evidence import EvidenceWriter, verify_bundle
+from depose.generation_reconcile import reconcile_bundle
+from depose.everyday import _route_report, render
+from depose.result import envelope_exit_code as exit_code
 from support.cloud_generation import Transport, execute, metadata
 from support.generation_reconcile import records, snapshot, source_bundle
 
@@ -81,7 +81,7 @@ def test_command_dispatch_and_source_storage_guards(context, tmp_path, monkeypat
     source = source_bundle(context)
     before = snapshot(source)
     transport = Transport(lookup=metadata)
-    monkeypatch.setattr("ai_transcribe.generation_reconcile.HTTPTransport", lambda **kwargs: transport)
+    monkeypatch.setattr("depose.generation_reconcile.HTTPTransport", lambda **kwargs: transport)
     destination = tmp_path / "cli-contribution"
     assert cli.main(["evidence", "reconcile", str(source), "--bundle-dir", str(destination), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
@@ -134,12 +134,12 @@ def test_cancellation_does_not_confirm_zeros_in_unvisited_requests(context):
 
 
 def test_oldest_dispatch_is_queried_first_without_reassigning_reservations(tmp_path, monkeypatch):
-    from ai_transcribe.cloud_generation import reconcile
-    from ai_transcribe.domain import EvidenceRecord, Status
-    from ai_transcribe.engines import CloudBudget
-    from ai_transcribe.stage_tools import record
+    from depose.cloud_generation import reconcile
+    from depose.domain import EvidenceRecord, Status
+    from depose.engines import CloudBudget
+    from depose.stage_tools import record
     clock, calls = [0.0], []
-    monkeypatch.setattr("ai_transcribe.cloud_generation.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("depose.cloud_generation.time.monotonic", lambda: clock[0])
     def lookup(identifier):
         calls.append(identifier)
         clock[0] += 1
@@ -164,16 +164,16 @@ def test_oldest_dispatch_is_queried_first_without_reassigning_reservations(tmp_p
 
 def test_timed_phase_awaits_missing_records_only_for_succeeded_requests(tmp_path, monkeypatch):
     # Rejects spending a timed job's allowance on a failed request's record, which carries no timing to confirm.
-    from ai_transcribe.cloud_generation import reconcile
-    from ai_transcribe.domain import EvidenceRecord, Status
-    from ai_transcribe.engines import CloudBudget
-    from ai_transcribe.stage_tools import record
+    from depose.cloud_generation import reconcile
+    from depose.domain import EvidenceRecord, Status
+    from depose.engines import CloudBudget
+    from depose.stage_tools import record
     clock, calls = [0.0], []
     def sleep(seconds):
         clock[0] += seconds
-    monkeypatch.setattr("ai_transcribe.cloud_generation._next_query", 0.0)
-    monkeypatch.setattr("ai_transcribe.cloud_generation.time.monotonic", lambda: clock[0])
-    monkeypatch.setattr("ai_transcribe.cloud_generation.time.sleep", sleep)
+    monkeypatch.setattr("depose.cloud_generation._next_query", 0.0)
+    monkeypatch.setattr("depose.cloud_generation.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("depose.cloud_generation.time.sleep", sleep)
     def lookup(identifier):
         calls.append(identifier)
         late = identifier == "gen-succeeded" and calls.count(identifier) <= 4
@@ -223,7 +223,7 @@ def test_timed_in_job_phase_scales_with_the_job_unless_disabled(tmp_path):
 
 
 def test_a_request_disables_only_in_job_lookups_and_the_hint_names_the_bundle(context, tmp_path, capsys):
-    from ai_transcribe.everyday import _cost
+    from depose.everyday import _cost
     in_job = Transport(lookup=lambda _: pytest.fail("disabled in-job lookup dispatched"))
     result, source = execute(context, in_job, {"cloud.generation_lookup_max_seconds": 0})
     assert result.status.processing is Processing.SUCCEEDED
@@ -232,15 +232,15 @@ def test_a_request_disables_only_in_job_lookups_and_the_hint_names_the_bundle(co
     assert lookup.data["state"] == "lookup-disabled" and lookup.options["job_seconds"] == 0
     _cost(records(source), reused=False, bundle=Path("/srv/media/Example bundle"))
     assert capsys.readouterr().err.splitlines()[-1] == (
-        "Unconfirmed cost remains; run: ai-transcribe evidence reconcile '/srv/media/Example bundle'")
+        "Unconfirmed cost remains; run: depose evidence reconcile '/srv/media/Example bundle'")
     assert cli.main(["evidence", "export", str(source), "--output-dir", str(tmp_path / "exports")]) == 0
-    assert capsys.readouterr().err.splitlines()[-1].endswith(f"ai-transcribe evidence reconcile {source}")
+    assert capsys.readouterr().err.splitlines()[-1].endswith(f"depose evidence reconcile {source}")
     later = Transport(lookup=lambda identifier: metadata(identifier, 0))
     reconciled = reconcile_bundle(source, bundle_dir=tmp_path / "later", transport=later)
     assert later.events == [("lookup", "gen-example")]
     assert reconciled.data["actual_cost_usd"] == 0
     _cost(records(tmp_path / "later"), reused=False)
-    assert "ai-transcribe evidence reconcile" not in capsys.readouterr().err
+    assert "depose evidence reconcile" not in capsys.readouterr().err
     # Only the latest bound receipt can turn the original reservation into confirmed spend.
     assert cli.main(["evidence", "view", str(source)]) == 0
     prior, = json.loads(capsys.readouterr().out)["readings"]
@@ -256,7 +256,7 @@ def test_a_request_disables_only_in_job_lookups_and_the_hint_names_the_bundle(co
 
 
 def test_reuse_names_latest_reconciliation_bundle(context, tmp_path, capsys):
-    from ai_transcribe.everyday import _cost
+    from depose.everyday import _cost
     source = source_bundle(context)
     first = tmp_path / "first"
     reconcile_bundle(source, bundle_dir=first, transport=Transport(lookup=lambda _: HTTPResponse(401, b'{"error":{}}')))
@@ -268,14 +268,14 @@ def test_reuse_names_latest_reconciliation_bundle(context, tmp_path, capsys):
     assert f"Latest reconciliation bundle: {first}" not in stderr
     assert "Recorded job cost: unavailable" in stderr
     assert "Confirmed cost subtotal: $0.003 (incomplete)" in stderr
-    assert "ai-transcribe evidence reconcile" not in stderr
+    assert "depose evidence reconcile" not in stderr
     assert verify_bundle(latest) == ()
 
 
 def test_reconciliation_reads_only_confirmed_lookups_and_dispatched_reservations():
     from dataclasses import replace
-    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure, Reference, Status
-    from ai_transcribe.generation_reconcile import _confirmed_cache, _retained_budget
+    from depose.domain import EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure, Reference, Status
+    from depose.generation_reconcile import _confirmed_cache, _retained_budget
 
     def record(kind, data):
         return EvidenceRecord(OpaqueId.mint(IdKind.RECORD), kind, Producer("fixture", "1"), {}, Status(), (), data)
@@ -320,10 +320,10 @@ def test_reconciliation_reads_only_confirmed_lookups_and_dispatched_reservations
 
 def test_reconciliation_publishes_only_after_source_and_reservation_identity_are_bound(tmp_path, monkeypatch):
     from dataclasses import replace
-    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure, Reference, Sha256, Status
-    from ai_transcribe.evidence import EvidenceWriter, read_bytes, verify_bundle
-    from ai_transcribe.everyday import _records
-    from ai_transcribe.generation_reconcile import reconcile_bundle
+    from depose.domain import EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure, Reference, Sha256, Status
+    from depose.evidence import EvidenceWriter, read_bytes, verify_bundle
+    from depose.everyday import _records
+    from depose.generation_reconcile import reconcile_bundle
 
     producer = Producer("fixture", "1")
 
@@ -376,7 +376,7 @@ def test_reconciliation_publishes_only_after_source_and_reservation_identity_are
     for phase, sequence in (("before", iter([other_manifest, other_manifest])),
                             ("during", iter([body, other_manifest]))):
         with monkeypatch.context() as patch:
-            patch.setattr("ai_transcribe.generation_reconcile._manifest_bytes", lambda _: next(sequence))
+            patch.setattr("depose.generation_reconcile._manifest_bytes", lambda _: next(sequence))
             with pytest.raises(ProviderFailure) as refusal:
                 reconcile_bundle(source, bundle_dir=tmp_path / phase, transport=no_lookup)
         assert refusal.value.problem.field == "source" and phase in refusal.value.problem.message

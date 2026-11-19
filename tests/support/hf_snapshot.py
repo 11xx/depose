@@ -4,10 +4,10 @@ import hashlib
 
 import pytest
 
-from ai_transcribe.local.assets import LocalPaths
-from ai_transcribe.local.families import MODEL_PINS, REQUIRED
-from ai_transcribe.local.models import RemoteFile
-from ai_transcribe.local.snapshot import borrow_snapshot
+from depose.local.assets import LocalPaths
+from depose.local.families import MODEL_PINS, REQUIRED
+from depose.local.models import RemoteFile
+from depose.local.snapshot import borrow_snapshot
 
 
 @pytest.fixture

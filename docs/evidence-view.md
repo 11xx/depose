@@ -1,14 +1,14 @@
 # Evidence for programs
 
-Send an [ai-transcribe request](request.md) as JSON on standard input. Set
+Send an [depose request](request.md) as JSON on standard input. Set
 `output.retention` to `evidence` and provide a source and bundle directory.
 The request and audio need separate inputs when the request uses stdin.
 
 ```sh
-ai-transcribe run --setup evidence --request - --json < request.json
-ai-transcribe evidence view BUNDLE --manifest-sha256 DIGEST
-ai-transcribe evidence verify BUNDLE --json
-ai-transcribe evidence read BUNDLE MEMBER --manifest-sha256 DIGEST
+depose run --setup evidence --request - --json < request.json
+depose evidence view BUNDLE --manifest-sha256 DIGEST
+depose evidence verify BUNDLE --json
+depose evidence read BUNDLE MEMBER --manifest-sha256 DIGEST
 ```
 
 The run returns `ai-transcribe-result/1`. Its `bundle` is null until a bundle
@@ -107,7 +107,7 @@ references with a `path` identify records available through `read`.
 ## External synthesis
 
 ```sh
-ai-transcribe evidence synthesize BUNDLE --input synthesis.json --bundle-dir NEW_BUNDLE
+depose evidence synthesize BUNDLE --input synthesis.json --bundle-dir NEW_BUNDLE
 ```
 
 Supply an `ai-transcribe-synthesis/1` document (up to 8 MiB).

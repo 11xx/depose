@@ -8,19 +8,19 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.cli import main
-from ai_transcribe.local.assets import (
+from depose.cli import main
+from depose.local.assets import (
     MODEL_ACQUISITION, MODEL_MANIFEST, LocalError, digest, read_json, write_json,
 )
-from ai_transcribe.local.models import (
+from depose.local.models import (
     build_manifest, fetch_model, import_model, model_status, verify_model,
 )
-from ai_transcribe.local.preflight import preflight
-from ai_transcribe.local.runtime import (
+from depose.local.preflight import preflight
+from depose.local.runtime import (
     LOCKS, install_runtime, load_lock, prune_runtimes, runtime_lock, runtime_status, verify_runtime,
 )
 from support.local_assets import REVISION, REPO, MODEL_FILES, FakeFetcher, fake_installer, model_directory, asset_identity
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 
 
 def test_fetch_pins_every_file_and_retains_licence(paths):
@@ -107,7 +107,7 @@ def test_model_files_are_synced_before_rename_and_parent_after(paths, monkeypatc
 def test_model_sync_failure_publishes_no_directory_or_name(paths, monkeypatch):
     def fail(root):
         raise OSError("Example fsync failure")
-    monkeypatch.setattr("ai_transcribe.local.models._sync_model", fail)
+    monkeypatch.setattr("depose.local.models._sync_model", fail)
     with pytest.raises(LocalError):
         fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="example-model")
     assert not list(paths.models.glob("[0-9a-f]*"))
@@ -172,7 +172,7 @@ def test_install_records_owned_identity_and_is_idempotent(paths, profile):
     assert Path(result["path"]) == paths.runtimes / "faster-whisper" / lock_digest
     assert result["record"]["versions"] == lock["distributions"]
     assert requirements.read_text().count("--hash=sha256:") >= len(lock["distributions"])
-    package = Path(result["path"]) / result["record"]["site_packages"] / "ai_transcribe/local"
+    package = Path(result["path"]) / result["record"]["site_packages"] / "depose/local"
     assert (package / "__init__.py").is_file()
     assert asset_identity(verify_runtime(profile, paths=paths)) == asset_identity(result)
     assert asset_identity(install_runtime(profile, paths=paths, installer=installer)) == asset_identity(result)
@@ -218,7 +218,7 @@ def test_failed_repair_retains_prior_assets(paths):
 def test_packaged_worker_drift_refuses_assets_and_reinstall_repairs(paths, monkeypatch):
     installed = install_runtime("cpu", paths=paths, installer=fake_installer)
     model = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
-    monkeypatch.setattr("ai_transcribe.local.runtime._worker_digest", lambda: "b" * 64)
+    monkeypatch.setattr("depose.local.runtime._worker_digest", lambda: "b" * 64)
     with pytest.raises(LocalError, match="packaged worker") as error:
         preflight("cpu", model["manifest_digest"], paths=paths)
     assert error.value.code == "engine-not-installed"
@@ -231,7 +231,7 @@ def test_packaged_worker_drift_refuses_assets_and_reinstall_repairs(paths, monke
 
 
 def test_lock_hash_mismatch_never_calls_installer(paths, tmp_path):
-    from ai_transcribe.local.runtime import LOCKS
+    from depose.local.runtime import LOCKS
     import shutil
 
     locks = tmp_path / "locks"
@@ -282,8 +282,8 @@ def test_preflight_checks_tokenizer_even_if_manifest_inventory_omits_it(paths):
 
 
 def test_observations_and_preflight_reuse_inventory_hashes(paths, monkeypatch):
-    from ai_transcribe.local import assets
-    from ai_transcribe.provider import ProviderPolicy, provider_list
+    from depose.local import assets
+    from depose.provider import ProviderPolicy, provider_list
     install_runtime("cpu", paths=paths, installer=fake_installer)
     model = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="large-v3")
     calls = []
@@ -334,8 +334,8 @@ def test_explicit_cli_verification_bypasses_successful_cache(paths, monkeypatch,
     install_runtime("cpu", paths=paths, installer=fake_installer)
     fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher(), name="example-model")
     assert runtime_status(paths)[0]["verified"] and model_status(paths)[0]["verified"]
-    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
-    monkeypatch.setattr("ai_transcribe.local.assets.file_digest", lambda path: "0" * 64)
+    monkeypatch.setattr("depose.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("depose.local.assets.file_digest", lambda path: "0" * 64)
     assert main(["local", "runtime", "status"]) == 0
     cached = json.loads(capsys.readouterr().out)
     assert cached["runtimes"][0]["verified"] and cached["models"][0]["verified"]
@@ -350,7 +350,7 @@ def test_explicit_cli_verification_bypasses_successful_cache(paths, monkeypatch,
 
 
 def test_inventory_changed_during_hash_is_never_cached_as_verified(paths, monkeypatch):
-    from ai_transcribe.local import assets
+    from depose.local import assets
     model = fetch_model(REPO, REVISION, paths=paths, fetcher=FakeFetcher())
     for record in paths.verifications.glob("*.json"):
         record.unlink()
@@ -371,8 +371,8 @@ def test_inventory_changed_during_hash_is_never_cached_as_verified(paths, monkey
 
 
 def test_asset_cli_dispatch_leaves_transcription_path_unused(paths, monkeypatch, capsys):
-    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
-    monkeypatch.setattr("ai_transcribe.cli.bare", lambda argv: pytest.fail("transcription dispatched"))
+    monkeypatch.setattr("depose.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("depose.cli.bare", lambda argv: pytest.fail("transcription dispatched"))
     assert main(["local", "runtime", "status"]) == 0
     assert json.loads(capsys.readouterr().out) == {"models": [], "runtimes": [], "executables": []}
     assert main(["local", "model", "verify", "example-model"]) == 1
@@ -380,7 +380,7 @@ def test_asset_cli_dispatch_leaves_transcription_path_unused(paths, monkeypatch,
 
 
 def test_cli_import_and_verify(paths, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("depose.local.cli.LocalPaths", lambda: paths)
     root = model_directory(tmp_path)
     assert main(["local", "model", "import", str(root), "--name", "example-model"]) == 0
     model = json.loads(capsys.readouterr().out)
@@ -393,8 +393,8 @@ def test_cli_import_and_verify(paths, tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize("profile", ["cpu", "cuda"])
 def test_cli_install_summary_and_full_identity(paths, monkeypatch, capsys, profile):
-    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
-    monkeypatch.setattr("ai_transcribe.local.cli.install_runtime",
+    monkeypatch.setattr("depose.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("depose.local.cli.install_runtime",
                         lambda profile, paths, engine: install_runtime(profile, paths=paths, engine=engine, installer=fake_installer))
     arguments = ["local", "runtime", "install", "faster-whisper", "--profile", profile]
     assert main(arguments) == 0
@@ -503,7 +503,7 @@ def test_install_refuses_runtime_held_by_worker(paths):
 
 
 def test_cli_prune_requires_yes_and_reports_in_use(paths, monkeypatch, capsys):
-    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("depose.local.cli.LocalPaths", lambda: paths)
     root = paths.runtimes / "faster-whisper" / ("b" * 64)
     root.mkdir(parents=True)
     assert main(["local", "runtime", "prune"]) == 0

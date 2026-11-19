@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe import catalog, cli, commands, engine
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.setups import resolve
-from ai_transcribe.settings import settings_path
-from ai_transcribe.surface import run, submit
+from depose import catalog, cli, commands, engine
+from depose.cloud import HTTPResponse
+from depose.evidence import read_bytes
+from depose.setups import resolve
+from depose.settings import settings_path
+from depose.surface import run, submit
 from support.catalog import OPENAI_GPT_TRANSCRIBE, OPENROUTER_MAI_2
 from support.cloud import TransportTools
 from support.media_stages import FakeTools
@@ -57,7 +57,7 @@ def test_help_list_and_atomic_mutations(capsys, monkeypatch):
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patch:
-        patch.setattr("ai_transcribe._durability.os.replace", interrupted)
+        patch.setattr("depose._durability.os.replace", interrupted)
         assert cli.main(["dictionary", "add", "Interruptedword"]) == 130
     assert path.read_bytes() == before
     assert not list(path.parent.glob("*.partial"))
@@ -223,7 +223,7 @@ def test_notes_and_old_pending_job(context, monkeypatch, capsys, isolated_proces
     assert cli.main(["run", source, "--setup", "notes", "--model", RELAY, "--json"]) == 0
     notes = json.loads(capsys.readouterr().out)
     assert notes["bundle"] is None and notes["text"] == CORRECTED
-    ledger = isolated_process.root / "state/ai-transcribe/usage.jsonl"
+    ledger = isolated_process.root / "state/depose/usage.jsonl"
     assert TERM not in ledger.read_text()
     result = run(submission.job_id, store=store, policy=policy, runner=TransportTools(duration=2), http_transport=transport)
     assert result.data["manifest_sha256"]

@@ -9,10 +9,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from ai_transcribe.local import transformer_worker as worker
-from ai_transcribe.local.assets import LocalPaths, write_json
-from ai_transcribe.local.runtime import install_runtime, load_lock, verify_runtime
-from ai_transcribe.local.launch import worker_environment
+from depose.local import transformer_worker as worker
+from depose.local.assets import LocalPaths, write_json
+from depose.local.runtime import install_runtime, load_lock, verify_runtime
+from depose.local.launch import worker_environment
 from support.local_assets import asset_identity, fake_installer
 from support.transformer_worker import records
 
@@ -31,7 +31,7 @@ def tensor(values):
 
 
 def test_transformer_yields_under_cuda_pressure_after_completed_chunk(job, monkeypatch):
-    from ai_transcribe.local import gpu
+    from depose.local import gpu
     request = json.loads(job["request_path"].read_text())
     first = request["chunks"][0]
     request["chunks"].append({**first, "id": "second-window", "core_start": 2., "core_end": 2.5})
@@ -277,7 +277,7 @@ def test_generation_budget_scales_with_pcm_duration_and_keeps_outer_limit(genera
 @pytest.mark.parametrize("text,unit", [(" Repeat this! repeat this, REPEAT THIS.", "word"),
     ("你好世界你好世界你好世界", "character"), ("こんにちはこんにちはこんにちは", "character")])
 def test_worker_records_typed_repetition_without_trimming_text(job, monkeypatch, text, unit):
-    from ai_transcribe.local.hypotheses import RepetitionObservation
+    from depose.local.hypotheses import RepetitionObservation
     class Backend:
         def infer(self, audio, language):
             return {"text": text, "raw": [text]}

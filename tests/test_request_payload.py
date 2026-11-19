@@ -1,14 +1,14 @@
 import base64
 import pytest
-from ai_transcribe import ogg_serial
-from ai_transcribe.cloud import _multipart
-from ai_transcribe.domain import IdKind, OpaqueId, Sha256, ProviderFailure, json_bytes
-from ai_transcribe.request_payload import assemble, recipe, validate, reconstruct_request
-from ai_transcribe.evidence import verify_bundle
+from depose import ogg_serial
+from depose.cloud import _multipart
+from depose.domain import IdKind, OpaqueId, Sha256, ProviderFailure, json_bytes
+from depose.request_payload import assemble, recipe, validate, reconstruct_request
+from depose.evidence import verify_bundle
 from support.evidence import writer
 import json
 from pathlib import Path
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 
 
 def plan_path():
@@ -106,10 +106,10 @@ def test_literal_historical_request_reconstruction_is_byte_preserving(tmp_path):
 @pytest.mark.parametrize("mode", ["digest", "full"])
 @pytest.mark.parametrize("route", ["openai:gpt-transcribe", "openrouter:microsoft/mai-transcribe-2"])
 def test_caller_retention_is_recorded_without_embedding_job_store_audio(context, route, mode):
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.provider import provide
-    from ai_transcribe.request_payload import reconstruct_snapshot
-    from ai_transcribe.domain import Processing
+    from depose.cloud import HTTPResponse
+    from depose.provider import provide
+    from depose.request_payload import reconstruct_snapshot
+    from depose.domain import Processing
     from support.cloud import TransportTools
     from support.provider_surface import records
 
@@ -155,7 +155,7 @@ def test_caller_retention_is_recorded_without_embedding_job_store_audio(context,
 
 
 def test_audio_free_recipe_preserves_the_exact_wire_and_all_retained_fields():
-    from ai_transcribe.request_payload import recipe
+    from depose.request_payload import recipe
 
     plan = plan_path()
     audio = b"\x01\x02"
@@ -201,7 +201,7 @@ def test_audio_free_recipe_preserves_the_exact_wire_and_all_retained_fields():
 
 def test_recipe_validation_refuses_invalid_typed_members_before_assembly():
     from copy import deepcopy
-    from ai_transcribe.request_payload import assemble, recipe, validate
+    from depose.request_payload import assemble, recipe, validate
 
     plan = plan_path()
     audio = b"ab"
@@ -264,9 +264,9 @@ def test_recipe_validation_refuses_invalid_typed_members_before_assembly():
 
 def test_request_regeneration_checks_exact_transport_adaptation_and_codec_arguments(tmp_path, monkeypatch):
     from subprocess import CompletedProcess
-    from ai_transcribe import custody
-    from ai_transcribe.domain import EvidenceRecord, Reference
-    from ai_transcribe.request_payload import regenerate, reconstruct_snapshot
+    from depose import custody
+    from depose.domain import EvidenceRecord, Reference
+    from depose.request_payload import regenerate, reconstruct_snapshot
     from support.evidence import PRODUCER
 
     encoded = bytes.fromhex("4f676753000200000000000000007856341200000000e3080a7f0203026162636465")
@@ -354,7 +354,7 @@ def test_request_regeneration_checks_exact_transport_adaptation_and_codec_argume
 
 
 def test_snapshot_reconstruction_checks_legacy_digest_and_length_independently(tmp_path):
-    from ai_transcribe.request_payload import reconstruct_snapshot
+    from depose.request_payload import reconstruct_snapshot
 
     directory = tmp_path / "snapshot"
     raw = b'{"synthetic":"historical request"}'
@@ -380,8 +380,8 @@ def test_snapshot_reconstruction_checks_legacy_digest_and_length_independently(t
 
 
 def test_request_reconstruction_requires_an_inventoried_http_role(tmp_path):
-    from ai_transcribe.domain import ErrorCode, ProviderFailure
-    from ai_transcribe.request_payload import reconstruct_request
+    from depose.domain import ErrorCode, ProviderFailure
+    from depose.request_payload import reconstruct_request
     from support.evidence import writer
 
     bundle = tmp_path / "bundle"

@@ -1,10 +1,10 @@
 from pathlib import Path
 import json
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure, ResultKind
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import enrich, provide, run
+from depose.evidence import read_bytes
+from depose.domain import ErrorCode, Processing, ProviderFailure, ResultKind
+from depose.evidence import verify_bundle
+from depose.provider import enrich, provide, run
 from support.cohere_route import install, engine_worker
 from support.media_stages import FakeTools
 from support.provider_surface import records
@@ -69,8 +69,8 @@ def test_failed_followup_keeps_prior_aligned_units_and_supplier(context, tmp_pat
 
 def test_language_only_contribution_does_not_decode_text(context, tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from ai_transcribe.local import worker as whisper_worker
-    from ai_transcribe.local.models import verify_model
+    from depose.local import worker as whisper_worker
+    from depose.local.models import verify_model
     from support.provider_list import install_assets
     from support.provider_surface import fake_worker
     request, policy, store = context
@@ -110,7 +110,7 @@ def test_language_only_contribution_does_not_decode_text(context, tmp_path, monk
 
 @pytest.mark.parametrize("format", ["md", "vtt", "srt", "segments-jsonl"])
 def test_conversions_select_contribution_and_retain_unit_suppliers_without_source(context, tmp_path, monkeypatch, format):
-    from ai_transcribe.convert import convert, verify_conversion
+    from depose.convert import convert, verify_conversion
     request, policy, store = context
     install(policy, tmp_path)
     request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
@@ -124,14 +124,14 @@ def test_conversions_select_contribution_and_retain_unit_suppliers_without_sourc
     descriptor = convert(destination, format=format, output=output)
     assert str(descriptor.source.projection_id) == result.data["projection_id"]
     assert descriptor.converter.options["timing_quality"] == ["aligned"]
-    from ai_transcribe.convert import unit_provenance
+    from depose.convert import unit_provenance
     units = unit_provenance(destination, descriptor)
     assert units and all(u["text"] != u["timing"] and u["language"] for u in units.values())
     assert verify_conversion(destination, output) == ()
 
 
 def test_unavailable_later_pass_is_recorded_without_discarding_text(context, tmp_path, monkeypatch):
-    from ai_transcribe.local.assets import LocalError
+    from depose.local.assets import LocalError
     request, policy, store = context
     install(policy, tmp_path)
     request = request.with_values({"routing.model": "cohere-transcribe:cohere-transcribe", "hints.languages": ("pt",)})
@@ -141,7 +141,7 @@ def test_unavailable_later_pass_is_recorded_without_discarding_text(context, tmp
     def unavailable(*args, **kwargs):
         raise LocalError("engine-not-installed", "Example absent aligner", "Install the aligner explicitly.")
 
-    monkeypatch.setattr("ai_transcribe.enrich.auxiliary_route", unavailable)
+    monkeypatch.setattr("depose.enrich.auxiliary_route", unavailable)
     result = enrich(original.job_id, align=True, language="pt", store=store, policy=policy,
                     runner=FakeTools(duration=3), worker=lambda *args, **kwargs: pytest.fail("unavailable pass ran"))
     assert result.status.result_kind is ResultKind.PARTIAL
@@ -153,7 +153,7 @@ def test_unavailable_later_pass_is_recorded_without_discarding_text(context, tmp
 
 
 def test_cloud_window_above_aligner_limit_retains_text_with_unavailable_pass(context, tmp_path, monkeypatch):
-    from ai_transcribe.cloud import HTTPResponse
+    from depose.cloud import HTTPResponse
     request, policy, store = context
     install(policy, tmp_path)
     request = request.with_values({"routing.model": "openrouter:microsoft/mai-transcribe-2", "audio.chunk_seconds": 301})

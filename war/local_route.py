@@ -5,25 +5,25 @@ import hashlib
 import time
 from pathlib import Path
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.attribution import read_map
-from ai_transcribe.domain import (ChunkPlan, CostEstimate, EvidenceRecord, Processing, Reference,
+from depose.evidence import read_bytes
+from depose.attribution import read_map
+from depose.domain import (ChunkPlan, CostEstimate, EvidenceRecord, Processing, Reference,
                                  ResultKind, Status)
-from ai_transcribe.engines import EngineContext
-from ai_transcribe.enrich import _copy_source, _native, _prepared, _selected
-from ai_transcribe.everyday import _artifact_bytes, _records
-from ai_transcribe.evidence import EvidenceWriter, _projection
-from ai_transcribe.local.composition import TransformerEngine, stage_route
-from ai_transcribe.passes import align, partial_windows, pass_record
-from ai_transcribe.project import project, read_worker_output
-from ai_transcribe.provider import ProviderPolicy, RouteObservation
-from ai_transcribe.segment import PlannedAudio, SegmentedAudio
-from ai_transcribe.surface import _infer_stage as _infer
-from ai_transcribe.pipeline.retention import retain
+from depose.engines import EngineContext
+from depose.enrich import _copy_source, _native, _prepared, _selected
+from depose.everyday import _artifact_bytes, _records
+from depose.evidence import EvidenceWriter, _projection
+from depose.local.composition import TransformerEngine, stage_route
+from depose.passes import align, partial_windows, pass_record
+from depose.project import project, read_worker_output
+from depose.provider import ProviderPolicy, RouteObservation
+from depose.segment import PlannedAudio, SegmentedAudio
+from depose.surface import _infer_stage as _infer
+from depose.pipeline.retention import retain
 
 from local_corpus import LANGUAGES
 from local_scores import score
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 
 
 def stage_identity(asset):

@@ -4,14 +4,14 @@ The fixture backend exercises the public transcription commands with synthetic
 media and scripted observations. Planning, media preparation, projection,
 usage receipts and evidence publication use the same paths as other routes.
 The adapter reads JSON in process. It needs no weights, GPU or provider keys,
-and makes no inference calls. Use the regular `ai-transcribe` executable from
+and makes no inference calls. Use the regular `depose` executable from
 the revision under test. FFmpeg and FFprobe are still required for media
 preparation.
 
 Select it with `--backend fixture`, request field `routing.backend = "fixture"`,
 or `--model fixture:script`. To select it when a caller supplies a named setup,
 write this in the test's private
-`$XDG_CONFIG_HOME/ai-transcribe/settings.toml`:
+`$XDG_CONFIG_HOME/depose/settings.toml`:
 
 ```toml
 [setups.notes.routing]
@@ -19,7 +19,7 @@ backend = "fixture"
 offline = true
 ```
 
-Pass `AI_TRANSCRIBE_FIXTURE` to the child process as an absolute path to a
+Pass `DEPOSE_FIXTURE` to the child process as an absolute path to a
 regular JSON file, up to 1 MiB. Setting the variable alone does not select the
 route. Keep test HOME, XDG directories, scratch space, script and media
 private. Run with synthetic inputs in a network namespace, for example
@@ -55,13 +55,13 @@ requested retained audio in the bundle.
 For example, with a synthetic file and the script above:
 
 ```sh
-export AI_TRANSCRIBE_FIXTURE="$PWD/script.json"
-ai-transcribe plan --setup notes --backend fixture --json tone.wav
-ai-transcribe run --setup notes --backend fixture --json tone.wav
-ai-transcribe run --setup evidence --backend fixture --layer words=require \
+export DEPOSE_FIXTURE="$PWD/script.json"
+depose plan --setup notes --backend fixture --json tone.wav
+depose run --setup notes --backend fixture --json tone.wav
+depose run --setup evidence --backend fixture --layer words=require \
   --layer speakers=require --keep-source --bundle-dir bundle --json tone.wav
-ai-transcribe evidence verify bundle
-ai-transcribe evidence view bundle
+depose evidence verify bundle
+depose evidence view bundle
 ```
 
 A fixture reading exposes route `fixture:script` and zero model spend.

@@ -1,6 +1,6 @@
 import json
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud import HTTPResponse
+from depose.evidence import read_bytes
+from depose.cloud import HTTPResponse
 from support.local_benchmark import manifest, no_gpu_sampler
 from support.media_stages import FakeTools
 import local_benchmark as bench

@@ -14,11 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.acquire import acquire_local
-from ai_transcribe.domain import ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure
-from ai_transcribe.evidence import EvidenceWriter, read_bytes, verify_bundle
-from ai_transcribe.prepare import _decode_reports, prepare_audio
-from ai_transcribe.stage_tools import subprocess_runner
+from depose.acquire import acquire_local
+from depose.domain import ErrorCode, EvidenceRecord, IdKind, OpaqueId, Producer, ProviderFailure
+from depose.evidence import EvidenceWriter, read_bytes, verify_bundle
+from depose.prepare import _decode_reports, prepare_audio
+from depose.stage_tools import subprocess_runner
 import support
 
 FIXTURES = support.FIXTURES / "mediarecorder"
@@ -167,12 +167,12 @@ def test_gap_beyond_the_bound_exits_as_an_invalid_request(tmp_path, command_time
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(JITTERED), "-c", "copy",
                     "-bsf:a", f"setts=ts=if(gte(N\\,{FIRST_DELAYED_PACKET})\\,TS+15/TB\\,TS)", str(source)],
                    check=True, capture_output=True, timeout=command_timeout)
-    result = subprocess.run([sys.executable, "-m", "ai_transcribe", str(source), "--backend", "local",
+    result = subprocess.run([sys.executable, "-m", "depose", str(source), "--backend", "local",
                              "--output-dir", str(tmp_path / "output")],
                             env=env, capture_output=True, timeout=command_timeout)
     stderr = result.stderr.decode()
     assert result.returncode == 2, stderr
-    assert "ai-transcribe: invalid-request: Decoded audio timestamps jump" in stderr
+    assert "depose: invalid-request: Decoded audio timestamps jump" in stderr
 
 
 def test_mediarecorder_webm_reaches_transcription(tmp_path, command_timeout):
@@ -180,7 +180,7 @@ def test_mediarecorder_webm_reaches_transcription(tmp_path, command_timeout):
     Rejects refusing it at acquisition or at the sample clock."""
     from support.provider_surface import subprocess_assets
     env, _, _ = subprocess_assets(tmp_path, False)
-    result = subprocess.run([sys.executable, "-m", "ai_transcribe", str(JITTERED), "--backend", "local",
+    result = subprocess.run([sys.executable, "-m", "depose", str(JITTERED), "--backend", "local",
                              "--output-dir", str(tmp_path / "output"), "--offline"],
                             env=env, capture_output=True, timeout=command_timeout)
     assert result.returncode == 0, result.stderr.decode()

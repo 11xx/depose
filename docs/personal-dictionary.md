@@ -1,16 +1,16 @@
 # Personal dictionary
 
-ai-transcribe reads `$XDG_CONFIG_HOME/ai-transcribe/dictionary.json` for a
+depose reads `$XDG_CONFIG_HOME/depose/dictionary.json` for a
 new call that resolves a source and setup. With no `XDG_CONFIG_HOME`, the
-directory is `~/.config/ai-transcribe`. A missing dictionary is empty.
+directory is `~/.config/depose`. A missing dictionary is empty.
 
 ```sh
-ai-transcribe dictionary
-ai-transcribe dictionary add Exampleword --setup notes --language en \
+depose dictionary
+depose dictionary add Exampleword --setup notes --language en \
   --unambiguous Exampelword --mishearing Examplewords
-ai-transcribe dictionary list
-ai-transcribe dictionary check
-ai-transcribe dictionary remove Exampleword
+depose dictionary list
+depose dictionary check
+depose dictionary remove Exampleword
 ```
 
 Bare `dictionary` prints help. `list` prints the JSON document, including
@@ -58,7 +58,7 @@ recipients = ["openai:gpt-transcribe"]
 ```
 
 ```sh
-ai-transcribe run recording.ogg --setup technical --language en \
+depose run recording.ogg --setup technical --language en \
   --keyword Anotherword --retention none
 ```
 
@@ -106,9 +106,9 @@ word boundaries on both ends. Internal spaces and accents are literal. Code,
 URLs and identifiers are protected. For example:
 
 ```sh
-ai-transcribe dictionary add Sevenfold --mishearing 7
-ai-transcribe dictionary add Foldmark --unambiguous "fold mark"
-ai-transcribe dictionary add Café --language por --unambiguous cafê
+depose dictionary add Sevenfold --mishearing 7
+depose dictionary add Foldmark --unambiguous "fold mark"
+depose dictionary add Café --language por --unambiguous cafê
 ```
 
 A language-scoped correction requires an exact producer-observed tag. Use
@@ -144,7 +144,7 @@ Apply the current rules to an existing complete projection without submitting
 audio:
 
 ```sh
-ai-transcribe evidence correct ./bundle --dictionary --setup technical
+depose evidence correct ./bundle --dictionary --setup technical
 ```
 
 For this command the default correction scope is `evidence`. Use

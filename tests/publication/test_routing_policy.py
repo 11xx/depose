@@ -1,12 +1,12 @@
 from pathlib import Path
 import httpx
 import pytest
-from ai_transcribe import cli
-from ai_transcribe.cloud import HTTPResponse, TransportUnavailable
-from ai_transcribe.domain import ErrorCode, Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
-from ai_transcribe.settings import settings_path
+from depose import cli
+from depose.cloud import HTTPResponse, TransportUnavailable
+from depose.domain import ErrorCode, Processing
+from depose.evidence import verify_bundle
+from depose.provider import provide
+from depose.settings import settings_path
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import records
@@ -56,7 +56,7 @@ def test_cli_allow_fallback_recovers_disabled_policy(command, tmp_path, capsys):
 def test_cloud_only_jobs_skip_local_asset_observation(context, monkeypatch, selection):
     request, policy, store = context
     one_cloud(monkeypatch)
-    monkeypatch.setattr("ai_transcribe.provider._local_routes", lambda *args: pytest.fail("local assets observed"))
+    monkeypatch.setattr("depose.provider._local_routes", lambda *args: pytest.fail("local assets observed"))
     result = provide(request.with_values(selection), store=store, policy=policy, runner=FakeTools(duration=1),
                      worker=lambda *args, **kwargs: pytest.fail("local worker started"),
                      http_transport=lambda payload: HTTPResponse(200, b'{"text":"Example"}'))

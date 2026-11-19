@@ -1,11 +1,11 @@
 import pytest
-from ai_transcribe import catalog
+from depose import catalog
 from pathlib import Path
-from ai_transcribe.domain import ErrorCode, Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.local import admission
-from ai_transcribe.local.runtime import install_runtime
-from ai_transcribe.provider import provide
+from depose.domain import ErrorCode, Processing
+from depose.evidence import verify_bundle
+from depose.local import admission
+from depose.local.runtime import install_runtime
+from depose.provider import provide
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker, records
@@ -13,9 +13,9 @@ from support.gpu_admission import measured
 import builtins
 import subprocess
 from types import SimpleNamespace
-from ai_transcribe.local import launch
-from ai_transcribe.local.admission import measure_gpu
-from ai_transcribe.local.assets import LocalError, write_json
+from depose.local import launch
+from depose.local.admission import measure_gpu
+from depose.local.assets import LocalError, write_json
 
 
 @pytest.mark.production_catalog
@@ -66,7 +66,7 @@ def test_allowed_unmeasured_and_compute_override_evidence(context, tmp_path, mon
 
 def test_transformer_boundary_yield_offers_typed_cpu_and_cloud_recovery(context, tmp_path, monkeypatch):
     """A Cohere worker that yields between chunks ends with typed recovery, never a bare FAILED job."""
-    from ai_transcribe.local import gpu
+    from depose.local import gpu
     from support.cohere_route import engine_worker, install
     from support.local_assets import fake_installer
     request, policy, store = context

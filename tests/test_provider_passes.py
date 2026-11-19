@@ -3,12 +3,12 @@ import json
 from fractions import Fraction
 from pathlib import Path
 import pytest
-from ai_transcribe import commands
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import ErrorCode, Processing, ProviderFailure
-from ai_transcribe.evidence import read_bytes, verify_bundle
-from ai_transcribe.provider import provide, submit
-from ai_transcribe.request_payload import assemble
+from depose import commands
+from depose.cloud import HTTPResponse
+from depose.domain import ErrorCode, Processing, ProviderFailure
+from depose.evidence import read_bytes, verify_bundle
+from depose.provider import provide, submit
+from depose.request_payload import assemble
 from support.cloud import TransportTools
 from support.media_stages import FakeTools
 from support.provider_surface import records
@@ -136,7 +136,7 @@ def test_cloud_text_gets_an_explicit_local_alignment_pass(context, tmp_path, mon
     install(policy, tmp_path, profile)
     if profile == "cuda":
         from support.gpu_admission import measured
-        monkeypatch.setattr("ai_transcribe.local.admission.measure_gpu", lambda: measured(8192))
+        monkeypatch.setattr("depose.local.admission.measure_gpu", lambda: measured(8192))
     calls, uploads = [], []
     aligned_worker = engine_worker(policy, tmp_path, monkeypatch, calls)
 

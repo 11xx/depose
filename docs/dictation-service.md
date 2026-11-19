@@ -1,6 +1,6 @@
 # Local dictation service
 
-`ai-transcribe serve` accepts one systemd listening descriptor for a loopback TCP socket. The packaged
+`depose serve` accepts one systemd listening descriptor for a loopback TCP socket. The packaged
 user socket listens on `127.0.0.1:18791`. It starts the service on demand and holds the listening
 socket when the service exits. The process starts without a model, handles one request at a time,
 reuses cloud connections within its lifetime, and exits after 30 seconds without a connection.
@@ -8,19 +8,19 @@ reuses cloud connections within its lifetime, and exits after 30 seconds without
 
 ## User units and bearer
 
-`ai-transcribe serve --units` prints the directory containing the packaged `ai-transcribe.socket`
-and `ai-transcribe.service`. Copy both to the user systemd unit directory. The service launches
-`~/.local/bin/ai-transcribe`. For a different installation directory, set `ExecStart` to the
+`depose serve --units` prints the directory containing the packaged `depose.socket`
+and `depose.service`. Copy both to the user systemd unit directory. The service launches
+`~/.local/bin/depose`. For a different installation directory, set `ExecStart` to the
 absolute command path in a user unit drop-in. Reload the user manager and enable and start the
-socket with `systemctl --user enable --now ai-transcribe.socket`. The user manager removes
+socket with `systemctl --user enable --now depose.socket`. The user manager removes
 the service's private runtime scratch on exit.
 
 The service reads its bearer from the `dictation-token` systemd credential when
 `CREDENTIALS_DIRECTORY` is set. Otherwise it reads
-`${XDG_DATA_HOME:-~/.local/share}/ai-transcribe/dictation-token`. Create a random bearer
+`${XDG_DATA_HOME:-~/.local/share}/depose/dictation-token`. Create a random bearer
 of at least 32 ASCII characters in a file readable and writable only by its owner. Use the same
 value in hyprwhspr's private credential store. Cloud credentials use the regular
-`ai-transcribe key` commands and remain specific to their provider.
+`depose key` commands and remain specific to their provider.
 
 ## hyprwhspr request
 
@@ -58,10 +58,10 @@ interval, and exits when the service exits. Write-free requests use a fresh work
 
 The default retains a single content-free usage receipt through the usual usage ledger.
 The service stages each complete accepted WAV and its replay options privately under
-`$XDG_STATE_HOME/ai-transcribe/dictation-recovery` (default `~/.local/state`), removing it
+`$XDG_STATE_HOME/depose/dictation-recovery` (default `~/.local/state`), removing it
 after it writes a successful HTTP response. A failure response after intake includes its
-`recovery_id`. After a disconnect or restart, `ai-transcribe replay` lists the identifiers.
-`ai-transcribe replay ID` uses the original WAV and request options with current settings.
+`recovery_id`. After a disconnect or restart, `depose replay` lists the identifiers.
+`depose replay ID` uses the original WAV and request options with current settings.
 It prints text and removes that recording on success. A replay that could duplicate
 earlier exposure requires `--accept-possible-charge`. Each attempt is subject to the
 same admission rules. TCP delivery is observed through the response write. Recovery

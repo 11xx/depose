@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.provider import provide
+from depose.cloud import HTTPResponse
+from depose.provider import provide
 from support.cloud import TransportTools
 
 
@@ -20,8 +20,8 @@ def metadata(generation_id, cost=.001694444, **fields):
 
 @pytest.fixture
 def isolated_lookup_clock(monkeypatch):
-    monkeypatch.setattr("ai_transcribe.cloud_generation._next_query", 0.0)
-    monkeypatch.setattr("ai_transcribe.cloud_generation.time.sleep", lambda _: None)
+    monkeypatch.setattr("depose.cloud_generation._next_query", 0.0)
+    monkeypatch.setattr("depose.cloud_generation.time.sleep", lambda _: None)
 
 
 class Transport:

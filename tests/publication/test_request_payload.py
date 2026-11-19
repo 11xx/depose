@@ -2,14 +2,14 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe.domain import ProviderFailure
-from ai_transcribe.request_payload import reconstruct_request
-from ai_transcribe.evidence import verify_bundle, read_bytes
+from depose.domain import ProviderFailure
+from depose.request_payload import reconstruct_request
+from depose.evidence import verify_bundle, read_bytes
 
 
 @pytest.mark.parametrize("mode", ["digest", "full"])
 def test_the_retention_flag_sets_what_a_bundle_keeps_of_each_cloud_request(mode):
-    from ai_transcribe.commands import parse_run_request
+    from depose.commands import parse_run_request
     request = parse_run_request(["--setup", "evidence", "example.wav", "--bundle-dir", "example-bundle", "--request-retention", mode])
     assert request["evidence.requests"] == mode
 
@@ -17,7 +17,7 @@ def test_the_retention_flag_sets_what_a_bundle_keeps_of_each_cloud_request(mode)
 def test_ogg_serial_restoration_preserves_packets_and_valid_checksums(tmp_path, command_timeout):
     import shutil
     import subprocess
-    from ai_transcribe import ogg_serial
+    from depose import ogg_serial
 
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("FFmpeg required")
@@ -38,9 +38,9 @@ def test_ogg_serial_restoration_preserves_packets_and_valid_checksums(tmp_path, 
 
 @pytest.mark.parametrize("retain_source", [False, True])
 def test_recipe_regenerates_from_moved_source_or_retained_bundle(context, tmp_path, retain_source):
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.provider import provide
-    from ai_transcribe.domain import EvidenceManifest
+    from depose.cloud import HTTPResponse
+    from depose.provider import provide
+    from depose.domain import EvidenceManifest
     from support.media_stages import FakeTools
 
     request, policy, store = context

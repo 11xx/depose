@@ -1,0 +1,13 @@
+[Unit]
+Description=Local depose dictation
+Requires=depose.socket
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/depose serve
+UMask=0077
+RuntimeDirectory=depose-dictation
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=%t/depose-dictation
+NoNewPrivileges=yes
+KillMode=control-group

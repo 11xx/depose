@@ -1,6 +1,6 @@
 import pytest
 
-from ai_transcribe.domain import (
+from depose.domain import (
     Classification, ContextCurrency, CostEstimate, Coverage, CoverageState,
     ErrorCode, EvidenceManifest, IdKind, OpaqueId, Problem, Producer,
     ProviderEnvelope, Processing, Receipt, ReferenceIntegrity, RegionLabel, ResultKind, ReviewFlag,
@@ -151,7 +151,7 @@ def test_sample_clock_math_and_wire_contract():
 
 def test_chunk_plan_rejects_impossible_geometry_and_preserves_exact_caps():
     from dataclasses import replace
-    from ai_transcribe.domain import ChunkPlan, EngineLimits, IdKind, OpaqueId, PlanInterval, Producer, SampleClock, Sha256
+    from depose.domain import ChunkPlan, EngineLimits, IdKind, OpaqueId, PlanInterval, Producer, SampleClock, Sha256
 
     producer = Producer("fixture", "1")
     region, other = (OpaqueId.mint(IdKind.RECORD) for _ in range(2))
@@ -192,7 +192,7 @@ def test_chunk_plan_rejects_impossible_geometry_and_preserves_exact_caps():
 
 
 def test_worker_chunk_serializes_only_its_identifier_and_input_core_bounds():
-    from ai_transcribe.domain import IdKind, OpaqueId, PlanInterval
+    from depose.domain import IdKind, OpaqueId, PlanInterval
 
     region = OpaqueId.mint(IdKind.RECORD)
     interval = PlanInterval("chunk-1.2", region, 2, 4, 1, 5, "chunk-1")
@@ -204,7 +204,7 @@ def test_worker_chunk_serializes_only_its_identifier_and_input_core_bounds():
 def test_wire_decoder_keeps_types_closed_and_reports_the_first_field():
     from dataclasses import dataclass, field
     from typing import Literal
-    from ai_transcribe.domain import SchemaError, Wire
+    from depose.domain import SchemaError, Wire
 
     @dataclass
     class Channel(Wire):
@@ -261,7 +261,7 @@ def test_wire_decoder_keeps_types_closed_and_reports_the_first_field():
 
 def test_timing_records_keep_distinct_reference_and_source_clock_contracts():
     from dataclasses import replace
-    from ai_transcribe.domain import EngineLimits, PlanInterval
+    from depose.domain import EngineLimits, PlanInterval
 
     producer = Producer("fixture", "1")
     segment = OpaqueId.mint(IdKind.SEGMENTATION)
@@ -337,8 +337,8 @@ def test_timing_records_keep_distinct_reference_and_source_clock_contracts():
 
 
 def test_scope_of_compact_wire_decoding_preserves_historical_and_unqualified_documents():
-    from ai_transcribe.compact import pack
-    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, SchemaError, Status, TranscriptHeader
+    from depose.compact import pack
+    from depose.domain import EvidenceRecord, IdKind, OpaqueId, Producer, SchemaError, Status, TranscriptHeader
 
     job = OpaqueId.mint(IdKind.JOB)
     producer = Producer("example", "1")
@@ -384,7 +384,7 @@ def test_speech_map_compaction_binds_labels_to_the_exact_parent_and_shared_field
 
 
 def test_primitive_wire_refusals_keep_the_declared_field_and_exact_boundary():
-    from ai_transcribe.domain import Artifact, Receipt, Recovery
+    from depose.domain import Artifact, Receipt, Recovery
 
     job = OpaqueId.mint(IdKind.JOB)
     digest = Sha256.of(b"fixture")
@@ -420,7 +420,7 @@ def test_primitive_wire_refusals_keep_the_declared_field_and_exact_boundary():
 def test_retained_wire_documents_pack_only_their_declared_schema_fields():
     from dataclasses import replace
 
-    from ai_transcribe.domain import ChunkPlan, EngineLimits, EvidenceRecord
+    from depose.domain import ChunkPlan, EngineLimits, EvidenceRecord
 
     identifier = OpaqueId.mint(IdKind.RECORD)
     payload = {"literal": "retained " * 8192}

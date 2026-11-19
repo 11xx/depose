@@ -1,13 +1,13 @@
 import pytest
-from ai_transcribe.domain import (EngineLimits, Selection)
-from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter, _skip_runs
-from ai_transcribe.segment import plan_chunks, segment_audio
+from depose.domain import (EngineLimits, Selection)
+from depose.region_policy import RegionPolicy
+from depose.regions import RegionSegmenter, _skip_runs
+from depose.segment import plan_chunks, segment_audio
 from support.regions import DETECTOR, selected, low, vocal
-from ai_transcribe.domain import (Classification, CoverageState)
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.project import project
-from ai_transcribe.segment import FixedSegmenter, bound_plan
+from depose.domain import (Classification, CoverageState)
+from depose.evidence import verify_bundle
+from depose.project import project
+from depose.segment import FixedSegmenter, bound_plan
 
 
 def test_gate_bridges_short_gaps_keeps_islands_and_pads_long_nonvocal_runs(audio):
@@ -161,7 +161,7 @@ def test_bridge_limit_keeps_low_edges_and_counts_reference_samples(extra_sample)
 
 def test_native_vocal_rows_and_score_statistics_use_clipped_sample_coverage(tmp_path):
     from types import SimpleNamespace
-    from ai_transcribe.regions import _score_statistics, _vocal_rows
+    from depose.regions import _score_statistics, _vocal_rows
     from support.phonotope_fixture import track
 
     root = tmp_path / "bundle"
@@ -226,8 +226,8 @@ def test_native_vocal_rows_and_score_statistics_use_clipped_sample_coverage(tmp_
 
 def test_merged_region_labels_keep_the_strongest_observation_and_first_tie():
     from types import SimpleNamespace
-    from ai_transcribe.domain import Producer, RegionLabel
-    from ai_transcribe.regions import _labels
+    from depose.domain import Producer, RegionLabel
+    from depose.regions import _labels
 
     first, second = Producer("first", "1"), Producer("second", "1")
     weak = RegionLabel("speech", first, 0.1)
@@ -244,8 +244,8 @@ def test_merged_region_labels_keep_the_strongest_observation_and_first_tie():
 
 def test_frame_track_keeps_exact_native_cells_and_vetoes_uncertain_audio(tmp_path):
     from types import SimpleNamespace
-    from ai_transcribe.domain import IdKind, OpaqueId, SpeechMap, SpeechRegion
-    from ai_transcribe.regions import _frame_track
+    from depose.domain import IdKind, OpaqueId, SpeechMap, SpeechRegion
+    from depose.regions import _frame_track
     from support.phonotope_fixture import track
 
     columns = [{"label": name, "kind": "sigmoid-uncalibrated"} for name in ("speech", "singing")]
@@ -317,7 +317,7 @@ def test_frame_track_keeps_exact_native_cells_and_vetoes_uncertain_audio(tmp_pat
 
 
 def test_skip_runs_protect_untrusted_frames_and_pad_only_positive_spans():
-    from ai_transcribe.regions import _skip_runs
+    from depose.regions import _skip_runs
 
     def cell(left, right, score):
         return {"start": left, "end": right, "first_frame": left, "end_frame": right, "score": score}
@@ -354,8 +354,8 @@ def test_retained_vocal_track_requires_the_original_map_and_supports_legacy_opti
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, ProviderFailure, Reference, Sha256, SpeechMap, Status
-    from ai_transcribe.segment import _plan_vocal_track
+    from depose.domain import EvidenceRecord, IdKind, OpaqueId, ProviderFailure, Reference, Sha256, SpeechMap, Status
+    from depose.segment import _plan_vocal_track
     from support.evidence import writer
 
     with writer(tmp_path / "bundle") as output:

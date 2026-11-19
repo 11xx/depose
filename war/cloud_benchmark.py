@@ -14,28 +14,28 @@ from tempfile import TemporaryDirectory
 
 import httpx
 
-from ai_transcribe import catalog
-from ai_transcribe.cloud import _response_headers, HTTPTransport, OpenAIEngine, OpenRouterEngine, TransportUnavailable, _reported_cost, inference_transport
-from ai_transcribe.cloud_timing import normalize, observation
-from ai_transcribe.cloud_generation import enrich_result, reconcile_stage
-from ai_transcribe.pipeline.retention import EvidenceSink
-from ai_transcribe.pipeline.runner import Runner
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import (EngineLimits, ErrorCode, EvidenceRecord, IdKind, OpaqueId, PlanInterval,
+from depose import catalog
+from depose.cloud import _response_headers, HTTPTransport, OpenAIEngine, OpenRouterEngine, TransportUnavailable, _reported_cost, inference_transport
+from depose.cloud_timing import normalize, observation
+from depose.cloud_generation import enrich_result, reconcile_stage
+from depose.pipeline.retention import EvidenceSink
+from depose.pipeline.runner import Runner
+from depose.evidence import read_bytes
+from depose.domain import (EngineLimits, ErrorCode, EvidenceRecord, IdKind, OpaqueId, PlanInterval,
                                  Problem, Processing, Producer, ProviderFailure, ResultKind, Selection, Status)
-from ai_transcribe.engines import CloudBudget, EngineContext, EngineResult
-from ai_transcribe.jobs import AttemptOutcome, JobStore
-from ai_transcribe.passes import align, partial_windows, pass_record
-from ai_transcribe.provider import ProviderPolicy, RouteObservation
-from ai_transcribe.resolution import resolve_plan
-from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.segment import plan_chunks
-from ai_transcribe.stage_tools import record
+from depose.engines import CloudBudget, EngineContext, EngineResult
+from depose.jobs import AttemptOutcome, JobStore
+from depose.passes import align, partial_windows, pass_record
+from depose.provider import ProviderPolicy, RouteObservation
+from depose.resolution import resolve_plan
+from depose.region_policy import RegionPolicy
+from depose.segment import plan_chunks
+from depose.stage_tools import record
 
 from local_corpus import LANGUAGES, number
 from local_route import MeasuredInference, finish_attempt, local_route, stage_identity
 from local_slices import planned_seconds
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 
 LEDGER_SCHEMA = "ai-transcribe-benchmark-spend/1"
 ATTEMPT_STATES = ("dispatching", "completed", "reconciled")

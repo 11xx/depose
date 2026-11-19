@@ -2,15 +2,15 @@ import json
 from dataclasses import replace
 from pathlib import Path
 import pytest
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import provide
+from depose.cloud import HTTPResponse
+from depose.domain import Processing
+from depose.evidence import verify_bundle
+from depose.provider import provide
 from support.cloud_retry import two_clouds
 from support.media_stages import FakeTools
 from support.provider_surface import records
 from support.cloud_continuation import request_options
-from ai_transcribe.evidence import read_bytes
+from depose.evidence import read_bytes
 import httpx
 
 
@@ -20,7 +20,7 @@ pytestmark = pytest.mark.usefixtures("mocked_wait")
 def test_continuation_checks_remaining_cost_and_keeps_failed_reservations(context, monkeypatch, mocked_wait):
     request, policy, store = context
     models = two_clouds(monkeypatch)
-    from ai_transcribe import catalog
+    from depose import catalog
     rows = tuple(next(row for row in catalog.cloud_candidates() if row.model == model) for model in reversed(models))
     monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
         "balanced": replace(catalog.PRESETS["balanced"], candidates=rows)})
@@ -42,7 +42,7 @@ def test_continuation_checks_remaining_cost_and_keeps_failed_reservations(contex
 
 
 def test_unaffordable_continuation_candidate_is_skipped_before_dispatch(context, monkeypatch, mocked_wait):
-    from ai_transcribe import catalog
+    from depose import catalog
     request, policy, store = context
     first, second = "example/steady", "microsoft/mai-transcribe-2"
     third = "example/cheapest"
@@ -64,8 +64,8 @@ def test_unaffordable_continuation_candidate_is_skipped_before_dispatch(context,
 
 
 def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context, monkeypatch, mocked_wait, tmp_path, capsys):
-    from ai_transcribe.cli import main
-    from ai_transcribe.convert import convert
+    from depose.cli import main
+    from depose.convert import convert
     from support.provider_surface import summary
     request, policy, store = context
     models = two_clouds(monkeypatch)
@@ -121,7 +121,7 @@ def test_continuation_overlap_keeps_left_route_and_right_prefix_evidence(context
 
 
 def test_continuation_preserves_completed_subdivisions_when_next_route_splits_again(context, monkeypatch, mocked_wait):
-    from ai_transcribe import catalog
+    from depose import catalog
     from support.cloud import TransportTools
     request, policy, store = context
     models = two_clouds(monkeypatch)
@@ -160,7 +160,7 @@ def test_pacing_cancellation_preserves_output_without_reserving_undispatched_chu
             headers={"x-ratelimit-limit-requests": "1", "x-ratelimit-reset-requests": "1s"})
     def interrupt(_):
         raise KeyboardInterrupt
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
+    monkeypatch.setattr("depose.cloud.time.sleep", interrupt)
     request = request.with_values({"routing.prefer": "cloud", "routing.fallback": False})
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is Processing.CANCELLED and len(calls) == 1
@@ -178,10 +178,10 @@ def test_pacing_refusal_after_success_retains_safe_rate_limit_eligibility(contex
     request, policy, store = context
     models = two_clouds(monkeypatch)
     clock, calls = [0.0], []
-    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("depose.cloud.time.monotonic", lambda: clock[0])
     def sleep(seconds):
         clock[0] += seconds
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", sleep)
+    monkeypatch.setattr("depose.cloud.time.sleep", sleep)
     def transport(payload):
         model = json.loads(payload.body)["model"]
         calls.append(model)
@@ -203,10 +203,10 @@ def test_success_capacity_basis_replaces_rate_limit_continuation_eligibility(con
     request, policy, store = context
     models = two_clouds(monkeypatch)
     clock, calls = [0.0], []
-    monkeypatch.setattr("ai_transcribe.cloud.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("depose.cloud.time.monotonic", lambda: clock[0])
     def sleep(seconds):
         clock[0] += seconds
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", sleep)
+    monkeypatch.setattr("depose.cloud.time.sleep", sleep)
     headers = {"x-ratelimit-reset-requests": reset, "x-ratelimit-remaining-requests": "0"}
     def transport(payload):
         model = json.loads(payload.body)["model"]
@@ -233,9 +233,9 @@ def test_success_capacity_basis_replaces_rate_limit_continuation_eligibility(con
 @pytest.mark.landing_cases("524")
 @pytest.mark.parametrize("status", [429, 520, 521, 522, 523, 524])
 def test_remaining_chunks_change_route_with_exported_attribution(context, monkeypatch, mocked_wait, tmp_path, capsys, status):
-    from ai_transcribe import engine
-    from ai_transcribe.everyday import _cost, _route_report
-    from ai_transcribe.convert import convert
+    from depose import engine
+    from depose.everyday import _cost, _route_report
+    from depose.convert import convert
     request, policy, store = context
     models = two_clouds(monkeypatch)
     calls = []
@@ -300,7 +300,7 @@ def test_continuation_requires_enabled_safe_429(context, monkeypatch, mocked_wai
     if failure == "cancel":
         def interrupt(_):
             raise KeyboardInterrupt
-        monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
+        monkeypatch.setattr("depose.cloud.time.sleep", interrupt)
     request = request_options(request, rate_limit_chunk_fallback=failure != "disabled")
     result = provide(request, store=store, policy=policy, runner=FakeTools(duration=180), http_transport=transport)
     assert result.status.processing is (Processing.CANCELLED if failure == "cancel" else Processing.FAILED)
@@ -310,7 +310,7 @@ def test_continuation_requires_enabled_safe_429(context, monkeypatch, mocked_wai
 
 
 def test_continuation_can_advance_through_multiple_clouds(context, monkeypatch, mocked_wait):
-    from ai_transcribe import catalog
+    from depose import catalog
     request, policy, store = context
     first, second = two_clouds(monkeypatch)
     third = "gpt-transcribe"
@@ -335,8 +335,8 @@ def test_continuation_can_advance_through_multiple_clouds(context, monkeypatch, 
 @pytest.mark.landing_cases("True")
 @pytest.mark.parametrize("same_backend", [True, False])
 def test_mixed_pass_summary_and_usage_preserve_all_supplier_identities(context, monkeypatch, tmp_path, same_backend):
-    from ai_transcribe import catalog
-    from ai_transcribe.everyday import render
+    from depose import catalog
+    from depose.everyday import render
     from support.provider_surface import summary
     request, policy, store = context
     first = "microsoft/mai-transcribe-2"

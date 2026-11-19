@@ -1,7 +1,7 @@
 
 
-from ai_transcribe.compact import pack, unpack
-from ai_transcribe.domain import (SpeechMap)
+from depose.compact import pack, unpack
+from depose.domain import (SpeechMap)
 
 
 def force_compact_maps(monkeypatch):

@@ -6,9 +6,9 @@ import wave
 
 import pytest
 
-from ai_transcribe.local.assets import MODEL_MANIFEST, LocalPaths, write_json
-from ai_transcribe.local.models import build_manifest, import_model
-from ai_transcribe.local.runtime import install_runtime
+from depose.local.assets import MODEL_MANIFEST, LocalPaths, write_json
+from depose.local.models import build_manifest, import_model
+from depose.local.runtime import install_runtime
 
 from local_corpus import SCHEMA
 from local_resources import ResourceSampler
@@ -87,7 +87,7 @@ def owned(tmp_path):
             (site / "faster_whisper.py").write_text(f"SILENT={silent!r}\nFAIL={fail!r}\n" + FAKE_ENGINE)
             binary = root / "env/bin/python"
             binary.parent.mkdir(parents=True)
-            bootstrap = f"import sys,runpy;sys.path.insert(0,{str(site)!r});runpy.run_module('ai_transcribe.local.worker',run_name='__main__')"
+            bootstrap = f"import sys,runpy;sys.path.insert(0,{str(site)!r});runpy.run_module('depose.local.worker',run_name='__main__')"
             binary.write_text("#!/bin/sh\nshift 4\nexec " + shlex.quote(sys.executable) + " -I -B -c " +
                               shlex.quote(bootstrap) + ' "$@"\n')
             binary.chmod(0o700)

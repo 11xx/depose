@@ -1,20 +1,20 @@
-from ai_transcribe.pipeline.effects import publish_bytes
-from ai_transcribe.pipeline.retention import retain
-from ai_transcribe.domain import Sha256
+from depose.pipeline.effects import publish_bytes
+from depose.pipeline.retention import retain
+from depose.domain import Sha256
 
 from math import gcd
 import struct
 
 import pytest
 
-from ai_transcribe.acquire import acquire_local
-from ai_transcribe.domain import (Classification, IdKind,
+from depose.acquire import acquire_local
+from depose.domain import (Classification, IdKind,
                                  OpaqueId, Producer, RegionLabel, Selection, SpeechMap, SpeechRegion)
-from ai_transcribe.evidence import EvidenceWriter
-from ai_transcribe.prepare import prepare_audio
-from ai_transcribe.region_policy import RegionPolicy
-from ai_transcribe.regions import RegionSegmenter
-from ai_transcribe.segment import segment_audio
+from depose.evidence import EvidenceWriter
+from depose.prepare import prepare_audio
+from depose.region_policy import RegionPolicy
+from depose.regions import RegionSegmenter
+from depose.segment import segment_audio
 from support.media_stages import FakeTools
 
 

@@ -1,8 +1,8 @@
 
 import pytest
 
-from ai_transcribe.domain import ProviderFailure
-from ai_transcribe.inputs import inspect_source, output_directory
+from depose.domain import ProviderFailure
+from depose.inputs import inspect_source, output_directory
 
 
 def forbidden(*args):
@@ -78,17 +78,17 @@ def test_explicit_info_json_selects_its_own_media_for_sidecar_input(tmp_path):
     "https://www.youtube.com/embed/VIDEO_ID",
 ])
 def test_youtube_source_id_requires_no_downloader(url):
-    from ai_transcribe.inputs import offline_source_id
+    from depose.inputs import offline_source_id
     assert offline_source_id(url) == "VIDEO_ID"
 
 
 def test_unknown_url_identity_uses_retained_observations():
-    from ai_transcribe.inputs import offline_source_id
+    from depose.inputs import offline_source_id
     assert offline_source_id("https://example.invalid/player?clip=EXAMPLE") is None
 
 
 def test_local_source_id_survives_deleted_media(tmp_path):
-    from ai_transcribe.inputs import offline_source_id
+    from depose.inputs import offline_source_id
     media = tmp_path / "recording.webm"
     media.write_bytes(b"example")
     info = media.with_suffix(".info.json")

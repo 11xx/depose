@@ -6,13 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe import catalog, commands, engine, evidence_cli
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import IdKind, OpaqueId, Sha256, TimingOrigin, TranscriptWord
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.layer_evidence import relate_speakers
-from ai_transcribe.provider import provide
-from ai_transcribe.request import Request
+from depose import catalog, commands, engine, evidence_cli
+from depose.cloud import HTTPResponse
+from depose.domain import IdKind, OpaqueId, Sha256, TimingOrigin, TranscriptWord
+from depose.evidence import verify_bundle
+from depose.layer_evidence import relate_speakers
+from depose.provider import provide
+from depose.request import Request
 from support.catalog import OPENAI_SPEAKERS
 from support.media_stages import FakeTools
 from support.provider_surface import records
@@ -178,8 +178,8 @@ def test_fields_across_stdin_flags_setup_and_historical_request(layer_context, t
     assert "layers" not in historical["request"] and "readings" not in historical["request"]
     assert Request.from_stored(historical).digest() == request.digest()
     config = tmp_path / "config"
-    (config / "ai-transcribe").mkdir(parents=True)
-    (config / "ai-transcribe" / "settings.toml").write_text(
+    (config / "depose").mkdir(parents=True)
+    (config / "depose" / "settings.toml").write_text(
         '[setups.layered.layers]\nevents = "optional"\n[setups.layered.routing]\nprefer = "cloud"\n')
     monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
     document = io.StringIO(json.dumps({"source": {"location": request["source.location"]},
@@ -195,7 +195,7 @@ def test_fields_across_stdin_flags_setup_and_historical_request(layer_context, t
 
 
 def test_speaker_join_rejects_mismatched_clock_and_abstains_on_overlap():
-    from ai_transcribe.domain import SampleClock
+    from depose.domain import SampleClock
 
     source = SimpleNamespace(reference_sha256=Sha256.of(b"one"), clock=SampleClock(0, .01), samples=100,
                              sample_rate=100, chunks=(SimpleNamespace(id="chunk-1", core_start=0, core_end=1),))
@@ -214,8 +214,8 @@ def test_speaker_join_rejects_mismatched_clock_and_abstains_on_overlap():
 
 
 def test_verified_content_can_change_route_order(layer_context, tmp_path, monkeypatch):
-    from ai_transcribe.catalog.rows import ContentPreference
-    from ai_transcribe.evidence import read_bytes
+    from depose.catalog.rows import ContentPreference
+    from depose.evidence import read_bytes
     from support.provider_list import install_assets
     from support.provider_surface import fake_worker
 
@@ -276,7 +276,7 @@ def test_private_layer_readings_are_returned_without_storing_content(layer_conte
     if retention == "none":
         assert not state.exists()
     else:
-        stored = (state / "ai-transcribe" / "usage.jsonl").read_text()
+        stored = (state / "depose" / "usage.jsonl").read_text()
         assert all(text not in stored for text in ("Plain reading", "Words", "layer_observations"))
     assert not Path(layer_context[0]["output.bundle_dir"]).exists()
 

@@ -7,8 +7,8 @@ import json
 
 import pytest
 
-from ai_transcribe.catalog import openrouter
-from ai_transcribe.catalog.presets import (
+from depose.catalog import openrouter
+from depose.catalog.presets import (
     CATALOG_CANDIDATES,
     PRESETS,
     TABLE_NOTES,
@@ -19,9 +19,9 @@ from ai_transcribe.catalog.presets import (
     builtin_candidate,
     format_presets,
 )
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import Processing
-from ai_transcribe.provider import provide
+from depose.cloud import HTTPResponse
+from depose.domain import Processing
+from depose.provider import provide
 from support.cloud import TransportTools
 
 # How the shipped catalog is listed, whatever its rows are.

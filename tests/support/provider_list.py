@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import pytest
 
-from ai_transcribe.local.assets import MODEL_MANIFEST, LocalPaths, write_json
-from ai_transcribe.local.models import build_manifest, import_model
-from ai_transcribe.local.runtime import install_runtime
-from ai_transcribe.provider import ProviderBounds, ProviderPolicy, provider_list
-from ai_transcribe.setups import resolve
+from depose.local.assets import MODEL_MANIFEST, LocalPaths, write_json
+from depose.local.models import build_manifest, import_model
+from depose.local.runtime import install_runtime
+from depose.provider import ProviderBounds, ProviderPolicy, provider_list
+from depose.setups import resolve
 
 
 @pytest.fixture

@@ -5,11 +5,11 @@ import sys
 
 import pytest
 
-from ai_transcribe.domain import (
+from depose.domain import (
     ContextCurrency, CostEstimate, ErrorCode, Fallback, IdKind, OpaqueId, Problem,
     Processing, ProviderFailure, Reference, ReferenceIntegrity, ResultKind, Status,
 )
-from ai_transcribe.jobs import (
+from depose.jobs import (
     AttemptOutcome, AttemptRecord, AttemptState, DispatchGrant, JobSnapshot,
     JobStore, default_job_directory,
 )
@@ -227,8 +227,8 @@ def test_request_snapshots_do_not_change_with_caller_mutation(tmp_path):
 SUBMIT_SCRIPT = r'''
 import sys
 from pathlib import Path
-from ai_transcribe.domain import ProviderFailure
-from ai_transcribe.jobs import JobStore
+from depose.domain import ProviderFailure
+from depose.jobs import JobStore
 with JobStore(Path(sys.argv[1])) as store:
     sys.stdin.read(1)
     try:
@@ -275,7 +275,7 @@ def test_two_process_submissions_are_serialized(tmp_path, command_timeout, same_
 CRASH_SCRIPT = r'''
 import os, sys
 from pathlib import Path
-from ai_transcribe.jobs import JobStore, LocalDispatchAuthority
+from depose.jobs import JobStore, LocalDispatchAuthority
 with JobStore(Path(sys.argv[1])) as store:
     receipt = store.submit({"source": "example.wav"}, operation_key="example-crash-key")
     if sys.argv[2] == "submission":
@@ -315,7 +315,7 @@ def test_process_crash_retains_submission_and_never_resends(tmp_path, command_ti
 
 def test_default_state_directory_is_xdg_and_caller_can_override(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
-    assert default_job_directory() == tmp_path / "xdg-state" / "ai-transcribe" / "jobs"
+    assert default_job_directory() == tmp_path / "xdg-state" / "depose" / "jobs"
     with JobStore() as store:
         assert store.directory == default_job_directory()
     with JobStore(tmp_path / "explicit") as store:
@@ -350,8 +350,8 @@ def test_registration_durability_failure_cannot_reach_executor(tmp_path, monkeyp
 REGISTER_SCRIPT = r'''
 import sys
 from pathlib import Path
-from ai_transcribe.domain import OpaqueId, ProviderFailure
-from ai_transcribe.jobs import JobStore
+from depose.domain import OpaqueId, ProviderFailure
+from depose.jobs import JobStore
 with JobStore(Path(sys.argv[1])) as store:
     sys.stdin.read(1)
     try:
@@ -435,7 +435,7 @@ def test_job_store_opens_exact_legacy_shapes_without_repairing_incomplete_storag
     import sqlite3
     from contextlib import closing
 
-    from ai_transcribe.jobs import JobStore
+    from depose.jobs import JobStore
 
     absent = tmp_path / "unopened"
     with pytest.raises(ProviderFailure) as missing:
@@ -491,7 +491,7 @@ def test_job_store_opens_exact_legacy_shapes_without_repairing_incomplete_storag
 
 
 def test_attempt_registration_requires_a_new_root_and_a_direct_active_parent(tmp_path):
-    from ai_transcribe.jobs import AttemptOutcome, JobStore
+    from depose.jobs import AttemptOutcome, JobStore
 
     success = AttemptOutcome(Status(Processing.SUCCEEDED, ResultKind.SUCCESSFUL_EMPTY))
     with JobStore(tmp_path / "state") as store:
@@ -533,7 +533,7 @@ def test_attempt_registration_requires_a_new_root_and_a_direct_active_parent(tmp
 def test_dispatch_refuses_incompatible_grant_transitions_and_persists_an_uncertain_outcome(tmp_path):
     from dataclasses import replace
 
-    from ai_transcribe.jobs import AttemptOutcome, AttemptState, DispatchGrant, JobStore
+    from depose.jobs import AttemptOutcome, AttemptState, DispatchGrant, JobStore
 
     success = AttemptOutcome(Status(Processing.SUCCEEDED, ResultKind.SUCCESSFUL_EMPTY))
     for transition in ("completed", "already-granted"):
@@ -589,8 +589,8 @@ def test_dispatch_refuses_incompatible_grant_transitions_and_persists_an_uncerta
 
 
 def test_job_keys_require_exact_retained_request_and_dispatch_grants_require_both_coordinates(tmp_path):
-    from ai_transcribe.domain import SchemaError, json_bytes
-    from ai_transcribe.jobs import DispatchGrant, _request, _request_body
+    from depose.domain import SchemaError, json_bytes
+    from depose.jobs import DispatchGrant, _request, _request_body
 
     identifier = OpaqueId.mint(IdKind.ATTEMPT)
     assert DispatchGrant(identifier, "synthetic", "token").attempt_id == identifier
@@ -640,8 +640,8 @@ def test_durable_job_records_protect_terminal_state_and_fallback_history(tmp_pat
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from ai_transcribe import jobs
-    from ai_transcribe.domain import SchemaError, Sha256
+    from depose import jobs
+    from depose.domain import SchemaError, Sha256
 
     with jobs.JobStore(tmp_path / "private") as store:
         directory_fd = store._directory
@@ -684,8 +684,8 @@ def test_durable_job_records_protect_terminal_state_and_fallback_history(tmp_pat
 def test_custody_job_registration_is_idempotent_and_never_borrows_another_job(tmp_path):
     from dataclasses import replace
 
-    from ai_transcribe import jobs
-    from ai_transcribe.domain import Sha256
+    from depose import jobs
+    from depose.domain import Sha256
 
     left, right = tmp_path / "left", tmp_path / "right"
     left.symlink_to(left)
@@ -716,14 +716,14 @@ def test_private_default_directories_require_absolute_configured_roots(tmp_path,
     from pathlib import Path
     from types import SimpleNamespace
 
-    from ai_transcribe import custody, jobs
+    from depose import custody, jobs
 
     home = tmp_path / "home"
     monkeypatch.setattr(Path, "home", lambda: home)
     claim = SimpleNamespace(id=OpaqueId.mint(IdKind.ACQUISITION))
     for variable, fallback, suffix, resolve_path in (
-        ("XDG_STATE_HOME", home / ".local" / "state", Path("ai-transcribe/jobs"), jobs.default_job_directory),
-        ("XDG_CACHE_HOME", home / ".cache", Path("ai-transcribe/custody") / str(claim.id),
+        ("XDG_STATE_HOME", home / ".local" / "state", Path("depose/jobs"), jobs.default_job_directory),
+        ("XDG_CACHE_HOME", home / ".cache", Path("depose/custody") / str(claim.id),
          lambda: custody.staging_directory(claim)),
     ):
         with monkeypatch.context() as patch:

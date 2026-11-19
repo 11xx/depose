@@ -4,10 +4,10 @@ import json
 
 import pytest
 
-from ai_transcribe.adapters.local import local_adapter
-from ai_transcribe.local import transformer_worker as worker
-from ai_transcribe.local.assets import write_json
-from ai_transcribe.local.runtime import load_lock
+from depose.adapters.local import local_adapter
+from depose.local import transformer_worker as worker
+from depose.local.assets import write_json
+from depose.local.runtime import load_lock
 from support.transformer_worker import model, records
 
 

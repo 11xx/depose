@@ -1,10 +1,10 @@
 
 
-from ai_transcribe.domain import (
+from depose.domain import (
     EvidenceRecord, IdKind, OpaqueId, Producer,
     Status, TimingOrigin, TranscriptHeader, Utterance,
 )
-from ai_transcribe.evidence import EvidenceWriter
+from depose.evidence import EvidenceWriter
 
 
 PRODUCER = Producer("example-producer", "1")

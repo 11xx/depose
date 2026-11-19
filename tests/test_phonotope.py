@@ -2,25 +2,25 @@ import json
 from dataclasses import replace
 from pathlib import Path
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import ErrorCode, Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.surface import provide
+from depose.evidence import read_bytes
+from depose.domain import ErrorCode, Processing
+from depose.evidence import verify_bundle
+from depose.surface import provide
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import fake_worker
 from support.phonotope_fixture import bundle
 from support.phonotope import executable, detection
-from ai_transcribe.domain import ResultKind
-from ai_transcribe.local.executable import PinnedExecutable
+from depose.domain import ResultKind
+from depose.local.executable import PinnedExecutable
 from types import SimpleNamespace
-from ai_transcribe.domain import Selection
-from ai_transcribe.convert import convert
+from depose.domain import Selection
+from depose.convert import convert
 from support.provider_surface import records
 import os
-from ai_transcribe.domain import Classification, CoverageState
-from ai_transcribe.convert import verify_conversion
-from ai_transcribe.region_pass import PhonotopeRegionsAdapter
+from depose.domain import Classification, CoverageState
+from depose.convert import verify_conversion
+from depose.region_pass import PhonotopeRegionsAdapter
 from support.region_pass import projections
 from support.phonotope_fixture import CPU_IDENTITY
 from support.phonotope import native_executable, retain_evidence_document
@@ -28,8 +28,8 @@ from support.phonotope import native_executable, retain_evidence_document
 
 def test_detector_bundle_accepts_the_supported_summary_and_evidence_shapes(tmp_path):
     from subprocess import CompletedProcess
-    from ai_transcribe.domain import SampleClock
-    from ai_transcribe.phonotope import _bundle, _invoke
+    from depose.domain import SampleClock
+    from depose.phonotope import _bundle, _invoke
     from support.phonotope_fixture import canonical, summary
 
     reference = SimpleNamespace(samples=80_001, sample_rate=16_000, clock=SampleClock(0, 1 / 16_000),
@@ -60,7 +60,7 @@ def test_native_track_reader_checks_framing_scores_and_digest(tmp_path):
     import hashlib
     from struct import error as StructError
     from struct import pack
-    from ai_transcribe.phonotope import _native_rows
+    from depose.phonotope import _native_rows
 
     path = tmp_path / "track.bin"
 
@@ -105,8 +105,8 @@ def test_native_track_reader_checks_framing_scores_and_digest(tmp_path):
 
 def test_native_bundle_reader_refuses_mismatched_bindings(tmp_path):
     from copy import deepcopy
-    from ai_transcribe.domain import SampleClock
-    from ai_transcribe.phonotope import _bundle
+    from depose.domain import SampleClock
+    from depose.phonotope import _bundle
     from support.phonotope_fixture import canonical, digest, summary
 
     samples = 800
@@ -202,7 +202,7 @@ def test_native_bundle_reader_refuses_mismatched_bindings(tmp_path):
 
 
 def test_native_frame_view_rejects_changed_track_bytes(audio, tmp_path):
-    from ai_transcribe.phonotope import _map
+    from depose.phonotope import _map
 
     reference, _ = audio
     directory = tmp_path / "synthetic"
@@ -236,8 +236,8 @@ def test_reference_clock_with_negative_origin_survives_detection(context, tmp_pa
 
 @pytest.mark.parametrize("damage", ["identity", "binding", "clock", "reference"])
 def test_historical_bundle_verifies_identity_and_member_binding(audio, tmp_path, damage):
-    from ai_transcribe.domain import Sha256
-    from ai_transcribe.segment import segment_audio
+    from depose.domain import Sha256
+    from depose.segment import segment_audio
     from support.regions import MapSegmenter
     from support.historical_phonotope_fixture import HistoricalAdapter
 
@@ -273,7 +273,7 @@ def test_historical_bundle_verifies_identity_and_member_binding(audio, tmp_path,
     {"schema": "phonotope-regions/1"},
 ], ids=["generic-bundle", "detector-map-without-native-bundle"])
 def test_segmentation_without_native_binding_verifies(audio, options):
-    from ai_transcribe.segment import FixedSegmenter, segment_audio
+    from depose.segment import FixedSegmenter, segment_audio
     from support.regions import MapSegmenter
 
     reference, writer = audio
@@ -355,10 +355,10 @@ def test_published_unsynced_requires_verification_without_redetection(context, t
 
 
 def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_path):
-    from ai_transcribe.domain import ReferenceIntegrity
-    from ai_transcribe.everyday import _records
-    from ai_transcribe.enrich import enrich
-    from ai_transcribe.surface import job_result
+    from depose.domain import ReferenceIntegrity
+    from depose.everyday import _records
+    from depose.enrich import enrich
+    from depose.surface import job_result
     from support.historical_phonotope_fixture import HistoricalAdapter
 
     request, policy, store = context
@@ -381,10 +381,10 @@ def test_intact_historical_bundle_is_readable_without_reingestion(context, tmp_p
     submitted = enrich(directory, align=True, language="pt", wait=False, store=store, policy=policy)
     assert not any(p.code is ErrorCode.BUNDLE_INVALID for p in submitted.problems)
     detected = detection(directory)
-    from ai_transcribe.regions import RegionSegmenter
-    from ai_transcribe.region_policy import RegionPolicy
-    from ai_transcribe.segment import SegmentedAudio
-    from ai_transcribe.domain import Reference, Sha256
+    from depose.regions import RegionSegmenter
+    from depose.region_policy import RegionPolicy
+    from depose.segment import SegmentedAudio
+    from depose.domain import Reference, Sha256
     reference = SimpleNamespace(samples=1600000, sample_rate=16000, duration=100,
                                 record=detected.references[0])
     source = SegmentedAudio(detected, Reference(f"records/{detected.id}.json"), Sha256.parse(
@@ -523,11 +523,11 @@ def test_published_aed_failures_retain_outcomes_and_never_gate(context, tmp_path
 @pytest.mark.parametrize("real", [False, pytest.param(True, marks=pytest.mark.skipif(
     not os.environ.get("PHONOTOPE_BIN"), reason="PHONOTOPE_BIN opts into native CUDA-unavailable evidence"))])
 def test_cuda_request_returns_unavailable_aed_and_selects_all(audio, tmp_path, command_timeout, real):
-    from ai_transcribe.local.assets import LocalPaths
-    from ai_transcribe.region_pass import ReturnedRegionMap
-    from ai_transcribe.region_policy import RegionPolicy
-    from ai_transcribe.regions import RegionSegmenter
-    from ai_transcribe.segment import segment_audio
+    from depose.local.assets import LocalPaths
+    from depose.region_pass import ReturnedRegionMap
+    from depose.region_policy import RegionPolicy
+    from depose.regions import RegionSegmenter
+    from depose.segment import segment_audio
 
     reference, writer = audio
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
@@ -673,7 +673,7 @@ def test_corrupt_embedded_assets_require_intact_registration_without_retry(conte
 @pytest.mark.parametrize("device", ["cpu", "cuda", "auto", "CPU", "", None])
 @pytest.mark.parametrize("identity", ["absent", "null", "present"])
 def test_device_consistency_is_checked_by_the_document_reader(audio, tmp_path, status, device, identity):
-    from ai_transcribe.phonotope import EVIDENCE, _json
+    from depose.phonotope import EVIDENCE, _json
 
     reference, _ = audio
     directory = tmp_path / "devices"
@@ -698,7 +698,7 @@ def test_device_consistency_is_checked_by_the_document_reader(audio, tmp_path, s
 @pytest.mark.landing_cases("nullable-device")
 @pytest.mark.parametrize("field", ["disagreement-kind", "requested-device", "smoothing-frames", "nullable-device"])
 def test_earlier_prerelease_shapes_are_incompatible(audio, tmp_path, field):
-    from ai_transcribe.phonotope import EVIDENCE, retained_document
+    from depose.phonotope import EVIDENCE, retained_document
     from support.historical_phonotope_fixture import historical_bundle
 
     reference, writer = audio
@@ -729,8 +729,8 @@ def test_earlier_prerelease_shapes_are_incompatible(audio, tmp_path, field):
 
 
 def test_detector_schema_checks_wire_types_numeric_bounds_and_cpu_identity(tmp_path):
-    from ai_transcribe.domain import SampleClock
-    from ai_transcribe.phonotope import _json, EVIDENCE, retained_document
+    from depose.domain import SampleClock
+    from depose.phonotope import _json, EVIDENCE, retained_document
     from support.phonotope_fixture import canonical
 
     allowed = (
@@ -793,7 +793,7 @@ def test_detector_schema_checks_wire_types_numeric_bounds_and_cpu_identity(tmp_p
 
 
 def test_detector_frame_maxima_follow_clipped_half_open_sample_cells(tmp_path):
-    from ai_transcribe.phonotope import _track_maxima
+    from depose.phonotope import _track_maxima
     from support.phonotope_fixture import track
 
     names = ("example:speech", "example:singing")
@@ -826,7 +826,7 @@ def test_detector_frame_maxima_follow_clipped_half_open_sample_cells(tmp_path):
 
 
 def test_detector_disagreements_require_independent_observed_conflicts():
-    from ai_transcribe.phonotope import _conflict_span
+    from depose.phonotope import _conflict_span
 
     def row(name, label, state):
         return {"pass_id": name, "label": label, "state": state, "score": None}
@@ -861,8 +861,8 @@ def test_detector_disagreements_require_independent_observed_conflicts():
 
 def test_native_map_retains_qualified_cells_and_disagreements(tmp_path):
     from copy import deepcopy
-    from ai_transcribe.domain import Reference, SampleClock
-    from ai_transcribe.phonotope import _map
+    from depose.domain import Reference, SampleClock
+    from depose.phonotope import _map
 
     reference = SimpleNamespace(samples=320, sample_rate=16000, duration=.02, record=Reference("files/pcm.wav"))
     descriptor = {"samples": 320, "sample_rate": 16000, "format": "s16le-mono", "pcm_sha256": "ab" * 32,
@@ -942,8 +942,8 @@ def test_native_map_retains_qualified_cells_and_disagreements(tmp_path):
 
 def test_native_map_keeps_score_provenance_and_requires_each_vocal_observation(tmp_path):
     from copy import deepcopy
-    from ai_transcribe.domain import Reference, SampleClock
-    from ai_transcribe.phonotope import _map
+    from depose.domain import Reference, SampleClock
+    from depose.phonotope import _map
     from support.phonotope_fixture import track
 
     reference = SimpleNamespace(samples=320, sample_rate=16000, duration=.02, record=Reference("files/pcm.wav"))
@@ -1064,7 +1064,7 @@ def test_native_map_keeps_score_provenance_and_requires_each_vocal_observation(t
 
 def test_detector_trusted_spans_require_whole_observed_vocal_cells():
     from copy import deepcopy
-    from ai_transcribe.phonotope import _intersect_ranges, _trusted_spans, _vocal_reference
+    from depose.phonotope import _intersect_ranges, _trusted_spans, _vocal_reference
 
     assert _intersect_ranges([(0, 1), (2, 4), (7, 9)], [(1, 3), (4, 7), (8, 9)]) == [(2, 3), (8, 9)]
 
@@ -1114,9 +1114,9 @@ def test_detector_trusted_spans_require_whole_observed_vocal_cells():
 def test_detector_invocation_preserves_exact_process_and_integrity_decisions():
     from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 
-    from ai_transcribe.domain import json_bytes
-    from ai_transcribe.local.assets import LocalError
-    from ai_transcribe.phonotope import _invoke
+    from depose.domain import json_bytes
+    from depose.local.assets import LocalError
+    from depose.phonotope import _invoke
 
     summary = {"manifest_sha256": "a" * 64, "evidence_sha256": "b" * 64, "samples": 16000, "passes": 2}
 
@@ -1172,8 +1172,8 @@ def test_detector_invocation_preserves_exact_process_and_integrity_decisions():
 
 
 def test_detector_wire_distinguishes_invalid_shape_from_incompatible_version():
-    from ai_transcribe.local.assets import LocalError
-    from ai_transcribe.phonotope import _json
+    from depose.local.assets import LocalError
+    from depose.phonotope import _json
 
     shape = {"schema": {"example.detector/1"}, "value": int}
     assert _json(b'{"schema":"example.detector/1","value":1}', shape) == {"schema": "example.detector/1", "value": 1}
@@ -1192,8 +1192,8 @@ def test_detector_wire_distinguishes_invalid_shape_from_incompatible_version():
 
 
 def test_detector_rejects_each_mismatched_input_coordinate_before_mapping():
-    from ai_transcribe.domain import SampleClock
-    from ai_transcribe.phonotope import _identity
+    from depose.domain import SampleClock
+    from depose.phonotope import _identity
 
     reference = SimpleNamespace(samples=16000, sample_rate=16000, clock=SampleClock(0, 1 / 16000),
                                 content=SimpleNamespace(sha256="ab" * 32))
@@ -1206,7 +1206,7 @@ def test_detector_rejects_each_mismatched_input_coordinate_before_mapping():
 
 
 def test_detector_file_reader_preserves_the_exact_logical_limit(tmp_path):
-    from ai_transcribe.phonotope import MANIFEST, _document
+    from depose.phonotope import MANIFEST, _document
 
     body = b'{"schema":"phonotope-bundle/1","files":[]}'
     limit = 64 * 1024 * 1024
@@ -1232,9 +1232,9 @@ def test_detector_file_reader_preserves_the_exact_logical_limit(tmp_path):
 def test_detector_profile_distinguishes_successful_learned_passes_from_energy(tmp_path):
     from subprocess import CompletedProcess
 
-    from ai_transcribe.domain import IdKind, OpaqueId, Reference, SampleClock, Sha256
-    from ai_transcribe.phonotope import PhonotopeRegionsAdapter
-    from ai_transcribe.stage_tools import ByteObservation
+    from depose.domain import IdKind, OpaqueId, Reference, SampleClock, Sha256
+    from depose.phonotope import PhonotopeRegionsAdapter
+    from depose.stage_tools import ByteObservation
     from support.evidence import writer
     from support.phonotope_fixture import canonical, summary
 

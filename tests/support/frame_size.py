@@ -1,4 +1,4 @@
-from ai_transcribe.domain import Producer
+from depose.domain import Producer
 
 
 PRODUCER = Producer("example", "1")

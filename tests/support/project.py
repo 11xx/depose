@@ -1,9 +1,9 @@
 
 
-from ai_transcribe.domain import (ChunkPlan, Classification, EngineLimits,
+from depose.domain import (ChunkPlan, Classification, EngineLimits,
     IdKind, OpaqueId, PlanInterval, Producer, RegionLabel, SampleClock,
     Selection, Sha256, SpeechMap, SpeechRegion)
-from ai_transcribe.project import project
+from depose.project import project
 
 
 P = Producer("example", "1")

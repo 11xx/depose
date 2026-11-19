@@ -3,21 +3,21 @@ from dataclasses import replace
 from pathlib import Path
 import httpx
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud import HTTPResponse, HTTPTransport
-from ai_transcribe.cloud_generation import export_request, GenerationLookup
-from ai_transcribe.domain import Processing, ProviderFailure, IdKind, OpaqueId
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.everyday import _cost, _route_report, render
-from ai_transcribe.provider import provide, run
-from ai_transcribe.surface import admit
+from depose.evidence import read_bytes
+from depose.cloud import HTTPResponse, HTTPTransport
+from depose.cloud_generation import export_request, GenerationLookup
+from depose.domain import Processing, ProviderFailure, IdKind, OpaqueId
+from depose.evidence import verify_bundle
+from depose.everyday import _cost, _route_report, render
+from depose.provider import provide, run
+from depose.surface import admit
 from support.cloud import TransportTools
 from support.cloud_timing import response
 from support.provider_surface import records, summary
 from support.cloud_generation import DATED_MODEL, metadata, Transport, execute
-from ai_transcribe import catalog
+from depose import catalog
 from support.cloud_timing import qualified
-from ai_transcribe.cloud_generation import MAX_BYTES
+from depose.cloud_generation import MAX_BYTES
 
 
 pytestmark = pytest.mark.usefixtures("isolated_lookup_clock")
@@ -52,7 +52,7 @@ def test_exact_cost_identity_usage_and_reuse(context, tmp_path, capsys):
 
 
 def test_retry_missing_id_keeps_unconfirmed_reservation(context, monkeypatch, capsys):
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", lambda _: None)
+    monkeypatch.setattr("depose.cloud.time.sleep", lambda _: None)
     transport = Transport([
         HTTPResponse(429, b'{"error":{},"usage":{"cost":0}}', headers={"retry-after": "0"}),
         HTTPResponse(200, b'{"text":"Example"}', headers={"x-generation-id": "gen-success"})])
@@ -78,7 +78,7 @@ def test_retry_missing_id_keeps_unconfirmed_reservation(context, monkeypatch, ca
 
 @pytest.mark.parametrize("charge", [0, .002])
 def test_failed_generation_can_refute_or_confirm_charge(context, monkeypatch, charge):
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", lambda _: None)
+    monkeypatch.setattr("depose.cloud.time.sleep", lambda _: None)
     transport = Transport([
         HTTPResponse(429, b'{"error":{}}', headers={"x-generation-id": "gen-failure", "retry-after": "0"}),
         HTTPResponse(200, b'{"text":"Example"}', headers={"x-generation-id": "gen-success"})],
@@ -96,7 +96,7 @@ def test_failed_generation_can_refute_or_confirm_charge(context, monkeypatch, ch
 def test_live_mai_fixture_replayed_without_diarization_is_not_qualified_timing(context):
     # Rejects native timing accepted for a request shape the retained qualification never observed.
     from support.catalog import OPENROUTER_MAI_2
-    from ai_transcribe.cloud_timing import normalize
+    from depose.cloud_timing import normalize
     from support.project import fixture
 
     retained = response('mai-qualification-2026-10-06')
@@ -154,8 +154,8 @@ def test_openai_without_cost_stays_estimated(context):
 
 @pytest.mark.parametrize("status", [404, 429, 500, 502, 503, 504])
 def test_retryable_lookup_statuses_recover_and_cache_availability(context, status):
-    from ai_transcribe.evidence import EvidenceWriter
-    from ai_transcribe.domain import Producer
+    from depose.evidence import EvidenceWriter
+    from depose.domain import Producer
     clock = [0.0]
     calls = []
     class LookupTransport:
@@ -186,7 +186,7 @@ def test_real_get_transport_uses_auth_query_and_bounds(monkeypatch):
         assert request.headers["authorization"] == "Bearer example-secret"
         return httpx.Response(200, stream=httpx.ByteStream(metadata("gen-example").body))
     client = httpx.Client
-    monkeypatch.setattr("ai_transcribe.cloud.httpx.Client", lambda **kwargs:
+    monkeypatch.setattr("depose.cloud.httpx.Client", lambda **kwargs:
                         client(transport=httpx.MockTransport(handler), **kwargs))
     returned = HTTPTransport().generation("gen-example", timeout=2)
     assert returned.status == 200 and len(seen) == 1
@@ -206,7 +206,7 @@ def test_zero_response_usage_requires_lookup_confirmation(context, charge):
 def test_local_cancel_does_not_record_cloud_generation_error(context, monkeypatch):
     def interrupt(*args, **kwargs):
         raise KeyboardInterrupt
-    monkeypatch.setattr("ai_transcribe.surface.prepare_audio", interrupt)
+    monkeypatch.setattr("depose.surface.prepare_audio", interrupt)
     request, policy, store = context
     result = provide(request.with_values({"routing.model": "faster-whisper:large-v3", "routing.offline": True}),
                      store=store, policy=policy, runner=TransportTools(duration=1))
@@ -260,7 +260,7 @@ def test_dated_qualification_uses_lookup_identity(context, monkeypatch, served_m
 ])
 def test_live_mai_degradation_uses_local_alignment(context, tmp_path, monkeypatch, failure, reason):
     from support.cohere_route import install, engine_worker
-    from ai_transcribe.local import transformer_worker
+    from depose.local import transformer_worker
     retained = response('mai-qualification-2026-10-06')
     raw = retained['response']
     request, policy, store = context
@@ -346,7 +346,7 @@ def test_cancel_before_reconciliation_preserves_unconfirmed_zeros(context, tmp_p
                                                                  generation_id):
     def interrupt(_):
         raise KeyboardInterrupt
-    monkeypatch.setattr("ai_transcribe.cloud.time.sleep", interrupt)
+    monkeypatch.setattr("depose.cloud.time.sleep", interrupt)
     headers = {"retry-after": "2"}
     if generation_id:
         headers["x-generation-id"] = generation_id
@@ -366,7 +366,7 @@ def test_cancel_before_reconciliation_preserves_unconfirmed_zeros(context, tmp_p
     assert request["cost_confirmation"] == "unconfirmed"
     assert any(r.data.get("user_cancel") for r in retained if r.kind == "cloud-generation-error")
     _cost(retained, reused=False, bundle=directory)
-    assert ("ai-transcribe evidence reconcile" in capsys.readouterr().err) is bool(generation_id)
+    assert ("depose evidence reconcile" in capsys.readouterr().err) is bool(generation_id)
     render(directory, tmp_path / "exports")
     usage = json.loads(read_bytes(tmp_path / "exports/usage.json"))
     assert usage["route_report"]["confirmed_cost_usd"] == 0
@@ -420,7 +420,7 @@ def test_lookup_failures_never_fail_transcription(context, failure):
     expected = Processing.CANCELLED if failure == "interrupt" else Processing.SUCCEEDED
     assert result.status.processing is expected and result.counts["utterances"] == 1
     if failure == "interrupt":
-        from ai_transcribe.result import envelope_exit_code as exit_code
+        from depose.result import envelope_exit_code as exit_code
         assert exit_code(result) == 130
         assert any(r.status.processing is Processing.CANCELLED for r in records(directory)
                    if r.kind == "cloud-generation-lookup")
@@ -450,9 +450,9 @@ def test_usage_allowlists_metadata_and_retains_full_evidence(context, tmp_path):
 
 
 def test_generation_lookup_enforces_type_size_identity_and_response_contract(monkeypatch):
-    from ai_transcribe import cloud_generation
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.pipeline.runner import Runner
+    from depose import cloud_generation
+    from depose.pipeline.retention import MemorySink
+    from depose.pipeline.runner import Runner
 
     def lookup(identifier, response, *, max_seconds=20, transport=True):
         called = []
@@ -518,9 +518,9 @@ def test_generation_lookup_enforces_type_size_identity_and_response_contract(mon
 def test_generation_lookup_limits_clock_and_preserves_failed_attempts(monkeypatch):
     from types import SimpleNamespace
 
-    from ai_transcribe import cloud_generation
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.pipeline.runner import Runner
+    from depose import cloud_generation
+    from depose.pipeline.retention import MemorySink
+    from depose.pipeline.runner import Runner
 
     def run(responses, *, allowance=20, oversleep=0, await_missing=False, exhausted=False, cancel=False):
         elapsed = 0.0
@@ -574,7 +574,7 @@ def test_generation_lookup_limits_clock_and_preserves_failed_attempts(monkeypatc
 
 
 def test_generation_exports_retain_only_the_public_scalar_observations():
-    from ai_transcribe.cloud_generation import export_request
+    from depose.cloud_generation import export_request
 
     metadata = {"id": "gen-fixture", "api_type": "stt", "model": "example/model", "provider_name": "Example",
                 "total_cost": 0, "latency": 12, "generation_time": 34, "created_at": "2026-10-05",
@@ -619,10 +619,10 @@ def test_generation_exports_retain_only_the_public_scalar_observations():
 def test_reconciled_charges_use_the_current_request_and_confirm_shared_ids_once():
     from fractions import Fraction
     from types import SimpleNamespace
-    from ai_transcribe.cloud_generation import reconcile_stage
-    from ai_transcribe.domain import Reference
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.pipeline.runner import Runner
+    from depose.cloud_generation import reconcile_stage
+    from depose.domain import Reference
+    from depose.pipeline.retention import MemorySink
+    from depose.pipeline.runner import Runner
 
     provider = "openrouter:example/model"
     outcomes = (
@@ -680,7 +680,7 @@ def test_reconciled_charges_use_the_current_request_and_confirm_shared_ids_once(
 
 
 def test_generation_lookup_uses_the_qualified_allowance():
-    from ai_transcribe.cloud_generation import GenerationLookupStage
+    from depose.cloud_generation import GenerationLookupStage
 
     for count, expected in ((1, 15), (4, 16), (100, 300)):
         stage = GenerationLookupStage(object(), request_count=count, max_seconds=None, clock=lambda: 0)
@@ -690,11 +690,11 @@ def test_generation_lookup_uses_the_qualified_allowance():
 def test_generation_reconciliation_distinguishes_retained_and_unconfirmed_zero():
     from fractions import Fraction
 
-    from ai_transcribe import cloud_generation
-    from ai_transcribe.domain import Reference
-    from ai_transcribe.engines import CloudBudget
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.pipeline.runner import Runner
+    from depose import cloud_generation
+    from depose.domain import Reference
+    from depose.engines import CloudBudget
+    from depose.pipeline.retention import MemorySink
+    from depose.pipeline.runner import Runner
 
     estimate = .125
     budget = CloudBudget(reported_costs=[0, 0, 0, .25])
@@ -728,9 +728,9 @@ def test_generation_reconciliation_distinguishes_retained_and_unconfirmed_zero()
 
 
 def test_generation_startup_respects_the_initial_slot_and_small_scaled_limit():
-    from ai_transcribe import cloud_generation
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.pipeline.runner import Runner
+    from depose import cloud_generation
+    from depose.pipeline.retention import MemorySink
+    from depose.pipeline.runner import Runner
 
     class Canned:
         def generation(self, identifier, *, timeout):

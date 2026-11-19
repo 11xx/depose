@@ -1,13 +1,13 @@
 from __future__ import annotations
 import json
 import pytest
-from ai_transcribe.local import worker
-from ai_transcribe.local.assets import write_json
+from depose.local import worker
+from depose.local.assets import write_json
 import dataclasses
 import wave
 from types import ModuleType, SimpleNamespace
-from ai_transcribe.local.assets import MODEL_MANIFEST
-from ai_transcribe.local.models import build_manifest
+from depose.local.assets import MODEL_MANIFEST
+from depose.local.models import build_manifest
 
 
 @dataclasses.dataclass
@@ -91,7 +91,7 @@ def job(tmp_path, monkeypatch):
         (root / name).write_bytes(content)
     manifest = build_manifest(root, repo="example/whisper-model", revision="a" * 40)
     write_json(root / MODEL_MANIFEST, manifest)
-    from ai_transcribe.local.assets import digest
+    from depose.local.assets import digest
 
     audio = tmp_path / "example.wav"
     write_wav(audio, range(600))

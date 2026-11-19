@@ -1,8 +1,8 @@
 import json
 import pytest
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.local.assets import LocalPaths
-from ai_transcribe.evidence import verify_bundle
+from depose.evidence import read_bytes
+from depose.local.assets import LocalPaths
+from depose.evidence import verify_bundle
 import local_benchmark as bench
 from support.local_benchmark import manifest, no_gpu_sampler, FakeMedia
 from local_corpus import load_corpus

@@ -1,8 +1,8 @@
 from __future__ import annotations
 from pathlib import Path
 import pytest
-from ai_transcribe.local import worker
-from ai_transcribe.local.assets import write_json
+from depose.local import worker
+from depose.local.assets import write_json
 import dataclasses
 import sys
 from support import local_worker

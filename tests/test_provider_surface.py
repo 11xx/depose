@@ -6,19 +6,19 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Lock
 import pytest
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import ErrorCode, EvidenceManifest, Processing
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.local.assets import LocalError
-from ai_transcribe.provider import job_result, job_status, provide, run, submit
+from depose.cloud import HTTPResponse
+from depose.evidence import read_bytes
+from depose.domain import ErrorCode, EvidenceManifest, Processing
+from depose.evidence import verify_bundle
+from depose.local.assets import LocalError
+from depose.provider import job_result, job_status, provide, run, submit
 from support.media_stages import FakeTools
 from support.provider_list import install_assets
 from support.provider_surface import summary, fake_worker
 from support import catalog as synthetic
-from ai_transcribe.domain import ProviderFailure
-from ai_transcribe.local.runtime import install_runtime
-from ai_transcribe.local import admission
+from depose.domain import ProviderFailure
+from depose.local.runtime import install_runtime
+from depose.local import admission
 from support.gpu_admission import measured
 from support.provider_list import fake_installer
 from support.provider_surface import records
@@ -198,8 +198,8 @@ def test_wait_false_and_indeterminate_attempt_do_not_dispatch(context):
 @pytest.mark.parametrize("age,eligible", [(90, True), (91, False)])
 def test_default_price_freshness_boundary(context, monkeypatch, age, eligible):
     from datetime import date, timedelta
-    from ai_transcribe import catalog
-    from ai_transcribe.cloud import HTTPResponse
+    from depose import catalog
+    from depose.cloud import HTTPResponse
 
     request, policy, store = context
     candidate = synthetic.OPENAI_GPT_TRANSCRIBE
@@ -256,8 +256,8 @@ def test_cost_estimate_uses_acquired_media_duration(context):
 
 
 def test_provide_and_job_result_under_symlinked_ancestor(context, tmp_path):
-    from ai_transcribe.cloud import HTTPResponse
-    from ai_transcribe.cli import main
+    from depose.cloud import HTTPResponse
+    from depose.cli import main
 
     request, policy, store = context
     alias = tmp_path / "alias"
@@ -359,7 +359,7 @@ def test_gpu_refusal_never_starts_worker_or_silently_switches_cpu(context, tmp_p
 
 
 def test_empty_primary_with_nonempty_extra_is_a_nonempty_job_without_fallback(context, tmp_path):
-    from ai_transcribe.domain import ResultKind
+    from depose.domain import ResultKind
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
     result = provide(request.with_values({"routing.also": ("openai:gpt-transcribe",)}), store=store, policy=policy,
@@ -373,7 +373,7 @@ def test_empty_primary_with_nonempty_extra_is_a_nonempty_job_without_fallback(co
 @pytest.mark.parametrize("completed", [0, 1])
 def test_boundary_yield_retains_partial_bundle_and_never_resubmits_audio(context, tmp_path, monkeypatch, completed):
     import json
-    from ai_transcribe.evidence import read_bytes
+    from depose.evidence import read_bytes
     request, policy, store = context
     install_assets(policy, tmp_path)
     monkeypatch.setattr(admission, "measure_gpu", lambda: measured(8192))
@@ -420,9 +420,9 @@ def test_resource_failure_respects_cloud_recovery_policy(context, tmp_path, offl
 
 def test_price_evidence_uses_snapshot_date_and_refuses_unbounded_estimates():
     from fractions import Fraction
-    from ai_transcribe.domain import Sha256
-    from ai_transcribe.provider import Audio, ProviderPolicy, _price
-    from ai_transcribe.setups import resolve
+    from depose.domain import Sha256
+    from depose.provider import Audio, ProviderPolicy, _price
+    from depose.setups import resolve
 
     digest = Sha256.of(b"catalog snapshot")
     policy = ProviderPolicy(resolve(call={"cloud.max_cost_usd": .1, "cloud.price_max_age_days": 2}),
@@ -464,12 +464,12 @@ def test_price_evidence_uses_snapshot_date_and_refuses_unbounded_estimates():
 
 
 def test_job_result_counts_selected_rows_only_after_verified_publication(tmp_path, monkeypatch):
-    from ai_transcribe.domain import (
+    from depose.domain import (
         Coverage, CoverageState, EvidenceRecord, IdKind, OpaqueId, Producer, Reference, ReferenceIntegrity,
         ResultKind, ReviewFlag, Sha256, Status, TimingOrigin, TranscriptHeader, TranscriptWord, Utterance,
     )
-    from ai_transcribe.evidence import EvidenceWriter
-    from ai_transcribe.jobs import AttemptOutcome, JobStore
+    from depose.evidence import EvidenceWriter
+    from depose.jobs import AttemptOutcome, JobStore
 
     producer = Producer("example", "1")
     success = Status(Processing.SUCCEEDED, ResultKind.NONEMPTY, ReferenceIntegrity.INTACT)
@@ -624,10 +624,10 @@ def test_job_result_counts_selected_rows_only_after_verified_publication(tmp_pat
 def test_submit_provide_and_job_status_preserve_public_admission_and_root_evidence(tmp_path, monkeypatch):
     from contextlib import contextmanager
 
-    from ai_transcribe import surface
-    from ai_transcribe.domain import CostEstimate, Fallback, IdKind, OpaqueId, Problem, Reference, ResultKind, Sha256, Status
-    from ai_transcribe.jobs import AttemptOutcome, CustodyLocation, JobStore
-    from ai_transcribe.setups import resolve
+    from depose import surface
+    from depose.domain import CostEstimate, Fallback, IdKind, OpaqueId, Problem, Reference, ResultKind, Sha256, Status
+    from depose.jobs import AttemptOutcome, CustodyLocation, JobStore
+    from depose.setups import resolve
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     source = tmp_path / "source.webm"
@@ -717,10 +717,10 @@ def test_job_run_dispatches_each_operation_once_and_replays_historical_state(tmp
     from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from ai_transcribe import correct, enrich, surface
-    from ai_transcribe.domain import ProviderEnvelope, ResultKind, Status
-    from ai_transcribe.jobs import AttemptOutcome, JobStore
-    from ai_transcribe.setups import resolve
+    from depose import correct, enrich, surface
+    from depose.domain import ProviderEnvelope, ResultKind, Status
+    from depose.jobs import AttemptOutcome, JobStore
+    from depose.setups import resolve
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "audit-state"))
     pinned = Status(Processing.SUCCEEDED, ResultKind.SUCCESSFUL_EMPTY)

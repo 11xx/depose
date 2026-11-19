@@ -7,9 +7,9 @@ import hashlib
 import json
 from pathlib import Path
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.chunk_overlap import RULE, own_chunk_text
-from ai_transcribe.domain import ChunkPlan
+from depose.evidence import read_bytes
+from depose.chunk_overlap import RULE, own_chunk_text
+from depose.domain import ChunkPlan
 
 from local_benchmark import REPOSITORY, write_summary
 from local_scores import rate, score

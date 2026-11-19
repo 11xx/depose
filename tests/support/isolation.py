@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_transcribe import keys
+from depose import keys
 
 COMMAND_TIMEOUT = "AI_TRANSCRIBE_TEST_COMMAND_TIMEOUT"
 PRIVATE_DIRECTORIES = {
@@ -58,8 +58,10 @@ def installed_runtime(environment):
     cache = Path(environment.get("XDG_CACHE_HOME") or home / ".cache")
     hub = environment.get("HF_HUB_CACHE") or environment.get("HUGGINGFACE_HUB_CACHE") or Path(
         environment.get("HF_HOME") or cache / "huggingface") / "hub"
-    return {"data/ai-transcribe/local": data / "ai-transcribe/local",
-            "cache/ai-transcribe/models": cache / "ai-transcribe/models"}, Path(hub)
+    data_name = "depose" if (data / "depose").is_dir() else "ai-transcribe"
+    cache_name = "depose" if (cache / "depose").is_dir() else "ai-transcribe"
+    return {"data/depose/local": data / data_name / "local",
+            "cache/depose/models": cache / cache_name / "models"}, Path(hub)
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +89,7 @@ def isolated_process(request, tmp_path_factory, monkeypatch, refused_key_stores)
         (root / leaf).mkdir()
         monkeypatch.setenv(name, str(root / leaf))
     monkeypatch.setattr(tempfile, "tempdir", None)
-    for name in HUB_LOCATIONS:
+    for name in (*HUB_LOCATIONS, "CREDENTIALS_DIRECTORY"):
         monkeypatch.delenv(name, raising=False)
     for link, target in links.items():
         (root / link).parent.mkdir(parents=True, exist_ok=True)
@@ -97,7 +99,7 @@ def isolated_process(request, tmp_path_factory, monkeypatch, refused_key_stores)
     credentials = {backend.variable for backend in keys.BACKENDS.values()} | set(KEY_VARIABLES)
     for name in list(os.environ):
         if name in credentials or (
-                name.startswith("AI_TRANSCRIBE_") and name != COMMAND_TIMEOUT
+                name.startswith(("DEPOSE_", "AI_TRANSCRIBE_")) and name != COMMAND_TIMEOUT
                 and not (owned_runtime and name in OWNED_RUNTIME_INPUTS)):
             monkeypatch.delenv(name)
     monkeypatch.setenv("PATH", f"{refused_key_stores}{os.pathsep}{os.environ['PATH']}")

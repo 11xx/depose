@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe.domain import IdKind, OpaqueId, Processing, Sha256, Status, json_bytes
-from ai_transcribe.jobs import AttemptOutcome, AttemptRecord, JobStore, AttemptState
-from ai_transcribe.request_payload import assemble, reconstruct_snapshot
+from depose.domain import IdKind, OpaqueId, Processing, Sha256, Status, json_bytes
+from depose.jobs import AttemptOutcome, AttemptRecord, JobStore, AttemptState
+from depose.request_payload import assemble, reconstruct_snapshot
 
 
 def legacy_request(audio):
@@ -71,10 +71,10 @@ def test_compaction_rolls_back_all_rows_if_a_payload_digest_differs(tmp_path):
 
 
 def test_compaction_cli_is_explicit_and_reports_physical_reclamation(tmp_path, capsys, monkeypatch):
-    from ai_transcribe.cli import main
+    from depose.cli import main
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    directory = tmp_path / "state" / "ai-transcribe" / "jobs"
+    directory = tmp_path / "state" / "depose" / "jobs"
     request, _ = legacy_request(b"Example audio" * 10000)
     with JobStore(directory) as store:
         receipt = store.submit({"bundle_dir": str(tmp_path / "bundle")})
@@ -93,8 +93,8 @@ def test_compaction_cli_is_explicit_and_reports_physical_reclamation(tmp_path, c
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_compacted_cloud_jobs_resume_observe_and_replay_without_dispatch(context, monkeypatch, interrupted):
     import httpx
-    from ai_transcribe.cloud import HTTPRequest, HTTPResponse
-    from ai_transcribe.provider import provide, job_status, run
+    from depose.cloud import HTTPRequest, HTTPResponse
+    from depose.provider import provide, job_status, run
     from support.media_stages import FakeTools
 
     request, policy, store = context
@@ -154,7 +154,7 @@ def test_compacted_recipe_shape_is_validated(value):
 
 @pytest.mark.parametrize("missing", ["directory", "database", "uninitialized"])
 def test_compaction_cli_refuses_nonexistent_or_uninitialized_store(tmp_path, capsys, missing):
-    from ai_transcribe.cli import main
+    from depose.cli import main
 
     directory = tmp_path / "store"
     if missing != "directory":
@@ -194,8 +194,8 @@ def test_existing_store_opens_without_initialization_or_version_change(tmp_path)
 
 
 def test_attempt_record_binds_parent_grant_terminal_outcome_and_retained_request():
-    from ai_transcribe.jobs import AttemptOutcome, AttemptRecord, AttemptState, DispatchGrant
-    from ai_transcribe.request_payload import recipe
+    from depose.jobs import AttemptOutcome, AttemptRecord, AttemptState, DispatchGrant
+    from depose.request_payload import recipe
 
     audio = b"Example"
     request, body = legacy_request(audio)
@@ -247,7 +247,7 @@ def test_attempt_record_binds_parent_grant_terminal_outcome_and_retained_request
 
 
 def test_compaction_reports_single_free_page_and_rolls_back_exact_failure(tmp_path):
-    from ai_transcribe.domain import ErrorCode, ProviderFailure
+    from depose.domain import ErrorCode, ProviderFailure
 
     request, _ = legacy_request(b"Example media")
     with JobStore(tmp_path / "private") as store:

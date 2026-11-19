@@ -6,12 +6,12 @@ import sys
 
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.domain import (
+from depose.evidence import read_bytes
+from depose.domain import (
     Coverage, CoverageState, ErrorCode, EvidenceRecord, IdKind, OpaqueId, ProviderFailure, Reference, ReferenceIntegrity, ReviewFlag, Sha256,
     TranscriptHeader,
 )
-from ai_transcribe.evidence import verify_bundle
+from depose.evidence import verify_bundle
 from support.evidence import PRODUCER, writer, record, bundle
 
 
@@ -97,8 +97,8 @@ def test_writer_claim_is_shared_across_processes(tmp_path, command_timeout):
         script = '''
 from pathlib import Path
 import sys
-from ai_transcribe.domain import IdKind, OpaqueId, Producer, ProviderFailure
-from ai_transcribe.evidence import EvidenceWriter
+from depose.domain import IdKind, OpaqueId, Producer, ProviderFailure
+from depose.evidence import EvidenceWriter
 try:
     EvidenceWriter(Path(sys.argv[1]), job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1"))
 except ProviderFailure as error:
@@ -322,8 +322,8 @@ def test_io_failure_at_each_publication_step_leaves_gap_or_no_manifest(tmp_path,
 CRASH_SCRIPT = r'''
 import os, sys
 from pathlib import Path
-from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status, TranscriptHeader
-from ai_transcribe.evidence import EvidenceWriter
+from depose.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status, TranscriptHeader
+from depose.evidence import EvidenceWriter
 
 
 def publish(directory, stop):
@@ -429,8 +429,8 @@ def test_deep_projection_json_returns_a_typed_problem(tmp_path):
 
 def test_closure_diagnoses_inventory_binding_and_transcript_subjects(tmp_path):
     from copy import deepcopy
-    from ai_transcribe.domain import CostEstimate, Fallback, Gap, Problem
-    from ai_transcribe.evidence import verify_bundle
+    from depose.domain import CostEstimate, Fallback, Gap, Problem
+    from depose.evidence import verify_bundle
 
     directory = tmp_path / "bundle"
     manifest = bundle(directory)
@@ -515,7 +515,7 @@ def test_closure_diagnoses_inventory_binding_and_transcript_subjects(tmp_path):
 
 def test_bundle_verify_dispatches_by_record_kind_and_refuses_an_early_manifest(tmp_path):
     from dataclasses import replace
-    from ai_transcribe.evidence import EvidenceWriter, verify_bundle
+    from depose.evidence import EvidenceWriter, verify_bundle
 
     directory = tmp_path / "bundle"
     manifest = bundle(directory)
@@ -548,8 +548,8 @@ def test_bundle_verify_dispatches_by_record_kind_and_refuses_an_early_manifest(t
 
 def test_retained_detector_documents_bind_the_same_prepared_reference(tmp_path):
     from copy import deepcopy
-    from ai_transcribe.domain import Artifact, SampleClock, Status
-    from ai_transcribe.evidence import _check_phonotope
+    from depose.domain import Artifact, SampleClock, Status
+    from depose.evidence import _check_phonotope
     from support.phonotope_fixture import bundle as detector_bundle, canonical
 
     descriptor = {"samples": 800, "sample_rate": 16_000, "format": "s16le-mono", "pcm_sha256": "ab" * 32,
@@ -643,8 +643,8 @@ def test_retained_detector_documents_bind_the_same_prepared_reference(tmp_path):
 def test_layer_selection_validates_projections_units_and_each_supplier():
     from copy import deepcopy
     from dataclasses import replace
-    from ai_transcribe.domain import Status, TimingOrigin, TranscriptWord, Utterance
-    from ai_transcribe.evidence import _check_selection
+    from depose.domain import Status, TimingOrigin, TranscriptWord, Utterance
+    from depose.evidence import _check_selection
 
     identifier = OpaqueId.mint(IdKind.RECORD)
     reference = Reference(f"records/{OpaqueId.mint(IdKind.RECORD)}.json")
@@ -712,8 +712,8 @@ def test_layer_selection_validates_projections_units_and_each_supplier():
 
 
 def test_evidence_pass_uses_declared_kinds_and_exact_input_and_output_members():
-    from ai_transcribe.domain import Artifact, Status
-    from ai_transcribe.evidence import _check_pass
+    from depose.domain import Artifact, Status
+    from depose.evidence import _check_pass
 
     sha = Sha256.of(b"example")
     artifact = Artifact(f"files/sha256-{sha}.txt", sha, 7, "source")
@@ -739,8 +739,8 @@ def test_evidence_pass_uses_declared_kinds_and_exact_input_and_output_members():
 def test_contribution_binds_source_inventory_and_each_corrected_projection_reference(tmp_path):
     from copy import deepcopy
     from dataclasses import replace
-    from ai_transcribe import _archive as archive
-    from ai_transcribe.evidence import _check_contribution
+    from depose import _archive as archive
+    from depose.evidence import _check_contribution
 
     source_path = tmp_path / "source"
     with writer(source_path) as original:
@@ -833,8 +833,8 @@ def test_contribution_binds_source_inventory_and_each_corrected_projection_refer
 def test_bundle_closure_preserves_recorded_gaps_only_at_canonical_member_paths(tmp_path):
     from dataclasses import replace
 
-    from ai_transcribe.domain import Gap, Problem
-    from ai_transcribe.evidence import EvidenceWriter
+    from depose.domain import Gap, Problem
+    from depose.evidence import EvidenceWriter
 
     def open_bundle(directory):
         return EvidenceWriter(directory, job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER)
@@ -863,7 +863,7 @@ def test_bundle_closure_preserves_recorded_gaps_only_at_canonical_member_paths(t
 
 
 def test_contained_artifact_paths_require_exact_namespace_identifier_and_extension():
-    from ai_transcribe.evidence import _artifact_path
+    from depose.evidence import _artifact_path
 
     record = OpaqueId.mint(IdKind.RECORD)
     projection = OpaqueId.mint(IdKind.PROJECTION)
@@ -885,7 +885,7 @@ def test_contained_artifact_paths_require_exact_namespace_identifier_and_extensi
 def test_atomic_publication_requires_write_progress_and_never_replaces_a_foreign_entry(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ai_transcribe import _durability
+    from depose import _durability
 
     destination = tmp_path / "destination"
     staging = tmp_path / "staging"
@@ -939,7 +939,7 @@ def test_atomic_publication_requires_write_progress_and_never_replaces_a_foreign
 
 
 def test_bundle_writer_preserves_namespace_and_typed_lock_source_and_closure_failures(tmp_path, monkeypatch):
-    from ai_transcribe import evidence
+    from depose import evidence
 
     directory = tmp_path / "owned"
     with writer(directory) as output:
@@ -1035,11 +1035,11 @@ def test_durable_sink_matches_latest_child_by_parent_and_payload_and_checks_file
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from ai_transcribe.domain import json_bytes
-    from ai_transcribe.jobs import AttemptRecord
-    from ai_transcribe.pipeline.effects import File
-    from ai_transcribe.pipeline.retention import EvidenceSink
-    from ai_transcribe.stage_tools import ByteObservation
+    from depose.domain import json_bytes
+    from depose.jobs import AttemptRecord
+    from depose.pipeline.effects import File
+    from depose.pipeline.retention import EvidenceSink
+    from depose.stage_tools import ByteObservation
 
     with writer(tmp_path / "bundle") as output:
         job = output.manifest.job_id
@@ -1082,8 +1082,8 @@ def test_durable_sink_matches_latest_child_by_parent_and_payload_and_checks_file
 def test_closure_uses_the_exact_detector_document_cap_without_truncating_records(tmp_path, monkeypatch):
     from dataclasses import replace
 
-    from ai_transcribe import _archive, evidence
-    from ai_transcribe.domain import Artifact
+    from depose import _archive, evidence
+    from depose.domain import Artifact
 
     limit = 64 * 1024 * 1024
     extended = []
@@ -1134,8 +1134,8 @@ def test_closure_uses_the_exact_detector_document_cap_without_truncating_records
 
 
 def test_projection_validation_names_missing_header_and_exact_row_location():
-    from ai_transcribe.domain import SchemaError, Utterance, TimingOrigin
-    from ai_transcribe.evidence import _projection
+    from depose.domain import SchemaError, Utterance, TimingOrigin
+    from depose.evidence import _projection
 
     header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), OpaqueId.mint(IdKind.JOB), PRODUCER, (),
                               OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN), {})

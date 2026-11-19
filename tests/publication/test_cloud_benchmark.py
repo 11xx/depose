@@ -6,17 +6,17 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ai_transcribe.evidence import read_bytes
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.evidence import verify_bundle
-from ai_transcribe.provider import ProviderPolicy
+from depose.evidence import read_bytes
+from depose.cloud import HTTPResponse
+from depose.evidence import verify_bundle
+from depose.provider import ProviderPolicy
 from support.local_benchmark import no_gpu_sampler
 from support.media_stages import FakeTools
 
 import cloud_benchmark as cloud
 import local_benchmark as bench
 from support.cloud_benchmark import GenerationTransport, config, corpus, run, spend_rows
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 
 
 @pytest.mark.parametrize("route", ["openai:gpt-transcribe", "openrouter:microsoft/mai-transcribe-2"])
@@ -342,8 +342,8 @@ def test_cloud_named_slice_keeps_shifted_source_clock_and_word_scores(tmp_path):
 
 @pytest.mark.parametrize("provider", ["example", "substitute"])
 def test_openrouter_carried_timing_cannot_bypass_generation_identity(tmp_path, monkeypatch, provider):
-    from ai_transcribe import catalog
-    from ai_transcribe.catalog.presets import StructuredTimingQualification
+    from depose import catalog
+    from depose.catalog.presets import StructuredTimingQualification
 
     original = cloud.candidate("openrouter:microsoft/mai-transcribe-2")
     row = replace(original, structured_timing=StructuredTimingQualification(
@@ -425,7 +425,7 @@ def test_each_retry_obeys_shared_spend_guard(tmp_path, monkeypatch, overrun):
 
 
 def test_unencodable_cloud_arm_retains_failure_without_dispatch(tmp_path, monkeypatch):
-    from ai_transcribe import catalog
+    from depose import catalog
     from support.cloud import TransportTools
 
     candidates = catalog.cloud_candidates()
@@ -449,7 +449,7 @@ def test_persistent_ledger_cannot_overlap_result_artifacts(tmp_path):
 
 
 def test_cloud_region_reservation_matches_each_consumer_plan(tmp_path):
-    from ai_transcribe.local.assets import LocalPaths
+    from depose.local.assets import LocalPaths
     from support.benchmark_regions import Adapter, registered
     from support.regions import low, vocal
 
@@ -470,7 +470,7 @@ def test_cloud_region_reservation_matches_each_consumer_plan(tmp_path):
 @pytest.mark.parametrize("native", [False, True])
 def test_cloud_plus_local_alignment_uses_existing_evidence_pass(tmp_path, monkeypatch, failure, native):
     from support.cohere_route import install, engine_worker
-    from ai_transcribe.local.assets import LocalPaths
+    from depose.local.assets import LocalPaths
 
     paths = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
     policy = ProviderPolicy(resolve(), paths=paths, credentials={})

@@ -6,20 +6,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe.acquire import acquire_local_stage
-from ai_transcribe.cloud import HTTPResponse
-from ai_transcribe.domain import (
+from depose.acquire import acquire_local_stage
+from depose.cloud import HTTPResponse
+from depose.domain import (
     Artifact, CostEstimate, EngineLimits, ErrorCode, IdKind, OpaqueId, Problem, Processing,
     Producer, ProviderFailure, Reference, ResultKind, Sha256, json_bytes,
 )
-from ai_transcribe.local.assets import LocalPaths
-from ai_transcribe.pipeline.effects import Bytes, File, Finish, Integrity, Projection, Record, SavedFile
-from ai_transcribe.pipeline.runner import Runner
-from ai_transcribe.prepare import prepare_audio_stage
-from ai_transcribe.provider import ProviderPolicy, RouteObservation
-from ai_transcribe.segment import FixedSegmenter, bound_plan_stage, plan_chunks_stage, segment_audio_stage
-from ai_transcribe.setups import resolve
-from ai_transcribe.surface import _infer_stage, _pipeline
+from depose.local.assets import LocalPaths
+from depose.pipeline.effects import Bytes, File, Finish, Integrity, Projection, Record, SavedFile
+from depose.pipeline.runner import Runner
+from depose.prepare import prepare_audio_stage
+from depose.provider import ProviderPolicy, RouteObservation
+from depose.segment import FixedSegmenter, bound_plan_stage, plan_chunks_stage, segment_audio_stage
+from depose.setups import resolve
+from depose.surface import _infer_stage, _pipeline
 from support.cloud import TransportTools
 
 
@@ -71,8 +71,8 @@ class RecordingSink:
 def media(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("The stage opened durable storage")
-    monkeypatch.setattr("ai_transcribe.evidence.EvidenceWriter.__init__", forbidden)
-    monkeypatch.setattr("ai_transcribe.jobs.JobStore.__init__", forbidden)
+    monkeypatch.setattr("depose.evidence.EvidenceWriter.__init__", forbidden)
+    monkeypatch.setattr("depose.jobs.JobStore.__init__", forbidden)
     source = tmp_path / "synthetic.webm"
     source.write_bytes(b"example native opus")
     work = tmp_path / "scratch"
@@ -174,7 +174,7 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
     runtime_verification = {"verified": True, "identity_digest": digest}
     assets = SimpleNamespace(model={"manifest": {}, "acquisition": acquisition, "verification": model_verification},
                              runtime={"record": {"identity_digest": digest}, "verification": runtime_verification})
-    monkeypatch.setattr("ai_transcribe.surface.preflight", lambda *args, **kwargs: assets)
+    monkeypatch.setattr("depose.surface.preflight", lambda *args, **kwargs: assets)
     windows = {"chunk-1": {"language": "pt"}}
     progress = []
 
@@ -216,8 +216,8 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
         output_path.write_bytes(b"".join(json_bytes({"schema": "ai-transcribe-worker-output/1", **row}) for row in rows))
         return exit_code
 
-    monkeypatch.setattr("ai_transcribe.surface.launch_worker", worker)
-    monkeypatch.setattr("ai_transcribe.local.launch.following", follow)
+    monkeypatch.setattr("depose.surface.launch_worker", worker)
+    monkeypatch.setattr("depose.local.launch.following", follow)
     tools = TransportTools(duration=6)
     acquired = execution.run(acquire_local_stage(source, retain_source=False, runner=tools))
     with execution.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as prepared:
@@ -265,8 +265,8 @@ def test_local_stage_keeps_worker_evidence_and_classifies_partial_results(
 
 def test_local_stage_distinguishes_process_status_native_evidence_and_recovery(media, monkeypatch):
     from dataclasses import replace
-    from ai_transcribe.local.assets import LocalError
-    from ai_transcribe.surface import _infer_stage
+    from depose.local.assets import LocalError
+    from depose.surface import _infer_stage
 
     source, work = media
     request = resolve(call={"source.location": str(source), "regions.mode": "off"})
@@ -284,8 +284,8 @@ def test_local_stage_distinguishes_process_status_native_evidence_and_recovery(m
         model={"manifest": {"licensing": {"text_artifact": "licence.txt"}}, "acquisition": None},
         runtime={"record": {"identity_digest": digest}},
     )
-    monkeypatch.setattr("ai_transcribe.surface.preflight", lambda *args, **kwargs: assets)
-    monkeypatch.setattr("ai_transcribe.surface.apache_text", lambda: (None, text))
+    monkeypatch.setattr("depose.surface.preflight", lambda *args, **kwargs: assets)
+    monkeypatch.setattr("depose.surface.apache_text", lambda: (None, text))
     acquired = execution.run(acquire_local_stage(source, retain_source=False, runner=tools))
     with execution.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as prepared:
         segmentation = execution.run(segment_audio_stage(prepared))
@@ -402,14 +402,14 @@ def test_local_stage_distinguishes_process_status_native_evidence_and_recovery(m
 
 
 def test_cloud_dispatch_keeps_http_boundary_status_and_incomplete_response_evidence(media, monkeypatch):
-    from ai_transcribe import cloud
-    from ai_transcribe.domain import Gap
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.surface import _pipeline
+    from depose import cloud
+    from depose.domain import Gap
+    from depose.pipeline.retention import MemorySink
+    from depose.surface import _pipeline
 
     source, temporary = media
     original = b'{"text":"Example"}'
-    monkeypatch.setattr("ai_transcribe.cloud.RESPONSE_MAX_BYTES", len(original))
+    monkeypatch.setattr("depose.cloud.RESPONSE_MAX_BYTES", len(original))
 
     def execute(label, response, *, altered=None):
         directory = temporary / label
@@ -506,8 +506,8 @@ def test_cloud_dispatch_keeps_http_boundary_status_and_incomplete_response_evide
 
 def test_pipeline_records_source_authority_and_only_preserved_recovery_directories(media):
     from pathlib import Path
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.surface import _pipeline
+    from depose.pipeline.retention import MemorySink
+    from depose.surface import _pipeline
     from support.hold_deposit import HoldCLI
 
     source, scratch = media
@@ -603,7 +603,7 @@ def test_pipeline_records_source_authority_and_only_preserved_recovery_directori
 def test_cloud_attempt_history_preserves_retry_limits_and_cancellation(media, monkeypatch):
     import httpx
 
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose.pipeline.retention import MemorySink
 
     source, temporary = media
     transient = HTTPResponse(429, b'{"error":{"message":"busy"}}', headers={"retry-after": "2"})
@@ -657,7 +657,7 @@ def test_cloud_attempt_history_preserves_retry_limits_and_cancellation(media, mo
             pytest.fail("A direct request cannot dispatch a local fallback")
 
         with monkeypatch.context() as patch:
-            patch.setattr("ai_transcribe.cloud.time.sleep", sleep)
+            patch.setattr("depose.cloud.time.sleep", sleep)
             try:
                 result = runner.run(_pipeline(request, policy, sink.job_id, directory / "recovery",
                                     TransportTools(duration=.25), worker, runner.observations, directory, transport,
@@ -727,8 +727,8 @@ def test_cloud_attempt_history_preserves_retry_limits_and_cancellation(media, mo
 
 
 def test_pipeline_retains_completed_reading_and_accounts_for_interruption(media, monkeypatch):
-    from ai_transcribe import surface
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import surface
+    from depose.pipeline.retention import MemorySink
 
     source, temporary = media
     primary = "openrouter:microsoft/mai-transcribe-2"
@@ -862,12 +862,12 @@ def test_pipeline_retains_completed_reading_and_accounts_for_interruption(media,
 def test_continuation_keeps_completed_windows_and_obeys_exhausted_dispatch_evidence(media, monkeypatch):
     from dataclasses import replace
 
-    from ai_transcribe import cloud
-    from ai_transcribe.domain import EvidenceRecord, Status
-    from ai_transcribe.engines import EngineContext, EngineResult
-    from ai_transcribe.pipeline.effects import record_to
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.resolution import RoutePlan, resolve_plan
+    from depose import cloud
+    from depose.domain import EvidenceRecord, Status
+    from depose.engines import EngineContext, EngineResult
+    from depose.pipeline.effects import record_to
+    from depose.pipeline.retention import MemorySink
+    from depose.resolution import RoutePlan, resolve_plan
 
     source, work = media
     request = resolve(call={"source.location": str(source), "routing.prefer": "cloud", "routing.fallback": False,
@@ -984,8 +984,8 @@ def test_continuation_keeps_completed_windows_and_obeys_exhausted_dispatch_evide
 
 
 def test_source_custody_binds_citation_hold_and_fallback_to_the_observed_bytes(media, monkeypatch):
-    from ai_transcribe import custody
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import custody
+    from depose.pipeline.retention import MemorySink
 
     source, _ = media
     retains, holds = [], []
@@ -1057,10 +1057,10 @@ def test_source_custody_binds_citation_hold_and_fallback_to_the_observed_bytes(m
 def test_region_pass_distinguishes_changed_authority_integrity_and_detector_failure(media, monkeypatch):
     from dataclasses import replace
 
-    from ai_transcribe import region_pass
-    from ai_transcribe.domain import Classification, Selection
-    from ai_transcribe.local.assets import LocalError
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import region_pass
+    from depose.domain import Classification, Selection
+    from depose.local.assets import LocalError
+    from depose.pipeline.retention import MemorySink
 
     source, work = media
     paths = LocalPaths(data=work / "data", cache=work / "cache", config=work / "config")
@@ -1159,10 +1159,10 @@ def test_region_pass_distinguishes_changed_authority_integrity_and_detector_fail
 def test_generation_enrichment_changes_only_completed_authoritative_attempt_rows(media):
     from dataclasses import replace
 
-    from ai_transcribe.cloud_generation import enrich_result
-    from ai_transcribe.domain import EvidenceRecord, Status
-    from ai_transcribe.engines import EngineContext, EngineResult, ResponseSource
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose.cloud_generation import enrich_result
+    from depose.domain import EvidenceRecord, Status
+    from depose.engines import EngineContext, EngineResult, ResponseSource
+    from depose.pipeline.retention import MemorySink
 
     source, work = media
     request = resolve(call={"source.location": str(source), "regions.mode": "off",
@@ -1241,11 +1241,11 @@ def test_transport_planning_keeps_root_window_and_accepts_exact_upload_cap(media
     from pathlib import Path
     from subprocess import CompletedProcess
 
-    from ai_transcribe import catalog
-    from ai_transcribe.cloud import transport_plan
-    from ai_transcribe.engines import EngineContext
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.resolution import RoutePlan, resolve_plan
+    from depose import catalog
+    from depose.cloud import transport_plan
+    from depose.engines import EngineContext
+    from depose.pipeline.retention import MemorySink
+    from depose.resolution import RoutePlan, resolve_plan
 
     source, work = media
     model = "microsoft/mai-transcribe-2"
@@ -1302,7 +1302,7 @@ def test_transport_planning_keeps_root_window_and_accepts_exact_upload_cap(media
 def test_pipeline_retains_only_audio_not_already_held(media):
     from pathlib import Path
 
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose.pipeline.retention import MemorySink
     from support.hold_deposit import HoldCLI
 
     source, temporary = media
@@ -1364,12 +1364,12 @@ def test_pipeline_retains_only_audio_not_already_held(media):
 def test_pipeline_fallback_keeps_typed_cause_and_only_eligible_profiles(media, monkeypatch):
     from dataclasses import replace
 
-    from ai_transcribe import provider, surface
-    from ai_transcribe.domain import EvidenceRecord, Status
-    from ai_transcribe.local.assets import LocalError
-    from ai_transcribe.pipeline.effects import record_to
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.provider import EligibilityCheck
+    from depose import provider, surface
+    from depose.domain import EvidenceRecord, Status
+    from depose.local.assets import LocalError
+    from depose.pipeline.effects import record_to
+    from depose.pipeline.retention import MemorySink
+    from depose.provider import EligibilityCheck
 
     source, temporary = media
     digest = str(Sha256.of(b"model"))
@@ -1477,8 +1477,8 @@ def test_pipeline_fallback_keeps_typed_cause_and_only_eligible_profiles(media, m
 def test_chunk_plans_preserve_exact_sample_caps_and_source_lineage(media):
     from dataclasses import replace
 
-    from ai_transcribe.domain import Classification, Selection, SpeechMap, SpeechRegion
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose.domain import Classification, Selection, SpeechMap, SpeechRegion
+    from depose.pipeline.retention import MemorySink
     from support.regions import MapSegmenter
 
     source, work = media
@@ -1600,11 +1600,11 @@ def test_chunk_plans_preserve_exact_sample_caps_and_source_lineage(media):
 def test_detector_selection_binds_sample_partition_and_each_qualifying_supplier(media):
     from dataclasses import replace
 
-    from ai_transcribe.domain import Classification, Selection
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.region_policy import DEFAULT_QUALIFICATION, RegionPolicy
-    from ai_transcribe.regions import RegionSegmenter
-    from ai_transcribe.segment import SegmentedAudio
+    from depose.domain import Classification, Selection
+    from depose.pipeline.retention import MemorySink
+    from depose.region_policy import DEFAULT_QUALIFICATION, RegionPolicy
+    from depose.regions import RegionSegmenter
+    from depose.segment import SegmentedAudio
     from support.regions import low, region_map_stage, vocal
 
     source, work = media
@@ -1688,10 +1688,10 @@ def test_detector_selection_binds_sample_partition_and_each_qualifying_supplier(
 def test_production_pipeline_reuses_only_matching_region_maps_and_abstains_without_cores(media, monkeypatch):
     from dataclasses import replace
 
-    from ai_transcribe import provider, surface
-    from ai_transcribe.domain import CoverageState, EvidenceRecord, Status
-    from ai_transcribe.pipeline.effects import record_to
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import provider, surface
+    from depose.domain import CoverageState, EvidenceRecord, Status
+    from depose.pipeline.effects import record_to
+    from depose.pipeline.retention import MemorySink
     from support.region_pass import register
     from support.regions import low, region_map_stage, vocal
 
@@ -1802,9 +1802,9 @@ def test_production_pipeline_reuses_only_matching_region_maps_and_abstains_witho
 def test_enriched_projection_keeps_primary_language_and_continued_window_authority(media, monkeypatch):
     from dataclasses import replace
 
-    from ai_transcribe import surface
-    from ai_transcribe.pipeline.effects import record_to
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import surface
+    from depose.pipeline.effects import record_to
+    from depose.pipeline.retention import MemorySink
     from support.cloud_continuation import request_options
     from support.cloud_retry import two_clouds
 
@@ -1887,8 +1887,8 @@ def test_enriched_projection_keeps_primary_language_and_continued_window_authori
 def test_pipeline_reports_each_distinct_price_refusal_before_any_dispatch(media, monkeypatch):
     from dataclasses import replace
 
-    from ai_transcribe import catalog, surface
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import catalog, surface
+    from depose.pipeline.retention import MemorySink
 
     source, work = media
     table = {row.model: row for row in catalog.cloud_candidates() if row.backend == "openai"}
@@ -1920,9 +1920,9 @@ def test_pipeline_reports_each_distinct_price_refusal_before_any_dispatch(media,
 
 
 def test_cloud_wire_boundaries_and_pacing_need_the_current_documented_refusal(media, monkeypatch):
-    from ai_transcribe import cloud
-    from ai_transcribe.cloud_pacing import RoutePacer
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import cloud
+    from depose.cloud_pacing import RoutePacer
+    from depose.pipeline.retention import MemorySink
 
     source, temporary = media
     model = "openrouter:microsoft/mai-transcribe-2"
@@ -2002,10 +2002,10 @@ def test_cloud_wire_boundaries_and_pacing_need_the_current_documented_refusal(me
 
 
 def test_paid_cloud_result_keeps_completed_core_when_next_price_cannot_be_admitted(media):
-    from ai_transcribe import cloud
-    from ai_transcribe.engines import EngineContext
-    from ai_transcribe.pipeline.retention import MemorySink
-    from ai_transcribe.resolution import RoutePlan, resolve_pass
+    from depose import cloud
+    from depose.engines import EngineContext
+    from depose.pipeline.retention import MemorySink
+    from depose.resolution import RoutePlan, resolve_pass
 
     source, work = media
     route_id = "openrouter:microsoft/mai-transcribe-2"
@@ -2048,8 +2048,8 @@ def test_paid_cloud_result_keeps_completed_core_when_next_price_cannot_be_admitt
 def test_partial_cloud_continuation_preserves_completed_work_without_crossing_to_local(media, monkeypatch):
     from dataclasses import replace
 
-    from ai_transcribe import catalog, provider, surface
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import catalog, provider, surface
+    from depose.pipeline.retention import MemorySink
 
     source, work = media
     catalog_row = next(row for row in catalog.cloud_candidates() if row.model == "microsoft/mai-transcribe-2")
@@ -2091,13 +2091,13 @@ def test_partial_cloud_continuation_preserves_completed_work_without_crossing_to
 def test_pipeline_aligns_only_qualified_text_and_preserves_language_pass_authority(media, monkeypatch):
     from dataclasses import replace
 
-    from ai_transcribe import catalog, provider, surface
-    from ai_transcribe.adapters.openrouter import OPENROUTER
-    from ai_transcribe.domain import EvidenceRecord, Status
-    from ai_transcribe.engines import EngineResult
-    from ai_transcribe.passes import record_pass
-    from ai_transcribe.pipeline.effects import record_to
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import catalog, provider, surface
+    from depose.adapters.openrouter import OPENROUTER
+    from depose.domain import EvidenceRecord, Status
+    from depose.engines import EngineResult
+    from depose.passes import record_pass
+    from depose.pipeline.effects import record_to
+    from depose.pipeline.retention import MemorySink
     from support.cloud_timing import qualified
 
     source, work = media
@@ -2244,8 +2244,8 @@ def test_pipeline_aligns_only_qualified_text_and_preserves_language_pass_authori
 
 
 def test_generation_failure_record_distinguishes_optional_refusal_from_cancellation():
-    from ai_transcribe import surface
-    from ai_transcribe.pipeline.retention import MemorySink
+    from depose import surface
+    from depose.pipeline.retention import MemorySink
 
     sink = MemorySink()
     sink.start(resolve(call={"source.location": "synthetic.wav"}).stored())

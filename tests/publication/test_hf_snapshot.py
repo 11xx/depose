@@ -8,13 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_transcribe.local.assets import LocalError, MODEL_MANIFEST, digest, read_json, write_json
-from ai_transcribe.local.licensing import apache_text, declaration, verify_declaration
-from ai_transcribe.local.models import build_manifest, check_manifest
-from ai_transcribe.local.models import model_status, verify_model
+from depose.local.assets import LocalError, MODEL_MANIFEST, digest, read_json, write_json
+from depose.local.licensing import apache_text, declaration, verify_declaration
+from depose.local.models import build_manifest, check_manifest
+from depose.local.models import model_status, verify_model
 from support.local_assets import model_directory
 from support.hf_snapshot import register
-from ai_transcribe.setups import resolve
+from depose.setups import resolve
 
 
 def test_registration_borrows_verified_bytes_and_separates_licence(snapshot):
@@ -82,10 +82,10 @@ def test_cached_observation_rejects_changed_snapshot(snapshot, tmp_path, damage)
 
 
 def test_borrowed_observations_and_preflight_reuse_inventory_hashes(snapshot, monkeypatch):
-    from ai_transcribe.local import snapshot as storage
-    from ai_transcribe.local.preflight import preflight
-    from ai_transcribe.local.runtime import install_runtime
-    from ai_transcribe.provider import ProviderPolicy, provider_list
+    from depose.local import snapshot as storage
+    from depose.local.preflight import preflight
+    from depose.local.runtime import install_runtime
+    from depose.provider import ProviderPolicy, provider_list
     from support.local_assets import fake_installer
     paths, root, *_ = snapshot
     model = register(snapshot)
@@ -131,7 +131,7 @@ def test_blob_edit_invalidates_cache_even_with_same_size_and_restored_mtime(snap
 
 @pytest.mark.parametrize("mutation", ["blob-replacement", "empty-directory", "permissions"])
 def test_stat_changes_rehash_even_when_snapshot_bytes_match(snapshot, monkeypatch, mutation):
-    from ai_transcribe.local import snapshot as storage
+    from depose.local import snapshot as storage
     paths, root, *_ = snapshot
     model = register(snapshot)
     verify_model("example-model", paths=paths, force=False)
@@ -157,12 +157,12 @@ def test_stat_changes_rehash_even_when_snapshot_bytes_match(snapshot, monkeypatc
 @pytest.mark.parametrize("command", [["local", "runtime", "status", "--verify"], ["local", "model", "verify"],
                                       ["local", "model", "verify", "example-model"]])
 def test_explicit_borrowed_verification_bypasses_and_invalidates_cache(snapshot, monkeypatch, capsys, command):
-    from ai_transcribe.cli import main
+    from depose.cli import main
     paths, root, *_ = snapshot
     register(snapshot)
     verify_model("example-model", paths=paths, force=False)
-    monkeypatch.setattr("ai_transcribe.local.cli.LocalPaths", lambda: paths)
-    monkeypatch.setattr("ai_transcribe.local.snapshot.file_digest", lambda path: "0" * 64)
+    monkeypatch.setattr("depose.local.cli.LocalPaths", lambda: paths)
+    monkeypatch.setattr("depose.local.snapshot.file_digest", lambda path: "0" * 64)
     assert main(["local", "runtime", "status"]) == 0
     assert json.loads(capsys.readouterr().out)["models"][0]["verified"]
     assert main(command) == (0 if command[1] == "runtime" else 1)
@@ -177,7 +177,7 @@ def test_explicit_borrowed_verification_bypasses_and_invalidates_cache(snapshot,
 
 @pytest.mark.parametrize("mutation", ["blob", "inventory"])
 def test_changes_during_snapshot_hashing_are_not_cached(snapshot, monkeypatch, mutation):
-    from ai_transcribe.local import snapshot as storage
+    from depose.local import snapshot as storage
     paths, root, *_ = snapshot
     register(snapshot)
     for record in paths.verifications.glob("*.json"):
@@ -209,7 +209,7 @@ def test_changes_during_snapshot_hashing_are_not_cached(snapshot, monkeypatch, m
 
 @pytest.mark.parametrize("bad_hash", [False, True])
 def test_worker_checks_persistent_borrowed_snapshot_before_load(snapshot, tmp_path, monkeypatch, bad_hash):
-    from ai_transcribe.local import snapshot as storage, transformer_worker as worker
+    from depose.local import snapshot as storage, transformer_worker as worker
     paths, root, *_ = snapshot
     model = register(snapshot)
     verify_model("example-model", paths=paths, force=False)
