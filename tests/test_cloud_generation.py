@@ -568,3 +568,117 @@ def test_generation_lookup_limits_clock_and_preserves_failed_attempts(monkeypatc
     result, calls, _ = run([transient, KeyboardInterrupt()], cancel=True)
     assert result["state"] == "lookup-cancelled" and len(calls) == 2
     assert [a.get("failure_type") for a in result["attempts"]] == [None, "KeyboardInterrupt"]
+
+
+def test_generation_exports_retain_only_the_public_scalar_observations():
+    from ai_transcribe.cloud_generation import export_request
+
+    metadata = {"id": "gen-fixture", "api_type": "stt", "model": "example/model", "provider_name": "Example",
+                "total_cost": 0, "latency": 12, "generation_time": 34, "created_at": "2026-10-05",
+                "request_id": "request-fixture", "upstream_id": None, "finish_reason": "stop",
+                "native_finish_reason": None, "cancelled": False, "upstream_inference_cost": 0.25}
+    response = {"id": "response-fixture", "model_permaslug": "example/model", "provider_name": "Example",
+                "status": 200, "latency": 1.5}
+    generation = {"generation_id": "gen-fixture", "state": "available", "lookup": {"path": "retained"},
+                  "cached": False, "unconfirmed": False, "cost_unconfirmed_reason": None, "attempts": [],
+                  "first_observed_available_at_utc": None, "first_observed_available_after_dispatch_seconds": 0}
+    value = {"route": "openrouter:example/model", "provider_reported_cost_usd": 0,
+             "cost_source": "generation-total-cost", "generation": {
+                 **generation, "private": "example nonpublic field",
+                 "metadata": {**metadata, "private": "example nonpublic metadata", "provider_responses": [
+                     {**response, "private": "example nonpublic response"}, "discard", None, {"status": []},
+                 ]},
+             }}
+    expected = {**generation, "metadata": {**metadata, "provider_responses": [response, {}]}}
+    exported = export_request(value)
+    assert exported["generation"] == expected
+    assert exported["provider_reported_cost_usd"] == 0 and exported["cost_confirmation"] == "confirmed"
+
+    for route, cost_source, actual, expected_source in (
+        ("openrouter:example/model", "response-usage", None, "estimate"),
+        ("openai:example", "response-usage", 0, "response-usage"),
+    ):
+        reading = export_request({"route": route, "provider_reported_cost_usd": 0, "cost_source": cost_source})
+        assert reading["provider_reported_cost_usd"] == actual
+        assert reading["cost_source"] == expected_source
+        assert reading["cost_confirmation"] == ("confirmed" if actual == 0 else "unconfirmed")
+
+    for charge in (0.25, None):
+        reading = export_request({"route": "openai:example", "provider_reported_cost_usd": charge})
+        assert reading["cost_source"] == ("estimate" if charge is None else "response-usage")
+
+    malformed = export_request({**value, "generation": {**generation, "metadata": ["untyped"]}})
+    assert malformed["generation"] == generation
+    malformed = export_request({**value, "generation": {**generation, "metadata": {"provider_responses": {"status": 200}}}})
+    assert malformed["generation"] == {**generation, "metadata": {}}
+
+
+def test_reconciled_charges_use_the_current_request_and_confirm_shared_ids_once():
+    from fractions import Fraction
+    from types import SimpleNamespace
+    from ai_transcribe.cloud_generation import reconcile_stage
+    from ai_transcribe.domain import Reference
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.pipeline.runner import Runner
+
+    provider = "openrouter:example/model"
+    outcomes = (
+        ("openai:example", 0, None, None),
+        (provider, 0, None, 200),
+        (provider, 1, None, 200),
+        (provider, None, "gen-shared", 200),
+        (provider, 0.3, "gen-shared", 200),
+        (provider, None, "gen-shared", 200),
+        (provider, None, "gen-unpriced", 200),
+        (provider, None, "gen-zero", 200),
+        (provider, None, None, None),
+        (provider, 0, "gen-prior", 200),
+        (provider, 0, None, None),
+        (provider, 0, None, 200),
+        (provider, 0, None, 401),
+    )
+    reference = Reference(f"records/{OpaqueId.mint(IdKind.RECORD)}.json")
+    requests = [(index, {"attempt_id": str(index), "route": route, "http_status": status,
+                         "response_headers": {"x-generation-id": generation}, "estimated_cost_usd": 0.125},
+                 reference)
+                for index, (route, _, generation, status) in enumerate(outcomes)]
+    for index in (9, 10, 11, 12):
+        requests[index][1]["cost_source"] = "generation-total-cost"
+    requests[12][1]["response_withheld"] = "credential"
+    reported = [item[1] for item in outcomes]
+    settled = {}
+    budget = SimpleNamespace(requests=requests, reported_costs=reported, reconciled={}, references=[],
+                             dispatch_costs={index: lambda actual, index=index: settled.update({index: actual})
+                                             for index, _, _ in requests})
+    cached = {}
+    for identifier, cost in (("gen-shared", 0.25), ("gen-unpriced", None), ("gen-zero", 0)):
+        details = {"id": identifier, "api_type": "stt", "model": "example/model", "provider_name": "Example"}
+        if cost is not None:
+            details["total_cost"] = cost
+        cached[identifier] = ({"generation_id": identifier, "state": "available", "attempts": [],
+                               "metadata": details}, reference)
+    Runner(MemorySink()).run(reconcile_stage(budget, object(), cached=cached, max_seconds=0))
+    expected = [0, None, 1, 0.25, 0.3, None, None, 0, None, 0, 0, None, None]
+    assert budget.reported_costs == expected
+    assert settled == dict(enumerate(expected))
+    assert budget.reconciled["1"][0]["generation"]["state"] == "no-generation-created"
+    assert "cost_unconfirmed_reason" not in budget.reconciled["4"][0]["generation"]
+    assert budget.reconciled["5"][0]["generation"]["cost_unconfirmed_reason"] == "generation-id-reused"
+    assert "cost_unconfirmed_reason" not in budget.reconciled["6"][0]["generation"]
+    assert budget.reconciled["6"][0]["cost_source"] == "estimate"
+    assert budget.reconciled["7"][0]["cost_source"] == "generation-total-cost"
+    assert budget.reconciled["8"][0]["generation"]["state"] == "response-unavailable"
+    assert budget.reconciled["9"][0]["generation"]["state"] == "lookup-disabled"
+    assert budget.reconciled["10"][0]["cost_source"] == "generation-total-cost"
+    assert budget.reconciled["11"][0]["generation"]["state"] == "no-generation-created"
+    assert budget.reconciled["12"][0]["generation"]["state"] == "response-withheld"
+    assert budget.unconfirmed_usd == Fraction(3, 4)
+    assert budget.committed_usd == Fraction(23, 10)
+
+
+def test_generation_lookup_uses_the_qualified_allowance():
+    from ai_transcribe.cloud_generation import GenerationLookupStage
+
+    for count, expected in ((1, 15), (4, 16), (100, 300)):
+        stage = GenerationLookupStage(object(), request_count=count, max_seconds=None, clock=lambda: 0)
+        assert stage.job_seconds == expected

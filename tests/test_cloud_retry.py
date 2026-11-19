@@ -268,3 +268,67 @@ def test_retry_after_above_cap_advances_to_next_cloud_without_sleep(context, mon
     data = next(r.data for r in records(Path(request["output.bundle_dir"]))
                 if r.kind == "cloud-request" and r.data["requested_model"] == models[0])
     assert data["wait_reason"] == "retry-after-exceeds-cap" and not data["retry_scheduled"]
+
+
+def test_retry_billing_keeps_incomplete_payloads_and_recognizes_native_output():
+    from ai_transcribe.cloud import HTTPResponse
+    from ai_transcribe.cloud_retry import billing
+
+    assert billing(HTTPResponse(429, b"", interrupted=True), {"error": {}}, "openrouter") == "indeterminate"
+    assert billing(HTTPResponse(429, b""), {"error": {}}, "openrouter") == "documented-unbilled"
+    assert billing(HTTPResponse(429, b""), {"error": {}}, "openai") == "unverified"
+    assert billing(HTTPResponse(400, b""), {"error": {}}, "openrouter") == "unverified"
+    for field in ("text", "segments", "words", "choices"):
+        assert billing(HTTPResponse(429, b""), {field: ["example"]}, "openrouter") == "output-present"
+
+
+def test_retry_reset_headers_require_complete_values_and_distinguish_epoch_seconds():
+    from ai_transcribe.cloud_pacing import _seconds
+
+    now = 999_999_990
+    assert _seconds("999999999", now) == 999_999_999
+    assert _seconds("1000000000", now) == 10
+    assert _seconds("1m5s250ms", now) == 65.25
+    assert _seconds("1s extra", now) is None
+    assert _seconds("", now) is None
+    assert _seconds("Sun, 09 Sep 2001 01:46:40 GMT", now) == 10
+
+
+def test_route_pace_keeps_the_exact_acceptance_and_interval_basis():
+    from ai_transcribe.cloud_pacing import RoutePace
+    from ai_transcribe.cloud_retry import default_options
+
+    options = {**default_options(), "pacing_max_interval_seconds": 2}
+    reset = {"x-ratelimit-reset-requests": "4", "x-ratelimit-remaining-requests": "2"}
+    disabled = RoutePace(last_dispatch=7)
+    assert disabled.observe(200, reset, {**options, "pacing_max_interval_seconds": 0},
+                            monotonic=8, wall=0) is None
+    assert disabled.last_accepted_dispatch is None and disabled.interval == 0
+    for status, accepted in ((199, None), (200, 7), (299, 7), (300, None)):
+        pace = RoutePace(last_dispatch=7)
+        assert pace.observe(status, {}, options, monotonic=8, wall=0) is None
+        assert pace.last_accepted_dispatch == accepted
+
+    pace = RoutePace()
+    assert pace.observe(200, {**reset, "x-ratelimit-remaining-requests": "-0.5"}, options,
+                        monotonic=8, wall=0) is None
+    assert pace.interval == 0
+    pace = RoutePace()
+    response = {"retry-after": "2", **reset}
+    assert pace.observe(429, response, options, monotonic=8, wall=0, retained=False) == 1
+    assert pace.interval_basis == {"reason": "retry-after", "retry_after_seconds": 2}
+    assert pace.headers == {} and pace.cooldown_until == 10
+
+    for elapsed, cap, expected in ((0, 1, 1), (0.5, 2, 1.5), (2, 2, 2)):
+        pace = RoutePace(last_accepted_dispatch=8)
+        assert pace.observe(429, {"retry-after": "1"}, {**options, "pacing_max_interval_seconds": cap},
+                            monotonic=8 + elapsed, wall=0) == 1
+        assert pace.interval == expected
+        assert pace.interval_basis == {"reason": "retry-after-from-accepted-dispatch", "retry_after_seconds": 1,
+                                      "accepted_to_response_seconds": elapsed}
+
+
+    pace = RoutePace()
+    headers = {"retry-after": "1000000100"}
+    assert pace.observe(429, headers, options, monotonic=8, wall=1_000_000_000) == 1
+    assert pace.interval == 2 and pace.cooldown_until == 108
