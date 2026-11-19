@@ -708,3 +708,431 @@ def test_cloud_attempt_history_preserves_retry_limits_and_cancellation(media, mo
         assert bool(cancelled["attempt_id"]) is (label != "before-dispatch")
         assert bool(cancelled["request_sha256"]) is (label != "before-dispatch")
         assert bool(cancelled["authority"]) is bool(responses)
+
+
+def test_pipeline_retains_completed_reading_and_accounts_for_interruption(media, monkeypatch):
+    from ai_transcribe import surface
+    from ai_transcribe.pipeline.retention import MemorySink
+
+    source, temporary = media
+    primary = "openrouter:microsoft/mai-transcribe-2"
+    extra = "openai:gpt-transcribe"
+    followup = "openai:example-mini"
+
+    def execute(boundary):
+        directory = temporary / boundary
+        directory.mkdir()
+        request = resolve(call={"source.location": str(source), "routing.prefer": "cloud", "routing.fallback": False,
+                                "routing.also": (primary, extra, followup), "regions.mode": "off",
+                                "cloud.generation_lookup_max_seconds": 2})
+        local = LocalPaths(data=directory / "data", cache=directory / "cache", config=directory / "config")
+        policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openai": True, "openrouter": True}, paths=local)
+        events, phases, calls, reconciliation, scratch, published = [], [], [], [], [], []
+        reconcile = surface._reconcile_safely
+        prepare = surface.prepare_audio
+
+        class Sink(MemorySink):
+            def retain(self, effect):
+                if boundary == "source-storage-refused" and isinstance(effect, Record) and effect.value.kind == "acquisition":
+                    raise ProviderFailure(Problem.make(ErrorCode.STORAGE_FAILURE, "Source record could not be recorded"))
+                if isinstance(effect, Projection):
+                    published.append(effect)
+                return super().retain(effect)
+
+        sink = Sink()
+        runner = Runner(sink)
+        sink.start(request.stored())
+
+        def retain_prepare(*args, **kwargs):
+            if boundary == "prepared-storage-refused":
+                raise ProviderFailure(Problem.make(ErrorCode.STORAGE_FAILURE, "Prepared output could not be recorded"))
+            prepared = yield from prepare(*args, **kwargs)
+            assert prepared.path.is_file()
+            scratch.append(prepared.path)
+            return prepared
+
+        def retain_reconcile(budget, transport, *, max_seconds, scaled=False):
+            reconciliation.append((max_seconds, len(budget.requests)))
+            if boundary == "cancel-after-reference-refusal":
+                raise KeyboardInterrupt
+            yield from reconcile(budget, transport, max_seconds=max_seconds, scaled=scaled)
+
+        def progress(phase, **fields):
+            phases.append(phase)
+            if phase == "transcribe":
+                events.append(fields["route"])
+                if fields["route"] == extra:
+                    if boundary == "second-before-dispatch":
+                        raise KeyboardInterrupt
+                    if boundary in ("reference-changed", "cancel-after-reference-refusal"):
+                        scratch[-1].write_bytes(b"changed prepared audio")
+
+        def transport(payload):
+            calls.append(payload.backend)
+            if boundary == "first-during-dispatch":
+                raise KeyboardInterrupt
+            return HTTPResponse(200, json_bytes({"text": "Synthetic " + str(len(calls))}))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(surface, "prepare_audio", retain_prepare)
+            patch.setattr(surface, "_reconcile_safely", retain_reconcile)
+            try:
+                result = runner.run(surface._pipeline(request, policy, sink.job_id, directory / "recovery",
+                    TransportTools(duration=.25), lambda *_: pytest.fail("Unexpected local dispatch"), runner.observations,
+                    directory, transport, None, None, progress))
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+                pytest.fail(f"Pipeline work lost its retained lifecycle evidence: {error}")
+        expected_prepared = boundary not in ("source-storage-refused", "prepared-storage-refused")
+        assert bool(scratch) is expected_prepared and not any(path.exists() for path in scratch)
+        assert phases.count("reconcile") == int(boundary in ("completed", "reference-changed", "cancel-after-reference-refusal"))
+        assert source.is_file()
+        return result, events, calls, reconciliation, published, tuple(runner.observations.records.values())
+
+    result, events, calls, reconciliation, published, records = execute("completed")
+    assert result.status.processing is Processing.SUCCEEDED
+    assert events == [primary, extra, followup] and calls == ["openrouter", "openai", "openai"]
+    assert reconciliation == [(2, 3)]
+    [passes] = [r for r in records if r.kind == "transcription-passes"]
+    assert [p["route"] for p in passes.data["passes"]] == events
+    assert {p["projection"]["path"] for p in passes.data["passes"]} == {
+        f"projections/{effect.header.id}.jsonl" for effect in published
+    }
+    assert [effect.header.options["route"] for effect in published] == events
+    assert len({effect.header.options["source_plan_id"] for effect in published}) == 1
+    [outcome] = [r for r in records if r.kind == "provider-outcome"]
+    assert outcome.fallbacks == ()
+
+    result, events, calls, reconciliation, published, records = execute("second-before-dispatch")
+    assert result.status.processing is Processing.CANCELLED and result.status.result_kind is ResultKind.PARTIAL
+    assert events == [primary, extra] and calls == ["openrouter"]
+    assert reconciliation == [(0, 1)]
+    [kept] = published
+    [passes] = [r for r in records if r.kind == "transcription-passes"]
+    assert passes.options["primary_projection_id"] == str(kept.header.id)
+    assert [p["route"] for p in passes.data["passes"]] == [primary]
+    [cancellation] = [r for r in records if r.kind == "cloud-generation-error"]
+    assert cancellation.data == {"failure_type": "KeyboardInterrupt", "user_cancel": True}
+
+    result, events, calls, reconciliation, published, records = execute("first-during-dispatch")
+    assert result.status.processing is Processing.CANCELLED and result.status.result_kind is ResultKind.PARTIAL
+    assert events == [primary] and calls == ["openrouter"]
+    assert reconciliation == [(0, 1)] and len(published) == 1
+    [attempt] = [r for r in records if r.kind == "cloud-request"]
+    assert attempt.data["status"] == "cancelled" and not attempt.data["retry_scheduled"]
+
+
+    for boundary, processing in (("reference-changed", Processing.FAILED),
+                                 ("cancel-after-reference-refusal", Processing.CANCELLED)):
+        result, events, calls, reconciliation, published, records = execute(boundary)
+        assert result.status.processing is processing and result.status.result_kind is ResultKind.PARTIAL
+        assert events == [primary, extra] and calls == ["openrouter"]
+        assert reconciliation == [(2, 1)] and len(published) == 1
+        assert any(p.code is ErrorCode.INVALID_REQUEST and p.field == "reference_pcm" for p in result.problems)
+        failures = [r for r in records if r.kind == "cloud-generation-error"]
+        assert bool(failures) is (processing is Processing.CANCELLED)
+        if failures:
+            assert failures[0].data["user_cancel"] is True
+
+    for boundary, kind in (("source-storage-refused", ResultKind.NONE), ("prepared-storage-refused", ResultKind.PARTIAL)):
+        result, events, calls, reconciliation, published, _ = execute(boundary)
+        assert result.status.processing is Processing.FAILED and result.status.result_kind is kind
+        assert not events and not calls and not published
+        assert reconciliation == [(2, 0)]
+        assert [p.code for p in result.problems] == [ErrorCode.STORAGE_FAILURE]
+
+
+def test_continuation_keeps_completed_windows_and_obeys_exhausted_dispatch_evidence(media, monkeypatch):
+    from dataclasses import replace
+
+    from ai_transcribe import cloud
+    from ai_transcribe.domain import EvidenceRecord, Status
+    from ai_transcribe.engines import EngineContext, EngineResult
+    from ai_transcribe.pipeline.effects import record_to
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.resolution import RoutePlan, resolve_plan
+
+    source, work = media
+    request = resolve(call={"source.location": str(source), "routing.prefer": "cloud", "routing.fallback": False,
+                            "regions.mode": "off"})
+    policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openai": True, "openrouter": True},
+                            paths=LocalPaths(data=work / "data", cache=work / "cache", config=work / "config"))
+    valid = RoutePlan.from_dict(resolve_plan(policy, 4).data)
+    first, second, third = (entry.route for entry in valid.routes[:3])
+    seed = Runner(MemorySink())
+    tools = TransportTools(duration=4)
+    acquired = seed.run(acquire_local_stage(source, retain_source=False, runner=tools))
+    with seed.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as prepared:
+        mapped = seed.run(segment_audio_stage(prepared, segmenter=FixedSegmenter(2)))
+        planned = seed.run(plan_chunks_stage(prepared, mapped, limits=EngineLimits(Producer("example", "1"))))
+        left, right = planned.plan.chunks
+        identifier = (left.id, right.id)
+        producer = Producer("example", "1")
+        price = Reference("records/price.json")
+        busy = Problem.make(ErrorCode.CLOUD_UNAVAILABLE, "Rate limit exhausted")
+        denied = Problem.make(ErrorCode.CREDENTIAL_UNAVAILABLE, "No credential supplied")
+        cost = Problem.make(ErrorCode.COST_CEILING_EXCEEDED, "Continuation admission cannot fit")
+        noted = Problem.make(ErrorCode.INVALID_REQUEST, "Qualified diagnostic from second route")
+
+        def native(executing, route, current, *, completed=(), requests=(), unavailable=None, problems=()):
+            stream = [{"record": "audio", "sample_rate": prepared.sample_rate}]
+            for interval in executing.plan.chunks:
+                if interval.id in completed or current is Processing.FAILED:
+                    stream.extend((
+                        {"record": "chunk-start", "chunk": {"id": interval.id}, "bounds": interval.worker_chunk(),
+                         "sample_start": round(interval.input_start * prepared.sample_rate),
+                         "sample_end": round(interval.input_end * prepared.sample_rate)},
+                        {"record": "chunk-end", "chunk": {"id": interval.id},
+                         "status": "complete" if interval.id in completed else "partial"},
+                    ))
+            rows = tuple(stream)
+            record = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", producer, {}, Status(current),
+                                    (executing.record,), {"engine": route.engine, "backend": route.backend,
+                                                          "requests": list(requests)})
+            return EngineResult(executing, Reference(f"records/{record.id}.json"), rows, current,
+                                unavailable, problems, observation=record)
+
+        transient = {"route": first.id, "http_status": 429, "billing": "documented-unbilled"}
+        pacing = {"route": first.id, "pacing_refusal": "pacing-wait-exceeds-cap",
+                  "pacing": {"rate_limit_eligible": False}}
+
+        def dispatch(transcript, *, remaining=(second, third), next_status=Processing.SUCCEEDED,
+                     next_requests=(), next_problem=None, next_warnings=(), options=None):
+            runner = Runner(MemorySink())
+            context = EngineContext(policy.with_values(options or {}), work, planned, prepared, price, price, runner)
+            seen, notices = [], []
+
+            class Engine:
+                def infer(self, route, current, fallback):
+                    seen.append((route.id, tuple(c.id for c in current.planned.plan.chunks)))
+                    assert route.id == second.id, "Continuation dispatched an unneeded additional route"
+                    assert current.planned.plan.options["continuation_from_route"] == first.id
+                    complete = (right.id,) if next_status is Processing.SUCCEEDED else ()
+                    result = native(current.planned, route, next_status, completed=complete, requests=next_requests,
+                                    unavailable=next_problem, problems=next_warnings)
+                    yield from record_to(result.observation)
+                    return result
+
+            def fallback(previous, current, failure, proof):
+                notices.append((previous.id, current.id, failure, proof))
+                yield from ()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(cloud, "cloud_engine", lambda *_: Engine())
+                try:
+                    result = runner.run(cloud.continue_rate_limited(first, transcript, context,
+                        [(route, price) for route in remaining], lambda *_: pytest.fail("Unexpected transport"), fallback))
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+                    pytest.fail(f"Continuation lost its retained attempt and source-window evidence: {error}")
+            return result, seen, notices
+
+        start = native(planned, first, Processing.FAILED, completed=(left.id,), requests=(transient,), unavailable=busy)
+        for requests in ((transient,), (transient, pacing),
+                         ({**pacing, "pacing": {"rate_limit_eligible": True}},)):
+            initial = replace(start, observation=replace(start.observation, data={**start.observation.data,
+                                                                                 "requests": list(requests)}))
+            result, seen, notices = dispatch(initial)
+            assert seen == [(second.id, (right.id,))]
+            assert notices == [(first.id, second.id, busy, price)]
+            assert result.status is Processing.SUCCEEDED
+            assert [row["chunk"]["id"] for row in result.rows if row["record"] == "chunk-end"] == list(identifier)
+            assert result.planned.plan.options["source_plan_id"] == str(planned.plan.id)
+            assert result.chunk_routes == {left.id: first.id, right.id: second.id}
+            assert result.observation.data["requested_model"] == "mixed"
+            assert [item["route"] for item in result.observation.data["route_inferences"]] == [first.id, second.id]
+
+        for requests in (({**transient, "retry_scheduled": True},),
+                         ({**transient, "http_status": 200, "pacing": {"rate_limit_eligible": True}},)):
+            initial = replace(start, observation=replace(start.observation, data={**start.observation.data,
+                                                                                 "requests": list(requests)}))
+            result, seen, notices = dispatch(initial)
+            assert result is initial and not seen and not notices
+
+        result, seen, notices = dispatch(start, remaining=())
+        assert result is start and not seen and not notices
+
+        for refusal, requests, warnings, expected in (
+            (denied, (), (), denied),
+            (cost, ({"route": second.id, "http_status": 503, "billing": "output-present"},), (), cost),
+            (denied, (), (noted,), noted),
+        ):
+            result, seen, notices = dispatch(start, next_status=Processing.UNAVAILABLE, next_requests=requests,
+                                             next_problem=refusal, next_warnings=warnings)
+            assert seen == [(second.id, (right.id,))]
+            assert len(notices) == 1
+            assert result.status is Processing.FAILED and result.problems == (expected,)
+            assert result.chunk_routes == {left.id: first.id}
+            assert result.observation.data["engine"] == first.engine
+            assert result.observation.data["requested_model"] == first.model
+
+
+def test_source_custody_binds_citation_hold_and_fallback_to_the_observed_bytes(media, monkeypatch):
+    from ai_transcribe import custody
+    from ai_transcribe.pipeline.retention import MemorySink
+
+    source, _ = media
+    retains, holds = [], []
+
+    class Sink(MemorySink):
+        def retain(self, effect):
+            if isinstance(effect, File):
+                retains.append(effect)
+            return super().retain(effect)
+
+    class HoldInterrupted(RuntimeError):
+        indeterminate = True
+
+    runner = Runner(Sink())
+    acquired = runner.run(acquire_local_stage(source, retain_source=False, runner=TransportTools(duration=1)))
+    identity = acquired.facts.content.to_dict()
+    held = {"disposition": "held", "identity": identity, "receipt": {"archive": "synthetic receipt"}}
+
+    def deposit(client, observation, path):
+        assert observation == acquired.observation and path == source
+        holds.append(client)
+        if client == "interrupted":
+            raise HoldInterrupted("hold receipt unavailable")
+        return held
+
+    monkeypatch.setattr(custody, "deposit_source", deposit)
+
+    def use(value, client, *, keep=False, only_hold=False, reason=None):
+        try:
+            current, data, ref = runner.run(custody.keep_acquired_stage(
+                value, client=client, keep=keep, only_hold=only_hold, reason=reason,
+            ))
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Source custody lost its qualified disposition: {error}")
+        record = runner.observations.records[ref.path]
+        assert record.data == data
+        assert record.options == {"keep_source": keep, "keep_source_in_hold": only_hold}
+        assert record.references == tuple(ref for ref in (current.record, current.source) if ref is not None)
+        return current, data, record.status.processing
+
+    current, data, status = use(acquired, None)
+    assert current is acquired and data == {"disposition": "cited", "identity": identity}
+    assert status is Processing.SUCCEEDED and retains == holds == []
+
+    current, data, status = use(acquired, "available", keep=True)
+    assert current is acquired and data == held and status is Processing.SUCCEEDED
+    assert retains == [] and holds == ["available"]
+
+    current, data, status = use(acquired, "interrupted", keep=True, only_hold=True)
+    assert current is acquired and retains == []
+    assert data == {"disposition": "not-kept", "identity": identity, "reason": "hold receipt unavailable",
+                    "hold_state": "indeterminate", "recovery_source": str(source)}
+    assert status is Processing.FAILED
+
+    retained, data, status = use(acquired, "interrupted", keep=True)
+    assert len(retains) == 1 and retains[0].expected == acquired.facts.content
+    assert retained.source is not None and retained.path == source
+    assert data == {"disposition": "retained-locally", "identity": identity, "source": retained.source.to_dict(),
+                    "reason": "hold receipt unavailable", "hold_state": "indeterminate"}
+    assert status is Processing.SUCCEEDED
+
+    current, data, status = use(retained, None, keep=True, reason="no registered hold")
+    assert current is retained and len(retains) == 1
+    assert data == {"disposition": "retained-locally", "identity": identity, "source": retained.source.to_dict(),
+                    "reason": "no registered hold", "hold_state": "not-deposited"}
+    assert status is Processing.SUCCEEDED
+
+
+def test_region_pass_distinguishes_changed_authority_integrity_and_detector_failure(media, monkeypatch):
+    from dataclasses import replace
+
+    from ai_transcribe import region_pass
+    from ai_transcribe.domain import Classification, Selection
+    from ai_transcribe.local.assets import LocalError
+    from ai_transcribe.pipeline.retention import MemorySink
+
+    source, work = media
+    paths = LocalPaths(data=work / "data", cache=work / "cache", config=work / "config")
+    defaults = LocalPaths(data=work / "default-data", cache=work / "default-cache", config=work / "default-config")
+    seed = Runner(MemorySink())
+    tools = TransportTools(duration=1)
+    acquired = seed.run(acquire_local_stage(source, retain_source=False, runner=tools))
+    with seed.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as prepared:
+        mapped = seed.run(segment_audio_stage(prepared, segmenter=FixedSegmenter()))
+        planned = seed.run(plan_chunks_stage(prepared, mapped, limits=EngineLimits(Producer("example", "1"))))
+
+        def run(case, *, supplied=False):
+            runner = Runner(MemorySink(), seed.observations)
+            verified = []
+            identity = {"identity_digest": "sample detector"}
+
+            def verify(provider, *, paths):
+                assert provider == "phonotope" and paths == expected_paths
+                verified.append(provider)
+                if case == "missing":
+                    raise LocalError("regions-unavailable", "Missing observed executable", "Register detector")
+                selected = {"identity_digest": "foreign detector"} if case == "changed" and len(verified) > 1 else identity
+                return SimpleNamespace(identity=selected, verification={"verified": True})
+
+            class Adapter:
+                def observe(self, reference, executable, *, work_directory, options):
+                    assert reference is prepared and executable.identity == identity and work_directory == work
+                    assert options == {"device": "cpu", "threads": 1}
+                    if case == "system":
+                        raise OSError("failed detector read")
+                    if case == "detector":
+                        raise LocalError("regions-failed", "Detector refused", "Retry detector")
+                    if case == "integrity":
+                        return None, None
+                    diagnostic = {"passes": [{"outcome": {"status": case}}]} if case in ("failed", "unavailable") else {}
+                    yield from ()
+                    return replace(mapped.speech_map, options={**mapped.speech_map.options, **diagnostic}), None
+
+            expected_paths = paths if supplied else defaults
+            adapter = Adapter()
+            before = set(runner.observations.records)
+            def default_adapter():
+                assert not supplied, "Explicit adapter was ignored"
+                return adapter
+
+            with monkeypatch.context() as patch:
+                patch.setattr(region_pass, "verify_executable", verify)
+                patch.setattr(region_pass, "LocalPaths", lambda: defaults)
+                patch.setattr(region_pass, "PhonotopeRegionsAdapter", default_adapter)
+                try:
+                    result = runner.run(region_pass.classify_regions_stage(
+                        runner.observations, prepared, planned, mapped, adapter=adapter if supplied else None,
+                        paths=paths if supplied else None,
+                        work_directory=work,
+                    ))
+                except (AttributeError, KeyError, TypeError, ValueError) as error:
+                    pytest.fail(f"The detector pass lost its observed authority or integrity evidence: {error}")
+            latest = {k: v for k, v in runner.observations.records.items() if k not in before}
+            plans = [value for value in latest.values() if value.kind == "pass-plan"]
+            assert len(plans) == 1
+            [plan] = plans
+            evidence = latest[result.record.path]
+            assert plan.data["provider"]["id"] == "local:phonotope"
+            assert Reference(f"records/{plan.id}.json") in evidence.references
+            assert result.entry["status"] == evidence.status.to_dict()
+            return result, evidence, len(verified)
+
+        for case, kind in (("healthy", ResultKind.NONEMPTY), ("failed", ResultKind.PARTIAL),
+                           ("unavailable", ResultKind.PARTIAL)):
+            result, record, checks = run(case, supplied=case != "healthy")
+            assert not result.problem and not result.integrity_failure
+            assert result.detected.speech_map.options["executable_identity_digest"] == "sample detector"
+            assert (record.status.processing, record.status.result_kind, checks) == (Processing.SUCCEEDED, kind, 2)
+
+        for case, code, checks in (("missing", ErrorCode.REGIONS_UNAVAILABLE, 1), ("changed", ErrorCode.EXECUTABLE_CHANGED, 2)):
+            result, record, actual = run(case, supplied=True)
+            assert result.detected is None and not result.integrity_failure
+            assert result.problem.code is code and record.status.processing is Processing.UNAVAILABLE
+            assert actual == checks
+
+        for case in ("system", "detector"):
+            result, record, checks = run(case, supplied=True)
+            assert result.problem.code is ErrorCode.REGIONS_FAILED and not result.integrity_failure
+            assert (record.status.processing, record.status.result_kind, checks) == (Processing.FAILED, ResultKind.NONE, 1)
+            assert result.detected is not None
+            assert all(r.classification is Classification.UNKNOWN and r.selection is Selection.SELECTED
+                       for r in result.detected.speech_map.regions)
+            assert result.detected.speech_map.options["detector_failure"] == result.problem.to_dict()
+
+        result, record, checks = run("integrity", supplied=True)
+        assert result.detected is None and result.integrity_failure
+        assert result.problem.code is ErrorCode.INVALID_REQUEST and result.problem.field == "regions"
+        assert record.status.processing is Processing.FAILED and checks == 2
