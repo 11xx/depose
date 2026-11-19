@@ -242,7 +242,10 @@ def test_manifest_cap_boundary_preserves_valid_bytes(tmp_path, monkeypatch, cont
     assert archive.read_bytes(path) == data
 
 
-@pytest.mark.parametrize("extension", sorted(archive.MEDIA))
+@pytest.mark.parametrize("extension", [
+    ".aac", ".aiff", ".alac", ".caf", ".flac", ".m4a", ".mka", ".mkv",
+    ".mov", ".mp3", ".mp4", ".oga", ".ogg", ".opus", ".wav", ".webm",
+])
 def test_media_allowlist_keeps_each_extension_literal(tmp_path, extension):
     directory = tmp_path / "bundle"
     data = b"Example media" * 1000
