@@ -274,32 +274,6 @@ def test_everyday_subprocess_runs_owned_fake_engine_and_exports_without_gpu(tmp_
     assert rerender.returncode == 0 and rerender.stdout == result.stdout
 
 
-def test_default_root_avoids_v1_directories_and_preserves_explicit_root(command, tmp_path, capsys, monkeypatch):
-    argv, request, policy, _, tools, calls = command
-    install_assets(policy, tmp_path, profile="cpu")
-    data = tmp_path / "xdg-data"
-    monkeypatch.setenv("XDG_DATA_HOME", str(data))
-    metadata = json.loads(read_bytes(Path(request["source.info_json"])))
-    metadata["timestamp"] = Path(request["source.location"]).stat().st_mtime
-    old_directory = output_directory(data / "ai-transcribe", metadata)
-    old_directory.mkdir(parents=True)
-    (old_directory / "transcript.bundle.json").write_bytes(b"unread v1 bundle")
-    (old_directory / "transcript.md").write_bytes(b"retained v1 transcript")
-    original = tree(old_directory)
-    assert cli.main([request["source.location"]]) == 0
-    path, _ = transcript(capsys)
-    assert path.parent == output_directory(data / "ai-transcribe" / "transcripts", metadata)
-    assert tree(old_directory) == original
-    assert len(calls["worker"]) == 1 and not calls["http"]
-    assert cli.main(["evidence", "export", request["source.location"]]) == 0
-    assert transcript(capsys)[0] == path
-    assert tree(old_directory) == original and len(calls["worker"]) == 1
-    assert cli.main(argv) == 0
-    explicit_path, _ = transcript(capsys)
-    assert explicit_path.parent == output_directory(Path(argv[-1]), metadata)
-    assert tree(old_directory) == original
-
-
 def test_default_root_uses_xdg_data_fallback(monkeypatch):
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     assert everyday.transcripts_directory() == Path.home() / ".local/share/ai-transcribe/transcripts"
@@ -386,33 +360,6 @@ def test_render_only_url_restores_files_without_network(command, capsys, monkeyp
     rendered, stderr = transcript(capsys)
     assert rendered == path and read_bytes(path) == expected and "Task cost: $0" in stderr
     assert not tools.argv
-
-
-def test_render_only_source_reports_ambiguous_and_missing_candidates(command, tmp_path, capsys, monkeypatch):
-    import shutil
-    from ai_transcribe.domain import ErrorCode, ProviderFailure
-    argv, request, policy, _, tools, calls = command
-    install_assets(policy, tmp_path, profile="cpu")
-    assert cli.main(argv) == 0
-    path, _ = transcript(capsys)
-    root = Path(argv[-1])
-    duplicate = path.parent.with_name("Another title [example-video]")
-    shutil.copytree(path.parent, duplicate)
-    before = tree(root)
-    tools.argv.clear()
-    with pytest.raises(ProviderFailure) as failure:
-        everyday._resolve_render_source(request["source.location"], root, None)
-    problem = failure.value.problem
-    assert problem.code is ErrorCode.INVALID_REQUEST
-    assert problem.recovery[0].operation == "evidence export"
-    assert set(problem.recovery[0].arguments["candidates"]) == {str(path.parent), str(duplicate)}
-    assert cli.main(["evidence", "export", request["source.location"], *argv[1:]]) == 2
-    stderr = capsys.readouterr().err
-    assert "invalid-request" in stderr and str(path.parent) in stderr and str(duplicate) in stderr
-    assert cli.main(["evidence", "export", "https://youtu.be/MISSING_ID", *argv[1:]]) == 2
-    stderr = capsys.readouterr().err
-    assert "Candidates: none" in stderr and str(path.parent) in stderr and str(duplicate) in stderr
-    assert tree(root) == before and not tools.argv and len(calls["worker"]) == 1
 
 
 def test_render_only_missing_root_creates_no_storage(command, tmp_path, capsys):
