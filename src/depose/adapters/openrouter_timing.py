@@ -144,7 +144,6 @@ def normalize(candidate, raw, chunk, *, identity, options=None, contract=None):
     if qualification is None:
         reason = "unqualified-option-combination" if candidate.structured_timing else "route-not-qualified"
         return fallback, replace(observed, status="unqualified", reason=reason)
-    output = []
     try:
         for field, expected in (("provider", qualification.reported_provider), ("model", qualification.reported_model)):
             value = identity.get(field)
@@ -154,6 +153,17 @@ def normalize(candidate, raw, chunk, *, identity, options=None, contract=None):
                 raise _TimingInvalid(f"reported-{field}-substitution")
             if raw.get(field) is not None and raw[field] != value:
                 raise _TimingInvalid(f"reported-{field}-conflict")
+    except _TimingInvalid as exc:
+        return fallback, replace(observed, status="degraded", reason=str(exc))
+    output, basis, reason = timing_units(raw, chunk, qualification)
+    return (fallback if basis is TimingOrigin.CHUNK_ONLY else output,
+            replace(observed, status="degraded" if reason else "accepted", basis=basis, reason=reason))
+
+
+def timing_units(raw, chunk, qualification):
+    """Read candidate units. Exposing their times also requires a verified supplier."""
+    output = []
+    try:
         if not isinstance(raw.get("text"), str):
             raise _TimingInvalid("missing-transcript-text")
         duration = chunk.input_end - chunk.input_start
@@ -181,10 +191,10 @@ def normalize(candidate, raw, chunk, *, identity, options=None, contract=None):
         for native in output:
             native["word_timing_origin"] = TimingOrigin.CLOUD_WORD.value
         basis = TimingOrigin.CLOUD_WORD if "word" in qualification.granularities else TimingOrigin.CLOUD_SEGMENT
-        return output, replace(observed, status="accepted", basis=basis)
+        return output, basis, None
     except _TimingInvalid as exc:
         if output:
             for native in output:
                 native["words"] = []
-            return output, replace(observed, status="degraded", basis=TimingOrigin.CLOUD_SEGMENT, reason=str(exc))
-        return fallback, replace(observed, status="degraded", reason=str(exc))
+            return output, TimingOrigin.CLOUD_SEGMENT, str(exc)
+        return [], TimingOrigin.CHUNK_ONLY, str(exc)

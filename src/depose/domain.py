@@ -607,6 +607,9 @@ class PlanInterval(Wire):
                 or not 0 <= self.input_start <= self.core_start < self.core_end <= self.input_end):
             raise ValueError("plan interval requires ordered core and input bounds")
 
+    def owns_word(self, start: float, end: float) -> bool:
+        return self.core_start <= (start + end) / 2 < self.core_end
+
     def worker_chunk(self) -> dict[str, Any]:
         return {key: getattr(self, key) for key in
                 ("id", "core_start", "core_end", "input_start", "input_end")}

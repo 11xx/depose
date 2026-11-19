@@ -4,11 +4,11 @@ from dataclasses import replace
 from fractions import Fraction
 
 from ..cloud_turns import assemble, default_options
-from ..domain import json_bytes
+from ..domain import TimingOrigin, json_bytes
 from ..stage_tools import invalid
 from .contract import HTTPRequest
 from .openrouter_speakers import forwarded_speaker_options, speakers
-from .openrouter_timing import matching_shape, normalize, observation, structured_request, wire_contract
+from .openrouter_timing import matching_shape, normalize, observation, structured_request, timing_units, wire_contract
 from .response import observations
 
 BACKEND = "openrouter"
@@ -147,9 +147,24 @@ class OpenRouterAdapter:
             layers.add("speakers")
         return layers
 
-    def generation_can_change_reading(self, candidate, response, request_data):
-        return bool((response.get("segments") or response.get("words")) and matching_shape(
-            candidate, request_data.get("provider_options"), request_data.get("transcription_controls")))
+    def generation_can_change_reading(self, candidate, response, request_data, reading, chunk, plan):
+        """Decide whether confirming native timing can change the deliverable text."""
+        if not (response.get("segments") or response.get("words")):
+            return False
+        shape = matching_shape(candidate, request_data.get("provider_options"), request_data.get("transcription_controls"))
+        if shape is None:
+            return False
+        timed, basis, _ = timing_units(response, chunk, shape)
+        if basis is TimingOrigin.CHUNK_ONLY:
+            return False
+        if any(other.id != chunk.id and other.input_start < chunk.input_end and chunk.input_start < other.input_end
+               for other in plan.chunks):
+            return True
+        if [s["text"] for s in timed] != [s["text"] for s in reading.segments]:
+            return True
+        offset = round(chunk.input_start * plan.sample_rate) / plan.sample_rate
+        return any(not chunk.owns_word(offset + word["start"], offset + word["end"])
+                   for segment in timed for word in segment["words"])
 
     def read(self, route, response, *, candidate, interval, request_data, context=None):
         identity = ({"model": request_data.get("reported_model"), "provider": request_data.get("reported_provider")}

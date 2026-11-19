@@ -63,8 +63,10 @@ interval, and exits when the service exits. Write-free requests use a fresh work
 The default retains a single content-free usage receipt through the usual usage ledger.
 The HTTP reply carries the corrected text as soon as its reading is ready. Independent
 OpenRouter generation lookups run on a separate connection and update that same receipt's
-cost, model and provider time when verified. If the requested reading itself depends on
-qualified provider timing or identity, the service obtains it before replying.
+cost, model and provider time when verified. Native timings can arrive with an ordinary
+text response. When confirming them would preserve the same words and segment boundaries,
+the lookup can finish after delivery. When timing determines which words belong to an
+overlapping chunk, or the caller requires a timed reading, the service resolves it before replying.
 The service uses one metadata worker with up to four queued receipts. Work expires after
 30 seconds. An idle service keeps accepting requests while the worker finishes. A graceful
 stop gives the worker up to four seconds to drain. If a lookup fails, expires, or loses its

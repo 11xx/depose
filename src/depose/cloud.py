@@ -749,7 +749,7 @@ class CloudEngine:
                 rows.extend(reading.segment_rows(chunk))
                 if generation_route(route.id) and headers.get("x-generation-id"):
                     required = not context.budget.defer_generation or self.adapter.generation_can_change_reading(
-                        candidate, raw, request_data)
+                        candidate, raw, request_data, reading, chunk, planned.plan)
                     if required:
                         context.budget.generation_required = True
                         response_body = body

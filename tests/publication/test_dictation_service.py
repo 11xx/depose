@@ -103,7 +103,7 @@ def socket_service(service, release):
             assert not thread.is_alive()
 
 
-@pytest.mark.parametrize("second", ["separate", "duplicate", "failure", "saturated"])
+@pytest.mark.parametrize("second", ["separate", "duplicate", "failure", "saturated", "structured"])
 def test_metadata_after_socket_replies(service, monkeypatch, second):
     dictionary.update("Acme", entry=dictionary.Entry("Acme", unambiguous=("a say me",)))
     entered, release = threading.Event(), threading.Event()
@@ -112,6 +112,11 @@ def test_metadata_after_socket_replies(service, monkeypatch, second):
     if second == "saturated":
         monkeypatch.setattr(dictation_metadata, "MAX_QUEUED", 1)
     ids = [first_id, second_id, "gen-overflow"] if second == "saturated" else [first_id, second_id]
+    model = SCRIBE if second == "structured" else MAI
+    body = {"text": "a say me", "usage": {"cost": 0}}
+    if second == "structured":
+        body.update(segments=[{"text": "a say me", "start": 0, "end": 0.8}],
+                    words=[{"word": "a say me", "start": 0, "end": 0.8}])
 
     class Upstream(Fake):
         ids_seen = []
@@ -124,17 +129,17 @@ def test_metadata_after_socket_replies(service, monkeypatch, second):
                     raise RuntimeError("Blocked test lookup was never released")
             if identifier == second_id and second == "failure":
                 return HTTPResponse(403, b"{}")
-            return HTTPResponse(200, json.dumps({"data": {"id": identifier, "api_type": "stt", "model": MAI,
+            return HTTPResponse(200, json.dumps({"data": {"id": identifier, "api_type": "stt", "model": model,
                                 "generation_time": 42, "total_cost": 0.001 if identifier == first_id else 0.002}}).encode())
 
-    upstream = Upstream(*(HTTPResponse(200, b'{"text":"a say me","usage":{"cost":0}}',
+    upstream = Upstream(*(HTTPResponse(200, json.dumps(body).encode(),
                           headers={"x-generation-id": identifier}) for identifier in ids))
     server = service(upstream, daily=0.002)
     with socket_service(server, release) as address:
-        assert call(server, address=address, model=MAI) == (200, {"text": "Acme"})
+        assert call(server, address=address, model=model) == (200, {"text": "Acme"})
         assert entered.wait(2)
         for _ in ids[1:]:
-            assert call(server, address=address, model=MAI) == (200, {"text": "Acme"})
+            assert call(server, address=address, model=model) == (200, {"text": "Acme"})
         assert upstream.ids_seen == [first_id]
         with usage.read_ledger() as rows:
             pending = list(map(json.loads, rows))
@@ -148,11 +153,27 @@ def test_metadata_after_socket_replies(service, monkeypatch, second):
     expected = [0.001, None if second in ("failure", "duplicate") else 0.002, None][:count]
     assert [r.get("reported_usd") for r in receipts] == expected
     assert [r.get("provider_inference_seconds") for r in receipts] == [0.042 if cost else None for cost in expected]
-    assert [r.get("reported_model") for r in receipts] == [MAI if cost else None for cost in expected]
+    assert [r.get("reported_model") for r in receipts] == [model if cost else None for cost in expected]
     assert [r["timings"] for r in receipts] == [r["timings"] for r in pending]
     assert all(r["cloud_posts"] == 1 and "reconcile" not in r["timings"] for r in receipts)
     if second in ("separate", "saturated"):
         assert call(service(Fake(), daily=0.002), model=MAI)[0] == 402
+
+
+def test_confirm_identity_before_dropping_word_outside_dictation_core(service):
+    words = [{"word": "first", "start": 0, "end": 0.5}, {"word": "last", "start": 1, "end": 1}]
+    body = {"text": "first last", "words": words,
+            "segments": [{"text": "first last", "start": 0, "end": 1, "words": words}]}
+    generation = {"id": "gen-edge", "api_type": "stt", "model": "elevenlabs/scribe-v2-20260929",
+                  "provider_name": "ElevenLabs", "total_cost": 0}
+
+    class Upstream(Fake):
+        def generation(self, identifier, *, timeout):
+            assert identifier == generation["id"]
+            return HTTPResponse(200, json.dumps({"data": generation}).encode())
+
+    upstream = Upstream(HTTPResponse(200, json.dumps(body).encode(), headers={"x-generation-id": generation["id"]}))
+    assert call(service(upstream), model=SCRIBE) == (200, {"text": "first"})
 
 
 def test_canonical_pcm_is_checked_against_spooled_bytes(service, monkeypatch):

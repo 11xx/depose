@@ -424,8 +424,7 @@ def project(rows: tuple[dict, ...], plan: ChunkPlan, speech_map: SpeechMap, *,
                     fragments.append(word["text_fragment"])
                 continue
             start, end = offset + word["start"], offset + word["end"]
-            midpoint = (start + end) / 2
-            if chunk.core_start <= midpoint < chunk.core_end:
+            if chunk.owns_word(start, end):
                 value = native_confidence(word, word_origin)
                 if value:
                     observed.append((len(words), *value))
