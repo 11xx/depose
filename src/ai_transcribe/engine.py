@@ -201,7 +201,7 @@ def _plan(request, policy, runner):
     if request[RETENTION] != "evidence" and urlparse(request["source.location"]).scheme not in ("http", "https"):
         path, _, _ = everyday.inspect_source(request["source.location"], request["source.info_json"], runner)
         facts, _ = Runner(MemorySink()).run(probe_media_stage(Path(path), runner=runner))
-    duration = facts.duration if facts else source_duration(request, runner)
+    duration = raw.quote_duration(request, policy, facts) if facts else source_duration(request, runner)
     plans, problems = [], []
     charged_routes = {}
     original = False

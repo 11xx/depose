@@ -1,4 +1,5 @@
 from __future__ import annotations
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ from types import SimpleNamespace
 from ai_transcribe.local.assets import MODEL_MANIFEST, LocalError, LocalPaths, read_json
 from ai_transcribe.local.models import import_model
 from ai_transcribe.local.runtime import LOCKS, install_runtime, prune_runtimes, runtime_lock, verify_runtime
+from ai_transcribe.pipeline.scratch import scoped
+from ai_transcribe.setups import resolve
 from support.local_assets import asset_identity
 from support import local_worker
 from support.local_worker import Segment, FakeEngine, run, records
@@ -439,8 +442,9 @@ def test_transcription_preflight_requires_digest_instead_of_name(job):
         preflight("cpu", "example-model")
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_owned_worker_subprocess_with_fake_engine(job, monkeypatch, command_timeout, interrupt):
+@pytest.mark.parametrize("mode", ["evidence", "receipt", "interrupted"])
+def test_owned_worker_subprocess_with_fake_engine(job, monkeypatch, command_timeout, mode):
+    interrupt = mode == "interrupted"
     paths = LocalPaths(data=job.tmp_path / "data", cache=job.tmp_path / "cache", config=job.tmp_path / "config")
     model = import_model(job.root, paths=paths)
 
@@ -460,6 +464,10 @@ def test_owned_worker_subprocess_with_fake_engine(job, monkeypatch, command_time
     runtime = install_runtime("cpu", paths=paths, installer=installer)
     if not interrupt:
         launched = []
+        verification = list(paths.verifications.glob("*.json"))
+        for path in verification:
+            os.utime(path, ns=(1, path.stat().st_mtime_ns))
+        timestamps = {path: path.stat() for path in verification}
 
         # The launcher waits on its worker without a limit; the test gives that wait the command budget.
         class Launched(subprocess.Popen):
@@ -471,17 +479,27 @@ def test_owned_worker_subprocess_with_fake_engine(job, monkeypatch, command_time
                 return super().wait(command_timeout if timeout is None else timeout)
 
         monkeypatch.setattr("ai_transcribe.local.launch.subprocess.Popen", Launched)
+        scope = scoped(resolve(setup="notes")) if mode == "receipt" else nullcontext()
         try:
-            assert launch_worker(job.request_path, job.output, profile="cpu", model_digest=model["manifest_digest"],
-                                 compute_type="int8", paths=paths) == 0
+            with scope as work:
+                output = work / "worker.jsonl" if work else job.output
+                assert launch_worker(job.request_path, output, profile="cpu", model_digest=model["manifest_digest"],
+                                     compute_type="int8", paths=paths) == 0
+                observed = SimpleNamespace(output=output)
+                assert records(observed)[-1]["status"] == "complete"
+                assert len(records(observed, "segment")) == 2
+                assert records(observed, "model-verified")[0]["verification"]["kind"] == "stat-matched-record"
+                if work:
+                    assert not (work / "verification").exists()
+                    for path, before in timestamps.items():
+                        after = path.stat()
+                        assert (after.st_atime_ns, after.st_mtime_ns, after.st_ctime_ns) == (
+                            before.st_atime_ns, before.st_mtime_ns, before.st_ctime_ns)
         finally:
             for process in launched:
                 if process.poll() is None:
                     process.kill()
                     process.wait()
-        assert records(job)[-1]["status"] == "complete"
-        assert len(records(job, "segment")) == 2
-        assert records(job, "model-verified")[0]["verification"]["kind"] == "stat-matched-record"
     else:
         command = [runtime["python"], "-I", "-B", "-m", "ai_transcribe.local.worker",
                    "--request", str(job.request_path), "--output", str(job.output), "--model", model["path"],

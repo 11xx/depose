@@ -11,7 +11,7 @@ import time
 import wave
 from pathlib import Path
 
-from .assets import MODEL_MANIFEST, LocalError, read_json
+from .assets import MODEL_MANIFEST, LocalError, read_json, verification_scratch
 from .families import (COHERE_DECODER_POSITIONS, COHERE_MAX_INPUT_SECONDS, COHERE_MAX_NEW_TOKENS,
                        COHERE_TOKENS_PER_SECOND, ALIGNER_MAX_INPUT_SECONDS, compute_types)
 from .gpu import check_chunk_margin
@@ -289,12 +289,14 @@ def main(argv=None):
     for name in ("request", "output", "model", "hub-cache", "manifest", "approved-hub"):
         parser.add_argument("--" + name, type=Path, required=name not in ("manifest", "approved-hub"))
     parser.add_argument("--verification-dir", type=Path)
+    parser.add_argument("--verification-scratch", type=Path)
     parser.add_argument("--engine", default="cohere-transcribe")
     parser.add_argument("--model-manifest-digest", required=True)
     parser.add_argument("--gpu-memory-margin-mb", type=int, default=512)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--compute-type", required=True)
     args = parser.parse_args(argv)
+    token = verification_scratch.set(args.verification_scratch)
     previous = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         return run_worker(args.request, args.output, model_path=args.model, model_manifest_digest=args.model_manifest_digest,
@@ -302,6 +304,7 @@ def main(argv=None):
                           engine=args.engine, manifest_path=args.manifest, approved_hub=args.approved_hub,
                           verification_dir=args.verification_dir, gpu_memory_margin_mb=args.gpu_memory_margin_mb)
     finally:
+        verification_scratch.reset(token)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 

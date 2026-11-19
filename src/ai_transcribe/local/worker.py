@@ -14,7 +14,7 @@ import wave
 from pathlib import Path
 from typing import Any, TextIO
 
-from .assets import HEX_DIGEST, MODEL_MANIFEST, LocalError, read_json
+from .assets import HEX_DIGEST, MODEL_MANIFEST, LocalError, read_json, verification_scratch
 from .gpu import check_chunk_margin
 from .models import verify_manifest
 
@@ -307,10 +307,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-manifest-digest", required=True)
     parser.add_argument("--hub-cache", type=Path, required=True)
     parser.add_argument("--verification-dir", type=Path)
+    parser.add_argument("--verification-scratch", type=Path)
     parser.add_argument("--gpu-memory-margin-mb", type=int, default=512)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--compute-type", required=True)
     args = parser.parse_args(argv)
+    token = verification_scratch.set(args.verification_scratch)
     previous = {signum: signal.signal(signum, _interrupt) for signum in (signal.SIGINT, signal.SIGTERM)}
     try:
         return run_worker(args.request, args.output, model_path=args.model,
@@ -318,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
                           hub_cache=args.hub_cache, device=args.device, compute_type=args.compute_type,
                           verification_dir=args.verification_dir, gpu_memory_margin_mb=args.gpu_memory_margin_mb)
     finally:
+        verification_scratch.reset(token)
         for signum, handler in previous.items():
             signal.signal(signum, handler)
 

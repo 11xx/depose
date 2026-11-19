@@ -128,9 +128,21 @@ def _inventory_stamp(root: Path) -> list:
     return sorted(facts)
 
 
-def _read_verification(path: Path, identity: dict, inventory_digest: str, facts: dict) -> dict | None:
+def _read_verification(path: Path, identity: dict, inventory_digest: str, facts: dict, *,
+                       preserve_atime: bool = False) -> dict | None:
     try:
-        record = read_json(path)
+        if preserve_atime:
+            if not hasattr(os, "O_NOATIME"):
+                return None
+            fd = os.open(path, os.O_RDONLY | os.O_NOATIME | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, encoding="utf-8") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return None
+                record = json.load(stream)
+            if not isinstance(record, dict):
+                return None
+        else:
+            record = read_json(path)
         checksum = record.pop("record_digest")
         if (checksum != digest(record) or record["schema"] != VERIFICATION_SCHEMA
                 or record["identity"] != identity or record["inventory_digest"] != inventory_digest
@@ -168,7 +180,11 @@ def verify_inventory(identity: dict, records: list, observe, rehash, *, verifica
                      use_cache: bool, changed_error: str = "assets changed during verification") -> dict:
     """Bind a full hash to complete stat facts, with serialized atomic publication."""
     inventory_digest = digest(records)
-    path = verification_dir / f"{digest(identity)}.json" if verification_dir is not None else None
+    filename = f"{digest(identity)}.json"
+    scratch = verification_scratch.get() if verification_dir is not None else None
+    installed = verification_dir / filename if scratch is not None else None
+    writable = scratch if scratch is not None else verification_dir
+    path = writable / filename if writable is not None else None
 
     def observation(record, kind):
         return {"kind": kind, "verified": True, "observed_at": time.time(),
@@ -177,6 +193,8 @@ def verify_inventory(identity: dict, records: list, observe, rehash, *, verifica
 
     def matched(facts):
         record = _read_verification(path, identity, inventory_digest, facts) if path and use_cache else None
+        if record is None and installed is not None and use_cache:
+            record = _read_verification(installed, identity, inventory_digest, facts, preserve_atime=True)
         if record is not None and observe() != facts:
             raise ValueError(changed_error)
         return record
@@ -240,13 +258,9 @@ class LocalPaths:
         self.config = config or Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ai-transcribe"
         self.runtimes = self.data / "local/runtimes"
         self.executables = self.data / "local/executables"
-        self._verifications = self.data / "local/verification"
+        self.verifications = self.data / "local/verification"
         self.models = self.cache / "models"
         self.names = self.config / "model-names.json"
         hf_home = Path(os.environ.get("HF_HOME", Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
                                      / "huggingface"))
         self.hub = hub or Path(os.environ.get("HF_HUB_CACHE", os.environ.get("HUGGINGFACE_HUB_CACHE", hf_home / "hub")))
-
-    @property
-    def verifications(self):
-        return verification_scratch.get() or self._verifications

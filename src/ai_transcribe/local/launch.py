@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..request import TABLE
 from .admission import admit_gpu
-from .assets import LocalError, LocalPaths, read_json
+from .assets import LocalError, LocalPaths, read_json, verification_scratch
 from .preflight import preflight
 from .runtime import isolated_environment, load_lock, runtime_lock
 from .worker import WorkerRequest
@@ -99,6 +99,8 @@ def launch_worker(request_path: Path, output_path: Path, *, profile: str, model_
                        assets.model["manifest_digest"], "--hub-cache", str(hub_cache.resolve()),
                        "--verification-dir", str(paths.verifications.absolute()),
                        "--device", profile, "--compute-type", compute_type]
+            if (scratch := verification_scratch.get()) is not None:
+                command.extend(["--verification-scratch", str(scratch)])
             if engine != "faster-whisper":
                 command.extend(["--engine", engine, "--manifest",
                                 assets.model.get("manifest_path", str(assets.model_path / "model-manifest.json")),

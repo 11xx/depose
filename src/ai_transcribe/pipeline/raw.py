@@ -1,11 +1,14 @@
 """Single-utterance planning on the original media clock."""
 import math
+from fractions import Fraction
 
 from ..adapters.cloud import cloud_adapter
 from ..domain import EngineLimits, SampleClock
 from ..prepare import PreparedAudio
 from ..request import RETENTION
 from ..segment import FixedSegmenter, PLANNER, plan_chunks_stage, segment_audio_stage
+
+SAMPLE_RATE = 1000
 
 
 def eligible(request, policy, facts):
@@ -27,11 +30,18 @@ def source_format(facts, selected, view):
     return adapter.source_format(candidate, facts)
 
 
+def _samples(facts):
+    return math.ceil(Fraction(str(facts.duration)) * SAMPLE_RATE)
+
+
+def quote_duration(request, policy, facts):
+    """Price short private inputs on the same conservative clock as their whole-file upload."""
+    return _samples(facts) / SAMPLE_RATE if eligible(request, policy, facts) else facts.duration
+
+
 def plan_original(acquired):
-    # An upper bound on the observed duration keeps per-attempt admission conservative.
-    rate = 1000
-    samples = math.ceil(acquired.facts.duration * rate)
-    ref = PreparedAudio(acquired.path, acquired.facts.content, samples, rate, SampleClock(0, 1 / rate),
+    ref = PreparedAudio(acquired.path, acquired.facts.content, _samples(acquired.facts), SAMPLE_RATE,
+                        SampleClock(0, 1 / SAMPLE_RATE),
                         acquired.record, None, None, acquired.record, acquired.facts.content)
     segmentation = yield from segment_audio_stage(ref, segmenter=FixedSegmenter())
     plan = yield from plan_chunks_stage(ref, segmentation, limits=EngineLimits(PLANNER), padding_seconds=0)

@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -52,24 +53,38 @@ def contents(isolated_process):
 
 def test_dictation_plans_and_sends_one_original_upload(capsys, policy, source, isolated_process):
     """Planning spends nothing; the run sends the probed format, exact bytes and required ZDR."""
-    tools = OggTools(duration=1)
+    tools = OggTools(duration=0.8065)
     argv = ["--setup", "dictation", "--model", ROUTE, "--json", "-"]
     assert commands.plan_command(argv, policy=policy, runner=tools, audio=io.BytesIO(AUDIO)) == 0
     plan = json.loads(capsys.readouterr().out)
     assert (plan["plan"]["processing"], plan["plan"]["retention"], plan["route"], plan["cost"]["estimated_usd"]) == (
-        "raw", "none", ROUTE, pytest.approx(0.00000333))
+        "raw", "none", ROUTE, 0.00000268731)
+    quote = plan["cost"]["estimated_usd"]
+    assert plan["plan"]["passes"][0]["duration_seconds"] == 0.807
     sent = []
 
     def transport(request):
         sent.append(json.loads(request.body))
         return success()
 
-    assert commands.run_command(argv, policy=policy, runner=tools, audio=io.BytesIO(AUDIO),
+    below = [*argv, "--max-cost", str(math.nextafter(quote, 0))]
+    assert commands.plan_command(below, policy=policy, runner=tools, audio=io.BytesIO(AUDIO)) != 0
+    refused = json.loads(capsys.readouterr().out)
+    assert any("cost-ceiling-exceeded" in route["eligibility_reasons"]
+               for route in refused["plan"]["passes"][0]["skipped"] if route["route"] == ROUTE)
+    assert commands.run_command(below, policy=policy, runner=tools, audio=io.BytesIO(AUDIO),
+                                http_transport=transport) != 0
+    assert any(problem["code"] == "cost-ceiling-exceeded"
+               for problem in json.loads(capsys.readouterr().out)["problems"])
+    assert not sent
+    tools.argv.clear()
+    assert commands.run_command([*argv, "--max-cost", str(quote)], policy=policy, runner=tools, audio=io.BytesIO(AUDIO),
                                 http_transport=transport) == 0
     result = json.loads(capsys.readouterr().out)
     assert (result["text"], result["route"], result["reported_model"], result["bundle"]) == (
         "Synthetic private text.", ROUTE, OPENROUTER_CHEAPEST.model, None)
     assert "text" in result["layers"] and result["cost"]["reported_usd"] == 0.000003
+    assert result["cost"]["estimated_usd"] == quote
     assert result["plan"]["processing"] == "raw"
     payload, = sent
     assert payload["provider"]["zdr"] is True

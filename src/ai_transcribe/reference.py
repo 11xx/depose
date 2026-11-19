@@ -36,8 +36,13 @@ omit the default `output.retention = evidence`.
 `run --retention none` returns the transcription in text or with `--json`. Media and intermediate
 files use private scratch that is removed when the call ends. `receipt` also appends a usage
 line to `$XDG_STATE_HOME/ai-transcribe/usage.jsonl` (default `~/.local/state`). The line holds
-the outcome and available measurements. Route and model identifiers are included when recognized
-as catalog values. `evidence` keeps the job and bundle and supports exports and source custody.
+the outcome and available measurements. Identifiers come from the catalog. A local receipt
+uses the verified route and includes its claimed model name when the worker loaded that model.
+`evidence` keeps the job and bundle and supports exports and source custody.
+
+Private calls reuse installed asset verification records when the recorded digest and stat
+facts still match. They read those records without updating timestamps and keep verification
+refreshes, locks and worker caches in private scratch.
 
 The top-level settings for bundle output, request capture and source keeping apply to evidence
 runs. An evidence-only output or keeping option set by a named setup or the call conflicts
@@ -46,7 +51,10 @@ with `none` and `receipt`. To use those options, select `evidence`.
 `plan` shows the effective retention, ZDR policy, route, estimated cost and whether the
 known input can use the single-utterance route. It dispatches no transcription or usage
 receipt. With regions and optional output layers off, a compatible audio-only clip of up to
-30 seconds and within one requested chunk can skip PCM preparation and padding.
+30 seconds and within one requested chunk can skip PCM preparation and padding. Short
+private input quotes round the observed duration up to a whole millisecond. A whole-file
+upload uses that clock for per-attempt admission, with current prices and any spend already
+reserved by the call.
 
 ## Setups
 

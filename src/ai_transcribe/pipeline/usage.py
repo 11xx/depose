@@ -10,14 +10,33 @@ from ..domain import json_bytes
 from ..result import STAGES
 
 
-def append(result, values, setup):
+def _identity(result, values):
+    route = result.route
+    if route and route.startswith("local:"):
+        inference = values.inference if values else None
+        data = inference.data if inference else {}
+        for candidate in catalog.LOCAL_CANDIDATES:
+            for profile in ("cpu", "cuda"):
+                if route != f"local:{candidate.engine}:{profile}:{candidate.model}":
+                    continue
+                # Local model names are claims from the resolved route and verified assets.
+                if (data.get("engine") == candidate.engine and data.get("model") == candidate.model
+                        and (data.get("model_verification") or {}).get("verified") is True):
+                    loaded = data.get("device") == profile and result.reported_model == candidate.model
+                    return route, candidate.model if loaded else None
+        return None, None
     known = {f"{row.backend}:{row.model}": row for row in catalog.cloud_candidates()}
-    route = result.route if result.route in known else None
     row = known.get(route)
-    models = {row.model} if row else set()
-    if row and row.structured_timing:
+    if row is None:
+        return None, None
+    models = {row.model}
+    if row.structured_timing:
         models.add(row.structured_timing.reported_model)
-    model = result.reported_model if result.reported_model in models else None
+    return route, result.reported_model if result.reported_model in models else None
+
+
+def append(result, values, setup):
+    route, model = _identity(result, values)
     budget = values.budget if values else None
     measurements = {
         "setup": setup if setup in setups.BUILT_IN else None,
