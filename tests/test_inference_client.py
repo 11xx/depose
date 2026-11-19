@@ -183,3 +183,29 @@ def test_generation_transport_requires_identity_and_honors_exact_limits(monkeypa
         assert wire.headers["accept-encoding"] == "identity"
         assert wire.headers["authorization"] == "Bearer synthetic-lookup-key"
     assert len(calls) == 4
+
+
+def test_post_wire_preserves_headers_and_distinguishes_exact_response_cap(monkeypatch):
+    from ai_transcribe import cloud
+    from ai_transcribe.adapters.contract import HTTPRequest
+
+    monkeypatch.setattr(cloud, "RESPONSE_MAX_BYTES", 4)
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENAI_API_KEY", "synthetic-key")
+    seen = []
+    request = HTTPRequest("openai", "https://api.openai.com/v1/audio/transcriptions",
+                          "application/octet-stream", b"fake bytes")
+
+    def handler(received):
+        seen.append(received)
+        return streamed(200, b"data" if len(seen) == 1 else b"datas")
+
+    transport = cloud.HTTPTransport(transport=httpx.MockTransport(handler))
+    for expected_truncated in (False, True):
+        response = transport(request)
+        assert response.body == b"data" and response.truncated is expected_truncated
+        assert response.request_body_sent and not response.interrupted
+        assert seen[-1].method == "POST" and seen[-1].url == httpx.URL(request.url)
+        assert seen[-1].headers.get("content-type") == request.content_type
+        assert seen[-1].headers.get("accept-encoding") == "identity"
+        assert seen[-1].headers.get("authorization") == "Bearer synthetic-key"
+        assert seen[-1].content == request.body

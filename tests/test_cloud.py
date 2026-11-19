@@ -554,3 +554,35 @@ def test_cost_budget_observes_unknown_and_preserves_conservative_reservations():
     assert budget.committed_usd == budget.unconfirmed_usd == Fraction(1, 4)
     observe(.5)
     assert budget.committed_usd == Fraction(1, 2) and budget.unconfirmed_usd == Fraction(1, 4)
+
+
+def test_response_cost_and_credential_decisions_keep_only_public_typed_values(monkeypatch):
+    import httpx
+
+    from ai_transcribe import cloud
+    from ai_transcribe.adapters.openrouter import generation_identity
+
+    exact = b'{"error":{}}'
+    monkeypatch.setattr(cloud, "RESPONSE_MAX_BYTES", len(exact))
+    admitted = cloud.computed(cloud.HTTPResponse(429, exact), "openrouter", wall=0)
+    assert admitted.billing == "documented-unbilled"
+    assert cloud.computed(cloud.HTTPResponse(429, exact + b" "), "openrouter", wall=0).billing == "indeterminate"
+    assert cloud.computed(cloud.HTTPResponse(429, exact, truncated=True), "openrouter", wall=0).billing == "indeterminate"
+    assert admitted.recorded(withheld_success=True)["billing"] == "indeterminate"
+    assert admitted.recorded(withheld_success=False)["billing"] == "documented-unbilled"
+    reported = cloud.Computed("reported-charge", .01, None)
+    assert reported.recorded(withheld_success=True) == {"billing": "reported-charge",
+        "provider_reported_cost_usd": .01, "retry_after_seconds": None}
+
+    key = "test-secret"
+    assert not cloud.carries(key, [], b"not JSON and contains no key")
+    headers = {f"x-ratelimit-{key}": "retained public value", "x-request-id": "example-id"}
+    response = cloud.HTTPTransport.received(key, httpx.Response(200, headers=headers), bytearray(b"{}"))
+    assert response.credential and response.headers == {"x-request-id": "example-id"}
+    assert generation_identity({"model": "Qualified model", "provider_name": " "}) == {
+        "reported_model": "Qualified model", "reported_provider": None}
+    try:
+        untyped = generation_identity({"model": True, "provider_name": []})
+    except (AttributeError, TypeError) as error:
+        pytest.fail(f"Untyped generation identity escaped its optional fields: {error}")
+    assert untyped == {"reported_model": None, "reported_provider": None}

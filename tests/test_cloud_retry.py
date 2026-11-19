@@ -332,3 +332,13 @@ def test_route_pace_keeps_the_exact_acceptance_and_interval_basis():
     headers = {"retry-after": "1000000100"}
     assert pace.observe(429, headers, options, monotonic=8, wall=1_000_000_000) == 1
     assert pace.interval == 2 and pace.cooldown_until == 108
+
+
+def test_retry_wait_uses_finite_header_delays_and_literal_job_limits():
+    from ai_transcribe.cloud_retry import wait
+
+    options = {**DEFAULTS, "retry_base_seconds": 2, "retry_wait_cap_seconds": 3}
+    assert wait({}, 1, options, now=0, jitter=.5) == (1, "exponential-jitter")
+    assert wait({"retry-after": "9" * 400}, 1, options, now=0, jitter=.5) == (1, "exponential-jitter")
+    assert wait({"retry-after": "3"}, 1, options, now=0) == (3, "retry-after")
+    assert wait({"retry-after": "4"}, 1, options, now=0) == (0, "retry-after-exceeds-cap")

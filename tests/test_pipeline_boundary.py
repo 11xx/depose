@@ -1900,3 +1900,172 @@ def test_pipeline_reports_each_distinct_price_refusal_before_any_dispatch(media,
     assert "has no per-minute price" in unknown_price.message
     assert expensive.recovery[0].arguments["route"] == "openai:gpt-transcribe"
     assert unknown_price.recovery[0].arguments["route"] == "openai:example-mini"
+
+
+def test_cloud_wire_boundaries_and_pacing_need_the_current_documented_refusal(media, monkeypatch):
+    from ai_transcribe import cloud
+    from ai_transcribe.cloud_pacing import RoutePacer
+    from ai_transcribe.pipeline.retention import MemorySink
+
+    source, temporary = media
+    model = "openrouter:microsoft/mai-transcribe-2"
+    requests = (
+        ("accepted", 200, b'{"text":"Qualified response."}', False, True, False, None, None),
+        ("interim", 199, b'{"text":"Wrong status."}', False, True, False, "route-exhausted", None),
+        ("redirect", 300, b'{"text":"Wrong status."}', False, True, False, "route-exhausted", None),
+        ("malformed", 200, b'{"text":', False, True, False, "invalid-request", "response"),
+        ("bad-native", 200, b'{"text":"Wrong native shape."}', False, True, False, "invalid-request", None),
+        ("limited", 429, b'{"error":{}}', False, False, True, "cloud-unavailable", None),
+        ("newer-basis", 429, b'{"error":{}}', True, True, False, "cloud-unavailable", None),
+        ("could-be-billed", 429, b'{"text":"Possibly billed."}', False, True, False, "route-exhausted", None),
+        ("other-unbilled", 503, b'{"error":{}}', False, False, False, "cloud-unavailable", None),
+    )
+    for label, status, body, newer, sent, safe, code, field in requests:
+        directory = temporary / label
+        directory.mkdir()
+        request = resolve(call={"source.location": str(source), "routing.model": model, "regions.mode": "off",
+                                "cloud.retry_max_attempts": 1, "cloud.retry_rate_limit_max_attempts": 1,
+                                "cloud.pacing_max_interval_seconds": 2})
+        paths = LocalPaths(data=directory / "data", cache=directory / "cache", config=directory / "config")
+        policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openrouter": True}, paths=paths)
+        pacer = RoutePacer()
+        sink = MemorySink()
+        runner = Runner(sink)
+        sink.start(request.stored())
+        dispatched = []
+
+        def transport(payload):
+            dispatched.append(payload)
+            return HTTPResponse(status, body, headers={"x-ratelimit-limit-requests": "1",
+                "x-ratelimit-reset-requests": "250ms"}, request_body_sent=sent)
+
+        def invalid_read(*args, **options):
+            raise ValueError("fixture returned unqualified native fields")
+
+        original = cloud.CloudEngine.paced_transport
+
+        def after_dispatch(engine, *args, **options):
+            response = yield from original(engine, *args, **options)
+            pace = pacer.route(model)
+            pace.observe(200, {"x-ratelimit-limit-requests": "1", "x-ratelimit-reset-requests": "300ms"},
+                         policy.cloud_retry, monotonic=cloud.time.monotonic(), wall=cloud.time.time())
+            return response
+
+        with monkeypatch.context() as patch:
+            patch.setattr(cloud, "PACER", pacer)
+            if newer:
+                patch.setattr(cloud.CloudEngine, "paced_transport", after_dispatch)
+            if label == "bad-native":
+                patch.setattr(type(cloud.OPENROUTER), "read", invalid_read)
+            try:
+                result = runner.run(_pipeline(request, policy, sink.job_id, directory / "recovery",
+                    TransportTools(duration=.25), lambda *_: pytest.fail("Unexpected local execution"),
+                    runner.observations, directory, transport, None, None, lambda *_, **__: None))
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                pytest.fail(f"Qualified cloud wire observation lost the typed response decision: {error}")
+
+        assert len(dispatched) == 1
+        pace = pacer.route(model)
+        assert pace.interval == (.3 if newer else .25)
+        assert pace.rate_limit_eligible is safe
+        records = tuple(runner.observations.records.values())
+        [attempt] = [record for record in records if record.kind == "cloud-request"]
+        assert attempt.data["http_status"] == status
+        if code is None:
+            assert result.status.processing is Processing.SUCCEEDED
+            assert attempt.data["status"] == "succeeded"
+        else:
+            assert attempt.data["status"] in ("failed", "unavailable")
+            assert attempt.data["problems"][0]["code"] == code
+            assert attempt.data["problems"][0].get("field") == field
+        if not sent:
+            [outcome] = [record for record in records if record.kind == "provider-outcome"]
+            assert attempt.data["billing"] == "documented-unbilled"
+            assert Reference(f"records/{attempt.id}.json") in outcome.references
+
+
+def test_paid_cloud_result_keeps_completed_core_when_next_price_cannot_be_admitted(media):
+    from ai_transcribe import cloud
+    from ai_transcribe.engines import EngineContext
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.resolution import RoutePlan, resolve_pass
+
+    source, work = media
+    route_id = "openrouter:microsoft/mai-transcribe-2"
+    request = resolve(call={"source.location": str(source), "routing.model": route_id, "regions.mode": "off",
+                            "audio.chunk_seconds": 2, "cloud.max_cost_usd": .01,
+                            "cloud.pacing_max_interval_seconds": 0})
+    paths = LocalPaths(data=work / "data", cache=work / "cache", config=work / "config")
+    policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openrouter": True}, paths=paths)
+    resolved, pinned = resolve_pass(policy, 4, route=route_id)
+    assert resolved.data is not None
+    [selected] = RoutePlan.from_dict(resolved.data).routes
+    sink = MemorySink()
+    execution = Runner(sink)
+    sink.start(request.stored())
+    tools = TransportTools(duration=4)
+    calls = []
+
+    def transport(value):
+        calls.append(value)
+        return HTTPResponse(200, b'{"text":"Completed before the refusal.","cost":0.025}')
+
+    acquired = execution.run(acquire_local_stage(source, retain_source=False, runner=tools))
+    with execution.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as prepared:
+        segmented = execution.run(segment_audio_stage(prepared, segmenter=FixedSegmenter(2)))
+        planned = execution.run(plan_chunks_stage(prepared, segmented, limits=EngineLimits(Producer("synthetic", "1"))))
+        context = EngineContext(pinned, work, planned, prepared, planned.record, planned.record, tools)
+        observed = execution.run(cloud.cloud_engine("openrouter", transport).infer(selected.route, context, None))
+
+    assert len(calls) == 1 and observed.status is Processing.UNAVAILABLE
+    assert observed.unavailable is None
+    [refusal] = observed.problems
+    assert refusal.code is ErrorCode.COST_CEILING_EXCEEDED
+    assert refusal.recovery[0].arguments["committed_usd"] == .025
+    [complete] = [row for row in observed.rows if row["record"] == "chunk-end"]
+    assert complete["chunk"]["id"] == "chunk-1" and complete["status"] == "complete"
+    [segment] = [row for row in observed.rows if row["record"] == "segment"]
+    assert segment["native"]["text"] == "Completed before the refusal."
+
+
+def test_partial_cloud_continuation_preserves_completed_work_without_crossing_to_local(media, monkeypatch):
+    from dataclasses import replace
+
+    from ai_transcribe import catalog, provider, surface
+    from ai_transcribe.pipeline.retention import MemorySink
+
+    source, work = media
+    catalog_row = next(row for row in catalog.cloud_candidates() if row.model == "microsoft/mai-transcribe-2")
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
+        "balanced": replace(catalog.PRESETS["balanced"], candidates=(catalog_row,))})
+    local = RouteObservation("local:faster-whisper:cpu:large-v3", "local", "faster-whisper", "large-v3", "cpu",
+        str(Sha256.of(b"synthetic model")), None, None, None, "native", "native", ("en",),
+        "unqualified", {}, CostEstimate(4, 0, 0), ())
+    monkeypatch.setattr(provider, "_local_routes", lambda *_: (local,))
+    request = resolve(call={"source.location": str(source), "regions.mode": "off", "routing.prefer": "cloud",
+        "routing.fallback": True, "audio.chunk_seconds": 2, "cloud.pacing_max_interval_seconds": 0,
+        "cloud.retry_max_attempts": 1, "cloud.retry_rate_limit_max_attempts": 1})
+    paths = LocalPaths(data=work / "data", cache=work / "cache", config=work / "config")
+    policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openrouter": True}, paths=paths)
+    sink = MemorySink()
+    execution = Runner(sink)
+    sink.start(request.stored())
+    calls = []
+
+    def transport(payload):
+        calls.append(payload)
+        if len(calls) == 1:
+            return HTTPResponse(200, b'{"text":"Qualified first window."}')
+        return HTTPResponse(429, b'{"error":{}}')
+
+    result = execution.run(surface._pipeline(request, policy, sink.job_id, work / "recovery", TransportTools(duration=4),
+        lambda *_: pytest.fail("Partial cloud continuation attempted local inference"), execution.observations,
+        work, transport, None, None, lambda *_, **__: None))
+    assert [payload.backend for payload in calls] == ["openrouter", "openrouter"]
+    assert result.status.processing is Processing.FAILED and result.status.result_kind is ResultKind.PARTIAL
+    assert [problem.code for problem in result.problems] == [ErrorCode.ROUTE_EXHAUSTED]
+    assert result.problems[0].recovery[0].arguments.get("http_status") == 429
+    values = tuple(execution.observations.records.values())
+    assert not any(record.kind == "cloud-continuation-plan" for record in values)
+    [passes] = [record for record in values if record.kind == "transcription-passes"]
+    assert [entry["status"]["result_kind"] for entry in passes.data["passes"]] == ["partial"]
