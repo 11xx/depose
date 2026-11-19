@@ -211,3 +211,17 @@ def test_native_vocal_rows_and_score_statistics_use_clipped_sample_coverage(tmp_
         assert actual == expected
     absent = SimpleNamespace(speech_map=SimpleNamespace(options={}))
     assert _score_statistics(absent, []) is None
+
+
+def test_merged_region_labels_keep_the_strongest_observation_and_first_tie():
+    from types import SimpleNamespace
+    from ai_transcribe.domain import Producer, RegionLabel
+    from ai_transcribe.regions import _labels
+
+    first, second = Producer("first", "1"), Producer("second", "1")
+    weak = RegionLabel("speech", first, 0.1)
+    strongest = RegionLabel("speech", second, 0.8)
+    tie = RegionLabel("speech", first, 0.8)
+    music = RegionLabel("music", first, 0.2)
+    regions = tuple(SimpleNamespace(labels=labels) for labels in ((weak, music), (strongest,), (tie,)))
+    assert _labels(regions) == (strongest, music)

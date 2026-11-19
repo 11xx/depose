@@ -741,3 +741,27 @@ def test_unselected_classification_unknown_requires_detector_failure(classificat
                 CoverageState.NOT_SELECTED if classification is Classification.NON_SPEECH
                 and selection is Selection.NOT_SELECTED else CoverageState.NOT_ATTEMPTED)
     assert [c.state for c in result.coverage] == [expected]
+
+
+def test_review_numeric_observations_keep_native_float_semantics():
+    from ai_transcribe.project import _number
+
+    assert _number({"native_type": "float", "value": "-0.125"}) == -0.125
+    assert _number(0.25) == 0.25
+    with pytest.raises(TypeError):
+        _number({"native_type": "unrecognized", "value": "0.25"})
+
+
+def test_review_omissions_and_repeated_windows_use_observed_evidence():
+    from ai_transcribe.domain import Coverage, CoverageState, IdKind, OpaqueId, TimingOrigin, Utterance
+    from ai_transcribe.project import ReviewPolicy, _Intervals, _omission_intervals, _text_reviews
+
+    coverage = (Coverage(OpaqueId.mint(IdKind.RECORD), 0, 2, CoverageState.TRANSCRIBED_EMPTY, (), "fixture"),)
+    vocals = _Intervals(((0, 0.75), (1, 2)))
+    assert list(_omission_intervals(coverage, vocals, 1).spans) == [(1, 2)]
+    utterance = Utterance(OpaqueId.mint(IdKind.RECORD), "A single spoken phrase", 0, 1, TimingOrigin.ENGINE, (), ())
+    units = {str(utterance.id): {"window": "chunk-1"}}
+    assert _text_reviews((utterance,), units, ReviewPolicy()) == []
+    flags = _text_reviews((utterance,), units, ReviewPolicy(), repeated_windows=("chunk-1",))
+    assert len(flags) == 1
+    assert flags[0].utterance_id == utterance.id and flags[0].reason.startswith("repetition-loop:")

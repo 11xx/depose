@@ -620,6 +620,14 @@ def test_sample_clock_options_and_worker_request_preserve_reference_identity(tmp
     assert [(c.core_start, c.core_end) for c in worker.chunks] == [(0, 1), (1, 2)]
     assert plan.plan.options["padding_samples"] == 0 and plan.plan.options["min_region_samples"] == 1
 
+    with pytest.raises(ProviderFailure) as language:
+        plan.worker_request(reference, language=42)
+    assert language.value.problem.field == "worker_request"
+    assert len(FixedSegmenter(region_seconds=0.25, min_region_seconds=0.25).segment(reference).regions) == 8
+    with pytest.raises(ProviderFailure) as width:
+        FixedSegmenter(region_seconds=0.25, min_region_seconds=0.5).segment(reference)
+    assert width.value.problem.field == "region_seconds"
+
     for option in (True, "wrong", float("nan"), -0.25, 1e308):
         with pytest.raises((ProviderFailure, TypeError, ValueError, OverflowError)) as refusal:
             execution.run(plan_chunks_stage(reference, segmentation, limits=EngineLimits(PRODUCER),

@@ -163,3 +163,8 @@ def test_middle_chunk_uses_only_text_retained_after_previous_boundary():
     assert second["left_window"] == "epsilon zeta eta theta"
     assert not second["merged"] and second["reason"] == "no-distinct-surrounding-text"
     assert "c" not in cuts
+
+
+def test_text_ownership_only_strips_leading_zeros_from_ascii_numbers():
+    assert tokens("0007 00abc 00١", "en") == [("7", 0, 4), ("00abc", 5, 10), ("00١", 11, 14)]
+    assert tokens("zero", None) == [("zero", 0, 4)]

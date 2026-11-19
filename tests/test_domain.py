@@ -187,3 +187,13 @@ def test_chunk_plan_rejects_impossible_geometry_and_preserves_exact_caps():
     ):
         with pytest.raises(ValueError, match=reason):
             replace(plan, **changes)
+
+
+def test_worker_chunk_serializes_only_its_identifier_and_input_core_bounds():
+    from ai_transcribe.domain import IdKind, OpaqueId, PlanInterval
+
+    region = OpaqueId.mint(IdKind.RECORD)
+    interval = PlanInterval("chunk-1.2", region, 2, 4, 1, 5, "chunk-1")
+    assert interval.worker_chunk() == {
+        "id": "chunk-1.2", "core_start": 2, "core_end": 4, "input_start": 1, "input_end": 5,
+    }
