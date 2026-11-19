@@ -1050,3 +1050,63 @@ def test_detector_trusted_spans_require_whole_observed_vocal_cells():
         "schema": "phonotope-vocal-track/1", "pass_id": "aed", "track": metadata, "reference": bound,
         "frame_grid": grid, "samples": 12, "sample_rate": 16000, "trusted_spans": expected,
     }
+
+
+def test_detector_invocation_preserves_exact_process_and_integrity_decisions():
+    from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
+
+    from ai_transcribe.domain import json_bytes
+    from ai_transcribe.local.assets import LocalError
+    from ai_transcribe.phonotope import _invoke
+
+    summary = {"manifest_sha256": "a" * 64, "evidence_sha256": "b" * 64, "samples": 16000, "passes": 2}
+
+    def invoke(operation, body, *, exit_code=0, expires=False, execution=None):
+        argv = [operation, "--json"]
+
+        def run(args, *, timeout):
+            assert args == argv and timeout == 180
+            if expires:
+                raise TimeoutExpired(argv, timeout)
+            if exit_code:
+                raise CalledProcessError(exit_code, argv, output=body)
+            return CompletedProcess(argv, 0, body)
+
+        return _invoke(SimpleNamespace(run=run), argv, operation, 1800, execution=execution)
+
+    execution = {}
+    ok = {"schema": "phonotope-cli/1", "status": "ok", "operation": "verify", "result": summary}
+    assert invoke("verify", json_bytes(ok), execution=execution) == summary
+    assert execution == {"verify": {"status": "ok", "exit_code": 0}}
+
+    recoverable = {"code": "published-unsynced", "message": "Synthetic fsync refusal", "exit_code": 8}
+    published = {**ok, "status": "published-unsynced", "operation": "detect", "error": recoverable}
+    assert invoke("detect", json_bytes(published), exit_code=8, execution=execution) == summary
+    assert execution["detect"] == {"status": "published-unsynced", "exit_code": 8, "error": recoverable}
+
+    def failure(code, *, operation="verify", exit_code=5, reported=None):
+        error = {"code": code, "message": "synthetic failure", "exit_code": exit_code if reported is None else reported}
+        return json_bytes({"schema": "phonotope-cli/1", "status": "error", "operation": operation, "error": error})
+
+    rejected = (
+        (b"", 0, True, "regions-failed", "timed out after 180 seconds"),
+        (b"{ malformed", 5, False, "regions-failed", "no valid error envelope"),
+        (failure("other", reported=7), 5, False, "regions-failed", "exit status differs from its error envelope"),
+        (failure("unrecognized", exit_code=8), 8, False, "regions-failed", "failed (unrecognized)"),
+        (failure("arguments"), 5, False, "regions-unavailable", "does not support the detection interface"),
+        (failure("asset-integrity"), 5, False, "regions-unavailable", "embedded assets are corrupt"),
+        (failure("metadata-limit"), 5, False, "regions-unavailable", "exceeds the per-input limit"),
+        (failure("provider-unavailable"), 5, False, "regions-unavailable", "CPU execution provider is unavailable"),
+    )
+    for body, status, expires, code, detail in rejected:
+        with pytest.raises((LocalError, AttributeError, NameError, TypeError)) as caught:
+            invoke("verify", body, exit_code=status, expires=expires)
+        assert type(caught.value) is LocalError
+        assert caught.value.code == code and detail in caught.value.detail
+
+    for code in ("digest-mismatch", "sample-count-mismatch", "unsupported-format",
+                 "invalid-json", "invalid-contract", "integrity"):
+        with pytest.raises((ValueError, LocalError)) as refused:
+            invoke("verify", failure(code), exit_code=5)
+        assert type(refused.value) is ValueError
+        assert str(refused.value) == f"phonotope refused input or evidence integrity ({code})"

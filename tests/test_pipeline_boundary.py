@@ -1136,3 +1136,146 @@ def test_region_pass_distinguishes_changed_authority_integrity_and_detector_fail
         assert result.detected is None and result.integrity_failure
         assert result.problem.code is ErrorCode.INVALID_REQUEST and result.problem.field == "regions"
         assert record.status.processing is Processing.FAILED and checks == 2
+
+
+def test_generation_enrichment_changes_only_completed_authoritative_attempt_rows(media):
+    from dataclasses import replace
+
+    from ai_transcribe.cloud_generation import enrich_result
+    from ai_transcribe.domain import EvidenceRecord, Status
+    from ai_transcribe.engines import EngineContext, EngineResult, ResponseSource
+    from ai_transcribe.pipeline.retention import MemorySink
+
+    source, work = media
+    request = resolve(call={"source.location": str(source), "regions.mode": "off",
+                            "routing.model": "openrouter:microsoft/mai-transcribe-2"})
+    policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openrouter": True},
+                            paths=LocalPaths(data=work / "data", cache=work / "cache", config=work / "config"))
+    producer = Producer("example", "1")
+    runner = Runner(MemorySink())
+    tools = TransportTools(duration=4)
+    acquired = runner.run(acquire_local_stage(source, retain_source=False, runner=tools))
+    with runner.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as prepared:
+        mapped = runner.run(segment_audio_stage(prepared, segmenter=FixedSegmenter(2)))
+        planned = runner.run(plan_chunks_stage(prepared, mapped, limits=EngineLimits(producer)))
+        completed, partial = planned.plan.chunks
+        route, other = "openrouter:microsoft/mai-transcribe-2", "openrouter:example/steady"
+        response = work / "first-response.json"
+        payload = b'{"text":"provider qualified wording"}'
+        response.write_bytes(payload)
+        body_ref = Reference("files/http-response.bin")
+
+        def request_row(chunk, owner=route, status="succeeded"):
+            return {"attempt_id": str(OpaqueId.mint(IdKind.ATTEMPT)), "interval": chunk.to_dict(),
+                    "route": owner, "status": status, "identity_source": "generation-lookup",
+                    "response": body_ref.to_dict(), "response_bytes": len(payload)}
+
+        winner = request_row(completed)
+        prior = request_row(completed, status="failed")
+        foreign = request_row(completed, owner=other)
+        incomplete = request_row(partial)
+        lookup_ref = Reference("records/qualified-generation.json")
+        records = (winner, prior, foreign, incomplete)
+        original = [{"record": "audio", "sample_rate": prepared.sample_rate}]
+        for chunk, state in ((completed, "complete"), (partial, "partial")):
+            original.extend((
+                {"record": "chunk-start", "chunk": {"id": chunk.id}, "bounds": chunk.worker_chunk(),
+                 "sample_start": round(chunk.input_start * prepared.sample_rate),
+                 "sample_end": round(chunk.input_end * prepared.sample_rate)},
+                {"record": "segment", "chunk": {"id": chunk.id}, "native": {"text": "prior wording"}},
+                {"record": "chunk-end", "chunk": {"id": chunk.id}, "status": state},
+            ))
+        ref = Reference("records/initial-inference.json")
+        original_attempts = [{k: v for k, v in row.items() if k != "identity_source"} for row in records]
+        observation = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", producer, {}, Status(Processing.FAILED),
+                                     (planned.record,), {"requests": original_attempts})
+        base = EngineResult(planned, ref, tuple(original), Processing.FAILED,
+                            chunk_routes={completed.id: route, partial.id: route}, observation=observation,
+                            response_sources={winner["attempt_id"]: ResponseSource(response, body_ref, Sha256.of(payload))})
+        context = EngineContext(policy, work, planned, prepared, ref, ref, runner)
+        assert runner.run(enrich_result(base, context)) is base
+
+        def enrich(result):
+            try:
+                return runner.run(enrich_result(result, context))
+            except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+                pytest.fail(f"Generation enrichment used an unauthorized or incomplete response: {error}")
+
+        for row in records:
+            context.budget.reconciled[row["attempt_id"]] = (row, lookup_ref)
+        updated = enrich(base)
+        rows = [(r["chunk"]["id"], r["native"]["text"]) for r in updated.rows if r["record"] == "segment"]
+        assert rows == [(completed.id, "provider qualified wording"), (partial.id, "prior wording")]
+        assert updated.observation.kind == "cloud-generation-inference"
+        assert [s["route"] for s in updated.observation.data["route_suppliers"]] == [route]
+        assert updated.observation.references[:2] == (ref, lookup_ref)
+        assert [runner.observations.artifacts[r.path].role for r in updated.observation.references[2:]] == ["engine-output"]
+
+        context.budget.reconciled.clear()
+        context.budget.reconciled[prior["attempt_id"]] = (prior, lookup_ref)
+        unchanged = enrich(replace(base, response_sources={}))
+        assert unchanged.rows == base.rows and unchanged.observation.references == (ref, lookup_ref)
+
+
+def test_transport_planning_keeps_root_window_and_accepts_exact_upload_cap(media, monkeypatch):
+    import re
+    from dataclasses import replace
+    from pathlib import Path
+    from subprocess import CompletedProcess
+
+    from ai_transcribe import catalog
+    from ai_transcribe.cloud import transport_plan
+    from ai_transcribe.engines import EngineContext
+    from ai_transcribe.pipeline.retention import MemorySink
+    from ai_transcribe.resolution import RoutePlan, resolve_plan
+
+    source, work = media
+    model = "microsoft/mai-transcribe-2"
+    limit = 64
+    candidates = catalog.cloud_candidates()
+    monkeypatch.setattr(catalog, "cloud_candidates", lambda: tuple(
+        replace(row, media_policy=replace(row.media_policy, max_chunk_bytes=limit)) if row.model == model else row
+        for row in candidates
+    ))
+    request = resolve(call={"source.location": str(source), "routing.model": f"openrouter:{model}",
+                            "regions.mode": "off"})
+    policy = ProviderPolicy(request, as_of="2026-10-05", credentials={"openrouter": True},
+                            paths=LocalPaths(data=work / "data", cache=work / "cache", config=work / "config"))
+    [selected] = RoutePlan.from_dict(resolve_plan(policy, 8, route=f"openrouter:{model}").data).routes
+    runner = Runner(MemorySink())
+    tools = TransportTools(duration=8)
+    acquired = runner.run(acquire_local_stage(source, retain_source=False, runner=tools))
+
+    def encode(argv):
+        if "-af" in argv and (match := re.search(r"atrim=start_sample=(\d+):end_sample=(\d+)", argv[argv.index("-af") + 1])):
+            first, last = map(int, match.groups())
+            count = limit + int(last - first > 32000)
+            identity = f"{first}:{last}".encode()
+            Path(argv[-1]).write_bytes(identity.ljust(count, b"x"))
+            return CompletedProcess(argv, 0, b"", b"synthetic transport log")
+        return tools(argv)
+
+    with runner.run(prepare_audio_stage(acquired, work_directory=work, runner=tools)) as prepared:
+        mapped = runner.run(segment_audio_stage(prepared, segmenter=FixedSegmenter()))
+        plan = runner.run(plan_chunks_stage(prepared, mapped, limits=EngineLimits(Producer("example", "1"))))
+        [root] = plan.plan.chunks
+        context = EngineContext(policy, work, plan, prepared, plan.record, plan.record, runner)
+        context = replace(context, runner=encode)
+        try:
+            output, adaptations = runner.run(transport_plan(selected.route, context))
+        except (AttributeError, KeyError, TypeError, ValueError, ProviderFailure) as error:
+            pytest.fail(f"Valid bounded upload intervals did not retain their root ownership: {error}")
+        ranges = [(chunk.core_start, chunk.core_end) for chunk in output.plan.chunks]
+        assert ranges == [(0, 2), (2, 4), (4, 6), (6, 8)]
+        assert output.plan.parents == (root,)
+        assert all(chunk.parent_id == root.id for chunk in output.plan.chunks)
+        evidence = runner.observations.records[output.record.path]
+        assert evidence.data["plan"] == output.plan.to_dict() and evidence.data["adaptations"] == adaptations
+        assert [record["interval"]["core_end"] for record in evidence.data["rejected_adaptations"]] == [8, 4, 8]
+        assert len(adaptations) == 4 and all(adaptation["bytes"] == limit for adaptation in adaptations)
+        for adaptation, interval in zip(adaptations, output.plan.chunks, strict=True):
+            assert adaptation["interval"] == interval.to_dict()
+            assert adaptation.get("adaptation") == "reference-pcm-reencode"
+            assert adaptation.get("min_region_seconds") == 2 and adaptation.get("min_region_samples") == 32000
+            log = adaptation.get("log")
+            assert log and runner.observations.artifacts[log["path"]].role == "transport-log"

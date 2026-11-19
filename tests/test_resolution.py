@@ -344,3 +344,63 @@ def test_plan_orders_known_speeds_with_unknown_last_and_preserves_explicit_activ
     composed = RoutePlan.from_dict(resolve_plan(policy, 60, route="local:cohere-transcribe").data)
     assert composed.route == "local:cohere-transcribe:cuda:cohere-transcribe"
     assert not composed.routes
+
+
+def test_local_route_selector_preserves_model_digest_engine_and_runtime_profile(tmp_path, monkeypatch):
+    from ai_transcribe import surface
+    from ai_transcribe.domain import CostEstimate, ErrorCode, ProviderFailure, Sha256
+    from ai_transcribe.local.assets import LocalError, LocalPaths
+    from ai_transcribe.provider import EligibilityCheck, ProviderPolicy, RouteObservation
+    from ai_transcribe.setups import resolve
+
+    explicit = LocalPaths(data=tmp_path / "data", cache=tmp_path / "cache", config=tmp_path / "config")
+    default = LocalPaths(data=tmp_path / "def-data", cache=tmp_path / "def-cache", config=tmp_path / "def-config")
+    policy = ProviderPolicy(resolve(), as_of="2026-10-05", paths=explicit, credentials={})
+    requested = str(Sha256.of(b"requested model"))
+    different = str(Sha256.of(b"another model"))
+
+    def route(model, digest, *, engine="faster-whisper", profile="cpu", eligible=True):
+        return RouteObservation(f"local:{engine}:{profile}:{model}", "local", engine, model, profile, digest,
+                                None, None, None, "native", "native", None, "unqualified", {},
+                                CostEstimate(1, 0, 0), (EligibilityCheck("runtime", eligible),))
+
+    right = route("large-v3", requested)
+    unready = route("large-v3", requested, profile="cuda", eligible=False)
+    wrong = route("turbo", different)
+    observed = (wrong, unready, right)
+    calls = []
+
+    def observe(current, duration):
+        assert duration == 1
+        return observed, Sha256.of(b"catalog"), Sha256.of(b"scope")
+
+    def digest(model, paths):
+        calls.append((model, paths))
+        if model == "missing":
+            raise LocalError("model-not-verified", "No verified model with this name", "Verify model")
+        return requested if model == "alias" else different
+
+    def select(engine, model, *, profile=None, supplied=policy):
+        return surface._route(supplied, 1, None, engine, model, profile)
+
+    def reject(engine, model, *, profile=None, code=ErrorCode.INVALID_REQUEST, field=None):
+        with pytest.raises((ProviderFailure, IndexError, UnboundLocalError)) as failure:
+            select(engine, model, profile=profile)
+        assert type(failure.value) is ProviderFailure
+        assert failure.value.problem.code is code and failure.value.problem.field == field
+        return failure.value.problem
+
+    monkeypatch.setattr(surface, "_observe", observe)
+    monkeypatch.setattr(surface, "resolve_model", digest)
+    monkeypatch.setattr(surface, "LocalPaths", lambda: default)
+    assert select("faster-whisper", "large-v3") == right.id and not calls
+    assert select("faster-whisper", "large-v3", profile="cuda") == unready.id
+    assert select("faster-whisper", "alias") == right.id
+    assert select("faster-whisper", "alias", supplied=replace(policy, paths=None)) == right.id
+    assert calls == [("alias", explicit), ("alias", default)]
+    assert reject("cohere-transcribe", "large-v3", field="model").message == "Local model is absent from provider observations"
+    assert reject("cohere-transcribe", "alias", field="model").message == "Local model is absent from provider observations"
+    assert reject("faster-whisper", "missing", code=ErrorCode.MODEL_NOT_VERIFIED).message == "No verified model with this name"
+
+    observed = (wrong, right)
+    assert reject("faster-whisper", "large-v3", profile="cuda", field="profile").message == "Local route has no matching runtime profile"
