@@ -857,3 +857,196 @@ def test_detector_disagreements_require_independent_observed_conflicts():
     ):
         with pytest.raises(ValueError, match=reason):
             _conflict_span(changed, passes, 8)
+
+
+def test_native_map_retains_qualified_cells_and_disagreements(tmp_path):
+    from copy import deepcopy
+    from ai_transcribe.domain import Reference, SampleClock
+    from ai_transcribe.phonotope import _map
+
+    reference = SimpleNamespace(samples=320, sample_rate=16000, duration=.02, record=Reference("files/pcm.wav"))
+    descriptor = {"samples": 320, "sample_rate": 16000, "format": "s16le-mono", "pcm_sha256": "ab" * 32,
+                  "clock": SampleClock(0, 1 / 16000).to_dict()}
+    retained_track = {"path": "files/aed.track"}
+    supplied = Reference("files/detector.json")
+
+    def fixture(mode):
+        directory = tmp_path / mode
+        bundle(directory, descriptor, mode)
+        return {p.name: p for p in directory.iterdir()}, json.loads(read_bytes(directory / "evidence.json"))
+
+    def read(paths, value):
+        return _map(paths, value, reference, (supplied,), track_references={"aed.track": retained_track})
+
+    for mode, classification, selection in (
+        ("three-class", Classification.SPEECH, Selection.SELECTED),
+        ("singing", Classification.SPEECH, Selection.SELECTED),
+        ("music", Classification.NON_SPEECH, Selection.SELECTED),
+        ("uncertain", Classification.UNCLASSIFIED, Selection.UNKNOWN),
+        ("energy", Classification.UNKNOWN, Selection.SELECTED),
+        ("partial", Classification.UNKNOWN, Selection.SELECTED),
+        ("success-no-track", Classification.UNKNOWN, Selection.SELECTED),
+    ):
+        paths, evidence = fixture(mode)
+        result = read(paths, evidence)
+        assert {(r.classification, r.selection) for r in result.regions} == {(classification, selection)}
+        assert result.references == (reference.record, supplied)
+        assert result.duration == .02 and result.producer.package == "phonotope"
+        if mode in {"three-class", "singing", "music", "uncertain"}:
+            assert result.options["vocal_evidence"]["reference"] == retained_track
+
+    paths, evidence = fixture("conflict")
+    conflict = evidence["disagreements"][0]
+    first = {**conflict, "span": {"start": 0, "end": 160}}
+    second = {**conflict, "span": {"start": 160, "end": 320}}
+    document = {**evidence, "disagreements": [first, second]}
+    expected_labels = {"speech", "silence"}
+    result = read(paths, document)
+    assert [(r.start, r.end, r.classification) for r in result.regions] == [
+        (0, .01, Classification.SPEECH), (.01, .02, Classification.SPEECH),
+    ]
+    for i, region in enumerate(result.regions):
+        key = str(region.id)
+        row = result.options["region_observations"][key]
+        assert row["span"] == {"start": i * 160, "end": (i + 1) * 160}
+        assert row["disagreements"] == [i]
+        assert row["states"]["aed"]["speech"] == "present"
+        assert row["states"]["energy"]["silence"] == "present"
+        assert row["scores"]["aed"]["example:speech"] == 1
+        assert set(result.options["active_labels"][key]) == expected_labels
+        labels = {l.label: (l.detector.package, l.score) for l in region.labels}
+        assert labels["speech"] == ("example:aed", 1)
+        assert labels["silence"] == ("phonotope:energy-rms", 1)
+
+    def reject(change, reason):
+        altered = deepcopy(document)
+        change(altered)
+        with pytest.raises((ValueError, IndexError, KeyError)) as refusal:
+            read(paths, altered)
+        assert type(refusal.value) is ValueError and reason in str(refusal.value)
+
+    reject(lambda d: d["passes"].append(d["passes"][0]), "duplicate phonotope pass")
+    reject(lambda d: d["partition"][0]["span"].update(start=1), "partition does not cover reference")
+    reject(lambda d: d["partition"][0]["span"].update(end=321), "partition does not cover reference")
+    reject(lambda d: d["partition"][0]["span"].update(end=319), "partition has uncovered gaps")
+    reject(lambda d: d["partition"][0]["labels"][0].update(pass_id="missing"), "unknown phonotope pass")
+    reject(lambda d: d["passes"][0]["states"][0]["span"].update(start=-1), "state outside reference")
+    reject(lambda d: d["passes"][0]["states"][0]["span"].update(start=1), "states do not partition")
+    reject(lambda d: d["passes"][0]["states"][0]["span"].update(end=319), "missing phonotope label states")
+    reject(lambda d: d["disagreements"][1]["span"].update(start=159), "ordered and disjoint")
+    reject(lambda d: d["partition"].insert(0, {"span": {"start": 0, "end": 0}, "labels": []}),
+           "partition does not cover reference")
+    reject(lambda d: d["passes"][0]["states"].insert(0,
+           {"label": "speech", "span": {"start": 0, "end": 0}, "state": "not-evaluated"}), "state outside reference")
+
+
+def test_native_map_keeps_score_provenance_and_requires_each_vocal_observation(tmp_path):
+    from copy import deepcopy
+    from ai_transcribe.domain import Reference, SampleClock
+    from ai_transcribe.phonotope import _map
+    from support.phonotope_fixture import track
+
+    reference = SimpleNamespace(samples=320, sample_rate=16000, duration=.02, record=Reference("files/pcm.wav"))
+    fixture = tmp_path / "presence"
+    bundle(fixture, {"samples": 320, "sample_rate": 16000, "format": "s16le-mono", "pcm_sha256": "ab" * 32,
+                     "clock": SampleClock(0, 1 / 16000).to_dict()}, "presence")
+    base = json.loads(read_bytes(fixture / "evidence.json"))
+    _, learned, checker = base["passes"]
+    columns = learned["track"]["columns"]
+    learned["track"] = track(fixture, "aed.track", columns, [(.25, .5, .5), (.25, .5, .5)])
+    checker["track"] = track(fixture, "aed-check.track", columns, [(.75, .5, .75), (.75, .5, .75)])
+    base["disagreements"] = []
+    active = base["partition"][0]["labels"]
+    active[:] = [
+        {"pass_id": "aed", "label": "speech", "mean": .375, "maximum": .375},
+        {"pass_id": "aed-check", "label": "speech", "mean": .875, "maximum": .875},
+        {"pass_id": "aed-check", "label": "music", "mean": .875, "maximum": .875},
+        {"pass_id": "energy", "label": "other", "mean": .25, "maximum": .25},
+        {"pass_id": "aed-check", "label": "other", "mean": .75, "maximum": .75},
+    ]
+    paths = {p.name: p for p in fixture.iterdir()}
+
+    def observe(value):
+        result = _map(paths, value, reference, ())
+        [region] = result.regions
+        labels = {entry.label: (entry.detector.package, entry.score) for entry in region.labels}
+        return region, labels
+
+    detected, labels = observe(base)
+    assert detected.classification is Classification.SPEECH
+    assert labels == {
+        "energy:rms": ("phonotope:energy-rms", 1.0), "energy:below-floor": ("phonotope:energy-rms", 0.0),
+        "energy:digital-zero": ("phonotope:energy-rms", 0.0), "silence": ("phonotope:energy-rms", 0.0),
+        "example:speech": ("example:aed-check", .75), "example:singing": ("example:aed", .5),
+        "example:music": ("example:aed-check", .75), "speech": ("example:aed-check", .875),
+        "singing": ("example:aed", .5), "music": ("example:aed-check", .875),
+        "other": ("example:aed-check", .75),
+    }
+
+    changed = deepcopy(base)
+    changed["passes"][1]["uncovered"] = [{"start": 0, "end": 320}]
+    next(s for s in changed["passes"][2]["states"] if s["label"] == "singing")["state"] = "uncertain"
+    detected, _ = observe(changed)
+    assert (detected.classification, detected.selection) == (Classification.UNKNOWN, Selection.SELECTED)
+
+    changed = deepcopy(base)
+    for p in changed["passes"][1:]:
+        next(s for s in p["states"] if s["label"] == "speech")["state"] = "not-requested"
+    detected, _ = observe(changed)
+    assert detected.classification is Classification.UNKNOWN
+
+    changed = deepcopy(base)
+    aed = changed["passes"][1]
+    aed["options"]["values"]["classes"] = [c for c in aed["options"]["values"]["classes"] if c["label"] != "singing"]
+    next(s for s in aed["states"] if s["label"] == "singing")["state"] = "not-requested"
+    detected, _ = observe(changed)
+    assert detected.classification is Classification.SPEECH
+
+    changed = deepcopy(base)
+    aed = changed["passes"][1]
+    aed["track"] = track(fixture, "aed-short-columns.track", columns[:1], [(.25,), (.25,)])
+    paths[aed["track"]["path"]] = fixture / aed["track"]["path"]
+    detected, _ = observe(changed)
+    assert detected.classification is Classification.UNKNOWN
+
+
+def test_detector_trusted_spans_require_whole_observed_vocal_cells():
+    from copy import deepcopy
+    from ai_transcribe.phonotope import _intersect_ranges, _trusted_spans, _vocal_reference
+
+    assert _intersect_ranges([(0, 1), (2, 4), (7, 9)], [(1, 3), (4, 7), (8, 9)]) == [(2, 3), (8, 9)]
+
+    def state(label, status, start, end):
+        return {"label": label, "state": status, "span": {"start": start, "end": end}}
+
+    grid = {"origin_samples": 1, "hop_samples": 2, "window_samples": 3, "tail": "partial"}
+    metadata = {"path": "vocal.bin", "frames": 6, "columns": [{"label": "speech"}, {"label": "singing"}]}
+    p = {"id": "aed", "frame_grid": grid, "track": metadata, "outcome": {"status": "succeeded"},
+         "states": [
+             state("speech", "uncertain", 0, 2), state("speech", "present", 2, 7),
+             state("speech", "absent", 7, 12),
+             state("singing", "absent", 0, 6), state("singing", "not-evaluated", 6, 7),
+             state("singing", "present", 7, 12),
+         ],
+         "uncovered": [{"start": 8, "end": 9}]}
+    expected = [{"start": 3, "end": 5}, {"start": 9, "end": 12}]
+    assert _trusted_spans(p, 12) == expected
+    assert _trusted_spans({**p, "outcome": {"status": "failed"}}, 12) == []
+
+    change = deepcopy(p)
+    change["states"] = [state("speech", "present", 0, 5), state("speech", "absent", 5, 12),
+                        state("singing", "absent", 0, 12)]
+    change["uncovered"] = []
+    assert _trusted_spans(change, 12) == [{"start": 1, "end": 12}]
+
+    reference = SimpleNamespace(samples=12, sample_rate=16000)
+    assert _vocal_reference(None, reference, {}) is None
+    assert _vocal_reference({**p, "track": None}, reference, {}) is None
+    for label in ("speech", "singing"):
+        restricted = {**metadata, "columns": [{"label": label}]}
+        assert _vocal_reference({**p, "track": restricted}, reference, {}) is None
+    bound = {"path": "files/retained.bin"}
+    assert _vocal_reference(p, reference, {"vocal.bin": bound}) == {
+        "schema": "phonotope-vocal-track/1", "pass_id": "aed", "track": metadata, "reference": bound,
+        "frame_grid": grid, "samples": 12, "sample_rate": 16000, "trusted_spans": expected,
+    }
