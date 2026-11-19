@@ -260,3 +260,120 @@ def test_recipe_validation_refuses_invalid_typed_members_before_assembly():
         with pytest.raises(ProviderFailure) as bad_audio:
             assemble(value, replacement)
         assert "Regenerated upload audio differs" in bad_audio.value.problem.message
+
+
+def test_request_regeneration_checks_exact_transport_adaptation_and_codec_arguments(tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+    from ai_transcribe import custody
+    from ai_transcribe.domain import EvidenceRecord, Reference
+    from ai_transcribe.request_payload import regenerate, reconstruct_snapshot
+    from support.evidence import PRODUCER
+
+    encoded = bytes.fromhex("4f676753000200000000000000007856341200000000e3080a7f0203026162636465")
+    recoded = bytes.fromhex("4f67675300020000000000000000f0debc9a00000000ebe8c3100203026162636465")
+    source = tmp_path / "original.wav"
+    source.write_bytes(b"synthetic reference")
+    ref_sha = str(Sha256.of(source.read_bytes()))
+    wrong = str(Sha256.of(b"unrelated reference"))
+    expected = {"interval": {"id": "c1"}, "format": "ogg", "audio_sha256": str(Sha256.of(encoded)),
+                "bytes": len(encoded), "filters": "atrim=start_sample=0:end_sample=2",
+                "bitexact": True, "codec_args": ["-c:a", "libopus"]}
+    body = json_bytes({"input_audio": {"data": base64.b64encode(encoded).decode(), "format": "ogg"}})
+    identifier = OpaqueId.mint(IdKind.PLAN)
+    plan = Reference(f"records/{identifier}.json")
+    saved = recipe(body, "application/json", plan=plan.path, chunk_id="c1")
+    selected = None
+    calls = []
+
+    def bundle(label, adaptation, *, preparation=True, literal=False):
+        directory = tmp_path / label
+        nonlocal selected
+        with writer(directory) as output:
+            output.add_record(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "preparation", PRODUCER, {}, output.manifest.status,
+                                              (), {"output": {"sha256": wrong}}))
+            if preparation:
+                selected = OpaqueId.mint(IdKind.RECORD)
+                output.add_record(EvidenceRecord(selected, "preparation", PRODUCER, {}, output.manifest.status,
+                                                  (), {"output": {"sha256": ref_sha}}))
+            data = {"plan": {"reference_sha256": ref_sha}, "adaptations": [adaptation] if adaptation else []}
+            output.add_record(EvidenceRecord(identifier, "transport-plan", PRODUCER, {}, output.manifest.status, (), data))
+            if literal:
+                output.add_bytes(b"other request", extension="bin", role="http-request-body")
+                output.add_bytes(body, extension="json", role="unrelated-content")
+            output.finish()
+        return directory
+
+    def reference(directory, manifest, records, preparation, scratch, *, runner, source_path, custody):
+        assert preparation.id == selected and preparation.data["output"]["sha256"] == ref_sha
+        assert preparation in records and manifest.id and source_path == source
+        assert custody == {"retain_source": True} and scratch.parent == directory.parent
+        assert runner is transcode
+        return source
+
+    def transcode(argv):
+        calls.append(argv)
+        assert argv[:-1] == [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i", str(source),
+            "-map", "0:a:0", "-vn", "-map_metadata", "-1", "-af", expected["filters"],
+            "-bitexact", "-flags:a", "+bitexact", "-c:a", "libopus",
+        ]
+        Path(argv[-1]).write_bytes(recoded)
+        return CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr(custody, "reference_audio", reference)
+    options = {"runner": transcode, "source_path": source, "custody": {"retain_source": True}}
+    clean = bundle("valid", expected, literal=True)
+    try:
+        recreated = regenerate(clean, saved, **options)
+    except ProviderFailure as error:
+        pytest.fail(f"A qualified transport adaptation did not recreate its exact request bytes: {error}")
+    assert recreated == body
+    assert len(calls) == 1 and not Path(calls[-1][-1]).parent.exists()
+    snapshot = {"payload_sha256": str(Sha256.of(body)), "payload_bytes": len(body), "payload_recipe": saved}
+    try:
+        restored = reconstruct_snapshot(clean, snapshot, **options)
+    except (ProviderFailure, KeyError, TypeError) as error:
+        pytest.fail(f"A qualified legacy snapshot did not recover its exact request bytes: {error}")
+    assert restored == body
+    assert len(calls) == 2
+
+    adaptations = (None, {**expected, "audio_sha256": wrong}, {**expected, "bytes": len(encoded) + 1})
+    for index, changed in enumerate(adaptations):
+        directory = bundle(f"invalid-{index}", changed)
+        with pytest.raises((ProviderFailure, AttributeError, KeyError, TypeError)) as caught:
+            regenerate(directory, saved, **options)
+        assert type(caught.value) is ProviderFailure
+        assert caught.value.problem.field == "request"
+        assert caught.value.problem.message == "Request recipe differs from its transport adaptation"
+    directory = bundle("unrelated-preparation", expected, preparation=False)
+    with pytest.raises((ProviderFailure, AttributeError, TypeError)) as caught:
+        regenerate(directory, saved, **options)
+    assert type(caught.value) is ProviderFailure
+    assert caught.value.problem.message == "Request plan has no matching preparation record"
+    assert len(calls) == 2
+
+
+def test_snapshot_reconstruction_checks_legacy_digest_and_length_independently(tmp_path):
+    from ai_transcribe.request_payload import reconstruct_snapshot
+
+    directory = tmp_path / "snapshot"
+    raw = b'{"synthetic":"historical request"}'
+    expected = {"payload_sha256": str(Sha256.of(raw)), "payload_bytes": len(raw)}
+    with writer(directory) as output:
+        unrelated = output.add_bytes(b"other", extension="bin", role="http-request-body")
+        retained = output.add_bytes(raw, extension="bin", role="http-request-body")
+        output.finish()
+    payload = base64.b64encode(raw).decode("ascii")
+    try:
+        restored = reconstruct_snapshot(tmp_path / "unavailable-bundle", {**expected, "payload_base64": payload})
+    except (OSError, ProviderFailure, KeyError, TypeError) as error:
+        pytest.fail(f"A qualified legacy snapshot did not recover its exact request bytes: {error}")
+    assert restored == raw
+    assert reconstruct_snapshot(directory, {**expected, "payload_artifact": retained.to_dict()}) == raw
+    assert reconstruct_snapshot(directory, expected) == raw
+    for snapshot in ({**expected, "payload_sha256": str(Sha256.of(b"x" * len(raw))),
+                      "payload_artifact": retained.to_dict()},
+                     {**expected, "payload_bytes": len(raw) + 1, "payload_artifact": retained.to_dict()},
+                     {**expected, "payload_artifact": unrelated.to_dict()}):
+        with pytest.raises(ProviderFailure, match="Snapshot payload differs from its retained digest or length"):
+            reconstruct_snapshot(directory, snapshot)

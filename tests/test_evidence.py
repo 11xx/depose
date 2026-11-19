@@ -805,3 +805,35 @@ def test_contribution_binds_source_inventory_and_each_corrected_projection_refer
             assert problem.field.endswith(".contribution") and cause in problem.message
     finally:
         os.close(root)
+
+
+def test_bundle_closure_preserves_recorded_gaps_only_at_canonical_member_paths(tmp_path):
+    from dataclasses import replace
+
+    from ai_transcribe.domain import Gap, Problem
+    from ai_transcribe.evidence import EvidenceWriter
+
+    def open_bundle(directory):
+        return EvidenceWriter(directory, job_id=OpaqueId.mint(IdKind.JOB), producer=PRODUCER)
+
+    problem = Problem.make(ErrorCode.STORAGE_FAILURE, "Synthetic file could not be retained")
+    paths = ("files/unavailable-audio.bin", "records/unavailable-record.json", "projections/unavailable_utterance.jsonl")
+    with open_bundle(tmp_path / "valid-gaps") as output:
+        output.manifest = replace(output.manifest, gaps=tuple(Gap(path, problem) for path in paths))
+        try:
+            manifest = output.finish()
+        except ProviderFailure as error:
+            pytest.fail(f"A canonical gap was refused by manifest verification: {error}")
+    assert [gap.path for gap in manifest.gaps] == list(paths)
+    assert verify_bundle(output.directory) == ()
+
+    for index, malformed in enumerate(("files", "elsewhere/file.bin", "files/more/file.bin", "records/.json space",
+                                       "records/", "files/.", "files/..")):
+        with open_bundle(tmp_path / f"invalid-{index}") as output:
+            output.manifest = replace(output.manifest, gaps=(Gap(malformed, problem),))
+            with pytest.raises((ProviderFailure, IndexError)) as caught:
+                output.finish()
+        assert type(caught.value) is ProviderFailure
+        assert caught.value.problem.code is ErrorCode.BUNDLE_INVALID
+        assert caught.value.problem.field == "gaps[0].path"
+        assert not (output.directory / "manifest.json").exists()

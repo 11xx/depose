@@ -1074,3 +1074,87 @@ def test_prepared_replay_qualifies_both_digest_and_size_of_retained_input(tmp_pa
             lookup(str(length), altered)
         assert refusal.value.problem.field == "source"
         assert "no acquired source identity" in refusal.value.problem.message
+
+
+def test_media_tool_outcomes_require_success_status_and_captured_byte_streams():
+    from subprocess import CompletedProcess
+
+    from ai_transcribe.domain import ErrorCode, ProviderFailure
+    from ai_transcribe.stage_tools import run
+
+    command = ["example-tool", "--examine"]
+    success = CompletedProcess(command, 0, b"synthetic output", b"")
+    assert run(lambda argv: success, command) is success
+
+    for supplied, detail in (
+        (CompletedProcess(command, 3, b"", b"  ERROR: example failure\nsummary ignored\n"), ": ERROR: example failure"),
+        (CompletedProcess(command, 0, "text stdout", b""), ""),
+        (CompletedProcess(command, 0, b"", "text stderr"), ""),
+    ):
+        with pytest.raises(ProviderFailure) as rejected:
+            run(lambda argv: supplied, command)
+        assert rejected.value.problem.code is ErrorCode.INVALID_REQUEST
+        assert rejected.value.problem.field == "tools"
+        assert rejected.value.problem.message == "example-tool could not complete the media operation" + detail
+
+
+def test_media_observation_binds_regular_bytes_and_both_file_identities(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from ai_transcribe import stage_tools
+    from ai_transcribe.domain import ErrorCode, ProviderFailure, Sha256
+
+    path = tmp_path / "media.bin"
+    data = b"synthetic source bytes"
+    path.write_bytes(data)
+    current = stage_tools.observe(path)
+    assert current.to_dict() == {"sha256": str(Sha256.of(data)), "bytes": len(data)}
+
+    def reject(candidate):
+        with pytest.raises(ProviderFailure) as caught:
+            stage_tools.observe(candidate)
+        assert caught.value.problem.code is ErrorCode.INVALID_REQUEST
+        assert caught.value.problem.field == "source"
+        assert caught.value.problem.message == "Media must be an unchanged regular file"
+
+    fifo = tmp_path / "synthetic.pipe"
+    os.mkfifo(fifo)
+    reject(fifo)
+    reject(tmp_path / "absent")
+    alias = tmp_path / "alias.bin"
+    alias.symlink_to(path.name)
+    reject(alias)
+
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_mode")
+
+    def changed(stamp, **updates):
+        return SimpleNamespace(**{**{field: getattr(stamp, field) for field in fields}, **updates})
+
+    class ReportedPath(type(path)):
+        def stat(self, **kwargs):
+            actual = super().stat(**kwargs)
+            return changed(actual, st_size=actual.st_size + 1)
+
+    for mismatch in ("descriptor-changed", "read-length", "named-file-replaced"):
+        calls = []
+        replacement = tmp_path / "replacement.bin"
+        if mismatch == "named-file-replaced":
+            replacement.write_bytes(data)
+
+        def fstat(fd):
+            actual = os.fstat(fd)
+            calls.append(fd)
+            if mismatch == "descriptor-changed" and len(calls) == 1:
+                return changed(actual, st_ctime_ns=actual.st_ctime_ns - 1)
+            if mismatch == "read-length":
+                return changed(actual, st_size=actual.st_size + 1)
+            if mismatch == "named-file-replaced" and len(calls) == 2:
+                replacement.replace(path)
+            return actual
+
+        fake_os = SimpleNamespace(**{**vars(os), "fstat": fstat})
+        with monkeypatch.context() as patch:
+            patch.setattr(stage_tools, "os", fake_os)
+            reject(ReportedPath(path) if mismatch == "read-length" else path)
+        assert len(calls) == 2 and path.read_bytes() == data

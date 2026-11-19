@@ -253,3 +253,47 @@ def test_media_allowlist_keeps_each_extension_literal(tmp_path, extension):
         reference = output.add_bytes(data, extension=extension[1:], role="retained-audio")
         output.finish()
     assert (directory / reference.path).read_bytes() == data
+
+
+def test_manifest_reader_distinguishes_storage_window_and_logical_limits(tmp_path, monkeypatch):
+    from ai_transcribe import _archive as archive
+
+    limit = 1024
+    monkeypatch.setattr(archive, "MANIFEST_MAX_BYTES", limit)
+    path = tmp_path / "manifest.json"
+    literal = b"x" * limit
+    for body in (literal, archive.PREFIX + zstd.ZstdCompressor().compress(literal)):
+        path.write_bytes(body)
+        try:
+            restored = archive.read_bytes(path)
+        except OSError as error:
+            pytest.fail(f"A manifest at the exact logical limit was refused: {error}")
+        assert restored == literal
+
+    window = zstd.ZstdCompressor().compress(literal + b"x")
+    params = zstd.get_frame_parameters(window)
+    assert params.window_size > limit and params.content_size == limit + 1
+    sized = zstd.ZstdCompressor(compression_params=zstd.ZstdCompressionParameters.from_level(1, window_log=10))
+    oversized = sized.compress(b"x" * (2 * limit))
+    params = zstd.get_frame_parameters(oversized)
+    assert params.window_size <= limit and params.content_size > limit
+    decoder = zstd.ZstdDecompressor
+    calls = []
+
+    def observed_decoder():
+        calls.append(True)
+        return decoder()
+
+    for frame, message in (
+        (window, "Manifest exceeds decompression window limit"),
+        (oversized, "Manifest exceeds logical size limit"),
+        (b"not a compressed frame", "Invalid or oversized compressed manifest"),
+        (b"x" * (limit + 1024 * 1024), "Invalid or oversized compressed manifest"),
+        (b"x" * (limit + 1024 * 1024 + 1), "Manifest exceeds stored size limit"),
+    ):
+        path.write_bytes(archive.PREFIX + frame)
+        with monkeypatch.context() as patch, pytest.raises((OSError, UnboundLocalError)) as caught:
+            patch.setattr(zstd, "ZstdDecompressor", observed_decoder)
+            archive.read_bytes(path)
+        assert type(caught.value) is OSError and str(caught.value) == message
+    assert calls == []
