@@ -29,6 +29,13 @@ Select hyprwhspr's REST backend and set `rest_endpoint_url` to
 that supplies standard bearer authentication and the generic OpenAI multipart shape.
 Set `rest_api_provider` to that credential-store identifier. Set
 `rest_body` to `{"model":"dictation"}` and leave endpoint fallbacks empty.
+Set `whisper_prompt_en` to an empty string for the default dictation routes.
+hyprwhspr also sends its built-in English prompt when the language is unknown. A free-text
+prompt can leave this route chain with no eligible model. Clear any custom prompt for a
+language that uses the same routes.
+
+Set `debug_recordings` to `false` to keep successful recordings out of hyprwhspr’s
+own audio cache. The service retains failed deliveries for replay.
 Choose a client timeout that covers the configured retry waits. Preserve the previous
 hyprwhspr configuration so it can be restored if needed.
 
