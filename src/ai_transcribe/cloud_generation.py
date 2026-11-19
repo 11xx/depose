@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
 
+from .adapters.cloud import cloud_adapter, generation_route
+from .adapters.openrouter import generation_identity
 from ._archive import read_bytes
 from .cloud_pacing import _seconds
 from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, ProviderFailure, Status, json_bytes
@@ -39,7 +41,7 @@ _next_query = 0.0
 def export_request(request):
     result = dict(request)
     actual = result.get("provider_reported_cost_usd")
-    if (result.get("route", "").startswith("openrouter:") and actual == 0
+    if (generation_route(result.get("route", "")) and actual == 0
             and result.get("cost_source") != "generation-total-cost"):
         actual = None
         result["cost_source"] = "estimate"
@@ -228,7 +230,7 @@ def reconcile(writer, budget, transport, *, cached=None, max_seconds=20.0, scale
     """Finalize spend only after transcription dispatches have stopped."""
     try:
         for index, data, _ in budget.requests:
-            if (data["route"].startswith("openrouter:") and budget.reported_costs[index] == 0
+            if (generation_route(data["route"]) and budget.reported_costs[index] == 0
                     and data.get("cost_source") != "generation-total-cost"):
                 budget.reported_costs[index] = None
         _reconcile_requests(writer, budget, transport, cached=cached, max_seconds=max_seconds, scaled=scaled)
@@ -238,7 +240,7 @@ def reconcile(writer, budget, transport, *, cached=None, max_seconds=20.0, scale
 
 def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds, scaled):
     ids = {d.get("response_headers", {}).get("x-generation-id") for _, d, _ in budget.requests
-           if d["route"].startswith("openrouter:")}
+           if generation_route(d["route"])}
     lookup = GenerationLookup(writer, transport, request_count=len(ids - {None, ""}), max_seconds=max_seconds,
                               scaled=scaled)
     lookup.cache.update(cached or {})
@@ -246,13 +248,13 @@ def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds, 
     for index, original, request_ref in sorted(budget.requests, key=_dispatch_order):
         data = dict(original)
         actual = budget.reported_costs[index]
-        if (data["route"].startswith("openrouter:") and actual == 0
+        if (generation_route(data["route"]) and actual == 0
                 and data.get("cost_source") != "generation-total-cost"):
             actual = None
             budget.reported_costs[index] = None
         source = data.get("cost_source", "response-usage") if actual is not None else "estimate"
         refs = [request_ref]
-        if data["route"].startswith("openrouter:"):
+        if generation_route(data["route"]):
             generation_id = data.get("response_headers", {}).get("x-generation-id")
             if generation_id:
                 was_cached = generation_id in lookup.cache
@@ -262,11 +264,7 @@ def _reconcile_requests(writer, budget, transport, *, cached=None, max_seconds, 
                                       "lookup": ref.to_dict(), "cached": was_cached}
                 metadata = evidence["metadata"]
                 if metadata:
-                    data.update(reported_model=None, reported_provider=None)
-                    for field, key in (("reported_model", "model"), ("reported_provider", "provider_name")):
-                        value = metadata.get(key)
-                        if isinstance(value, str) and value.strip():
-                            data[field] = value
+                    data.update(generation_identity(metadata))
                     data["identity_source"] = "generation-lookup"
                     data["generation"]["metadata"] = metadata
                     charge = _cost(metadata.get("total_cost"))
@@ -325,10 +323,10 @@ def cost_report(budget):
             "no_generation_created_unconfirmed_count": len(missing)}
 
 
-def enrich_result(result, context, transport):
+def enrich_result(result, context):
     from dataclasses import replace
     from . import catalog
-    from .cloud import OpenRouterEngine, route_suppliers
+    from .cloud import route_suppliers
     data = EvidenceRecord.from_bytes(read_bytes(context.writer.directory / result.evidence.path)).data
     requests, refs, native = [], [result.evidence], {}
     chunks = {c.id: c for c in result.planned.plan.chunks}
@@ -344,8 +342,12 @@ def enrich_result(result, context, transport):
                 and result.chunk_routes.get(identifier, request["route"]) == request["route"]):
             raw = json_object(read_bytes(context.writer.directory / request["response"]["path"]), "response")
             view = context.policy.catalog_view or catalog.read_view()
-            candidate = view.candidate(*request["route"].split(":", 1))
-            native[identifier] = OpenRouterEngine(transport).native(candidate, raw, chunks[identifier], request, context)
+            backend, model = request["route"].split(":", 1)
+            candidate = view.candidate(backend, model)
+            reading = cloud_adapter(backend).read(request["route"], raw, candidate=candidate,
+                interval=chunks[identifier], request_data=request, context=context)
+            request.update(reading.evidence)
+            native[identifier] = reading.segment_rows(chunks[identifier])
         requests.append(request)
     rows = []
     for row in result.rows:
@@ -353,7 +355,7 @@ def enrich_result(result, context, transport):
         if row["record"] == "segment" and identifier in native:
             continue
         if row["record"] == "chunk-end" and identifier in native:
-            rows.extend({"record": "segment", "chunk": {"id": identifier}, "native": n} for n in native[identifier])
+            rows.extend(native[identifier])
         rows.append(row)
     if not any(ref != result.evidence for ref in refs):
         return result

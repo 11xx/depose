@@ -48,3 +48,9 @@ pacing learner, with shared process state and bounded job waiting. Model headers
 are generated from remaining bucket capacity; retained statuses provide the
 observed comparison count, not a causal server model. Results are simulations,
 including refused waits, with assumptions described in the resilience guide.
+
+`reading-parity.json` binds deterministic observations from offline jobs on
+the response bodies above and on a scripted local worker stream. The digest
+covers the retained request body hash, normalized source-time units, route
+and supplier identity, timing decision, exported usage fields and the layer
+states where applicable.

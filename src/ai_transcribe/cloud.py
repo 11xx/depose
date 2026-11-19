@@ -1,7 +1,6 @@
 """Authorized cloud requests with retained wire bytes and explicit transport plans."""
 from __future__ import annotations
 
-import base64
 import json
 import math
 import time
@@ -13,20 +12,20 @@ from datetime import datetime, timezone
 import httpx
 
 from ._archive import read_bytes
+from .adapters.cloud import CLOUD, cloud_adapter
+from .adapters.contract import AudioPayload, HTTPRequest as HTTPRequest
+from .adapters.openai import OPENAI, multipart as _multipart, native as _native  # noqa: F401
+from .adapters.openrouter import BACKEND as GENERATION_BACKEND, OPENROUTER
+from .adapters.response import observations
 from . import catalog
 from .cloud_retry import TRANSIENT, attempt_limit, billing, edge_retryable, wait as retry_wait
 from .cloud_pacing import PACER
-from .cloud_turns import assemble, default_options, speaker_label
-from .cloud_text import WordAssignmentError, assign_words, text_key, text_segments
-from .cloud_features import speakers
-from .cloud_timing import normalize, observation, structured_request
 from . import keys
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
                      PlanInterval, Problem, Processing, Producer, ProviderFailure,
                      Sha256, Status, json_bytes)
 from .engines import EngineResult
 from .jobs import AttemptOutcome
-from .providers import OPENAI_ENDPOINT, OPENROUTER_ENDPOINT, _openai_form_data
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
 from .provider import Audio, cloud_price, estimate_usd, unverifiable_price
 from .stage_tools import identity, invalid, json_object, published, record, run
@@ -48,21 +47,7 @@ def route_suppliers(requests, routes):
     return [{"route": route, "backend": route.split(":", 1)[0], "model": route.split(":", 1)[1],
              "reported_models": observed(route, "reported_model"),
              "reported_providers": observed(route, "reported_provider")}
-            for route in dict.fromkeys(routes) if route.startswith(("openai:", "openrouter:"))]
-
-
-@dataclass(frozen=True)
-class HTTPRequest:
-    backend: str
-    url: str
-    content_type: str
-    body: bytes
-
-    def snapshot(self, payload_artifact):
-        return {"backend": self.backend, "method": "POST", "url": self.url,
-                "headers": {"Content-Type": self.content_type, "Accept-Encoding": "identity"},
-                "payload_artifact": payload_artifact.to_dict(), "payload_bytes": len(self.body),
-                "payload_sha256": str(Sha256.of(self.body))}
+            for route in dict.fromkeys(routes) if route.startswith(tuple(f"{backend}:" for backend in CLOUD))]
 
 
 @dataclass(frozen=True)
@@ -150,12 +135,15 @@ def parsed(response: HTTPResponse) -> dict | None:
 
 
 def computed(response: HTTPResponse, backend: str, *, wall: float) -> Computed:
+    return _response_costs(response, parsed(response), backend, wall=wall)
+
+
+def _response_costs(response, whole, backend, *, wall):
     """Decide billing, the reported cost and the rate-limit wait from the whole response.
 
     The result is the same whether the response is then kept or withheld.
     """
     from .cloud_pacing import _seconds
-    whole = parsed(response)
     truncated = response.truncated or len(response.body) > RESPONSE_MAX_BYTES
     retry_after = response.headers.get("retry-after")
     return Computed(billing(replace(response, truncated=truncated), whole, backend),
@@ -265,11 +253,11 @@ class HTTPTransport:
 
     def generation(self, generation_id, *, timeout):
         from .cloud_generation import MAX_BYTES
-        secret = self.key("openrouter")
+        secret = self.key(GENERATION_BACKEND)
         headers = {"Accept-Encoding": "identity", "Authorization": f"Bearer {secret}"}
         deadline = time.monotonic() + timeout
         with self.connection(httpx.Timeout(timeout)) as client:
-            with client.stream("GET", "https://openrouter.ai/api/v1/generation",
+            with client.stream("GET", OPENROUTER.generation_url,
                                params={"id": generation_id}, headers=headers, timeout=timeout) as response:
                 body = bytearray()
                 for block in response.iter_raw():
@@ -322,22 +310,9 @@ def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view):
     return estimate, price_ref, problem
 
 
-def _multipart(model, response_kind, audio, extension, *, languages=(), prompt=None, keywords=()):
-    fields = _openai_form_data(model=model, response_kind=response_kind, language=languages, prompt=prompt, keywords=keywords)
-    boundary = "ai-transcribe-" + str(Sha256.of(json_bytes(fields) + audio))
-    parts = []
-    for name, value in fields.items():
-        for item in value if isinstance(value, list) else (value,):
-            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{item}\r\n'.encode())
-    mime = {"m4a": "audio/mp4", "ogg": "audio/ogg", "wav": "audio/wav"}[extension]
-    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.{extension}"\r\nContent-Type: {mime}\r\n\r\n'.encode() + audio + b"\r\n")
-    parts.append(f"--{boundary}--\r\n".encode())
-    return HTTPRequest("openai", OPENAI_ENDPOINT, f"multipart/form-data; boundary={boundary}", b"".join(parts))
-
-
 def transport_plan(route, context):
     source = context.planned.plan
-    media = _candidate(route, context).media_policy
+    media = cloud_adapter(route.backend).media(_candidate(route, context))
     min_seconds = source.options.get("min_region_seconds", MIN_REGION_SECONDS)
     minimum = minimum_samples(min_seconds, source.sample_rate)
     _same_reference(context.prepared, source.reference_sha256, source.samples, source.sample_rate)
@@ -408,40 +383,6 @@ def transport_plan(route, context):
     return PlannedAudio(plan, evidence), adaptations
 
 
-def _native(raw, chunk, request_data=None):
-    def timed(item):
-        return (isinstance(item, dict) and type(item.get("start")) in (int, float)
-                and type(item.get("end")) in (int, float) and 0 <= item["start"] <= item["end"]
-                <= chunk.input_end - chunk.input_start + .1)
-    def words(values):
-        return [{"word": w.get("word", w.get("text", "")), "start": w["start"], "end": w["end"]}
-                for w in values or [] if timed(w) and isinstance(w.get("word", w.get("text")), str)]
-    segments = text_segments(raw)
-    flat = words(raw.get("words"))
-    output = [{"text": s["text"], "speaker": s.get("speaker"), "words": [], "word_joiner": " ",
-               **({"start": s["start"], "end": s["end"]} if timed(s) else {})} for s in segments]
-    reason = None
-    try:
-        if raw.get("segments") and (flat or any(s.get("words") for s in segments)):
-            if not all(timed(s) for s in segments):
-                raise WordAssignmentError("missing-segment-timing")
-            segments = [{**s, **({"words": words(s["words"])} if s.get("words") else {})} for s in segments]
-            groups = assign_words(segments, flat)
-            for native, owned in zip(output, groups):
-                native["words"] = owned
-        elif flat:
-            if len(output) != 1 or text_key(" ".join(w["word"] for w in flat)) != text_key(output[0]["text"]):
-                raise WordAssignmentError("inconsistent-words-text")
-            output[0]["words"] = flat
-    except WordAssignmentError as exc:
-        reason = str(exc)
-    if request_data is not None:
-        rule = ("explicit-segment-words-and-containment/1" if any(s.get("words") for s in segments)
-                else "segment-text-order-and-midpoint/1")
-        request_data["word_assignment"] = {"rule": rule, "reason": reason}
-    return output
-
-
 def _reported_cost(raw):
     usage = raw.get("usage")
     value = usage.get("cost", usage.get("total_cost")) if isinstance(usage, dict) else None
@@ -450,7 +391,9 @@ def _reported_cost(raw):
 
 
 class CloudEngine:
-    def __init__(self, transport, *, sleep=None):
+    def __init__(self, transport, *, sleep=None, adapter=None):
+        if adapter is not None:
+            self.adapter = adapter
         self.transport = transport
         self.sleep = sleep or time.sleep
 
@@ -513,17 +456,14 @@ class CloudEngine:
             return response, learned
 
     def request(self, route, audio, extension, context):
-        raise NotImplementedError
+        return self.adapter.request(_candidate(route, context), AudioPayload(audio, extension), context)
 
     def native(self, candidate, raw, chunk, request_data, context=None):
-        native = _native(raw, chunk, request_data)
-        mode = context.speakers if context else None
-        observed = speakers(candidate, raw, request_data, mode=mode, identity={})
-        if observed:
-            request_data["speakers"] = observed
-        for item in native:
-            speaker_label(item, item.get("speaker"), chunk, enabled=observed["exposed"] if observed else bool(mode))
-        return native
+        route = f"{candidate.backend}:{candidate.model}" if candidate is not None else self.adapter.backend
+        reading = self.adapter.read(route, raw, candidate=candidate,
+                                    interval=chunk, request_data=request_data, context=context)
+        request_data.update(reading.evidence)
+        return list(reading.segments)
 
     def infer(self, route, context, fallback_reason):
         from .stage_tools import json_object
@@ -562,7 +502,6 @@ class CloudEngine:
                 request_ref = published(context.writer.add_bytes(json_bytes(request_recipe), extension="json",
                                                                 role="http-request-recipe"), "http-request")
             refs.append(request_ref)
-            raw, response_ref, child, sent = None, None, None, False
             retryable = False
             headers, withheld_cost = {}, None
             options = context.policy.cloud_retry
@@ -574,7 +513,7 @@ class CloudEngine:
                                       problems=(problem,))
 
             def execute(attempt):
-                nonlocal raw, response_ref, unavailable, sent, retryable, headers, withheld_cost
+                nonlocal reading, raw, response_ref, unavailable, sent, retryable, headers, withheld_cost
                 sent = False
                 try:
                     response, learned = self.paced_transport(route, request, context, request_data, refs)
@@ -633,7 +572,7 @@ class CloudEngine:
                     raise httpx.ReadError("HTTP response interrupted")
                 # Every decision is taken from the whole response, withheld or not.
                 whole = parsed(response)
-                decided = computed(response, route.backend, wall=time.time())
+                decided = _response_costs(response, whole, route.backend, wall=time.time())
                 if held:
                     # A withheld response leaves what the tool computed, and no copy of what was sent.
                     request_data.update(decided.recorded(withheld_success=200 <= response.status < 300))
@@ -650,9 +589,7 @@ class CloudEngine:
                                 pace.rate_limit_eligible = True
                     retryable = (response.status in TRANSIENT and treatment == "documented-unbilled"
                                  or edge_retryable(response.status, treatment, route.backend))
-                    if route.backend == "openrouter":
-                        request_data["timing"] = observation(candidate, {}, identity={}, reason=f"http-{response.status}",
-                                                             options=request_data["provider_options"]).to_dict()
+                    request_data.update(self.adapter.refusal(candidate, response.status, request.provider_options))
                     problem = Problem.make(ErrorCode.ROUTE_EXHAUSTED, f"Cloud transcription returned HTTP {response.status}",
                         arguments={"route": route.id, "http_status": response.status}, remaining_capabilities=(route.id,))
                     if (response.status in (401, 403, 404) or response.status in TRANSIENT) and treatment not in (
@@ -672,17 +609,17 @@ class CloudEngine:
                                       arguments={"route": route.id, "operation": "job status"}),))
                 try:
                     raw = raw if raw is not None else json_object(body, "response")
-                    native = self.native(candidate, raw, chunk, request_data, context)
+                    reading = self.adapter.read(route.id, raw, candidate=candidate, interval=chunk,
+                                                request_data=request_data, context=context)
                 except (ProviderFailure, TypeError, ValueError, KeyError) as exc:
                     problem = exc.problem if isinstance(exc, ProviderFailure) else Problem.make(
                         ErrorCode.INVALID_REQUEST, "Cloud response is invalid", arguments={"route": route.id})
                     return AttemptOutcome(Status(Processing.FAILED), (response_ref,), (problem,))
-                rows.extend({"record": "segment", "chunk": {"id": chunk.id}, "native": n} for n in native)
+                rows.extend(reading.segment_rows(chunk))
                 return AttemptOutcome(Status(Processing.SUCCEEDED), (response_ref,))
 
             request_data = {"requested_model": route.model,
-                            "provider_options": (json_object(request.body, "request").get("provider", {}).get("options", {})
-                                                 if route.backend == "openrouter" else {}),
+                            "provider_options": request.provider_options,
                             "interval": chunk.to_dict(),
                             "payload_sha256": str(Sha256.of(request.body)), "request": request_ref.to_dict(),
                             "request_retention": context.request_retention}
@@ -702,6 +639,7 @@ class CloudEngine:
                         else:
                             problems.append(problem)
                         break
+                reading = None
                 raw, response_ref, child, sent, retryable = None, None, None, False, False
                 headers, withheld_cost = {}, None
                 attempt_problems = ()
@@ -721,8 +659,8 @@ class CloudEngine:
                     status = Processing.UNAVAILABLE if exc.problem.code is ErrorCode.AUTHORITY_MISSING else Processing.FAILED
                     attempt_problems = (exc.problem,)
                 if raw is not None:
-                    request_data.update(reported_model=raw.get("model"), reported_provider=raw.get("provider"), usage=raw.get("usage"),
-                                        provider_reported_cost_usd=_reported_cost(raw), language=raw.get("language"))
+                    request_data.update((reading or observations(route.id, raw)).observations(),
+                                        provider_reported_cost_usd=_reported_cost(raw))
                 if sent:
                     actual = _reported_cost(raw) if raw is not None else withheld_cost
                     cost_index = len(context.budget.reported_costs)
@@ -839,38 +777,15 @@ class CloudEngine:
 
 
 class OpenAIEngine(CloudEngine):
-    def request(self, route, audio, extension, context):
-        capabilities = _candidate(route, context).capabilities
-        kind = "diarized" if context.speakers and capabilities.diarization else (
-            "verbose_segment" if context.timing == "segment" else "verbose_word"
-        ) if capabilities.timestamps else "json"
-        return _multipart(route.model, kind, audio, extension, languages=context.languages,
-                          prompt=context.prompt, keywords=context.keywords)
+    adapter = OPENAI
 
 
 class OpenRouterEngine(CloudEngine):
-    def native(self, candidate, raw, chunk, request_data, context=None):
-        identity = ({"model": request_data.get("reported_model"), "provider": request_data.get("reported_provider")}
-                    if request_data.get("identity_source") == "generation-lookup" else {})
-        native, timing = normalize(candidate, raw, chunk, identity=identity, options=request_data.get("provider_options"))
-        observed = speakers(candidate, raw, request_data, mode=context.speakers if context else None, identity=identity)
-        options = context.policy.cloud_text if context else default_options()
-        native, assembly = assemble(raw, chunk, native, timing, options,
-                                    diarization=bool(observed and observed["exposed"]))
-        request_data["text_assembly"] = assembly
-        request_data["timing"] = timing.to_dict()
-        if observed:
-            request_data["speakers"] = observed
-        return native
+    adapter = OPENROUTER
 
-    def request(self, route, audio, extension, context):
-        payload = {"model": route.model, "input_audio": {
-            "data": base64.b64encode(audio).decode("ascii"), "format": extension}, "temperature": 0}
-        if context.languages:
-            payload["language"] = context.languages[0]
-        payload.update(structured_request(_candidate(route, context), speakers=context.speakers,
-                                          mai_diarization=context.policy.mai_diarization))
-        return HTTPRequest("openrouter", OPENROUTER_ENDPOINT, "application/json", json_bytes(payload))
+
+def cloud_engine(backend, transport):
+    return CloudEngine(transport, adapter=cloud_adapter(backend))
 
 
 def continue_rate_limited(route, result, context, candidates, transport, on_fallback):
@@ -916,7 +831,7 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
         failure = result.problems[-1] if result.problems else result.unavailable
         on_fallback(route, next_route, failure, price_ref)
         next_context = replace(context, planned=PlannedAudio(plan, plan_ref), price_ref=price_ref)
-        engine = (OpenAIEngine if next_route.backend == "openai" else OpenRouterEngine)(transport)
+        engine = cloud_engine(next_route.backend, transport)
         try:
             result = engine.infer(next_route, next_context, failure)
         except ProviderFailure as exc:

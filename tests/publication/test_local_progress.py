@@ -5,6 +5,7 @@ import sys
 import time
 
 from ai_transcribe import cli, surface
+from ai_transcribe.adapters import local as adapter
 from ai_transcribe.domain import Processing
 from ai_transcribe.evidence import read_bytes
 from support.everyday import run_with
@@ -103,8 +104,8 @@ def test_following_leaves_the_parsed_worker_output_unchanged(context, tmp_path, 
     """Following only reads: the rows parsed after the worker exits are the same with progress on and off."""
     request, policy, store = context
     install_assets(policy, tmp_path, profile="cpu")
-    parsed, original = [], surface.read_worker_output
-    monkeypatch.setattr(surface, "read_worker_output", lambda path: parsed.append(original(path)) or parsed[-1])
+    parsed, original = [], adapter.read_worker_output
+    monkeypatch.setattr(adapter, "read_worker_output", lambda path: parsed.append(original(path)) or parsed[-1])
     chunks, statuses = [], []
     for name, progress in (("following", lambda phase, **detail: chunks.append(detail.get("chunk"))), ("plain", None)):
         result = surface.provide(request.with_values({"output.bundle_dir": str(tmp_path / name), "audio.chunk_seconds": 2, "routing.prefer": "local"}),

@@ -8,29 +8,30 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ._archive import read_bytes
+from .adapters.local import (DEFAULT_ENGINE, WorkerOptions, composed_selector, local_adapter,
+                             local_engines_with_segment_timing)
 from . import catalog
 from .catalog.openrouter import exact_id
 from .acquire import SuppliedProvenance, acquire_local, acquire_url
 from .domain import (ContextCurrency, ErrorCode, EvidenceRecord, Fallback,
-    IdKind, OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference,
-    ReferenceIntegrity, ResultKind, Selection, Sha256, Status, json_bytes, EngineLimits)
+    IdKind, OpaqueId, Problem, Processing, ProviderEnvelope, ProviderFailure, Reference,
+    ReferenceIntegrity, ResultKind, Selection, Sha256, Status, json_bytes)
 from .evidence import EvidenceWriter, _verified_bundle
 from . import keys
-from .cloud import HTTPTransport, OpenAIEngine, OpenRouterEngine, continue_rate_limited, inference_transport
+from .cloud import HTTPTransport, cloud_engine, continue_rate_limited, inference_transport
 from .cloud_generation import reconcile, enrich_result, cost_report
-from .engines import CloudBudget, EngineContext, LocalEngine, reporting
+from .engines import CloudBudget, EngineContext, reporting
 from .jobs import AttemptOutcome, JobStore
 from .local.admission import admit_gpu
 from .local.assets import LocalError, LocalPaths, canonical_bytes
 from .local.launch import launch_worker
 from .local.failures import COMPUTE_TYPES, load_problem
 from .local.families import compute_types
-from .local.transformer_worker import COHERE_DECODING, ALIGN_DECODING
 from .local.licensing import apache_text
 from .local.models import resolve_model
 from .local.preflight import preflight
 from .prepare import prepare_audio
-from .project import project, read_worker_output
+from .project import project
 from .provider import ProviderPolicy, _observe, native_timing, unverifiable_price
 from .feature_requests import required as required_features, supports as feature_supported
 from .request import SCHEMA, TABLE, Request, refusal
@@ -48,9 +49,9 @@ from .word_observations import publish as publish_word_observations
 
 def route_selector(spec):
     """Resolve a catalog model or explicit route without inspecting credentials."""
-    if spec == "local:cohere-transcribe":
-        engine = spec.split(":", 1)[1]
-        return engine, engine, None
+    composed = composed_selector(spec)
+    if composed is not None:
+        return composed.engine, composed.engine, None
     if spec.startswith("local:"):
         parts = spec.split(":", 3)
         if len(parts) == 4 and parts[1] in {row.engine for row in catalog.LOCAL_CANDIDATES} and parts[2] in ("cpu", "cuda") and parts[3]:
@@ -143,7 +144,7 @@ def _validate_hints(policy, engine, model):
         ("hints.languages", bool(languages), (capabilities.language_hints is None or len(languages) <= capabilities.language_hints)
          if capabilities is not None else len(languages) <= 1),
         ("features.speakers", policy.diarization, capabilities is not None and capabilities.diarization),
-        ("features.timestamps", policy.timing != "any", policy.timing != "segment" or engine == "faster-whisper" or candidate is not None
+        ("features.timestamps", policy.timing != "any", policy.timing != "segment" or engine in local_engines_with_segment_timing() or candidate is not None
          and native_timing(candidate, policy.timing, policy)
          and (engine == "openrouter" or capabilities.timestamps or policy.diarization)),
     ) if enabled and not supported]
@@ -475,7 +476,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                                  retain_pcm=request["evidence.reference_pcm"], retain_audio=retain_audio)
         segmentation = segment_audio(prepared, writer, segmenter=FixedSegmenter(request["audio.chunk_seconds"]))
         planned = plan_chunks(prepared, segmentation, writer,
-                              limits=EngineLimits(Producer("ai-transcribe.faster-whisper-worker", "1")))
+                              limits=local_adapter(DEFAULT_ENGINE).limits())
         shared_planned = planned
         shared_segmentation = segmentation
         duration = acquired.facts.duration
@@ -525,6 +526,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
             local_failure = failure if previous and previous.startswith("local:") else None
             for selected_index, selected in enumerate(route_plan.routes):
                 route = selected.route
+                adapter = local_adapter(route.engine) if route.backend == "local" else None
                 if failure and route.backend == "local" and previous.startswith("local:") and (
                         failure.code is ErrorCode.LOCAL_RESOURCES_UNAVAILABLE):
                     continue
@@ -569,25 +571,20 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                             segmenter=RegionSegmenter(detected, region_policy, request["audio.chunk_seconds"]))
                     segmentation = region_maps[map_key]
                     skips_audio = any(r.selection is Selection.NOT_SELECTED for r in segmentation.speech_map.regions)
-                    plan_key = (map_key, route.engine == "cohere-transcribe")
+                    planner_adapter = adapter if adapter is not None and adapter.composed else local_adapter(DEFAULT_ENGINE)
+                    limits = planner_adapter.limits(skips_audio=skips_audio)
+                    plan_key = (map_key, planner_adapter.engine)
                     if plan_key not in region_plans:
-                        region_plans[plan_key] = plan_chunks(prepared, segmentation, writer,
-                            limits=EngineLimits(Producer("ai-transcribe.cohere-transcribe-worker" if plan_key[1] else
-                                                         "ai-transcribe.faster-whisper-worker", "1"),
-                                                max_input_seconds=35 if plan_key[1] else
-                                                    60 if skips_audio else None),
+                        region_plans[plan_key] = plan_chunks(prepared, segmentation, writer, limits=limits,
                             padding_seconds=region_policy.padding_seconds if skips_audio else
                                             shared_planned.plan.options["padding_seconds"])
                     execution_plan = region_plans[plan_key]
                 language_pass, window_languages = None, None
                 transport = lookup_transport
-                from .local.composition import TransformerEngine
-                local_engine = LocalEngine(_infer, worker) if route.engine == "faster-whisper" else TransformerEngine(_infer, worker)
-                engine = {"local": local_engine, "openai": OpenAIEngine(transport),
-                          "openrouter": OpenRouterEngine(transport)}[route.backend]
-                if execution_plan.plan.chunks and route.engine == "cohere-transcribe" and not languages:
+                engine = adapter.engine_runner(_infer, worker) if adapter else cloud_engine(route.backend, transport)
+                if execution_plan.plan.chunks and adapter and adapter.automatic_language_probe and not languages:
                     from .segment import bound_plan
-                    execution_plan = bound_plan(prepared, execution_plan, writer, max_input_seconds=35)
+                    execution_plan = bound_plan(prepared, execution_plan, writer, max_input_seconds=adapter.limit)
                     progress("identify-language")
                     window_languages, lid_entry, language_pass, lid_problems = identify_language(
                         writer, execution_plan, segmentation, prepared, policy=execution_policy, work=work,
@@ -673,9 +670,11 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                 projection = project(rows, planned.plan, segmentation.speech_map, job_id=attempt.job_id,
                                      references=(inference_ref, planned.record, segmentation.record),
                                      language=languages[0] if languages else None)
-                projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass, language_ref=language_pass or (text_pass if languages or route.engine == "faster-whisper" else None),
+                native_language = bool(adapter and adapter.native_language)
+                projection = select_layers(writer, projection, text_ref=text_pass, timing_ref=timing_pass,
+                    language_ref=language_pass or (text_pass if languages or native_language else None),
                     language_basis="identified" if language_pass else "supplier-hint" if languages
-                                   else "native" if route.engine == "faster-whisper" else None)
+                                   else "native" if native_language else None)
                 projection = replace(projection, header=replace(projection.header, options={**projection.header.options,
                     "route": route.id, "source_plan_id": str(shared_planned.plan.id),
                     **({"chunk_routes": result.chunk_routes} if result.chunk_routes else {})}))
@@ -738,7 +737,7 @@ def _pipeline(request, bundle_dir, policy, store, attempt, runner, worker, write
                           max_seconds=policy.cloud_retry["generation_lookup_max_seconds"], scaled=policy.timing != "any")
         for entry, result, context, segments, prior_projection, text_ref, language_ref, window_languages in cloud_outputs:
             try:
-                enriched = enrich_result(result, context, lookup_transport)
+                enriched = enrich_result(result, context)
             except Exception as exc:
                 _generation_error(writer, exc)
                 enriched = result
@@ -899,18 +898,9 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     worker_output = work / f"worker-{OpaqueId.mint(IdKind.RECORD)}.jsonl"
     request_path = work / "request.json"
     worker_request = planned.worker_request(prepared, language=languages[0] if languages else "auto")
-    from .local.worker import LID_DECODING
-    decoding = (LID_DECODING if mode == "identify-language" else worker_request.decoding) if route.engine == "faster-whisper" else (
-        COHERE_DECODING if route.engine == "cohere-transcribe" else ALIGN_DECODING)
-    request_record = {"audio_path": str(worker_request.audio_path),
-        "language": worker_request.language, "decoding": decoding,
-        "chunks": [chunk.worker_chunk() for chunk in planned.plan.chunks]}
-    if transcripts is not None:
-        request_record["transcripts"] = transcripts
-    if window_languages is not None:
-        request_record["window_languages"] = window_languages
-    if mode is not None:
-        request_record["mode"] = mode
+    adapter = local_adapter(route.engine)
+    request_record = adapter.request(planned.plan, worker_request, WorkerOptions(transcripts, window_languages, mode))
+    decoding = request_record["decoding"]
     request_path.write_bytes(json_bytes(request_record))
     request_ref = published(writer.add_file(request_path, extension="json", role="worker-request"), "worker-request")
     worker_log = work / f"worker-log-{OpaqueId.mint(IdKind.RECORD)}.txt"
@@ -923,6 +913,7 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
     worker_status = Processing.FAILED
     code = None
     load_error = None
+    reading = None
     admission = None
     model_acquisition = None
     model_verification, runtime_verification, storage_kind = None, None, None
@@ -953,14 +944,11 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
                        "gpu_memory_margin_mb": policy.gpu_memory_margin_mb,
                        "admission_observer": observe_admission}
         else:
-            from .local.families import window_seconds
-            duration = {"input_seconds": window_seconds(planned.plan.chunks, planned.plan.sample_rate)} if route.engine == "qwen3-align" else {}
-            memory_model = route.model if route.engine == "faster-whisper" else route.engine
-            admit_gpu(route.profile, memory_model, compute_type, policy.gpu_memory_margin_mb,
+            model, duration = adapter.admission(route.model, planned.plan.chunks, planned.plan.sample_rate)
+            admit_gpu(route.profile, model, compute_type, policy.gpu_memory_margin_mb,
                       observer=observe_admission, **duration)
             options = {}
-        if route.engine != "faster-whisper":
-            options["engine"] = route.engine
+        options.update(adapter.worker_options())
         from contextlib import nullcontext
         from .engines import quiet
         from .local.launch import following
@@ -989,7 +977,8 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         worker_status = Processing.CANCELLED
     if worker_output.exists():
         refs.append(published(writer.add_file(worker_output, extension="jsonl", role="worker-output"), "worker-output"))
-        rows = read_worker_output(worker_output)
+        reading = adapter.read(route.id, worker_output)
+        rows = reading.stream
     if worker_log.exists():
         refs.append(published(writer.add_file(worker_log, extension="txt", role="worker-log"), "worker-log"))
     terminal = next((row for row in reversed(rows) if row["record"] == "terminal"), None)
@@ -1014,16 +1003,15 @@ def _infer(route, policy, worker, writer, work, planned, prepared, route_ref, pr
         failure = _unavailable("worker-start-failed", "Local worker produced no start evidence", route.id)
     if any(row["record"] == "chunk-start" for row in rows):
         failure = None
-    loaded = next((row for row in rows if row["record"] == "loaded"), {})
-    language = next((row.get("language") for row in rows if row["record"] == "request"), None) or next(
-        (row["native"].get("language") for row in rows if row["record"] == "chunk-info"), None)
+    loaded = reading.evidence["loaded"] if reading else {}
+    language = (reading.evidence["requested_language"] or reading.language) if reading else None
     verified_row = next((row for row in rows if row["record"] == "model-verified"), {})
     model_verification = verified_row.get("verification", model_verification)
     evidence = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", PRODUCER,
         {"requested_device": route.profile, "requested_compute_type": compute_type},
         Status(Processing.UNAVAILABLE if failure else worker_status,
                ResultKind.PARTIAL if partial_windows(rows) else ResultKind.NONE), tuple(refs),
-        {"engine": route.engine, "engine_version": loaded.get("versions", {}).get("faster-whisper"),
+        {"engine": route.engine, "engine_version": loaded.get("versions", {}).get(DEFAULT_ENGINE),
          "model": route.model, "model_repo": route.model_repo, "model_revision": route.model_revision,
          "model_acquisition": model_acquisition,
          "model_storage_kind": storage_kind, "model_verification": model_verification,

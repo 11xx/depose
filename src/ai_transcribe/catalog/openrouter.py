@@ -11,6 +11,7 @@ from time import monotonic
 
 import httpx
 
+from ..adapters.openrouter_options import OPTIONAL_AUDIO_TARIFFS
 from ..domain import Wire, _invalid_constant, _unique_object
 from .data import duration_rate
 
@@ -19,8 +20,6 @@ _MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}/[a-zA-Z0-9][a-zA-Z0-9._-]{
 _AMOUNT = r"[0-9]{1,12}(?:\.[0-9]{1,30})?"
 _LIMIT = 4 * 1024 * 1024
 _MAX_ENDPOINTS = 100
-# These model families publish separate tariffs for options the adapter never sends.
-_UNUSED_TARIFFS = {"assemblyai": "Audio Seconds (Prompted)", "elevenlabs": "Keyterms Audio Seconds"}
 
 
 class PriceUnavailable(ValueError):
@@ -128,7 +127,7 @@ def _confirm_audio_second(body: bytes, page_url: str, prices: dict[str, str]):
     rates = {}
     for offer in offers:
         name, amount = _audio_offer(offer)
-        if name in rates or name not in ("Audio Seconds", _UNUSED_TARIFFS.get(vendor)):
+        if name in rates or name not in ("Audio Seconds", OPTIONAL_AUDIO_TARIFFS.get(vendor)):
             raise PriceUnavailable("model page does not corroborate an unambiguous audio-second offer")
         rates[name] = amount
     if "Audio Seconds" not in rates:

@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+from .adapters.local import ALIGNMENT_ENGINE, LANGUAGE_PROBE, local_adapter, read_worker_output
 from ._archive import read_bytes
 from . import _durability as disk
 from . import _archive as archive
@@ -22,7 +23,7 @@ from .local.launch import launch_worker
 from .passes import (PRODUCER, align as align_pass, auxiliary_route, identify_language, inputs,
                      layer_outcomes, pass_record, select_layers, job_outcome)
 from .prepare import PreparedAudio
-from .project import Projection, merge_timing, project, read_worker_output
+from .project import Projection, merge_timing, project
 from .provider import ProviderPolicy, RouteObservation
 from .segment import PlannedAudio, SegmentedAudio
 from .stage_tools import ByteObservation, invalid, observe, published, record, subprocess_runner
@@ -110,8 +111,8 @@ def enrich(source, *, align=False, identify_language=False, language=None, route
     request = {"operation": "enrich", "source": str(directory), "source_job_id": str(manifest.job_id),
         "source_bundle_id": str(manifest.id), "source_manifest_sha256": str(Sha256.of(read_bytes(directory / "manifest.json"))),
         "projection": selected.to_dict(), "align": align, "identify_language": lid, "language": language,
-        "align_route": _route(policy, "qwen3-align", route if align else None, profile) if align else None,
-        "language_route": _route(policy, "faster-whisper", route if not align else None, profile) if lid else None,
+        "align_route": _route(policy, ALIGNMENT_ENGINE, route if align else None, profile) if align else None,
+        "language_route": _route(policy, LANGUAGE_PROBE, route if not align else None, profile) if lid else None,
         "policy": {key: value for key, value in policy.scope().items() if key != "as_of"}}
     from .custody import configured_custody, load_custody_evidence
     request["source_path"] = str(Path(source_path).expanduser().absolute()) if source_path else None
@@ -311,7 +312,7 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
     if request["identify_language"]:
         if request["language_route"].get("unavailable"):
             failures = (Problem.from_dict(request["language_route"]["unavailable"]),)
-            entry, language_ref = pass_record(writer, "identify-language", "local:faster-whisper", planned, segmentation,
+            entry, language_ref = pass_record(writer, "identify-language", local_adapter(LANGUAGE_PROBE).selector_alias, planned, segmentation,
                 status=Status(Processing.UNAVAILABLE), consumed=(prepared.record,), problems=failures)
             windows = {c.id: {"language": None, "probability": None, "source": language_ref.to_dict()} for c in planned.plan.chunks}
         else:
@@ -325,7 +326,7 @@ def _pipeline(request, attempt, policy, runner, worker, writer, records, work, m
             cause = request["align_route"].get("unavailable")
             failures = (Problem.make(ErrorCode.ALIGNMENT_UNAVAILABLE, "Alignment inputs or runtime are unavailable",
                                      arguments={"cause": cause, "operation": "enrich"}),)
-            entry, timing_ref = pass_record(writer, "align", "local:qwen3-align", planned, segmentation,
+            entry, timing_ref = pass_record(writer, "align", local_adapter(ALIGNMENT_ENGINE).selector_alias, planned, segmentation,
                 status=Status(Processing.UNAVAILABLE), consumed=(text_ref, prepared.record), problems=failures)
         else:
             rows, entry, timing_ref, failures = align_pass(writer, planned, segmentation, prepared, rows, policy=policy,

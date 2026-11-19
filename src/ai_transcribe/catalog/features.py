@@ -6,6 +6,7 @@ from datetime import date
 from pathlib import PurePosixPath
 from typing import Literal, Mapping
 
+from ..adapters.openrouter_options import DOCUMENTED_HINTS
 from ..domain import Sha256, json_bytes
 
 FEATURES = ("speakers", "sound_events", "text_policy", "seed", "word_confidence",
@@ -210,6 +211,16 @@ def cloud_support(candidate):
                 Documented(backend, f"The model page advertises {name}; no request-shape qualification is retained.",
                            (candidate.advertised.source,), candidate.advertised.observed_on),
                 note="Unavailable until the transport mapping, output shape and tariff are qualified.")
+    mapping = DOCUMENTED_HINTS.get(candidate.model) if backend == "openrouter" else None
+    if mapping:
+        paths = {"prompt": (mapping.prompt,) if mapping.prompt else (), "vocabulary": mapping.vocabulary}
+        for feature, path in paths.items():
+            if path and result[feature].status not in (*AVAILABLE, "documented"):
+                wire = ".".join(("provider", "options", mapping.provider, *path))
+                result[feature] = FeatureSupport(feature, backend, mapping.status, Documented(
+                    backend, f"The supplier option {wire} is documented for transcription.",
+                    (mapping.source,), mapping.observed_on), affects=("text",),
+                    note="Requires a qualified request shape, supplier and tariff.")
     return result
 
 

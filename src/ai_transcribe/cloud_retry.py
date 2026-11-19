@@ -6,6 +6,8 @@ import random
 import time
 from email.utils import parsedate_to_datetime
 
+from .adapters.cloud import CLOUD
+
 # The request's `cloud.` fields that bound waits and attempts, by the names the retry code reads them under.
 OPTIONS = ("retry_max_attempts", "retry_max_wait_seconds", "retry_wait_cap_seconds", "retry_base_seconds",
            "retry_job_max_wait_seconds", "retry_rate_limit_max_attempts", "pacing_max_interval_seconds",
@@ -54,7 +56,8 @@ def attempt_limit(status, headers, options):
 
 
 def edge_retryable(status, treatment, backend):
-    return backend == "openrouter" and status in EDGE_TRANSIENT and treatment == "unverified"
+    return (status in EDGE_TRANSIENT and treatment == "unverified"
+            and (adapter := CLOUD.get(backend)) is not None and adapter.retry_edge_failures)
 
 
 def billing(response, raw, backend):
@@ -75,4 +78,6 @@ def billing(response, raw, backend):
         return "unverified"
     if response.status in TRANSIENT and not isinstance(raw.get("error"), dict):
         return "unverified"
-    return "documented-unbilled" if backend == "openrouter" and response.status in TRANSIENT else "unverified"
+    adapter = CLOUD.get(backend)
+    return ("documented-unbilled" if adapter and adapter.failed_transient_unbilled and response.status in TRANSIENT
+            else "unverified")

@@ -115,3 +115,31 @@ projection, publication, export and conversion verification. Its bound compares
 process CPU time against the same work at a fifth of the size and fails when cost
 grows faster than the size raised to the power 1.5, so it rejects quadratic work
 without depending on the machine's speed or load.
+
+## Provider request and reading
+
+The provider adapter selects the catalog media policy, builds the wire request
+and translates a response into a reading for the requested route. A reading
+carries the transcript, segment and word observations on the input clock,
+speaker labels and native confidence when supplied, plus events, language,
+usage and reported identity. Projection maps input times to the source clock.
+Cloud bundles retain the original response, and local bundles retain the
+installed worker's JSONL stream, including non-transcript records. Alignment
+and continuation keep their own supplier attribution.
+
+OpenRouter timing and speaker labels require a qualified option combination
+and a generation lookup that reports the expected supplier and model. Missing
+identity remains null. An invalid word interval can leave segment timing
+available. Evidence preserves the request options and records the timing
+decision independently of the native response.
+
+OpenRouter documents Groq's prompt, Azure's phrase list, and AssemblyAI's
+prompt and keyterms. ElevenLabs documents Scribe controls for speaker labels,
+sound events, text policy and seed. Documented mappings are available for
+offline qualification. Applying an additional option to a paid request
+requires a matching option set, supplier and applicable tariff. The standard
+duration quote covers the options that dispatch currently sends.
+[Groq and OpenRouter request options](https://openrouter.ai/blog/tutorials/transcription-on-openrouter/)
+[Azure options](https://openrouter.ai/microsoft/mai-transcribe-2/providers)
+[AssemblyAI options](https://www.assemblyai.com/blog/aai-on-openrouter)
+[Scribe options](https://openrouter.ai/blog/announcements/elevenlabs-on-openrouter/)

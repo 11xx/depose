@@ -1,0 +1,129 @@
+"""Requests and observations for the installed local worker protocols."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from .._archive import read_bytes
+from ..domain import ChunkPlan, EngineLimits, Producer, ProviderFailure
+from ..local.families import ALIGNER_MAX_INPUT_SECONDS, COHERE_MAX_INPUT_SECONDS, window_seconds
+from ..local.transformer_worker import ALIGN_DECODING, COHERE_DECODING
+from ..local.worker import LID_DECODING, WorkerRequest
+from ..stage_tools import invalid, json_object
+from .contract import ProviderAdapter, Reading
+
+DEFAULT_ENGINE = "faster-whisper"
+LANGUAGE_PROBE = DEFAULT_ENGINE
+ALIGNMENT_ENGINE = "qwen3-align"
+
+
+@dataclass(frozen=True)
+class WorkerOptions:
+    transcripts: dict | None = None
+    window_languages: dict | None = None
+    mode: str | None = None
+
+
+@dataclass(frozen=True)
+class LocalAdapter(ProviderAdapter[ChunkPlan, WorkerRequest, WorkerOptions, dict, Path]):
+    engine: str
+    decoding: dict | None = None
+    limit: float | None = None
+    composed: bool = False
+    native_language: bool = False
+    native_segment_timing: bool = False
+    automatic_language_probe: bool = False
+    arbitrary_models: bool = False
+    scales_with_input: bool = False
+    auxiliary_models: tuple[str, ...] = ()
+
+    @property
+    def producer(self):
+        return Producer(f"ai-transcribe.{self.engine}-worker", "1")
+
+    @property
+    def selector_alias(self):
+        return f"local:{self.engine}"
+
+    def media(self, candidate=None):
+        return "wav-pcm-s16le-mono"
+
+    def limits(self, *, skips_audio=False):
+        return EngineLimits(self.producer, max_input_seconds=self.limit or (60 if skips_audio else None))
+
+    def engine_runner(self, infer_worker, worker):
+        from ..engines import LocalEngine
+        from ..local.composition import TransformerEngine
+        return (TransformerEngine if self.composed else LocalEngine)(infer_worker, worker)
+
+    def admission(self, model, chunks, sample_rate=16000):
+        return (model if self.arbitrary_models else self.engine,
+                {"input_seconds": window_seconds(chunks, sample_rate)} if self.scales_with_input else {})
+
+    def worker_options(self):
+        return {} if self.arbitrary_models else {"engine": self.engine}
+
+    def request(self, candidate, source, options):
+        decoding = LID_DECODING if options.mode == "identify-language" else self.decoding or source.decoding
+        request = {"audio_path": str(source.audio_path), "language": source.language, "decoding": decoding,
+                   "chunks": [chunk.worker_chunk() for chunk in candidate.chunks]}
+        for name in ("transcripts", "window_languages", "mode"):
+            value = getattr(options, name)
+            if value is not None:
+                request[name] = value
+        return request
+
+    def read(self, route, response, **context):
+        rows = read_worker_output(response)
+        segments = tuple(row["native"] for row in rows if row["record"] == "segment")
+        loaded = next((row for row in rows if row["record"] == "loaded"), {})
+        requested_language = next((row.get("language") for row in rows if row["record"] == "request"), None)
+        language = next((row["native"].get("language") for row in rows if row["record"] == "chunk-info"), None)
+        text = [segment["text"] for segment in segments if isinstance(segment.get("text"), str)]
+        return Reading(route, text="".join(text) if text else None, segments=segments,
+                       language=language, reported_model=loaded.get("model_manifest_digest"),
+                       evidence={"loaded": loaded, "requested_language": requested_language}, stream=rows)
+
+
+LOCAL = {
+    DEFAULT_ENGINE: LocalAdapter(DEFAULT_ENGINE, native_language=True, native_segment_timing=True, arbitrary_models=True,
+                                 auxiliary_models=("large-v3", "turbo")),
+    "cohere-transcribe": LocalAdapter("cohere-transcribe", COHERE_DECODING, COHERE_MAX_INPUT_SECONDS,
+                                     composed=True, automatic_language_probe=True),
+    ALIGNMENT_ENGINE: LocalAdapter(ALIGNMENT_ENGINE, ALIGN_DECODING, ALIGNER_MAX_INPUT_SECONDS,
+                                   scales_with_input=True),
+}
+
+
+def local_adapter(engine) -> LocalAdapter:
+    return LOCAL[engine]
+
+
+def local_engines_with_segment_timing():
+    return {adapter.engine for adapter in LOCAL.values() if adapter.native_segment_timing}
+
+
+def composed_selector(route):
+    return next((adapter for adapter in LOCAL.values() if adapter.composed and adapter.selector_alias == route), None)
+
+
+def route_adapter(route):
+    parts = route.split(":", 2)
+    return LOCAL.get(parts[1]) if len(parts) > 1 and parts[0] == "local" else None
+
+
+def read_worker_output(path: Path) -> tuple[dict, ...]:
+    """Read flushed records; a torn final record remains only in the raw artifact."""
+    body = read_bytes(path)
+    rows = []
+    for line in body.splitlines(keepends=True):
+        try:
+            row = json_object(line, "worker_output")
+        except ProviderFailure:
+            if not line.endswith(b"\n") and body.endswith(line):
+                break
+            raise
+        if row.get("schema") != "ai-transcribe-worker-output/1":
+            raise invalid("worker_output", "Unsupported worker output schema")
+        rows.append(row)
+    return tuple(rows)

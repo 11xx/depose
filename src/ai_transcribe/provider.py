@@ -17,7 +17,8 @@ from .domain import (
     ProviderFailure, Recovery, ReferenceIntegrity, ResultKind, Sha256, Status, Wire, absent_when_none,
     cost_upper_bound, json_bytes,
 )
-from .cloud_timing import provider_options
+from .adapters.local import ALIGNMENT_ENGINE, DEFAULT_ENGINE, LOCAL, local_adapter
+from .adapters.openrouter_timing import provider_options
 from .cloud_retry import OPTIONS as RETRY_OPTIONS
 from .cloud_turns import OPTIONS as TEXT_OPTIONS
 from .feature_requests import requested as requested_features, required as required_features, supports
@@ -251,7 +252,7 @@ def unverifiable_price(route_id: str, evidence: Mapping) -> str:
 def _aligner_available(policy):
     from .passes import auxiliary_route
     try:
-        auxiliary_route(policy, "qwen3-align")
+        auxiliary_route(policy, ALIGNMENT_ENGINE)
         return True
     except LocalError:
         return False
@@ -337,9 +338,10 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
         selectors.append((candidate, selected))
     for key in sorted(models.keys() - assigned):
         manifest = models[key].get("manifest", {})
-        if manifest.get("engine", "faster-whisper") == "faster-whisper":
+        adapter = LOCAL.get(manifest.get("engine", DEFAULT_ENGINE))
+        if adapter is not None and adapter.arbitrary_models:
             selectors.append((catalog.LocalCandidate(key, key, languages=None, gpu_memory=catalog.UNKNOWN_MEMORY),
-                                  [("faster-whisper", key, key)]))
+                                  [(DEFAULT_ENGINE, key, key)]))
     routes = []
     for candidate, selected in selectors:
         for profile in ("cuda", "cpu"):
@@ -363,12 +365,13 @@ def _local_routes(query, policy, snapshot, snapshot_digest):
             first = stages[0]
             evidence, cost, price = _price(0.0, "Local execution: no provider charge", True,
                                           query, policy, snapshot, snapshot_digest)
+            adapter = local_adapter(candidate.engine)
             supported = (request["hints.prompt"] is None and not request["hints.keywords"] and not policy.diarization
                          and len(languages) <= 1
                          and (policy.timing == "any" or getattr(candidate, policy.timing + "_timing") == "native"
-                              or policy.timing == "word" and candidate.engine == "cohere-transcribe"))
+                              or policy.timing == "word" and adapter.composed))
             normalized = tuple(code.lower().split("-", 1)[0] for code in languages)
-            explicit = candidate.engine != "faster-whisper"
+            explicit = not adapter.native_language
             language_ok = not explicit or not normalized or all(code in candidate.languages for code in normalized)
             undeclared = any(code not in ("auto", *(candidate.languages or ())) for code in languages)
             unsupported = _unsupported_features(candidate, policy)

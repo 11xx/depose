@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from .adapters.local import composed_selector, local_adapter
 from . import catalog
 from .catalog import openrouter
 from .catalog.rows import ModelCapabilities
@@ -155,8 +156,9 @@ def _resolve_plan(policy, duration_seconds, route, dynamic):
     by_id = {observed.id: observed for observed in observations}
     explicit = route is not None
     if explicit:
-        if route == "local:cohere-transcribe":
-            engine = route.split(":", 1)[1]
+        composed = composed_selector(route)
+        if composed is not None:
+            engine = composed.engine
             matches = [observed for observed in observations if observed.engine == engine and observed.model == engine]
             if matches:
                 route = next((observed for observed in matches if observed.eligible), matches[0]).id
@@ -176,7 +178,7 @@ def _resolve_plan(policy, duration_seconds, route, dynamic):
         local = tuple(observed.id for observed in observations if observed.backend == "local"
                       and backend in ("auto", "local")
                       and next((row.auto_select for row in catalog.LOCAL_CANDIDATES if row.engine == observed.engine
-                                and row.model == observed.model), observed.engine == "faster-whisper"))
+                                and row.model == observed.model), local_adapter(observed.engine).arbitrary_models))
         cloud = tuple(f"{row.backend}:{row.model}" for row in candidates
                       if backend in ("auto", row.backend))
         prefer = preferred_features(policy.features)

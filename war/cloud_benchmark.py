@@ -356,7 +356,7 @@ def run_cloud(clip, variant, assets, reference, plan, directory, settings, prepa
                     reconcile(writer, budget, transport,
                               max_seconds=policy.cloud_retry["generation_lookup_max_seconds"])
                     reused = spend.confirm(requests, budget.reconciled)
-                    result = enrich_result(result, context, transport)
+                    result = enrich_result(result, context)
                     finalized = EvidenceRecord.from_bytes(read_bytes(writer.directory / result.evidence.path)).data
                     by_attempt = {r["attempt_id"]: r for r in finalized.get("requests", ())}
                     for request in requests:

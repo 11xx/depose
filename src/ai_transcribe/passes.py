@@ -5,6 +5,7 @@ from dataclasses import replace
 import math
 
 from ._archive import read_bytes
+from .adapters.local import ALIGNMENT_ENGINE, LANGUAGE_PROBE, local_adapter, route_adapter
 from .domain import (CostEstimate, EvidenceRecord, IdKind, OpaqueId, Problem, ErrorCode,
                      Processing, Producer, Reference, ResultKind, Status, TimingOrigin)
 from .local.assets import LocalError, LocalPaths
@@ -18,7 +19,7 @@ PRODUCER = Producer("ai-transcribe.passes", "1")
 
 def auxiliary_route(policy, engine, *, profile=None, model=None):
     paths = policy.paths or LocalPaths()
-    names = (model,) if model else (("large-v3", "turbo") if engine == "faster-whisper" else (engine,))
+    names = (model,) if model else local_adapter(engine).auxiliary_models or (engine,)
     failure = None
     for name in names:
         for device in ((profile,) if profile else ("cuda", "cpu")):
@@ -150,7 +151,7 @@ def identify_language(writer, planned, segmentation, prepared, *, policy, work, 
     rows, inference, selected, state, problems = (), None, route, Processing.UNAVAILABLE, ()
     plan_ref = None
     try:
-        selected = selected or auxiliary_route(policy, "faster-whisper", profile=profile)
+        selected = selected or auxiliary_route(policy, LANGUAGE_PROBE, profile=profile)
         plan_ref = plan_pass(writer, "identify-language", selected, planned, segmentation, prepared,
                              options={"mode": "identify-language"})
         failure, inference, rows, state = infer_worker(
@@ -168,7 +169,7 @@ def identify_language(writer, planned, segmentation, prepared, *, policy, work, 
         {"mode": "identify-language"}, Status(state),
         tuple(ref for ref in (planned.record, prepared.record, inference) if ref),
         {"schema": "ai-transcribe-language-identification/1", "windows": observations}))
-    entry, ref = pass_record(writer, "identify-language", selected.id if selected else "local:faster-whisper", planned,
+    entry, ref = pass_record(writer, "identify-language", selected.id if selected else local_adapter(LANGUAGE_PROBE).selector_alias, planned,
         segmentation, status=Status(state), inference=inference, consumed=(prepared.record, *((plan_ref,) if plan_ref else ())),
         outputs=(observed_ref,), problems=problems)
     windows = {chunk.id: {"language": None, "probability": None, "source": ref.to_dict()} for chunk in planned.plan.chunks}
@@ -186,7 +187,7 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
     consumed = (prepared.record, text_ref, *language_refs)
     state = Processing.UNAVAILABLE
     try:
-        selected = selected or auxiliary_route(policy, "qwen3-align", profile=profile)
+        selected = selected or auxiliary_route(policy, ALIGNMENT_ENGINE, profile=profile)
         plan_ref = plan_pass(writer, "align", selected, planned, segmentation, prepared, consumed=(text_ref, *language_refs),
                              options={"languages": list(language), "window_languages": window_languages,
                                       "max_input_seconds": ALIGNER_MAX_INPUT_SECONDS, "input_limit_source": ALIGNER_LIMIT_SOURCE})
@@ -216,7 +217,7 @@ def align(writer, planned, segmentation, prepared, rows, *, policy, work, worker
     incomplete = observed["unmatched_units"] > 0 or bool(observed["unavailable_windows"]) or partial_windows(align_rows)
     result_kind = ResultKind.PARTIAL if incomplete or state is not Processing.SUCCEEDED else (
         ResultKind.NONEMPTY if observed["matched_units"] else ResultKind.SUCCESSFUL_EMPTY)
-    entry, ref = pass_record(writer, "align", selected.id if selected else "local:qwen3-align", planned, segmentation,
+    entry, ref = pass_record(writer, "align", selected.id if selected else local_adapter(ALIGNMENT_ENGINE).selector_alias, planned, segmentation,
         status=Status(state, result_kind), inference=inference, consumed=consumed, problems=problems, alignment=observed)
     merged = merge_alignment(rows, align_rows, preserve_native=not explicit) if observed["matched_units"] else rows
     return merged, entry, ref, problems
@@ -337,8 +338,9 @@ def layer_outcomes(writer, projection, *, timing, languages, passes, speakers=No
     elif timing == "word" and projection and projection.utterances and not origins - {TimingOrigin.UNTIMED}:
         timing_state = "unavailable"
     language_passes = [p for p in passes if p["kind"] == "identify-language"]
-    native_language = any(p["kind"] == "transcribe" and p["route"] and "faster-whisper" in p["route"]
-                          and p["status"]["processing"] == "succeeded" for p in passes)
+    native_language = any(adapter.native_language for p in passes
+        if p["kind"] == "transcribe" and p["status"]["processing"] == "succeeded"
+        and (adapter := route_adapter(p["route"] or "")) is not None)
     language_state = "available" if languages or native_language or language_passes and all(
         p["status"]["processing"] == "succeeded" for p in language_passes) else (
         "unavailable" if language_passes and all(p["status"]["processing"] == "unavailable" for p in language_passes)

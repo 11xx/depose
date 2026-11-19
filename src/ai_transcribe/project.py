@@ -5,15 +5,14 @@ import math
 import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
-from pathlib import Path
 
-from ._archive import read_bytes
+from .adapters.local import read_worker_output as read_worker_output
 from .chunk_overlap import RULE, own_chunk_text
 from .attribution import label_key
 from .domain import (ChunkPlan, Classification, Coverage, CoverageState, IdKind,
-                     OpaqueId, Producer, ProviderFailure, Reference, ReviewFlag, Selection, SpeechMap, SpeechRegion, RegionLabel,
+                     OpaqueId, Producer, Reference, ReviewFlag, Selection, SpeechMap, SpeechRegion, RegionLabel,
                      TimingOrigin, TranscriptHeader, TranscriptWord, Utterance, Wire)
-from .stage_tools import invalid, json_object
+from .stage_tools import invalid
 from .word_observations import native_confidence
 
 PRODUCER = Producer("ai-transcribe.projector", "3")
@@ -275,23 +274,6 @@ def merge_timing(source: Projection, candidate: Projection, *, aligned_windows=(
                                            minimum, candidate.vocal_intervals, candidate.conflict_intervals)
     return replace(candidate, utterances=utterances, coverage=coverage, flags=flags,
                    header=replace(candidate.header, options=options))
-
-
-def read_worker_output(path: Path) -> tuple[dict, ...]:
-    """Read flushed records; a torn final record remains only in the raw artifact."""
-    body = read_bytes(path)
-    rows = []
-    for line in body.splitlines(keepends=True):
-        try:
-            row = json_object(line, "worker_output")
-        except ProviderFailure:
-            if not line.endswith(b"\n") and body.endswith(line):
-                break
-            raise
-        if row.get("schema") != "ai-transcribe-worker-output/1":
-            raise invalid("worker_output", "Unsupported worker output schema")
-        rows.append(row)
-    return tuple(rows)
 
 
 def _tokens(text):
