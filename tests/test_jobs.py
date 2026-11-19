@@ -586,3 +586,50 @@ def test_dispatch_refuses_incompatible_grant_transitions_and_persists_an_uncerta
                 store.dispatch(job_id, route="example-route", request=REQUEST, executor=execute)
             assert replay.value.problem.code is ErrorCode.DISPATCH_INDETERMINATE
             assert store.job_status(job_id).attempts == (snapshot,)
+
+
+def test_job_keys_require_exact_retained_request_and_dispatch_grants_require_both_coordinates(tmp_path):
+    from ai_transcribe.domain import SchemaError, json_bytes
+    from ai_transcribe.jobs import DispatchGrant, _request, _request_body
+
+    identifier = OpaqueId.mint(IdKind.ATTEMPT)
+    assert DispatchGrant(identifier, "synthetic", "token").attempt_id == identifier
+    for authority, token in (("", "token"), ("synthetic", "")):
+        with pytest.raises(ValueError, match="requires authority and token"):
+            DispatchGrant(identifier, authority, token)
+
+    assert _request(b'{"fixture":true}') == {"fixture": True}
+    for encoded in (b"[]", b"true", b"null", b"broken", b'{"x":1e400}'):
+        with pytest.raises(SchemaError, match="invalid persisted request") as refusal:
+            _request(encoded)
+        assert refusal.value.field == "request"
+
+    body = {"fixture": True}
+    assert _request_body(body) == json_bytes(body)
+    for value in ([], {"x": float("inf")}):
+        with pytest.raises(ProviderFailure) as refusal:
+            _request_body(value)
+        assert refusal.value.problem.code is ErrorCode.INVALID_REQUEST
+        assert "valid JSON values" in refusal.value.problem.message
+    with JobStore(tmp_path / "jobs") as jobs:
+        for key in (False, 8, b"valid-text"):
+            with pytest.raises((AttributeError, ProviderFailure)) as refusal:
+                jobs.submit(body, operation_key=key)
+            assert isinstance(refusal.value, ProviderFailure)
+            assert refusal.value.problem.code is ErrorCode.INVALID_REQUEST
+            assert "operation key must be" in refusal.value.problem.message
+        original = jobs.submit(body, operation_key="bound")
+        assert jobs.submit(body, operation_key="bound") == original
+        for column, altered, restored in (
+            ("request_sha256", "0" * 64, str(original.request_sha256)),
+            ("request", b'{"fixture":false}', json_bytes(body)),
+        ):
+            with jobs._transaction() as connection:
+                connection.execute(f"UPDATE jobs SET {column}=? WHERE id=?", (altered, str(original.job_id)))
+            with pytest.raises(ProviderFailure) as refusal:
+                jobs.submit(body, operation_key="bound")
+            assert refusal.value.problem.code is ErrorCode.OPERATION_KEY_CONFLICT
+            assert refusal.value.problem.recovery[0].arguments["existing_job_id"] == str(original.job_id)
+            with jobs._transaction() as connection:
+                connection.execute(f"UPDATE jobs SET {column}=? WHERE id=?", (restored, str(original.job_id)))
+            assert jobs.submit(body, operation_key="bound") == original

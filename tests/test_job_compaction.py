@@ -244,3 +244,44 @@ def test_attempt_record_binds_parent_grant_terminal_outcome_and_retained_request
     with pytest.raises((ValueError, KeyError, UnboundLocalError)) as refusal:
         materialized({**compacted, "payload_recipe": truncated})
     assert type(refusal.value) is ValueError and "Invalid compacted snapshot recipe" in str(refusal.value)
+
+
+def test_compaction_reports_single_free_page_and_rolls_back_exact_failure(tmp_path):
+    from ai_transcribe.domain import ErrorCode, ProviderFailure
+
+    request, _ = legacy_request(b"Example media")
+    with JobStore(tmp_path / "private") as store:
+        with store._transaction() as connection:
+            connection.execute("CREATE TABLE disposable (test TEXT)")
+            connection.execute("DROP TABLE disposable")
+            connection.execute("PRAGMA user_version=1")
+            assert connection.execute("PRAGMA freelist_count").fetchone()[0] == 1
+        idle = store.compact_payloads()
+        assert idle["attempts_compacted"] == 0 and idle["vacuum_needed"] and idle["free_page_bytes"] > 0
+        with store._connection() as connection:
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+
+        job = store.submit({"synthetic": "refusal"}).job_id
+        attempt = store.register_attempt(job, route="openrouter:example", request=request)
+        with store._transaction() as connection:
+            connection.execute("""CREATE TRIGGER deny_attempt_rewrite BEFORE UPDATE ON attempts
+                                 BEGIN SELECT RAISE(ABORT, 'synthetic write refusal'); END""")
+        with pytest.raises(ProviderFailure) as refusal:
+            store.compact_payloads()
+        assert refusal.value.problem.code is ErrorCode.STORAGE_FAILURE
+        assert refusal.value.problem.recovery[0].arguments["attempt_id"] == str(attempt.id)
+        assert store.job_status(job).attempts == (attempt,)
+        with store._transaction() as connection:
+            connection.execute("DROP TRIGGER deny_attempt_rewrite")
+        assert store.compact_payloads()["attempts_compacted"] == 1
+        with store._connection() as connection:
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+
+        job = store.submit({"synthetic": "lacks plan"}).job_id
+        incomplete = store.register_attempt(job, route="openrouter:example",
+            request={key: value for key, value in request.items() if key != "plan_id"})
+        with pytest.raises((ValueError, UnboundLocalError)) as refusal:
+            store.compact_payloads()
+        assert type(refusal.value) is ValueError and str(incomplete.id) in str(refusal.value)
+        assert "lacks valid regeneration metadata" in str(refusal.value)
+        assert store.job_status(job).attempts == (incomplete,)
