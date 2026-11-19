@@ -462,3 +462,25 @@ def test_regular_archive_descriptor_refuses_directory_member(tmp_path):
             pytest.fail("A directory was opened as an inventoried file")
     finally:
         os.close(parent)
+
+
+def test_deferred_compression_keeps_a_digest_bound_diagnostic_outside_the_bundle(tmp_path):
+    import json
+
+    from ai_transcribe import _archive, _durability
+    from ai_transcribe.domain import Sha256
+    from support.evidence import bundle
+
+    root = tmp_path / "evidence"
+    manifest = bundle(root)
+    parent = _durability.open_directory(tmp_path)
+    try:
+        _archive.record_compression_failure(parent, root.name, manifest, OSError("synthetic write failure"))
+    finally:
+        os.close(parent)
+    assert json.loads((tmp_path / "evidence.compression.json").read_bytes()) == {
+        "schema": "ai-transcribe-compression/1", "event": "compression-deferred",
+        "bundle_id": str(manifest.id), "manifest_sha256": str(Sha256.of(manifest.to_bytes())),
+        "detail": "synthetic write failure",
+    }
+    assert verify_bundle(root) == ()

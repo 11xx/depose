@@ -766,3 +766,52 @@ def test_field_accept_refuses_untyped_diarization_and_unknown_timing_choice():
         with pytest.raises(ProviderFailure) as error:
             TABLE[name].accept(value)
         assert error.value.problem.field == name and error.value.problem.code is ErrorCode.INVALID_REQUEST
+
+
+def test_run_command_warns_and_finishes_progress_only_for_human_output(monkeypatch):
+    from contextlib import redirect_stderr, redirect_stdout
+
+    from ai_transcribe import progress
+
+    events = []
+
+    class Progress:
+        def __init__(self, stream):
+            self.stream = stream
+            events.append("progress")
+
+        def finish(self):
+            events.append("finish")
+
+    def warn(request):
+        assert request["hints.languages"] == ("en",)
+        events.append("warn")
+
+    def execute(request, *, audio, progress):
+        assert request["source.location"] == "/example/synthetic.wav"
+        assert audio is None
+        assert (progress is not None) == bool(events)
+        events.append("execute")
+        return "synthetic outcome"
+
+    def outcome(operation, value):
+        assert operation == "run" and value == "synthetic outcome"
+        return Result("run", "succeeded", text="Synthetic transcript.")
+
+    monkeypatch.setattr(progress, "Progress", Progress)
+    monkeypatch.setattr(commands, "warn_explicit_language_hints", warn)
+    monkeypatch.setattr(engine, "execute", execute)
+    monkeypatch.setattr(engine, "result", outcome)
+    for structured, expected in ((False, ["progress", "warn", "execute", "finish"]), (True, ["execute"])):
+        events.clear()
+        argv = ["/example/synthetic.wav", "--language", "en", *(["--json"] if structured else [])]
+        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            try:
+                returned = commands.run_command(argv)
+            except AttributeError as error:
+                pytest.fail(f"A valid command output mode lost its progress lifecycle: {error}")
+        assert returned == 0 and events == expected
+        assert "Synthetic transcript." in stdout.getvalue()
+        if structured:
+            assert json.loads(stdout.getvalue())["status"] == "succeeded"
+            assert stderr.getvalue() == ""

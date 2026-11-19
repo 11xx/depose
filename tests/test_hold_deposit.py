@@ -1568,3 +1568,61 @@ def test_mediahold_availability_checks_closed_schema_and_bound_archive_identity(
             with pytest.raises(mediahold.HoldUnavailable):
                 mediahold.Client(configuration, invoke=invoke)
             assert bool(calls) is ("availability" in name)
+
+
+def test_hold_deposit_keeps_incomplete_and_unavailable_authority_as_distinct_refusals(tmp_path):
+    from subprocess import CompletedProcess
+    from types import SimpleNamespace
+
+    from ai_transcribe import custody, mediahold
+    from ai_transcribe.domain import json_bytes
+    from ai_transcribe.stage_tools import observe
+
+    hold = HoldCLI(tmp_path / "hold")
+    source = tmp_path / "example.bin"
+    source.write_bytes(b"example bytes")
+    expected = observe(source)
+    subject = custody.subject(expected)
+    operations = []
+
+    def invoke(argv, **options):
+        operations.append(argv[1])
+        if argv[1] == "resolve":
+            return hold(argv, **options)
+        if len(operations) == 2:
+            raise OSError("synthetic unavailable process")
+        return CompletedProcess(argv, 0, json_bytes({"schema": "mediahold.result/1", "ok": True, "result": {}}))
+
+    client = mediahold.Client(hold.config, invoke=invoke)
+    request = client.request("example-deposit", [subject])
+    with pytest.raises((mediahold.HoldUnavailable, mediahold.CustodyError)) as unavailable:
+        client.deposit(request)
+    assert type(unavailable.value) is mediahold.HoldUnavailable
+    assert "synthetic unavailable process" in str(unavailable.value)
+    with pytest.raises(ValueError) as malformed:
+        client.deposit(request)
+    assert type(malformed.value) is mediahold.CustodyError
+    assert "invalid or unverified custody" in str(malformed.value)
+    assert operations == ["resolve", "deposit", "deposit"]
+
+    base = {"sha256": str(expected.sha256), "size": expected.bytes}
+
+    def looked_up(argv, **options):
+        assert argv[1] == "resolve"
+        holdings = [{**base, "holding": {"kind": kind, "locator": "valid/example.bin"}}
+                    for kind in kinds]
+        return CompletedProcess(argv, 0, json_bytes({"schema": "mediahold.result/1", "ok": True,
+            "result": {"schema": "mediahold.resolve/1", "items": [
+                {"subject": subject, "captures": [{"artifacts": holdings}]}]}}))
+
+    kinds = ("managed",)
+    acquired = SimpleNamespace(data={})
+    try:
+        found = custody._holdings(hold.config, acquired, expected, looked_up)
+    except ValueError as error:
+        pytest.fail(f"Qualified managed holding could not be recovered: {error}")
+    assert found == [hold.root / "valid/example.bin"]
+    kinds = ("managed", "undeclared")
+    with pytest.raises((ValueError, UnboundLocalError)) as refusal:
+        custody._holdings(hold.config, acquired, expected, looked_up)
+    assert type(refusal.value) is ValueError and str(refusal.value) == "invalid mediahold holding"
