@@ -1229,23 +1229,51 @@ def test_detector_file_reader_preserves_the_exact_logical_limit(tmp_path):
         _document(path, MANIFEST)
 
 
-def test_detector_profile_distinguishes_successful_learned_passes_from_energy(context, tmp_path):
-    request, policy, store = context
-    install_assets(policy, tmp_path, profile="cpu")
+def test_detector_profile_distinguishes_successful_learned_passes_from_energy(tmp_path):
+    from subprocess import CompletedProcess
+
+    from ai_transcribe.domain import IdKind, OpaqueId, Reference, SampleClock, Sha256
+    from ai_transcribe.phonotope import PhonotopeRegionsAdapter
+    from ai_transcribe.stage_tools import ByteObservation
+    from support.evidence import writer
+    from support.phonotope_fixture import canonical, summary
+
+    samples, sample_rate = 80_001, 16_000
+    pcm = tmp_path / "reference.pcm"
+    pcm.write_bytes(b"\0" * (2 * samples))
+    reference = SimpleNamespace(path=pcm, samples=samples, sample_rate=sample_rate, duration=samples / sample_rate,
+        clock=SampleClock(0, 1 / sample_rate), content=ByteObservation(Sha256.of(pcm.read_bytes()), 2 * samples),
+        record=Reference(f"records/{OpaqueId.mint(IdKind.RECORD)}.json"))
+
     for mode in ("conflict", "wrong-thread-count", "unexpected-accelerator"):
         case = tmp_path / mode
         case.mkdir()
-        executable(case, policy.paths, mode)
-        bundle_dir = case / "published"
-        observed = provide(request.with_values({"regions.mode": "observe", "output.bundle_dir": str(bundle_dir)}),
-                           store=store, policy=policy, runner=FakeTools(duration=30), worker=fake_worker)
-        if mode == "conflict":
-            assert observed.status.processing is Processing.SUCCEEDED, observed.problems
-            options = detection(bundle_dir).options
-            assert [item["options"]["kind"] for item in options["passes"]] == ["energy", "detector"]
-            assert {name: Path(ref["path"]).suffix for name, ref in options["bundle"]["files"].items()} == {
-                "energy.track": ".track", "aed.track": ".track", "evidence.json": ".json", "partition.json": ".json"}
-        else:
-            assert observed.status.processing is Processing.FAILED, (mode, observed.problems)
-            problem = next(item for item in observed.problems if item.code is ErrorCode.INVALID_REQUEST)
-            assert "execution profile differs from request" in problem.recovery[0].arguments["integrity_reason"]
+
+        def run(argv, *, timeout):
+            if argv[0] == "detect":
+                detected = Path(argv[argv.index("--out") + 1])
+                descriptor = {"samples": int(argv[argv.index("--samples") + 1]), "sample_rate": sample_rate,
+                    "format": "s16le-mono", "pcm_sha256": argv[argv.index("--sha256") + 1],
+                    "clock": json.loads(argv[argv.index("--clock") + 1])}
+                bundle(detected, descriptor, mode)
+            else:
+                assert argv[0] == "verify"
+                detected = Path(argv[1])
+            return CompletedProcess(argv, 0, stdout=canonical({
+                "schema": "phonotope-cli/1", "status": "ok", "operation": argv[0], "result": summary(detected),
+            }))
+
+        pinned = SimpleNamespace(identity={"version": "phonotope 2026.10.5"}, run=run)
+        with writer(case / "published") as output:
+            def observe():
+                return PhonotopeRegionsAdapter().classify(reference, pinned, work_directory=case, writer=output,
+                                                         options={"device": "cpu", "threads": 1})
+
+            if mode == "conflict":
+                options = observe().options
+                assert [item["options"]["kind"] for item in options["passes"]] == ["energy", "detector"]
+                assert {name: Path(ref["path"]).suffix for name, ref in options["bundle"]["files"].items()} == {
+                    "energy.track": ".track", "aed.track": ".track", "evidence.json": ".json", "partition.json": ".json"}
+            else:
+                with pytest.raises(ValueError, match="execution profile differs from request"):
+                    observe()

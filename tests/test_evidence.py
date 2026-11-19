@@ -1,7 +1,7 @@
 import json
 import os
+import signal
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 import sys
 
 import pytest
@@ -324,50 +324,73 @@ import os, sys
 from pathlib import Path
 from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, Status, TranscriptHeader
 from ai_transcribe.evidence import EvidenceWriter
-count = 0
-stop = int(sys.argv[2])
-for name in ("write", "fsync", "link", "unlink"):
-    original = getattr(os, name)
-    def wrapped(*args, _original=original, **kwargs):
-        global count
-        result = _original(*args, **kwargs)
-        count += 1
-        if count == stop:
-            os._exit(77)
-        return result
-    setattr(os, name, wrapped)
-with EvidenceWriter(Path(sys.argv[1]), job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
-    audio = writer.add_bytes(b"Example bytes", extension="bin", role="source")
-    producer = Producer("example", "1")
-    segmentation = EvidenceRecord(OpaqueId.mint(IdKind.SEGMENTATION), "example", producer, {}, Status(), (audio,))
-    plan = EvidenceRecord(OpaqueId.mint(IdKind.PLAN), "example", producer, {}, Status(), (audio,))
-    writer.add_record(segmentation)
-    writer.add_record(plan)
-    header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), writer.manifest.job_id, producer,
-                              (audio,), segmentation.id, plan.id, {})
-    writer.add_projection(header, ())
-    writer.finish()
-print(count)
+
+
+def publish(directory, stop):
+    count = 0
+    for name in ("write", "fsync", "link", "unlink"):
+        original = getattr(os, name)
+        def wrapped(*args, _original=original, **kwargs):
+            nonlocal count
+            result = _original(*args, **kwargs)
+            count += 1
+            if count == stop:
+                os._exit(77)
+            return result
+        setattr(os, name, wrapped)
+    with EvidenceWriter(directory, job_id=OpaqueId.mint(IdKind.JOB), producer=Producer("example", "1")) as writer:
+        audio = writer.add_bytes(b"Example bytes", extension="bin", role="source")
+        producer = Producer("example", "1")
+        segmentation = EvidenceRecord(OpaqueId.mint(IdKind.SEGMENTATION), "example", producer, {}, Status(), (audio,))
+        plan = EvidenceRecord(OpaqueId.mint(IdKind.PLAN), "example", producer, {}, Status(), (audio,))
+        writer.add_record(segmentation)
+        writer.add_record(plan)
+        header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), writer.manifest.job_id, producer,
+                                  (audio,), segmentation.id, plan.id, {})
+        writer.add_projection(header, ())
+        writer.finish()
+    return count
+
+
+root, boundaries = Path(sys.argv[1]), int(sys.argv[2])
+if boundaries == 0:
+    print(publish(root / "complete", 0))
+else:
+    for first in range(1, boundaries + 1, 8):
+        children = []
+        for step in range(first, min(first + 8, boundaries + 1)):
+            child = os.fork()
+            if child == 0:
+                publish(root / f"crash-{step}", step)
+                os._exit(0)
+            children.append(child)
+        for child in children:
+            _, status = os.waitpid(child, 0)
+            print(os.waitstatus_to_exitcode(status))
 '''
 
 
 def test_process_crash_at_every_durability_boundary(tmp_path, command_timeout):
-    completed = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(tmp_path / "complete"), "0"],
-                               capture_output=True, text=True, check=True, timeout=command_timeout)
-    boundaries = int(completed.stdout)
+    def run(boundaries):
+        with subprocess.Popen([sys.executable, "-c", CRASH_SCRIPT, str(tmp_path), str(boundaries)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as child:
+            try:
+                stdout, stderr = child.communicate(timeout=command_timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.communicate()
+                raise
+            assert child.returncode == 0, stderr
+        return [int(line) for line in stdout.splitlines()]
+
+    [boundaries] = run(0)
     assert boundaries > 10
 
-    def crash(step):
-        directory = tmp_path / f"crash-{step}"
-        result = subprocess.run([sys.executable, "-c", CRASH_SCRIPT, str(directory), str(step)], capture_output=True,
-                                timeout=command_timeout)
-        return directory, result.returncode
-
-    # Each crash has its own bundle directory, so the children run side by side.
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        crashed = list(pool.map(crash, range(1, boundaries + 1)))
-    for directory, returncode in crashed:
-        assert returncode == 77
+    # Each crash forks from an imported, idle process with its own output directory.
+    exits = run(boundaries)
+    assert exits == [77] * boundaries
+    crashed = (tmp_path / f"crash-{step}" for step in range(1, boundaries + 1))
+    for directory in crashed:
         for path in (directory / "files").glob("*"):
             assert read_bytes(path) == b"Example bytes"
         for path in (directory / "records").glob("*"):
