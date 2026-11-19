@@ -1010,6 +1010,58 @@ def test_native_map_keeps_score_provenance_and_requires_each_vocal_observation(t
     assert detected.classification is Classification.UNKNOWN
 
 
+
+    no_active = deepcopy(base)
+    no_active["partition"][0]["labels"] = []
+    for state in ("present", "uncertain", "not-requested"):
+        changed = deepcopy(no_active)
+        for detector in changed["passes"][1:]:
+            next(row for row in detector["states"] if row["label"] == "speech")["state"] = state
+        _, labels = observe(changed)
+        assert labels.get("speech") == (("example:aed-check", .75) if state != "not-requested" else None)
+        assert labels["example:speech"] == ("example:aed-check", .75)
+
+    tie = deepcopy(base)
+    tie["partition"][0]["labels"][-1].update(mean=.25, maximum=.25)
+    _, labels = observe(tie)
+    assert labels["other"] == ("phonotope:energy-rms", .25)
+
+    missing_family = deepcopy(no_active)
+    for detector in missing_family["passes"][1:]:
+        detector["options"]["values"]["classes"] = [
+            column for column in detector["options"]["values"]["classes"] if column["label"] != "singing"
+        ]
+    missing, _ = observe(missing_family)
+    assert missing.classification is Classification.UNKNOWN
+
+    completed_track = deepcopy(no_active)
+    completed_track["partition"] = [
+        {"span": {"start": start, "end": end}, "labels": []} for start, end in ((0, 160), (160, 320))
+    ]
+    for detector in completed_track["passes"][1:]:
+        detector["frame_grid"]["origin_samples"] = 160
+        native = track(fixture, f"{detector['id']}-late.track", columns, [(.75, .5, .5)])
+        detector["track"] = native
+        paths[native["path"]] = fixture / native["path"]
+    try:
+        shifted = _map(paths, completed_track, reference, ())
+    except (AttributeError, IndexError, KeyError, ValueError) as error:
+        pytest.fail(f"Detector cells claimed semantic scores without native frame evidence: {error}")
+    assert [region.classification for region in shifted.regions] == [Classification.UNKNOWN, Classification.SPEECH]
+    assert [label.label for label in shifted.regions[0].labels if label.detector.package.startswith("example:")] == []
+
+    distinct = deepcopy(no_active)
+    for index, detector in enumerate(distinct["passes"][1:]):
+        column = columns[index]
+        detector["options"]["values"]["classes"] = [
+            item for item in detector["options"]["values"]["classes"] if item["label"] == column["label"]
+        ]
+        measured = track(fixture, f"{detector['id']}-single.track", [column], [(.5,), (.5,)])
+        detector["track"] = measured
+        paths[measured["path"]] = fixture / measured["path"]
+    assert observe(distinct)[0].classification is Classification.SPEECH
+
+
 def test_detector_trusted_spans_require_whole_observed_vocal_cells():
     from copy import deepcopy
     from ai_transcribe.phonotope import _intersect_ranges, _trusted_spans, _vocal_reference

@@ -837,3 +837,79 @@ def test_bundle_closure_preserves_recorded_gaps_only_at_canonical_member_paths(t
         assert caught.value.problem.code is ErrorCode.BUNDLE_INVALID
         assert caught.value.problem.field == "gaps[0].path"
         assert not (output.directory / "manifest.json").exists()
+
+
+def test_contained_artifact_paths_require_exact_namespace_identifier_and_extension():
+    from ai_transcribe.evidence import _artifact_path
+
+    record = OpaqueId.mint(IdKind.RECORD)
+    projection = OpaqueId.mint(IdKind.PROJECTION)
+    digest = Sha256.of(b"observed artifact")
+    valid = (("records", f"records/{record}.json"), ("projections", f"projections/{projection}.jsonl"),
+             ("files", f"files/sha256-{digest}.wav"))
+    assert all(_artifact_path(path, folder) for folder, path in valid)
+    invalid = (("records", "records"), ("records", f"records/{record}.json/nested"),
+               ("records", f"files/{record}.json"), ("records", f"records/{record}.jpeg"),
+               ("records", "records/invalid-identifier.json"), ("projections", f"projections/{record}.jsonl"))
+    for folder, path in invalid:
+        try:
+            result = _artifact_path(path, folder)
+        except (IndexError, TypeError, ValueError) as error:
+            pytest.fail(f"Invalid inventory path did not receive a typed refusal: {error}")
+        assert result is False, path
+
+
+def test_atomic_publication_requires_write_progress_and_never_replaces_a_foreign_entry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_transcribe import _durability
+
+    destination = tmp_path / "destination"
+    staging = tmp_path / "staging"
+    destination.mkdir()
+    staging.mkdir()
+    left, right = (_durability.open_directory(path) for path in (staging, destination))
+    plain = b"exact"
+    actual_write = os.write
+
+    def publish(name):
+        return _durability.publish_chunks(left, right, lambda _: name, (plain,))
+
+    try:
+        for first_result in (0, 1):
+            writes = []
+
+            def partial(descriptor, body):
+                writes.append(len(body))
+                if len(writes) == 1:
+                    return actual_write(descriptor, body[:first_result])
+                return actual_write(descriptor, body)
+
+            observed_os = SimpleNamespace(**{**vars(os), "write": partial})
+            with monkeypatch.context() as patch:
+                patch.setattr(_durability, "os", observed_os)
+                if first_result == 0:
+                    with pytest.raises(OSError, match="write made no progress"):
+                        publish("unchanged")
+                    assert writes == [len(plain)] and not (destination / "unchanged").exists()
+                else:
+                    try:
+                        receipt = publish("one-byte-first")
+                    except OSError as error:
+                        pytest.fail(f"A partial write making progress did not retain its bytes: {error}")
+                    assert receipt == ("one-byte-first", Sha256.of(plain), len(plain))
+                    assert (destination / "one-byte-first").read_bytes() == plain
+                    assert writes == [len(plain), len(plain) - 1]
+            assert not list(staging.iterdir())
+
+        foreign = destination / "foreign"
+        foreign.mkdir()
+        with pytest.raises((ProviderFailure, OSError, UnboundLocalError)) as rejected:
+            publish(foreign.name)
+        assert type(rejected.value) is ProviderFailure
+        assert rejected.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
+        assert rejected.value.problem.field == foreign.name
+        assert foreign.is_dir() and not list(staging.iterdir())
+    finally:
+        os.close(right)
+        os.close(left)

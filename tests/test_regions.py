@@ -200,9 +200,13 @@ def test_native_vocal_rows_and_score_statistics_use_clipped_sample_coverage(tmp_
     for windows, expected in (
         ([(1, 7), (11, 12)], [([0, 2], .25, .5, .375, 6), ([2, 3], .125, .125, .125, 1)]),
         ([(8, 9)], [([2, 3], .125, .125, .125, 1)]),
+        ([(0, 4), (4, 8)], [([0, 1], .25, .25, .25, 4), ([1, 2], .5, .5, .5, 4)]),
     ):
         skipped = [{"start": left, "end": right} for left, right in windows]
-        _score_statistics(scored, skipped)
+        try:
+            _score_statistics(scored, skipped)
+        except (AttributeError, IndexError, KeyError, ZeroDivisionError) as error:
+            pytest.fail(f"Clipped detector statistics lost their exact sample weights: {error}")
         actual = []
         for row in skipped:
             stats = row["vocal_score_statistics"]
@@ -210,7 +214,10 @@ def test_native_vocal_rows_and_score_statistics_use_clipped_sample_coverage(tmp_
             actual.append((row["frame_range"], stats["minimum"], stats["maximum"], stats["mean"], stats["samples"]))
         assert actual == expected
     absent = SimpleNamespace(speech_map=SimpleNamespace(options={}))
-    assert _score_statistics(absent, []) is None
+    try:
+        assert _score_statistics(absent, []) is None
+    except (AttributeError, IndexError, KeyError, ZeroDivisionError) as error:
+        pytest.fail(f"An empty skip set consulted detector statistics: {error}")
 
 
 def test_merged_region_labels_keep_the_strongest_observation_and_first_tie():

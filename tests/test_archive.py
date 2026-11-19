@@ -297,3 +297,118 @@ def test_manifest_reader_distinguishes_storage_window_and_logical_limits(tmp_pat
             archive.read_bytes(path)
         assert type(caught.value) is OSError and str(caught.value) == message
     assert calls == []
+
+
+def test_compress_member_refuses_replacement_races_and_keeps_exact_threshold(tmp_path, monkeypatch):
+    import random
+
+    from ai_transcribe import _archive as archive, _durability
+
+    def member(name, body):
+        path = tmp_path / name
+        path.write_bytes(body)
+        return path
+
+    stationary = member("eligible.txt", b"evidence recorded\n" * 200)
+    incompressible = member("large.bin", random.Random(0).randbytes(2048))
+    noisy = incompressible.read_bytes()
+    racing = member("racing.txt", b"unchanged logical bytes\n" * 100)
+    previous = racing.read_bytes()
+    replacement = member("replacement.txt", previous)
+    descriptor = _durability.open_directory(tmp_path)
+    original_encoder = zstd.ZstdCompressor
+
+    try:
+        assert archive.compress_member(descriptor, descriptor, stationary.name) is True
+        assert stationary.read_bytes().startswith(archive.PREFIX)
+        logical = archive.read_bytes(stationary)
+        assert logical == b"evidence recorded\n" * 200
+
+        with monkeypatch.context() as patch:
+            def forbid_encoder(*args, **kwargs):
+                assert False, "A retained checksummed frame must not be encoded again"
+            patch.setattr(zstd, "ZstdCompressor", forbid_encoder)
+            assert archive.compress_member(descriptor, descriptor, stationary.name) is False
+
+        assert archive.compress_member(descriptor, descriptor, incompressible.name) is False
+        assert incompressible.read_bytes() == noisy
+
+        publish = _durability.publish_chunks
+        with monkeypatch.context() as patch:
+            def changed(*args, **kwargs):
+                receipt = publish(*args, **kwargs)
+                replacement.replace(racing)
+                return receipt
+            patch.setattr(_durability, "publish_chunks", changed)
+            with pytest.raises(OSError, match="Artifact changed during compression"):
+                archive.compress_member(descriptor, descriptor, racing.name)
+        assert racing.read_bytes() == previous
+        assert not list(tmp_path.glob(".archive-*.partial"))
+
+        for length in (200, 400, 800, 1600):
+            noise = random.Random(12).randbytes(length)
+            for count in range(max(0, int(length * .95) - 100), int(length * .95)):
+                body = noise[:count] + b"\0" * (length - count)
+                encoder = original_encoder(level=archive.LEVEL, write_checksum=True).compressobj(size=len(body))
+                encoded = archive.PREFIX + encoder.compress(body) + encoder.flush()
+                if len(encoded) * 20 == len(body) * 19:
+                    exact = body
+                    break
+            else:
+                continue
+            break
+        else:
+            pytest.fail("No exact five-percent comparison frame within the supported local codec")
+        threshold = member("threshold.txt", exact)
+        assert archive.compress_member(descriptor, descriptor, threshold.name) is True
+        assert archive.read_bytes(threshold) == exact
+    finally:
+        os.close(descriptor)
+
+
+def test_compress_closure_checks_both_boundaries_and_obeys_manifest_inventory(tmp_path, monkeypatch):
+    from ai_transcribe import _archive as archive, _durability
+    from dataclasses import replace
+    from ai_transcribe.domain import Artifact, ErrorCode, ProviderFailure
+
+    def observe(name, *, damage=None):
+        directory = tmp_path / name
+        seeded = bundle(directory)
+        retained = b"closed text artifact"
+        digest = Sha256.of(retained)
+        logical = f"files/sha256-{digest}.txt"
+        (directory / logical).write_bytes(retained)
+        seeded = replace(seeded, files=(*seeded.files, Artifact(logical, digest, len(retained), "text")))
+        (directory / "manifest.json").write_bytes(seeded.to_bytes())
+        observed = []
+        canonical = seeded.records[0].path
+        if damage == "before":
+            (directory / canonical).write_bytes(b"invalid canonical record")
+
+        def compression(parent, member_folder, member):
+            observed.append(member)
+            if damage == "after" and member == Path(canonical).name:
+                (directory / canonical).write_bytes(b"invalid encoded record")
+            return False
+
+        parent = _durability.open_directory(tmp_path)
+        root = archive.open_bundle(directory)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(archive, "compress_member", compression)
+                if damage is not None:
+                    with pytest.raises(ProviderFailure) as refused:
+                        archive.compress_closure(parent, root, seeded)
+                    assert refused.value.problem.code is ErrorCode.BUNDLE_INVALID
+                else:
+                    archive.compress_closure(parent, root, seeded)
+        finally:
+            os.close(root)
+            os.close(parent)
+        expected = [Path(logical).name, *(Path(item.path).name for item in (*seeded.records, *seeded.projections)),
+                    "manifest.json"]
+        assert observed == ([] if damage == "before" else expected)
+
+    observe("verified")
+    observe("wrong-before", damage="before")
+    observe("wrong-after", damage="after")
