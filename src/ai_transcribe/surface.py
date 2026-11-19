@@ -130,7 +130,10 @@ def admit(request: Request) -> Request:
             layer_pins.extend(("readings", spec) for spec in request["readings"])
         for field, spec in layer_pins:
             try:
-                route_selector(spec)
+                pinned_engine, pinned_model, _ = route_selector(spec)
+                candidate = catalog.read_view().candidate(pinned_engine, pinned_model)
+                if reason := input_error(pinned_engine, request, candidate):
+                    raise ValueError(reason)
             except ValueError as exc:
                 raise refusal(field, f"{field}: {exc}") from exc
     except ProviderFailure:
@@ -150,7 +153,7 @@ def _validate_hints(policy, engine, model):
     candidate = next((row for row in catalog.cloud_candidates() if row.backend == engine and row.model == model), None)
     if candidate is None and engine == "openrouter":
         return  # Exact-ID routes are admitted for plain text by the pass resolver.
-    if reason := input_error(engine, request):
+    if reason := input_error(engine, request, candidate):
         raise ValueError(reason)
     capabilities = candidate.capabilities if candidate else None
     local = next((row for row in catalog.LOCAL_CANDIDATES if row.engine == engine and row.model == model), None)

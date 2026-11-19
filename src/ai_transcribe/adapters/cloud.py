@@ -33,6 +33,7 @@ def generation_route(route):
     adapter = CLOUD.get(backend) if separator else None
     return adapter is not None and adapter.generation_url is not None
 
-def input_error(backend, request):
-    validate = getattr(CLOUD.get(backend), "input_error", None)
-    return validate(request) if validate else None
+def input_error(backend, request, candidate):
+    adapter = CLOUD.get(backend)
+    validate = getattr(adapter, "input_error", None)
+    return validate(request, adapter.effective_keywords(candidate, request)) if validate else None

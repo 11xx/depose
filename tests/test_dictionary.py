@@ -269,3 +269,34 @@ def test_original_bundle_bytes_stay_bound(context, monkeypatch, capsys):
     correction = original["dictionary_correction"]
     assert read_bytes(path / "manifest.json") != read_bytes(Path(correction["bundle"]["path"]) / "manifest.json")
     assert cli.main(["evidence", "verify", str(path), "--manifest-sha256", expected]) == 0
+
+
+def test_literal_corrections_use_observed_language_at_cli(context, monkeypatch, capsys):
+    """A CLI reading applies bounded phrases and accents in its observed language, with numeric candidates only."""
+    for term, flag, alias, language in (
+        ("Sevenfold", "--mishearing", "7", "pt"),
+        ("Foldmark", "--unambiguous", "fold mark", "pt"),
+        ("Café", "--unambiguous", "cafê", "pt"),
+        ("Feldan", "--unambiguous", "felden", "en"),
+        ("Faldan", "--unambiguous", "felden", "pt"),
+    ):
+        assert cli.main(["dictionary", "add", term, "--setup", "notes", "--language", language, flag, alias]) == 0
+    assert cli.main(["dictionary", "add", "Otherfold", "--unambiguous", "FOLD MARK"]) == 2
+    assert cli.main(["dictionary", "add", "cafê", "--language", "pt", "--unambiguous", "Café"]) == 2
+    assert cli.main(["dictionary", "check"]) == 0
+    with settings_path().open("a") as stream:
+        stream.write('[setups.notes.regions]\nmode = "off"\n')
+    original = "7, fold mark! “CAFÊ”, felden; unfold mark, cafê\u0301, https://site.invalid/cafê, `fold mark`."
+    replies = iter(("pt", "en", None))
+    source = entry_point(monkeypatch, context,
+        lambda _: HTTPResponse(200, json.dumps({"text": original, "language": next(replies)}).encode()))
+    for expected in (
+        original.replace("fold mark!", "Foldmark!").replace("CAFÊ", "Café").replace("felden", "Faldan"),
+        original.replace("felden", "Feldan"),
+        original,
+    ):
+        capsys.readouterr()
+        assert cli.main(["run", source, "--setup", "notes", "--model", RELAY,
+                         "--retention", "none", "--language", "pt", "--json"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["text"] == result["segments"][0]["text"] == expected

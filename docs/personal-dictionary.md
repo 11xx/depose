@@ -70,6 +70,15 @@ requirements still apply. The same restrictions apply per additional reading,
 fallback, continuation and retry. The dictionary leaves route order and
 selection to the request planner.
 
+Direct ElevenLabs Scribe v3 accepts keyterms, including phrases. It validates
+the deduplicated union of the caller's keywords and that route's permitted
+dictionary terms. Scribe accepts up to 1,000 terms, at most 50 characters and
+five words per term, and excludes angle brackets, braces, square brackets and
+backslashes. Any keyterms incur a surcharge. More than 100 terms incur at least
+20 billable seconds on each upload. A plan accounts for each padded chunk.
+Dispatch and retries reserve their actual upload windows against one job
+ceiling. See [the Scribe price and evidence contract](transcription-catalog.md#direct-elevenlabs-scribe-v3).
+
 Direct OpenAI GPT Transcribe uses keyword parts. Direct OpenAI routes with
 a supported prompt and the same audio tariff can carry terms in a
 route-specific vocabulary block appended to the call's prompt.
@@ -88,13 +97,25 @@ audio reading. Changing only correction rules leaves the audio job reusable.
 ## Corrections
 
 `unambiguous` marks a mishearing the local correction engine may replace.
-`mishearings` records candidates only. The matcher handles standalone ASCII
-letter tokens and ASCII case variants. It skips protected spans such as code,
-URLs and identifiers. A correction needs a producer-observed matching
-language when the rule has a language. An upload language hint does not supply
-that observation. Overlapping mishearings and potential cascades within a
-setup are refused. Terms without mishearings can also be phrases or
-non-ASCII text.
+`mishearings` records candidates only. A literal mishearing can be a number,
+an accented word or a phrase. Matching uses Unicode case folding and requires
+word boundaries on both ends. Internal spaces and accents are literal. Code,
+URLs and identifiers are protected. For example:
+
+```sh
+ai-transcribe dictionary add Sevenfold --mishearing 7
+ai-transcribe dictionary add Foldmark --unambiguous "fold mark"
+ai-transcribe dictionary add Café --language por --unambiguous cafê
+```
+
+A language-scoped correction requires an exact producer-observed tag. Use
+the tag the route reports, such as `por` for Portuguese from direct Scribe.
+A caller language hint only constrains upload scope. Mutually exclusive
+setup or language scopes can assign the same mishearing to different terms.
+Identical mishearings and direct replacement chains are refused in
+overlapping scopes. Edits that overlap or would trigger a new edit are
+reported as candidates instead. Existing rule snapshots use the tokenizer
+and Unicode policy recorded in their rule document.
 
 `none` and `receipt` return corrected primary text and matching segments.
 Layer observations in JSON describe their original readings. `none` leaves
@@ -109,8 +130,10 @@ with its manifest digest and corrected projection ID. The correction
 bundle keeps the original reading and the correction contribution.
 `evidence view` shows both readings. Select the corrected projection ID to
 consume the corrected reading. The contribution identifies the input
-manifest, projection, rule snapshot, edits and candidates. Provider timing
-and word confidence remain observations of the original reading.
+manifest, projection, rule snapshot, edits and candidates. Edits name
+half-open code-point spans in the source and corrected utterance. A corrected
+utterance carries its text and segment bounds. The original reading retains
+its native words and confidence.
 An unavailable correction leaves the original job result usable and reports
 the correction status separately.
 

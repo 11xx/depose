@@ -251,6 +251,8 @@ def _plan_document(plans, digest) -> dict:
     def route_details(route):
         evidence = route["price_evidence"]
         details = {"price_evidence": evidence} if "public_quote" in evidence else {}
+        if "tariff" in evidence:
+            details.update(tariff=evidence["tariff"], estimated_usd=route["cost"]["estimated_usd"])
         if route["segment_timing"] == "cloud-word-derived":
             details.update(segment_timing=route["segment_timing"], word_timing=route["word_timing"])
         return details

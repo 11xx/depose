@@ -54,6 +54,8 @@ lists $0.20 per audio hour and a $0.050 per hour keyterm add-on. The
 specifies a 20% add-on and a per-request 20-second billing minimum above 100
 keyterms. Admission uses the higher total of $0.25 per hour with keyterms and
 applies the minimum separately to each POST, including chunks and retries.
+The tariff counts distinct explicit keywords and [personal dictionary
+terms](personal-dictionary.md) authorized for the actual Scribe route.
 Additional passes draw from the same job budget. The plan estimates one
 upload for a single window. For fixed chunks it prices each padded input
 window, with padding bounded by the source. When region selection or transport

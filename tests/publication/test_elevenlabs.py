@@ -12,7 +12,7 @@ import pytest
 from ai_transcribe import catalog, cli, commands, engine
 from ai_transcribe.cloud import HTTPRequest, HTTPTransport, TransportUnavailable
 from ai_transcribe.domain import Processing, ProviderFailure
-from ai_transcribe.evidence import verify_bundle
+from ai_transcribe.evidence import read_bytes, verify_bundle
 from ai_transcribe.provider import provide
 from ai_transcribe.request_payload import reconstruct_request
 from ai_transcribe.resolution import resolve_plan
@@ -469,3 +469,175 @@ def test_layered_scribe_keeps_native_scalar_and_supplier(scribe, capsysbinary):
     decision = next(r.data for r in records(directory) if r.kind == "layer-plan")
     assert [p["route"] for p in decision["passes"]] == [ROUTE]
     assert decision["layers"]["words"]["reading"] == decision["layers"]["speakers"]["reading"] == ROUTE
+
+
+def test_personal_keyterms_quote_validation_and_post_budget(scribe, monkeypatch, capsysbinary):
+    """Only a permitted route's deduplicated effective keyterms affect its wire and per-POST price."""
+    from ai_transcribe.dictionary import Dictionary, Entry
+    from ai_transcribe.settings import settings_path
+
+    request, policy, store = scribe
+    settings = settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(f'[setups.cli.dictionary]\nrecipients = ["{ROUTE}"]\n')
+    terms = tuple(f"Example{i:03}" for i in range(101))
+    dictionary = settings.with_name("dictionary.json")
+    dictionary.write_bytes(Dictionary(tuple(Entry(term, setups=("cli",)) for term in terms)).to_bytes())
+    dictionary.chmod(0o600)
+    calls = []
+
+    def respond(wire):
+        calls.append(fields(wire))
+        return streamed(200, {"text": "Observed"})
+
+    transport = HTTPTransport(transport=httpx.MockTransport(respond))
+    runner = TransportTools(duration=15)
+    run_command, plan_command = commands.run_command, commands.plan_command
+    monkeypatch.setattr(commands, "run_command", lambda argv: run_command(
+        argv, store=store, policy=policy, runner=runner, http_transport=transport))
+    monkeypatch.setattr(commands, "plan_command", lambda argv: plan_command(argv, policy=policy, runner=runner))
+    base = [request["source.location"], "--model", ROUTE, "--set", "regions.mode=off", "--set", "audio.chunk_seconds=8",
+            "--retention", "none", "--keyword", terms[0], "--keyword", terms[0], "--json"]
+
+    def invoke(operation, options, code=0):
+        assert cli.main([operation, *base, *options]) == code
+        return json.loads(capsysbinary.readouterr().out)
+
+    quote = invoke("plan", [])
+    cap = quote["cost"]["estimated_usd"]
+    assert cap == pytest.approx(40 * .25 / 3600)
+    assert quote["plan"]["passes"][0]["routes"][0]["tariff"]["keyterm_count"] == 101
+    low = ["--max-cost", str(cap - 1e-9)]
+    denied = invoke("plan", low, 4)
+    skipped = next(item for item in denied["plan"]["passes"][0]["skipped"] if item["route"] == ROUTE)
+    assert skipped["estimated_usd"] == cap
+    assert invoke("run", low, 4)["status"] == "unavailable"
+    assert calls == []
+    assert invoke("run", ["--max-cost", str(cap)])["status"] == "succeeded"
+    assert [[value.decode() for key, value in call if key == "keyterms"] for call in calls] == [list(terms)] * 2
+
+    layers = ["--layer", "text=require"]
+    layered = invoke("plan", layers)
+    assert layered["cost"]["estimated_usd"] == cap
+    assert layered["plan"]["layer_plan"]["passes"][0]["estimated_usd"] == cap
+    assert invoke("run", [*layers, "--max-cost", str(cap)])["status"] == "succeeded"
+    assert [[value.decode() for key, value in call if key == "keyterms"] for call in calls] == [list(terms)] * 4
+
+    # With no recipient permission, explicit one-off hints still reach Scribe.
+    settings.write_text('[setups.cli.dictionary]\nrecipients = []\n')
+    denied_quote = invoke("plan", [])
+    different_cap = denied_quote["cost"]["estimated_usd"]
+    assert different_cap == pytest.approx(17 * .25 / 3600)
+    assert invoke("run", ["--max-cost", str(different_cap)])["status"] == "succeeded"
+    assert [[value for key, value in call if key == "keyterms"] for call in calls[4:]] == [[terms[0].encode()]] * 2
+
+    settings.write_text(f'[setups.cli.dictionary]\nrecipients = ["{ROUTE}"]\n')
+    dictionary.write_bytes(Dictionary((Entry("Invalid [keyterm]"),)).to_bytes())
+    assert invoke("plan", [], 2)["status"] == "refused"
+    assert invoke("run", [], 2)["status"] == "refused"
+    assert len(calls) == 6
+
+
+def test_dictionary_scribe_verbatim_text_and_source_word_evidence(scribe, monkeypatch, capsysbinary):
+    """Phrase edits render inside exact speaker/event fragments while native words stay with the source."""
+    request, policy, store = scribe
+    for term, flag, alias in (("Sevenfold", "--mishearing", "7"), ("Foldmark", "--unambiguous", "fold mark"),
+                              ("Café", "--unambiguous", "cafê")):
+        assert cli.main(["dictionary", "add", term, "--language", "por", flag, alias]) == 0
+    original = "\t7  fold mark!  \n(laugh)\u00a0cafê!  "
+    corrected = "\t7  Foldmark!  \n(laugh)\u00a0Café!  "
+    payload = {"text": original, "language_code": "por", "words": [
+        {"type": kind, "text": text, "start": n, "end": n + .5, "speaker_id": speaker, "logprob": -.25}
+        for n, (kind, text, speaker) in enumerate((("word", "7", "A"), ("word", "fold", "A"), ("word", "mark!", "A"),
+                                                   ("audio_event", "(laugh)", "A"), ("word", "cafê!", "B")))]}
+
+    transport = HTTPTransport(transport=httpx.MockTransport(lambda _: streamed(200, payload)))
+    run_command = commands.run_command
+    monkeypatch.setattr(commands, "run_command", lambda argv: run_command(
+        argv, store=store, policy=policy, runner=TransportTools(duration=8), http_transport=transport))
+    base = ["run", request["source.location"], "--model", ROUTE, "--set", "regions.mode=off",
+            "--speakers", "prefer", "--word-confidence", "optional", "--json"]
+    capsysbinary.readouterr()
+    assert cli.main([*base, "--retention", "none"]) == 0
+    simple = json.loads(capsysbinary.readouterr().out)
+    assert simple["text"] == "".join(row["text"] for row in simple["segments"]) == corrected
+    assert cli.main([*base, "--bundle-dir", request["output.bundle_dir"]]) == 0
+    result = json.loads(capsysbinary.readouterr().out)
+    assert result["text"] == original
+    original_dir = Path(result["bundle"]["path"])
+    attempt, = [r.data for r in records(original_dir) if r.kind == "cloud-request"]
+    assert json.loads(read_bytes(original_dir / attempt["response"]["path"]))["text"] == original
+    contribution = result["dictionary_correction"]
+    assert contribution["state"] == "succeeded"
+    directory = Path(contribution["bundle"]["path"])
+    assert verify_bundle(directory) == ()
+    assert cli.main(["evidence", "view", str(directory), "--manifest-sha256",
+                     contribution["bundle"]["manifest_sha256"]]) == 0
+    view = json.loads(capsysbinary.readouterr().out)
+    source, = [r for r in view["readings"] if r["id"] == view["primary_reading_id"]]
+    edited, = [r for r in view["readings"] if r["id"] == contribution["projection_id"]]
+    assert source["text"] == original and edited["text"] == corrected
+    assert source["utterances"][0]["words"][1]["confidence"]["value"] == -.25
+    assert all(not row["words"] for row in edited["utterances"])
+    transform, = [r.data for r in records(directory) if r.kind == "transcript-correction"]
+    assert [item["span"] for item in transform["edits"]] == [[4, 13], [0, 4]]
+    assert [item["output_span"] for item in transform["edits"]] == [[4, 12], [0, 4]]
+    assert [item["before"] for item in transform["candidates"]] == ["7"]
+    assert transform["projection"]["sha256"] == source["member"]["sha256"]
+
+    del payload["language_code"]
+    assert cli.main([*base, "--retention", "none", "--language", "por"]) == 0
+    assert json.loads(capsysbinary.readouterr().out)["text"] == original
+
+
+@pytest.mark.parametrize("ceiling,scribe_posts", [(.003, 1), (.004, 2)])
+def test_personal_keyterms_continuation_and_retry_share_ceiling(scribe, monkeypatch, mocked_wait, ceiling, scribe_posts):
+    """A relay continuation sends personal terms only to Scribe and reserves the minimum on every attempt."""
+    from ai_transcribe.dictionary import Dictionary, Entry
+    from ai_transcribe.settings import settings_path
+
+    request, policy, _ = scribe
+    relay = "openrouter:microsoft/mai-transcribe-2"
+    monkeypatch.setenv("AI_TRANSCRIBE_OPENROUTER_API_KEY", "synthetic-openrouter-sentinel")
+    view = catalog.read_view()
+    routes = tuple(view.candidate(*route.split(":", 1)) for route in (relay, ROUTE))
+    monkeypatch.setattr(catalog, "PRESETS", {**catalog.PRESETS,
+        "balanced": replace(catalog.PRESETS["balanced"], candidates=routes)})
+    settings = settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(f'[setups.cli.dictionary]\nrecipients = ["{relay}", "{ROUTE}"]\n')
+    terms = [f"Synthetic{i:03}" for i in range(101)]
+    dictionary = settings.with_name("dictionary.json")
+    dictionary.write_bytes(Dictionary(tuple(Entry(term, recipients=(ROUTE,)) for term in terms)).to_bytes())
+    dictionary.chmod(0o600)
+    calls = []
+
+    def respond(wire):
+        calls.append(wire.url.host)
+        if wire.url.host == "openrouter.ai":
+            assert not any(term.encode() in wire.content for term in terms)
+            if len(calls) == 1:
+                return streamed(200, {"text": "First reading", "cost": .0006})
+            return streamed(429, {"error": {}}, headers={"retry-after": "2"})
+        assert [value.decode() for name, value in fields(wire) if name == "keyterms"] == terms
+        if len(calls) == 3:
+            return streamed(429, {"detail": {"status": "too_many_requests"}})
+        return streamed(200, {"text": "Remaining reading"})
+
+    scoped = resolve(setup="cli", call={"source.location": request["source.location"], "output.bundle_dir": request["output.bundle_dir"],
+        "regions.mode": "off", "audio.chunk_seconds": 8, "routing.prefer": "cloud", "routing.fallback": False,
+        "routing.sort": "preset", "cloud.retry_max_attempts": 2, "cloud.retry_rate_limit_max_attempts": 2,
+        "cloud.retry_wait_cap_seconds": 1, "cloud.retry_base_seconds": 0, "cloud.pacing_max_interval_seconds": 0,
+        "cloud.max_cost_usd": ceiling})
+    result, directory = dispatch((scoped, policy, scribe[2]), respond, duration=15)
+    attempts = [r.data for r in records(directory) if r.kind == "cloud-request" and r.data["requested_model"] == "scribe_v3"]
+    observed = [(r.get("estimated_cost_usd"), r.get("wait_reason"), r["interval"]["input_start"],
+                 r["interval"]["input_end"]) for r in attempts]
+    assert calls == ["openrouter.ai"] * 2 + ["api.elevenlabs.io"] * scribe_posts, observed
+    assert result.status.processing is (Processing.SUCCEEDED if scribe_posts == 2 else Processing.FAILED)
+    assert len(attempts) == scribe_posts
+    assert all(r["estimated_cost_usd"] == pytest.approx(20 * .25 / 3600) for r in attempts), observed
+    first = min(attempts, key=lambda row: row["attempt_number"])
+    assert first["retry_scheduled"] is (scribe_posts == 2)
+    if scribe_posts == 1:
+        assert first["wait_reason"] == "cost-ceiling-exceeded"

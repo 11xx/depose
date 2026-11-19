@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from . import _durability as disk
-from .corrections import CorrectionRule, CorrectionRules
+from .corrections import LITERAL_TOKENIZER, LITERAL_UNICODE_POLICY, CorrectionRule, CorrectionRules
 from .domain import Sha256, Wire, json_bytes
 from .keys import looks_like_key
 from .settings import settings_path, shown_name
@@ -74,9 +74,11 @@ class Entry(Wire):
     def rules(self):
         for action, words in (("apply", self.unambiguous), ("candidate", self.mishearings)):
             for word in words:
+                if not _term(word):
+                    raise ValueError("expected a printable mishearing of up to 256 characters")
                 identity = Sha256.of(json_bytes([self.to_dict(), action, word]))
                 yield CorrectionRule(f"dictionary-{identity}", (self.language,) if self.language else (),
-                                     word, "ascii-insensitive", self.term, "personal-dictionary", action)
+                                     word, "unicode-insensitive", self.term, "personal-dictionary", action)
 
 
 @dataclass(frozen=True)
@@ -97,18 +99,23 @@ class Dictionary(Wire):
             for rule in entry.rules():
                 match = rule.key(rule.match)
                 prior = by_match.setdefault(match, [])
-                if any(not entry.setups or not setups or set(entry.setups).intersection(setups) for setups in prior):
-                    raise ValueError("a mishearing has overlapping setup scopes")
-                prior.append(entry.setups)
+                if any(_overlapping_scopes(entry, other) for other in prior):
+                    raise ValueError("a mishearing has overlapping setup and language scopes")
+                prior.append(entry)
                 if rule.action == "apply":
-                    by_replacement.setdefault(rule.key(rule.replacement), []).append(entry.setups)
+                    by_replacement.setdefault(rule.key(rule.replacement), []).append(entry)
         for match, targets in by_replacement.items():
-            if any(not source or not target or set(source).intersection(target)
-                   for source in by_match.get(match, ()) for target in targets):
-                raise ValueError("a replacement also matches a mishearing in an overlapping setup")
+            if any(_overlapping_scopes(source, target) for source in by_match.get(match, ()) for target in targets):
+                raise ValueError("a replacement also matches a mishearing in an overlapping scope")
 
     def for_setup(self, setup):
         return tuple(entry for entry in self.entries if not entry.setups or setup in entry.setups)
+
+
+def _overlapping_scopes(first, second):
+    same_language = not first.language or not second.language or first.language == second.language
+    same_setup = not first.setups or not second.setups or not set(first.setups).isdisjoint(second.setups)
+    return same_language and same_setup
 
 
 @contextmanager
@@ -191,7 +198,8 @@ def correction_rules(setup):
 
 
 def _rules(entries):
-    return CorrectionRules(tuple(rule for entry in entries for rule in entry.rules()))
+    return CorrectionRules(tuple(rule for entry in entries for rule in entry.rules()),
+                           tokenizer=LITERAL_TOKENIZER, unicode_policy=LITERAL_UNICODE_POLICY)
 
 
 def _possible_recipients(request, allowed):
@@ -234,20 +242,31 @@ def resolve(request, allowed):
     return request.with_dictionary(terms, rules if rules.rules else None)
 
 
+def _terms(candidate, request):
+    if candidate is None or not request["hints.dictionary_terms"]:
+        return ()
+    return dict(request["hints.dictionary_terms"]).get(f"{candidate.backend}:{candidate.model}", ())
+
+
+def effective_keywords(candidate, request, kind, *, deduplicate=False):
+    explicit = request["hints.keywords"]
+    personal = _terms(candidate, request) if kind == "keywords" else ()
+    return tuple(dict.fromkeys((*explicit, *personal))) if personal or deduplicate else explicit
+
+
 def options(candidate, context):
     """Map optional terms onto the actual recipient's wire options at every upload."""
-    if not context.policy.request["hints.dictionary_terms"]:
-        return context
-    kind = control(candidate)
-    if kind is None:
-        return context
-    route = f"{candidate.backend}:{candidate.model}"
-    terms = dict(context.policy.request["hints.dictionary_terms"]).get(route)
-    if not terms:
-        return context
+    request = context.policy.request
+    from .adapters.cloud import CLOUD
+    adapter = CLOUD.get(candidate.backend) if candidate is not None else None
+    keywords = getattr(adapter, "effective_keywords", None)
+    if keywords is not None:
+        return replace(context, keywords=keywords(candidate, request))
+    kind = control(candidate) if request["hints.dictionary_terms"] else None
     if kind == "keywords":
-        return replace(context, keywords=tuple(dict.fromkeys((*context.keywords, *terms))))
-    if context.speakers and candidate.capabilities.diarization:
+        return replace(context, keywords=effective_keywords(candidate, request, kind))
+    terms = _terms(candidate, request) if kind == "prompt" else ()
+    if not terms or context.speakers and candidate.capabilities.diarization:
         return context
     hint = "Expected vocabulary: " + json.dumps(terms, ensure_ascii=False)
     return replace(context, prompt=f"{context.prompt}\n\n{hint}" if context.prompt else hint)

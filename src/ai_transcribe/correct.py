@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ._archive import read_bytes
 from .attribution import hydrate, read_map
-from .corrections import CorrectionRules, correct_text
+from .corrections import LITERAL_TOKENIZER, CorrectionRules, correct_text
 from .domain import (ChunkPlan, Classification, ContextCurrency, CoverageState, ErrorCode, EvidenceRecord, IdKind,
                      OpaqueId, Problem, Processing, Producer, ProviderEnvelope, ProviderFailure, Reference, ReferenceIntegrity,
                      ResultKind, Selection, Sha256, Status, Utterance, json_bytes)
@@ -160,8 +160,14 @@ def _apply(header, rows, rules, read, inventory, projection_sha256):
         except ValueError as exc:
             raise invalid("rules", f"Correction rules refuse utterance {row.id}: {exc}") from exc
         if result["edits"]:
-            words, owners[str(row.id)] = _corrected_words(row, result["edits"])
-            corrected[row.id] = replace(row, text=result["text"], words=words)
+            if rules.tokenizer == LITERAL_TOKENIZER:
+                # A phrase edit has text spans. Native words belong to the source reading.
+                words = ()
+                for edit in result["edits"]:
+                    edit["word_index"] = None
+            else:
+                words, owners[str(row.id)] = _corrected_words(row, result["edits"])
+            corrected[str(row.id)] = replace(row, text=result["text"], words=words)
         if result["edits"] or result["candidates"]:
             entries.append({"utterance_id": str(row.id), "language": language,
                             "source_text_sha256": str(Sha256.of(row.text.encode("utf-8"))),
@@ -308,9 +314,10 @@ def _publish(request, attempt, writer, records, manifest_ref):
     units = []
     for unit in prior.data["units"]:
         owned = corrected_words.get(unit["utterance_id"])
-        if owned is not None:
-            unit = {**unit, "text": transformation_ref.to_dict(),
-                    "words": [{**w, "text": transformation_ref.to_dict()} if w["index"] in owned else w for w in unit["words"]]}
+        if unit["utterance_id"] in corrected:
+            words = ([{**w, "text": transformation_ref.to_dict()} if w["index"] in owned else w for w in unit["words"]]
+                     if owned is not None else [])
+            unit = {**unit, "text": transformation_ref.to_dict(), "words": words}
         units.append(unit)
     selection_ref = record(writer, EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "layer-selection", PRODUCER, prior.options,
         Status(Processing.SUCCEEDED), tuple(dict.fromkeys((*prior.references, transformation_ref))),
@@ -323,8 +330,8 @@ def _publish(request, attempt, writer, records, manifest_ref):
         options={**options, "layer_selection": selection_ref.to_dict(), "source_projection": projection_ref.to_dict(),
                  "correction": transformation_ref.to_dict()})
     def output(row):
-        if row.id in corrected:
-            row = replace(corrected[row.id], references=(*row.references, transformation_ref))
+        if str(row.id) in corrected:
+            row = replace(corrected[str(row.id)], references=(*row.references, transformation_ref))
         return replace(row, references=swap(row.references), reference_set=None)
     corrected_rows = [output(r) if isinstance(r, Utterance) else r for r in rows]
     corrected_ref = published(writer.add_projection(corrected_header, corrected_rows), "projection")

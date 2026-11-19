@@ -27,7 +27,7 @@ from .cloud_pacing import PACER
 from . import keys
 from .domain import (EngineLimits, ErrorCode, EvidenceRecord, Gap, IdKind, OpaqueId,
                      PlanInterval, Problem, Processing, Producer, ProviderFailure,
-                     Sha256, Status, json_bytes)
+                     Sha256, Status, cost_upper_bound, json_bytes)
 from .engines import EngineResult, ResponseSource
 from .jobs import AttemptOutcome
 from .segment import MIN_REGION_SECONDS, PlannedAudio, _same_reference, minimum_samples, partition_samples
@@ -308,14 +308,15 @@ def _candidate(route, context):
     return view.candidate(route.backend, route.model)
 
 
-def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view, upload_seconds=None, remaining=()):
+def _admit_price(route, context, chunk, refs, *, first_chunk, pinned_view, term_count, upload_seconds=None, remaining=()):
     view = pinned_view if pinned_view is not None else catalog.read_view()
     snapshot = view.snapshot
     candidate = view.candidate(route.backend, route.model)
     if upload_seconds is None:
         upload_seconds = chunk.input_end - chunk.input_start
     price, cost, check = cloud_price(candidate, Audio(route.cost.duration_seconds), context.policy, snapshot,
-                                   view.digest, upload_seconds=upload_seconds, uploads=remaining)
+                                   view.digest, upload_seconds=upload_seconds, uploads=remaining,
+                                   term_count=term_count)
     tariff = price.get("tariff", {})
     billable = tariff.get("request_billable_seconds", upload_seconds)
     estimate = estimate_usd(billable, cost.usd_per_minute) if check.passed else None
@@ -526,11 +527,6 @@ class CloudEngine:
                                    monotonic=time.monotonic(), wall=time.time(), retained=not withheld(response))
             return response, learned
 
-    def request(self, route, audio, extension, context):
-        from .dictionary import options
-        candidate = _candidate(route, context)
-        return self.adapter.request(candidate, AudioPayload(audio, extension), options(candidate, context))
-
     def native(self, candidate, raw, chunk, request_data, context=None):
         route = f"{candidate.backend}:{candidate.model}" if candidate is not None else self.adapter.backend
         reading = self.adapter.read(route, raw, candidate=candidate,
@@ -539,6 +535,7 @@ class CloudEngine:
         return list(reading.segments)
 
     def infer(self, route, context, fallback_reason):
+        from .dictionary import options as dictionary_options
         from .stage_tools import json_object
 
         if context.original_format is None:
@@ -553,6 +550,7 @@ class CloudEngine:
         status, unavailable, problems = Processing.SUCCEEDED, None, []
         started_at = time.time()
         candidate = _candidate(route, context)
+        wire_options = dictionary_options(candidate, context)
         pinned_view = context.policy.catalog_view if candidate.explicit_only else None
         durations = ()
         if len(planned.plan.chunks) > 1 and getattr(self.adapter, "tariff", None):
@@ -563,7 +561,8 @@ class CloudEngine:
         for index, (chunk, adaptation) in enumerate(zip(planned.plan.chunks, adaptations)):
             context.progress("chunk", route=route.id, chunk=index + 1, chunks=len(planned.plan.chunks))
             upload_seconds = durations[index] if durations else None
-            admission = {"upload_seconds": upload_seconds, "remaining": tuple(remaining.items())}
+            admission = {"upload_seconds": upload_seconds, "remaining": tuple(remaining.items()),
+                         "term_count": len(wire_options.keywords)}
             request_estimate, retry_estimate, price_ref, problem, public_price = yield from _admit_price(
                 route, context, chunk, refs, first_chunk=index == 0, pinned_view=pinned_view, **admission)
             if problem is not None:
@@ -577,7 +576,7 @@ class CloudEngine:
                                context.work / f"transport-{adaptation['audio_sha256']}.{adaptation['format']}")
             if str(Sha256.of(audio)) != adaptation["audio_sha256"] or len(audio) != adaptation["bytes"]:
                 raise invalid("transport", "Upload bytes differ from the transport plan")
-            request = self.request(route, audio, adaptation["format"], context)
+            request = self.adapter.request(candidate, AudioPayload(audio, adaptation["format"]), wire_options)
             if context.request_retention == "full":
                 request_ref = (yield from publish_bytes(request.body, extension="bin",
                                                                 role="http-request-body", field="http-request"))
@@ -932,8 +931,14 @@ def continue_rate_limited(route, result, context, candidates, transport, on_fall
         plan_ref = yield from record_to(EvidenceRecord(plan.id, "cloud-continuation-plan", PRODUCER,
             plan.options, Status(Processing.SUCCEEDED), plan.references, {"plan": plan.to_dict()}))
         seconds = sum(c.input_end - c.input_start for c in remaining)
-        next_route = replace(next_route, cost=replace(next_route.cost, duration_seconds=seconds,
-            estimated_usd=estimate_usd(seconds, next_route.cost.usd_per_minute)))
+        rate = next_route.cost.usd_per_minute
+        tariff = next_route.price_evidence.get("tariff")
+        if tariff:
+            uploads = Counter(c.input_end - c.input_start for c in remaining)
+            estimate = cost_upper_bound(upload_reservation(uploads.items(), rate, tariff["minimum_billable_seconds"]))
+        else:
+            estimate = estimate_usd(seconds, rate)
+        next_route = replace(next_route, cost=replace(next_route.cost, duration_seconds=seconds, estimated_usd=estimate))
         failure = result.problems[-1] if result.problems else result.unavailable
         yield from on_fallback(route, next_route, failure, price_ref)
         next_context = replace(context, planned=PlannedAudio(plan, plan_ref), price_ref=price_ref)

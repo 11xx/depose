@@ -240,8 +240,10 @@ def fixed_uploads(duration, width_seconds):
     return tuple((length / SAMPLE_RATE, copies) for length, copies in lengths)
 
 
-def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
-                snapshot_digest: Sha256, *, upload_seconds=None, uploads=()) -> tuple[dict, CostEstimate, EligibilityCheck]:
+def cloud_price(
+    row, query: Audio, policy: ProviderPolicy, snapshot: dict, snapshot_digest: Sha256, *,
+    upload_seconds=None, uploads=(), term_count=None,
+) -> tuple[dict, CostEstimate, EligibilityCheck]:
     """A cloud row's price evidence, estimate and price check at the rate charged on the policy's date.
 
     A promotion is charged through its last day and the standard rate after it. The evidence of a row
@@ -257,12 +259,14 @@ def cloud_price(row, query: Audio, policy: ProviderPolicy, snapshot: dict,
 
     rate = per_minute(charged.usd_per_1000min)
     duration = query.duration_seconds
-    tariff = getattr(CLOUD.get(row.backend), "tariff", None)
-    terms = len(policy.request["hints.keywords"])
+    adapter = CLOUD.get(row.backend)
+    tariff = getattr(adapter, "tariff", None)
     details, reservation = {}, None
     if tariff is not None and charged.usd_per_1000min is not None:
         exact = Fraction(str(charged.usd_per_1000min)) / 1000
-        adjusted, duration, details = tariff(exact, duration, terms)
+        if term_count is None:
+            term_count = len(adapter.effective_keywords(row, policy.request))
+        adjusted, duration, details = tariff(exact, duration, term_count)
         rate = cost_upper_bound(adjusted)
         if upload_seconds is None:
             uploads = fixed_uploads(query.duration_seconds, policy.request["audio.chunk_seconds"])
@@ -319,7 +323,7 @@ def _cloud_routes(query, policy, view):
         capabilities = row.capabilities
         segment = timing_basis(row, "segment", policy)
         word = timing_basis(row, "word", policy)
-        supported = (input_error(row.backend, request) is None
+        supported = (input_error(row.backend, request, row) is None
                      and (policy.timing != "segment" or segment != "chunk-only")
                      and (policy.timing != "word" or word == "native" or _aligner_available(policy))
                      and (request["hints.prompt"] is None or capabilities.prompt)

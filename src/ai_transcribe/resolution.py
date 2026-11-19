@@ -238,7 +238,8 @@ def _resolve_plan(policy, duration_seconds, route, dynamic, *, layer_pool=False)
                      arguments={"selection": {"route": route, "preset": preset, "backend": backend, "use_case": use_case}},
                      remaining_capabilities=("provider list", "local status", "models verify")),
     )
-    if explicit and not ordered and (dynamic or by_id[route].price_evidence["freshness"] == "stale"):
+    if explicit and not ordered and (dynamic or by_id[route].price_evidence["freshness"] == "stale"
+                                     or "tariff" in by_id[route].price_evidence):
         problems = (route_refusal(by_id[route]),)
     if not ordered and not policy.fallback and not explicit:
         refusal = first_refusal(plan)

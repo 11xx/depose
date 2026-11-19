@@ -1,17 +1,18 @@
 # Literal transcript correction rules
 
 `ai_transcribe.corrections` validates `ai-transcribe-correction-rules/1` JSON and
-returns single-token spelling/case edits and review candidates over an original
+returns literal spelling and case edits and review candidates over an original
 utterance. It is a pure library: no provider, credential, filesystem or network
 access. Rules are never discovered by converters or everyday render replay.
 
-The document pins tokenizer `ascii-letter-token/1` and Unicode policy
+A rule document pins a tokenizer and Unicode policy. The ASCII tokenizer,
+`ascii-letter-token/1`, uses
 `identity-codepoints-ascii-case/1`. The tokenizer accepts ASCII letter tokens only;
 all other code points remain identical. Each rule needs a unique id, `languages`
 (empty means unrestricted), `match`, `case_policy` (`exact` or
 `ascii-insensitive`), `replacement`, `reason`, and `action` (`apply` or
 `candidate`). `left` and `right` each accept at most three literal tokens.
-There are no regex, fuzzy, callback, domain-detection or multi-token rules.
+The ASCII tokenizer accepts only single-token rules.
 
 ```json
 {
@@ -30,15 +31,22 @@ There are no regex, fuzzy, callback, domain-detection or multi-token rules.
 }
 ```
 
+The [personal dictionary](personal-dictionary.md) uses tokenizer
+`unicode-bounded-literal/1` with policy `identity-codepoints-unicode-casefold/1`
+and case policy `unicode-insensitive`. It matches complete literals, including
+phrases, within one utterance. The matcher preserves source code-point offsets
+when folding case, skips protected code and identifiers, and leaves overlapping
+edits or edits that would trigger a second correction as candidates.
+
 `CorrectionRules.from_bytes` rejects unknown fields, duplicate JSON keys and rule
 ids. `correct_text` takes an exact source projection digest, utterance id and an
 attributable language. Language-scoped apply rules become candidates without an
-exact matching language; hints must not be passed as observed language. Context
+exact matching language; hints must not be passed as observed language. ASCII context
 stays inside the utterance and cannot cross a newline or use protected tokens.
-URLs, paths, emails, code spans, identifiers and non-ASCII chunks are protected
-conservatively. Edits use original code-point spans, with corrected spans, text
-hashes, rule ids, reasons and the snapshotted rules. Overlap and non-idempotent
-cascades refuse the entire result.
+ASCII rules also protect non-ASCII chunks and refuse overlapping or
+non-idempotent edits. Edits from either tokenizer use original code-point
+spans, with corrected spans, text hashes, rule IDs, reasons and the
+snapshotted rules.
 
 `correct_text` results alone do not certify coverage, timing or corrected
 evidence. Publication is the separate transform below.
@@ -53,8 +61,8 @@ corrected = result.data["corrected_projection_id"]
 ```
 
 ```bash
-ai-transcribe correct JOB_ID --rules /path/to/rules.json
-ai-transcribe correct /path/to/bundle --rules /path/to/rules.json \
+ai-transcribe evidence correct JOB_ID --rules /path/to/rules.json
+ai-transcribe evidence correct /path/to/bundle --rules /path/to/rules.json \
   --projection PROJECTION_ID --bundle-dir /path/to/correction
 ai-transcribe --render-only /path/to/correction
 ai-transcribe convert /path/to/correction --projection CORRECTED_PROJECTION_ID \
@@ -80,9 +88,9 @@ store as enrichment does. The same source, projection and rules replay the
 established job and publish nothing new. The default contribution directory is
 `corrections/<request digest>` beside the source bundle. The returned envelope
 names `bundle_dir`, the untransformed `projection_id` and the
-`corrected_projection_id`. Rules that overlap, cascade or edit a token that no
-single word holds refuse before submission with `invalid-request` on field
-`rules` or `projection`; so does a projection without a recorded layer selection.
+`corrected_projection_id`. ASCII rules that overlap, cascade or edit across existing word
+boundaries refuse before submission with `invalid-request` on
+`rules` or `projection`. Both tokenizers require a recorded layer selection.
 
 ### Completeness
 
@@ -121,14 +129,14 @@ The contribution inherits the source closure byte for byte and adds:
 member whose digest matches the contribution's binding.
 
 The corrected projection keeps utterance IDs, order, timing, speakers, region
-labels, coverage and review flags. Each edit replaces its token inside the one
-word whose text holds it and records that `word_index` (null for an utterance
-without words). Word count, order, ownership and intervals do not change, and
-words are never merged or split. In the corrected layer selection, corrected
-utterances and edited words name the transformation record as their text
-supplier; timing, language and speaker suppliers stay those of the source.
-A recognizer's confidence therefore stays with the text it recognized and
-never describes corrected text.
+labels, coverage and review flags. An ASCII edit replaces its token inside one
+word and records that `word_index` (null for an utterance without words).
+A Unicode literal edit carries source and output text spans, with
+`word_index: null` and no words on the edited utterance. In the corrected layer
+selection, corrected utterances and edited ASCII words name the transformation
+record as their text supplier. Timing, language and speaker suppliers stay
+those of the source. Recognizer confidence stays attached to the original
+reading.
 
 A language-scoped `apply` rule applies only where the utterance's window has
 an attributable language: an identified language from an `identify-language`

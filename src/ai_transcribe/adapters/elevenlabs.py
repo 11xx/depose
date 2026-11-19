@@ -20,12 +20,11 @@ KEYTERM_MINIMUM_THRESHOLD = 100
 KEYTERM_MINIMUM_SECONDS = 20
 
 
-def input_error(request):
+def input_error(request, terms):
     if request["hints.prompt"] is not None:
         return "Scribe does not accept a transcription prompt"
     if any(re.fullmatch(r"[a-zA-Z]{2,3}", code) is None for code in request["hints.languages"]):
         return "Scribe language hints must be two- or three-letter ISO 639 codes"
-    terms = request["hints.keywords"]
     if len(terms) > KEYTERM_LIMIT:
         return f"Scribe accepts at most {KEYTERM_LIMIT} keyterms"
     if any(not term.strip() or len(term) > 50 or len(term.split()) > 5
@@ -110,6 +109,14 @@ class ElevenLabsAdapter:
 
     input_error = staticmethod(input_error)
 
+    def dictionary_control(self, candidate):
+        return "keywords" if candidate.capabilities.keywords else None
+
+    def effective_keywords(self, candidate, request):
+        from ..dictionary import effective_keywords
+        return effective_keywords(candidate, request, self.dictionary_control(candidate) if candidate else None,
+                                  deduplicate=True)
+
     def plannable_layers(self, candidate, *, timing, speakers, mai_diarization):
         from ..catalog.features import AVAILABLE
 
@@ -160,7 +167,7 @@ class ElevenLabsAdapter:
         return None
 
     def request(self, candidate, source, options):
-        if reason := self.input_error(options.policy.request):
+        if reason := self.input_error(options.policy.request, options.keywords):
             raise invalid("request", reason)
         fields = {"model_id": candidate.model, "timestamps_granularity": "word",
                   "diarize": "true" if options.speakers else "false"}

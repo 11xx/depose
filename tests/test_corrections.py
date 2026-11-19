@@ -2,7 +2,9 @@ from dataclasses import replace
 
 import pytest
 
-from ai_transcribe.corrections import CorrectionRule, CorrectionRules, correct_text
+from ai_transcribe.corrections import (
+    LITERAL_TOKENIZER, LITERAL_UNICODE_POLICY, CorrectionRule, CorrectionRules, correct_text,
+)
 from ai_transcribe.domain import Sha256
 
 SOURCE = str(Sha256.of(b'projection'))
@@ -67,3 +69,25 @@ def test_schema_rejects_callbacks_regex_and_split_rewrites():
     value['regex'] = True
     with pytest.raises(ValueError):
         CorrectionRules.from_dict(value)
+
+
+
+def test_unicode_literal_folding_does_not_split_codepoints_or_create_new_edits():
+    """An expanded case fold still yields source offsets, and text that would cascade remains unchanged."""
+    def amend(text, *pairs):
+        rules = CorrectionRules(tuple(
+            CorrectionRule(f"test-{index}", (), before, "unicode-insensitive", after, "spelling", "apply")
+            for index, (before, after) in enumerate(pairs)
+        ), tokenizer=LITERAL_TOKENIZER, unicode_policy=LITERAL_UNICODE_POLICY)
+        return correct_text(text, rules, projection_sha256=SOURCE, utterance_id="utterance-1")
+
+    folded = amend("🍃 Straße; STRASSE", ("strasse", "Weg"), ("s", "X"))
+    assert folded["text"] == "🍃 Weg; Weg"
+    assert [item["span"] for item in folded["edits"]] == [[2, 8], [10, 17]]
+    assert amend("ß", ("s", "X"))["text"] == "ß"
+    overlap = amend("red blue green", ("red blue", "Crimson"), ("blue green", "Teal"))
+    assert overlap["text"] == "red blue green"
+    assert [item["candidate_reason"] for item in overlap["candidates"]] == ["overlapping-literals"] * 2
+    cascade = amend("old road", ("old", "New"), ("new road", "Lane"))
+    assert cascade["text"] == "old road"
+    assert cascade["candidates"][0]["candidate_reason"] == "non-idempotent-literals"
