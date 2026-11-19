@@ -38,8 +38,11 @@ def test_energy_conflict_duration_uses_reference_seconds_and_inclusive_cutoff(du
     speech_map = replace(speech_map, options={"disagreements": [
         conflict("silence-vs-learned", "speech", 0, duration)]})
     chunk = plan.chunks[0]
-    result = projection(plan, speech_map, [start(chunk), segment(chunk, start=.125, end=.375), end(chunk)],
-                        review=ReviewPolicy(region_conflict_min_seconds=threshold))
+    try:
+        result = projection(plan, speech_map, [start(chunk), segment(chunk, start=.125, end=.375), end(chunk)],
+                            review=ReviewPolicy(region_conflict_min_seconds=threshold))
+    except (IndexError, ValueError) as error:
+        pytest.fail(f"Qualified conflict spans lost their original review subject: {error}")
     flags = [f for f in result.flags if f.reason.startswith("region-conflict:")]
     assert bool(flags) is expected
     if expected:
@@ -76,9 +79,13 @@ def test_conflict_index_retains_later_long_spans_and_half_open_boundaries():
         conflict("silence-vs-learned", "speech", 0, 10),
         conflict("silence-vs-learned", "speech", 100, 200)]})
     chunk = plan.chunks[0]
-    result = projection(plan, speech_map, [start(chunk), segment(chunk, "before", start=.5, end=1.),
-        segment(chunk, "inside", start=1., end=1.5), segment(chunk, "point", start=1., end=1.),
-        segment(chunk, "after", start=2., end=2.), end(chunk)])
+    rows = [start(chunk), segment(chunk, "before", start=.5, end=1.),
+            segment(chunk, "inside", start=1., end=1.5), segment(chunk, "point", start=1., end=1.),
+            segment(chunk, "after", start=2., end=2.), end(chunk)]
+    try:
+        result = projection(plan, speech_map, rows)
+    except (IndexError, ValueError) as error:
+        pytest.fail(f"Qualified conflict spans lost their original review subject: {error}")
     reviewed = {f.utterance_id for f in result.flags if f.reason.startswith("region-conflict:")}
     assert [u.text for u in result.utterances if u.id in reviewed] == ["inside", "point"]
 
@@ -109,6 +116,7 @@ def test_lift_once_and_boundary_midpoint_ownership():
     assert result.utterances[1].words[0].start == pytest.approx(1.8)
     assert result.utterances[1].words[1].start == result.utterances[1].words[1].end == 3
     assert result.utterances[0].labels == speech_map.regions[0].labels
+    assert not any(f.reason.startswith(("unresolved-overlap:", "alignment-unmatched-unit:")) for f in result.flags)
 
 
 def test_aligned_intervals_use_sample_clock_and_preserve_null_units():
@@ -311,10 +319,18 @@ def test_timing_merge_retains_a_subthreshold_gap_without_an_omission_alarm():
     candidate = projection(plan, speech_map, [*left, start(b), segment(b, " boundary",
         words=[{"word": " boundary", "start": .51, "end": 1.5}], timing_origin="aligned"), end(b)])
     assert any(f.reason.startswith("empty-output-in-vocal-region:") for f in source.flags)
-    merged = merge_timing(source, candidate, raw_source=source, plan=plan)
-    gap, = merged.coverage
-    assert (gap.start, gap.end) == pytest.approx((6.4, 6.51))
-    assert not any(f.reason.startswith("empty-output-in-vocal-region:") for f in merged.flags)
+    for supplied, selected, flagged in (
+        (candidate, None, False),
+        (replace(candidate, omission_min_source_seconds=None), None, True),
+        (replace(candidate, omission_min_source_seconds=0), plan, False),
+    ):
+        try:
+            merged = merge_timing(source, supplied, raw_source=source, plan=selected)
+        except (AttributeError, TypeError, ValueError) as error:
+            pytest.fail(f"A retained gap lost its qualified omission rule: {error}")
+        gap, = merged.coverage
+        assert (gap.start, gap.end) == pytest.approx((6.4, 6.51))
+        assert any(f.reason.startswith("empty-output-in-vocal-region:") for f in merged.flags) is flagged
 
 
 def test_timing_merge_drops_omission_review_when_retained_words_cover_the_vocals():
@@ -500,7 +516,10 @@ def test_rejected_speaker_alignment_keeps_flags_on_restored_units():
                    for word, time in zip(right.split(), [0, .2, .4, 1.1, 1.4, 1.6, 1.8])]
     candidate = projection(plan, speech_map, [start(a), segment(a, left, words=left_words, timing_origin="aligned", word_joiner=" "), end(a),
         start(b), segment(b, right, words=right_words, timing_origin="aligned", word_joiner=" "), end(b)], text_ownership=False)
-    merged = merge_timing(source, candidate, raw_source=raw, plan=plan)
+    try:
+        merged = merge_timing(source, candidate, raw_source=raw, plan=plan)
+    except (TypeError, AttributeError) as error:
+        pytest.fail(f"Unusable speaker alignment did not preserve its prior reading: {error}")
     assert [u.text for u in merged.utterances] == ["An example", "telling you what it thinks", "it thinks next example"]
     assert any(f.reason.startswith("alignment-text-mapping-unavailable:") for f in merged.flags)
     assert {f.utterance_id for f in merged.flags} <= {u.id for u in merged.utterances}
@@ -648,6 +667,7 @@ def test_projection_language_hint_governs_number_equivalence():
     assert projection(plan, speech_map, rows).utterances[1].text == "1 red square next example"
     result = projection(plan, speech_map, rows, language="en")
     assert result.utterances[1].text == "next example"
+    assert "chunk_text_overlap" in result.header.options
     boundary, = result.header.options["chunk_text_overlap"]["boundaries"]
     assert boundary["normalized_units"] == ["1", "red", "square"]
 
@@ -727,7 +747,10 @@ def test_unclassified_incomplete_cores_keep_inference_gaps(outcome, expected):
     rows = [] if outcome == "not-started" else [start(a), segment(a)]
     if outcome in ("partial", "interrupted"):
         rows.append(end(a, outcome))
-    result = projection(plan, speech_map, rows)
+    try:
+        result = projection(plan, speech_map, rows)
+    except (AttributeError, KeyError, TypeError) as error:
+        pytest.fail(f"An unfinished worker core lost its partial coverage: {error}")
     assert [c.state for c in result.coverage] == [expected]
     assert len(result.utterances) == (0 if outcome == "not-started" else 1)
 
@@ -817,8 +840,14 @@ def test_projection_refuses_unqualified_worker_clocks_and_chunk_lifecycles():
     valid = (audio, {"record": "loaded"}, begin, item, finish)
     assert read(valid).completed_windows == (chunk.id,)
 
+    try:
+        narrow = read(({**audio, "sample_rate": 1}, {**begin, "sample_end": 2}, item, finish))
+    except ProviderFailure as error:
+        pytest.fail(f"The qualified one-hertz worker clock was refused: {error}")
+    assert narrow.completed_windows == (chunk.id,)
+
     def reject(rows, field, message, **options):
-        with pytest.raises((ProviderFailure, ValueError, TypeError, KeyError)) as raised:
+        with pytest.raises((ProviderFailure, ValueError, TypeError, KeyError, AttributeError)) as raised:
             read(rows, **options)
         error = raised.value
         assert type(error) is ProviderFailure
@@ -871,6 +900,7 @@ def test_projected_words_preserve_owned_fragments_metadata_and_exact_supplier_bo
     reference = Reference("records/source.json")
     result = project((audio, start(first), row, unowned, end(first), start(second), later, end(second)),
                      plan, speech_map, job_id=OpaqueId.mint(IdKind.JOB), references=(reference,))
+    assert len(result.utterances) == 2
     owned, boundary = result.utterances
     assert (owned.text, owned.start, owned.end, owned.timing_origin, owned.speaker) == (
         " allocated retained", 0, 1, TimingOrigin.ENGINE, "c0:speaker-a",
@@ -973,12 +1003,13 @@ def test_projection_gap_reviews_use_positive_overlap_and_classified_evidence():
     [chunk] = plan.chunks
     first, last = speech_map.regions
     middle = replace(first, id=OpaqueId.mint(IdKind.RECORD), start=.5, end=1.5, classification=Classification.SPEECH)
-    before = replace(first, end=.5)
+    before = replace(first, end=.5, labels=(RegionLabel("speech", P, .9),))
     after = replace(last, start=1.5, end=2)
-    farther = replace(last, start=2)
+    farther = replace(last, start=2, classification=Classification.UNKNOWN)
     mapped = replace(speech_map, options={
         "region_policy": {},
         "label_regions": [r.to_dict() for r in (before, middle, after, farther)],
+        "active_labels": {str(before.id): ["speech"]},
         "disagreements": [conflict("presence", "speech", 50, 150)],
         "selection_decisions": {str(last.id): {"reason": "synthetic decision"}},
     })
@@ -999,3 +1030,180 @@ def test_projection_gap_reviews_use_positive_overlap_and_classified_evidence():
     asserted_conflicts = [(flag.utterance_id, flag.coverage_id) for flag in result.flags
                           if flag.reason.startswith("region-conflict:")]
     assert asserted_conflicts == [(item.id, None)]
+    omissions = [flag.coverage_id for flag in result.flags if flag.reason.startswith("empty-output-in-vocal-region:")]
+    assert omissions == [result.coverage[1].id]
+
+
+def test_timing_merge_preserves_prior_text_without_an_independently_qualified_alignment():
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture([Classification.SPEECH])
+    [chunk] = plan.chunks
+    rows = [start(chunk), segment(chunk, "original text", start=None, end=None), end(chunk)]
+    prior = projection(plan, speech_map, rows)
+    raw = projection(plan, speech_map, rows, text_ownership=False)
+    timed = segment(chunk, "changed by discarded alignment", words=[{"word": "different", "start": .5, "end": 1}],
+                    timing_origin="aligned")
+    attempted = projection(plan, speech_map, [start(chunk), timed, end(chunk)], text_ownership=False)
+    unqualified = replace(attempted, header=replace(attempted.header,
+                          options={**attempted.header.options, "source_units": {}}))
+
+    for candidate in (projection(plan, speech_map, [start(chunk), end(chunk)]), unqualified):
+        try:
+            result = merge_timing(prior, candidate, raw_source=raw, plan=plan)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"An unqualified aligned window discarded retained text: {error}")
+        assert result.header.id == candidate.header.id
+        assert result.header.options == prior.header.options
+        assert result.records == prior.records
+
+
+def test_timing_merge_retains_speaker_identity_and_recomputes_reviews_for_joined_text():
+    from ai_transcribe.project import merge_timing
+
+    plan, speech_map = fixture([Classification.SPEECH, Classification.SPEECH])
+    left, right = plan.chunks
+
+    def native(chunk, text, speaker, speaker_id, **extra):
+        return segment(chunk, text, speaker=speaker, speaker_scope="chunk-local", speaker_id=speaker_id, **extra)
+
+    rows = [start(left), native(left, "first", "A", 1, start=None, end=None),
+            native(left, "second", "B", "2", start=None, end=None),
+            end(left), start(right), native(right, "original right", "C", 3, start=None, end=None), end(right)]
+    prior = projection(plan, speech_map, rows)
+    raw = projection(plan, speech_map, rows, text_ownership=False)
+    first, second, original_right = prior.utterances
+    left_words = [{"word": "first", "start": .5, "end": .75}, {"word": "second", "start": 1, "end": 1.25}]
+    right_words = [{"word": "different", "start": 1.25, "end": 1.5}]
+    aligned = segment(left, "first second", words=left_words, timing_origin="aligned", speaker="unknown")
+    unselected = segment(right, "unselected right", words=right_words, timing_origin="engine", speaker="unknown")
+    candidate = projection(plan, speech_map, [start(left), aligned, end(left), start(right), unselected, end(right)],
+                           text_ownership=False)
+    stale = ReviewFlag(OpaqueId.mint(IdKind.RECORD), first.id, P, "marker-phrase: removed native marker", ())
+    repeated = ReviewFlag(OpaqueId.mint(IdKind.RECORD), second.id, P, "repetition-loop: removed native repeat", ())
+    original_review = ReviewFlag(OpaqueId.mint(IdKind.RECORD), first.id, P, "native review", ())
+    retained_mapping = ReviewFlag(OpaqueId.mint(IdKind.RECORD), original_right.id, P,
+                                  "alignment-text-mapping-unavailable: prior pass", ())
+    source = replace(prior, flags=(*prior.flags, stale, repeated, original_review, retained_mapping))
+
+    def merge(**kwargs):
+        try:
+            return merge_timing(source, candidate, aligned_windows=(left.id,), **kwargs)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Qualified aligned units did not preserve source ownership: {error}")
+
+    for options in ({}, {"plan": plan}, {"raw_source": raw}, {"plan": plan, "raw_source": raw}):
+        result = merge(**options)
+        assert [(u.text, u.speaker) for u in result.utterances] == [("first", "A"), ("second", "B"), ("original right", "C")]
+        left_a, left_b, retained = result.utterances
+        assert (left_a.start, left_a.end, left_a.timing_origin) == (5.5, 5.75, TimingOrigin.ALIGNED)
+        assert (left_b.start, left_b.end, left_b.timing_origin) == (6, 6.25, TimingOrigin.ALIGNED)
+        expected_right = raw.utterances[-1] if "raw_source" in options else original_right
+        assert retained.id == expected_right.id
+        units = result.header.options["source_units"]
+        for actual, original, speaker_id in ((left_a, first, 1), (left_b, second, "2")):
+            assert units[str(actual.id)].get("speaker_scope") == "chunk-local"
+            assert units[str(actual.id)].get("speaker_id") == speaker_id
+            assert units[str(actual.id)]["source_utterance_id"] == str(original.id)
+        assert result.header.options.get("speaker_scope") == "chunk-local"
+        assert not ({stale.reason, repeated.reason} & {flag.reason for flag in result.flags})
+        assert {(flag.reason, flag.utterance_id) for flag in result.flags} >= {
+            (original_review.reason, left_a.id), (retained_mapping.reason, retained.id),
+        }
+        assert "chunk_text_overlap" in result.header.options
+
+    aligned_right = segment(right, "original right", speaker="announced supplier speaker",
+                            words=[{"word": "original", "start": 1.25, "end": 1.5},
+                                   {"word": "right", "start": 1.5, "end": 1.75}], timing_origin="aligned")
+    candidate = projection(plan, speech_map, [start(right), aligned_right, end(right)], text_ownership=False)
+    result = merge_timing(source, candidate, raw_source=raw, plan=plan)
+    assert [u.speaker for u in result.utterances] == ["A", "B", "C"]
+    units = result.header.options["source_units"]
+    retained = units[str(result.utterances[-1].id)]
+    assert retained.get("speaker_scope") == "chunk-local" and retained.get("speaker_id") == 3
+    assert retained["source_utterance_ids"] == [str(original_right.id)]
+
+    untimed = replace(first, start=None, end=None, timing_origin=TimingOrigin.UNTIMED)
+    legacy = replace(source, utterances=(untimed, second, original_right))
+    result = merge_timing(legacy, candidate, raw_source=raw)
+    assert [u.speaker for u in result.utterances] == ["B", "C", "A"]
+    assert result.utterances[-1].timing_origin is TimingOrigin.UNTIMED
+
+
+def test_projection_keeps_native_fragment_text_and_uses_worker_language_as_fallback():
+    plan, speech_map = fixture()
+    a, b = plan.chunks
+    rows = [start(a), segment(a, "An example one red square", start=None, end=None), end(a),
+            start(b), segment(b, "1 red square next example", start=None, end=None), end(b)]
+    for explicit, expected in ((None, "next example"), ("fr", "1 red square next example")):
+        result = projection(plan, speech_map, [{"record": "language", "language": "en"}, *rows], language=explicit)
+        assert result.utterances[1].text == expected
+
+    words = [
+        {"word": "native", "start": 1, "end": 1.25, "text_fragment": "field"},
+        {"word": "unowned", "start": 2, "end": 2.25, "text_fragment": " discarded"},
+    ]
+    for supplied, native, expected in ((words[:1], True, "original field"), (words, False, "native")):
+        row = segment(a, "original field", words=supplied, verbatim_fragments=native)
+        try:
+            projected = projection(plan, speech_map, [start(a), row, end(a)])
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Qualified fragments lost their native text ownership: {error}")
+        [utterance] = projected.utterances
+        assert utterance.text == expected and [word.text for word in utterance.words] == ["native"]
+        assert (utterance.start, utterance.end) == (6, 6.25)
+        assert not any(flag.reason.startswith("unresolved-overlap:") for flag in projected.flags)
+
+
+def test_projection_does_not_invent_labels_at_touching_or_unobserved_boundaries():
+    plan, speech_map = fixture([Classification.NON_SPEECH, Classification.SPEECH], clock=SampleClock(-1, .01))
+    a, b = plan.chunks
+    first, second = speech_map.regions
+    second = replace(second, labels=(RegionLabel("speech", P, .9),))
+    mapped = replace(speech_map, regions=(first, second))
+    rows = [start(a), segment(a, "ends at boundary", start=1, end=2), end(a),
+            start(b), segment(b, "starts at boundary", start=1, end=1.25),
+            segment(b, "extends outside core", start=2.75, end=3.25),
+            segment(b, "outside observation", start=3, end=3.25),
+            segment(b, "point at recording end", start=3, end=3), end(b)]
+    result = projection(plan, mapped, rows)
+    assert "speaker_scope" not in result.header.options
+    assert [u.region_ids for u in result.utterances] == [(first.id,), (second.id,), (second.id,), (), ()]
+    assert [[label.label for label in u.labels] for u in result.utterances] == [["music"], ["speech"], ["speech"], [], []]
+    nonvocal = [flag.utterance_id for flag in result.flags if flag.reason.startswith("text-in-non-vocal-region:")]
+    assert nonvocal == [result.utterances[0].id]
+    unresolved = [flag.utterance_id for flag in result.flags if flag.reason.startswith("unresolved-overlap:")]
+    assert unresolved == [result.utterances[2].id, result.utterances[3].id]
+
+
+def test_projection_only_reports_positive_input_context_for_unselected_regions():
+    plan, speech_map = fixture([Classification.NON_SPEECH] * 5,
+                               [Selection.NOT_SELECTED, Selection.SELECTED, Selection.NOT_SELECTED,
+                                Selection.SELECTED, Selection.NOT_SELECTED])
+    left, right = plan.chunks
+    excluded = speech_map.regions[2]
+    source = replace(speech_map, options={"selection_decisions": {str(excluded.id): {"reason": "qualified exclusion"}}})
+    for input_end, expected in ((4, []), (4.5, [{"window": left.id, "start": 9, "end": 9.5}])):
+        planned = replace(plan, chunks=(replace(left, input_end=input_end), replace(right, input_start=6)))
+        try:
+            result = projection(planned, source, [])
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            pytest.fail(f"Qualified selected cores lost their context ownership: {error}")
+        [coverage] = [c for c in result.coverage if (c.start, c.end) == (9, 11)]
+        assert coverage.decision == {"reason": "qualified exclusion", "context_only": expected}
+
+
+def test_projection_does_not_use_touching_detector_regions_to_fill_interior_coverage():
+    plan, speech_map = fixture([Classification.NON_SPEECH, Classification.UNCLASSIFIED, Classification.NON_SPEECH])
+    _, chunk, _ = plan.chunks
+    left, middle, right = speech_map.regions
+    trace = [start(chunk), segment(chunk, "retained", start=1.5, end=2.5), end(chunk)]
+    for classification in (Classification.UNCLASSIFIED, Classification.UNKNOWN, Classification.SPEECH):
+        regions = (left, replace(middle, classification=classification), right)
+        mapped = replace(speech_map, regions=regions, options={
+            "region_policy": {}, "label_regions": [region.to_dict() for region in speech_map.regions],
+        })
+        result = projection(plan, mapped, trace, text_ownership=False)
+        expected = [(7, 7.5), (8.5, 9)] if classification is Classification.SPEECH else []
+        assert [(gap.start, gap.end) for gap in result.coverage if gap.state is CoverageState.TRANSCRIBED_EMPTY] == expected
+        assert [unit.text for unit in result.utterances] == ["retained"]
