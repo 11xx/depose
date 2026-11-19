@@ -913,3 +913,144 @@ def test_atomic_publication_requires_write_progress_and_never_replaces_a_foreign
     finally:
         os.close(right)
         os.close(left)
+
+
+def test_bundle_writer_preserves_namespace_and_typed_lock_source_and_closure_failures(tmp_path, monkeypatch):
+    from ai_transcribe import evidence
+
+    directory = tmp_path / "owned"
+    with writer(directory) as output:
+        assert {path.name for path in directory.iterdir()} == {"files", "records", "projections"}
+        locking = evidence.fcntl.flock
+        with monkeypatch.context() as patch:
+            def blocked(*args, **options):
+                raise BlockingIOError("Synthetic competing lock")
+            patch.setattr(evidence.fcntl, "flock", blocked)
+            empty = tmp_path / "lock-witness"
+            with pytest.raises(ProviderFailure) as lock:
+                writer(empty)
+            assert lock.value.problem.code is ErrorCode.PUBLICATION_CONFLICT
+            assert empty.is_dir() and not list(empty.iterdir())
+        assert evidence.fcntl.flock is locking
+        with pytest.raises(ValueError, match="extension must be"):
+            output.add_chunks([b"invalid extension"], extension="Upper", role="example")
+        assert output.manifest.files == ()
+
+        def source_raises(error):
+            yield b"partial"
+            raise error
+
+        for issue in (OSError("input unavailable"), TypeError("invalid bytes"), ValueError("invalid source")):
+            with pytest.raises((ProviderFailure, UnboundLocalError, OSError, TypeError, ValueError)) as refused:
+                output.add_chunks(source_raises(issue), extension="bin", role="example")
+            assert isinstance(refused.value, ProviderFailure)
+            assert refused.value.problem.code is ErrorCode.INVALID_REQUEST
+            assert refused.value.problem.field.startswith("files/unavailable-record-")
+            assert output.manifest.files == output.manifest.gaps == ()
+
+        callback_failure = RuntimeError("Synthetic application exception")
+        with pytest.raises((ProviderFailure, RuntimeError)) as raised:
+            output.add_chunks(source_raises(callback_failure), extension="bin", role="example")
+        assert raised.value is callback_failure
+        assert not tuple(directory.rglob("*.partial"))
+
+        missing = output.add_bytes(b"will disappear", extension="bin", role="example")
+        assert missing is not None
+        (directory / missing.path).unlink()
+        with pytest.raises(ProviderFailure) as closure:
+            output.finish()
+        assert closure.value.problem.code is ErrorCode.BUNDLE_INVALID
+        assert not (directory / "manifest.json").exists()
+
+    def closed(action):
+        with pytest.raises((ValueError, OSError, ProviderFailure)) as failure:
+            action()
+        assert type(failure.value) is ValueError and str(failure.value) == "writer is closed"
+
+    closed(output.finish)
+    closed(lambda: output.add_bytes(b"late bytes", extension="bin", role="example"))
+
+    with writer(tmp_path / "corrupted-after-manifest") as output:
+        member = output.add_bytes(b"stable before manifest", extension="bin", role="example")
+        assert member is not None
+
+        def failed_compression(*args):
+            (output.directory / member.path).write_bytes(b"damaged by compression")
+            raise OSError("Synthetic compensation failure")
+
+        monkeypatch.setattr(evidence.archive, "compress_closure", failed_compression)
+        with pytest.raises(ProviderFailure) as failure:
+            output.finish()
+        assert failure.value.problem.code is ErrorCode.BUNDLE_INVALID
+        assert failure.value.problem.field.startswith("files[")
+
+
+def test_bundle_publication_checks_both_header_and_requested_projection_identity(tmp_path):
+    from dataclasses import replace
+
+    with writer(tmp_path / "bundle") as output:
+        segmentation, plan = record(kind=IdKind.SEGMENTATION), record(kind=IdKind.PLAN)
+        output.add_record(segmentation)
+        output.add_record(plan)
+        header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), output.manifest.job_id,
+                                  PRODUCER, (), segmentation.id, plan.id, {})
+        foreign = replace(header, job_id=OpaqueId.mint(IdKind.JOB))
+        different = OpaqueId.mint(IdKind.PROJECTION)
+        with pytest.raises(ValueError, match="projection job does not match publication"):
+            output.add_projection(foreign, ())
+        for key, document in ((different, header), (header.id, foreign)):
+            with pytest.raises(ValueError, match="projection identity does not match publication"):
+                output.add_projection_bytes(key, document.to_bytes())
+        assert output.manifest.projections == ()
+        saved = output.add_projection_bytes(header.id, header.to_bytes())
+        assert saved == Reference(f"projections/{header.id}.jsonl")
+        output.finish()
+    assert verify_bundle(output.directory) == ()
+
+
+def test_durable_sink_matches_latest_child_by_parent_and_payload_and_checks_file_identity(tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ai_transcribe.domain import json_bytes
+    from ai_transcribe.jobs import AttemptRecord
+    from ai_transcribe.pipeline.effects import File
+    from ai_transcribe.pipeline.retention import EvidenceSink
+    from ai_transcribe.stage_tools import ByteObservation
+
+    with writer(tmp_path / "bundle") as output:
+        job = output.manifest.job_id
+        parent = OpaqueId.mint(IdKind.ATTEMPT)
+        elsewhere = OpaqueId.mint(IdKind.ATTEMPT)
+
+        def attempted(owner, digest):
+            request = {"payload_sha256": digest}
+            return AttemptRecord(OpaqueId.mint(IdKind.ATTEMPT), job, "openai:example",
+                                 request, Sha256.of(json_bytes(request)), parent_id=owner)
+
+        original = attempted(parent, "expected")
+        latest = attempted(parent, "expected")
+        sibling = attempted(elsewhere, "expected")
+        another = attempted(parent, "other")
+        attempts = (original, latest, sibling, another)
+        store = SimpleNamespace(job_status=lambda identifier: SimpleNamespace(attempts=attempts))
+        sink = EvidenceSink(output, store=store, attempt=SimpleNamespace(job_id=job, id=parent))
+        assert sink.latest_dispatch("expected") is latest
+        assert sink.latest_dispatch("other") is another
+        assert sink.latest_dispatch("missing") is None
+        assert EvidenceSink(output, store=store, attempt=SimpleNamespace(job_id=job, id=elsewhere)).latest_dispatch(
+            "expected") is sibling
+
+        path = tmp_path / "source.bin"
+        payload = b"actual bytes"
+        path.write_bytes(payload)
+        expected = ByteObservation(Sha256.of(payload), len(payload))
+        effect = File(path, "bin", "synthetic-input", "source", expected, None)
+        ref, artifact = sink.retain(effect)
+        assert ref.path.read_bytes() == payload and artifact.sha256 == expected.sha256
+        for changed in (ByteObservation(Sha256.of(b"changed"), expected.bytes),
+                        ByteObservation(expected.sha256, expected.bytes + 1)):
+            with pytest.raises(ProviderFailure) as refused:
+                sink.retain(replace(effect, expected=changed))
+            assert refused.value.problem.code is ErrorCode.INVALID_REQUEST
+            assert refused.value.problem.field == "source"

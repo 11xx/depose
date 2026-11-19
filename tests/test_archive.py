@@ -412,3 +412,53 @@ def test_compress_closure_checks_both_boundaries_and_obeys_manifest_inventory(tm
     observe("verified")
     observe("wrong-before", damage="before")
     observe("wrong-after", damage="after")
+
+
+def test_logical_chunks_enforces_prefix_length_and_qualifies_compressed_ending():
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from ai_transcribe import _archive
+
+    plain = b"exact bytes"
+    assert b"".join(_archive.logical_chunks(BytesIO(plain), limit=len(plain))) == plain
+    with pytest.raises(OSError, match="exceeds logical byte limit"):
+        tuple(_archive.logical_chunks(BytesIO(plain), limit=len(plain) - 1))
+
+    compressed = _archive.zstd.ZstdCompressor().compress(plain)
+
+    def stream(parts):
+        return SimpleNamespace(read=lambda _: next(parts, b""))
+
+    assert b"".join(_archive.logical_chunks(stream(iter((_archive.PREFIX, compressed))), limit=len(plain))) == plain
+    for parts, message in (
+        ((_archive.PREFIX, compressed, b"trailing"), "Trailing compressed artifact bytes"),
+        ((_archive.PREFIX, compressed[:-1]), "Truncated compressed artifact"),
+        ((_archive.PREFIX, b"not a zstd frame"), "Invalid compressed artifact"),
+    ):
+        with pytest.raises(OSError, match=message):
+            tuple(_archive.logical_chunks(stream(iter(parts))))
+
+
+def test_regular_archive_descriptor_refuses_directory_member(tmp_path):
+    import os
+    from contextlib import suppress
+
+    from ai_transcribe import _durability
+
+    (tmp_path / "not-a-file").mkdir()
+    (tmp_path / "member").write_bytes(b"data")
+    parent = _durability.open_directory(tmp_path)
+    try:
+        with os.fdopen(_durability.open_regular(parent, "member"), "rb") as handle:
+            assert handle.read() == b"data"
+        try:
+            unexpected = _durability.open_regular(parent, "not-a-file")
+        except OSError as error:
+            assert str(error) == "expected regular file"
+        else:
+            with suppress(OSError):
+                os.close(unexpected)
+            pytest.fail("A directory was opened as an inventoried file")
+    finally:
+        os.close(parent)
