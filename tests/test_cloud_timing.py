@@ -499,3 +499,133 @@ def test_response_identity_cannot_qualify_timing_without_lookup():
     assert all(not row['words'] for row in native)
     with pytest.raises(TypeError, match='identity'):
         normalize(qualified(), raw, plan.chunks[0])
+
+
+def test_structured_request_selects_only_the_requested_qualification():
+    from ai_transcribe.adapters.openrouter_timing import structured_request
+
+    candidate = qualified()
+    base = candidate.structured_timing
+    speaker = replace(base, granularities=("segment",), top_level={"diarize": True})
+    clean = replace(base, granularities=("word",), provider_options={})
+    candidate = replace(candidate, speaker_timing=speaker, clean_timing=clean)
+
+    def shape(grains, **controls):
+        return {"response_format": "verbose_json", "timestamp_granularities": grains, **controls}
+
+    option = {"options": {"azure": {"diarization": {"enabled": True}}}}
+    default = shape(["segment", "word"], provider=option)
+    assert structured_request(candidate) == default
+    assert structured_request(candidate, speakers=True, timing="word") == default
+    assert structured_request(candidate, speakers=True, timing="segment", mai_diarization=False) == (
+        shape(["segment"], provider=option, diarize=True)
+    )
+    assert structured_request(replace(candidate, speaker_timing=None), speakers=True, timing="segment") == default
+    assert structured_request(candidate, clean=True) == shape(["word"])
+    assert structured_request(replace(candidate, explicit_only=True)) == {}
+    assert structured_request(candidate, mai_diarization=False) == shape(["segment", "word"], provider={"options": {"azure": {}}})
+    unqualified = replace(candidate, structured_timing=None, speaker_timing=None, clean_timing=None)
+    assert structured_request(unqualified, mai_diarization=False, speakers=True) == default
+    assert structured_request(replace(unqualified, backend="openai")) == {}
+    other_model = "example/other"
+    other = replace(candidate, model=other_model, structured_timing=replace(base, requested_model=other_model),
+                    speaker_timing=None, clean_timing=None)
+    assert structured_request(other, mai_diarization=False) == default
+    assert structured_request(other, speakers=True, timing="segment") == default
+    assert structured_request(replace(other, structured_timing=None)) == {}
+    assert structured_request(unqualified) == default
+
+
+def test_timing_observation_preserves_explicit_options_and_typed_identity():
+    from ai_transcribe.adapters.openrouter_timing import observation
+
+    candidate = qualified()
+    model = candidate.model
+    default = observation(candidate, {}, identity={"model": model, "provider": "Azure"})
+    assert default.requested_model == default.reported_model == model
+    assert default.reported_provider == "Azure"
+    assert default.provider_options == {"azure": {"diarization": {"enabled": True}}}
+    assert default.qualification is not None and "top_level" not in default.qualification
+    qualification = replace(candidate.structured_timing, top_level={"diarize": True})
+    explicit = observation(candidate, {}, identity={"model": 42, "provider": ["Azure"]},
+                           options={}, qualification=qualification)
+    assert (explicit.reported_model, explicit.reported_provider, explicit.provider_options) == (None, None, {})
+    assert explicit.qualification is not None and explicit.qualification.get("top_level") == {"diarize": True}
+    unqualified = observation(replace(candidate, structured_timing=None), {}, identity={})
+    assert unqualified.qualification is None
+
+
+def test_supplier_timing_units_distinguish_optional_missing_fields_and_typed_bounds():
+    from ai_transcribe.adapters.openrouter_timing import _TimingInvalid, _units
+
+    def units(raw, field="words", required=False):
+        return _units(raw, field, "word" if field == "words" else "text", 1, required)
+
+    assert units({"text": "a", "words": []}) == []
+    assert units({"text": "", "words": []}, required=True) == []
+    blank = [{"text": " ", "start": 0, "end": 0.5}]
+    assert units({"text": "a", "segments": blank}, field="segments") == []
+    assert units({"text": "", "segments": blank}, field="segments", required=True) == []
+    nested = [{"text": "a", "start": 0, "end": 0.75}, {"text": "b", "start": 0, "end": 0.5}]
+    assert units({"text": "a b", "segments": nested}, field="segments") == [
+        {**item, "_source_index": i} for i, item in enumerate(nested)
+    ]
+
+    same_bounds = [{"word": name, "start": 0, "end": 0.5} for name in ("a", "b")]
+    assert units({"text": "a b", "words": same_bounds}) == same_bounds
+
+    for field, value, reason in (
+        ("words", (), "missing-or-invalid-words"),
+        ("words", [[]], "invalid-words-text"),
+        ("words", [{"word": 7}], "invalid-words-text"),
+        ("segments", [[]], "invalid-segments-text"),
+        ("segments", [{"text": 7}], "invalid-segments-text"),
+    ):
+        with pytest.raises((_TimingInvalid, AttributeError, TypeError, KeyError)) as refusal:
+            units({"text": "a", field: value}, field=field)
+        assert type(refusal.value) is _TimingInvalid and str(refusal.value) == reason
+
+    for left, right in ((False, 1), (0, True), (10 ** 400, 1), (0, 10 ** 400),
+                       (float("nan"), 1), (0, float("inf"))):
+        with pytest.raises((_TimingInvalid, OverflowError)) as refusal:
+            units({"text": "a", "words": [{"word": "a", "start": left, "end": right}]})
+        assert type(refusal.value) is _TimingInvalid and str(refusal.value) == "out-of-range-words"
+
+
+def test_supplier_normalization_reports_exact_identity_and_retains_word_only_or_empty_results():
+    from types import SimpleNamespace
+    from ai_transcribe.adapters.openrouter_timing import normalize
+
+    chunk = SimpleNamespace(input_start=10, input_end=11)
+    candidate = qualified(("segment",))
+    identity = {"model": candidate.model, "provider": "Azure"}
+    segment = {"text": "hello", "start": 0.25, "end": 0.5}
+    raw = {"text": "hello", "segments": [segment]}
+    output, accepted = normalize(candidate, raw, chunk, identity=identity)
+    assert accepted.status == "accepted" and output[0]["start"] == 0.25
+    fallback, unqualified = normalize(replace(candidate, structured_timing=None), raw, chunk, identity=identity)
+    assert fallback == [{"text": "hello", "words": [], "word_joiner": " "}]
+    assert (unqualified.status, unqualified.reason) == ("unqualified", "route-not-qualified")
+    for changed_raw, observed_identity, reason in (
+        ({**raw, "provider": "Other"}, identity, "reported-provider-conflict"),
+        ({**raw, "text": None}, identity, "missing-transcript-text"),
+        ({**raw, "segments": [{**segment, "end": 1.25}]}, identity, "out-of-range-segments"),
+        (raw, {**identity, "provider": []}, "missing-reported-provider"),
+        (raw, {**identity, "provider": " "}, "missing-reported-provider"),
+    ):
+        output, degraded = normalize(candidate, changed_raw, chunk, identity=observed_identity)
+        assert (degraded.status, degraded.reason, output) == ("degraded", reason, fallback)
+
+    empty, accepted = normalize(candidate, {"text": "", "segments": []}, chunk, identity=identity)
+    assert empty == [] and accepted.status == "accepted"
+    words = [{"word": "hello", "start": 0.25, "end": 0.5}]
+    standalone, accepted = normalize(qualified(("word",)), {"text": "hello", "words": words}, chunk,
+                                     identity=identity)
+    assert accepted.status == "accepted"
+    assert standalone == [{"text": "hello", "words": words, "word_joiner": " ",
+                           "segment_timing_origin": "cloud-word-derived", "word_timing_origin": "native-cloud-word"}]
+    explicit_words = [{**words[0], "start": True, "end": 1}]
+    invalid = {**raw, "words": words, "segments": [{**segment, "words": explicit_words}]}
+    retained, degraded = normalize(qualified(), invalid, chunk, identity=identity)
+    assert degraded.reason == "out-of-range-words"
+    assert len(retained) == 1 and retained[0]["words"] == []
