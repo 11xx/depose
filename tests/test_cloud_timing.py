@@ -114,7 +114,9 @@ def test_recorded_timing_is_projected_or_explicitly_degraded(context, monkeypatc
 
 
 @pytest.mark.usefixtures("mocked_wait", "isolated_lookup_clock")
-def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(context, monkeypatch):
+@pytest.mark.landing_cases("private")
+@pytest.mark.parametrize("retention", ["private", "retained"])
+def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(context, monkeypatch, tmp_path, retention):
     """Each confirmed chunk of a word-timed job keeps native words, not only the first 64 lookups."""
     monkeypatch.setattr('ai_transcribe.cloud_generation._next_query', 0.0)
     monkeypatch.setattr('ai_transcribe.cloud_generation.time.sleep', lambda _: None)
@@ -130,10 +132,19 @@ def test_long_word_timed_job_keeps_native_words_beyond_the_untimed_lookup_cap(co
             lookups.append(identifier)
             return HTTPResponse(200, json.dumps({'data': {'id': identifier, 'api_type': 'stt',
                 'model': served['model'], 'provider_name': served['provider']}}).encode())
-    result = provide(request, store=store, policy=policy, runner=FakeTools(duration=65 * 2), http_transport=Transport())
-    assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
-    requests = next(row for row in records(Path(request["output.bundle_dir"]))
-                    if row.kind == 'cloud-generation-inference').data['requests']
+    if retention == "private":
+        from ai_transcribe.surface import execute_private
+
+        private = request.with_values({"output.retention": "none", "output.bundle_dir": None})
+        result = execute_private(private, tmp_path, policy=policy, runner=FakeTools(duration=65 * 2),
+                                 http_transport=Transport())
+        assert result.attempt.status.processing is Processing.SUCCEEDED, result.attempt.problems
+        requests = result.inference.data["requests"]
+    else:
+        result = provide(request, store=store, policy=policy, runner=FakeTools(duration=65 * 2), http_transport=Transport())
+        assert result.status.processing is Processing.SUCCEEDED, result.to_dict()
+        requests = next(row for row in records(Path(request["output.bundle_dir"]))
+                        if row.kind == 'cloud-generation-inference').data['requests']
     reasons = [TimingObservation.from_dict(r['timing']).reason for r in requests]
     assert reasons == [None] * 65
     assert len(set(lookups)) == 65
