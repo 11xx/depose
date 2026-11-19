@@ -860,3 +860,256 @@ def test_render_owns_primary_aliases_and_correction_by_verified_reading(tmp_path
     index = everyday._exports(directory)
     assert index["primary"]["projection_id"] == merged
     assert all((directory / path).exists() for path in index["sources"])
+
+
+def test_everyday_run_reuses_only_verified_job_handles_and_keeps_exact_custody(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_transcribe import custody
+    from ai_transcribe.domain import (
+        ErrorCode, EvidenceRecord, IdKind, Problem, Producer, ProviderEnvelope, ProviderFailure, Status, json_bytes,
+    )
+
+    job = OpaqueId.mint(IdKind.JOB)
+    producer = Producer("synthetic", "1")
+    storage_problem = Problem.make(ErrorCode.STORAGE_FAILURE, "Synthetic storage refusal")
+    corrupt_problem = Problem.make(ErrorCode.BUNDLE_INVALID, "Bad evidence digest", field="manifest.json")
+    attachment = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", producer, {}, Status(), (), {})
+    reading = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "inference", producer, {}, Status(), (), {})
+    manifest = EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), job, producer, Status(Processing.SUCCEEDED))
+
+    for label, source, keep, only_hold, pcm in (
+        ("reuse", "/example/input.webm", False, False, False),
+        ("checkpoint", "/example/input.webm", False, False, False),
+        ("keep", "/example/input.webm", True, False, False),
+        ("hold-http", "http://example.invalid/media", False, True, False),
+        ("hold-https", "https://example.invalid/media", False, True, False),
+        ("pcm", "/example/input.webm", False, False, True),
+        ("custody-failed", "/example/input.webm", True, False, False),
+        ("inconsistent", "/example/input.webm", False, False, False),
+        ("corrupt", "/example/input.webm", False, False, False),
+        ("no-export", "/example/input.webm", False, False, False),
+    ):
+        directory = tmp_path / label
+        initial = directory / "runs" / "retained" / "evidence"
+        initial.parent.mkdir(parents=True)
+        rendered = directory / "transcript.md"
+        request = resolve(call={"source.location": source, "custody.retain_source": keep,
+                                "custody.hold_only": only_hold, "evidence.reference_pcm": pcm})
+        index = {"job_id": str(job), "bundle": str(initial.relative_to(directory)),
+                 "request_sha256": everyday._signature(request, {})}
+        if label == "checkpoint":
+            index["request_sha256"] = "0" * 64
+        (directory / everyday.CURRENT).write_bytes(json_bytes(index))
+        dispatches, reused, deposits, checked, published = [], [], [], [], []
+        store = SimpleNamespace(has_job=lambda identifier: identifier == job,
+                                custody_locations=lambda identifier: [identifier],
+                                job_status=lambda identifier: identifier)
+        call = SimpleNamespace(timer=lambda phase, **_: dispatches.append(phase),
+                               reused=False, reuse=lambda evidence: reused.append(tuple(evidence)))
+        problem = (storage_problem, corrupt_problem) if label == "corrupt" else (
+            (storage_problem,) if label == "custody-failed" else ())
+        saved = ProviderEnvelope("job result", job, status=Status(Processing.SUCCEEDED), problems=problem,
+                                 data={"bundle_dir": str(initial if label != "inconsistent" else directory / "foreign")})
+
+        def job_result(identifier, *, store):
+            checked.append(identifier)
+            return saved
+
+        def deposit(bundle, **fields):
+            assert bundle == initial and fields["store"] is store
+            deposits.append((fields["source_path"], fields["keep_source"], fields["only_hold"], fields["keep_pcm"]))
+            has_problem = label == "custody-failed"
+            return ProviderEnvelope("evidence deposit", job,
+                status=Status(Processing.UNAVAILABLE if has_problem else Processing.SUCCEEDED),
+                problems=(storage_problem,) if has_problem else (), data={"reused": not has_problem})
+
+        def records(bundle, envelope):
+            assert bundle == initial and envelope.job_id == job
+            return None if label == "no-export" else (manifest, [reading])
+
+        def render(bundle, folder, trusted, files, *, promote):
+            assert (bundle, folder, trusted, files, promote) == (initial, directory, manifest, [reading], False)
+            published.append(bundle)
+            return rendered
+
+        def attachments(bundle, trusted, locations, *, warnings):
+            assert (bundle, trusted, locations) == (initial, manifest, [job])
+            warnings.append({"message": "synthetic attachment", "bundle_dir": str(initial)})
+            return [(None, None, attachment)]
+
+        def checkpoint(entry, identifier, current, hashes, folder, active_store):
+            assert (entry, identifier, current, hashes, folder, active_store) == (index, job, request, {}, directory, store)
+            return label == "checkpoint"
+
+        def no_attempt(*args, **options):
+            pytest.fail("A verified cached job attempted paid inference or creation")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(everyday, "submit", no_attempt)
+            patch.setattr(everyday, "_checkpoint_match", checkpoint)
+            patch.setattr(everyday, "run_job", no_attempt)
+            patch.setattr(everyday, "job_result", job_result)
+            patch.setattr(everyday, "_result_records", records)
+            patch.setattr(everyday, "_render", render)
+            patch.setattr(custody, "deposit_bundle", deposit)
+            patch.setattr(custody, "load_custody_evidence", attachments)
+            if label in ("inconsistent", "corrupt"):
+                with pytest.raises((ProviderFailure, StopIteration)) as refusal:
+                    everyday._run(request, {}, directory, store, None, None, None, None, call)
+                assert isinstance(refusal.value, ProviderFailure)
+                if label == "inconsistent":
+                    assert refusal.value.problem.field == everyday.CURRENT
+                    assert "Job and bundle handles disagree" in refusal.value.problem.message
+                else:
+                    assert refusal.value.problem == corrupt_problem
+                assert not published and not deposits
+                continue
+            try:
+                outcome = everyday._run(request, {}, directory, store, None, None, None, None, call)
+            except (KeyError, TypeError, ValueError, StopIteration, ProviderFailure) as error:
+                pytest.fail(f"Verified cached job did not preserve its consumer outcome: {error}")
+
+        assert outcome.reused and call.reused and json.loads((directory / everyday.CURRENT).read_text()) == index
+        if keep or only_hold or pcm:
+            assert deposits == [(None if only_hold else source, keep or only_hold, only_hold, pcm)], label
+            assert checked == [str(job), str(job)]
+        else:
+            assert deposits == [] and checked == [str(job)]
+        if label == "no-export":
+            assert outcome.bundle is outcome.transcript is outcome.verified is None
+            assert published == reused == [] and outcome.records == ()
+            continue
+        assert outcome.bundle == initial and outcome.transcript == rendered and published == [initial]
+        assert reused == [(reading,)] and dispatches == ["export"]
+        assert outcome.records == (reading, attachment) and outcome.verified == (manifest, (reading,))
+        assert outcome.notes[-1].startswith("Custody warning: synthetic attachment")
+        assert (len(outcome.notes) == 2) is (deposits != [] and label != "custody-failed")
+        if label == "custody-failed":
+            assert outcome.envelope.status.processing is Processing.UNAVAILABLE
+            assert outcome.envelope.problems == (storage_problem, storage_problem)
+
+
+def test_everyday_run_admits_new_or_unattempted_work_with_exact_credentials_and_durable_index(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_transcribe.domain import IdKind, ProviderEnvelope, Status, json_bytes
+    from ai_transcribe.provider import ProviderPolicy
+
+    request = resolve(call={"source.location": "/example/input.webm"})
+    previous, submitted = OpaqueId.mint(IdKind.JOB), OpaqueId.mint(IdKind.JOB)
+    for label, changes, started, preserve, expected_credentials in (
+        ("new-auto", {}, False, False, set(everyday.keys.BACKENDS)),
+        ("force-settled", {"output.force": True}, True, False, set(everyday.keys.BACKENDS)),
+        ("resume", {"routing.backend": "openai"}, True, True, {"openai"}),
+        ("explicit", {"routing.model": "openai:gpt-transcribe"}, False, False, {"openai"}),
+        ("offline", {"routing.offline": True}, False, False, set()),
+        ("provided-policy", {}, False, False, None),
+    ):
+        folder = tmp_path / label
+        effective = request.with_values(changes)
+        signature = everyday._signature(effective, {})
+        provisional = folder / "runs" / "retained" / "evidence"
+        if started:
+            provisional.parent.mkdir(parents=True)
+            entry = {"job_id": str(previous), "bundle": str(provisional.relative_to(folder)), "request_sha256": signature}
+            (folder / everyday.CURRENT).write_bytes(json_bytes(entry))
+        timer = SimpleNamespace(timer=lambda *_, **__: None, reused=False)
+        store = SimpleNamespace(has_job=lambda identifier: identifier == previous)
+        policy = ProviderPolicy(effective, credentials={"openrouter": True}) if expected_credentials is None else None
+        keys, creates, runs = [], [], []
+
+        def configured(backend):
+            keys.append(backend)
+            return backend == "openai"
+
+        def submit(value, *, bundle_dir, store):
+            assert value == effective
+            creates.append(bundle_dir)
+            return SimpleNamespace(job_id=submitted)
+
+        def persisted(identifier, *, store):
+            assert identifier == str(previous)
+            return ProviderEnvelope("job result", previous, status=Status(Processing.NOT_RUN if preserve else Processing.SUCCEEDED),
+                                    data={"bundle_dir": str(provisional)})
+
+        def run(identifier, *, store, policy, runner, worker, http_transport, _usage):
+            route = previous if preserve else submitted
+            assert identifier == str(route) and _usage is timer and not timer.reused
+            if expected_credentials is None:
+                assert policy.credentials == {"openrouter": True}
+            else:
+                assert policy.credentials == {key: key == "openai" for key in expected_credentials}
+            bundle = provisional if preserve else creates[-1]
+            durable = json.loads((folder / everyday.CURRENT).read_text())
+            assert durable == {"job_id": str(route), "bundle": str(bundle.relative_to(folder)), "request_sha256": signature}
+            if not preserve:
+                assert json.loads((bundle.parent / "run.json").read_text()) == durable
+            result = ProviderEnvelope("run", route, status=Status(Processing.CANCELLED))
+            runs.append(result)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(everyday.keys, "configured", configured)
+            patch.setattr(everyday, "submit", submit)
+            patch.setattr(everyday, "job_result", persisted)
+            patch.setattr(everyday, "run_job", run)
+            try:
+                result = everyday._run(effective, {}, folder, store, policy, None, None, None, timer)
+            except (AttributeError, KeyError, TypeError, ValueError, UnboundLocalError) as error:
+                pytest.fail(f"New or queued job lost its durable admission decision: {error}")
+        assert len(runs) == 1 and result.envelope is runs[0] and not result.reused
+        assert len(creates) == int(not preserve)
+        assert set(keys) == (expected_credentials or set())
+        assert result.bundle is None and result.transcript is None
+
+
+def test_everyday_retention_routes_only_its_own_accounting_context(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from ai_transcribe import engine
+
+    qualified = resolve(call={"source.location": "/example/input.webm"})
+    one = SimpleNamespace()
+    dispatched, accounted = [], []
+
+    def execute(request, **options):
+        dispatched.append((request, options))
+        return "private output"
+
+    def transcribe(request, call, *options):
+        assert call is one
+        dispatched.append((request, options))
+        return "retained output"
+
+    @contextmanager
+    def account(*args, **kwargs):
+        accounted.append(args)
+        pytest.fail("A supplied accounting context or private run opened a second call")
+        yield
+
+    monkeypatch.setattr(engine, "execute", execute)
+    monkeypatch.setattr(everyday, "_transcribe", transcribe)
+    monkeypatch.setattr(everyday.usage, "account", account)
+    private = qualified.with_values({"output.retention": "none"})
+    assert everyday.transcribe(private, _usage=one) == "private output"
+    assert dispatched[-1][0] == private and dispatched[-1][1]["surface"] == "everyday"
+    assert everyday.transcribe(qualified, _usage=one) == "retained output"
+    assert dispatched[-1] == (qualified, (None, None, None, None, None))
+    assert not accounted
+
+
+def test_transcript_directory_scan_requires_both_name_delimiters_and_regular_index(tmp_path):
+    root = tmp_path / "output"
+    domain = root / "example.invalid"
+    domain.mkdir(parents=True)
+    expected = domain / "Correct source [2026-01-01]"
+    for path in (expected, domain / "Missing delimiter]", domain / "Missing suffix [date", domain / "No index [date]"):
+        path.mkdir()
+        if not path.name.startswith("No index"):
+            (path / everyday.CURRENT).write_text("{}")
+    indirect = domain / "Indirect index [date]"
+    indirect.mkdir()
+    (indirect / everyday.CURRENT).symlink_to(expected / everyday.CURRENT)
+    assert everyday._transcript_directories(root) == (expected,)
