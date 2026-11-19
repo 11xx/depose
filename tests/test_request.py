@@ -549,3 +549,126 @@ def test_run_translates_flags_over_the_evidence_setup(monkeypatch, source, tmp_p
                  [source, "--bundle-dir", "x", "--cloud-retry-max-attempts", "2"]):
         with pytest.raises(ProviderFailure):
             parse_run_request(argv)
+
+
+def test_table_flags_preserve_shell_input_types_and_only_advertise_selected_fields():
+    from argparse import ArgumentParser, Namespace
+    from contextlib import redirect_stderr
+    from ai_transcribe.request import add_flags, flag_values
+
+    def values(parser, args):
+        with redirect_stderr(io.StringIO()):
+            try:
+                return flag_values(parser.parse_args(args))
+            except (SystemExit, AttributeError, TypeError, KeyError, ProviderFailure) as error:
+                pytest.fail(f"Declared arguments did not reach the request: {error}")
+
+    def build(only=None):
+        parser = ArgumentParser()
+        try:
+            add_flags(parser, only=only)
+        except (AttributeError, ValueError, TypeError) as error:
+            pytest.fail(f"Declared flags did not build a parser: {error}")
+        return parser
+
+    parser = build()
+    assert values(parser, []) == {}
+    assert values(parser, ["source.wav", "--language", "en", "--language", "pt", "--speakers",
+                           "--max-speakers", "3", "--chunk-seconds", "2.5", "--no-fallback",
+                           "--readings", "2", "--layer", "language=prefer", "--layer", "regions=require"]) == {
+        "source.location": "source.wav", "hints.languages": ("en", "pt"), "features.speakers": "require",
+        "features.max_speakers": 3, "audio.chunk_seconds": 2.5, "routing.fallback": False, "readings": 2,
+        "layers": (("language", ("prefer", None)), ("regions", ("require", None))),
+    }
+    assert values(parser, ["--speakers", "require"]) == {"features.speakers": "require"}
+    assert values(parser, ["--readings", "openai:one,openrouter:two"]) == {
+        "readings": ("openai:one", "openrouter:two"),
+    }
+    assert flag_values(Namespace(unrelated="internal", **{"regions.mode": "off"})) == {"regions.mode": "off"}
+
+    restricted = build({"regions.mode", "regions.padding_seconds", "routing.fixture_sha256"})
+    assert values(restricted, ["--regions", "gate", "--region-padding-seconds", "0.5"]) == {
+        "regions.mode": "gate", "regions.padding_seconds": 0.5,
+    }
+    for opts in (["--regions", "unknown"], ["--max-speakers", "2"], ["unexpected.wav"]):
+        with redirect_stderr(io.StringIO()) as errors, pytest.raises(SystemExit) as refusal:
+            restricted.parse_args(opts)
+        assert refusal.value.code == 2 and "error:" in errors.getvalue()
+
+
+def test_request_layers_and_qualified_region_overrides_survive_resolution():
+    from ai_transcribe.request import Request
+
+    older = {"regions.mode": "observe", "regions.cloud.mode": "gate",
+             "regions.faster-whisper.padding_seconds": 2,
+             "layers": {"regions": {"mode": "optional"}, "language": {"mode": "prefer"}}}
+    common = {"regions.mode": "off", "regions.cohere-transcribe.mode": "gate",
+              "layers": {"regions": {"mode": "require"}}}
+    try:
+        request = Request.over(older, common)
+    except (ValueError, ProviderFailure) as error:
+        pytest.fail(f"Qualified request overlays did not resolve: {error}")
+    assert request.region_policy("cloud")["mode"] == "off"
+    assert request.region_policy("cohere-transcribe")["mode"] == "gate"
+    assert request.region_policy("faster-whisper")["padding_seconds"] == 2
+    assert request.region_policy("cloud")["padding_seconds"] == 1
+    assert dict(request["layers"]) == {"regions": ("require", None), "language": ("prefer", None)}
+    same_layer = Request.over(older, {**common, "regions.cloud.mode": "observe"})
+    assert same_layer.region_policy("cloud")["mode"] == "observe"
+    assert Request.over(older, {"layers": ()})["layers"] == ()
+    assert Request.over(older, {"regions.cloud.mode": None}).region_policy("cloud")["mode"] == "observe"
+    with pytest.raises(ProviderFailure) as refusal:
+        Request.over({"undefined.request.member": "unused"})
+    assert refusal.value.problem.field == "undefined.request.member"
+
+
+def test_request_boundaries_require_paired_identities_and_reject_only_conflicting_fields(tmp_path):
+    from ai_transcribe.request import CALLER_TAG, Request
+
+    archive_id = "abcdefab-cdef-abcd-efab-cdefabcdef00"
+    custody = {"custody.custodian": "mediahold", "custody.root": str(tmp_path), "custody.archive_id": archive_id}
+    bundle = {"source.observations": str(tmp_path / "bundle"), "source.observations_sha256": "f" * 64}
+    for data in (
+        {}, {CALLER_TAG: "tray"}, {"source.location": str(tmp_path / "clip.wav"), "routing.offline": True},
+        {"source.location": str(tmp_path / "clip.wav"), "source.info_json": str(tmp_path / "info.json")},
+        {"source.location": "https://example.invalid/watch"}, {"source.location": "http://example.invalid/watch"},
+        custody, bundle, {"output.retention": "none"}, {"features.speakers": "prefer", "features.timestamps": "word", "features.max_speakers": 2},
+        {"features.speakers": "require", "features.timestamps": "segment"},
+        {"features.text_policy": "verbatim", "features.sound_events": "prefer"},
+        {"features.text_policy": "clean", "features.sound_events": "off"}, {"regions.mode": "off"},
+        {"regions.mode": "observe", "regions.requires_regions": True}, {"output.bundle_dir": str(tmp_path / "output")},
+    ):
+        try:
+            request = Request.over(data)
+        except (TypeError, KeyError, ValueError, ProviderFailure) as error:
+            pytest.fail(f"Independent request options were refused: {error}")
+        assert {key: request[key] for key in data} == data
+
+    invalid = (
+        ({CALLER_TAG: "two words"}, CALLER_TAG),
+        ({"source.observations": bundle["source.observations"]}, "source.observations"),
+        ({"source.observations_sha256": bundle["source.observations_sha256"]}, "source.observations"),
+        ({**bundle, "source.observations_sha256": "different"}, "source.observations_sha256"),
+        ({"source.location": "http://example.invalid/watch", "routing.offline": True}, "routing.offline"),
+        ({"source.location": "https://example.invalid/watch", "source.info_json": str(tmp_path / "info.json")}, "source.info_json"),
+        ({k: v for k, v in custody.items() if k != "custody.root"}, "custody.custodian"),
+        ({"custody.custodian": "mediahold"}, "custody.custodian"),
+        ({"custody.archive_id": archive_id}, "custody.custodian"),
+        ({"custody.root": str(tmp_path)}, "custody.custodian"),
+        ({**custody, "custody.root": "relative"}, "custody.root"),
+        ({**custody, "custody.archive_id": archive_id.upper()}, "custody.archive_id"),
+        ({"regions.mode": "observe", "regions.requires_regions": True, "regions.cloud.mode": "off"}, "regions.requires_regions"),
+        ({"features.max_speakers": 2}, "features.max_speakers"),
+        ({"features.speakers": "require", "features.timestamps": "word"}, "features.speakers"),
+        ({"features.text_policy": "clean", "features.sound_events": "prefer"}, "features.sound_events"),
+        ({"output.operation_key": "synthetic-key"}, "output.operation_key"),
+        ({"output.retention": "receipt", "evidence.reference_pcm": True}, "evidence.reference_pcm"),
+        ({"output.bundle_dir": str(tmp_path / "output"), "output.force": True}, "output.force"),
+        ({"output.bundle_dir": str(tmp_path / "output"), "output.primary": True}, "output.primary"),
+    )
+    for data, field_name in invalid:
+        with pytest.raises((ProviderFailure, TypeError, KeyError, ValueError)) as refusal:
+            Request.over(data)
+        error = refusal.value
+        assert type(error) is ProviderFailure
+        assert error.problem.code is ErrorCode.INVALID_REQUEST and error.problem.field == field_name
