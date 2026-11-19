@@ -255,3 +255,110 @@ def test_wire_decoder_keeps_types_closed_and_reports_the_first_field():
         ("active", 1, "expected bool"),
     ):
         reject({**valid, "channel": {**valid["channel"], field_name: value}}, "$.channel." + field_name, cause)
+
+
+def test_timing_records_keep_distinct_reference_and_source_clock_contracts():
+    from dataclasses import replace
+    from ai_transcribe.domain import EngineLimits, PlanInterval
+
+    producer = Producer("fixture", "1")
+    segment = OpaqueId.mint(IdKind.SEGMENTATION)
+    region = OpaqueId.mint(IdKind.RECORD)
+    record = OpaqueId.mint(IdKind.RECORD)
+    model = EngineLimits(producer, max_input_seconds=0.5, max_input_samples=1)
+    assert EngineLimits.from_bytes(model.to_bytes()) == model
+    assert EngineLimits(producer).max_input_seconds is None
+    for field, values, reason in (
+        ("max_input_seconds", (float("inf"), float("nan"), 0, -0.5), "duration limit"),
+        ("max_input_samples", (True, 1.0, 0, -1), "sample limit"),
+    ):
+        for value in values:
+            with pytest.raises(ValueError, match=reason):
+                replace(model, **{field: value})
+
+    bounds = PlanInterval("window", region, 0, 2, 0, 2)
+    assert PlanInterval.from_bytes(bounds.to_bytes()) == bounds
+    for edits, reason in (
+        ({"id": ""}, "ordered core"),
+        ({"input_start": -.5}, "ordered core"),
+        ({"input_start": float("nan")}, "ordered core"),
+        ({"input_end": float("inf")}, "ordered core"),
+        ({"input_end": float("nan")}, "ordered core"),
+        ({"input_end": 1}, "ordered core"),
+        ({"core_start": -.5}, "invalid interval"),
+        ({"core_start": float("nan")}, "invalid interval"),
+        ({"core_end": float("inf")}, "invalid interval"),
+        ({"core_end": float("nan")}, "invalid interval"),
+        ({"core_end": 0}, "invalid interval"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            replace(bounds, **edits)
+
+    def window(left, right):
+        return SpeechRegion(region, left, right, Classification.UNKNOWN, Selection.SELECTED, "fixture")
+
+    assert SpeechMap(segment, 0, producer, (), ()).duration == 0
+    for duration in (-1, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="invalid duration"):
+            SpeechMap(segment, duration, producer, (), ())
+    with pytest.raises(ValueError, match="without overlaps"):
+        SpeechMap(segment, 2, producer, (), (window(1, 2),))
+
+    for value in (0, 1):
+        label = RegionLabel("vocal", producer, value)
+        assert label.score == value
+    for text, score in (("", .5), ("vocal", -.5), ("vocal", 1.5), ("vocal", float("nan")), ("vocal", float("inf"))):
+        with pytest.raises(ValueError, match="label requires"):
+            RegionLabel(text, producer, score)
+
+    untimed, engine = TimingOrigin.UNTIMED, TimingOrigin.ENGINE
+    assert TranscriptWord("before origin", -1, -1, engine).start == -1
+    assert TranscriptWord("untimed", None, None, untimed).end is None
+    for origin, spans, reason in (
+        (untimed, ((0, None), (None, 0)), "untimed text has no interval"),
+        (engine, ((0, None), (None, 0)), "timed text requires an interval"),
+        (engine, ((float("nan"), 1), (0, float("nan")), (float("-inf"), 0),
+                  (0, float("inf")), (1, 0)), "invalid source-time"),
+    ):
+        for left, right in spans:
+            with pytest.raises((TypeError, ValueError)) as refusal:
+                TranscriptWord("example", left, right, origin)
+            assert type(refusal.value) is ValueError and reason in str(refusal.value)
+
+    coverage = Coverage(record, -1, 0, CoverageState.NOT_ATTEMPTED, (), "fixture")
+    assert Coverage.from_bytes(coverage.to_bytes()) == coverage
+    with pytest.raises(ValueError, match="expected coverage"):
+        replace(coverage, kind="utterance")
+    for left, right in ((0, 0), (1, 0), (float("nan"), 0), (0, float("nan")), (0, float("inf"))):
+        with pytest.raises(ValueError, match="invalid source-time"):
+            replace(coverage, start=left, end=right)
+
+
+def test_scope_of_compact_wire_decoding_preserves_historical_and_unqualified_documents():
+    from ai_transcribe.compact import pack
+    from ai_transcribe.domain import EvidenceRecord, IdKind, OpaqueId, Producer, SchemaError, Status, TranscriptHeader
+
+    job = OpaqueId.mint(IdKind.JOB)
+    producer = Producer("example", "1")
+    units = {"example": {"window": "c0", "fragment_indices": [1, 2]}}
+    encoded = pack(units, threshold=1)
+    assert encoded != units
+    header = TranscriptHeader(OpaqueId.mint(IdKind.PROJECTION), job, producer, (),
+                              OpaqueId.mint(IdKind.SEGMENTATION), OpaqueId.mint(IdKind.PLAN), {})
+    base = header.to_dict()
+    historical = {**base, "schema": "ai-transcribe-transcript/1", "options": {"source_units": encoded}}
+    qualified = {**historical, "schema": "ai-transcribe-transcript/2"}
+    assert TranscriptHeader.from_dict(historical).options["source_units"] == encoded
+    assert TranscriptHeader.from_dict(qualified).options["source_units"] == units
+    for bad, field in (([], "$"), ({**qualified, "options": ["source_units"]}, "$.options")):
+        with pytest.raises((SchemaError, AttributeError, TypeError)) as refusal:
+            TranscriptHeader.from_dict(bad)
+        assert type(refusal.value) is SchemaError and refusal.value.field == field
+
+    record = EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "ordinary", producer, {}, Status(), (), {})
+    for kind in ("ordinary", "layer-selection", "region-attribution"):
+        alternate = {**record.to_dict(), "kind": kind, "data": encoded}
+        assert EvidenceRecord.from_dict(alternate).data == (encoded if kind == "ordinary" else units)
+    with pytest.raises((SchemaError, AttributeError)) as refusal:
+        EvidenceRecord.from_dict([])
+    assert type(refusal.value) is SchemaError and refusal.value.field == "$"

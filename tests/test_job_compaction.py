@@ -191,3 +191,56 @@ def test_existing_store_opens_without_initialization_or_version_change(tmp_path)
     with JobStore(directory, create=False) as store:
         assert store.job_status(receipt.job_id).submission.job_id == receipt.job_id
     assert (directory / "jobs.sqlite3").read_bytes() == before
+
+
+def test_attempt_record_binds_parent_grant_terminal_outcome_and_retained_request():
+    from ai_transcribe.jobs import AttemptOutcome, AttemptRecord, AttemptState, DispatchGrant
+    from ai_transcribe.request_payload import recipe
+
+    audio = b"Example"
+    request, body = legacy_request(audio)
+    job = OpaqueId.mint(IdKind.JOB)
+    identifier = OpaqueId.mint(IdKind.ATTEMPT)
+    grandparent = OpaqueId.mint(IdKind.ATTEMPT)
+    state = AttemptState.COMPLETED
+    outcome = AttemptOutcome(Status(Processing.SUCCEEDED))
+    parent = DispatchGrant(identifier, "fixture", "token")
+    identity = Sha256.of(json_bytes(request))
+    base = AttemptRecord(identifier, job, "openrouter:example", request, identity, state, parent, outcome,
+                         parent_id=grandparent)
+    assert AttemptRecord.from_bytes(base.to_bytes()) == base
+
+    for edits, reason in (
+        ({"parent_id": job}, "attempt"),
+        ({"grant": DispatchGrant(grandparent, "fixture", "token")}, "grant names a different attempt"),
+        ({"state": AttemptState.INDETERMINATE}, "attempt state and outcome disagree"),
+        ({"outcome": None}, "attempt state and outcome disagree"),
+        ({"route": ""}, "attempt route or request digest is invalid"),
+        ({"request": {**request, "attempt_number": 2}}, "attempt route or request digest is invalid"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            replace(base, **edits)
+
+    compacted = {key: val for key, val in request.items() if key != "payload_base64"}
+    compacted["payload_recipe"] = recipe(body, "application/json", plan=f"records/{request['plan_id']}.json",
+                                         chunk_id="chunk-1", audio=audio)
+    compacted["payload_bytes"] = len(body)
+
+    def materialized(snapshot):
+        return replace(base, request=snapshot, request_storage_sha256=Sha256.of(json_bytes(snapshot)))
+
+    reconstructed = materialized(compacted)
+    assert reconstructed.request_sha256 == identity
+    assert assemble(reconstructed.request["payload_recipe"], audio) == body
+    bad = (
+        ({"payload_base64": request["payload_base64"]}, "cannot contain upload media"),
+        ({"payload_sha256": "0" * 64}, "payload metadata differs"),
+        ({"payload_bytes": len(body) + 1}, "payload metadata differs"),
+    )
+    for changes, reason in bad:
+        with pytest.raises(ValueError, match=reason):
+            materialized({**compacted, **changes})
+    truncated = {key: value for key, value in compacted["payload_recipe"].items() if key != "payload_sha256"}
+    with pytest.raises((ValueError, KeyError, UnboundLocalError)) as refusal:
+        materialized({**compacted, "payload_recipe": truncated})
+    assert type(refusal.value) is ValueError and "Invalid compacted snapshot recipe" in str(refusal.value)
