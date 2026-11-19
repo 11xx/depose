@@ -699,13 +699,13 @@ def report_custody(records):
             print(f"Shared source bytes: {custody['shared_bytes']} ({custody['holding']['shared_with']})", file=sys.stderr)
 
 
-def main(argv):
+def main(argv, *, prog="ai-transcribe custody"):
     from . import keys
     keys.adopt_environment()
     from .domain import Processing, ProviderEnvelope, Status
     from .provider_cli import Parser, exit_code
 
-    parser = Parser(prog="ai-transcribe custody")
+    parser = Parser(prog=prog)
     commands = parser.add_subparsers(dest="command", required=True)
     deposit = commands.add_parser("deposit", help="Deposit an existing bundle's source and publish separate custody evidence")
     deposit.add_argument("bundle")

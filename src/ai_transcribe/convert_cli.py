@@ -15,10 +15,10 @@ class Parser(argparse.ArgumentParser):
         raise _request_error("arguments", message)
 
 
-def main(argv):
+def main(argv, *, prog="ai-transcribe convert"):
     from . import keys
     keys.adopt_environment()
-    parser = Parser(prog="ai-transcribe convert")
+    parser = Parser(prog=prog)
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--projection", help="Projection ID; defaults to the primary or latest contribution")
     parser.add_argument("--format", choices=FORMATS, required=True)

@@ -185,16 +185,22 @@ def test_sibling_corrections_keep_their_own_exports_in_one_render_directory(cont
 def test_cli_correct_prints_handles_offline_and_refuses_invalid_rules(context, tmp_path, monkeypatch, capsys):
     """The command publishes through the provider envelope; render-only adds normalized exports."""
     from ai_transcribe.cli import main
+    from ai_transcribe.evidence_view import view
     source = transcribe(context, tmp_path)
     document = tmp_path / "rules.json"
     document.write_bytes(rules(RULE))
     invalid = tmp_path / "invalid.json"
     invalid.write_bytes(rules({**RULE, "match": "two words"}))
     calls = offline(monkeypatch)
-    assert main(["correct", str(source), "--rules", str(document), "--json"]) == 0
+    assert main(["evidence", "correct", str(source), "--rules", str(document), "--json"]) == 0
     envelope = json.loads(capsys.readouterr().out)
     assert envelope["operation"] == "correct" and envelope["data"]["corrected_projection_id"] and not calls
     destination = Path(envelope["data"]["bundle_dir"])
+    document_view = view(destination)
+    corrected = next(r for r in document_view["readings"] if r["id"] == envelope["data"]["corrected_projection_id"])
+    assert corrected["id"] != document_view["primary_reading_id"]
+    assert corrected["contribution"]["input_readings"]
+    assert any("Whisper then" in utterance["text"] for utterance in corrected["utterances"])
     assert main(["--render-only", str(destination)]) == 0
     rendered = Path(capsys.readouterr().out.strip()).parent
     assert "Whisper then" in (rendered / "transcript.normalized.md").read_text()

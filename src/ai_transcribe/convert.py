@@ -125,26 +125,20 @@ def _invalid(field, message):
 
 
 def _load(directory, projection):
+    from .evidence import primary_projection
+
     try:
         root = archive.open_bundle(Path(directory))
         try:
             manifest_bytes = archive.read_manifest(root)
             manifest = EvidenceManifest.from_bytes(manifest_bytes)
             projections = {}
-            problems = _verify(root, manifest, require_manifest=True, projections=projections)
+            records = [] if projection is None else None
+            problems = _verify(root, manifest, require_manifest=True, projections=projections, records=records)
             if problems:
                 raise ProviderFailure(problems[0])
             if projection is None:
-                folder = os.open("records", disk._DIRECTORY_FLAGS, dir_fd=root)
-                try:
-                    records = [EvidenceRecord.from_bytes(archive.read_regular(folder, Path(a.path).name)) for a in manifest.records]
-                finally:
-                    os.close(folder)
-                contribution = next((r for r in reversed(records) if r.kind == "contribution"), None)
-                inventory = next((r for r in records if r.kind == "transcription-passes"), None)
-                summary = next((r for r in records if r.kind == "transcription-summary"), None)
-                projection = contribution.data["projection"]["id"] if contribution else (
-                    inventory.options["primary_projection_id"] if inventory else summary.data["projection"]["id"] if summary else None)
+                projection = primary_projection(records)
             try:
                 identifier = projection if isinstance(projection, OpaqueId) else OpaqueId.parse(projection)
                 if identifier.kind is not IdKind.PROJECTION:

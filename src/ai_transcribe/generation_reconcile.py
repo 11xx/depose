@@ -111,13 +111,13 @@ def reconcile_bundle(source, *, bundle_dir=None, transport=None):
               "outcome": outcome_ref.to_dict(), **cost_report(budget), "actual_cost_usd": outcome_data["actual_cost_usd"]})
 
 
-def main(argv):
+def main(argv, *, prog="ai-transcribe reconcile"):
     from . import keys
     keys.adopt_environment()
     from .commands import Parser, interruptible
     from .domain import ErrorCode, Problem, ProviderFailure
     from .result import envelope_exit_code
-    parser = Parser(prog="ai-transcribe reconcile", description="Look up unresolved generations from local evidence without transcription.")
+    parser = Parser(prog=prog, description="Look up unresolved generations from local evidence without transcription.")
     parser.add_argument("bundle")
     parser.add_argument("--bundle-dir", type=Path, help="Publish a separate reconciliation bundle")
     parser.add_argument("--json", action="store_true")

@@ -12,7 +12,7 @@ from support.word_observations import scribe_job, bound
 
 
 @pytest.mark.parametrize("model", ["elevenlabs/scribe-v2", "elevenlabs/scribe-v2-medical"])
-def test_scribe_words_carry_attributed_uncalibrated_native_confidence(context, model):
+def test_scribe_words_carry_attributed_uncalibrated_native_confidence(context, model, capsysbinary):
     # Rejects a refused request, a dropped confidence, or a value detached from its producer or scale.
     directory, result, live = scribe_job(context, model)
     assert result.status.processing is Processing.SUCCEEDED and result.status.result_kind.value == "nonempty"
@@ -35,6 +35,12 @@ def test_scribe_words_carry_attributed_uncalibrated_native_confidence(context, m
     assert layer["state"] == "available" and layer["requested"] == "require" and layer["scope"] == "word"
     assert layer["suppliers"] == [{"path": header["options"]["word_observations"]["path"]}]
     assert verify_bundle(directory) == ()
+    from ai_transcribe.cli import main
+    assert main(["evidence", "view", str(directory)]) == 0
+    view = json.loads(capsysbinary.readouterr().out)
+    observed = [word["confidence"] for utterance in view["utterances"] for word in utterance["words"]]
+    assert [item["value"] for item in observed] == [word["confidence"]["value"] for word in words]
+    assert {item["producer"]["model"] for item in observed} == {reported}
 
 
 def probability_worker(text=" Example"):

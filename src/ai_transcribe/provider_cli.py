@@ -46,10 +46,10 @@ def provide_request(argv):
     return request
 
 
-def main(argv):
+def main(argv, *, prog="ai-transcribe"):
     from . import keys
     keys.adopt_environment()
-    parser = Parser(prog="ai-transcribe")
+    parser = Parser(prog=prog)
     commands = parser.add_subparsers(dest="command", required=True)
     provider = commands.add_parser("provider")
     listing = provider.add_subparsers(dest="operation", required=True).add_parser("list")

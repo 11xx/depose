@@ -83,7 +83,7 @@ def test_command_dispatch_and_source_storage_guards(context, tmp_path, monkeypat
     transport = Transport(lookup=metadata)
     monkeypatch.setattr("ai_transcribe.generation_reconcile.HTTPTransport", lambda **kwargs: transport)
     destination = tmp_path / "cli-contribution"
-    assert cli.main(["reconcile", str(source), "--bundle-dir", str(destination), "--json"]) == 0
+    assert cli.main(["evidence", "reconcile", str(source), "--bundle-dir", str(destination), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["operation"] == "reconcile" and payload["data"]["bundle_dir"] == str(destination)
     assert snapshot(source) == before

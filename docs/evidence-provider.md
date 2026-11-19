@@ -2,6 +2,8 @@
 
 [Evidence passes](evidence-passes.md) defines independent layers, explicit
 alignment and language passes, and immutable contribution bundles.
+[Evidence for programs](evidence-view.md) defines the verified command
+interface and attributed external synthesis contributions.
 
 `ai_transcribe.domain` defines stdlib dataclasses and string enums. Wire objects
 support `to_dict`, `to_bytes`, `from_dict`, and `from_bytes`. JSON uses UTF-8,

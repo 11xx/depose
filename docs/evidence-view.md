@@ -1,0 +1,135 @@
+# Evidence for programs
+
+Send an [ai-transcribe request](request.md) as JSON on standard input. Set
+`output.retention` to `evidence` and provide a source and bundle directory.
+The request and audio need separate inputs when the request uses stdin.
+
+```sh
+ai-transcribe run --setup evidence --request - --json < request.json
+ai-transcribe evidence view BUNDLE --manifest-sha256 DIGEST
+ai-transcribe evidence verify BUNDLE --json
+ai-transcribe evidence read BUNDLE MEMBER --manifest-sha256 DIGEST
+```
+
+The run returns `ai-transcribe-result/1`. Its `bundle` is null until a bundle
+can be verified and bound to the result. A bundle reference carries its path,
+job ID, bundle ID and logical manifest SHA-256. Pass that digest to inspections
+to require the same closure. Compare the view's job and bundle IDs to the
+result when consuming both.
+
+## Verification and selected reads
+
+`verify`, `read` and `view` verify the complete evidence closure from logical
+bytes, regardless of storage compression. They work locally without credential
+lookup, custody resolution or inference. `verify --json` returns the logical
+manifest SHA-256, bundle ID, job ID and manifest status. `read` accepts
+`manifest.json` or one exact inventoried logical member path. It buffers that
+member privately while checking the closure and emits the verified bytes
+verbatim, including for binary members. Large members can use temporary disk
+space. Callers should use `view` for transcript data and `read` for a member
+they need to preserve verbatim. `cat` is an alias for `read`.
+
+Inspection exits 0 for a verified read, including valid evidence of a partial,
+empty, failed or cancelled run. The manifest status describes the job. Exit 2
+means the arguments or member selection were invalid, exit 1 means the
+bundle could not be verified or read, and exit 130 means inspection was
+interrupted. A failed closure, including a manifest digest mismatch, emits no
+transcript or member bytes.
+
+## The consumer document
+
+`view` emits one `ai-transcribe-view/1` object. Consumers can ignore new
+fields. IDs are opaque. Digest and length pairs identify logical bytes.
+Member objects contain `path`, `sha256`, `bytes` and `role`. Evidence
+references with a `path` identify records available through `read`.
+
+- `bundle`, `status` and `gaps` identify the closure and declared retention
+  gaps. Verification establishes integrity of what the manifest inventories.
+- `source`, `acquisition` and `retained_audio` describe available source
+  identity, acquisition time and selected format, original audio and exact
+  supplier-info digest, and retained audio codec and derivation. The source
+  metadata can be supplier-asserted. A null `member` means there are no
+  matching inventoried bytes for that observation. It can still have a
+  recorded digest. Consumers can check the video ID, format, info digest and
+  input audio digest against their own acquisition, and require a native
+  Opus member with the same audio digest when appropriate.
+- `readings` lists every inventoried transcript projection in manifest order.
+  Each has its own ID, member, subject, clock, producer, utterances, review
+  flags and coverage. An utterance keeps its source-time seconds, timing
+  origin, words, region labels and speaker labels as supplied. Untimed
+  intervals stay null. A chunk-only interval describes the inference window.
+  Native confidence observations appear on their exact words, with their
+  producer and scale. Speaker labels may be chunk-local. The clock gives the
+  recorded reference sample clock and rate when available. Derived readings
+  can name their contributing record and input readings, and utterances can
+  carry per-unit text, timing and language lineage.
+- `producer` within a reading distinguishes the selected route and requested
+  model from the observed model and supplier. An absent or mixed observation
+  yields null at reading level. Where a successful attempt binds a window,
+  the corresponding utterance can expose its observations. The local model
+  identity can come from the verified model inventory. A provider's qualified
+  or configured model name does not supply a missing observation.
+- `primary_reading_id` identifies the default projection used by export.
+  Top-level `utterances`, `producer` and `coverage` mirror that reading.
+  Without a recorded, inventoried default, these are empty, null and null.
+  A retained empty projection has its own ID and coverage, with no invented
+  utterances. Coverage includes the retained rows even when no text was
+  emitted. `covered` and `missing` summarize observed intervals.
+- `cost` separates recorded actual, estimated, confirmed and conservative
+  amounts in USD. Unknown amounts stay null. Its outcome and attempt
+  references identify the recorded basis, including price evidence and any
+  generation reconciliation. Per-reading cost is attributed to its inference,
+  and job totals come from the recorded job outcome or latest reconciliation.
+- `syntheses` holds supplied, attributed synthesis records in manifest order.
+  Selecting one for use is the consumer's decision. Every source reading
+  retains its own ID and provenance.
+
+## External synthesis
+
+```sh
+ai-transcribe evidence synthesize BUNDLE --input synthesis.json --bundle-dir NEW_BUNDLE
+```
+
+Supply an `ai-transcribe-synthesis/1` document (up to 8 MiB).
+
+```json
+{
+  "schema": "ai-transcribe-synthesis/1",
+  "producer": "example/synthesis-model-v2",
+  "readings": [
+    {
+      "id": "projection-00000000000000000000000000000001",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  ],
+  "text": "The supplied synthesis text."
+}
+```
+
+Use each reading's `id` and `member.sha256` from the source view.
+A contribution requires a nonempty producer name, nonempty text and at
+least one distinct reading reference with a matching ID and digest. The
+producer is a caller assertion. The command verifies the source and
+references before writing, copies the source closure, binds its manifest
+and publishes a new manifest last. Failures have the inspection exit codes.
+An interrupted publication can leave an incomplete destination without a
+verified manifest. Use a fresh destination for another contribution. An
+existing completed bundle is protected from replacement.
+
+The success receipt names the new `bundle` reference and `record.path`.
+Use `view` to get its synthesis text and reading references, or `read` to copy
+the exact synthesis record. To accumulate syntheses, use the previous
+contribution bundle as the next source. A synthesis contributes no new
+projection, timing, or speaker observations.
+
+## Operations
+
+`evidence export` takes the same projection, format and destination as
+`convert`. It verifies the bundle and produces the export and conversion
+descriptor. `evidence correct`, `evidence enrich`, `evidence reconcile` and
+`evidence custody` take the same arguments and retain the same authority,
+result and exit codes as their top-level commands. Enrichment can run
+explicit local passes. Reconciliation can make authorized generation metadata
+lookups. Custody has explicit `deposit` and `unregister` operations and uses
+the existing custody configuration. The top-level commands and the
+`provide` interface remain available.

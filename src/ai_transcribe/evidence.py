@@ -208,6 +208,50 @@ def _verified_bundle(directory: Path, *, phonotope_contracts: dict | None = None
         os.close(root)
 
 
+def inspect_bundle(directory, *, records=None, projections=None, member=None, manifest_sha256=None):
+    """Return the verified logical manifest and optionally capture decoded evidence or one member."""
+    try:
+        root = archive.open_bundle(Path(directory))
+        try:
+            body = archive.read_manifest(root)
+            manifest = EvidenceManifest.from_bytes(body)
+            if manifest_sha256 is not None and Sha256.of(body) != manifest_sha256:
+                raise ProviderFailure(_invalid("manifest.json", "Manifest differs from the requested digest"))
+            problems = _verify(root, manifest, require_manifest=True, records=records,
+                               projections=projections, member=member)
+            if problems:
+                raise ProviderFailure(problems[0])
+            if archive.read_manifest(root) != body:
+                raise ProviderFailure(_invalid("manifest.json", "Manifest changed during inspection"))
+            if member is not None:
+                path, stream = member
+                if path == "manifest.json":
+                    stream.write(body)
+                elif not any(item.path == path for item in (*manifest.files, *manifest.records, *manifest.projections)):
+                    raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST,
+                        "Read requires an inventoried logical member", field="member"))
+            return body, manifest
+        finally:
+            os.close(root)
+    except SchemaError as exc:
+        raise ProviderFailure(_invalid(f"manifest{exc.field}", exc.reason)) from exc
+    except OSError as exc:
+        raise ProviderFailure(_invalid("$", "Bundle is missing, changed or could not be inspected")) from exc
+
+
+def primary_projection(records):
+    contribution = next((r for r in reversed(records) if r.kind == "contribution"), None)
+    if contribution:
+        return contribution.data["projection"]["id"]
+    inventory = next((r for r in records if r.kind == "transcription-passes"), None)
+    if inventory:
+        return inventory.options.get("primary_projection_id")
+    summary = next((r for r in records if r.kind == "transcription-summary"), None)
+    if summary and summary.data and isinstance(summary.data.get("projection"), dict):
+        return summary.data["projection"].get("id")
+    return None
+
+
 def _artifact_path(path: str, folder: str) -> bool:
     if folder == "files":
         return bool(re.fullmatch(r"files/sha256-[0-9a-f]{64}\.[a-z0-9]{1,16}", path))
@@ -230,7 +274,7 @@ def _gap_path(path: str) -> bool:
 
 
 def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, phonotope_contracts: dict | None = None,
-            projections: dict | None = None) -> tuple[Problem, ...]:
+            projections: dict | None = None, records: list | None = None, member=None) -> tuple[Problem, ...]:
     from .local.assets import LocalError
     from .phonotope import EVIDENCE, MANIFEST, PARTITION, retained_document
 
@@ -296,12 +340,15 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
                 continue
             try:
                 descriptor = disk.open_regular(folders[folder], name)
+                capture = member[1] if member is not None and path == member[0] else None
                 with os.fdopen(descriptor, "rb") as source:
                     digest, length = hashlib.sha256(), 0
                     body = bytearray() if folder != "files" or artifact.role in (*phonotope_shapes, "http-request-recipe") else None
                     for block in archive.logical_chunks(source, limit=artifact.bytes):
                         digest.update(block)
                         length += len(block)
+                        if capture is not None:
+                            capture.write(block)
                         if body is not None and (folder != "files" or length <= 64 * 1024 * 1024):
                             body.extend(block)
                 if length != artifact.bytes:
@@ -337,6 +384,8 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
             try:
                 if path.startswith("records/"):
                     record = EvidenceRecord.from_bytes(body)
+                    if records is not None:
+                        records.append(record)
                     if path != f"records/{record.id}.json":
                         problems.append(_invalid(path + ".id", "Record ID and file name differ"))
                     if (record.kind == "segmentation" and record.options.get("schema") == "phonotope-regions/1"
@@ -344,6 +393,8 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
                         _check_phonotope(record, entries, contents, problems)
                     if record.kind == "contribution":
                         _check_contribution(root, record, entries, problems)
+                    if record.kind == "transcript-synthesis":
+                        _check_synthesis(root, manifest, record, entries, problems)
                     if record.kind == "evidence-pass":
                         _check_pass(record, entries, problems)
                     if record.kind == "layer-selection":
@@ -437,29 +488,36 @@ def _check_reference(path, field, entries, gaps, problems):
         problems.append(_invalid(field, "Reference names an absent artifact or declared gap"))
 
 
+def _contribution_source(root, record, entries):
+    data = record.data["source"]
+    ref = Reference.from_dict(data["manifest"])
+    if ref not in record.references or ref.path not in entries or not ref.path.startswith("files/"):
+        raise ValueError("Source manifest must be an inventoried closure reference")
+    artifact = entries[ref.path][0]
+    folder = os.open("files", disk._DIRECTORY_FLAGS, dir_fd=root)
+    try:
+        body = archive.read_regular(folder, Path(ref.path).name, limit=min(artifact.bytes, archive.MANIFEST_MAX_BYTES))
+    finally:
+        os.close(folder)
+    if Sha256.of(body) != artifact.sha256 or str(artifact.sha256) != data["manifest_sha256"]:
+        raise ValueError("Source manifest digest differs")
+    source = EvidenceManifest.from_bytes(body)
+    if str(source.id) != data["bundle_id"] or str(source.job_id) != data["job_id"]:
+        raise ValueError("Source manifest identities differ")
+    source_entries = {a.path: a for a in (*source.files, *source.records, *source.projections)}
+    for path, inherited in source_entries.items():
+        if path not in entries or entries[path][0] != inherited:
+            raise ValueError("Inherited source artifact differs")
+    return source, source_entries, ref
+
+
 def _check_contribution(root, record, entries, problems):
     field = f"records/{record.id}.json.contribution"
     try:
         data = record.data
         if data["schema"] != "ai-transcribe-contribution/1":
             raise ValueError("Unsupported contribution schema")
-        ref = Reference.from_dict(data["source"]["manifest"])
-        if ref not in record.references or ref.path not in entries or not ref.path.startswith("files/"):
-            raise ValueError("Source manifest must be an inventoried closure reference")
-        folder = os.open("files", disk._DIRECTORY_FLAGS, dir_fd=root)
-        try:
-            body = archive.read_regular(folder, Path(ref.path).name)
-        finally:
-            os.close(folder)
-        if str(Sha256.of(body)) != data["source"]["manifest_sha256"]:
-            raise ValueError("Source manifest digest differs")
-        source = EvidenceManifest.from_bytes(body)
-        if str(source.id) != data["source"]["bundle_id"] or str(source.job_id) != data["source"]["job_id"]:
-            raise ValueError("Source manifest identities differ")
-        source_entries = {a.path: a for a in (*source.files, *source.records, *source.projections)}
-        for path, artifact in source_entries.items():
-            if path not in entries or entries[path][0] != artifact:
-                raise ValueError("Inherited source artifact differs")
+        _, source_entries, _ = _contribution_source(root, record, entries)
         for item in data["consumed"]:
             artifact = Artifact.from_dict(item)
             if source_entries.get(artifact.path) != artifact:
@@ -480,6 +538,20 @@ def _check_contribution(root, record, entries, problems):
         Sha256.parse(data["request_sha256"])
     except (KeyError, ValueError, TypeError, OSError) as exc:
         problems.append(_invalid(field, str(exc)))
+
+
+def _check_synthesis(root, manifest, record, entries, problems):
+    from .synthesis import Synthesis, reading_references
+
+    try:
+        synthesis = Synthesis.from_dict(record.data["synthesis"])
+        source, _, source_ref = _contribution_source(root, record, entries)
+        if source.job_id != manifest.job_id or source.id == manifest.id:
+            raise ValueError("Synthesis must identify a separate source bundle for the same job")
+        if (source_ref, *reading_references(source, synthesis)) != record.references:
+            raise ValueError("Synthesis readings must be bound closure references")
+    except (KeyError, ValueError, TypeError, OSError) as exc:
+        problems.append(_invalid(f"records/{record.id}.json.synthesis", str(exc)))
 
 
 def _check_pass(record, entries, problems):

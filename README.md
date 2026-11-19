@@ -471,8 +471,10 @@ and exports. Later runs add per-model files beside the first run's
 cost refusals and the directory layout.
 
 Retained evidence lives under each source's `runs/run-<id>/evidence/` beneath
-`--output-dir`. Browse logical bytes with `ai-transcribe evidence cat BUNDLE PATH`;
-see [retained evidence storage](docs/evidence-storage.md) for layout and compression.
+`--output-dir`. Use `ai-transcribe evidence view BUNDLE` for verified readings
+and `ai-transcribe evidence read BUNDLE PATH` for a member's logical bytes.
+See the [consumer interface](docs/evidence-view.md) and
+[retained evidence storage](docs/evidence-storage.md).
 Cloud request retention defaults to `--request-retention digest`, keeping payload
 digests and audio-free regeneration recipes. `--request-retention full` explicitly
 retains complete request bodies, including upload audio, for audits. The choice
