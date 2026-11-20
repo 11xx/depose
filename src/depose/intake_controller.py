@@ -5,6 +5,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 
+_PASTE_FAILURES = {
+    "paste-focus-changed": "Focus changed · transcript saved",
+    "paste-clipboard-unavailable": "Clipboard unavailable · text saved",
+    "paste-dispatch-refused": "Paste refused · transcript saved",
+    "paste-unconfirmed": "Paste unconfirmed · text saved",
+}
+
+
 class IntakeError(Exception):
     pass
 
@@ -157,13 +165,15 @@ class Controller:
                        "authority-missing", "credential-unavailable", "storage-failure", "invalid-request"}
             if issue == "transcription-failed" and (code in allowed or str(exc) == "empty-transcript"):
                 issue = code if code in allowed else "empty-transcript"
+            if issue == "text-ready-to-paste" and code in _PASTE_FAILURES:
+                issue = code
             try:
-                state = "pasting" if issue == "paste-dispatched" else "ready" if take.text() else "failed"
+                state = "pasting" if issue in ("paste-dispatched", "paste-unconfirmed") else "ready" if take.text() else "failed"
                 take.update(state=state, issue=issue)
             finally:
                 with self.lock:
                     if not self.active:
-                        self._show("failed", text={"text-ready-to-paste": "Transcript saved · paste again",
+                        self._show("failed", text={**_PASTE_FAILURES, "text-ready-to-paste": "Transcript saved · paste again",
                                    "empty": "No words returned · audio saved",
                                    "silence": "Silent take · audio saved", "partial": "Incomplete · audio saved",
                                    "cost-ceiling-exceeded": "Spend limit · audio saved"}.get(issue, "Check saved take"))

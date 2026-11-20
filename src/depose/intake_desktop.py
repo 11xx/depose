@@ -4,12 +4,20 @@ from __future__ import annotations
 import json
 import os
 import re
-import select
 import socket
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+from .intake_clipboard import LIMIT, formats, read_format as _selection, simple_format
+
+
+class PasteError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -38,42 +46,42 @@ def _copy(body, mime, *, sensitive):
     subprocess.run(args, input=body, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
 
 
-def _selection(mime, limit):
-    command = ["wl-paste", "--no-newline", "--type", mime]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-        body = bytearray()
-        deadline = time.monotonic() + 3
-        try:
-            while len(body) <= limit:
-                if not select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
-                    raise RuntimeError("Clipboard owner stopped responding")
-                block = os.read(proc.stdout.fileno(), min(65536, limit + 1 - len(body)))
-                if not block:
-                    if proc.wait(timeout=max(0, deadline - time.monotonic())):
-                        raise RuntimeError("Clipboard ownership changed")
-                    return bytes(body)
-                body.extend(block)
-            raise RuntimeError("Clipboard too large to preserve")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-
-
 def _clipboard():
-    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=2)
-    if types.returncode:
-        if b"No selection" in types.stderr or b"Nothing is copied" in types.stderr:
-            return None
-        raise RuntimeError("Clipboard unavailable")
-    offered = types.stdout.decode().splitlines()
-    text_types = {"STRING", "TEXT", "UTF8_STRING", "COMPOUND_TEXT"}
-    formats = [m for m in offered if m not in text_types and not m.startswith("text/plain")]
-    if len(formats) > 1 or (formats and len(offered) != 1):
-        raise RuntimeError("Clipboard has multiple rich formats")
-    mime = formats[0] if formats else next((m for m in offered if m.startswith("text/plain")), "UTF8_STRING")
-    if not mime or mime.startswith("-"):
-        raise RuntimeError("Invalid clipboard format")
-    return mime, _selection(mime, 8 * 1024 * 1024)
+    names = formats()
+    if not names:
+        return None
+    mime = simple_format(names)
+    if mime is None:
+        return _MULTIPLE
+    return mime, _selection(mime, LIMIT)
+
+
+_MULTIPLE = object()
+
+
+@contextmanager
+def _rich_selection(body):
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with parent, child:
+        parent.settimeout(6)
+        process = subprocess.Popen(
+            ["/usr/bin/python3", "-I", str(Path(__file__).with_name("intake_clipboard.py")), str(child.fileno())],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=(child.fileno(),), env={**os.environ, "QT_QPA_PLATFORM": "wayland",
+                                             "QT_WAYLAND_USE_DATA_CONTROL": "1"})
+        child.close()
+        with process.stdin:
+            process.stdin.write(body)
+        if parent.recv(1) != b"+":
+            raise RuntimeError("Clipboard could not be preserved")
+        try:
+            yield
+        finally:
+            try:
+                parent.sendall(b"R")
+                parent.recv(1)
+            except OSError:
+                pass
 
 
 def _restore(original, inserted):
@@ -85,30 +93,51 @@ def _restore(original, inserted):
         _copy(original[1], original[0], sensitive=False)
 
 
-def paste_text(text, target):
-    if target is None or focused_target() != target:
-        raise RuntimeError("Destination changed")
+@contextmanager
+def _paste_selection(body):
     original = _clipboard()
-    body = text.encode("utf-8")
+    if original is _MULTIPLE:
+        with _rich_selection(body):
+            yield
+        return
     _copy(body, "text/plain;charset=utf-8", sensitive=True)
     try:
-        if focused_target() != target:
-            raise RuntimeError("Destination changed")
-        terminal = target.app.rsplit(".", 1)[-1] in {
-            "kitty", "alacritty", "ghostty", "wezterm", "konsole", "foot", "footclient",
-            "terminal", "xterm", "tilix", "terminator"}
-        mods = "CTRL + SHIFT" if terminal else "CTRL"
-        key = "y" if target.app.rsplit(".", 1)[-1] == "emacs" else "v"
-        shortcut = f'hl.dsp.send_shortcut({{mods="{mods}",key="{key}",window="address:{target.address}"}})'
-        result = subprocess.run(["hyprctl", "dispatch", shortcut], capture_output=True, timeout=2)
-        if result.returncode or result.stdout.strip().lower() != b"ok":
-            raise RuntimeError("Compositor did not accept paste")
-        time.sleep(0.3)
+        yield
     finally:
         try:
             _restore(original, body)
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
             pass
+
+
+def paste_text(text, target):
+    if target is None or focused_target() != target:
+        raise PasteError("paste-focus-changed", "Destination changed")
+    try:
+        with _paste_selection(text.encode("utf-8")):
+            _dispatch(target)
+    except PasteError:
+        raise
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+        raise PasteError("paste-clipboard-unavailable", "Clipboard unavailable") from exc
+
+
+def _dispatch(target):
+    if focused_target() != target:
+        raise PasteError("paste-focus-changed", "Destination changed")
+    terminal = target.app.rsplit(".", 1)[-1] in {
+        "kitty", "alacritty", "ghostty", "wezterm", "konsole", "foot", "footclient",
+        "terminal", "xterm", "tilix", "terminator"}
+    mods = "CTRL + SHIFT" if terminal else "CTRL"
+    key = "y" if target.app.rsplit(".", 1)[-1] == "emacs" else "v"
+    shortcut = f'hl.dsp.send_shortcut({{mods="{mods}",key="{key}",window="address:{target.address}"}})'
+    try:
+        result = subprocess.run(["hyprctl", "dispatch", shortcut], capture_output=True, timeout=2)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PasteError("paste-unconfirmed", "Paste dispatch unconfirmed") from exc
+    if result.returncode or result.stdout.strip().lower() != b"ok":
+        raise PasteError("paste-dispatch-refused", "Compositor did not accept paste")
+    time.sleep(0.3)
 
 
 class Indicator:

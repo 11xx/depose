@@ -220,3 +220,58 @@ def test_paste_addresses_only_original_window_and_keeps_user_clipboard_changes(m
     assert len(shortcuts) == 1
     assert 'window="address:0x123"' in shortcuts[0][-1] and 'mods="CTRL + SHIFT"' in shortcuts[0][-1]
     assert "private words" not in str(shortcuts)
+
+
+def test_firefox_mixed_offer_pastes_once_and_preserves_its_payload_formats(monkeypatch):
+    from subprocess import CompletedProcess
+    from depose import intake_clipboard
+
+    aliases = ["UTF8_STRING", "COMPOUND_TEXT", "TEXT", "STRING"]
+    plain = "text/plain;charset=utf-8"
+    names = [plain, *aliases[:3], "text/plain", aliases[3], plain, "text/plain",
+             "text/x-moz-url-priv", "SAVE_TARGETS"]
+    expected = {mime: mime.encode() + b"\0" for mime in names if mime != "SAVE_TARGETS"}
+    staged, dispatches = [], []
+    target = intake_desktop.Target("0x123", 42, "firefox")
+
+    def command(args, **kwargs):
+        if args[0] == "wl-paste":
+            assert args[1:] == ["--list-types"]
+            return CompletedProcess(args, 0, "\n".join(names).encode(), b"")
+        assert args[:2] == ["hyprctl", "dispatch"] and staged == [b"dictated words"]
+        dispatches.append(args[2])
+        return CompletedProcess(args, 0, b"ok\n", b"")
+
+    @contextmanager
+    def rich(body):
+        staged.append(body)
+        yield
+
+    monkeypatch.setattr(intake_desktop, "focused_target", lambda: target)
+    monkeypatch.setattr(intake_desktop.subprocess, "run", command)
+    monkeypatch.setattr(intake_desktop.time, "sleep", lambda _: None)
+    monkeypatch.setattr(intake_desktop, "_rich_selection", rich)
+    monkeypatch.setattr(intake_clipboard, "read_format", lambda m, *_: expected[m])
+    assert intake_clipboard.snapshot() == expected
+    intake_desktop.paste_text("dictated words", target)
+    assert len(dispatches) == 1 and 'window="address:0x123"' in dispatches[0]
+
+
+def test_saved_take_reports_delivery_cause_and_pastes_without_inference(tmp_path):
+    service = controller(tmp_path)
+    messages = []
+    service.indicator.update = lambda _, **fields: messages.append(fields.get("text"))
+    def changed(*_):
+        raise intake_desktop.PasteError("paste-focus-changed", "Destination changed")
+    service.paste = changed
+    identifier = service.start()["id"]
+    service.stop()
+    drain(service)
+    take = service.history.read(identifier)
+    assert (take.state, take.issue, take.text()) == ("ready", "paste-focus-changed", "dictated words")
+    assert messages[-1] == "Focus changed · transcript saved"
+    service.paste = lambda *_: None
+    service.submit(identifier, paste_only=True, accept_charge=False)
+    drain(service)
+    assert service.history.read(identifier).state == "dispatched" and len(service.engine.calls) == 1
+    service.close()
