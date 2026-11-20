@@ -27,7 +27,7 @@ from .ogg_serial import _CRC
 _START_SECONDS = 3
 _STOP_SECONDS = 3
 _TERMINATE_SECONDS = 0.25
-_POLL_SECONDS = 0.02
+_POLL_SECONDS = 0.01
 _BLOCK = 4096
 _RATE = 48000
 _BITRATE = 24000
@@ -45,7 +45,14 @@ os.execv(sys.argv[2], sys.argv[2:])
 
 
 class CaptureError(RuntimeError):
-    """Capture could not produce a complete recording. Keep its file for recovery."""
+    """Capture could not produce a complete recording. Keep its file for recovery.
+
+    The code is a content-free classification suitable for take metadata.
+    """
+
+    def __init__(self, message: str, *, code: str = "capture-failed"):
+        super().__init__(message)
+        self.code = code
 
 
 def _source_command() -> list[str]:
@@ -57,7 +64,7 @@ def _source_command() -> list[str]:
 
 def _encoder_command() -> list[str]:
     return [
-        "ffmpeg", "-nostdin", "-loglevel", "error", "-xerror",
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-xerror", "-filter_threads", "1",
         "-f", "s16le", "-ar", str(_RATE), "-ac", "1",
         "-probesize", "32", "-analyzeduration", "1", "-i", "pipe:0",
         "-c:a", "libopus", "-application", "voip", "-b:a", str(_BITRATE),
@@ -69,18 +76,25 @@ def _encoder_command() -> list[str]:
 def _spawn(command: list[str], *, stdin, stdout) -> subprocess.Popen:
     executable = shutil.which(command[0])
     if executable is None:
-        raise CaptureError(f"Capture requires {command[0]}")
-    return subprocess.Popen(
-        [sys.executable, "-I", "-c", _EXEC_WITH_PARENT, str(os.getpid()),
-         executable, *command[1:]],
-        stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
-    )
+        raise CaptureError(f"Capture requires {command[0]}", code="capture-worker-unavailable")
+    try:
+        return subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", _EXEC_WITH_PARENT, str(os.getpid()),
+             executable, *command[1:]],
+            stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise CaptureError(f"Cannot launch {command[0]}", code="capture-worker-unavailable") from exc
 
 
 def _kill_and_reap(process: subprocess.Popen) -> None:
     if process.poll() is None:
         process.kill()
-        process.wait(timeout=_TERMINATE_SECONDS)
+        try:
+            process.wait(timeout=_TERMINATE_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            raise CaptureError("Timed out reaping a capture worker",
+                               code="capture-cleanup-timeout") from exc
 
 
 class Capture:
@@ -89,7 +103,8 @@ class Capture:
     The parent must exist and the destination must be absent. An optional
     on_level(float) runs on a separate thread with coalesced peaks in [0, 1].
     A slow callback can miss updates. It should return promptly and must not
-    depend on receiving every peak or a final reset.
+    depend on receiving every peak or a final reset. An optional on_error()
+    runs outside the capture thread after the file has been closed.
     """
 
     def __init__(self, path: Path, on_level: Callable[[float], None] | None = None,
@@ -99,6 +114,7 @@ class Capture:
         self._on_error = on_error
         self._stop = threading.Event()
         self._ready = threading.Event()
+        self._startup_error: CaptureError | None = None
         self._error: Exception | None = None
         self._thread: threading.Thread | None = None
         self._level_changed = threading.Event()
@@ -111,9 +127,11 @@ class Capture:
         self._thread = threading.Thread(target=self._record, name="depose-capture", daemon=True)
         self._thread.start()
         if not self._ready.wait(_START_SECONDS):
+            self._startup_error = CaptureError(
+                "Timed out waiting for microphone samples", code="capture-start-timeout",
+            )
             self._stop.set()
-            self._join()
-            raise CaptureError("Timed out waiting for microphone samples")
+            self._thread.join()
         self._check_error()
 
     def finish(self) -> Path:
@@ -121,16 +139,15 @@ class Capture:
         if self._thread is None:
             raise CaptureError("Capture has not been started")
         self._stop.set()
-        self._join()
+        # Worker deadlines apply to the pipes and child processes. Storage must
+        # finish sealing the file before the caller can use it.
+        self._thread.join()
         self._check_error()
         return self.path
 
-    def _join(self) -> None:
-        self._thread.join(_STOP_SECONDS + 2 * _TERMINATE_SECONDS + 2 * _POLL_SECONDS)
-        if self._thread.is_alive():
-            raise CaptureError("Timed out cleaning up capture workers")
-
     def _check_error(self) -> None:
+        if self._startup_error is not None:
+            raise self._startup_error
         if isinstance(self._error, CaptureError):
             raise self._error
         if self._error is not None:
@@ -154,6 +171,8 @@ class Capture:
                 self._record_at(parent)
             finally:
                 os.close(parent)
+        except OSError as exc:
+            self._error = CaptureError(f"Capture storage failed: {exc}", code="capture-storage-failed")
         except Exception as exc:
             self._error = exc
         finally:
@@ -161,22 +180,22 @@ class Capture:
             self._level_changed.set()
             self._ready.set()
         if self._error is not None and self._on_error is not None:
-            self._on_error()
+            threading.Thread(target=self._on_error, name="depose-capture-error", daemon=True).start()
 
     def _record_at(self, parent: int) -> None:
         # Hold the lease on the inode through finalization, including when the
         # encoder still has its copy of stdout after the service dies.
-        fd = os.open(self.path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+        fd = os.open(self.path.name, os.O_CREAT | os.O_EXCL | os.O_RDWR,
                      0o600, dir_fd=parent)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 self._run_workers(fd)
-                if not os.fstat(fd).st_size:
-                    raise CaptureError("Opus encoder produced no recording")
             finally:
-                os.fsync(fd)
-                os.fsync(parent)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.fsync(parent)
         finally:
             os.close(fd)
 
@@ -188,7 +207,14 @@ class Capture:
                 if self._on_level is not None:
                     threading.Thread(target=self._deliver_levels, name="depose-capture-level",
                                      daemon=True).start()
-                self._pump(source, encoder)
+                samples, source_error = self._pump(source, encoder, fd)
+                encoder.stdin.close()
+                _finalize_encoder(encoder, fd)
+                if source_error is not None:
+                    raise source_error
+                if not _complete_output(fd, samples):
+                    raise CaptureError("Opus output does not seal every PCM sample",
+                                       code="capture-output-incomplete")
             finally:
                 source.stdout.close()
                 _kill_and_reap(source)
@@ -196,74 +222,178 @@ class Capture:
             encoder.stdin.close()
             _kill_and_reap(encoder)
 
-    def _pump(self, source: subprocess.Popen, encoder: subprocess.Popen) -> None:
+    def _pump(self, source: subprocess.Popen, encoder: subprocess.Popen,
+              fd: int) -> tuple[int, CaptureError | None]:
         reader, writer = source.stdout.fileno(), encoder.stdin.fileno()
         os.set_blocking(reader, False)
         os.set_blocking(writer, False)
         pending = b""
         trailing = b""
-        saw_sample = False
-        eof = False
-        deadline = None
-        stop_at = None
-        source_error = None
-        while not (eof and not pending):
+        samples = 0
+        stopping = False
+        source_signalled = False
+        forced_stop = False
+        quiet_since = None
+        source_budget = _STOP_SECONDS
+        observed_at = time.monotonic()
+        encoder_progress = _OutputProgress(fd)
+        while True:
             if encoder.poll() is not None:
-                raise CaptureError(f"Opus encoder exited during recording ({encoder.returncode})")
-            now = time.monotonic()
-            if deadline is None and self._stop.is_set():
-                deadline = now + _STOP_SECONDS
+                raise CaptureError("Opus encoder exited during recording", code="capture-encoder-failed")
+            if self._stop.is_set() and not stopping:
+                stopping = True
+                observed_at = time.monotonic()
+                quiet_since = None
                 if source.poll() is None:
                     source.terminate()
-                    stop_at = now + _TERMINATE_SECONDS
-                else:
-                    source_error = "Microphone stopped before capture was finished"
-            if deadline is not None and now >= deadline:
-                raise CaptureError("Timed out draining microphone samples")
-            if stop_at is not None and now >= stop_at and source.poll() is None:
-                source.kill()
-                stop_at = None
-                source_error = "Microphone did not stop on termination"
+                    source_signalled = True
 
-            readable, writable, _ = select.select(
-                [] if eof or pending else [reader], [writer] if pending else [], [], _POLL_SECONDS,
-            )
-            if writable:
-                pending = pending[os.write(writer, pending):]
+            if pending:
+                _, writable, _ = select.select([], [writer], [], _POLL_SECONDS)
+                if writable:
+                    try:
+                        pending = pending[os.write(writer, pending):]
+                    except BrokenPipeError as exc:
+                        raise CaptureError("Opus encoder closed its input",
+                                           code="capture-encoder-failed") from exc
+                    encoder_progress.reset()
+                else:
+                    if encoder_progress.expired():
+                        raise CaptureError("Timed out feeding PCM to the Opus encoder",
+                                           code="capture-encoder-drain-timeout")
+                    observed_at = time.monotonic()
+                continue
+
+            readable, _, _ = select.select([reader], [], [], _POLL_SECONDS)
+            now = time.monotonic()
             if readable:
                 block = os.read(reader, _BLOCK)
                 if not block:
-                    eof = True
-                    if deadline is None:
-                        deadline = time.monotonic() + _STOP_SECONDS
-                        source_error = "Microphone stopped before capture was finished"
-                    continue
+                    break
                 block = trailing + block
                 end = len(block) & ~1
                 pending, trailing = block[:end], block[end:]
                 if pending:
-                    saw_sample = True
+                    samples += len(pending) // 2
                     self._ready.set()
                     if self._on_level is not None:
-                        samples = array("h", pending)
-                        if sys.byteorder != "little":
-                            samples.byteswap()
-                        self._level = max(max(samples), -min(samples)) / 32768
-                        self._level_changed.set()
+                        self._measure_level(pending)
+                quiet_since = None
+            elif quiet_since is None:
+                quiet_since = now
 
-        encoder.stdin.close()
+            if stopping:
+                # Encoder backpressure and descheduling do not consume the
+                # source's drain budget. A producer that keeps writing is bounded.
+                source_budget -= min(now - observed_at, _POLL_SECONDS)
+                observed_at = now
+                quiet = quiet_since is not None and now - quiet_since >= _TERMINATE_SECONDS
+                if quiet or source_budget <= 0:
+                    if source.poll() is None and not forced_stop:
+                        source.kill()
+                        forced_stop = True
+                        quiet_since = None
+                        source_budget = _TERMINATE_SECONDS
+                    elif not readable:
+                        # Recheck readiness after polling the process. Its
+                        # final close may have raced with the earlier wait.
+                        if not select.select([reader], [], [], 0)[0]:
+                            return samples, CaptureError("Timed out closing the microphone pipe",
+                                                         code="capture-source-stop-timeout")
+                    elif source_budget < -_TERMINATE_SECONDS:
+                        return samples, CaptureError("Microphone pipe kept producing after shutdown",
+                                                     code="capture-source-stop-timeout")
+
         try:
-            if encoder.wait(timeout=max(0, deadline - time.monotonic())):
-                raise CaptureError(f"Opus encoder failed to finalize ({encoder.returncode})")
-            status = source.wait(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired as exc:
-            raise CaptureError("Timed out finalizing microphone capture") from exc
-        if not saw_sample:
-            raise CaptureError("Microphone returned no samples")
+            status = source.wait(timeout=_TERMINATE_SECONDS)
+        except subprocess.TimeoutExpired:
+            return samples, CaptureError("Microphone did not exit after closing its pipe",
+                                         code="capture-source-stop-timeout")
+        if not samples:
+            return samples, CaptureError("Microphone returned no samples", code="capture-no-samples")
         if trailing:
-            raise CaptureError("Microphone returned a partial PCM sample")
-        if source_error or status not in (0, -signal.SIGTERM):
-            raise CaptureError(source_error or f"Microphone failed ({status})")
+            return samples, CaptureError("Microphone returned a partial PCM sample",
+                                         code="capture-partial-sample")
+        if forced_stop:
+            return samples, CaptureError("Microphone did not stop on termination",
+                                         code="capture-source-stop-timeout")
+        if not source_signalled or status not in (0, -signal.SIGTERM):
+            return samples, CaptureError("Microphone stopped before capture was finished",
+                                         code="capture-source-ended")
+        return samples, None
+
+    def _measure_level(self, pending: bytes) -> None:
+        samples = array("h", pending)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        self._level = max(max(samples), -min(samples)) / 32768
+        self._level_changed.set()
+
+
+class _OutputProgress:
+    """Bound consecutive idle waits while allowing the encoder to make progress."""
+
+    def __init__(self, fd: int):
+        self.fd = fd
+        self.size = 0
+        self.reset()
+
+    def reset(self) -> None:
+        self.idle_since = None
+
+    def expired(self) -> bool:
+        now = time.monotonic()
+        if self.idle_since is None:
+            self.size = os.fstat(self.fd).st_size
+            self.idle_since = now
+            return False
+        if now - self.idle_since < _STOP_SECONDS:
+            return False
+        size = os.fstat(self.fd).st_size
+        if size != self.size:
+            self.size = size
+            self.idle_since = now
+            return False
+        return True
+
+
+def _finalize_encoder(encoder: subprocess.Popen, fd: int) -> None:
+    progress = _OutputProgress(fd)
+    while encoder.poll() is None:
+        try:
+            encoder.wait(timeout=_POLL_SECONDS)
+        except subprocess.TimeoutExpired:
+            if progress.expired() and encoder.poll() is None:
+                raise CaptureError("Timed out finalizing the Opus encoder",
+                                   code="capture-encoder-finalize-timeout") from None
+    if encoder.returncode:
+        raise CaptureError("Opus encoder failed to finalize", code="capture-encoder-failed")
+
+
+def _complete_output(fd: int, samples: int) -> bool:
+    # FFmpeg owns the stream. Check its Opus pre-skip and the final page's
+    # CRC and granule without scanning the audio on the key-release path.
+    head = os.pread(fd, 47, 0)
+    if len(head) != 47 or head[:5] != b"OggS\0" or head[28:38] != b"OpusHead\x01\x01":
+        return False
+    pre_skip = int.from_bytes(head[38:40], "little")
+    size = os.fstat(fd).st_size
+    offset = max(0, size - (27 + 255 + 255 * 255))
+    tail = os.pread(fd, size - offset, offset)
+    end = len(tail)
+    while (start := tail.rfind(b"OggS\0\x04", 0, end)) != -1:
+        end = start
+        page = bytearray(tail[start:])
+        if len(page) < 27 or page[14:18] != head[14:18]:
+            continue
+        header_end = 27 + page[26]
+        if header_end + sum(page[27:header_end]) != len(page):
+            continue
+        granule = int.from_bytes(page[6:14], "little")
+        checksum = bytes(page[22:26])
+        if granule == pre_skip + samples and _ogg_checksum(page) == checksum:
+            return True
+    return False
 
 
 def _ogg_checksum(page: bytearray) -> bytes:

@@ -240,8 +240,9 @@ def test_stalled_encoder_cleanup_is_bounded(tmp_path, monkeypatch):
         os.kill(workers[0].pid, signal.SIGSTOP)
     finally:
         started = time.monotonic()
-        with pytest.raises(audio.CaptureError, match="Timed out"):
+        with pytest.raises(audio.CaptureError, match="Timed out") as error:
             capture.finish()
+    assert error.value.code == "capture-encoder-drain-timeout"
     assert time.monotonic() - started < 1.5
     assert all(worker.returncode is not None for worker in workers)
     assert path.stat().st_size > 512
@@ -271,8 +272,9 @@ def test_microphone_failure_keeps_the_accepted_audio(tmp_path, monkeypatch):
     capture = audio.Capture(path)
     capture.start()
     _wait(lambda: not capture._thread.is_alive())
-    with pytest.raises(audio.CaptureError, match="stopped before"):
+    with pytest.raises(audio.CaptureError, match="stopped before") as error:
         capture.finish()
+    assert error.value.code == "capture-source-ended"
     assert len(_decode(audio.salvage(path))) == 9600
 
 
@@ -287,7 +289,195 @@ time.sleep(30)
     capture = audio.Capture(path)
     capture.start()
     started = time.monotonic()
-    with pytest.raises(audio.CaptureError, match="did not stop"):
+    with pytest.raises(audio.CaptureError, match="did not stop") as error:
         capture.finish()
+    assert error.value.code == "capture-source-stop-timeout"
     assert time.monotonic() - started < 1.5
     assert len(_decode(audio.salvage(path))) == 9600
+
+
+@pytest.mark.parametrize("bursts", [3, 184])
+def test_stop_drains_pcm_after_scheduler_pause(tmp_path, monkeypatch, bursts):
+    marker = tmp_path / "written"
+    _source(monkeypatch, """
+import signal
+def finish(*_):
+    os.write(1, b'\\x00\\x80')
+    sys.exit(0)
+signal.signal(signal.SIGTERM, finish)
+for _ in range(int(sys.argv[2])):
+    os.write(1, tone)
+open(sys.argv[1], "w").close()
+time.sleep(30)
+""", marker, bursts)
+    path = tmp_path / "capture.ogg"
+    monkeypatch.setattr(audio, "_STOP_SECONDS", 0.15)
+    select = audio.select.select
+    paused = threading.Event()
+    resume = threading.Event()
+
+    def pause_after_stop(*args):
+        if capture._stop.is_set() and not paused.is_set():
+            paused.set()
+            assert resume.wait(5)
+        return select(*args)
+
+    monkeypatch.setattr(audio.select, "select", pause_after_stop)
+    capture = audio.Capture(path)
+    capture.start()
+    _wait(lambda: marker.exists() and path.stat().st_size > 128)
+    capture._stop.set()
+    try:
+        assert paused.wait(5)
+        time.sleep(0.20)
+    finally:
+        resume.set()
+    assert capture.finish() == path
+    assert len(_decode(path)) == bursts * 9600 + 2
+    assert audio.salvage(path) == path
+
+
+def test_finish_waits_for_durable_custody(tmp_path, monkeypatch):
+    _source(monkeypatch, "os.write(1, tone); time.sleep(30)")
+    monkeypatch.setattr(audio, "_STOP_SECONDS", 0.1)
+    syncing = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    result = []
+    fsync = os.fsync
+    path = tmp_path / "capture.ogg"
+
+    def stall(fd):
+        if os.fstat(fd).st_ino == path.stat().st_ino:
+            syncing.set()
+            assert release.wait(5)
+        fsync(fd)
+
+    monkeypatch.setattr(audio.os, "fsync", stall)
+    capture = audio.Capture(path)
+    capture.start()
+
+    def finish():
+        try:
+            result.append(capture.finish())
+        except Exception as exc:
+            result.append(exc)
+        finally:
+            finished.set()
+
+    thread = threading.Thread(target=finish)
+    thread.start()
+    try:
+        assert syncing.wait(5)
+        with pytest.raises(audio.CaptureError, match="still open"):
+            audio.salvage(path)
+        assert not finished.wait(0.8)
+    finally:
+        release.set()
+        thread.join(5)
+    assert result == [path]
+    assert len(_decode(path)) == 9600
+
+
+@pytest.mark.parametrize("truncation", ["eos", "pcm"])
+def test_successful_encoder_exit_with_truncated_output_is_incomplete(tmp_path, monkeypatch, truncation):
+    # A zero exit with either missing EOS or a valid EOS for too few samples
+    # must fail. In both cases the audio that exists stays recoverable.
+    command = audio._encoder_command()
+    monkeypatch.setattr(audio, "_encoder_command", lambda: [sys.executable, "-c", """
+import os, subprocess, sys
+mode = sys.argv[1]
+pcm = sys.stdin.buffer.read()
+data = subprocess.check_output(sys.argv[2:], input=pcm[:-9600] if mode == "pcm" else pcm)
+sys.stdout.buffer.write(data[:data.rindex(b'OggS')] if mode == "eos" else data)
+""", truncation, *command])
+    marker = tmp_path / "written"
+    _source(monkeypatch, """
+for _ in range(12):
+    os.write(1, tone)
+open(sys.argv[1], "w").close()
+time.sleep(30)
+""", marker)
+    path = tmp_path / "capture.ogg"
+    capture = audio.Capture(path)
+    capture.start()
+    _wait(marker.exists)
+    with pytest.raises(audio.CaptureError) as error:
+        capture.finish()
+    assert error.value.code == "capture-output-incomplete"
+    recovered = audio.salvage(path)
+    assert recovered is not None
+    assert (recovered == path) == (truncation == "pcm")
+    assert 0 < len(_decode(recovered)) < 12 * 9600
+
+
+def test_partial_sample_fails_but_preserves_complete_samples(tmp_path, monkeypatch):
+    _source(monkeypatch, r"os.write(1, tone + b'\x00'); time.sleep(30)")
+    path = tmp_path / "odd.ogg"
+    capture = audio.Capture(path)
+    capture.start()
+    with pytest.raises(audio.CaptureError) as error:
+        capture.finish()
+    assert error.value.code == "capture-partial-sample"
+    assert len(_decode(audio.salvage(path))) == 9600
+
+
+def test_stalled_encoder_finalization_is_bounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(audio, "_STOP_SECONDS", 0.15)
+    marker = tmp_path / "eof"
+    monkeypatch.setattr(audio, "_encoder_command", lambda: [sys.executable, "-c", """
+import pathlib, sys, time
+sys.stdin.buffer.read()
+pathlib.Path(sys.argv[1]).touch()
+time.sleep(30)
+""", str(marker)])
+    _source(monkeypatch, "os.write(1, tone); time.sleep(30)")
+    path = tmp_path / "stalled.ogg"
+    capture = audio.Capture(path)
+    capture.start()
+    started = time.monotonic()
+    with pytest.raises(audio.CaptureError, match="Timed out") as error:
+        capture.finish()
+    assert marker.exists()
+    assert error.value.code == "capture-encoder-finalize-timeout"
+    assert time.monotonic() - started < 1.5
+
+
+def test_error_callback_can_finish_capture(tmp_path, monkeypatch):
+    _source(monkeypatch, "os.write(1, tone); time.sleep(0.2); sys.exit(11)")
+    finished = threading.Event()
+    errors = []
+
+    def on_error():
+        try:
+            capture.finish()
+        except Exception as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    capture = audio.Capture(tmp_path / "capture.ogg", on_error=on_error)
+    capture.start()
+    assert finished.wait(5)
+    assert len(errors) == 1
+    assert isinstance(errors[0], audio.CaptureError)
+    assert errors[0].code == "capture-source-ended"
+
+
+def test_encoder_making_output_progress_can_take_longer_than_idle_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(audio, "_STOP_SECONDS", 0.25)
+    command = audio._encoder_command()
+    # Simulate a sink that repeatedly stalls and resumes during finalization.
+    monkeypatch.setattr(audio, "_encoder_command", lambda: [sys.executable, "-c", """
+import os, subprocess, sys, time
+data = subprocess.check_output(sys.argv[1:])
+for offset in range(0, len(data), 64):
+    os.write(1, data[offset:offset + 64])
+    time.sleep(0.07)
+""", *command])
+    _source(monkeypatch, "os.write(1, tone); time.sleep(30)")
+    path = tmp_path / "capture.ogg"
+    capture = audio.Capture(path)
+    capture.start()
+    assert capture.finish() == path
+    assert len(_decode(path)) == 9600
