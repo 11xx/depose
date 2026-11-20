@@ -88,9 +88,10 @@ class History:
         with _directory(self.path, create=True) as fd:
             os.mkdir(identifier, 0o700, dir_fd=fd)
         with _directory(take.path) as fd:
-            stream = os.open("state.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            stream = os.open(".initial", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             with os.fdopen(stream, "wb") as out:
                 out.write(take.record())
+            os.rename(".initial", "state.json", src_dir_fd=fd, dst_dir_fd=fd)
         return take
 
     def checkpoint(self, take, stopped):

@@ -145,7 +145,10 @@ class Controller:
             take.delivered()
             with self.lock:
                 if not self.active:
-                    self._show("delivered", text=text)
+                    if self.jobs - {take.id}:
+                        self._show("processing")
+                    else:
+                        self._show("delivered", text=text)
         except Exception as exc:
             # A committed transcript always takes precedence over another inference attempt.
             code = getattr(exc, "code", None)

@@ -204,6 +204,7 @@ def test_paste_addresses_only_original_window_and_keeps_user_clipboard_changes(m
     target = intake_desktop.Target("0x123", 42, "com.mitchellh.ghostty")
     monkeypatch.setattr(intake_desktop, "focused_target", lambda: target)
     monkeypatch.setattr(intake_desktop, "_clipboard", lambda: ("text/plain", b"previous"))
+    monkeypatch.setattr(intake_desktop, "_selection", lambda *args: b"copied by the user")
     writes, shortcuts = [], []
     monkeypatch.setattr(intake_desktop, "_copy", lambda body, mime, **kw: writes.append(body))
     monkeypatch.setattr(intake_desktop.time, "sleep", lambda _: None)

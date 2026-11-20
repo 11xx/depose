@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import select
 import socket
 import subprocess
 import time
@@ -36,6 +38,27 @@ def _copy(body, mime, *, sensitive):
     subprocess.run(args, input=body, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
 
 
+def _selection(mime, limit):
+    command = ["wl-paste", "--no-newline", "--type", mime]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        body = bytearray()
+        deadline = time.monotonic() + 3
+        try:
+            while len(body) <= limit:
+                if not select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                    raise RuntimeError("Clipboard owner stopped responding")
+                block = os.read(proc.stdout.fileno(), min(65536, limit + 1 - len(body)))
+                if not block:
+                    if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                        raise RuntimeError("Clipboard ownership changed")
+                    return bytes(body)
+                body.extend(block)
+            raise RuntimeError("Clipboard too large to preserve")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def _clipboard():
     types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=2)
     if types.returncode:
@@ -50,14 +73,11 @@ def _clipboard():
     mime = formats[0] if formats else next((m for m in offered if m.startswith("text/plain")), "UTF8_STRING")
     if not mime or mime.startswith("-"):
         raise RuntimeError("Invalid clipboard format")
-    value = subprocess.run(["wl-paste", "--no-newline", "--type", mime], capture_output=True, timeout=3, check=True)
-    return mime, value.stdout
+    return mime, _selection(mime, 8 * 1024 * 1024)
 
 
 def _restore(original, inserted):
-    current = subprocess.run(["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"],
-                             capture_output=True, timeout=2)
-    if current.returncode or current.stdout != inserted:
+    if _selection("text/plain;charset=utf-8", len(inserted)) != inserted:
         return
     if original is None:
         subprocess.run(["wl-copy", "--clear"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
@@ -87,7 +107,7 @@ def paste_text(text, target):
     finally:
         try:
             _restore(original, body)
-        except (OSError, subprocess.SubprocessError, ValueError):
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
             pass
 
 
