@@ -59,6 +59,7 @@ def drain(service):
 @contextmanager
 def control_socket(monkeypatch, service):
     # Linux abstract sockets keep pytest's temporary directory length out of sockaddr_un.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(service.history.path.parent))
     name = "\0depose-intake-" + os.urandom(12).hex()
     monkeypatch.setattr(intake_client, "socket_path", lambda: name)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
@@ -216,6 +217,7 @@ def test_paste_addresses_only_original_window_and_keeps_user_clipboard_changes(m
         return CompletedProcess(argv, 0, b"copied by the user", b"")
     monkeypatch.setattr(intake_desktop.subprocess, "run", command)
     intake_desktop.paste_text("private words", target)
+    intake_desktop.wait_for_clipboard()
     assert writes == [b"private words"]
     assert len(shortcuts) == 1
     assert 'window="address:0x123"' in shortcuts[0][-1] and 'mods="CTRL + SHIFT"' in shortcuts[0][-1]
@@ -254,6 +256,7 @@ def test_firefox_mixed_offer_pastes_once_and_preserves_its_payload_formats(monke
     monkeypatch.setattr(intake_clipboard, "read_format", lambda m, *_: expected[m])
     assert intake_clipboard.snapshot() == expected
     intake_desktop.paste_text("dictated words", target)
+    intake_desktop.wait_for_clipboard()
     assert len(dispatches) == 1 and 'window="address:0x123"' in dispatches[0]
 
 
@@ -277,7 +280,7 @@ def test_saved_take_reports_delivery_cause_and_pastes_without_inference(tmp_path
     service.close()
 
 
-def test_hotkey_client_reaches_the_socket_without_loading_transcription(monkeypatch):
+def test_hotkey_client_reaches_the_socket_without_loading_transcription():
     import subprocess
     import sys
     probe = """
@@ -294,3 +297,78 @@ assert 'depose.engine' not in sys.modules
 assert 'depose.keys' not in sys.modules
 """
     subprocess.run([sys.executable, "-c", probe], check=True)
+
+
+def test_feedback_precedes_microphone_and_next_press_survives_a_slow_seal(tmp_path):
+    service = controller(tmp_path)
+    entered, finish, sampled = (threading.Event() for _ in range(3))
+    states = []
+    service.indicator.update = lambda state, **_: states.append(state)
+
+    class SlowSeal(Capture):
+        def start(self):
+            assert states[-1] == "starting"
+            super().start()
+
+        def request_stop(self):
+            sampled.set()
+
+        def finish(self):
+            entered.set()
+            assert finish.wait(5)
+            return super().finish()
+
+    service.capture = SlowSeal
+    a = service.start()["id"]
+    service.stop()
+    try:
+        assert entered.wait(2) and sampled.is_set()
+        b = service.start()["id"]
+        assert a != b and service.status()["recording"] == b
+        service.stop()
+    finally:
+        finish.set()
+        service.close()
+    assert [service.history.read(i).state for i in (a,b)] == ["dispatched", "dispatched"]
+
+
+def test_saved_text_with_durable_paste_intent_requires_explicit_paste_after_restart(tmp_path):
+    service = controller(tmp_path)
+    take = service.history.new(True).update(state="processing", exposed=True)
+    take.save_text("already offered to the window")
+    service.history.recover()
+    assert service.history.read(take.id).issue == "paste-unconfirmed"
+    with pytest.raises(IntakeError, match="dispatched"):
+        service.submit(take.id, paste_only=False, accept_charge=False)
+    service.submit(take.id, paste_only=True, accept_charge=False)
+    drain(service)
+    assert service.history.read(take.id).state == "dispatched"
+    assert service.engine.calls == []
+    service.close()
+
+
+def test_prior_capture_failure_cannot_cover_another_take_in_processing(tmp_path):
+    from depose.intake_audio import CaptureError
+    service = controller(tmp_path)
+    states = []
+    service.indicator.update = lambda state, **fields: states.append((state, fields.get("text")))
+    fail = threading.Event()
+
+    class Incomplete(Capture):
+        def finish(self):
+            assert fail.wait(5)
+            raise CaptureError("synthetic fault", code="capture-encoder-failed")
+
+    service.capture = Incomplete
+    a = service.start()["id"]
+    service.stop()
+    try:
+        service.capture = Capture
+        b = service.start()["id"]
+        service.stop()
+    finally:
+        fail.set()
+        service.close()
+    assert service.history.read(a).issue == "capture-encoder-failed"
+    assert service.history.read(b).state == "dispatched"
+    assert ("failed", "Encoder failed · inspect audio") not in states

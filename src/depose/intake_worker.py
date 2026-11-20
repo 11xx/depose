@@ -41,6 +41,7 @@ class _Worker:
             _send(self.stream, credentials)
         except BaseException:
             self.stream.close()
+            self.process.wait()
             raise
 
 

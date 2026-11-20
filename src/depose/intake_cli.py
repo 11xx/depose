@@ -93,7 +93,11 @@ def _run_service():
         history.recover()
         indicator = Indicator()
         engine = RecordingEngine(keys.dictation_worker_credentials())
-        controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste_text, keep)
+        def timing(identifier, outcome, milliseconds):
+            print(json.dumps({"dictation_take": identifier, "outcome": outcome, **milliseconds}),
+                  file=sys.stderr, flush=True)
+
+        controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste_text, keep, timing)
         indicator.warm()
         read, write = pair
         previous = {sig: signal.signal(sig, lambda *_: write.send(b"x")) for sig in (signal.SIGTERM, signal.SIGINT)}

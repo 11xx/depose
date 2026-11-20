@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .intake_client import IntakeError
@@ -15,8 +16,25 @@ _PASTE_FAILURES = {
 }
 
 
+_CAPTURE_FAILURES = {
+    "capture-no-samples": "No microphone samples",
+    "capture-start-timeout": "Microphone did not start",
+    "capture-source-ended": "Microphone disconnected · audio saved",
+    "capture-source-stop-timeout": "Microphone stalled · audio saved",
+    "capture-encoder-drain-timeout": "Encoder stalled · audio saved",
+    "capture-encoder-finalize-timeout": "Encoder stalled · audio saved",
+    "capture-encoder-failed": "Encoder failed · inspect audio",
+    "capture-output-incomplete": "Incomplete capture · audio saved",
+    "capture-partial-sample": "Incomplete sample · audio saved",
+    "capture-storage-failed": "Recording storage failed",
+    "capture-worker-unavailable": "Audio tools unavailable",
+    "capture-cleanup-timeout": "Recorder stalled · inspect audio",
+    "capture-failed": "Capture interrupted · inspect audio",
+}
+
+
 class Controller:
-    def __init__(self, history, capture, salvage, engine, indicator, focus, paste, keep):
+    def __init__(self, history, capture, salvage, engine, indicator, focus, paste, keep, timing=None):
         self.history = history
         self.capture = capture
         self.salvage = salvage
@@ -27,7 +45,8 @@ class Controller:
         self.keep = keep
         self.active = None
         self.visible_take = None
-        self.sealing = None
+        self.timing = timing
+        self.clocks = {}
         self.jobs = set()
         self.lock = threading.RLock()
         self.last_key = (-1, "")
@@ -63,8 +82,7 @@ class Controller:
         with self.lock:
             if self.active:
                 return self.active[0].describe()
-            if self.sealing and not self.sealing.done():
-                raise IntakeError("The previous microphone capture is still closing")
+            received = time.monotonic_ns()
             self.visible_take = None
             self._show("starting")
             target = self.focus()
@@ -84,9 +102,12 @@ class Controller:
             try:
                 capture.start()
             except Exception as exc:
-                take.update(state="failed", issue="microphone-start-failed")
-                self._show("failed", text="Microphone unavailable")
+                code = getattr(exc, "code", None)
+                issue = code if code in _CAPTURE_FAILURES else "microphone-start-failed"
+                take.update(state="failed", issue=issue)
+                self._show("failed", text=_CAPTURE_FAILURES.get(issue, "Microphone unavailable"))
                 raise IntakeError("Microphone unavailable; inspect the saved take") from exc
+            self.clocks[take.id] = {"start": received, "audio": time.monotonic_ns()}
             stopped = threading.Event()
             checkpoint = self.checkpoints.submit(self.history.checkpoint, take, stopped)
             self.active = (take, capture, target, stopped, checkpoint)
@@ -105,10 +126,13 @@ class Controller:
             take, capture, target, stopped, checkpoint = self.active
             self.active = None
             self.jobs.add(take.id)
+            self.clocks[take.id]["release"] = time.monotonic_ns()
+            if request_stop := getattr(capture, "request_stop", None):
+                request_stop()
             stopped.set()
             self._show("processing")
-            self.sealing = self.finalizing.submit(capture.finish)
-            self.processing.submit(self._work, take, target, self.sealing, checkpoint)
+            sealing = self.finalizing.submit(capture.finish)
+            self.processing.submit(self._work, take, target, sealing, checkpoint)
             return {"id": take.id, "state": "finishing"}
 
     def submit(self, identifier, *, paste_only, accept_charge):
@@ -125,6 +149,7 @@ class Controller:
                 raise IntakeError("A previous upload may have incurred a charge; use --accept-possible-charge")
             target = self.focus()
             self.jobs.add(take.id)
+            self.clocks[take.id] = {}
             if not self.active:
                 self.visible_take = take.id
                 self._show("processing")
@@ -133,11 +158,13 @@ class Controller:
 
     def _work(self, take, target, sealing, checkpoint=None):
         issue = "recording-incomplete"
+        clock = self.clocks[take.id]
         try:
             audio = sealing.result() if sealing is not None else None
             if checkpoint:
                 issue = "capture-checkpoint-failed"
                 checkpoint.result()
+            clock["sealed"] = time.monotonic_ns()
             text = take.text() if sealing is None else None
             if not text:
                 if audio is None:
@@ -153,8 +180,10 @@ class Controller:
                     nonlocal take
                     if not take.exposed:
                         take = take.update(state="processing", exposed=True, issue="")
+                    clock.setdefault("admitted", time.monotonic_ns())
 
                 text = self.engine.transcribe(audio, exposed)
+                clock["text"] = time.monotonic_ns()
                 if not text or not text.strip():
                     raise IntakeError("empty-transcript")
                 issue = "transcript-storage-failed"
@@ -164,6 +193,7 @@ class Controller:
                 take = take.update(state="pasting", issue="")
             issue = "text-ready-to-paste"
             self.paste(text, target)
+            clock["paste"] = time.monotonic_ns()
             issue = "paste-dispatched"
             with self.lock:
                 if not self.active and self.visible_take == take.id:
@@ -180,6 +210,8 @@ class Controller:
                        "worker-interrupted", "authority-missing", "credential-unavailable", "storage-failure", "invalid-request"}
             if issue == "transcription-failed" and (code in allowed or str(exc) == "empty-transcript"):
                 issue = code if code in allowed else "empty-transcript"
+            if issue == "recording-incomplete" and code in _CAPTURE_FAILURES:
+                issue = code
             if issue == "text-ready-to-paste" and code in _PASTE_FAILURES:
                 issue = code
             try:
@@ -188,19 +220,31 @@ class Controller:
             finally:
                 with self.lock:
                     if not self.active and self.visible_take == take.id:
-                        self._show("failed", text={**_PASTE_FAILURES,
+                        self._show("failed", text={**_PASTE_FAILURES, **_CAPTURE_FAILURES,
                                    "recording-incomplete": "Capture interrupted · audio saved",
                                    "capture-checkpoint-failed": "Recording storage failed · inspect audio",
                                    "paste-dispatched": "Pasted · archive update failed",
-                                   "worker-interrupted": "Transcription interrupted · audio saved", "text-ready-to-paste": "Transcript saved · paste again",
+                                   "worker-interrupted": "Transcription interrupted · audio saved",
+                                   "transcription-failed": "Transcription failed · audio saved",
+                                   "transcript-storage-failed": "Transcript save failed · inspect take",
+                                   "credential-unavailable": "Provider credential unavailable · audio saved",
+                                   "dispatch-indeterminate": "Provider reply missing · audio saved",
+                                   "settings": "Check dictation settings · audio saved", "text-ready-to-paste": "Transcript saved · paste again",
                                    "empty": "No words returned · audio saved",
                                    "silence": "Silent take · audio saved", "partial": "Incomplete · audio saved",
                                    "cost-ceiling-exceeded": "Spend limit · audio saved"}.get(issue, "Check saved take"))
         finally:
             with self.lock:
                 self.jobs.discard(take.id)
+                self.clocks.pop(take.id, None)
                 if not self.jobs and not self.active and (release := getattr(self.engine, "release", None)):
                     release()
+            if self.timing:
+                pairs = (("start", "audio"), ("release", "sealed"), ("release", "admitted"),
+                         ("admitted", "text"), ("text", "paste"), ("release", "paste"))
+                milliseconds = {f"{a}_to_{b}_ms": round((clock[b] - clock[a]) / 1e6, 1)
+                                for a, b in pairs if a in clock and b in clock}
+                self.timing(take.id, issue, milliseconds)
 
     def status(self):
         with self.lock:
@@ -213,6 +257,7 @@ class Controller:
         if active:
             take, capture, _, stopped, checkpoint = active
             stopped.set()
+            self.clocks.pop(take.id, None)
             try:
                 capture.finish()
                 checkpoint.result()

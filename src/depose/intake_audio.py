@@ -134,6 +134,10 @@ class Capture:
             self._thread.join()
         self._check_error()
 
+    def request_stop(self) -> None:
+        """Signal key release without waiting for encoding or disk synchronization."""
+        self._stop.set()
+
     def finish(self) -> Path:
         """Stop accepting microphone input, drain the pipe, finalize and sync Opus."""
         if self._thread is None:

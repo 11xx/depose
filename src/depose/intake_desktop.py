@@ -7,7 +7,8 @@ import re
 import socket
 import subprocess
 import time
-from contextlib import contextmanager
+import threading
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,12 +111,38 @@ def _paste_selection(body):
             pass
 
 
+_PASTE_LOCK = threading.Lock()
+
+
+def wait_for_clipboard():
+    with _PASTE_LOCK:
+        pass
+
+
+def _restore_after_paste(lease):
+    try:
+        time.sleep(0.3)
+    finally:
+        lease.close()
+
+
 def paste_text(text, target):
     if target is None or focused_target() != target:
         raise PasteError("paste-focus-changed", "Destination changed")
     try:
-        with _paste_selection(text.encode("utf-8")):
+        with ExitStack() as stack:
+            _PASTE_LOCK.acquire()
+            stack.callback(_PASTE_LOCK.release)
+            if focused_target() != target:
+                raise PasteError("paste-focus-changed", "Destination changed")
+            stack.enter_context(_paste_selection(text.encode("utf-8")))
             _dispatch(target)
+            lease = stack.pop_all()
+            try:
+                threading.Thread(target=_restore_after_paste, args=(lease,),
+                                 name="dictation-clipboard-restore", daemon=False).start()
+            except RuntimeError:
+                _restore_after_paste(lease)
     except PasteError:
         raise
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
@@ -137,7 +164,6 @@ def _dispatch(target):
         raise PasteError("paste-unconfirmed", "Paste dispatch unconfirmed") from exc
     if result.returncode or result.stdout.strip().lower() != b"ok":
         raise PasteError("paste-dispatch-refused", "Compositor did not accept paste")
-    time.sleep(0.3)
 
 
 class Indicator:
