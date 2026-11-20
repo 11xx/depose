@@ -59,7 +59,10 @@ _INSERT = r"""
                     (let ((inhibit-read-only nil)
                           (deactivate-mark nil))
                       (undo-boundary)
-                      (atomic-change-group (insert text))
+                      (atomic-change-group
+                        (when (and (bound-and-true-p delete-selection-mode) (use-region-p))
+                          (delete-active-region))
+                        (insert text))
                       (undo-boundary))
                     'depose-inserted)))))))))
     ((buffer-read-only text-read-only) 'depose-read-only)

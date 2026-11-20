@@ -248,7 +248,7 @@ def test_next_dictation_waits_until_the_previous_clipboard_is_released(monkeypat
     monkeypatch.setattr(intake_desktop, "focused_target", lambda: target)
     monkeypatch.setattr(intake_desktop, "paste_selection", selection)
     monkeypatch.setattr(intake_desktop.time, "sleep", lambda _: None)
-    monkeypatch.setattr(intake_desktop, "_dispatch", lambda _: events.append(("paste", None)))
+    monkeypatch.setattr(intake_desktop, "_dispatch", lambda *args: events.append(("paste", None)))
     intake_desktop.paste_text("first", target)
     assert first_held.wait(2) and intake_desktop._PASTE_LOCK.locked()
     other = threading.Thread(target=second)

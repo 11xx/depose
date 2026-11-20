@@ -10,7 +10,7 @@ The optional click-through indicator uses Wayland layer shell, Cairo, Pango and 
 
 `depose dictation units` prints the packaged user unit directory. Link or copy `depose-intake.socket` and `depose-intake.service` to the user systemd unit directory. The service runs `~/.local/bin/depose`. Enable the socket with `systemctl --user enable --now depose-intake.socket`. Starting `depose-intake.service` before the first key press also warms the controller without opening the microphone. The Unix control socket accepts only the same user's commands.
 
-Bind the desired key's press to `depose dictation start` and release to `depose dictation stop`. Use compositor bindings that suppress repeats and consume the key. A release queues the completed take for the existing dictation setup. The selected route, dictionary, ZDR policy, shared daily cap and per-request cap apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
+Bind a separate shortcut to `depose dictation paste` to reinsert the latest available words in the focused field. Bind the recording key's press to `depose dictation start` and release to `depose dictation stop`. Use compositor bindings that suppress repeats and consume the key. A release queues the completed take for the existing dictation setup. The selected route, dictionary, ZDR policy, shared daily cap and per-request cap apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
 
 ## Recordings, transcripts and retry
 
@@ -30,12 +30,37 @@ depose dictation status
 depose dictation list
 depose dictation retry TAKE_ID
 depose dictation retry TAKE_ID --accept-possible-charge
+depose dictation paste
 depose dictation paste TAKE_ID
 ```
 
 `list` prints IDs, directories, status and any recorded failure. `retry` can recover the complete pages of an interrupted recording alongside its original. Samples still in the microphone or an incomplete page can be lost on abrupt termination. If a provider attempt may already have been sent, a new paid attempt requires `--accept-possible-charge`. A saved transcript can be pasted again without transcribing. Restarting the service never automatically repeats an upload or paste.
 
 Paste is addressed to the original window after a fresh focus check. Running `paste` or `retry` explicitly chooses the currently focused window. The shortcut is sent as soon as the transcript is durable. Clipboard restoration runs after dispatch. The compositor acknowledges dispatch; it cannot confirm that a particular text field consumed the words. Depose preserves up to 8 MiB of clipboard data, including the separate text, HTML and private formats a browser can offer together. Offers that exceed the limit are left untouched. A second dictation waits through the first paste’s 300 ms hold and restoration before borrowing the clipboard. Depose restores the original selection only while it still owns the temporary offer. Copying something else during that interval takes precedence, even when the new text is identical to the dictation. The indicator identifies a focus change, an unavailable clipboard or a refused shortcut. A saved take can be opened from its listed directory or pasted into the intended window without another upload.
+
+## Application-specific insertion
+
+Depose captures the Hyprland window address, PID, initial and current application classes, and XWayland flag at key-down. It rechecks the destination before delivery. Browsers such as Firefox and Zen receive an addressed Ctrl+V. Known terminals receive Ctrl+Shift+V. To see the class IDs available for configuration, run `hyprctl -j clients | jq '[.[] | {class, initialClass, xwayland}]'`.
+
+Emacs receives literal UTF-8 through the same-user Unix server socket belonging to its PID. The editor confirms a unique focused graphical frame and inserts at point in its writable editing window. An active region follows Delete Selection mode. A single undo reverts the insertion. The kill ring and system clipboard are untouched. Minibuffers, unibyte buffers, ambiguous focus and unavailable servers leave the transcript available for reinsert. Standalone Emacs can enable its local server with `M-x server-start`. This route works independently of the display's clipboard bridge.
+
+In the Depose `settings.toml`, each `[dictation.paste."APPLICATION"]` table overrides one application. Matching uses exact class names, case-insensitively. The current class takes precedence over the initial class, followed by the built-in defaults. Set one delivery action per table.
+
+```toml
+[dictation.paste."com.example.Editor"]
+shortcut = "SHIFT+Insert"
+
+[dictation.paste.emacs]
+method = "emacs"
+server = "def"
+
+[dictation.paste."com.example.ScriptableEditor"]
+command = ["/absolute/path/to/insert-text"]
+```
+
+The Emacs socket name is optional. Shortcuts accept a keysym and optional CTRL, SHIFT, ALT and SUPER modifiers. Custom commands receive the transcript on standard input, plus `DEPOSE_WINDOW_ADDRESS`, `DEPOSE_WINDOW_PID`, `DEPOSE_WINDOW_CLASS`, `DEPOSE_WINDOW_INITIAL_CLASS` and `DEPOSE_WINDOW_BACKEND` (wayland or xwayland when reported). Depose executes the argument array directly. The command should address that window and exit successfully only after accepting the text. A nonzero exit or timeout leaves delivery unconfirmed, so Depose waits for an explicit reinsert.
+
+`depose dictation paste` selects the most recent original take with nonempty text. Place focus where you want it and invoke the command from a desktop binding. With history enabled, saved text survives a restart. With history disabled, the latest successfully delivered text stays in daemon memory until a newer text replaces it or the daemon exits. Undelivered takes remain recoverable on disk. `paste TAKE_ID` selects a particular saved take. Both forms use existing words and incur zero inference spend. Each invocation is an explicit insertion, including when the application may already have accepted an earlier attempt.
 
 ## Timing and idle memory
 

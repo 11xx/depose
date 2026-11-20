@@ -10,6 +10,12 @@ from .intake_client import IntakeError
 
 
 _PASTE_FAILURES = {
+    "paste-settings-invalid": "Check paste settings · text saved",
+    "paste-emacs-unavailable": "Emacs server unavailable · text saved",
+    "paste-emacs-no-focus": "Focus an Emacs editing window · text saved",
+    "paste-emacs-read-only": "Emacs buffer is read-only · text saved",
+    "paste-emacs-unibyte": "Emacs buffer needs Unicode · text saved",
+    "paste-command-unavailable": "Insertion command unavailable · text saved",
     "paste-focus-changed": "Focus changed · transcript saved",
     "paste-clipboard-unavailable": "Clipboard unavailable · text saved",
     "paste-dispatch-refused": "Paste refused · transcript saved",
@@ -34,11 +40,10 @@ _CAPTURE_FAILURES = {
 }
 
 
-@dataclass
+@dataclass(frozen=True)
 class _RetiredTranscript:
     id: str
     text: str
-    unconfirmed: bool = False
 
 
 class Controller:
@@ -173,19 +178,16 @@ class Controller:
 
     def paste_last(self):
         with self.lock:
-            if self.jobs:
+            if self.active or self.jobs:
                 raise IntakeError("Already processing dictation; wait for delivery to finish")
             target = self.focus()
             retired = self.retired_transcript
             take = self.history.latest_text_take(after=retired.id if retired else "")
             if take is not None:
-                if take.state == "pasting":
-                    raise IntakeError(f"Paste unconfirmed for {take.id}; use paste {take.id} to insert again")
-                return self._queue_paste(take.id, target, implicit=True)
+                return self._queue_paste(take.id, target)
             if retired is None:
+                self._show("failed", text="No transcript to reinsert")
                 raise IntakeError("No transcript available to reinsert")
-            if retired.unconfirmed:
-                raise IntakeError("Paste unconfirmed for the last transcript")
             return self._queue_paste(retired.id, target, retired=retired)
 
     def _begin_delivery(self, identifier):
@@ -195,12 +197,12 @@ class Controller:
             self.visible_take = identifier
             self._show("processing")
 
-    def _queue_paste(self, identifier, target, *, implicit=False, retired=None):
+    def _queue_paste(self, identifier, target, *, retired=None):
         self._begin_delivery(identifier)
-        self.processing.submit(self._paste_saved, identifier, target, implicit, retired)
+        self.processing.submit(self._paste_saved, identifier, target, retired)
         return {"id": identifier, "state": "queued"}
 
-    def _paste_saved(self, identifier, target, implicit, retired):
+    def _paste_saved(self, identifier, target, retired):
         clock = self.clocks[identifier]
         issue = "transcript-unavailable"
         dispatched = False
@@ -209,9 +211,6 @@ class Controller:
                 take = self.history.read(identifier)
                 text = take.text()
                 if not text or not text.strip():
-                    return
-                if implicit and take.state == "pasting":
-                    issue = "paste-unconfirmed"
                     return
                 issue = "transcript-storage-failed"
                 pasting = take.update(state="pasting", issue="")
@@ -222,13 +221,9 @@ class Controller:
             except Exception as exc:
                 code = getattr(exc, "code", None)
                 issue = code if code in _PASTE_FAILURES else "paste-unconfirmed"
-                if retired is not None:
-                    retired.unconfirmed = issue == "paste-unconfirmed"
-                elif issue == "paste-unconfirmed":
-                    pasting.update(issue=issue)
-                else:
+                if retired is None:
                     state = take.state if take.state in ("pasting", "dispatched") else "ready"
-                    pasting.update(state=state, issue=take.issue if state == "pasting" else issue)
+                    pasting.update(state="pasting" if issue == "paste-unconfirmed" else state, issue=issue)
                 return
             clock["paste"] = time.monotonic_ns()
             dispatched = True

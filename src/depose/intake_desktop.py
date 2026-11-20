@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .intake_clipboard import paste_selection
+from .intake_rules import Command, Emacs, for_target
 
 
 class PasteError(RuntimeError):
@@ -26,6 +27,8 @@ class Target:
     address: str
     pid: int
     app: str
+    current_app: str = ""
+    xwayland: bool | None = None
 
 
 def focused_target():
@@ -34,7 +37,9 @@ def focused_target():
         data = json.loads(query.stdout)
         address, pid = data["address"], data["pid"]
         if re.fullmatch(r"0x[0-9a-fA-F]+", address) and type(pid) is int and pid > 0:
-            return Target(address, pid, str(data.get("initialClass") or data.get("class", "")).lower())
+            app = str(data.get("class") or "").casefold()
+            initial = str(data.get("initialClass") or app).casefold()
+            return Target(address, pid, initial, app, data.get("xwayland"))
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         pass
     return None
@@ -55,17 +60,50 @@ def _restore_after_paste(lease):
         lease.close()
 
 
+def _action(target):
+    from . import settings
+    from .domain import ProviderFailure
+    try:
+        return for_target(settings.read().dictation_paste, target)
+    except (OSError, ValueError, ProviderFailure) as exc:
+        raise PasteError("paste-settings-invalid", "Check application paste settings") from exc
+
+
+def _run_command(command, text, target):
+    backend = {True: "xwayland", False: "wayland"}.get(target.xwayland, "")
+    env = {**os.environ, "DEPOSE_WINDOW_ADDRESS": target.address, "DEPOSE_WINDOW_PID": str(target.pid),
+           "DEPOSE_WINDOW_CLASS": target.current_app or target.app, "DEPOSE_WINDOW_INITIAL_CLASS": target.app,
+           "DEPOSE_WINDOW_BACKEND": backend}
+    try:
+        result = subprocess.run(command.argv, input=text.encode("utf-8"), env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except OSError as exc:
+        raise PasteError("paste-command-unavailable", "Application insertion command unavailable") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise PasteError("paste-unconfirmed", "Application insertion unconfirmed") from exc
+    if result.returncode:
+        raise PasteError("paste-unconfirmed", "Application insertion unconfirmed")
+
+
 def paste_text(text, target):
     if target is None or focused_target() != target:
         raise PasteError("paste-focus-changed", "Destination changed")
     try:
+        action = _action(target)
         with ExitStack() as stack:
             _PASTE_LOCK.acquire()
             stack.callback(_PASTE_LOCK.release)
             if focused_target() != target:
                 raise PasteError("paste-focus-changed", "Destination changed")
+            if isinstance(action, Emacs):
+                from .intake_emacs import insert_text
+                insert_text(text, target, server=action.server, focused_target=focused_target)
+                return
+            if isinstance(action, Command):
+                _run_command(action, text, target)
+                return
             stack.enter_context(paste_selection(text.encode("utf-8")))
-            _dispatch(target)
+            _dispatch(target, action)
             lease = stack.pop_all()
             try:
                 threading.Thread(target=_restore_after_paste, args=(lease,),
@@ -78,15 +116,11 @@ def paste_text(text, target):
         raise PasteError("paste-clipboard-unavailable", "Clipboard unavailable") from exc
 
 
-def _dispatch(target):
+def _dispatch(target, chord):
     if focused_target() != target:
         raise PasteError("paste-focus-changed", "Destination changed")
-    terminal = target.app.rsplit(".", 1)[-1] in {
-        "kitty", "alacritty", "ghostty", "wezterm", "konsole", "foot", "footclient",
-        "terminal", "xterm", "tilix", "terminator"}
-    mods = "CTRL + SHIFT" if terminal else "CTRL"
-    key = "y" if target.app.rsplit(".", 1)[-1] == "emacs" else "v"
-    shortcut = f'hl.dsp.send_shortcut({{mods="{mods}",key="{key}",window="address:{target.address}"}})'
+    shortcut = (f'hl.dsp.send_shortcut({{mods="{chord.mods}",key="{chord.key}",'
+                f'window="address:{target.address}"}})')
     try:
         result = subprocess.run(["hyprctl", "dispatch", shortcut], capture_output=True, timeout=2)
     except (OSError, subprocess.SubprocessError) as exc:

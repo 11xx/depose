@@ -51,6 +51,7 @@ class Settings:
     warm_seconds: dict = field(default_factory=dict)
     service_limits: dict = field(default_factory=dict)
     keep_dictation_history: bool = False
+    dictation_paste: dict = field(default_factory=dict)
 
 
 def read(path: Path | None = None) -> Settings:
@@ -76,9 +77,16 @@ def read(path: Path | None = None) -> Settings:
                               "`depose key set BACKEND`, or `depose key use BACKEND STORE` "
                               "for a key a store already holds")
     intake = document.pop("dictation", {})
-    if (not isinstance(intake, dict) or intake.keys() - {"keep_history"}
+    if (not isinstance(intake, dict) or intake.keys() - {"keep_history", "paste"}
             or type(intake.get("keep_history", False)) is not bool):
-        raise refusal("dictation", "Native dictation accepts a boolean keep_history setting")
+        raise refusal("dictation", "Native dictation accepts boolean keep_history and an application paste table")
+    paste = {}
+    if "paste" in intake:
+        from .intake_rules import parse_rules
+        try:
+            paste = parse_rules(intake["paste"])
+        except ValueError as exc:
+            raise refusal("dictation.paste", str(exc)) from None
     limits = document.pop("service", {})
     if not isinstance(limits, dict) or limits.keys() - {"request_usd", "daily_usd"} or any(
             type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in limits.values()):
@@ -109,4 +117,4 @@ def read(path: Path | None = None) -> Settings:
         setups[name] = flatten(fields, f"{path}: [setups.{name}]")
     return Settings(flatten(document, str(path)), setups, dictionary_recipients=allowed,
                     warm_seconds=warm_seconds, service_limits=limits,
-                    keep_dictation_history=intake.get("keep_history", False))
+                    keep_dictation_history=intake.get("keep_history", False), dictation_paste=paste)

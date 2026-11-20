@@ -172,10 +172,9 @@ def test_direct_insert_in_private_emacs(sandbox):
     assert evaluate('(with-current-buffer "*depose-test*" (use-region-p))') == "t"
 
     insert_text(literal, target, focused_target=focus)
-    expected = base64.b64encode(f"prefix {literal}suffix".encode()).decode()
+    expected = base64.b64encode(f"{literal}suffix".encode()).decode()
     assert evaluate("(boundp 'depose-test-ran)") == "nil"
     assert evaluate('(and (equal kill-ring \'("fixture kill")) (eq kill-ring-yank-pointer kill-ring))') == "t"
-    assert evaluate('(with-current-buffer "*depose-test*" (mark))') == "1"
     assert evaluate("""
         (with-current-buffer "*depose-test*"
           (base64-encode-string (encode-coding-string (buffer-string) 'utf-8-unix) t))
@@ -186,3 +185,7 @@ def test_direct_insert_in_private_emacs(sandbox):
           (let ((inhibit-message t)) (undo-only 1))
           (buffer-string))
     """) == '"prefix suffix"'
+
+    evaluate('(with-current-buffer "*depose-test*" (delete-selection-mode -1) (goto-char 8) (set-mark 1) (setq mark-active t))')
+    insert_text("at point", target, focused_target=focus)
+    assert evaluate('(with-current-buffer "*depose-test*" (buffer-string))') == '"prefix at pointsuffix"'

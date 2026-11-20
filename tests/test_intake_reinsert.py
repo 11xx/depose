@@ -130,8 +130,11 @@ def test_reinsert_checks_focus_and_refuses_ambiguous_or_overlapping_delivery(tmp
         assert intake_cli.exchange({"action": "paste"})["id"] == identifier
         drain(service)
         assert targets == ["first editor", "second editor"]
-        with pytest.raises(IntakeError, match="unconfirmed"):
-            intake_cli.exchange({"action": "paste"})
+        assert intake_cli.exchange({"action": "status"})["last_paste"]["issue"] == "paste-unconfirmed"
+        service.paste = lambda text, target: targets.append(target)
+        assert intake_cli.exchange({"action": "paste"})["id"] == identifier
+        drain(service)
+        assert targets == ["first editor", "second editor", "second editor"]
         if keep:
             with pytest.raises(IntakeError, match="already have been dispatched"):
                 intake_cli.exchange({"action": "retry", "id": identifier})
@@ -141,7 +144,7 @@ def test_reinsert_checks_focus_and_refuses_ambiguous_or_overlapping_delivery(tmp
             assert targets[-1] == "second editor"
 
 
-def test_reinsert_after_restart_requires_an_id_for_a_potentially_inserted_take(tmp_path, monkeypatch):
+def test_reinsert_after_restart_requires_an_explicit_request_for_a_potentially_inserted_take(tmp_path, monkeypatch):
     service = controller(tmp_path)
     older = service.history.new(True)
     older.save_text("older")
@@ -157,10 +160,8 @@ def test_reinsert_after_restart_requires_an_id_for_a_potentially_inserted_take(t
     pasted = []
     restarted.paste = lambda text, target: pasted.append(text)
     with control_socket(monkeypatch, restarted):
-        with pytest.raises(IntakeError, match=f"unconfirmed for {newer.id}"):
-            intake_cli.exchange({"action": "paste"})
         assert not pasted
-        assert intake_cli.exchange({"action": "paste", "id": newer.id})["id"] == newer.id
+        assert intake_cli.exchange({"action": "paste"})["id"] == newer.id
         drain(restarted)
         assert intake_cli.exchange({"action": "paste"})["id"] == newer.id
         drain(restarted)
