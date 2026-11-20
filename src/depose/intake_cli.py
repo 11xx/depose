@@ -98,7 +98,11 @@ def _run_service():
                   file=sys.stderr, flush=True)
 
         controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste_text, keep, timing)
-        indicator.warm()
+        if warm := getattr(indicator, "warm", None):
+            try:
+                warm()
+            except (OSError, RuntimeError):
+                pass
         read, write = pair
         previous = {sig: signal.signal(sig, lambda *_: write.send(b"x")) for sig in (signal.SIGTERM, signal.SIGINT)}
         try:
