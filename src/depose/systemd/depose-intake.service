@@ -7,6 +7,12 @@ PartOf=graphical-session.target
 Type=exec
 ExecStart=%h/.local/bin/depose dictation daemon
 UMask=0077
+RuntimeDirectory=depose-intake
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=%t/depose-intake
 NoNewPrivileges=yes
 KillMode=mixed
 TimeoutStopSec=30
+
+[Install]
+WantedBy=graphical-session.target

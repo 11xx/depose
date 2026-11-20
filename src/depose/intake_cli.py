@@ -124,6 +124,8 @@ def _shutdown_pair():
 
 
 def main(argv):
+    from . import keys
+    keys.adopt_environment()
     parser = argparse.ArgumentParser(prog="depose dictation", description="Capture, transcribe and recover desktop dictation")
     subs = parser.add_subparsers(dest="action", required=True)
     for name, help_text in (("start", "Begin a microphone take"), ("stop", "Seal and transcribe the current take"),
