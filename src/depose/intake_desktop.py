@@ -172,25 +172,38 @@ class Indicator:
         self.channel = None
         self.restart_after = 0.
 
-    def update(self, state, *, level=None, text=None):
-        if self.process is None or self.process.poll() is not None:
-            if time.monotonic() < self.restart_after:
-                return
-            self.close()
-            self.restart_after = time.monotonic() + 2
-            sender, reader = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    def warm(self):
+        import shutil
+        import sys
+
+        if self.process is not None and self.process.poll() is None:
+            return
+        self.close()
+        if time.monotonic() < self.restart_after:
+            return
+        self.restart_after = time.monotonic() + 2
+        name = "depose-intake-pill"
+        sibling = Path(sys.argv[0]).absolute().with_name(name)
+        helper = shutil.which(sibling) or shutil.which(name)
+        if helper is None:
+            return
+        sender, reader = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with reader:
             try:
                 self.process = subprocess.Popen(
-                    ["/usr/bin/python3", "-I", str(Path(__file__).with_name("intake_pill.py")), str(reader.fileno())],
+                    [helper, str(reader.fileno()), str(os.getpid())],
                     pass_fds=(reader.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL)
             except OSError:
                 sender.close()
-                raise
-            finally:
-                reader.close()
-            sender.setblocking(False)
-            self.channel = sender
+                return
+        sender.setblocking(False)
+        self.channel = sender
+
+    def update(self, state, *, level=None, text=None):
+        self.warm()
+        if self.channel is None:
+            return
         tail = " ".join((text or "").split()[-8:])[-220:]
         packet = json.dumps({"state": state, "level": level, "text": tail}).encode()
         try:
@@ -198,6 +211,8 @@ class Indicator:
         except BlockingIOError:
             if level is None:
                 self.close()
+        except OSError:
+            self.close()
 
     def close(self):
         if self.channel:
