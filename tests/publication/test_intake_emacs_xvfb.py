@@ -37,7 +37,7 @@ def sandbox(monkeypatch):
             pytest.skip(f"{command} is needed for the isolated Emacs fixture")
 
     # Keep the Unix socket path short and put every editor resource in private state.
-    with tempfile.TemporaryDirectory(prefix="depose-emacs-test-") as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix="depose-emacs-", dir="/tmp") as directory, ExitStack() as stack:
         root = Path(directory)
         env = {
             "PATH": os.environ["PATH"],
