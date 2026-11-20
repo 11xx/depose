@@ -10,10 +10,11 @@ from threading import Event, Thread
 import httpx
 import pytest
 
-from depose import dictation, dictionary, keys, settings
+from depose import acquire, dictation, dictionary, keys, settings
 from depose.catalog.presets import DICTATION_ROUTES
 from depose.cli import main
 from depose.cloud import HTTPTransport
+from depose.intake_audio import _encoder_command
 from depose.intake_engine import NativeEngine, NativeTranscriptionError
 from depose.pipeline import usage
 
@@ -33,6 +34,18 @@ def recording(tmp_path):
                         "-c:a", "libopus", str(path)], check=True, capture_output=True, timeout=20)
         return path
     return make
+
+
+@pytest.fixture
+def native_take(tmp_path):
+    pcm = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=320:r=48000",
+         "-t", "1.013", "-f", "s16le", "-"],
+        check=True, capture_output=True, timeout=20).stdout
+    path = tmp_path / "take"
+    path.write_bytes(subprocess.run(_encoder_command(), input=pcm, check=True,
+                                    capture_output=True, timeout=20).stdout)
+    return path
 
 
 def configure(request=0.02, daily=0.20, model=ROUTE):
@@ -75,6 +88,107 @@ def uploaded(request):
 
 def response(status, body, *, headers=None):
     return httpx.Response(status, stream=httpx.ByteStream(json.dumps(body).encode()), headers=headers)
+
+
+def test_native_probes_overlap_and_preserve_request_and_quote(native_take, transport, monkeypatch):
+    configure()
+    sent, marks, probe_paths = [], [], []
+
+    def handle(request):
+        assert request.method == "POST" and len(marks) == len(sent) + 1
+        assert uploaded(request) == native_take.read_bytes()
+        sent.append(request.content)
+        return response(200, {"text": CONTENT})
+
+    def transcribe():
+        engine = NativeEngine()
+        try:
+            assert engine.transcribe(native_take, lambda: marks.append(daily_exposure())) == CONTENT
+        finally:
+            engine.close()
+
+    transport(handle)
+    run = subprocess.run
+    measuring, probing = Event(), Event()
+
+    def overlapping(argv, *args, **kwargs):
+        if argv[0] == "ffprobe":
+            assert "-show_program_version" in argv
+            probe_paths.append(argv[-1])
+            probing.set()
+            assert measuring.wait(5)
+        elif "volumedetect" in argv:
+            probe_paths.append(argv[argv.index("-i") + 1])
+            measuring.set()
+            assert probing.wait(5)
+        else:
+            pytest.fail(f"unexpected media preparation command: {argv[0]}")
+        return run(argv, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", overlapping)
+        transcribe()
+    assert len(probe_paths) == 2 and len(set(probe_paths)) == 1
+    assert probe_paths[0] != str(native_take)
+
+    # An ffprobe without combined version reporting still supplies the original duration and quote.
+    def legacy(argv, *args, **kwargs):
+        if "-show_program_version" in argv:
+            raise subprocess.CalledProcessError(1, argv, stderr=b"unsupported option")
+        return run(argv, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", legacy)
+        transcribe()
+
+    def no_sealed_copy(*args):
+        raise OSError("memfd unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(acquire, "_memfd", no_sealed_copy)
+        transcribe()
+    assert sent == [sent[0]] * 3
+    original = native_take.read_bytes()
+    index = original.index(b"OpusHead") + 10
+    pre_skip = int.from_bytes(original[index:index + 2], "little")
+    assert pre_skip > 0
+    rows = receipt()
+    assert [r["audio_seconds"] for r in rows] == pytest.approx([1.013 + pre_skip / 48000] * 3)
+    assert [r["estimated_usd"] for r in rows] == [rows[0]["estimated_usd"]] * 3
+    assert rows[0]["estimated_usd"] > 0
+
+
+@pytest.mark.parametrize("damage", ["checksum", "truncated", "trailing", "replaced"])
+def test_native_bad_or_changed_take_never_marks_exposure(native_take, transport, monkeypatch, damage):
+    configure()
+    original = native_take.read_bytes()
+    if damage == "checksum":
+        page = original.index(b"OggS", original.index(b"OggS", 1) + 4)
+        native_take.write_bytes(original[:page + 22] + bytes([original[page + 22] ^ 1]) + original[page + 23:])
+    elif damage == "truncated":
+        native_take.write_bytes(original[:-1])
+    elif damage == "trailing":
+        native_take.write_bytes(original + b"junk")
+    else:
+        run = subprocess.run
+
+        def replace_during_probe(argv, *args, **kwargs):
+            result = run(argv, *args, **kwargs)
+            if "-show_format" in argv:
+                native_take.write_bytes(original + b"junk")
+            return result
+
+        monkeypatch.setattr(subprocess, "run", replace_during_probe)
+
+    transport(lambda request: pytest.fail("a damaged or changed take reached POST"))
+    engine = NativeEngine()
+    try:
+        with pytest.raises(NativeTranscriptionError) as failure:
+            engine.transcribe(native_take, lambda: pytest.fail("exposure marked for unvalidated bytes"))
+        assert failure.value.code == "invalid-request"
+    finally:
+        engine.close()
+    assert receipt()[0]["cloud_posts"] == 0
 
 
 def test_short_upload_uses_original_and_metadata_is_independent(recording, transport, isolated_process, capsys):

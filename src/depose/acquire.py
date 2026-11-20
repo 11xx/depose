@@ -1,11 +1,18 @@
 """Whole-file local observations and native audio URL acquisition."""
 from __future__ import annotations
 
+import ctypes
+import fcntl
 import math
+import os
 import re
 import shutil
+import stat
 import tempfile
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import copy_context
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -14,12 +21,18 @@ from urllib.parse import urlparse
 
 from .pipeline.effects import publish_bytes, publish_file, record_to
 from .domain import (EvidenceRecord, IdKind, OpaqueId, Producer, Processing,
-                     Reference, Status, Wire, absent_when_none)
+                     ProviderFailure, Reference, Sha256, Status, Wire, absent_when_none)
 from .custody import subject
+from .ogg_serial import _CRC
 from .stage_tools import (ByteObservation, Runner, identity, invalid,
                           json_object, observe, run, subprocess_runner)
 
 PRODUCER = Producer("ai-transcribe.acquire", "1")
+_CHECKED_COPY_LIMIT = 512 * 1024
+# Linux UAPI values for Python builds without the memfd bindings.
+_MEMFD_FLAGS = 0x0001 | 0x0002  # MFD_CLOEXEC | MFD_ALLOW_SEALING
+_F_ADD_SEALS = 1033
+_IMMUTABLE_SEALS = 0x000F  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 
 
 @dataclass(frozen=True)
@@ -89,18 +102,22 @@ def _packet_duration(runner: Runner, path: Path, audio: dict[str, Any]) -> tuple
                                                "first_pts": first, "end_pts": end}
 
 
-def probe_media_stage(path: Path, *, runner: Runner = subprocess_runner):
-    """Observe container, streams and duration without decoding.
-
-    Duration comes from the container, else the audio stream, else the audio
-    packet timestamps, as in browser MediaRecorder WebM without a Duration
-    element; `duration_source` names which one.
-    """
-    content = observe(path)
-    producer = identity(runner, "ffprobe")
+def _probe(path, content, runner, *, program_version=False):
     argv = ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)]
-    output = run(runner, argv).stdout
+    if program_version:
+        argv.insert(3, "-show_program_version")
+        try:
+            output = run(runner, argv).stdout
+        except ProviderFailure:
+            return _probe(path, content, runner)
+    else:
+        producer = identity(runner, "ffprobe")
+        output = run(runner, argv).stdout
     value = json_object(output, "ffprobe")
+    if program_version:
+        program = value.get("program_version")
+        version = program.get("version") if isinstance(program, dict) else None
+        producer = Producer("ffprobe", version) if isinstance(version, str) and version else identity(runner, "ffprobe")
     try:
         streams = tuple(value["streams"])
         if any(not isinstance(stream, dict) for stream in streams):
@@ -121,13 +138,113 @@ def probe_media_stage(path: Path, *, runner: Runner = subprocess_runner):
                 raise ValueError("packets span no time")
     except (KeyError, TypeError, ValueError, ZeroDivisionError, StopIteration, UnicodeError) as exc:
         raise invalid("ffprobe", "Media requires an audio stream, container and positive finite duration") from exc
+    tags = value["format"].get("tags")
+    brand = tags.get("major_brand") if isinstance(tags, dict) else None
+    facts = MediaFacts(content, duration, container, audio, streams, producer, tuple(argv), None, source, packets,
+                       major_brand=brand if isinstance(brand, str) and len(brand) == 4 else None)
+    return facts, value, output
+
+
+def _validate_ogg(data):
+    """Check page framing and checksums, including the end of each logical stream."""
+    offset, sequences = 0, {}
+    while offset < len(data):
+        header = data[offset:offset + 27]
+        if len(header) != 27 or header[:5] != b"OggS\0":
+            break
+        flags = header[5]
+        serial = header[14:18]
+        sequence = int.from_bytes(header[18:22], "little")
+        if flags & ~7 or sequence != sequences.get(serial, 0) or bool(flags & 2) != (sequence == 0):
+            break
+        table_end = offset + 27 + header[26]
+        end = table_end + sum(data[offset + 27:table_end])
+        if end > len(data):
+            break
+        crc = 0
+        for byte in header[:22] + b"\0" * 4 + data[offset + 26:end]:
+            crc = ((crc << 8) & 0xFFFFFFFF) ^ _CRC[(crc >> 24) ^ byte]
+        if crc != int.from_bytes(header[22:26], "little"):
+            break
+        sequences[serial] = None if flags & 4 else sequence + 1
+        offset = end
+    if offset != len(data) or any(next_page is not None for next_page in sequences.values()):
+        raise invalid("source", "The recording contains incomplete or damaged Ogg pages")
+
+
+@contextmanager
+def _sealed_copy(data):
+    """Give both tools a seekable view of the same bytes for their entire run."""
+    fd = None
+    try:
+        try:
+            fd = _memfd()
+            if os.write(fd, data) != len(data):
+                raise OSError("incomplete media snapshot")
+            fcntl.fcntl(fd, _F_ADD_SEALS, _IMMUTABLE_SEALS)
+            path = Path(f"/proc/{os.getpid()}/fd/{fd}")
+            if not path.is_file():
+                path = None
+        except (AttributeError, OSError):
+            path = None
+        yield path
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _memfd():
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create("depose-opus", _MEMFD_FLAGS)
+    create = ctypes.CDLL(None, use_errno=True).memfd_create
+    create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
+    fd = create(b"depose-opus", _MEMFD_FLAGS)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
+def _checked_probe(path, content, runner, check_audio):
+    if content.bytes <= _CHECKED_COPY_LIMIT:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as media:
+                if not stat.S_ISREG(os.fstat(media.fileno()).st_mode):
+                    raise ValueError("expected regular media")
+                data = media.read(_CHECKED_COPY_LIMIT + 1)
+            if len(data) != content.bytes or Sha256.of(data) != content.sha256:
+                raise ValueError("media changed during snapshot")
+        except (OSError, ValueError) as exc:
+            raise invalid("source", "Media must be an unchanged regular file") from exc
+        if data.startswith(b"OggS"):
+            _validate_ogg(data)
+            with _sealed_copy(data) as snapshot:
+                if snapshot is not None:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        peak = pool.submit(copy_context().run, check_audio, snapshot, runner)
+                        probe = _probe(snapshot, content, runner, program_version=True)
+                        peak.result()
+                    return probe
+    probe = _probe(path, content, runner)
+    check_audio(path, runner)
+    return probe
+
+
+def probe_media_stage(path: Path, *, runner: Runner = subprocess_runner, check_audio=None):
+    """Observe container, streams and duration, with an optional private audio check.
+
+    Duration comes from the container, else the audio stream, else the audio
+    packet timestamps, as in browser MediaRecorder WebM without a Duration
+    element; `duration_source` names which one.
+    """
+    content = observe(path)
+    facts, value, output = (_checked_probe(path, content, runner, check_audio) if check_audio
+                            else _probe(path, content, runner))
     if observe(path) != content:
         raise invalid("source", "Media changed during probing")
     reference = (yield from publish_bytes(output, extension="json", role="ffprobe-observation", field="ffprobe"))
-    tags = value["format"].get("tags")
-    brand = tags.get("major_brand") if isinstance(tags, dict) else None
-    return MediaFacts(content, duration, container, audio, streams, producer, tuple(argv), reference, source, packets,
-                      major_brand=brand if isinstance(brand, str) and len(brand) == 4 else None), value
+    return replace(facts, probe_output=reference), value
 
 
 def _extension(path: Path) -> str:
@@ -137,10 +254,10 @@ def _extension(path: Path) -> str:
 
 def acquire_local_stage(path: Path, *, provenance: SuppliedProvenance | None = None,
                   retain_source: bool = False, runner: Runner = subprocess_runner,
-                  pcm_facts: MediaFacts | None = None) -> AcquiredMedia:
+                  pcm_facts: MediaFacts | None = None, check_audio=None) -> AcquiredMedia:
     path = Path(path).absolute()
     if pcm_facts is None:
-        facts, probe = yield from probe_media_stage(path, runner=runner)
+        facts, probe = yield from probe_media_stage(path, runner=runner, check_audio=check_audio)
     else:
         if observe(path) != pcm_facts.content:
             raise invalid("source", "Recording differs from the validated PCM upload")

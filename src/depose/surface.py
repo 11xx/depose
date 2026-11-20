@@ -607,7 +607,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
             client, retention_reason = keeping_client(retain_source, hold_only, request.custody(), invoke=custodian_runner)
         retain_local = retain_source and client is None and not hold_only
         progress("acquire")
-        if urlparse(request["source.location"]).scheme in ("http", "https"):
+        source_is_url = urlparse(request["source.location"]).scheme in ("http", "https")
+        if source_is_url:
             preserve_download = retain_source or hold_only
             download_work = recovery if preserve_download else work
             download_work.mkdir(parents=True, exist_ok=True)
@@ -622,10 +623,10 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 format_id = info.get("format_id")
                 provenance = SuppliedProvenance(info_bytes, format_id=format_id if isinstance(format_id, str) else None)
             acquired = yield from acquire_local_stage(Path(request["source.location"]), provenance=provenance,
-                retain_source=retain_local, runner=runner, pcm_facts=pcm_facts)
+                retain_source=retain_local, runner=runner, pcm_facts=pcm_facts, check_audio=check_audio)
         if measurement:
             measurement.duration = acquired.facts.duration
-        if check_audio:
+        if check_audio and (source_is_url or pcm_facts is not None):
             check_audio(acquired.path, runner)
         acquisition_record = acquired.observation
         tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()

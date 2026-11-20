@@ -463,7 +463,8 @@ def original_transport(route, context):
             if 0 < encoded.stat().st_size < source.content.bytes:
                 path, extension = encoded, media.safe_extension
     content = observe(path)
-    if observe(source.path) != source.content or content.bytes > media.max_chunk_bytes:
+    original = content if path == source.path else observe(source.path)
+    if original != source.content or content.bytes > media.max_chunk_bytes:
         raise invalid("transport", "Original upload changed or exceeds the upload cap")
     return plan, [{"audio_sha256": str(content.sha256), "bytes": content.bytes, "format": extension,
                    "path": path}]
