@@ -1,12 +1,17 @@
 """Snapshot a bounded Wayland selection and serve all of its representations."""
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import os
 import select
 import socket
 import subprocess
-import sys
+import stat
+import tempfile
 import time
+from contextlib import contextmanager
+from pathlib import Path
 from uuid import uuid4
 
 
@@ -59,108 +64,60 @@ def read_format(mime, limit, deadline=None):
                 proc.kill()
 
 
-def snapshot():
-    deadline = time.monotonic() + 3
-    remaining = LIMIT
-    payloads = {}
-    for mime in formats():
-        if time.monotonic() >= deadline:
-            raise RuntimeError("Clipboard owner stopped responding")
-        payloads[mime] = read_format(mime, remaining, deadline)
-        remaining -= len(payloads[mime])
-    return payloads
+def _owner_binary():
+    """Use the packaged owner or build it once in the private XDG cache."""
+    packaged = Path(__file__).with_name("intake_clipboard_owner")
+    if packaged.is_file():
+        return packaged
+
+    source = packaged.with_suffix(".c").read_bytes()
+    digest = hashlib.sha256(source).hexdigest()
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    directory = cache / "depose" / "clipboard"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError("Clipboard helper cache is not private")
+    binary = directory / digest
+    if binary.is_file():
+        return binary
+
+    with (directory / "build.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not binary.is_file():
+            with tempfile.TemporaryDirectory(dir=directory) as scratch:
+                candidate = Path(scratch) / "owner"
+                subprocess.run(
+                    ["cc", "-O2", "-x", "c", "-", "-o", str(candidate), "-lwayland-client"],
+                    input=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    check=True, timeout=15,
+                )
+                os.replace(candidate, binary)
+    return binary
 
 
-def serve(control, text):
-    from PyQt6.QtCore import QMimeData, QSocketNotifier
-    from PyQt6.QtGui import QGuiApplication
-
-    app = QGuiApplication(["depose-clipboard"])
-    clipboard = app.clipboard()
-    app.sync()
-    changed = False
-
-    def selection_changed():
-        nonlocal changed
-        changed = True
-
-    clipboard.dataChanged.connect(selection_changed)
-    previous = QMimeData()
-    payloads = snapshot()
-    for mime, body in payloads.items():
-        previous.setData(mime, body)
-    # Qt serializes these Wayland formats through typed values on every paste.
-    for mime, body in payloads.items():
-        if mime == "text/plain":
-            encoded = previous.text().encode("utf-8")
-        elif mime == "text/uri-list":
-            encoded = b"".join(bytes(url.toEncoded()) + b"\r\n" for url in previous.urls())
-        elif mime in ("application/x-qt-image", "application/x-color"):
-            raise RuntimeError("Typed clipboard format cannot be restored verbatim")
-        else:
-            encoded = bytes(previous.data(mime))
-        if encoded != body:
-            raise RuntimeError("Clipboard representation cannot be restored verbatim")
-    del payloads
-    app.sync()
-    clipboard.dataChanged.disconnect(selection_changed)
-    if changed:
-        raise RuntimeError("Clipboard changed during snapshot")
-
+@contextmanager
+def rich_selection(body):
+    binary = _owner_binary()
     marker = "application/x-depose-paste-" + uuid4().hex
-    temporary = QMimeData()
-    temporary.setData(marker, b"")
-    temporary.setData("text/plain", text)
-    temporary.setData("text/plain;charset=utf-8", text)
-    temporary.setData("x-kde-passwordManagerHint", b"secret")
-    clipboard.setMimeData(temporary)
-    app.sync()
-
-    def restore():
-        app.sync()
-        if clipboard.ownsClipboard():
-            if previous.formats():
-                clipboard.setMimeData(previous)
-            else:
-                clipboard.clear()
-            app.sync()
-
-    notifier = QSocketNotifier(control.fileno(), QSocketNotifier.Type.Read)
-
-    def quit_when_replaced():
-        if not clipboard.ownsClipboard():
-            app.quit()
-
-    def released(*_):
-        notifier.setEnabled(False)
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with parent, child:
+        parent.settimeout(8)
+        process = subprocess.Popen(
+            [binary, str(child.fileno()), str(LIMIT), marker],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=(child.fileno(),), start_new_session=True,
+        )
+        child.close()
+        with process.stdin:
+            process.stdin.write(body)
+        if parent.recv(1) != b"+":
+            raise RuntimeError("Clipboard could not be preserved")
         try:
-            control.recv(1)
-        except OSError:
-            pass
-        restore()
-        try:
-            control.send(b"R")
-        except OSError:
-            pass
-        control.close()
-        if clipboard.ownsClipboard():
-            clipboard.dataChanged.connect(quit_when_replaced)
-        else:
-            app.quit()
-
-    notifier.activated.connect(released)
-    try:
-        available = clipboard.ownsClipboard() and marker in formats()
-        control.sendall(b"+" if available else b"-")
-    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-        # The control socket closes with the parent; its notifier restores the offer.
-        try:
-            control.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-    app.exec()
-
-
-if __name__ == "__main__":
-    with socket.socket(fileno=int(sys.argv[1])) as channel:
-        serve(channel, sys.stdin.buffer.read())
+            yield
+        finally:
+            try:
+                parent.sendall(b"R")
+                parent.recv(1)
+            except OSError:
+                pass

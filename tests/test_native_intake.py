@@ -224,15 +224,13 @@ def test_paste_addresses_only_original_window_and_keeps_user_clipboard_changes(m
     assert "private words" not in str(shortcuts)
 
 
-def test_firefox_mixed_offer_pastes_once_and_preserves_its_payload_formats(monkeypatch):
+def test_firefox_mixed_offer_uses_the_rich_owner_and_dispatches_once(monkeypatch):
     from subprocess import CompletedProcess
-    from depose import intake_clipboard
 
     aliases = ["UTF8_STRING", "COMPOUND_TEXT", "TEXT", "STRING"]
     plain = "text/plain;charset=utf-8"
     names = [plain, *aliases[:3], "text/plain", aliases[3], plain, "text/plain",
              "text/x-moz-url-priv", "SAVE_TARGETS"]
-    expected = {mime: mime.encode() + b"\0" for mime in names if mime != "SAVE_TARGETS"}
     staged, dispatches = [], []
     target = intake_desktop.Target("0x123", 42, "firefox")
 
@@ -253,8 +251,6 @@ def test_firefox_mixed_offer_pastes_once_and_preserves_its_payload_formats(monke
     monkeypatch.setattr(intake_desktop.subprocess, "run", command)
     monkeypatch.setattr(intake_desktop.time, "sleep", lambda _: None)
     monkeypatch.setattr(intake_desktop, "_rich_selection", rich)
-    monkeypatch.setattr(intake_clipboard, "read_format", lambda m, *_: expected[m])
-    assert intake_clipboard.snapshot() == expected
     intake_desktop.paste_text("dictated words", target)
     intake_desktop.wait_for_clipboard()
     assert len(dispatches) == 1 and 'window="address:0x123"' in dispatches[0]

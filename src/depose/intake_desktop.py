@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import socket
 import subprocess
@@ -12,7 +11,9 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .intake_clipboard import LIMIT, formats, read_format as _selection, simple_format
+from .intake_clipboard import LIMIT, formats, simple_format
+from .intake_clipboard import read_format as _selection
+from .intake_clipboard import rich_selection as _rich_selection
 
 
 class PasteError(RuntimeError):
@@ -58,31 +59,6 @@ def _clipboard():
 
 
 _MULTIPLE = object()
-
-
-@contextmanager
-def _rich_selection(body):
-    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    with parent, child:
-        parent.settimeout(6)
-        process = subprocess.Popen(
-            ["/usr/bin/python3", "-I", str(Path(__file__).with_name("intake_clipboard.py")), str(child.fileno())],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            pass_fds=(child.fileno(),), env={**os.environ, "QT_QPA_PLATFORM": "wayland",
-                                             "QT_WAYLAND_USE_DATA_CONTROL": "1"})
-        child.close()
-        with process.stdin:
-            process.stdin.write(body)
-        if parent.recv(1) != b"+":
-            raise RuntimeError("Clipboard could not be preserved")
-        try:
-            yield
-        finally:
-            try:
-                parent.sendall(b"R")
-                parent.recv(1)
-            except OSError:
-                pass
 
 
 def _restore(original, inserted):
