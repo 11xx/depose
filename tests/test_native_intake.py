@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from depose import intake_cli, intake_desktop, settings
+from depose import intake_cli, intake_client, intake_desktop, settings
 from depose.intake_controller import Controller, IntakeError
 from depose.intake_store import History
 
@@ -60,7 +60,7 @@ def drain(service):
 def control_socket(monkeypatch, service):
     # Linux abstract sockets keep pytest's temporary directory length out of sockaddr_un.
     name = "\0depose-intake-" + os.urandom(12).hex()
-    monkeypatch.setattr(intake_cli, "socket_path", lambda: name)
+    monkeypatch.setattr(intake_client, "socket_path", lambda: name)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
         listener.bind(name)
         listener.listen()
@@ -275,3 +275,22 @@ def test_saved_take_reports_delivery_cause_and_pastes_without_inference(tmp_path
     drain(service)
     assert service.history.read(identifier).state == "dispatched" and len(service.engine.calls) == 1
     service.close()
+
+
+def test_hotkey_client_reaches_the_socket_without_loading_transcription(monkeypatch):
+    import subprocess
+    import sys
+    probe = """
+import os,sys
+from unittest.mock import patch
+from depose.cli import main
+os.environ['DEPOSE_OPENROUTER_API_KEY'] = 'synthetic-key'
+with patch('depose.intake_client.exchange', return_value={'state':'idle'}) as exchange:
+    assert main(['dictation','start']) == 0
+    assert exchange.call_args.args[0]['edge_tick'] > 0
+assert 'DEPOSE_OPENROUTER_API_KEY' not in os.environ
+assert 'depose.intake_controller' not in sys.modules
+assert 'depose.engine' not in sys.modules
+assert 'depose.keys' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", probe], check=True)

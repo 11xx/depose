@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -14,30 +13,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import _durability
+from .private_state import private_directory as _directory, check_private as _private
 from .domain import ErrorCode, Problem, ProviderFailure
 from .pipeline import usage
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _MAX_METADATA = 16384
 MAX_AUDIO = 16 * 1024 * 1024
-
-
-def _private(fd, *, directory=False):
-    info = os.fstat(fd)
-    kind = stat.S_ISDIR if directory else stat.S_ISREG
-    if (not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-            or not directory and info.st_nlink != 1):
-        raise OSError("Unsafe dictation state")
-
-
-@contextmanager
-def _directory(path, *, create=False):
-    fd = _durability.open_directory(path, create=create)
-    try:
-        _private(fd, directory=True)
-        yield fd
-    finally:
-        os.close(fd)
 
 
 def _amount(value):

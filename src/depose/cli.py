@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import sys
 
-from . import keys
 
 COMMANDS = ("run", "plan", "evidence", "model", "setup", "key", "dictionary", "usage", "dictation", "serve", "replay", "local")
 
@@ -23,6 +22,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(argv) -> int:
+    if len(argv) == 2 and argv[0] == "dictation" and argv[1] in ("start", "stop", "status"):
+        from .intake_client import edge
+        return edge(argv[1])
+    from . import keys
     keys.adopt_environment()
     command = argv[0] if argv else None
     if command == "dictation":

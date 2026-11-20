@@ -142,6 +142,12 @@ class MetadataWorker:
                 del job
                 with self._condition:
                     self._active_until = 0
+                    self._condition.notify_all()
+
+    def finish_pending(self):
+        with self._condition:
+            self._condition.wait_for(lambda: not self._jobs and not self._active_until,
+                                     timeout=MAX_AGE_SECONDS + STOP_SECONDS)
 
     def close(self):
         with self._condition:

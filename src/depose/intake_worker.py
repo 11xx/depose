@@ -1,0 +1,181 @@
+"""An inference process shared by consecutive takes, released when the recorder is idle."""
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import sys
+import threading
+
+
+class WorkerError(RuntimeError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _send(stream, data):
+    stream.write(json.dumps(data, ensure_ascii=False).encode("utf-8") + b"\n")
+    stream.flush()
+
+
+def _receive(stream):
+    line = stream.readline()
+    if not line:
+        raise EOFError
+    return json.loads(line)
+
+
+class _Worker:
+    def __init__(self, credentials):
+        parent, child = socket.socketpair()
+        try:
+            with child:
+                self.process = subprocess.Popen(
+                    [sys.executable, "-I", "-m", "depose.intake_worker", str(child.fileno())],
+                    pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL)
+            self.stream = parent.makefile("rwb")
+        finally:
+            parent.close()
+        try:
+            _send(self.stream, credentials)
+        except BaseException:
+            self.stream.close()
+            raise
+
+
+class RecordingEngine:
+    def __init__(self, credentials, *, spawn=_Worker):
+        self.credentials = credentials
+        self.spawn = spawn
+        self.worker = None
+        self.draining = None
+        self.timer = None
+        self.lock = threading.Lock()
+        self.closed = False
+        self.idle = True
+
+    def warm(self):
+        with self.lock:
+            if self.closed:
+                raise WorkerError("closed")
+            self.idle = False
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+            if self.worker is None or self.worker.process.poll() is not None:
+                if self.worker:
+                    self.worker.stream.close()
+                self.worker = self.spawn(self.credentials)
+            return self.worker
+
+    def transcribe(self, path, mark_exposed):
+        worker = self.warm()
+        try:
+            _send(worker.stream, {"path": str(path)})
+            while True:
+                reply = _receive(worker.stream)
+                if "error" in reply:
+                    raise WorkerError(reply["error"])
+                if "text" in reply:
+                    return reply["text"]
+                if reply != {"reserve": True}:
+                    raise WorkerError("transcription-failed")
+                try:
+                    mark_exposed()
+                except Exception:
+                    _send(worker.stream, False)
+                else:
+                    _send(worker.stream, True)
+        except (OSError, EOFError, ValueError):
+            raise WorkerError("worker-interrupted") from None
+
+    def release(self):
+        with self.lock:
+            self.idle = True
+            self._schedule_retirement()
+
+    def _schedule_retirement(self):
+        if self.idle and self.worker is not None and self.timer is None and not self.closed:
+            self.timer = threading.Timer(2, self._retire)
+            self.timer.daemon = True
+            self.timer.start()
+
+    def _retire(self):
+        with self.lock:
+            self.timer = None
+            if not self.idle or self.closed or self.worker is None or self.draining is not None:
+                return
+            worker, self.worker = self.worker, None
+            self.draining = worker
+            worker.stream.close()
+        worker.process.wait()
+        with self.lock:
+            self.draining = None
+            self._schedule_retirement()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            if self.timer:
+                self.timer.cancel()
+            current, draining = self.worker, self.draining
+            self.worker = None
+        if current:
+            try:
+                _send(current.stream, {"stop": True})
+            except OSError:
+                pass
+            current.stream.close()
+        for worker in (current, draining):
+            if worker:
+                try:
+                    worker.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.process.kill()
+                    worker.process.wait()
+
+
+def run(stream):
+    from pathlib import Path
+    from . import keys
+    keys.adopt_one_off(_receive(stream))
+    from .intake_engine import NativeEngine, NativeTranscriptionError
+    engine = None
+    try:
+        try:
+            engine = NativeEngine()
+        except NativeTranscriptionError as exc:
+            _send(stream, {"error": exc.code})
+            return
+        while True:
+            try:
+                request = _receive(stream)
+            except EOFError:
+                engine.finish_metadata()
+                return
+            if request == {"stop": True}:
+                return
+
+            def reserve():
+                _send(stream, {"reserve": True})
+                if _receive(stream) is not True:
+                    raise WorkerError("exposure")
+
+            try:
+                text = engine.transcribe(Path(request["path"]), reserve)
+            except NativeTranscriptionError as exc:
+                _send(stream, {"error": exc.code})
+            else:
+                _send(stream, {"text": text})
+    finally:
+        if engine:
+            engine.close()
+
+
+if __name__ == "__main__":
+    try:
+        with socket.socket(fileno=int(sys.argv[1])) as control, control.makefile("rwb") as stream:
+            run(stream)
+    except (BrokenPipeError, ConnectionResetError, EOFError):
+        pass

@@ -380,10 +380,20 @@ def adopt_environment() -> None:
 
     The key stays in this process's memory, so no child started afterwards inherits it.
     """
-    for backend, value in key_variables.remove().items():
+    adopt_one_off(key_variables.remove())
+
+
+def adopt_one_off(values):
+    """Adopt credentials received from this process's environment or its private launcher."""
+    for backend, value in values.items():
         _ONE_OFF.pop(backend, None)
         if value.strip():
             _ONE_OFF[backend] = value.strip()
+
+
+def dictation_worker_credentials():
+    """Credentials passed only on the inference worker's private socket."""
+    return _ONE_OFF.copy()
 
 
 def forget_environment() -> None:

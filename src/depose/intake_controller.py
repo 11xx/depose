@@ -4,6 +4,8 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+from .intake_client import IntakeError
+
 
 _PASTE_FAILURES = {
     "paste-focus-changed": "Focus changed · transcript saved",
@@ -11,10 +13,6 @@ _PASTE_FAILURES = {
     "paste-dispatch-refused": "Paste refused · transcript saved",
     "paste-unconfirmed": "Paste unconfirmed · text saved",
 }
-
-
-class IntakeError(Exception):
-    pass
 
 
 class Controller:
@@ -28,6 +26,7 @@ class Controller:
         self.paste = paste
         self.keep = keep
         self.active = None
+        self.visible_take = None
         self.sealing = None
         self.jobs = set()
         self.lock = threading.RLock()
@@ -66,6 +65,8 @@ class Controller:
                 return self.active[0].describe()
             if self.sealing and not self.sealing.done():
                 raise IntakeError("The previous microphone capture is still closing")
+            self.visible_take = None
+            self._show("starting")
             target = self.focus()
             try:
                 keep = self.keep()
@@ -77,6 +78,7 @@ class Controller:
             except OSError as exc:
                 self._show("failed", text="Recording storage unavailable")
                 raise IntakeError("Recording storage is unavailable") from exc
+            self.visible_take = take.id
             capture = self.capture(take.audio, on_level=lambda v: self._level(take.id, v),
                                    on_error=lambda: self._lost_capture(take.id))
             try:
@@ -89,6 +91,11 @@ class Controller:
             checkpoint = self.checkpoints.submit(self.history.checkpoint, take, stopped)
             self.active = (take, capture, target, stopped, checkpoint)
             self._show("recording")
+            if warm := getattr(self.engine, "warm", None):
+                try:
+                    warm()
+                except OSError:
+                    pass
             return take.describe()
 
     def stop(self):
@@ -118,6 +125,9 @@ class Controller:
                 raise IntakeError("A previous upload may have incurred a charge; use --accept-possible-charge")
             target = self.focus()
             self.jobs.add(take.id)
+            if not self.active:
+                self.visible_take = take.id
+                self._show("processing")
             self.processing.submit(self._work, take, target, None)
             return {"id": identifier, "state": "queued"}
 
@@ -126,43 +136,48 @@ class Controller:
         try:
             audio = sealing.result() if sealing is not None else None
             if checkpoint:
+                issue = "capture-checkpoint-failed"
                 checkpoint.result()
-            text = take.text()
+            text = take.text() if sealing is None else None
             if not text:
                 if audio is None:
+                    issue = "recording-incomplete"
                     audio = self.salvage(take.audio)
                     if audio is None:
                         raise IntakeError("No playable Opus pages")
+                if sealing is None:
+                    take = take.update(state="processing", issue="", paste_on_text=True)
                 issue = "transcription-failed"
-                take = take.update(state="processing", issue="")
 
                 def exposed():
                     nonlocal take
                     if not take.exposed:
-                        take = take.update(exposed=True)
+                        take = take.update(state="processing", exposed=True, issue="")
 
                 text = self.engine.transcribe(audio, exposed)
                 if not text or not text.strip():
                     raise IntakeError("empty-transcript")
                 issue = "transcript-storage-failed"
+                # The durable manifest already requests paste on publication of this text.
                 take.save_text(text)
+            else:
+                take = take.update(state="pasting", issue="")
             issue = "text-ready-to-paste"
-            take = take.update(state="pasting", issue="")
             self.paste(text, target)
             issue = "paste-dispatched"
-            take.delivered()
             with self.lock:
-                if not self.active:
+                if not self.active and self.visible_take == take.id:
                     if self.jobs - {take.id}:
                         self._show("processing")
                     else:
                         self._show("delivered", text=text)
+            take.delivered()
         except Exception as exc:
             # A committed transcript always takes precedence over another inference attempt.
             code = getattr(exc, "code", None)
             allowed = {"empty", "silence", "partial", "exposure", "cancelled", "settings",
                        "dispatch-indeterminate", "cost-ceiling-exceeded", "cost-unverifiable",
-                       "authority-missing", "credential-unavailable", "storage-failure", "invalid-request"}
+                       "worker-interrupted", "authority-missing", "credential-unavailable", "storage-failure", "invalid-request"}
             if issue == "transcription-failed" and (code in allowed or str(exc) == "empty-transcript"):
                 issue = code if code in allowed else "empty-transcript"
             if issue == "text-ready-to-paste" and code in _PASTE_FAILURES:
@@ -172,14 +187,20 @@ class Controller:
                 take.update(state=state, issue=issue)
             finally:
                 with self.lock:
-                    if not self.active:
-                        self._show("failed", text={**_PASTE_FAILURES, "text-ready-to-paste": "Transcript saved · paste again",
+                    if not self.active and self.visible_take == take.id:
+                        self._show("failed", text={**_PASTE_FAILURES,
+                                   "recording-incomplete": "Capture interrupted · audio saved",
+                                   "capture-checkpoint-failed": "Recording storage failed · inspect audio",
+                                   "paste-dispatched": "Pasted · archive update failed",
+                                   "worker-interrupted": "Transcription interrupted · audio saved", "text-ready-to-paste": "Transcript saved · paste again",
                                    "empty": "No words returned · audio saved",
                                    "silence": "Silent take · audio saved", "partial": "Incomplete · audio saved",
                                    "cost-ceiling-exceeded": "Spend limit · audio saved"}.get(issue, "Check saved take"))
         finally:
             with self.lock:
                 self.jobs.discard(take.id)
+                if not self.jobs and not self.active and (release := getattr(self.engine, "release", None)):
+                    release()
 
     def status(self):
         with self.lock:

@@ -102,6 +102,9 @@ class NativeEngine:
             raise NativeTranscriptionError(_failure(result))
         return result.text
 
+    def finish_metadata(self):
+        self._engine.metadata.finish_pending()
+
     def close(self) -> None:
         if not self._closed:
             self._closed = True

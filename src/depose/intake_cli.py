@@ -12,25 +12,11 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-from .intake_controller import Controller, IntakeError
+from .intake_client import IntakeError, edge, exchange, socket_path
+from .intake_controller import Controller
 from .intake_store import History
 
 MAX_CONTROL = 1024
-
-
-def socket_path():
-    return Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "depose-intake.sock"
-
-
-def exchange(command):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
-        channel.settimeout(15)
-        channel.connect(str(socket_path()))
-        channel.sendall(json.dumps(command).encode())
-        data = json.loads(channel.recv(16384))
-        if "error" in data:
-            raise IntakeError(data["error"])
-        return data
 
 
 def _handle(conn, controller):
@@ -88,7 +74,8 @@ def _run_service():
     from .request import RETENTION
     from .intake_audio import Capture, salvage
     from .intake_desktop import Indicator, focused_target, paste_text
-    from .intake_engine import NativeEngine
+    from . import keys
+    from .intake_worker import RecordingEngine
 
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
         raise IntakeError("Start the depose-intake.socket user unit")
@@ -104,7 +91,10 @@ def _run_service():
 
         history = History()
         history.recover()
-        controller = Controller(history, Capture, salvage, NativeEngine(), Indicator(), focused_target, paste_text, keep)
+        indicator = Indicator()
+        engine = RecordingEngine(keys.dictation_worker_credentials())
+        controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste_text, keep)
+        indicator.warm()
         read, write = pair
         previous = {sig: signal.signal(sig, lambda *_: write.send(b"x")) for sig in (signal.SIGTERM, signal.SIGINT)}
         try:
@@ -156,9 +146,8 @@ def main(argv):
                 print(json.dumps(row))
             return 0
         command = {"action": args.action}
-        if args.action in ("start", "stop"):
-            # Desktop launchers can reach the socket out of order on a quick tap.
-            command["edge_tick"] = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+        if args.action in ("start", "stop", "status"):
+            return edge(args.action)
         if args.action in ("paste", "retry"):
             command["id"] = args.id
             command["accept_charge"] = getattr(args, "accept_possible_charge", False)

@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import _durability, xdg
-from .dictation_state import _directory
+from .private_state import private_directory as _directory
 
 
 TAKE_ID = re.compile(r"[0-9]{8}T[0-9]{12}Z-[a-f0-9]{12}")
@@ -25,6 +25,7 @@ class Take:
     keep: bool
     exposed: bool = False
     issue: str = ""
+    paste_on_text: bool = False
 
     @property
     def id(self):
@@ -36,7 +37,7 @@ class Take:
 
     def record(self):
         return json.dumps({"state": self.state, "keep": self.keep, "exposed": self.exposed,
-                           "issue": self.issue}).encode()
+                           "issue": self.issue, "paste_on_text": self.paste_on_text}).encode()
 
     def update(self, **changes):
         take = replace(self, **changes)
@@ -84,7 +85,7 @@ class History:
 
     def new(self, keep):
         identifier = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:12]
-        take = Take(self.path / identifier, "recording", keep)
+        take = Take(self.path / identifier, "recording", keep, paste_on_text=True)
         with _directory(self.path, create=True) as fd:
             os.mkdir(identifier, 0o700, dir_fd=fd)
         with _directory(take.path) as fd:
@@ -118,7 +119,7 @@ class History:
         with _directory(path) as fd:
             data = json.loads(_durability.read_regular(fd, "state.json"))
         if (data["state"] not in STATES or type(data["keep"]) is not bool or type(data["exposed"]) is not bool
-                or not isinstance(data["issue"], str)):
+                or type(data.get("paste_on_text", False)) is not bool or not isinstance(data["issue"], str)):
             raise ValueError("invalid take state")
         return Take(path, **data)
 
@@ -135,7 +136,10 @@ class History:
             try:
                 take = self.read(identifier)
                 if take.state in ("recording", "queued", "processing"):
-                    take.update(state="ready" if take.text() else "interrupted", issue="service-interrupted")
+                    if take.paste_on_text and take.text():
+                        take.update(state="pasting", issue="paste-unconfirmed")
+                    else:
+                        take.update(state="ready" if take.text() else "interrupted", issue="service-interrupted")
                 elif take.state == "pasting":
                     take.update(issue="paste-unconfirmed")
                 elif take.state == "dispatched" and not take.keep:
