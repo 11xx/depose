@@ -8,13 +8,11 @@ import socket
 import subprocess
 import time
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
-from .intake_clipboard import LIMIT, formats, simple_format
-from .intake_clipboard import read_format as _selection
-from .intake_clipboard import rich_selection as _rich_selection
+from .intake_clipboard import paste_selection
 
 
 class PasteError(RuntimeError):
@@ -42,52 +40,6 @@ def focused_target():
     return None
 
 
-def _copy(body, mime, *, sensitive):
-    args = ["wl-copy", "--type", mime]
-    if sensitive:
-        args.append("--sensitive")
-    subprocess.run(args, input=body, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
-
-
-def _clipboard():
-    names = formats()
-    if not names:
-        return None
-    mime = simple_format(names)
-    if mime is None:
-        return _MULTIPLE
-    return mime, _selection(mime, LIMIT)
-
-
-_MULTIPLE = object()
-
-
-def _restore(original, inserted):
-    if _selection("text/plain;charset=utf-8", len(inserted)) != inserted:
-        return
-    if original is None:
-        subprocess.run(["wl-copy", "--clear"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-    else:
-        _copy(original[1], original[0], sensitive=False)
-
-
-@contextmanager
-def _paste_selection(body):
-    original = _clipboard()
-    if original is _MULTIPLE:
-        with _rich_selection(body):
-            yield
-        return
-    _copy(body, "text/plain;charset=utf-8", sensitive=True)
-    try:
-        yield
-    finally:
-        try:
-            _restore(original, body)
-        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-            pass
-
-
 _PASTE_LOCK = threading.Lock()
 
 
@@ -112,7 +64,7 @@ def paste_text(text, target):
             stack.callback(_PASTE_LOCK.release)
             if focused_target() != target:
                 raise PasteError("paste-focus-changed", "Destination changed")
-            stack.enter_context(_paste_selection(text.encode("utf-8")))
+            stack.enter_context(paste_selection(text.encode("utf-8")))
             _dispatch(target)
             lease = stack.pop_all()
             try:

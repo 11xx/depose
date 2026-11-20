@@ -171,7 +171,7 @@ def test_unarchived_take_retires_only_after_delivery_and_configuration_is_boolea
 
 def test_changed_focus_refuses_before_reading_or_changing_the_clipboard(monkeypatch):
     monkeypatch.setattr(intake_desktop, "focused_target", lambda: None)
-    monkeypatch.setattr(intake_desktop, "_clipboard", lambda: pytest.fail("clipboard accessed"))
+    monkeypatch.setattr(intake_desktop, "paste_selection", lambda *_: pytest.fail("clipboard accessed"))
     with pytest.raises(RuntimeError, match="changed"):
         intake_desktop.paste_text("private text", intake_desktop.Target("0x123", 1, "editor"))
 
@@ -200,60 +200,70 @@ def test_a_late_keydown_cannot_open_the_microphone_after_keyup(tmp_path):
     service.close()
 
 
-def test_paste_addresses_only_original_window_and_keeps_user_clipboard_changes(monkeypatch):
+def test_paste_addresses_only_original_window(monkeypatch):
     from subprocess import CompletedProcess
+
     target = intake_desktop.Target("0x123", 42, "com.mitchellh.ghostty")
-    monkeypatch.setattr(intake_desktop, "focused_target", lambda: target)
-    monkeypatch.setattr(intake_desktop, "_clipboard", lambda: ("text/plain", b"previous"))
-    monkeypatch.setattr(intake_desktop, "_selection", lambda *args: b"copied by the user")
     writes, shortcuts = [], []
-    monkeypatch.setattr(intake_desktop, "_copy", lambda body, mime, **kw: writes.append(body))
-    monkeypatch.setattr(intake_desktop.time, "sleep", lambda _: None)
+    @contextmanager
+    def selection(body):
+        writes.append(body)
+        yield
+
     def command(argv, **kwargs):
-        if argv[0] == "hyprctl":
-            shortcuts.append(argv)
-            return CompletedProcess(argv, 0, b"ok", b"")
-        assert argv[0] == "wl-paste"
-        return CompletedProcess(argv, 0, b"copied by the user", b"")
+        assert argv[:2] == ["hyprctl", "dispatch"]
+        shortcuts.append(argv[-1])
+        return CompletedProcess(argv, 0, b"ok", b"")
+
+    monkeypatch.setattr(intake_desktop, "focused_target", lambda: target)
+    monkeypatch.setattr(intake_desktop, "paste_selection", selection)
+    monkeypatch.setattr(intake_desktop.time, "sleep", lambda _: None)
     monkeypatch.setattr(intake_desktop.subprocess, "run", command)
     intake_desktop.paste_text("private words", target)
     intake_desktop.wait_for_clipboard()
     assert writes == [b"private words"]
     assert len(shortcuts) == 1
-    assert 'window="address:0x123"' in shortcuts[0][-1] and 'mods="CTRL + SHIFT"' in shortcuts[0][-1]
-    assert "private words" not in str(shortcuts)
+    assert 'window="address:0x123"' in shortcuts[0] and 'mods="CTRL + SHIFT"' in shortcuts[0]
+    assert "private words" not in shortcuts[0]
 
 
-def test_firefox_mixed_offer_uses_the_rich_owner_and_dispatches_once(monkeypatch):
-    from subprocess import CompletedProcess
-
-    aliases = ["UTF8_STRING", "COMPOUND_TEXT", "TEXT", "STRING"]
-    plain = "text/plain;charset=utf-8"
-    names = [plain, *aliases[:3], "text/plain", aliases[3], plain, "text/plain",
-             "text/x-moz-url-priv", "SAVE_TARGETS"]
-    staged, dispatches = [], []
-    target = intake_desktop.Target("0x123", 42, "firefox")
-
-    def command(args, **kwargs):
-        if args[0] == "wl-paste":
-            assert args[1:] == ["--list-types"]
-            return CompletedProcess(args, 0, "\n".join(names).encode(), b"")
-        assert args[:2] == ["hyprctl", "dispatch"] and staged == [b"dictated words"]
-        dispatches.append(args[2])
-        return CompletedProcess(args, 0, b"ok\n", b"")
+def test_next_dictation_waits_until_the_previous_clipboard_is_released(monkeypatch):
+    target = intake_desktop.Target("0x123", 42, "editor")
+    first_held, second_started, release = (threading.Event() for _ in range(3))
+    events = []
 
     @contextmanager
-    def rich(body):
-        staged.append(body)
+    def selection(body):
+        events.append(("borrow", body))
         yield
+        if body == b"first":
+            first_held.set()
+            assert release.wait(3)
+        events.append(("release", body))
+
+    def second():
+        second_started.set()
+        intake_desktop.paste_text("second", target)
 
     monkeypatch.setattr(intake_desktop, "focused_target", lambda: target)
-    monkeypatch.setattr(intake_desktop.subprocess, "run", command)
+    monkeypatch.setattr(intake_desktop, "paste_selection", selection)
     monkeypatch.setattr(intake_desktop.time, "sleep", lambda _: None)
-    monkeypatch.setattr(intake_desktop, "_rich_selection", rich)
-    intake_desktop.paste_text("dictated words", target)
-    intake_desktop.wait_for_clipboard()
-    assert len(dispatches) == 1 and 'window="address:0x123"' in dispatches[0]
+    monkeypatch.setattr(intake_desktop, "_dispatch", lambda _: events.append(("paste", None)))
+    intake_desktop.paste_text("first", target)
+    assert first_held.wait(2) and intake_desktop._PASTE_LOCK.locked()
+    other = threading.Thread(target=second)
+    other.start()
+    try:
+        assert second_started.wait(2)
+        assert events == [("borrow", b"first"), ("paste", None)]
+    finally:
+        release.set()
+        other.join(3)
+        intake_desktop.wait_for_clipboard()
+    assert events == [
+        ("borrow", b"first"), ("paste", None), ("release", b"first"),
+        ("borrow", b"second"), ("paste", None), ("release", b"second"),
+    ]
 
 
 def test_saved_take_reports_delivery_cause_and_pastes_without_inference(tmp_path):

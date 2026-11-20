@@ -117,6 +117,15 @@ static void mime_offered(void *data, struct wl_proxy *offer, const char *mime)
     if (!owner->collecting || owner->generation)
         return;
 
+    /* A pending Depose paste cannot become the original for another paste. */
+    static const char temporary_prefix[] = "application/x-depose-paste-";
+    if (!strncmp(mime, temporary_prefix, sizeof(temporary_prefix) - 1) &&
+        strlen(mime + sizeof(temporary_prefix) - 1) == 32 &&
+        strspn(mime + sizeof(temporary_prefix) - 1, "0123456789abcdef") == 32) {
+        owner->invalid = true;
+        return;
+    }
+
     /* ICCCM queries and side-effect targets do not carry selection data. */
     static const char *const protocol_targets[] = {
         "TARGETS", "MULTIPLE", "SAVE_TARGETS", "TIMESTAMP", "INCR",

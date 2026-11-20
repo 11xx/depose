@@ -4,64 +4,16 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
-import select
 import socket
 import subprocess
 import stat
 import tempfile
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
 
-# X11 negotiation and side-effect targets are never clipboard payloads.
-_PROTOCOL_TARGETS = {"TARGETS", "MULTIPLE", "SAVE_TARGETS", "TIMESTAMP", "INCR",
-                     "DELETE", "INSERT_SELECTION", "INSERT_PROPERTY"}
-_TEXT_ALIASES = {"STRING", "TEXT", "UTF8_STRING", "COMPOUND_TEXT"}
 LIMIT = 8 * 1024 * 1024
-
-
-def formats():
-    result = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=2)
-    if result.returncode:
-        if b"No selection" in result.stderr or b"Nothing is copied" in result.stderr:
-            return []
-        raise RuntimeError("Clipboard unavailable")
-    offered = dict.fromkeys(result.stdout.decode().splitlines())
-    names = [m for m in offered if m not in _PROTOCOL_TARGETS]
-    if not names or len(names) > 128 or any(not m or m.startswith("-") for m in names):
-        raise RuntimeError("Invalid clipboard offer")
-    return names
-
-
-def simple_format(names):
-    if len(names) == 1:
-        return names[0]
-    if all(m in _TEXT_ALIASES or m.lower() in {"text/plain", "text/plain;charset=utf-8"} for m in names):
-        return next((m for m in names if m.startswith("text/plain")), names[0])
-    return None
-
-
-def read_format(mime, limit, deadline=None):
-    command = ["wl-paste", "--no-newline", "--type", mime]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-        body = bytearray()
-        deadline = time.monotonic() + 3 if deadline is None else deadline
-        try:
-            while len(body) <= limit:
-                if not select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
-                    raise RuntimeError("Clipboard owner stopped responding")
-                block = os.read(proc.stdout.fileno(), min(65536, limit + 1 - len(body)))
-                if not block:
-                    if proc.wait(timeout=max(0, deadline - time.monotonic())):
-                        raise RuntimeError("Clipboard ownership changed")
-                    return bytes(body)
-                body.extend(block)
-            raise RuntimeError("Clipboard too large to preserve")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
 
 
 def _owner_binary():
@@ -97,7 +49,8 @@ def _owner_binary():
 
 
 @contextmanager
-def rich_selection(body):
+def paste_selection(body):
+    """Keep the temporary selection and its restoration in one Wayland client."""
     binary = _owner_binary()
     marker = "application/x-depose-paste-" + uuid4().hex
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
