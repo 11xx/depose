@@ -131,7 +131,14 @@ class Controller:
                 request_stop()
             stopped.set()
             self._show("processing")
-            sealing = self.finalizing.submit(capture.finish)
+            clock = self.clocks[take.id]
+
+            def seal():
+                path = capture.finish()
+                clock["sealed"] = time.monotonic_ns()
+                return path
+
+            sealing = self.finalizing.submit(seal)
             self.processing.submit(self._work, take, target, sealing, checkpoint)
             return {"id": take.id, "state": "finishing"}
 
@@ -164,7 +171,6 @@ class Controller:
             if checkpoint:
                 issue = "capture-checkpoint-failed"
                 checkpoint.result()
-            clock["sealed"] = time.monotonic_ns()
             text = take.text() if sealing is None else None
             if not text:
                 if audio is None:

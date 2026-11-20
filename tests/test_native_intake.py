@@ -372,3 +372,56 @@ def test_prior_capture_failure_cannot_cover_another_take_in_processing(tmp_path)
     assert service.history.read(a).issue == "capture-encoder-failed"
     assert service.history.read(b).state == "dispatched"
     assert ("failed", "Encoder failed · inspect audio") not in states
+
+
+def test_inference_worker_requires_exposure_ack_and_drains_metadata_after_delivery(tmp_path, monkeypatch):
+    from depose import intake_worker, intake_engine, keys
+    from depose.intake_engine import NativeTranscriptionError
+
+    posts = []
+    draining, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(keys, "_ONE_OFF", {})
+
+    class Backend:
+        def transcribe(self, path, reserve):
+            assert keys._ONE_OFF["openrouter"] == "synthetic-worker-key"
+            for _ in range(2):
+                try:
+                    reserve()
+                except Exception:
+                    raise NativeTranscriptionError("exposure") from None
+                posts.append(path)
+            return "synthetic reading"
+
+        def finish_metadata(self):
+            draining.set()
+            assert release.wait(3)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(intake_engine, "NativeEngine", Backend)
+    parent, child = socket.socketpair()
+    def run():
+        with child, child.makefile("rwb") as stream:
+            intake_worker.run(stream)
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        with parent, parent.makefile("rwb") as stream:
+            intake_worker._send(stream, {"openrouter": "synthetic-worker-key"})
+            for granted in (False, True):
+                intake_worker._send(stream, {"path": str(tmp_path / "take.opus")})
+                assert intake_worker._receive(stream) == {"reserve": True}
+                intake_worker._send(stream, granted)
+                if granted:
+                    assert intake_worker._receive(stream) == {"reserve": True}
+                    intake_worker._send(stream, True)
+                    assert intake_worker._receive(stream) == {"text": "synthetic reading"}
+                else:
+                    assert intake_worker._receive(stream) == {"error": "exposure"} and not posts
+        assert draining.wait(1) and len(posts) == 2
+    finally:
+        release.set()
+        thread.join(3)
+    assert not thread.is_alive()
