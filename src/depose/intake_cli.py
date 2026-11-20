@@ -39,6 +39,8 @@ def _handle(conn, controller):
             if type(tick) is not int or tick < 0:
                 raise ValueError
             result = controller.key(action, tick)
+        elif action == "paste" and set(command) == {"action"}:
+            result = controller.paste_last()
         elif action in ("retry", "paste") and type(command.get("accept_charge", False)) is bool:
             result = controller.submit(command["id"], paste_only=action == "paste",
                                        accept_charge=command.get("accept_charge", False))
@@ -133,7 +135,7 @@ def main(argv):
     retry = subs.add_parser("retry", help="Retry a saved take in the focused window")
     retry.add_argument("id")
     retry.add_argument("--accept-possible-charge", action="store_true")
-    subs.add_parser("paste", help="Insert a saved transcript without inference").add_argument("id")
+    subs.add_parser("paste", help="Reinsert the latest transcript or a saved take by ID").add_argument("id", nargs="?")
     if not argv:
         parser.print_help()
         return 0
@@ -156,9 +158,11 @@ def main(argv):
         command = {"action": args.action}
         if args.action in ("start", "stop", "status"):
             return edge(args.action)
-        if args.action in ("paste", "retry"):
+        if args.action == "retry":
             command["id"] = args.id
-            command["accept_charge"] = getattr(args, "accept_possible_charge", False)
+            command["accept_charge"] = args.accept_possible_charge
+        elif args.action == "paste" and args.id is not None:
+            command["id"] = args.id
         print(json.dumps(exchange(command)))
         return 0
     except (OSError, ValueError, IntakeError) as exc:

@@ -130,6 +130,19 @@ class History:
         except FileNotFoundError:
             return []
 
+    def latest_text_take(self, after=""):
+        """Find the newest take with text above the original ID held in memory."""
+        for identifier in self.ids():
+            if identifier <= after:
+                break
+            try:
+                take = self.read(identifier)
+                if (text := take.text()) and text.strip():
+                    return take
+            except FileNotFoundError:
+                continue
+        return None
+
     def recover(self):
         """Classify abandoned work without submitting audio or dispatching a paste."""
         for identifier in self.ids():
