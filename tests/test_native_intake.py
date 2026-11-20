@@ -383,6 +383,8 @@ def test_inference_worker_requires_exposure_ack_and_drains_metadata_after_delive
     monkeypatch.setattr(keys, "_ONE_OFF", {})
 
     class Backend:
+        warm_until = 0
+
         def transcribe(self, path, reserve):
             assert keys._ONE_OFF["openrouter"] == "synthetic-worker-key"
             for _ in range(2):

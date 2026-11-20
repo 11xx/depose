@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 
 class WorkerError(RuntimeError):
@@ -54,6 +55,7 @@ class RecordingEngine:
         self.timer = None
         self.lock = threading.Lock()
         self.closed = False
+        self.warm_until = 0
         self.idle = True
 
     def warm(self):
@@ -68,6 +70,7 @@ class RecordingEngine:
                 if self.worker:
                     self.worker.stream.close()
                 self.worker = self.spawn(self.credentials)
+                self.warm_until = 0
             return self.worker
 
     def transcribe(self, path, mark_exposed):
@@ -76,6 +79,8 @@ class RecordingEngine:
             _send(worker.stream, {"path": str(path)})
             while True:
                 reply = _receive(worker.stream)
+                if "reserve" not in reply:
+                    self.warm_until = reply.get("warm_until", 0)
                 if "error" in reply:
                     raise WorkerError(reply["error"])
                 if "text" in reply:
@@ -98,7 +103,8 @@ class RecordingEngine:
 
     def _schedule_retirement(self):
         if self.idle and self.worker is not None and self.timer is None and not self.closed:
-            self.timer = threading.Timer(2, self._retire)
+            grace = max(2, self.warm_until - time.monotonic())
+            self.timer = threading.Timer(grace, self._retire)
             self.timer.daemon = True
             self.timer.start()
 
@@ -166,9 +172,12 @@ def run(stream):
             try:
                 text = engine.transcribe(Path(request["path"]), reserve)
             except NativeTranscriptionError as exc:
-                _send(stream, {"error": exc.code})
+                reply = {"error": exc.code}
             else:
-                _send(stream, {"text": text})
+                reply = {"text": text}
+            if engine.warm_until:
+                reply["warm_until"] = engine.warm_until
+            _send(stream, reply)
     finally:
         if engine:
             engine.close()

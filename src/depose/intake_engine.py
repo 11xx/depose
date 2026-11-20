@@ -102,6 +102,13 @@ class NativeEngine:
             raise NativeTranscriptionError(_failure(result))
         return result.text
 
+    @property
+    def warm_until(self):
+        local = self._engine.warm
+        if local and local.process is not None and local.process.poll() is None:
+            return local.last_finished + local.seconds
+        return 0
+
     def finish_metadata(self):
         self._engine.metadata.finish_pending()
 
