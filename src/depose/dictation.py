@@ -29,7 +29,7 @@ from .surface import route_selector
 _TOKEN = re.compile(rb"[A-Za-z0-9._~+/=-]{32,256}")
 
 
-def resolve(form, ceiling):
+def resolve(form, ceiling, *, source="-"):
     configured = settings.read()
     model = form.get("model", "dictation")
     setup = model if model in setups.names(configured) else "dictation"
@@ -46,7 +46,7 @@ def resolve(form, ceiling):
     backend = fields.get("routing.backend", "auto") if model == setup else "auto"
     overrides = {
         **EVIDENCE_OPTIONS,
-        "source.location": "-", "source.info_json": None, "source.observations": None,
+        "source.location": source, "source.info_json": None, "source.observations": None,
         "source.cookies_from_browser": None, "source.observations_sha256": None,
         "routing.model": pinned, "routing.also": (), "routing.for": None,
         "routing.prefer": "local" if backend == "local" else fields.get("routing.prefer", "cloud"),
@@ -80,13 +80,14 @@ def _failure(code):
     return 502
 
 
-class Dictation:
-    def __init__(self, *, request_usd, daily_usd, transport, recovery=None):
+class DictationEngine:
+    """Shared execution policy for dictation surfaces."""
+
+    def __init__(self, *, request_usd, daily_usd, transport):
         self.request_usd = request_usd
         self.exposure = DailyExposure(daily_usd)
         self.transport = transport
         self.metadata = MetadataWorker(transport)
-        self.recovery = recovery or Recovery()
         self.warm = None
         self.warm_setup = None
 
@@ -110,7 +111,7 @@ class Dictation:
             self.warm, self.warm_setup = WarmWorker(seconds), setup
         return self.warm
 
-    def execute(self, request, policy, audio, recording, *, surface, worker=None, pcm_facts=None):
+    def run(self, request, policy, *, surface, mark_exposed=None, **seams):
         def guard(estimate):
             if request[RETENTION] == "none":
                 # A cloud response can report a charge despite a zero quote. A write-free request
@@ -118,18 +119,29 @@ class Dictation:
                 raise ProviderFailure(Problem.make(ErrorCode.COST_UNVERIFIABLE,
                                                    "Cloud dispatch cannot be accounted for with retention none"))
             settle = self.exposure.reserve(estimate)
-            if recording is not None:
+            if mark_exposed is not None:
                 try:
-                    recording.mark_exposed()
-                except OSError:
+                    mark_exposed()
+                except Exception:
                     settle(0, unsent=True)
-                    raise
+                    raise ProviderFailure(Problem.make(ErrorCode.COST_UNVERIFIABLE,
+                        "Possible cloud exposure could not be recorded", field="source.exposure")) from None
             return settle
 
-        outcome = engine.execute(request, audio=io.BytesIO(audio), policy=policy, surface=surface,
-                                 http_transport=self.transport, dispatch_guard=guard, worker=worker,
-                                 background=self.metadata if surface == "serve" else None, pcm_facts=pcm_facts)
+        outcome = engine.execute(request, policy=policy, surface=surface, http_transport=self.transport,
+                                 dispatch_guard=guard, background=None if surface == "replay" else self.metadata,
+                                 **seams)
         return engine.result(surface, outcome)
+
+
+class Dictation(DictationEngine):
+    def __init__(self, *, request_usd, daily_usd, transport, recovery=None):
+        super().__init__(request_usd=request_usd, daily_usd=daily_usd, transport=transport)
+        self.recovery = recovery or Recovery()
+
+    def execute(self, request, policy, audio, recording, *, surface, worker=None, pcm_facts=None):
+        return self.run(request, policy, surface=surface, mark_exposed=recording.mark_exposed if recording else None,
+                        audio=io.BytesIO(audio), worker=worker, pcm_facts=pcm_facts)
 
     def transcribe(self, form, audio, reply, *, secret, pcm_facts=None):
         try:
@@ -242,9 +254,13 @@ def _read_token():
 
 
 def _service(recovery=None):
-    limits = settings.read().service_limits
-    return Dictation(request_usd=limits.get("request_usd", 0.02), daily_usd=limits.get("daily_usd", 0.20),
-                     transport=HTTPTransport(trust_env=False), recovery=recovery)
+    return Dictation(**service_options(settings.read()), recovery=recovery)
+
+
+def service_options(configured):
+    limits = configured.service_limits
+    return {"request_usd": limits.get("request_usd", 0.02), "daily_usd": limits.get("daily_usd", 0.20),
+            "transport": HTTPTransport(trust_env=False)}
 
 
 def serve_main(argv):

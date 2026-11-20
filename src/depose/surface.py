@@ -553,7 +553,7 @@ class RunValues:
 
 def execute_private(request, work, *, authority=None, policy=None, runner=subprocess_runner, worker=launch_worker,
                     http_transport=None, region_adapter=None, custodian_runner=None, progress=None, measurement=None,
-                    dispatch_guard=None, pcm_facts=None):
+                    dispatch_guard=None, pcm_facts=None, check_audio=None, keep_ogg_opus=False):
     keys.adopt_environment()
     policy = replace(policy, request=request) if policy else ProviderPolicy(request)
     policy = replace(policy, as_of=policy.scope()["as_of"])
@@ -566,11 +566,12 @@ def execute_private(request, work, *, authority=None, policy=None, runner=subpro
     with inference_transport(http_transport, HTTPTransport) as transport:
         return pipeline_runner.run(_pipeline(request, policy, sink.job_id, work, runner, worker,
             pipeline_runner.observations, work, transport, region_adapter, custodian_runner, reporting(progress),
-            measurement, dispatch_guard, pcm_facts))
+            measurement, dispatch_guard, pcm_facts, check_audio, keep_ogg_opus))
 
 
 def _pipeline(request, policy, job_id, recovery, runner, worker, observations, work, http_transport,
-              region_adapter, custodian_runner, progress, measurement=None, dispatch_guard=None, pcm_facts=None):
+              region_adapter, custodian_runner, progress, measurement=None, dispatch_guard=None, pcm_facts=None,
+              check_audio=None, keep_ogg_opus=False):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
@@ -624,6 +625,8 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                 retain_source=retain_local, runner=runner, pcm_facts=pcm_facts)
         if measurement:
             measurement.duration = acquired.facts.duration
+        if check_audio:
+            check_audio(acquired.path, runner)
         acquisition_record = acquired.observation
         tool = acquisition_record.data.get("yt_dlp") or acquisition_record.producer.to_dict()
         acquisition_ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "provider-acquisition", PRODUCER,
@@ -837,7 +840,9 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
                                             else _speaker_mode(pass_policy, selected)),
                                         request_retention=request["evidence.requests"],
                                         window_languages=window_languages, language_ref=language_pass,
-                                        progress=progress, original_format=original_formats.get(route.id))
+                                        progress=progress, original_format=original_formats.get(route.id),
+                                        keep_original=keep_ogg_opus and acquired.facts.container == "ogg"
+                                            and acquired.facts.codec == "opus")
                 if not execution_plan.plan.chunks:
                     from .engines import EngineResult
                     abstention = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "transcription-abstention",

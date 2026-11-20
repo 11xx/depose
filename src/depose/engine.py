@@ -27,7 +27,7 @@ from .surface import admit, execute_private, pass_selections, plan_digest, provi
 
 
 def execute(request: Request, *, store: JobStore | None = None, progress=None, setup=None, audio=None,
-            surface="run", background=None, **seams) -> Outcome:
+            surface="run", background=None, require_text=False, **seams) -> Outcome:
     """Transcribe one request, optionally retaining evidence and rendering exports."""
     seams = {name: value for name, value in seams.items() if value is not None}
     with usage.account(request, surface, progress, setup) as call:
@@ -43,8 +43,12 @@ def execute(request: Request, *, store: JobStore | None = None, progress=None, s
                        call_duration=call.duration, provider_inference_seconds=call.provider_inference_seconds)
     reading = replace(outcome.reading, timings=timings, requested_route=request["routing.model"],
                       provider_inference_seconds=call.provider_inference_seconds)
-    problem = call.record(reading.status, timings)
     envelope = outcome.envelope
+    if require_text and reading.status == "succeeded" and not (reading.text or "").strip():
+        empty = Problem.make(ErrorCode.ROUTE_EXHAUSTED, "Transcription returned no text", field="result.text")
+        reading = replace(reading, status="failed", problems=(*reading.problems, empty))
+        envelope = replace(envelope, problems=(*envelope.problems, empty))
+    problem = call.record(reading.status, timings)
     if problem:
         reading = replace(reading, status="failed", problems=(*reading.problems, problem))
         envelope = replace(envelope, problems=(*envelope.problems, problem))

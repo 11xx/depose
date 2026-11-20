@@ -101,6 +101,7 @@ class EngineContext:
     progress: Callable[..., None] = quiet
     response_work: Path | None = None
     original_format: str | None = None
+    keep_original: bool = False
 
 
 @dataclass(frozen=True)

@@ -444,13 +444,13 @@ def transport_plan(route, context):
 
 
 def original_transport(route, context):
-    """Select the smaller whole-file payload without changing its request or response contract."""
+    """Use the original media, compacting it when the caller permits transcoding."""
     plan = context.planned
     source = context.prepared
     extension = context.original_format
     media = cloud_adapter(route.backend).media(_candidate(route, context))
     path = source.path
-    if source.content.bytes > media.safe_bytes_per_second * source.duration + 1024:
+    if not context.keep_original and source.content.bytes > media.safe_bytes_per_second * source.duration + 1024:
         encoded = context.work / f"transport-{plan.plan.id}.{media.safe_extension}"
         argv = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i", str(path),
                 "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-bitexact",

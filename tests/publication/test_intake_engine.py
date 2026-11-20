@@ -1,0 +1,253 @@
+"""Exercise native files through the real private pipeline and cloud request builder."""
+import base64
+import json
+import os
+import subprocess
+from datetime import date
+from decimal import Decimal
+from threading import Event, Thread
+
+import httpx
+import pytest
+
+from depose import dictation, dictionary, keys, settings
+from depose.catalog.presets import DICTATION_ROUTES
+from depose.cli import main
+from depose.cloud import HTTPTransport
+from depose.intake_engine import NativeEngine, NativeTranscriptionError
+from depose.pipeline import usage
+
+pytestmark = pytest.mark.production_catalog
+ROUTE = DICTATION_ROUTES[0]
+MODEL = ROUTE.partition(":")[2]
+KEY = "synthetic-dictation-account"
+CONTENT = "synthetic recording contents"
+
+
+@pytest.fixture
+def recording(tmp_path):
+    def make(seconds=1, *, silent=False):
+        path = tmp_path / "private-recording.ogg"
+        signal = "anullsrc=cl=mono:r=48000" if silent else "aevalsrc=0.15*sin(2*PI*(320*t+1.3*t*t)):s=48000"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", signal, "-t", str(seconds),
+                        "-c:a", "libopus", str(path)], check=True, capture_output=True, timeout=20)
+        return path
+    return make
+
+
+def configure(request=0.02, daily=0.20, model=ROUTE):
+    path = settings.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    routing = f'[setups.dictation.routing]\nmodel = "{model}"\n' if model else ""
+    path.write_text(f"[service]\nrequest_usd = {request}\ndaily_usd = {daily}\n" + routing)
+
+
+@pytest.fixture
+def transport(monkeypatch):
+    monkeypatch.setenv(keys.BACKENDS["openrouter"].variable, KEY)
+
+    def install(handler):
+        def factory(*, trust_env):
+            assert not trust_env
+            return HTTPTransport(transport=httpx.MockTransport(handler), trust_env=trust_env)
+        monkeypatch.setattr(dictation, "HTTPTransport", factory)
+    return install
+
+
+def receipt():
+    with usage.read_ledger() as rows:
+        return list(map(json.loads, rows))
+
+
+def daily_exposure():
+    path = usage._directory() / "dictation-exposure" / date.today().isoformat()
+    return Decimal(path.read_text())
+
+
+def uploaded(request):
+    assert request.headers["Authorization"] == f"Bearer {KEY}"
+    form = json.loads(request.content)
+    assert form["model"] == MODEL
+    assert form["provider"]["zdr"] is True
+    assert form["input_audio"]["format"] == "ogg"
+    return base64.b64decode(form["input_audio"]["data"], validate=True)
+
+
+def response(status, body, *, headers=None):
+    return httpx.Response(status, stream=httpx.ByteStream(json.dumps(body).encode()), headers=headers)
+
+
+def test_short_upload_uses_original_and_metadata_is_independent(recording, transport, isolated_process, capsys):
+    path = recording()
+    configure(model=None)
+    dictionary.update("Acme", entry=dictionary.Entry("Acme", unambiguous=("a say me",)))
+    exposed = path.with_suffix(".exposed")
+    looked_up, release, returned = Event(), Event(), Event()
+    results, sent = [], []
+
+    def mark():
+        assert daily_exposure() > 0
+        with exposed.open("wb") as stream:
+            stream.write(b"1")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    def handle(request):
+        if request.method == "POST":
+            assert exposed.read_bytes() == b"1"
+            sent.append(uploaded(request))
+            return response(200, {"text": "a say me"}, headers={"x-generation-id": "gen-native"})
+        assert request.headers["Authorization"] == f"Bearer {KEY}"
+        assert request.url.params["id"] == "gen-native"
+        looked_up.set()
+        assert release.wait(5)
+        return response(200, {"data": {"id": "gen-native", "api_type": "stt", "model": MODEL,
+                                       "total_cost": 0.001, "generation_time": 42}})
+
+    def transcribe():
+        try:
+            results.append(engine.transcribe(path, mark))
+        finally:
+            returned.set()
+
+    transport(handle)
+    engine = NativeEngine()
+    thread = Thread(target=transcribe)
+    thread.start()
+    try:
+        assert looked_up.wait(5) and returned.wait(1)
+        assert results == ["Acme"]
+        assert sent == [path.read_bytes()]
+        (pending,) = receipt()
+        assert pending["surface"] == "dictation" and pending["outcome"] == "succeeded"
+        assert pending["cloud_posts"] == 1
+        assert "reported_usd" not in pending and "reconcile" not in pending["timings"]
+    finally:
+        release.set()
+        thread.join(5)
+        engine.close()
+    (completed,) = receipt()
+    assert completed["reported_usd"] == 0.001 and completed["provider_inference_seconds"] == 0.042
+    assert daily_exposure() == Decimal("0.001")
+    assert main(["usage", "--by", "setup", "--setup", "dictation", "--json"]) == 0
+    (group,) = json.loads(capsys.readouterr().out)["groups"]
+    assert group["key"] == "dictation" and group["calls"] == 1
+    assert group["outcomes"] == {"succeeded": 1}
+    ledger = (usage._directory() / "usage.jsonl").read_text()
+    assert all(secret not in ledger for secret in ("Acme", "a say me", path.name, KEY, "gen-native"))
+    assert sorted(item.name for item in usage._directory().iterdir()) == [
+        "dictation-exposure", "dictation-metadata", "usage.jsonl"]
+    assert list((isolated_process.root / "tmp").iterdir()) == []
+
+
+def test_daily_counter_does_not_also_charge_its_usage_row(recording, transport):
+    path = recording()
+    configure(daily=0.0014)
+    events, looked_up = [], []
+
+    def handle(request):
+        if request.method == "GET":
+            looked_up.append(request.url.params["id"])
+            return response(200, {"data": {"id": "gen-shared", "api_type": "stt", "model": MODEL,
+                                           "total_cost": 0.0007}})
+        assert request.method == "POST"
+        assert events[-1] == "mark"
+        events.append("post")
+        return response(200, {"text": CONTENT, "usage": {"cost": 0.0007}},
+                        headers={"x-generation-id": "gen-shared"})
+
+    transport(handle)
+    for _ in range(2):
+        engine = NativeEngine()
+        try:
+            assert engine.transcribe(path, lambda: events.append("mark")) == CONTENT
+        finally:
+            engine.close()
+    assert daily_exposure() == Decimal("0.0014")
+    engine = NativeEngine()
+    try:
+        with pytest.raises(NativeTranscriptionError) as failure:
+            engine.transcribe(path, lambda: events.append("mark"))
+        assert failure.value.code == "cost-ceiling-exceeded"
+    finally:
+        engine.close()
+    assert events == ["mark", "post", "mark", "post"]
+    assert looked_up == ["gen-shared"]
+    assert [r["cloud_posts"] for r in receipt()] == [1, 1, 0]
+
+
+@pytest.mark.parametrize(("case", "expected", "events", "outcome"), [
+    ("silence", "silence", [], "refused"),
+    ("request-limit", "cost-ceiling-exceeded", [], "unavailable"),
+    ("mark-error", "exposure", ["mark"], "unavailable"),
+    ("empty", "empty", ["mark", "post"], "failed"),
+])
+def test_refused_or_empty_is_never_delivered(recording, transport, case, expected, events, outcome):
+    path = recording(silent=case == "silence")
+    configure(request=0 if case == "request-limit" else 0.02)
+    observed = []
+
+    def handle(request):
+        uploaded(request)
+        observed.append("post")
+        return response(200, {"text": "  "})
+
+    def mark():
+        observed.append("mark")
+        if case == "mark-error":
+            raise RuntimeError(CONTENT)
+
+    transport(handle)
+    engine = NativeEngine()
+    try:
+        with pytest.raises(NativeTranscriptionError) as failure:
+            engine.transcribe(path, mark)
+        assert failure.value.code == expected
+        assert CONTENT not in str(failure.value) and path.name not in str(failure.value)
+    finally:
+        engine.close()
+    assert observed == events
+    if case == "mark-error":
+        assert daily_exposure() == 0
+    (row,) = receipt()
+    assert row["outcome"] == outcome and row["cloud_posts"] == events.count("post")
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_long_recording_uses_real_chunks_and_requires_complete_pass(recording, transport, incomplete):
+    whole = recording(261)
+    original = whole.read_bytes()
+    configure(request=0.20, daily=0.30)
+    payloads, marks = [], []
+
+    def mark():
+        marks.append(daily_exposure())
+
+    def handle(request):
+        assert request.method == "POST" and len(marks) == len(payloads) + 1
+        audio = uploaded(request)
+        assert audio.startswith(b"OggS") and len(audio) < len(original)
+        payloads.append(audio)
+        if incomplete and len(payloads) == 2:
+            return response(400, {"detail": CONTENT})
+        return response(200, {"text": f"Chunk {len(payloads)}."})
+
+    transport(handle)
+    engine = NativeEngine()
+    try:
+        if incomplete:
+            with pytest.raises(NativeTranscriptionError) as failure:
+                engine.transcribe(whole, mark)
+            assert failure.value.code == "partial" and CONTENT not in str(failure.value)
+        else:
+            text = engine.transcribe(whole, mark)
+            assert len(payloads) >= 5
+            assert all(f"Chunk {number}." in text for number in range(1, len(payloads) + 1))
+    finally:
+        engine.close()
+    assert whole.read_bytes() == original
+    assert len(set(payloads)) == len(marks) == len(payloads)
+    assert marks == sorted(set(marks))
+    (row,) = receipt()
+    assert row["audio_seconds"] > 259 and row["cloud_posts"] == len(payloads)
+    assert row["outcome"] == ("partial" if incomplete else "succeeded")

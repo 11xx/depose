@@ -18,6 +18,9 @@ from ..request import CALLER_TAG, RETENTION
 from ..result import STAGES, Cost, primary_reading, refused, reported_model, status_word
 from ..settings import shown_name
 
+NATIVE_DICTATION = "dictation"
+EXPOSURE_SURFACES = ("serve", "replay", NATIVE_DICTATION)
+
 
 class StageTimer:
     """Time pipeline stages while forwarding progress notifications."""
@@ -78,7 +81,7 @@ def inference_seconds(budget):
 class Call:
     def __init__(self, request, surface, progress, setup):
         self.request = request
-        self.surface = surface if surface in ("run", "bare", "everyday", "provide", "job run", "serve", "replay") else "run"
+        self.surface = surface if surface in ("run", "bare", "everyday", "provide", "job run", *EXPOSURE_SURFACES) else "run"
         self.setup = setup or request.setup
         self.timer = StageTimer(progress)
         self.budget = None

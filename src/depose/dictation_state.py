@@ -57,7 +57,7 @@ def _recorded_exposure(day, state):
             if not line.endswith(b"\n"):
                 raise ValueError("Incomplete usage receipt")
             stamp = datetime.fromisoformat(row["time"])
-            if (stamp.astimezone().date().isoformat() != day or row.get("surface") in ("serve", "replay")
+            if (stamp.astimezone().date().isoformat() != day or row.get("surface") in usage.EXPOSURE_SURFACES
                     or row.get("reused") is True or row.get("cloud_posts") == 0):
                 continue
             values = [row[k] for k in ("estimated_usd", "reported_usd") if row.get(k) is not None]
