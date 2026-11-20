@@ -19,7 +19,7 @@ def configure(monkeypatch, directory, text):
 def test_native_emacs_uses_its_verified_editor_and_zen_keeps_addressed_paste(tmp_path, monkeypatch):
     configure(monkeypatch, tmp_path, "")
     address = "0x123"
-    app = "emacs"
+    app = "Emacs"
     calls = []
     def command(args, **kwargs):
         if args == ["hyprctl", "-j", "activewindow"]:
@@ -35,7 +35,7 @@ def test_native_emacs_uses_its_verified_editor_and_zen_keeps_addressed_paste(tmp
 
     def insert(text, target, *, server, focused_target):
         assert target == focused_target()
-        assert (target.pid, target.app, target.xwayland, server) == (93, "emacs", False, None)
+        assert (target.pid, target.app, target.xwayland, server) == (93, "Emacs", False, None)
         calls.append(text)
 
     monkeypatch.setattr(desktop.subprocess, "run", command)

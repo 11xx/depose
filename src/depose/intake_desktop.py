@@ -37,8 +37,8 @@ def focused_target():
         data = json.loads(query.stdout)
         address, pid = data["address"], data["pid"]
         if re.fullmatch(r"0x[0-9a-fA-F]+", address) and type(pid) is int and pid > 0:
-            app = str(data.get("class") or "").casefold()
-            initial = str(data.get("initialClass") or app).casefold()
+            app = str(data.get("class") or "")
+            initial = str(data.get("initialClass") or app)
             return Target(address, pid, initial, app, data.get("xwayland"))
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         pass

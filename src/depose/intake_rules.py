@@ -1,5 +1,6 @@
 """Exact application-class rules for native desktop dictation delivery."""
 from dataclasses import dataclass
+from pathlib import Path
 import re
 
 
@@ -52,9 +53,13 @@ def parse_rules(table):
             action = Command(tuple(argv))
         elif rule.get("method") == "emacs" and set(rule) <= {"method", "server"}:
             server = rule.get("server")
-            if server is not None and (not isinstance(server, str) or server in (".", "..")
-                                       or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", server)):
-                raise ValueError("An Emacs server name must be a local socket name")
+            if server is not None:
+                if not isinstance(server, str) or not server or not server.isprintable():
+                    raise ValueError("Choose a local Emacs socket name or absolute path")
+                path = Path(server)
+                if (not path.is_absolute() and (path.name != server or server == "..")
+                        or not path.name or ".." in path.parts):
+                    raise ValueError("Choose a local Emacs socket name or absolute path")
             action = Emacs(server)
         else:
             raise ValueError("Choose a shortcut, a command argument array, or the emacs method")
