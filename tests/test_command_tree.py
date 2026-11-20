@@ -5,6 +5,7 @@ import pytest
 from depose import cli, engine
 
 GROUPS = {
+    "dictation": ("start", "stop", "retry", "paste", "list"),
     "evidence": ("verify", "read", "view", "export", "correct", "enrich", "reconcile", "custody"),
     "model": ("list", "show", "compare", "refresh"),
     "setup": ("list", "show"),

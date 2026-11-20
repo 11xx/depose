@@ -1,0 +1,148 @@
+"""Private native dictation takes, independent of evidence jobs and the HTTP spool."""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from . import _durability, xdg
+from .dictation_state import _directory
+
+
+TAKE_ID = re.compile(r"[0-9]{8}T[0-9]{12}Z-[a-f0-9]{12}")
+STATES = {"recording", "queued", "processing", "interrupted", "failed",
+          "ready", "pasting", "dispatched"}
+
+
+@dataclass(frozen=True)
+class Take:
+    path: Path
+    state: str
+    keep: bool
+    exposed: bool = False
+    issue: str = ""
+
+    @property
+    def id(self):
+        return self.path.name
+
+    @property
+    def audio(self):
+        return self.path / "audio.opus"
+
+    def record(self):
+        return json.dumps({"state": self.state, "keep": self.keep, "exposed": self.exposed,
+                           "issue": self.issue}).encode()
+
+    def update(self, **changes):
+        take = replace(self, **changes)
+        with _directory(self.path) as fd:
+            _durability.replace_bytes_at(fd, "state.json", take.record())
+        return take
+
+    def save_text(self, text):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("empty transcript")
+        with _directory(self.path) as fd:
+            _durability.replace_bytes_at(fd, "transcript.txt", text.encode("utf-8"))
+
+    def text(self):
+        with _directory(self.path) as fd:
+            try:
+                return _durability.read_regular(fd, "transcript.txt").decode("utf-8")
+            except FileNotFoundError:
+                return None
+
+    def describe(self):
+        return {"id": self.id, "state": self.state, "possible_charge": self.exposed,
+                "issue": self.issue, "directory": str(self.path)}
+
+    def delivered(self):
+        done = self.update(state="dispatched", issue="")
+        if not done.keep:
+            self.discard_delivered()
+
+    def discard_delivered(self):
+        with _directory(self.path.parent) as root:
+            with _directory(self.path) as fd:
+                for name in ("audio.opus", "audio.opus.recovered.ogg", "transcript.txt", "state.json"):
+                    try:
+                        os.unlink(name, dir_fd=fd)
+                    except FileNotFoundError:
+                        pass
+            os.rmdir(self.id, dir_fd=root)
+            os.fsync(root)
+
+
+class History:
+    def __init__(self, path=None):
+        self.path = Path(path) if path else xdg.root("STATE") / "dictation"
+
+    def new(self, keep):
+        identifier = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:12]
+        take = Take(self.path / identifier, "recording", keep)
+        with _directory(self.path, create=True) as fd:
+            os.mkdir(identifier, 0o700, dir_fd=fd)
+        with _directory(take.path) as fd:
+            stream = os.open("state.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            with os.fdopen(stream, "wb") as out:
+                out.write(take.record())
+        return take
+
+    def checkpoint(self, take, stopped):
+        # Capture runs while its first directory entry and manifest reach disk.
+        with _directory(take.path) as fd:
+            with os.fdopen(_durability.open_regular(fd, "state.json"), "rb") as stream:
+                os.fsync(stream.fileno())
+            os.fsync(fd)
+        with _directory(self.path) as fd:
+            os.fsync(fd)
+        with _directory(take.path) as fd:
+            with os.fdopen(_durability.open_regular(fd, "audio.opus"), "rb") as audio:
+                size = 0
+                while not stopped.wait(1):
+                    written = os.fstat(audio.fileno()).st_size
+                    if written != size:
+                        os.fdatasync(audio.fileno())
+                        size = written
+
+    def read(self, identifier):
+        if not isinstance(identifier, str) or not TAKE_ID.fullmatch(identifier):
+            raise ValueError("invalid take ID")
+        path = self.path / identifier
+        with _directory(path) as fd:
+            data = json.loads(_durability.read_regular(fd, "state.json"))
+        if (data["state"] not in STATES or type(data["keep"]) is not bool or type(data["exposed"]) is not bool
+                or not isinstance(data["issue"], str)):
+            raise ValueError("invalid take state")
+        return Take(path, **data)
+
+    def ids(self):
+        try:
+            with _directory(self.path) as fd:
+                return sorted((name for name in os.listdir(fd) if TAKE_ID.fullmatch(name)), reverse=True)
+        except FileNotFoundError:
+            return []
+
+    def recover(self):
+        """Classify abandoned work without submitting audio or dispatching a paste."""
+        for identifier in self.ids():
+            try:
+                take = self.read(identifier)
+                if take.state in ("recording", "queued", "processing"):
+                    take.update(state="ready" if take.text() else "interrupted", issue="service-interrupted")
+                elif take.state == "pasting":
+                    take.update(issue="paste-unconfirmed")
+                elif take.state == "dispatched" and not take.keep:
+                    take.discard_delivered()
+            except FileNotFoundError:
+                path = self.path / identifier
+                if (path / "audio.opus").is_file():
+                    Take(path, "interrupted", True, True, "metadata-unavailable").update()
+            except (OSError, KeyError, ValueError, TypeError):
+                # A take with unreadable metadata remains available for manual inspection.
+                continue

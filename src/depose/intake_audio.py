@@ -60,7 +60,8 @@ def _encoder_command() -> list[str]:
         "ffmpeg", "-nostdin", "-loglevel", "error", "-xerror",
         "-f", "s16le", "-ar", str(_RATE), "-ac", "1",
         "-probesize", "32", "-analyzeduration", "1", "-i", "pipe:0",
-        "-c:a", "libopus", "-b:a", str(_BITRATE), "-page_duration", "100000",
+        "-c:a", "libopus", "-application", "voip", "-b:a", str(_BITRATE),
+        "-compression_level", "5", "-frame_duration", "20", "-page_duration", "100000",
         "-flush_packets", "1", "-f", "ogg", "pipe:1",
     ]
 
@@ -91,9 +92,11 @@ class Capture:
     depend on receiving every peak or a final reset.
     """
 
-    def __init__(self, path: Path, on_level: Callable[[float], None] | None = None):
+    def __init__(self, path: Path, on_level: Callable[[float], None] | None = None,
+                 on_error: Callable[[], None] | None = None):
         self.path = path
         self._on_level = on_level
+        self._on_error = on_error
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._error: Exception | None = None
@@ -157,6 +160,8 @@ class Capture:
             self._stop.set()
             self._level_changed.set()
             self._ready.set()
+        if self._error is not None and self._on_error is not None:
+            self._on_error()
 
     def _record_at(self, parent: int) -> None:
         # Hold the lease on the inode through finalization, including when the
@@ -165,13 +170,13 @@ class Capture:
                      0o600, dir_fd=parent)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.fsync(parent)
             try:
                 self._run_workers(fd)
                 if not os.fstat(fd).st_size:
                     raise CaptureError("Opus encoder produced no recording")
             finally:
                 os.fsync(fd)
+                os.fsync(parent)
         finally:
             os.close(fd)
 

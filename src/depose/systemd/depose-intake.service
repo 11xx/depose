@@ -1,0 +1,12 @@
+[Unit]
+Description=Depose Dictation recorder
+Requires=depose-intake.socket
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/depose dictation daemon
+UMask=0077
+NoNewPrivileges=yes
+KillMode=mixed
+TimeoutStopSec=30

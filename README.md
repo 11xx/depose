@@ -102,7 +102,8 @@ for a call that leaves no persistent files, or `--retention evidence` to
 keep a job and bundle. Use `plan` with the same arguments to inspect the
 route and quote before dispatch. [Request and setup reference](docs/request.md#retention)
 
-For hyprwhspr, see the [socket-activated dictation service](docs/dictation-service.md)
+For recoverable desktop push-to-talk with a minimal microphone pill, use
+[Depose Dictation](docs/desktop-dictation.md). For hyprwhspr, see the [socket-activated dictation service](docs/dictation-service.md)
 for user units, recovery and spending limits.
 
 `make install` uses uv, pipx or pip; `INSTALLER=uv|pipx|pip` selects one explicitly.

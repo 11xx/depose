@@ -1,0 +1,221 @@
+"""Desktop controls, local custody, and repeat-safe delivery with an isolated socket."""
+import json
+import os
+import socket
+import threading
+from contextlib import contextmanager
+
+import pytest
+
+from depose import intake_cli, intake_desktop, settings
+from depose.intake_controller import Controller, IntakeError
+from depose.intake_store import History
+
+
+class Capture:
+    def __init__(self, path, on_level, on_error):
+        self.path = path
+
+    def start(self):
+        self.path.write_bytes(b"synthetic capture")
+        self.path.chmod(0o600)
+
+    def finish(self):
+        return self.path
+
+
+class Engine:
+    def __init__(self):
+        self.calls = []
+        self.result = "dictated words"
+
+    def transcribe(self, path, mark_exposed):
+        mark_exposed()
+        self.calls.append(path)
+        assert path.exists()
+        return self.result
+
+    def close(self):
+        pass
+
+
+class Indicator:
+    def update(self, *args, **fields):
+        pass
+
+    def close(self):
+        pass
+
+
+def controller(tmp, *, keep=True):
+    return Controller(History(tmp / "takes"), Capture, lambda path: path, Engine(), Indicator(),
+                      lambda: "original", lambda text, target: None, lambda: keep)
+
+
+def drain(service):
+    service.processing.submit(lambda: None).result(timeout=5)
+
+
+@contextmanager
+def control_socket(monkeypatch, service):
+    # Linux abstract sockets keep pytest's temporary directory length out of sockaddr_un.
+    name = "\0depose-intake-" + os.urandom(12).hex()
+    monkeypatch.setattr(intake_cli, "socket_path", lambda: name)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(name)
+        listener.listen()
+        read, write = socket.socketpair()
+        with read, write:
+            thread = threading.Thread(target=intake_cli.serve, args=(listener, service, read))
+            thread.start()
+            try:
+                yield
+            finally:
+                write.send(b"x")
+                thread.join(4)
+                assert not thread.is_alive()
+                service.close()
+
+
+def test_controls_queue_new_capture_while_an_earlier_take_transcribes(tmp_path, monkeypatch, capsys):
+    service = controller(tmp_path)
+    entered, resume = threading.Event(), threading.Event()
+    transcribe = service.engine.transcribe
+    delivered = []
+
+    def blocked(path, mark_exposed):
+        entered.set()
+        assert resume.wait(4)
+        return transcribe(path, mark_exposed)
+
+    service.engine.transcribe = blocked
+    service.paste = lambda text, target: delivered.append((text, target))
+    with control_socket(monkeypatch, service):
+        assert intake_cli.main(["start"]) == 0
+        a = json.loads(capsys.readouterr().out)["id"]
+        assert intake_cli.exchange({"action": "start"})["id"] == a
+        assert intake_cli.exchange({"action": "stop"})["id"] == a
+        assert entered.wait(3)
+        b = intake_cli.exchange({"action": "start"})["id"]
+        assert a != b and intake_cli.exchange({"action": "status"})["recording"] == b
+        assert intake_cli.exchange({"action": "stop"})["id"] == b
+        resume.set()
+        drain(service)
+    assert [t for t, _ in delivered] == ["dictated words"] * 2
+    for identifier in (a, b):
+        take = service.history.read(identifier)
+        assert take.state == "dispatched" and take.exposed and take.text() == "dictated words"
+        assert take.audio.read_bytes() == b"synthetic capture"
+        assert (take.path.stat().st_mode & 0o777) == 0o700
+        assert ((take.path / "transcript.txt").stat().st_mode & 0o777) == 0o600
+
+
+def test_empty_audio_and_failed_delivery_remain_recoverable_without_duplicate_spend(tmp_path):
+    service = controller(tmp_path)
+    service.engine.result = " "
+    identifier = service.start()["id"]
+    service.stop()
+    drain(service)
+    take = service.history.read(identifier)
+    assert take.state == "failed" and take.exposed and take.audio.exists() and take.text() is None
+    with pytest.raises(IntakeError, match="charge"):
+        service.submit(identifier, paste_only=False, accept_charge=False)
+    service.engine.result = "recovered"
+    service.paste = lambda *_: (_ for _ in ()).throw(RuntimeError("focus changed"))
+    service.submit(identifier, paste_only=False, accept_charge=True)
+    drain(service)
+    take = service.history.read(identifier)
+    assert take.text() == "recovered" and take.state == "ready"
+    service.close()
+
+    restarted = controller(tmp_path)
+    restarted.submit(identifier, paste_only=True, accept_charge=False)
+    drain(restarted)
+    assert not restarted.engine.calls and restarted.history.read(identifier).state == "dispatched"
+    with pytest.raises(IntakeError, match="paste"):
+        restarted.submit(identifier, paste_only=False, accept_charge=False)
+    restarted.close()
+
+
+def test_salvage_transcribes_only_the_playable_copy_and_preserves_interrupted_original(tmp_path):
+    service = controller(tmp_path)
+    identifier = service.start()["id"]
+    service.close()
+    restarted = controller(tmp_path)
+    take = restarted.history.read(identifier)
+    assert take.state == "interrupted" and take.audio.exists()
+    recovered = take.audio.with_suffix(".recovered.ogg")
+    recovered.write_bytes(b"playable")
+    restarted.salvage = lambda _: recovered
+    restarted.submit(identifier, paste_only=False, accept_charge=False)
+    drain(restarted)
+    assert restarted.engine.calls == [recovered] and take.audio.exists()
+    restarted.close()
+
+
+def test_unarchived_take_retires_only_after_delivery_and_configuration_is_boolean(tmp_path):
+    service = controller(tmp_path, keep=False)
+    identifier = service.start()["id"]
+    service.stop()
+    drain(service)
+    assert service.history.ids() == [] and service.engine.calls[0].parent.name == identifier
+    service.close()
+    path = tmp_path / "settings.toml"
+    path.write_text("[dictation]\nkeep_history=true\n")
+    assert settings.read(path).keep_dictation_history
+    path.write_text('[dictation]\nkeep_history="yes"\n')
+    with pytest.raises(Exception, match="keep_history"):
+        settings.read(path)
+
+
+def test_changed_focus_refuses_before_reading_or_changing_the_clipboard(monkeypatch):
+    monkeypatch.setattr(intake_desktop, "focused_target", lambda: None)
+    monkeypatch.setattr(intake_desktop, "_clipboard", lambda: pytest.fail("clipboard accessed"))
+    with pytest.raises(RuntimeError, match="changed"):
+        intake_desktop.paste_text("private text", intake_desktop.Target("0x123", 1, "editor"))
+
+
+def test_crash_states_offer_recovery_without_resending_or_repasting(tmp_path):
+    history = History(tmp_path / "takes")
+    active = history.new(True)
+    processing = history.new(True).update(state="processing", exposed=True)
+    anchored = history.new(True).update(state="pasting", exposed=True)
+    anchored.save_text("saved words")
+    history.recover()
+    assert history.read(active.id).state == "interrupted"
+    assert history.read(processing.id).exposed and history.read(processing.id).state == "interrupted"
+    assert history.read(anchored.id).issue == "paste-unconfirmed" and anchored.text() == "saved words"
+
+
+def test_a_late_keydown_cannot_open_the_microphone_after_keyup(tmp_path):
+    service = controller(tmp_path)
+    service.key("stop", 123)
+    assert service.key("start", 122)["state"] == "idle"
+    assert service.key("start", 123)["state"] == "idle"
+    assert not service.history.ids()
+    identifier = service.key("start", 130)["id"]
+    assert service.key("stop", 128)["recording"] == identifier
+    assert service.key("stop", 131)["id"] == identifier
+    service.close()
+
+
+def test_paste_addresses_only_original_window_and_keeps_user_clipboard_changes(monkeypatch):
+    from subprocess import CompletedProcess
+    target = intake_desktop.Target("0x123", 42, "com.mitchellh.ghostty")
+    monkeypatch.setattr(intake_desktop, "focused_target", lambda: target)
+    monkeypatch.setattr(intake_desktop, "_clipboard", lambda: ("text/plain", b"previous"))
+    writes, shortcuts = [], []
+    monkeypatch.setattr(intake_desktop, "_copy", lambda body, mime, **kw: writes.append(body))
+    monkeypatch.setattr(intake_desktop.time, "sleep", lambda _: None)
+    def command(argv, **kwargs):
+        if argv[0] == "hyprctl":
+            shortcuts.append(argv)
+            return CompletedProcess(argv, 0, b"ok", b"")
+        assert argv[0] == "wl-paste"
+        return CompletedProcess(argv, 0, b"copied by the user", b"")
+    monkeypatch.setattr(intake_desktop.subprocess, "run", command)
+    intake_desktop.paste_text("private words", target)
+    assert writes == [b"private words"]
+    assert len(shortcuts) == 1
+    assert 'window="address:0x123"' in shortcuts[0][-1] and 'mods="CTRL + SHIFT"' in shortcuts[0][-1]
+    assert "private words" not in str(shortcuts)

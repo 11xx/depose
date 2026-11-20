@@ -5,7 +5,7 @@ import sys
 
 from . import keys
 
-COMMANDS = ("run", "plan", "evidence", "model", "setup", "key", "dictionary", "usage", "serve", "replay", "local")
+COMMANDS = ("run", "plan", "evidence", "model", "setup", "key", "dictionary", "usage", "dictation", "serve", "replay", "local")
 
 
 def bare(argv, *, stdin=None, audio=None, **seams) -> int:
@@ -25,6 +25,9 @@ def main(argv: list[str] | None = None) -> int:
 def _dispatch(argv) -> int:
     keys.adopt_environment()
     command = argv[0] if argv else None
+    if command == "dictation":
+        from .intake_cli import main as dictation_main
+        return dictation_main(argv[1:])
     if command == "model":
         from .model_cli import main as model_main
         return model_main(argv[1:])

@@ -1,0 +1,36 @@
+# Depose Dictation
+
+Hold a key to record, then release it to transcribe and paste in the originating Hyprland window. A compact, bottom-centered monochrome pill shows the microphone level, processing and delivery status. Successful feedback can show the last eight words for 3.5 seconds. The sidecar records only between start and stop. Transcription can continue while the next recording is underway.
+
+The recorder needs PipeWire-Pulse or PulseAudio, `parec`, FFmpeg with libopus, and FFprobe. Desktop delivery uses `hyprctl` with Lua dispatcher support, `wl-copy` and `wl-paste`. The indicator uses the system `/usr/bin/python3` with PyGObject, GTK 3, gtk-layer-shell and Cairo. Pass the compositor's `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` to the user systemd manager. On Arch, the desktop dependencies include `libpulse`, `ffmpeg`, `wl-clipboard`, `gtk-layer-shell`, `python-gobject` and `python-cairo`.
+
+## Set up push-to-talk
+
+`depose dictation units` prints the packaged user unit directory. Link or copy `depose-intake.socket` and `depose-intake.service` to the user systemd unit directory. The service runs `~/.local/bin/depose`. Enable the socket with `systemctl --user enable --now depose-intake.socket`. Starting `depose-intake.service` before the first key press also warms the controller without opening the microphone. The Unix control socket accepts only the same user's commands.
+
+Bind the desired key's press to `depose dictation start` and release to `depose dictation stop`. Use compositor bindings that suppress repeats and consume the key. A release queues the completed take for the existing dictation setup. The selected route, dictionary, ZDR policy, shared daily cap and per-request cap apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
+
+## Recordings, transcripts and retry
+
+Each take has a private directory under `$XDG_STATE_HOME/depose/dictation` (default `~/.local/state/depose/dictation`). `audio.opus` is mono Ogg Opus targeting 24 kb/s. Audio is encoded while the key is down. The engine can send compatible short recordings as captured, and applies the route's chunk planner to longer files. The transcript on disk contains the text offered for paste, including dictionary corrections.
+
+To keep delivered audio and text, set this in `$XDG_CONFIG_HOME/depose/settings.toml`:
+
+```toml
+[dictation]
+keep_history = true
+```
+
+The setting applies to new takes. With history off, successful dispatch retires that take. Failed transcription or paste leaves it available for recovery. A write-free dictation setup is incompatible with recording into the recovery store.
+
+```sh
+depose dictation status
+depose dictation list
+depose dictation retry TAKE_ID
+depose dictation retry TAKE_ID --accept-possible-charge
+depose dictation paste TAKE_ID
+```
+
+`list` prints IDs, directories, status and any recorded failure. `retry` can recover the complete pages of an interrupted recording alongside its original. Samples still in the microphone or an incomplete page can be lost on abrupt termination. If a provider attempt may already have been sent, a new paid attempt requires `--accept-possible-charge`. A saved transcript can be pasted again without transcribing. Restarting the service never automatically repeats an upload or paste.
+
+Paste is addressed to the original window after a fresh focus check. Running `paste` or `retry` explicitly chooses the currently focused window. The compositor acknowledges dispatch; it cannot confirm that a particular text field consumed the words. Existing plain-text or single-format clipboard data is restored after a brief paste interval if the selection still holds the inserted text. When the clipboard offers multiple rich formats or the destination changes, recover the saved transcript with `paste` when ready.

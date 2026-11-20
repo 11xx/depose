@@ -55,7 +55,8 @@ def _clipboard():
 
 
 def _restore(original, inserted):
-    current = subprocess.run(["wl-paste", "--no-newline", "--type", "text/plain"], capture_output=True, timeout=2)
+    current = subprocess.run(["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"],
+                             capture_output=True, timeout=2)
     if current.returncode or current.stdout != inserted:
         return
     if original is None:
