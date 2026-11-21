@@ -260,11 +260,11 @@ def test_effective_keyterms_share_the_additional_reading_ceiling(context):
 @pytest.mark.parametrize("scribe_posts", [1, 2])
 def test_continuation_prices_only_authorized_keyterms(context, mocked_wait, scribe_posts):
     from depose.dictionary import Dictionary, Entry
-    from depose.settings import settings_path
+    from depose.dictionary import dictionary_path
 
     request, policy, store = context
     configure(f'[setups.cli.dictionary]\nrecipients = ["{SCRIBE}"]\n')
-    dictionary = settings_path().with_name("dictionary.json")
+    dictionary = dictionary_path()
     dictionary.write_bytes(Dictionary((Entry("Lorvessa"),)).to_bytes())
     dictionary.chmod(0o600)
     # Both MAI reservations are still held when the continuation admits its retry.

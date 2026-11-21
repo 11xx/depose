@@ -11,7 +11,7 @@ preparation.
 Select it with `--backend fixture`, request field `routing.backend = "fixture"`,
 or `--model fixture:script`. To select it when a caller supplies a named setup,
 write this in the test's private
-`$XDG_CONFIG_HOME/depose/settings.toml`:
+`$XDG_CONFIG_HOME/depose/config.toml`:
 
 ```toml
 [setups.notes.routing]
@@ -19,6 +19,7 @@ backend = "fixture"
 offline = true
 ```
 
+Use `--config PATH` or `DEPOSE_CONFIG` to select a standalone test config.
 Pass `DEPOSE_FIXTURE` to the child process as an absolute path to a
 regular JSON file, up to 1 MiB. Setting the variable alone does not select the
 route. Keep test HOME, XDG directories, scratch space, script and media

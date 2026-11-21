@@ -841,6 +841,8 @@ VERBS = (
 
 
 def help_text() -> str:
+    from .cli import CONFIG_HELP
+
     width = max(len(verb) for verb, _ in VERBS)
     return "\n".join([
         "usage: depose key VERB ...", "",
@@ -850,7 +852,7 @@ def help_text() -> str:
         f"The file store keeps the key {UNENCRYPTED} and is written only by set.",
         "A command store is read-only; its arguments are recorded in the registry and must not carry a secret.",
         "A key is never an argument, and no verb prints one.",
-        f"Stores are recorded in {registry_path()}, which never holds a key."])
+        f"Stores are recorded in {registry_path()}, which never holds a key.", CONFIG_HELP])
 
 
 def _list(arguments, transport) -> int:

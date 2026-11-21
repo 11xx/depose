@@ -315,7 +315,7 @@ def test_recovery_stores_no_partial_file_or_unrelated_deletion(service):
 def test_429_waits_then_falls_back(service, monkeypatch):
     directory = dictation.settings.settings_path().parent
     directory.mkdir()
-    (directory / "settings.toml").write_text(
+    (directory / "config.toml").write_text(
         "[setups.dictation.cloud]\nretry_max_attempts = 2\nretry_rate_limit_max_attempts = 2\npacing_max_interval_seconds = 0\n")
     waits = []
     monkeypatch.setattr("depose.cloud.time.sleep", waits.append)
@@ -360,7 +360,7 @@ def test_local_success_is_write_free_and_warm_model_expires(service, tmp_path, m
     server = service(fake)
     directory = dictation.settings.settings_path().parent
     directory.mkdir(exist_ok=True)
-    (directory / "settings.toml").write_text(
+    (directory / "config.toml").write_text(
         '[setups.local_dictation.routing]\nmodel = "local:faster-whisper:cpu:large-v3"\n'
         '[setups.local_dictation.service]\nwarm_seconds = 4\n')
     try:

@@ -7,13 +7,15 @@ import os
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 from . import _durability as disk
 from .corrections import LITERAL_TOKENIZER, LITERAL_UNICODE_POLICY, CorrectionRule, CorrectionRules
 from .domain import Sha256, Wire, json_bytes
 from .keys import looks_like_key
-from .settings import settings_path, shown_name
+from .settings import shown_name
 from .stage_tools import invalid
+from .xdg import root as xdg_root
 
 SCHEMA = "ai-transcribe-dictionary/1"
 FILENAME = "dictionary.json"
@@ -118,10 +120,14 @@ def _overlapping_scopes(first, second):
     return same_language and same_setup
 
 
+def dictionary_path() -> Path:
+    return xdg_root("CONFIG") / FILENAME
+
+
 @contextmanager
 def _directory(create=False):
     try:
-        root = disk.open_directory(settings_path().parent, create=create)
+        root = disk.open_directory(dictionary_path().parent, create=create)
     except FileNotFoundError:
         if create:
             raise

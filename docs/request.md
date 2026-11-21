@@ -14,9 +14,14 @@ Each layer is laid over the one before it, so the last one that sets a field dec
 4. `[setups.NAME]` in the settings file, which may also define a setup of the user's own;
 5. the call: a request document given with `--request FILE|-`, then the flags, then `--set KEY=VALUE`.
 
-The settings file holds request keys as TOML and a request document holds them as
-JSON. The setup-only `[setups.NAME.dictionary]` table authorizes recipients as
-described in the [personal dictionary guide](personal-dictionary.md).
+The config file holds request keys as TOML. Lookup uses `--config PATH`, then a
+nonempty `DEPOSE_CONFIG`, then `config.toml` in the Depose XDG config directory.
+An explicitly selected file must be readable. Default discovery refuses a
+legacy `settings.toml` in that directory, even when `config.toml` also exists.
+Move the legacy configuration to `config.toml` before using default discovery.
+A request document holds its keys as JSON. The setup-only
+`[setups.NAME.dictionary]` table authorizes recipients as described in the
+[personal dictionary guide](personal-dictionary.md).
 `hints.dictionary_terms` is resolved for storage and dispatch when a new call
 names a source. A key outside the request and settings schemas is refused with exit 2.
 A layer that sets a common `regions` field replaces what an earlier layer set for one
@@ -124,7 +129,7 @@ model selector. Both protected setups default
 to `receipt`. Set `--retention none` or put `retention = "none"` under
 `[setups.dictation.output]` for write-free dictation. Select `evidence` to keep a job and bundle.
 
-`depose setup show --json` prints the settings file path and the effective request in
+`depose setup show --json` prints the config file path and the effective request in
 `file` and `request` when no setup name is given. Use `--set` for retry and pacing overrides.
 
 ## Fields

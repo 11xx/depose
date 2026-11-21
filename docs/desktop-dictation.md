@@ -16,7 +16,12 @@ Bind a separate shortcut to `depose dictation paste` to reinsert the latest avai
 
 Each take has a private directory under `$XDG_STATE_HOME/depose/dictation` (default `~/.local/state/depose/dictation`). `audio.opus` is mono Ogg Opus targeting 24 kb/s. Audio is encoded while the key is down. The engine can send compatible short recordings as captured, and applies the route's chunk planner to longer files. The transcript on disk contains the text offered for paste, including dictionary corrections.
 
-To keep delivered audio and text, set this in `$XDG_CONFIG_HOME/depose/settings.toml`:
+Run the dictation daemon with `depose dictation daemon --config PATH` or set
+`DEPOSE_CONFIG` in the daemon's environment to select a different config.
+Socket clients use the running daemon's configuration for capture,
+transcription, and paste.
+
+To keep delivered audio and text, set this in `$XDG_CONFIG_HOME/depose/config.toml`:
 
 ```toml
 [dictation]
@@ -44,7 +49,7 @@ Depose captures the Hyprland window address, PID, initial and current applicatio
 
 Emacs receives literal UTF-8 through the same-user Unix server socket belonging to its PID. The editor confirms a unique focused graphical frame and inserts at point in its writable editing window. An active region follows Delete Selection mode. In buffers with undo enabled, one undo reverts the insertion. The kill ring and system clipboard are untouched. Minibuffers, unibyte buffers, ambiguous focus and unavailable servers leave the transcript available for reinsert. Standalone Emacs can enable its local server with `M-x server-start`. This route works independently of the display's clipboard bridge.
 
-In the Depose `settings.toml`, each `[dictation.paste."APPLICATION"]` table overrides one application. Matching uses exact class names, case-insensitively. The current class takes precedence over the initial class, followed by the built-in defaults. Set one delivery action per table.
+In the Depose `config.toml`, each `[dictation.paste."APPLICATION"]` table overrides one application. Matching uses exact class names, case-insensitively. The current class takes precedence over the initial class, followed by the built-in defaults. Set one delivery action per table.
 
 ```toml
 [dictation.paste."com.example.Editor"]

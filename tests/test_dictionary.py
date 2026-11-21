@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from depose import catalog, cli, commands, engine
+from depose import catalog, cli, commands, dictionary, engine
 from depose.cloud import HTTPResponse
 from depose.evidence import read_bytes
 from depose.setups import resolve
@@ -47,7 +47,7 @@ def test_help_list_and_atomic_mutations(capsys, monkeypatch):
     assert cli.main(["dictionary"]) == 0
     assert "{list,check,add,remove}" in capsys.readouterr().out
     dictionary_entry("--unambiguous", "Florbium")
-    path = settings_path().with_name("dictionary.json")
+    path = dictionary.dictionary_path()
     assert path.stat().st_mode & 0o777 == 0o600
     assert cli.main(["dictionary"]) == 0
     assert TERM not in capsys.readouterr().out
@@ -229,7 +229,7 @@ def test_notes_and_old_pending_job(context, monkeypatch, capsys, isolated_proces
     assert result.data["manifest_sha256"]
     assert engine.recorded_request(Path(result.data["bundle_dir"])) == archived
     assert sent == [("openrouter", False), ("openai", False)]
-    assert TERM in settings_path().with_name("dictionary.json").read_text()
+    assert TERM in dictionary.dictionary_path().read_text()
 
 
 def test_prompt_contract_and_exact_permission(context, monkeypatch, capsys):

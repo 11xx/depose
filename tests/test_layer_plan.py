@@ -179,7 +179,7 @@ def test_fields_across_stdin_flags_setup_and_historical_request(layer_context, t
     assert Request.from_stored(historical).digest() == request.digest()
     config = tmp_path / "config"
     (config / "depose").mkdir(parents=True)
-    (config / "depose" / "settings.toml").write_text(
+    (config / "depose" / "config.toml").write_text(
         '[setups.layered.layers]\nevents = "optional"\n[setups.layered.routing]\nprefer = "cloud"\n')
     monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
     document = io.StringIO(json.dumps({"source": {"location": request["source.location"]},

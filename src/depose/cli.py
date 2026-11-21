@@ -1,10 +1,74 @@
 """The command line: one dispatcher over the commands."""
 from __future__ import annotations
 
+import os
 import sys
+from contextlib import nullcontext
+from pathlib import Path
 
 
 COMMANDS = ("run", "plan", "evidence", "model", "setup", "key", "dictionary", "usage", "dictation", "serve", "replay", "local")
+
+
+CONFIG_HELP = "--config PATH selects a TOML config file for this invocation, overriding DEPOSE_CONFIG."
+
+
+def options(argv):
+    """The arguments before the end-of-options marker."""
+    return argv[:argv.index("--")] if "--" in argv else argv
+
+
+def _config_args(argv):
+    """Extract the shared option without consuming arguments after '--'."""
+    path = None
+    remaining = []
+    problem = None
+    flags = options(argv)
+    words = iter(flags)
+    word = next(words, None)
+    while word is not None:
+        option, equals, value = word.partition("=")
+        if option != "--config":
+            remaining.append(word)
+            word = next(words, None)
+            continue
+        word = next(words, None)
+        if not equals and word is not None and (word == "-" or not word.startswith("-")):
+            value, word = word, next(words, None)
+        if not value:
+            problem = problem or "--config requires a nonempty path"
+            continue
+        try:
+            candidate = Path(value).expanduser()
+        except RuntimeError:
+            problem = problem or "--config could not expand the home directory"
+            continue
+        if path is not None and os.path.abspath(path) != os.path.abspath(candidate):
+            problem = problem or "Repeated --config options select different paths"
+        elif path is None:
+            path = candidate
+    remaining.extend(argv[len(flags):])
+    return remaining, path, problem
+
+
+def _config_failure(argv, exc):
+    from .commands import emit, emit_envelope
+    from .domain import Processing, ProviderEnvelope, Status
+    from .result import call_failure
+
+    command, *args = argv
+    as_json = "--json" in options(args)
+    if command == "setup" and args[:1] in (["show"], ["list"]):
+        command = f"setup {args[0]}"
+    elif command == "model" and args[:1] == ["list"]:
+        command = "model list"
+        if as_json:
+            return emit_envelope(ProviderEnvelope(command, status=Status(Processing.FAILED),
+                                                 problems=(exc.problem,)), True)
+    elif command == "evidence" and args[:1] in (["correct"], ["enrich"]):
+        return emit_envelope(ProviderEnvelope(args[0], status=Status(Processing.FAILED),
+                                             problems=(exc.problem,)), as_json)
+    return emit(call_failure(command, exc), as_json)
 
 
 def bare(argv, *, stdin=None, audio=None, **seams) -> int:
@@ -27,7 +91,29 @@ def _dispatch(argv) -> int:
         return edge(argv[1])
     from . import keys
     keys.adopt_environment()
-    command = argv[0] if argv else None
+    from . import settings
+    from .domain import ProviderFailure
+    from .request import refusal
+
+    argv, path, problem = _config_args(argv)
+    command = argv[0] if argv and argv[0] in COMMANDS else None
+    invocation = argv if command else ["run", *argv]
+    if problem:
+        return _config_failure(invocation, refusal("config", problem))
+    with settings.use_config(path) if path is not None else nullcontext():
+        if ((path is not None or os.environ.get("DEPOSE_CONFIG"))
+                and (not argv or command not in (None, "run", "plan", "setup"))
+                and not {"-h", "--help"}.intersection(options(argv))):
+            try:
+                settings.read()
+            except ProviderFailure as exc:
+                return _config_failure(invocation, exc)
+        return _run(command, argv)
+
+
+def _run(command, argv):
+    from . import keys
+
     if command == "dictation":
         from .intake_cli import main as dictation_main
         return dictation_main(argv[1:])

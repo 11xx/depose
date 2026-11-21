@@ -161,7 +161,7 @@ def test_unarchived_take_retires_only_after_delivery_and_configuration_is_boolea
     drain(service)
     assert service.history.ids() == [] and service.engine.calls[0].parent.name == identifier
     service.close()
-    path = tmp_path / "settings.toml"
+    path = tmp_path / "config.toml"
     path.write_text("[dictation]\nkeep_history=true\n")
     assert settings.read(path).keep_dictation_history
     path.write_text('[dictation]\nkeep_history="yes"\n')

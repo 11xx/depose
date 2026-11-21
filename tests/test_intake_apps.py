@@ -12,7 +12,7 @@ from depose import intake_desktop as desktop, intake_emacs, settings
 def configure(monkeypatch, directory, text):
     config = directory / "config" / "depose"
     config.mkdir(parents=True)
-    (config / "settings.toml").write_text(text)
+    (config / "config.toml").write_text(text)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(config.parent))
 
 

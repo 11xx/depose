@@ -2,7 +2,9 @@
 
 depose reads `$XDG_CONFIG_HOME/depose/dictionary.json` for a
 new call that resolves a source and setup. With no `XDG_CONFIG_HOME`, the
-directory is `~/.config/depose`. A missing dictionary is empty.
+directory is `~/.config/depose`. The dictionary stays in the XDG config
+directory when `--config` or `DEPOSE_CONFIG` selects a different TOML file.
+A missing dictionary is empty.
 
 ```sh
 depose dictionary
@@ -47,7 +49,7 @@ includes every language. Use lowercase tags such as `en` or `pt-br`.
 ## Upload recipients
 
 Authorize each exact `backend:model` in the selected setup's dictionary table
-in `settings.toml`. The default is an empty allowlist. For example:
+in `config.toml`. The default is an empty allowlist. For example:
 
 ```toml
 [setups.technical.routing]

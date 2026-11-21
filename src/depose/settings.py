@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import tomllib
+from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
+_CONFIG_OVERRIDE: ContextVar[Path | None] = ContextVar("depose_config", default=None)
 _PLAIN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
 
 
@@ -36,10 +41,42 @@ def parse_position(error: Exception) -> str:
     return f" (line {line}, column {column})"
 
 
-def settings_path() -> Path:
+def config_path(explicit: Path | str | None = None, *, environ: Mapping[str, str] | None = None) -> tuple[Path, bool]:
+    """Return the selected config path and whether it was explicitly selected."""
     from .xdg import root
 
-    return root("CONFIG") / "settings.toml"
+    if explicit is not None:
+        return Path(explicit).expanduser(), True
+    if (override := _CONFIG_OVERRIDE.get()) is not None:
+        return override, True
+    if value := (os.environ if environ is None else environ).get("DEPOSE_CONFIG"):
+        return Path(value).expanduser(), True
+    return root("CONFIG") / "config.toml", False
+
+
+@contextmanager
+def use_config(path: Path | None):
+    """Scope a CLI config override to the current context."""
+    token = _CONFIG_OVERRIDE.set(path.expanduser() if path is not None else None)
+    try:
+        yield
+    finally:
+        _CONFIG_OVERRIDE.reset(token)
+
+
+def settings_path() -> Path:
+    return config_path()[0]
+
+
+def _refuse_stranded_config(path: Path) -> None:
+    from .request import refusal
+
+    stranded = path.with_name("settings.toml")
+    try:
+        stranded.lstat()
+    except FileNotFoundError:
+        return
+    raise refusal("config", f"{stranded}: found legacy settings.toml; move it to {path} (depose now reads config.toml)")
 
 
 @dataclass(frozen=True)
@@ -55,22 +92,31 @@ class Settings:
 
 
 def read(path: Path | None = None) -> Settings:
-    """The settings file, every key of it accepted by the request's field table; a missing file holds nothing.
+    """Read the config file, with empty settings when the default file is absent.
 
     The top level holds the tables of request keys. `[setups.NAME]` holds the same tables for one
     named setup. A key the table lacks is refused by name, and so is any `keys` table.
     """
     from .request import flatten, refusal, unknown_key
-    path = path or settings_path()
     try:
+        path, is_explicit = config_path(path)
+    except RuntimeError:
+        raise refusal("config", "Could not expand the config file home directory") from None
+    except OSError as exc:
+        raise refusal("config", exc.strerror or type(exc).__name__) from None
+    try:
+        if not is_explicit:
+            _refuse_stranded_config(path)
         with path.open("rb") as stream:
             document = tomllib.load(stream)
     except FileNotFoundError:
+        if is_explicit:
+            raise refusal("config", f"{path}: config file not found") from None
         return Settings({}, {})
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise refusal("settings", f"{path}: settings: the file does not parse as TOML{parse_position(exc)}") from None
-    except OSError as exc:
-        raise refusal("settings", f"{path}: settings: {exc.strerror or type(exc).__name__}") from None
+    except (OSError, ValueError) as exc:
+        raise refusal("config", f"{path}: config: {getattr(exc, 'strerror', None) or type(exc).__name__}") from None
     if "keys" in document:
         # Refused before any other entry is read, and stated without the table's contents, which may be a key.
         raise refusal("keys", f"{path}: keys: settings hold nothing about keys; remove the table and run "

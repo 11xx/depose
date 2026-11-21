@@ -77,7 +77,7 @@ else echo "(@ao [], @ao [])"; fi
         self.home = Path(os.environ["XDG_DATA_HOME"]) / "depose"
         monkeypatch.setattr(keys, "data_directory", lambda: self.home)
         self.registry, self.key_files = self.home / "keys.toml", self.home / "keys"
-        self.settings = Path(os.environ["XDG_CONFIG_HOME"]) / "depose" / "settings.toml"
+        self.settings = Path(os.environ["XDG_CONFIG_HOME"]) / "depose" / "config.toml"
         self.settings.parent.mkdir(parents=True)
 
     def log_tools(self):

@@ -172,10 +172,15 @@ every field and nothing about which layer set it. A bundle keeps it, and a job
 that is resumed runs the request it was submitted with, whatever the settings
 file says by then.
 
-`$XDG_CONFIG_HOME/depose/settings.toml` holds the same tables of keys as
-a request document; `XDG_CONFIG_HOME` defaults to `~/.config`. Malformed TOML,
-an unknown key and a value its field does not take are refused with the file
-and the key.
+`$XDG_CONFIG_HOME/depose/config.toml` holds the same tables of keys as
+a request document. `XDG_CONFIG_HOME` defaults to `~/.config`, and an existing
+`ai-transcribe` XDG config directory is supported. Select a different file with
+`--config PATH` before or after a subcommand, or set `DEPOSE_CONFIG`. The flag
+takes precedence, and an explicitly selected file must be readable.
+Default discovery refuses any legacy `settings.toml` in the selected XDG config
+directory, including when `config.toml` is present. Move the configuration to
+`config.toml` and remove the legacy name from that directory. Invalid TOML,
+unknown keys, and invalid field values are reported with the file path.
 
 ```toml
 [routing]
@@ -442,7 +447,7 @@ the backstop. See [local resources](docs/local-runtime.md#gpu-memory-admission).
 ## Keys
 
 Cloud backends `openai`, `openrouter` and `elevenlabs` each take one API key.
-A key lives in a store. `settings.toml` holds nothing about keys; which store
+A key lives in a store. `config.toml` holds nothing about keys; which store
 holds each key is recorded by the `key` commands in
 `$XDG_DATA_HOME/depose/keys.toml`, a file that never contains a key.
 

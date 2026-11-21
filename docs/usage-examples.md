@@ -139,7 +139,7 @@ recorded in the registry, which is not secret, so they must not carry one.
 
 ### The registry
 
-`settings.toml` holds nothing about keys; a `keys` table there is refused. The
+`config.toml` holds nothing about keys; a `keys` table there is refused. The
 record of which store holds each key is depose's own data, in
 `$XDG_DATA_HOME/depose/keys.toml` (`XDG_DATA_HOME` defaults to
 `~/.local/share`), mode 0600, in a directory created with mode 0700. Only the

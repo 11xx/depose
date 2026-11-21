@@ -12,6 +12,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+from .domain import ProviderFailure
 from .intake_client import IntakeError, edge, exchange, socket_path
 from .intake_controller import Controller
 from .intake_store import History
@@ -79,6 +80,14 @@ def _run_service():
     from . import keys
     from .intake_worker import RecordingEngine
 
+    settings.read()
+    path, explicit = settings.config_path()
+    override = path.absolute() if explicit else None
+
+    def paste(text, target):
+        with settings.use_config(override):
+            paste_text(text, target)
+
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
         raise IntakeError("Start the depose-intake.socket user unit")
     with socket.socket(fileno=3) as listener, _shutdown_pair() as pair:
@@ -94,12 +103,12 @@ def _run_service():
         history = History()
         history.recover()
         indicator = Indicator()
-        engine = RecordingEngine(keys.dictation_worker_credentials())
+        engine = RecordingEngine(keys.dictation_worker_credentials(), config=override)
         def timing(identifier, outcome, milliseconds):
             print(json.dumps({"dictation_take": identifier, "outcome": outcome, **milliseconds}),
                   file=sys.stderr, flush=True)
 
-        controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste_text, keep, timing)
+        controller = Controller(history, Capture, salvage, engine, indicator, focused_target, paste, keep, timing)
         if warm := getattr(indicator, "warm", None):
             try:
                 warm()
@@ -125,13 +134,16 @@ def _shutdown_pair():
 
 def main(argv):
     from . import keys
+    from .cli import CONFIG_HELP
+
     keys.adopt_environment()
-    parser = argparse.ArgumentParser(prog="depose dictation", description="Capture, transcribe and recover desktop dictation")
+    parser = argparse.ArgumentParser(prog="depose dictation", description="Capture, transcribe and recover desktop dictation",
+                                     epilog=CONFIG_HELP)
     subs = parser.add_subparsers(dest="action", required=True)
     for name, help_text in (("start", "Begin a microphone take"), ("stop", "Seal and transcribe the current take"),
                             ("status", "Show recorder and queue state"), ("list", "List private takes and their paths"),
                             ("daemon", "Serve the systemd-activated control socket"), ("units", "Print the user unit directory")):
-        subs.add_parser(name, help=help_text)
+        subs.add_parser(name, help=help_text, epilog=CONFIG_HELP if name == "daemon" else None)
     retry = subs.add_parser("retry", help="Retry a saved take in the focused window")
     retry.add_argument("id")
     retry.add_argument("--accept-possible-charge", action="store_true")
@@ -165,6 +177,9 @@ def main(argv):
             command["id"] = args.id
         print(json.dumps(exchange(command)))
         return 0
+    except ProviderFailure as exc:
+        print(f"depose dictation: {exc.problem.message}", file=sys.stderr)
+        return 2
     except (OSError, ValueError, IntakeError) as exc:
         print(f"depose dictation: {exc}", file=sys.stderr)
         return 1

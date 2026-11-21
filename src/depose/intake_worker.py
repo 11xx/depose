@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
 import threading
 import time
+from functools import partial
 
 
 class WorkerError(RuntimeError):
@@ -28,13 +30,14 @@ def _receive(stream):
 
 
 class _Worker:
-    def __init__(self, credentials):
+    def __init__(self, credentials, *, config=None):
+        env = None if config is None else {**os.environ, "DEPOSE_CONFIG": str(config)}
         parent, child = socket.socketpair()
         try:
             with child:
                 self.process = subprocess.Popen(
                     [sys.executable, "-I", "-m", "depose.intake_worker", str(child.fileno())],
-                    pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL)
+                    pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL, env=env)
             self.stream = parent.makefile("rwb")
         finally:
             parent.close()
@@ -47,9 +50,9 @@ class _Worker:
 
 
 class RecordingEngine:
-    def __init__(self, credentials, *, spawn=_Worker):
+    def __init__(self, credentials, *, spawn=_Worker, config=None):
         self.credentials = credentials
-        self.spawn = spawn
+        self.spawn = spawn if config is None else partial(spawn, config=config)
         self.worker = None
         self.draining = None
         self.timer = None

@@ -265,6 +265,7 @@ def service_options(configured):
 
 def serve_main(argv):
     from .commands import Parser, emit, respond
+    from .result import Result
 
     parser = Parser(prog="depose serve", description="Socket-activated dictation")
     parser.add_argument("--idle-seconds", type=float, help="Exit after this many seconds without a request")
@@ -294,7 +295,9 @@ def serve_main(argv):
         if not 0 < idle_seconds <= 3600:
             raise ValueError("Invalid service limits")
         token = _read_token()
-        service = _service()
+        service = respond("serve", _service)
+        if isinstance(service, Result):
+            return emit(service, False)
         previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
             serve(activated_listener(), token, service, idle_seconds=idle_seconds, stopping=lambda: stopping)
@@ -311,6 +314,7 @@ def serve_main(argv):
 
 def replay_main(argv):
     from .commands import Parser, emit, respond
+    from .result import Result
 
     parser = Parser(prog="depose replay", description="List or replay undelivered dictation")
     parser.add_argument("id", nargs="?", help="Recovery identifier; omit to list recordings")
@@ -331,7 +335,9 @@ def replay_main(argv):
             for identifier in recovery.list():
                 print(identifier)
             return 0
-        service = _service(recovery)
+        service = respond("replay", lambda: _service(recovery))
+        if isinstance(service, Result):
+            return emit(service, False)
         with recovery.open(args.id) as recording:
             form, audio, exposed = recording.read()
             if exposed and not args.accept_possible_charge:

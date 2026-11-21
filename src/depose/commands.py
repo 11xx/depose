@@ -11,11 +11,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import setups
+from .cli import CONFIG_HELP, options
 from .domain import ProviderEnvelope, ProviderFailure
 from .pipeline.scratch import scoped, spooled_source
 from .request import SCHEMA, TABLE, Request, add_flags, assignments, flag_values, flatten, refusal, unknown_key
 from .result import Result, call_failure, render
-from .settings import settings_path, shown_name
+from .settings import config_path, shown_name
 from .stage_tools import invalid
 
 # What a call says beside the request's own fields.
@@ -30,7 +31,8 @@ class Parser(argparse.ArgumentParser):
     """A parser whose every refusal is a named problem."""
 
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, allow_abbrev=False, **kwargs)
+        epilog = kwargs.pop("epilog", None)
+        super().__init__(*args, allow_abbrev=False, epilog=f"{epilog} {CONFIG_HELP}" if epilog else CONFIG_HELP, **kwargs)
 
     def error(self, message):
         if message.startswith("unrecognized arguments:"):
@@ -162,7 +164,7 @@ def parse_run_request(argv, *, prog="depose run", stdin=None):
     parser = request_parser(prog, "Transcribe a source as the request says.")
     if prog == "depose":
         from .cli import COMMANDS
-        parser.epilog = "Commands: " + ", ".join(COMMANDS) + ". Use COMMAND --help for details."
+        parser.epilog = "Commands: " + ", ".join(COMMANDS) + ". Use COMMAND --help for details. " + CONFIG_HELP
     arguments = parse(parser, argv)
     if prog == "depose":
         source = flag_values(arguments).get("source.location")
@@ -175,7 +177,7 @@ def run_command(argv, *, stdin=None, audio=None, prog="depose run", **seams) -> 
     """Read a request, execute it, and render its result."""
     from .progress import Progress
 
-    as_json = "--json" in argv
+    as_json = "--json" in options(argv)
     progress = None if as_json else Progress(sys.stderr)
 
     def action():
@@ -205,7 +207,7 @@ def plan_command(argv, *, stdin=None, audio=None, **seams) -> int:
             from dataclasses import replace
             result = replace(result, request_sha256=request.digest())
         return result
-    return emit(respond("plan", action), "--json" in argv)
+    return emit(respond("plan", action), "--json" in options(argv))
 
 
 def setup_help() -> str:
@@ -213,7 +215,7 @@ def setup_help() -> str:
     return "\n".join(["usage: depose setup VERB ...", "",
                       *(f"  {verb.ljust(width)}  {line}" for verb, line in SETUP_VERBS), "",
                       "A setup is a named set of request fields. `run` and `plan` take one with --setup NAME;",
-                      "the settings file's [setups.NAME] is laid over the built-in setup of that name."])
+                      "the config file's [setups.NAME] is laid over the built-in setup of that name.", CONFIG_HELP])
 
 
 def setup_command(argv) -> int:
@@ -221,7 +223,7 @@ def setup_command(argv) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(setup_help())
         return 0
-    as_json = "--json" in argv
+    as_json = "--json" in options(argv)
     verb = argv[0]
     operation = f"setup {verb}" if verb in ("list", "show") else "setup"
 
@@ -246,11 +248,11 @@ def setup_command(argv) -> int:
         if args.json:
             document = {"schema": SCHEMA, "request": request.document()}
             if args.name is None:
-                document["file"] = str(settings_path())
+                document["file"] = str(config_path()[0])
             print(json.dumps(document, sort_keys=True, ensure_ascii=False))
         else:
             if args.name is None:
-                print(f"# Settings file: {settings_path()}")
+                print(f"# Config file: {config_path()[0]}")
             print(request_text(request))
         return 0
 

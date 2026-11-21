@@ -11,8 +11,9 @@ from depose.pipeline import usage
 
 def test_new_and_legacy_roots_share_the_public_defaults(isolated_process):
     root = isolated_process.root
+    assert settings.config_path() == (root / "config" / "depose" / "config.toml", False)
     defaults = {
-        "config": (settings.settings_path, dictionary.settings_path, lambda: LocalPaths().names),
+        "config": (settings.settings_path, dictionary.dictionary_path, lambda: LocalPaths().names),
         "data": (everyday.transcripts_directory, keys.registry_path, dictation._token_path),
         "state": (default_job_directory, usage._directory),
         "cache": (lambda: LocalPaths().models,),
