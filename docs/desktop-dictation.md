@@ -8,7 +8,18 @@ The optional click-through indicator uses Wayland layer shell, Cairo, Pango and 
 
 ## Set up push-to-talk
 
-`depose dictation units` prints the packaged user unit directory. Link or copy `depose-intake.socket` and `depose-intake.service` to the user systemd unit directory. The service runs `~/.local/bin/depose`. Enable the socket with `systemctl --user enable --now depose-intake.socket`. Starting `depose-intake.service` before the first key press also warms the controller without opening the microphone. The Unix control socket accepts only the same user's commands.
+From the checkout, run:
+
+```sh
+make install-dictation
+depose dictation status
+```
+
+The target installs the CLI, builds the indicator beside the launcher, prepares the clipboard owner and enables both `depose-intake.socket` and `depose-intake.service` for the current user. Run it again after updating the checkout. In a Hyprland session it warms an idle recorder immediately. Outside a graphical session it enables the units for login. The control socket accepts only the same user's commands. Bare `make install` installs the evidence CLI.
+
+The compositor session must export `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` to the user systemd manager **before** starting its graphical session target. A launcher that starts the target before launching Hyprland gives the recorder an incomplete environment. For a shell-managed session, import the two variables from Hyprland's startup hook and start the session target after the import succeeds. If the daemon is already running with the old environment, rerun `make install-dictation` from the graphical session while the recorder is idle.
+
+The packaged units are listed by `depose dictation units`. The installer writes its copies under the XDG data directory. User units and drop-ins in the XDG configuration directory take precedence.
 
 Bind a separate shortcut to `depose dictation paste` to reinsert the latest available words in the focused field. Bind the recording key's press to `depose dictation start` and release to `depose dictation stop`. Use compositor bindings that suppress repeats and consume the key. A release queues the completed take for the existing dictation setup. The selected route, dictionary, ZDR policy, shared daily cap and per-request cap apply. The content-free `depose usage` receipt is separate from the recording. The desktop recorder sends files directly to the transcription engine; the HTTP service is for separate REST clients.
 
