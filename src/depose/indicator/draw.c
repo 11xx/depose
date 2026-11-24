@@ -4,7 +4,7 @@
 #include <string.h>
 
 static const double show_time = .140, hide_time = .120, blend_time = .100;
-static const double caption_show_time = .120, caption_hide_time = .100;
+static const double caption_show_time = .180, caption_hide_time = .180;
 static const float middle = WIDTH / 2.f, center = 80;
 static const float pill_y = 58, pill_w = 132, pill_h = 44;
 static const float caption_y = 18, caption_h = 28;
@@ -34,9 +34,10 @@ float motion_appear(const struct motion *motion, double now) {
 float motion_caption_appear(const struct motion *motion, double now) {
     if (motion->caption_visible) {
         float t = 1 - progress(now, motion->caption_at, caption_show_time);
-        return 1 - (1 - motion->caption_appear_from) * cube(t);
+        return 1 - (1 - motion->caption_appear_from) * t * t;
     }
-    return motion->caption_appear_from * (1 - cube(progress(now, motion->caption_at, caption_hide_time)));
+    float u = progress(now, motion->caption_at, caption_hide_time);
+    return motion->caption_appear_from * (1 - u * u * (3 - 2 * u));
 }
 
 void motion_show(struct motion *motion, enum phase phase, double now) {
@@ -321,20 +322,26 @@ static bool caption(struct paint p, umber *g, struct motion *motion, double now,
     if (theme->reduced_motion || motion->caption_width <= 0)
         motion->caption_width = target;
 
-    float width = motion->caption_width;
-    float y = caption_y + 4 * (1 - appear);
+    float expand = theme->reduced_motion ? 1 : clamp((appear - .22f) / .78f, 0, 1);
+    float pill_alpha = theme->reduced_motion ? 1 : clamp(appear / .30f, 0, 1);
+    float text_alpha = theme->reduced_motion ? 1 : clamp((appear - .38f) / .62f, 0, 1);
+    float width = caption_h + (motion->caption_width - caption_h) * expand;
+    float y = caption_y;
     float x = middle - width / 2;
-    p.alpha *= appear;
+    p.alpha *= pill_alpha;
 
     shadow(&p, x, y, width, caption_h, 3, theme->shadow_blur * (9.f / 14),
            theme->shadow_opacity * .85f, theme->light);
     fill(&p, x, y, width, caption_h, caption_h / 2, theme->caption_surface, theme->caption_alpha);
     border(&p, x, y, width, caption_h, theme->rim_idle | (uint32_t)31 << 24);
 
+    if (text_alpha <= 0 || width <= 18)
+        return false;
+
     float line = d->extent.line / scale;
     float text_box = fmaxf(width - 16, text_width) + 2;
     umber_command *c = box(&p, UMBER_TEXT, middle - text_width / 2, y + caption_h / 2 - line / 2,
-                           text_box, line, 0, theme->text, 1);
+                           text_box, line, 0, theme->text, text_alpha);
     c->text = d->fitted;
     c->length = strlen(d->fitted);
     c->p[0] = size;

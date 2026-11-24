@@ -338,23 +338,29 @@ static void outline(struct studio *s, struct control_box b, float radius, uint32
     rect(s, UMBER_BORDER, b.x, b.y, b.w, b.h, radius, color)->p[0] = 1;
 }
 
-static void button(struct studio *s, struct chrome c, enum control id, const char *text,
+static void button(struct studio *s, umber *g, float scale, struct chrome c, enum control id, const char *text,
                    struct control_box b, bool active, uint32_t swatch) {
     s->controls[id] = b;
     bool primary = id == SAVE;
     rect(s, UMBER_FILL, b.x, b.y, b.w, b.h, 5,
          primary ? c.tint : active || s->pressed == id ? c.selected : c.button);
     outline(s, b, 5, s->focus == id ? c.focus : active ? c.tint : c.border);
-    float inset = 9;
+    float inset = 9, width = b.w - inset - 3;
     if (swatch) {
         rect(s, UMBER_FILL, b.x + 7, b.y + (b.h - 12) / 2, 12, 12, 3, swatch);
         inset = 25;
+        width = b.w - inset - 3;
+    } else if (g && scale > 0) {
+        umber_extent extent = umber_measure(g, text, (uint32_t)strlen(text), 13 * scale, 400, 0, 0, NULL, 0);
+        float text_width = extent.width / scale;
+        inset = fmaxf(4, (b.w - text_width) / 2);
+        width = fmaxf(b.w - inset - 2, text_width + 2);
     }
-    label(s, text, b.x + inset, b.y + (b.h - 18) / 2, b.w - inset - 3, 13,
+    label(s, text, b.x + inset, b.y + (b.h - 13 * 1.45f) / 2, width, 13,
           primary ? (s->light ? OPAQUE(0xffffff) : OPAQUE(0x172032)) : c.ink);
 }
 
-static void pill_preview(struct studio *s, umber *g, double now) {
+static void pill_preview(struct studio *s, umber *g, float scale, double now) {
     const float origin_x = (STUDIO_WIDTH - WIDTH) / 2, origin_y = 89;
     uint32_t from = s->backdrop ? OPAQUE(0xf0f4fb) : OPAQUE(0x252e41);
     uint32_t to = s->backdrop ? OPAQUE(0xccdaeb) : OPAQUE(0x111522);
@@ -362,8 +368,8 @@ static void pill_preview(struct studio *s, umber *g, double now) {
     stage->colour2 = to;
     stage->p[0] = 30;
     const struct chrome backdrop = chrome(s->backdrop);
-    button(s, backdrop, BACKDROP_DARK, "Dark", (struct control_box){600, 94, 54, 25}, !s->backdrop, 0);
-    button(s, backdrop, BACKDROP_LIGHT, "Light", (struct control_box){660, 94, 64, 25}, s->backdrop, 0);
+    button(s, g, scale, backdrop, BACKDROP_DARK, "Dark", (struct control_box){600, 94, 54, 25}, !s->backdrop, 0);
+    button(s, g, scale, backdrop, BACKDROP_LIGHT, "Light", (struct control_box){660, 94, 64, 25}, s->backdrop, 0);
 
     if (s->status.phase == RECORDING) {
         double t = s->theme.reduced_motion ? 1 : now - s->motion.phase_at;
@@ -416,12 +422,12 @@ static void picker_control(struct studio *s, struct chrome c, enum control id, s
         outline(s, (struct control_box){box.x - 4, box.y - 4, box.w + 8, box.h + 8}, 3, c.focus);
 }
 
-static void editor(struct studio *s, struct chrome c) {
+static void editor(struct studio *s, umber *g, float scale, struct chrome c) {
     const int widths[] = {67, 58, 67, 80, 57, 111};
     float x = 24;
     label(s, "Presets", x, 288, 100, 14, c.quiet);
     for (int i = 0; i < 6; i++) {
-        button(s, c, PRESET_FIRST + i, preset_names[i],
+        button(s, g, scale, c, PRESET_FIRST + i, preset_names[i],
                (struct control_box){x, 310, widths[i], 26}, s->preset == i, 0);
         x += widths[i] + 4;
     }
@@ -430,13 +436,13 @@ static void editor(struct studio *s, struct chrome c) {
     uint32_t colors[8];
     slot_colors(&s->theme, colors, s->accent_glyph);
     for (int i = 0; i < 8; i++)
-        button(s, c, SLOT_FIRST + i, slot_names[i], (struct control_box){24 + i % 4 * 115,
+        button(s, g, scale, c, SLOT_FIRST + i, slot_names[i], (struct control_box){24 + i % 4 * 115,
                369 + i / 4 * 31, 108, 26}, s->slot == i, colors[i] | 0xff000000);
 
     slider_ui(s, c, BLUR, "Shadow blur", 433, s->theme.shadow_blur, 18);
     slider_ui(s, c, OPACITY, "Shadow opacity", 459, s->theme.shadow_opacity, .85f);
     slider_ui(s, c, MARGIN, "Bottom margin", 485, s->theme.bottom_margin, 300);
-    button(s, c, REDUCED, "Reduced motion", (struct control_box){24, 515, 135, 26},
+    button(s, g, scale, c, REDUCED, "Reduced motion", (struct control_box){24, 515, 135, 26},
            s->theme.reduced_motion, 0);
     if (s->slot == 0) {
         label(s, "Sheen", 171, 518, 59, 13, c.ink);
@@ -454,8 +460,8 @@ static void editor(struct studio *s, struct chrome c) {
     rect(s, UMBER_FILL, 491, 288, 1, 251, 0, c.border);
     label(s, slot_names[s->slot], 509, 288, 118, 14, c.ink);
     if (s->slot >= 6) {
-        button(s, c, ACCENT_RIM, "Rim", (struct control_box){630, 283, 43, 25}, !s->accent_glyph, 0);
-        button(s, c, ACCENT_GLYPH, "Glyph", (struct control_box){677, 283, 59, 25}, s->accent_glyph, 0);
+        button(s, g, scale, c, ACCENT_RIM, "Rim", (struct control_box){630, 283, 43, 25}, !s->accent_glyph, 0);
+        button(s, g, scale, c, ACCENT_GLYPH, "Glyph", (struct control_box){677, 283, 59, 25}, s->accent_glyph, 0);
     }
     umber_picker_layout(&s->picker, 509, 314, 218, 224, s->slot < 2);
     s->count += umber_picker_draw(&s->picker, s->commands + s->count, c.ink);
@@ -469,6 +475,7 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, double
     s->count = 0;
     memset(s->controls, 0, sizeof(s->controls));
     memset(s->clip, 0, sizeof(s->clip));
+    float scale = fminf(w / (float)STUDIO_WIDTH, h / (float)STUDIO_HEIGHT);
     struct chrome c = chrome(s->light);
     int appearance = choice(string(s->config, "appearance", "system"), appearance_ids, 3);
     label(s, "Dictation indicator", 24, 24, 240, 22, c.ink);
@@ -477,23 +484,22 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, double
                                   "Editing palette · system light"};
     label(s, desktop[s->portal_scheme], 492, 13, 244, 12, c.quiet);
     for (int i = 0; i < 3; i++)
-        button(s, c, SYSTEM + i, appearance_names[i], (struct control_box){250 + 70 * i, 33, 65, 30},
+        button(s, graphics, scale, c, SYSTEM + i, appearance_names[i], (struct control_box){250 + 70 * i, 33, 65, 30},
                appearance == i, 0);
-    button(s, c, EDIT_DARK, "Dark Palette", (struct control_box){492, 33, 116, 30}, !s->light, 0);
-    button(s, c, EDIT_LIGHT, "Light Palette", (struct control_box){614, 33, 122, 30}, s->light, 0);
-    pill_preview(s, graphics, now);
+    button(s, graphics, scale, c, EDIT_DARK, "Dark Palette", (struct control_box){492, 33, 116, 30}, !s->light, 0);
+    button(s, graphics, scale, c, EDIT_LIGHT, "Light Palette", (struct control_box){614, 33, 122, 30}, s->light, 0);
+    pill_preview(s, graphics, scale, now);
     for (int i = 0; i < 5; i++)
-        button(s, c, PHASE_FIRST + i, phase_names[i],
+        button(s, graphics, scale, c, PHASE_FIRST + i, phase_names[i],
                (struct control_box){24 + i * 144, 245, 136, 30}, s->status.phase == (enum phase)(STARTING + i), 0);
-    editor(s, c);
+    editor(s, graphics, scale, c);
 
     rect(s, UMBER_FILL, 24, 551, 712, 1, 0, c.border);
-    button(s, c, OVERLAY, "Test on Overlay", (struct control_box){24, 562, 136, 28}, false, 0);
-    button(s, c, RESET, "Reset", (struct control_box){472, 562, 82, 28}, false, 0);
-    button(s, c, CANCEL, "Cancel", (struct control_box){563, 562, 82, 28}, false, 0);
-    button(s, c, SAVE, "Save", (struct control_box){654, 562, 82, 28}, false, 0);
+    button(s, graphics, scale, c, OVERLAY, "Test on Overlay", (struct control_box){24, 562, 136, 28}, false, 0);
+    button(s, graphics, scale, c, RESET, "Reset", (struct control_box){472, 562, 82, 28}, false, 0);
+    button(s, graphics, scale, c, CANCEL, "Cancel", (struct control_box){563, 562, 82, 28}, false, 0);
+    button(s, graphics, scale, c, SAVE, "Save", (struct control_box){654, 562, 82, 28}, false, 0);
 
-    float scale = fminf(w / (float)STUDIO_WIDTH, h / (float)STUDIO_HEIGHT);
     float x = (w - STUDIO_WIDTH * scale) / 2, y = (h - STUDIO_HEIGHT * scale) / 2;
     bool clipped = s->clip[2] != 0;
     if (clipped) {

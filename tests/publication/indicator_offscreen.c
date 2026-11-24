@@ -44,7 +44,7 @@ static void animation(void) {
     assert(fabs(motion_hide_deadline(&fast) - 33.12) < .00001);
     assert(motion_appear(&fast, 33.13) == 0);
 
-    // Smooth caption fade-in, width glide, and fade-out.
+    // Smooth caption expand-from-center, width glide, and collapse-to-center.
     struct motion cap;
     struct status live = {.phase = RECORDING};
     motion_show(&cap, RECORDING, 0);
@@ -53,24 +53,24 @@ static void animation(void) {
     strcpy(live.caption, "hello");
     motion_step(&cap, &live, .20, NULL);
     assert(motion_caption_appear(&cap, .20) == 0);
-    assert(motion_caption_appear(&cap, .26) > .8f && motion_caption_appear(&cap, .26) < 1);
-    assert(motion_animated(&cap, &live, .26, NULL));
-    assert(motion_caption_appear(&cap, .32) == 1);
+    assert(motion_caption_appear(&cap, .29) > .7f && motion_caption_appear(&cap, .29) < .8f);
+    assert(motion_animated(&cap, &live, .29, NULL));
+    assert(motion_caption_appear(&cap, .38) == 1);
     cap.caption_width = 70;
     cap.caption_target_width = 180;
-    assert(motion_animated(&cap, &live, .35, NULL));
+    assert(motion_animated(&cap, &live, .40, NULL));
     for (int i = 1; i <= 40; i++)
-        motion_step(&cap, &live, .32 + i / 60., NULL);
+        motion_step(&cap, &live, .38 + i / 60., NULL);
     assert(fabsf(cap.caption_width - 180) < .001f);
     live.caption[0] = '\0';
     motion_step(&cap, &live, 1.0, NULL);
-    assert(motion_animated(&cap, &live, 1.05, NULL));
-    assert(motion_caption_appear(&cap, 1.05) > 0 && motion_caption_appear(&cap, 1.05) < 1);
+    assert(motion_animated(&cap, &live, 1.09, NULL));
+    assert(fabsf(motion_caption_appear(&cap, 1.09) - .5f) < .001f);
     assert(cap.caption[0] != '\0');
-    motion_step(&cap, &live, 1.11, NULL);
-    assert(motion_caption_appear(&cap, 1.11) == 0);
+    motion_step(&cap, &live, 1.19, NULL);
+    assert(motion_caption_appear(&cap, 1.19) == 0);
     assert(cap.caption[0] == '\0');
-    assert(!motion_animated(&cap, &live, 1.11, NULL));
+    assert(!motion_animated(&cap, &live, 1.19, NULL));
 }
 
 static void assert_unclipped_border(const unsigned char *pixels, int width, int height) {
@@ -177,6 +177,29 @@ static void phases(umber_backend *backend, umber *g, float scale, const struct t
             assert(growing.clip_count == 1 && growing.clips != NULL);
             umber_target_capture(target);
             assert(umber_draw(g, target, &growing, &record));
+            assert(umber_target_read(target, pixels, bytes));
+            assert(record.texts_past_box == 0);
+            assert_unclipped_border(pixels, width, height);
+
+            // Verify caption collapses horizontally to a centered circle at fixed y before fading out.
+            struct motion collapse = motion;
+            collapse.caption_width = collapse.caption_target_width;
+            struct status cleared = {.phase = DELIVERED};
+            motion_step(&collapse, &cleared, .30, theme);
+            // Near end of collapse (u=0.75 -> appear=0.156): pure 28px circle, no text, fixed y=18.
+            umber_frame ball = draw(&drawing, g, &cleared, &collapse, scale, .30 + .135, theme);
+            assert(find(ball, UMBER_TEXT) == NULL);
+            const umber_command *cap_fill = NULL;
+            for (uint32_t i = 0; i < ball.count; i++)
+                if (ball.commands[i].kind == UMBER_FILL && ball.commands[i].y == 18 * scale)
+                    cap_fill = &ball.commands[i];
+            assert(cap_fill && fabsf(cap_fill->w - 28 * scale) < .01f &&
+                   fabsf(cap_fill->x - (WIDTH / 2.f - 14) * scale) < .01f);
+            // Mid-collapse (u=0.50 -> appear=0.50): narrower than target, clipped cleanly at fixed y=18.
+            umber_frame mid = draw(&drawing, g, &cleared, &collapse, scale, .30 + .09, theme);
+            assert(find(mid, UMBER_TEXT) != NULL && mid.clip_count == 1);
+            umber_target_capture(target);
+            assert(umber_draw(g, target, &mid, &record));
             assert(umber_target_read(target, pixels, bytes));
             assert(record.texts_past_box == 0);
             assert_unclipped_border(pixels, width, height);
