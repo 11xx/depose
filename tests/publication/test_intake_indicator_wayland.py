@@ -1,5 +1,6 @@
 """Exercise the native indicator against software Vulkan and a private compositor."""
 
+import ctypes
 import json
 import os
 import select
@@ -9,8 +10,9 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -377,6 +379,89 @@ def test_control_socket_is_closed_on_fontconfig_exec(binaries, vulkan, tmp_path)
         assert client.event() == "show"
         assert client.present()[:4] == (880, 208, 2, 1)
         assert report.read_text() == "sealed\n"
+
+
+@contextmanager
+def child_subreaper():
+    # Adopt orphans so the test can distinguish a reaped match from a zombie.
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    get_subreaper, set_subreaper = 37, 36
+    previous = ctypes.c_int()
+    assert prctl(get_subreaper, ctypes.byref(previous), 0, 0, 0) == 0
+    assert prctl(set_subreaper, 1, 0, 0, 0) == 0
+    try:
+        yield
+    finally:
+        assert prctl(set_subreaper, previous.value, 0, 0, 0) == 0
+
+
+@pytest.mark.parametrize("close_stdout", [False, True], ids=["partial-line", "stdout-closed"])
+def test_owner_death_reaps_stalled_fontconfig(binaries, vulkan, tmp_path, close_stdout):
+    match_ready = tmp_path / "match-ready"
+    match_script = """
+import os, signal, sys
+from fcntl import F_GETPIPE_SZ, fcntl
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if sys.argv[2] == 'True':
+    os.close(1)
+else:
+    os.write(1, b'x' * (fcntl(1, F_GETPIPE_SZ) + 1))
+ready = Path(sys.argv[1])
+pending = ready.with_suffix('.pending')
+pending.write_text(str(os.getpid()))
+pending.rename(ready)
+while True:
+    signal.pause()
+"""
+    match = tmp_path / "fc-match"
+    match.write_text("#!/bin/sh\nexec " + shlex.join((sys.executable, "-c", match_script,
+                                                    str(match_ready), str(close_stdout))) + "\n")
+    match.chmod(0o700)
+    owner_script = """
+import os, socket, subprocess, sys
+sender, channel = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+with sender, channel:
+    fd = channel.fileno()
+    pill = subprocess.Popen([sys.argv[1], str(fd), str(os.getpid())],
+                            pass_fds=(fd,), stdout=subprocess.DEVNULL)
+    print(pill.pid, flush=True)
+    sys.stdin.read(1)
+"""
+    font, env = vulkan
+    assert os.access(font, os.R_OK)
+    env = dict(env, PATH=f"{tmp_path}{os.pathsep}{env['PATH']}", DEPOSE_INDICATOR_FONT=font)
+    log_path = tmp_path / "supervisor.log"
+    with child_subreaper(), log_path.open("w") as log, subprocess.Popen(
+        [sys.executable, "-c", owner_script, binaries[0]], env=env, start_new_session=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+    ) as owner:
+        try:
+            assert select.select([owner.stdout], [], [], 5)[0], "owner did not start the supervisor"
+            pid_line = owner.stdout.readline()
+            assert pid_line, log_path.read_text()
+            pill_pid = int(pid_line)
+            deadline = time.monotonic() + 5
+            while not match_ready.exists():
+                assert time.monotonic() < deadline, "fc-match did not reach its stall"
+                time.sleep(.005)
+            match_pid = int(match_ready.read_text())
+            owner.stdin.close()
+            assert owner.wait(timeout=2) == 0
+            deadline = time.monotonic() + 2
+            while (result := os.waitpid(pill_pid, os.WNOHANG)) == (0, 0):
+                assert time.monotonic() < deadline, "supervisor hung in font discovery"
+                time.sleep(.005)
+            assert result == (pill_pid, 0)
+            assert not Path(f"/proc/{match_pid}").exists(), "supervisor left fc-match behind"
+        finally:
+            with suppress(ProcessLookupError):
+                os.killpg(owner.pid, signal.SIGKILL)
+            owner.wait(timeout=5)
+            with suppress(ChildProcessError):
+                while True:
+                    os.waitpid(-owner.pid, 0)
+    assert log_path.read_text() == ""
 
 
 def test_wayland_caption_uses_deduplicated_cjk_fallback(binaries, vulkan, tmp_path):

@@ -4,10 +4,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <json-c/json.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
@@ -131,32 +131,113 @@ static void add_face(umber_face *faces, int *count, const char *path, long index
     }
 }
 
-static int find_faces(umber_face *faces) {
+static int poll_retry(struct pollfd *fds, nfds_t count, int timeout) {
+    int ready;
+    do {
+        ready = poll(fds, count, timeout);
+    } while (ready < 0 && errno == EINTR);
+    return ready;
+}
+
+static pid_t reap_child(pid_t child, int *status) {
+    pid_t waited;
+    do {
+        waited = waitpid(child, status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited;
+}
+
+static void redirect(int fd, int target) {
+    if (fd == target) {
+        if (fcntl(fd, F_SETFD, 0) < 0)
+            _exit(127);
+    } else {
+        if (dup2(fd, target) < 0)
+            _exit(127);
+        close(fd);
+    }
+}
+
+static void add_match(umber_face *faces, int *count, char *line) {
+    char *tab = strrchr(line, '\t');
+    if (!tab)
+        return;
+    char *end;
+    errno = 0;
+    long index = strtol(tab + 1, &end, 10);
+    if (errno || index < 0 || end == tab + 1 || strcmp(end, "\n") != 0)
+        return;
+    *tab = '\0';
+    add_face(faces, count, line, index);
+}
+
+static bool read_matches(int output, int parent, umber_face *faces, int *count) {
+    struct pollfd fds[] = {{.fd = parent, .events = POLLIN}, {.fd = output, .events = POLLIN}};
+    char bytes[4096], line[PATH_MAX + 32];
+    size_t length = 0;
+    while (*count < MAX_FACES && poll_retry(fds, 2, -1) > 0 && !fds[0].revents) {
+        ssize_t size = read(output, bytes, sizeof(bytes));
+        if (size < 0 && errno == EINTR)
+            continue;
+        if (size <= 0)
+            return size == 0;
+        for (ssize_t i = 0; i < size && *count < MAX_FACES; i++) {
+            if (bytes[i] == '\n') {
+                if (length < sizeof(line) - 1) {
+                    line[length] = '\n';
+                    line[length + 1] = '\0';
+                    add_match(faces, count, line);
+                }
+                length = 0;
+            } else if (length < sizeof(line) - 1) {
+                line[length++] = bytes[i];
+            }
+        }
+    }
+    return false;
+}
+
+static void wait_match(pid_t child, int parent, bool eof) {
+    int fd = syscall(SYS_pidfd_open, child, 0);
+    struct pollfd fds[] = {{.fd = parent, .events = POLLIN}, {.fd = fd, .events = POLLIN}};
+    // The child can close stdout before it exits.
+    if (!eof || fd < 0 || poll_retry(fds, 2, -1) <= 0 || !fds[1].revents) {
+        kill(child, SIGTERM);
+        if (fd < 0 || poll_retry(&fds[1], 1, 100) <= 0)
+            kill(child, SIGKILL);
+    }
+    if (fd >= 0)
+        close(fd);
+    reap_child(child, NULL);
+}
+
+static void find_matches(int parent, umber_face *faces, int *count) {
+    int pipe_fds[2];
+    if (pipe2(pipe_fds, O_CLOEXEC) < 0)
+        return;
+    pid_t child = fork();
+    if (child == 0) {
+        close(pipe_fds[0]);
+        redirect(pipe_fds[1], STDOUT_FILENO);
+        redirect(open("/dev/null", O_WRONLY | O_CLOEXEC), STDERR_FILENO);
+        char *const args[] = {"fc-match", "-s", "-f", "%{file}\\t%{index}\\n", "sans-serif", NULL};
+        execvp(args[0], args);
+        _exit(127);
+    }
+    close(pipe_fds[1]);
+    bool eof = child > 0 && read_matches(pipe_fds[0], parent, faces, count);
+    close(pipe_fds[0]);
+    if (child > 0)
+        wait_match(child, parent, eof);
+}
+
+static int find_faces(int parent, umber_face *faces) {
     int count = 0;
     const char *override = getenv("DEPOSE_INDICATOR_FONT");
     if (override)
         add_face(faces, &count, override, 0);
 
-    FILE *match = popen("fc-match -s -f '%{file}\\t%{index}\\n' sans-serif 2>/dev/null", "re");
-    if (match) {
-        char *line = NULL;
-        size_t capacity = 0;
-        while (count < MAX_FACES && getline(&line, &capacity, match) > 0) {
-            char *tab = strrchr(line, '\t');
-            if (!tab)
-                continue;
-            char *end;
-            errno = 0;
-            long index = strtol(tab + 1, &end, 10);
-            if (errno || index < 0 || end == tab + 1 || strcmp(end, "\n") != 0)
-                continue;
-            *tab = '\0';
-            add_face(faces, &count, line, index);
-        }
-        free(line);
-        pclose(match);
-    }
-
+    find_matches(parent, faces, &count);
     if (count)
         return count;
 
@@ -176,18 +257,13 @@ static int wait_renderer(pid_t child, int parent) {
     struct pollfd fds[] = {{.fd = parent, .events = POLLIN}, {.fd = fd, .events = POLLIN}};
     int ready = -1;
     if (fd >= 0) {
-        do {
-            ready = poll(fds, 2, -1);
-        } while (ready < 0 && errno == EINTR);
+        ready = poll_retry(fds, 2, -1);
         close(fd);
     }
     if (ready < 0 || fds[0].revents)
         kill(child, SIGTERM);
     int status;
-    pid_t waited;
-    do {
-        waited = waitpid(child, &status, 0);
-    } while (waited < 0 && errno == EINTR);
+    pid_t waited = reap_child(child, &status);
     return waited == child && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
@@ -234,7 +310,7 @@ int main(int argc, char **argv) {
     if (parent < 0 || getppid() != owner)
         return 1;
     umber_face faces[MAX_FACES];
-    int face_count = find_faces(faces);
+    int face_count = find_faces(parent, faces);
     run(channel, parent, faces, face_count);
     for (int i = 0; i < face_count; i++)
         free((void *)faces[i].path);
