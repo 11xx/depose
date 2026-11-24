@@ -19,7 +19,7 @@ struct umber_picker {
     char label[16];
 };
 
-enum { UMBER_PICKER_COMMANDS = 50 };
+enum { UMBER_PICKER_COMMANDS = 51 };
 
 /* Hue uses degrees, saturation and value use [0, 1], and RGB is red-low. */
 void umber_rgb_to_hsv(uint32_t rgb, float *hue, float *saturation, float *value);

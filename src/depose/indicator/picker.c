@@ -44,11 +44,11 @@ uint32_t umber_hsv_to_rgb(float hue, float saturation, float value) {
 }
 
 void umber_picker_layout(struct umber_picker *p, float x, float y, float w, float h, bool opacity) {
-    float side = fmaxf(1, fminf(w, h - (opacity ? 80 : 56)));
-    p->sv = (struct umber_picker_box){x, y, side, side};
-    p->hue_bar = (struct umber_picker_box){x, y + side + 10, w, 14};
-    p->alpha_bar = (struct umber_picker_box){x, y + side + 34, w, 14};
-    p->readout = (struct umber_picker_box){x, y + side + (opacity ? 58 : 34), w, 22};
+    float field_h = fmaxf(1, h - (opacity ? 80 : 56));
+    p->sv = (struct umber_picker_box){x, y, fmaxf(1, w), field_h};
+    p->hue_bar = (struct umber_picker_box){x, y + field_h + 10, w, 14};
+    p->alpha_bar = (struct umber_picker_box){x, y + field_h + 34, w, 14};
+    p->readout = (struct umber_picker_box){x, y + field_h + (opacity ? 58 : 34), w, 22};
     p->opacity = opacity;
 }
 
@@ -151,7 +151,13 @@ uint32_t umber_picker_draw(struct umber_picker *p, umber_command *commands, uint
 
     struct umber_picker_box swatch = p->readout;
     swatch.w = 22;
-    *c++ = box(UMBER_FILL, swatch, rgb | 0xff000000);
+    umber_command fill = box(UMBER_FILL, swatch, rgb | 0xff000000);
+    umber_command outline = box(UMBER_BORDER, swatch, 0x55808080);
+    for (int corner = 0; corner < 4; corner++)
+        fill.radii[corner] = outline.radii[corner] = 4;
+    outline.p[0] = 1;
+    *c++ = fill;
+    *c++ = outline;
     struct umber_picker_box label = p->readout;
     label.x += 32;
     label.w -= 32;
