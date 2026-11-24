@@ -146,9 +146,9 @@ def compositor_session(binaries, vulkan, tmp_path, mode):
                                   stdout=subprocess.PIPE, bufsize=0) as server:
                 # Force the layer into the externally launched renderer as well.
                 env["VK_INSTANCE_LAYERS"] = "VK_LAYER_KHRONOS_validation"
-                env["VK_LAYER_ENABLES"] = "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
+                env["VK_LAYER_VALIDATE_SYNC"] = "1"
                 with subprocess.Popen([helper, str(receiver.fileno()), str(os.getpid())],
-                                      pass_fds=(receiver.fileno(),), env=env, stderr=log) as pill:
+                                      pass_fds=(receiver.fileno(),), env=env, stdout=log, stderr=log) as pill:
                     receiver.close()
                     try:
                         session = Session(server, pill, sender)
@@ -256,3 +256,11 @@ def test_headless_renderer_exits_cleanly(binaries, vulkan, tmp_path):
                               pass_fds=(receiver.fileno(),), env=env) as pill:
             sender.send(b'{"state":"starting","level":null,"text":""}')
             assert pill.wait(timeout=5) == 0
+
+
+def test_unavailable_window_target_exits_without_retrying_packets(binaries, vulkan, tmp_path):
+    with compositor_session(binaries, vulkan, tmp_path, "oversized") as client:
+        client.send("starting")
+        assert client.event() == "show"
+        assert client.event() == "hide"
+        assert client.helper.wait(timeout=2) == 0

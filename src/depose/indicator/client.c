@@ -424,7 +424,7 @@ static bool open_graphics(struct pill *pill, const struct font *font) {
     return umber_prepare(pill->graphics, &commands);
 }
 
-static void run(struct pill *pill, int channel, int parent, struct update *update) {
+static int run(struct pill *pill, int channel, int parent, struct update *update) {
     struct pollfd fds[] = {
         {.fd = wl_display_get_fd(pill->display), .events = POLLIN},
         {.fd = channel, .events = POLLIN},
@@ -443,7 +443,7 @@ static void run(struct pill *pill, int channel, int parent, struct update *updat
         if (hide && (now >= hide || !pill->target))
             break;
         if (!repaint(pill, &update->status, now))
-            break;
+            return pill->target && umber_vulkan_surface_lost(pill->target) ? 0 : 1;
 
         if (wl_display_prepare_read(pill->display) != 0)
             continue;
@@ -484,6 +484,7 @@ static void run(struct pill *pill, int channel, int parent, struct update *updat
             }
         }
     }
+    return 0;
 }
 
 int render(int channel, int parent, struct update update, const struct font *font) {
@@ -496,8 +497,7 @@ int render(int channel, int parent, struct update update, const struct font *fon
         wl_display_roundtrip(pill.display) >= 0 && pill.compositor && pill.shell &&
         show(&pill) && open_graphics(&pill, font)) {
         motion_show(&pill.motion, update.status.phase, seconds());
-        run(&pill, channel, parent, &update);
-        result = 0;
+        result = run(&pill, channel, parent, &update);
     }
     hide(&pill);
     umber_close(pill.graphics);

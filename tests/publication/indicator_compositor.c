@@ -17,7 +17,7 @@ struct compositor {
     struct wl_display *display;
     struct wl_resource *surface, *layer, *pending, *callback, *buffer, *fractional, *viewport;
     int scale;
-    bool configured, acked, input_region, destination, fractional_mode, closing;
+    bool configured, acked, input_region, destination, fractional_mode, oversized, closing;
 };
 
 static void destroy(struct wl_client *client, struct wl_resource *resource) {
@@ -87,7 +87,7 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
         server->configured = true;
         zwlr_layer_surface_v1_send_configure(server->layer, SERIAL, WIDTH, HEIGHT);
         if (server->fractional)
-            wp_fractional_scale_v1_send_preferred_scale(server->fractional, 120);
+            wp_fractional_scale_v1_send_preferred_scale(server->fractional, server->oversized ? UINT32_MAX : 120);
         else
             wl_surface_send_preferred_buffer_scale(resource, 2);
         puts("show");
@@ -310,7 +310,8 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct compositor server = {
-        .display = wl_display_create(), .scale = 1, .fractional_mode = strcmp(argv[1], "fractional") == 0,
+        .display = wl_display_create(), .scale = 1, .fractional_mode = strcmp(argv[1], "integer") != 0,
+        .oversized = strcmp(argv[1], "oversized") == 0,
     };
     assert(server.display && wl_display_init_shm(server.display) == 0);
     assert(wl_global_create(server.display, &wl_compositor_interface, 6, &server, bind_compositor));
