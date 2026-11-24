@@ -2,6 +2,7 @@
 #include "client.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <json-c/json.h>
 #include <math.h>
 #include <poll.h>
@@ -115,26 +116,49 @@ int receive(int channel, struct update *update, unsigned limit) {
     return changed;
 }
 
-static struct font find_font(void) {
-    struct font font = {0};
+static void add_face(umber_face *faces, int *count, const char *path, long index) {
+    for (int i = 0; i < *count; i++) {
+        if (faces[i].index == index && strcmp(faces[i].path, path) == 0)
+            return;
+    }
+    if (access(path, R_OK) != 0)
+        return;
+    char *copy = strdup(path);
+    if (copy) {
+        // Text starts at family 0 and searches later families in the same group.
+        faces[*count] = (umber_face){.path = copy, .weight = 400, .index = index, .family = *count};
+        (*count)++;
+    }
+}
+
+static int find_faces(umber_face *faces) {
+    int count = 0;
     const char *override = getenv("DEPOSE_INDICATOR_FONT");
-    if (override && strlen(override) < sizeof(font.path) && access(override, R_OK) == 0) {
-        strcpy(font.path, override);
-        return font;
+    if (override)
+        add_face(faces, &count, override, 0);
+
+    FILE *match = popen("fc-match -s -f '%{file}\\t%{index}\\n' sans-serif 2>/dev/null", "re");
+    if (match) {
+        char *line = NULL;
+        size_t capacity = 0;
+        while (count < MAX_FACES && getline(&line, &capacity, match) > 0) {
+            char *tab = strrchr(line, '\t');
+            if (!tab)
+                continue;
+            char *end;
+            errno = 0;
+            long index = strtol(tab + 1, &end, 10);
+            if (errno || index < 0 || end == tab + 1 || strcmp(end, "\n") != 0)
+                continue;
+            *tab = '\0';
+            add_face(faces, &count, line, index);
+        }
+        free(line);
+        pclose(match);
     }
 
-    FILE *match = popen("fc-match -f '%{file}\\n%{index}\\n' sans-serif 2>/dev/null", "r");
-    if (match) {
-        char *end = fgets(font.path, sizeof(font.path), match) ? strchr(font.path, '\n') : NULL;
-        if (end) {
-            *end = '\0';
-            if (fscanf(match, "%ld", &font.index) != 1)
-                font.index = 0;
-        }
-        int result = pclose(match);
-        if (result == 0 && end && access(font.path, R_OK) == 0)
-            return font;
-    }
+    if (count)
+        return count;
 
     const char *const paths[] = {
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
@@ -142,14 +166,9 @@ static struct font find_font(void) {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
     };
-    font = (struct font){0};
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        if (access(paths[i], R_OK) == 0) {
-            strcpy(font.path, paths[i]);
-            break;
-        }
-    }
-    return font;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
+        add_face(faces, &count, paths[i], 0);
+    return count;
 }
 
 static int wait_renderer(pid_t child, int parent) {
@@ -172,7 +191,7 @@ static int wait_renderer(pid_t child, int parent) {
     return waited == child && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
-static void run(int channel, int parent, const struct font *font) {
+static void run(int channel, int parent, const umber_face *faces, int face_count) {
     struct pollfd fds[] = {{.fd = parent, .events = POLLIN}, {.fd = channel, .events = POLLIN}};
     pid_t supervisor = getpid();
     for (;;) {
@@ -196,7 +215,7 @@ static void run(int channel, int parent, const struct font *font) {
         if (child == 0) {
             if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != supervisor)
                 exit(1);
-            exit(render(channel, parent, update, font));
+            exit(render(channel, parent, update, faces, face_count));
         }
         if (child < 0 || wait_renderer(child, parent) != 0)
             break;
@@ -206,13 +225,19 @@ static void run(int channel, int parent, const struct font *font) {
 int main(int argc, char **argv) {
     if (argc != 3)
         return 1;
+    int channel = atoi(argv[1]);
+    if (fcntl(channel, F_SETFD, FD_CLOEXEC) < 0)
+        return 1;
     // A datagram socket does not report peer death.
     pid_t owner = atoi(argv[2]);
     int parent = syscall(SYS_pidfd_open, owner, 0);
     if (parent < 0 || getppid() != owner)
         return 1;
-    const struct font font = find_font();
-    run(atoi(argv[1]), parent, &font);
+    umber_face faces[MAX_FACES];
+    int face_count = find_faces(faces);
+    run(channel, parent, faces, face_count);
+    for (int i = 0; i < face_count; i++)
+        free((void *)faces[i].path);
     close(parent);
     return 0;
 }

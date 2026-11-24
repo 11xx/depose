@@ -19,6 +19,7 @@
 #include "viewporter.h"
 
 #define SCALE_UNIT 120
+#define PRESENT_RETRY_MS 16
 
 struct output {
     struct output *next;
@@ -35,7 +36,7 @@ struct pill {
     struct zwlr_layer_shell_v1 *shell;
     struct wp_viewporter *viewporter;
     struct wp_fractional_scale_manager_v1 *scales;
-    struct output *outputs;
+    struct output *outputs, *removed_outputs;
 
     struct wl_surface *surface;
     struct zwlr_layer_surface_v1 *layer;
@@ -51,7 +52,7 @@ struct pill {
     uint32_t fractional_scale;
     int32_t preferred_scale;
     uint32_t drawn_scale;
-    bool configured, dirty, closed;
+    bool configured, dirty, closed, retrying_present;
 };
 
 static void configure(void *data, struct zwlr_layer_surface_v1 *layer,
@@ -85,10 +86,19 @@ static void scale_changed(void *data, struct wp_fractional_scale_v1 *fractional,
 
 static const struct wp_fractional_scale_v1_listener fractional_events = {scale_changed};
 
+static struct output *find_output(const struct pill *pill, const struct wl_output *proxy) {
+    if (!proxy)
+        return NULL;
+    for (struct output *output = pill->outputs; output; output = output->next)
+        if (output->proxy == proxy)
+            return output;
+    return NULL;
+}
+
 static void enter(void *data, struct wl_surface *surface, struct wl_output *proxy) {
     (void)surface;
     struct pill *pill = data;
-    struct output *output = wl_output_get_user_data(proxy);
+    struct output *output = find_output(pill, proxy);
     if (output) {
         output->entered = true;
         pill->dirty = true;
@@ -98,7 +108,7 @@ static void enter(void *data, struct wl_surface *surface, struct wl_output *prox
 static void leave(void *data, struct wl_surface *surface, struct wl_output *proxy) {
     (void)surface;
     struct pill *pill = data;
-    struct output *output = wl_output_get_user_data(proxy);
+    struct output *output = find_output(pill, proxy);
     if (output) {
         output->entered = false;
         pill->dirty = true;
@@ -205,6 +215,14 @@ static void free_output(struct output *output) {
     free(output);
 }
 
+static void free_outputs(struct output **list) {
+    while (*list) {
+        struct output *output = *list;
+        *list = output->next;
+        free_output(output);
+    }
+}
+
 static void remove_global(void *data, struct wl_registry *registry, uint32_t name) {
     (void)registry;
     struct pill *pill = data;
@@ -212,8 +230,9 @@ static void remove_global(void *data, struct wl_registry *registry, uint32_t nam
         struct output *output = *p;
         if (output->name == name) {
             *p = output->next;
+            output->next = pill->removed_outputs;
+            pill->removed_outputs = output;
             pill->dirty |= output->entered;
-            free_output(output);
             break;
         }
     }
@@ -255,9 +274,15 @@ static bool show(struct pill *pill) {
     return wl_display_flush(pill->display) >= 0 || errno == EAGAIN;
 }
 
-static void hide(struct pill *pill) {
-    if (pill->frame)
+static void cancel_frame(struct pill *pill) {
+    if (pill->frame) {
         wl_callback_destroy(pill->frame);
+        pill->frame = NULL;
+    }
+}
+
+static void hide(struct pill *pill) {
+    cancel_frame(pill);
     umber_target_close(pill->target);
     if (pill->fractional)
         wp_fractional_scale_v1_destroy(pill->fractional);
@@ -304,10 +329,10 @@ static uint32_t scale_for(const struct pill *pill) {
 }
 
 static void frame_done(void *data, struct wl_callback *callback, uint32_t timestamp) {
+    (void)callback;
     (void)timestamp;
     struct pill *pill = data;
-    wl_callback_destroy(callback);
-    pill->frame = NULL;
+    cancel_frame(pill);
     pill->dirty = true;
 }
 
@@ -353,14 +378,21 @@ static bool repaint(struct pill *pill, const struct status *status, double now) 
                                 (float)scale / SCALE_UNIT, now);
 
     // Vulkan WSI attaches the callback to the buffer's commit during present.
-    if (motion_animated(&pill->motion, status, now)) {
+    bool animated = motion_animated(&pill->motion, status, now);
+    // A canceled callback stays queued at the compositor until the next commit.
+    if (animated && !pill->retrying_present) {
         pill->frame = wl_surface_frame(pill->surface);
         if (!pill->frame || wl_callback_add_listener(pill->frame, &frame_events, pill) < 0)
             return false;
     }
-    pill->dirty = false;
-    return umber_draw(pill->graphics, pill->target, &commands, NULL) &&
-           !umber_vulkan_surface_lost(pill->target);
+    if (!umber_draw(pill->graphics, pill->target, &commands, NULL))
+        return false;
+    bool presented = umber_vulkan_window_presented(pill->target);
+    pill->dirty = !presented || (pill->retrying_present && animated);
+    pill->retrying_present = !presented;
+    if (!presented)
+        cancel_frame(pill);
+    return !umber_vulkan_surface_lost(pill->target);
 }
 
 static bool make_directory(const char *path) {
@@ -395,7 +427,7 @@ static const char *cache_dir(char *path, size_t capacity) {
     return make_directory(path) ? path : NULL;
 }
 
-static bool open_graphics(struct pill *pill, const struct font *font) {
+static bool open_graphics(struct pill *pill, const umber_face *faces, int face_count) {
     char why[512], path[PATH_MAX];
     if (!umber_vulkan_load(why, sizeof(why)))
         return false;
@@ -409,10 +441,20 @@ static bool open_graphics(struct pill *pill, const struct font *font) {
     pill->backend = umber_vulkan_open(&options, why, sizeof(why));
     if (!pill->backend)
         return false;
-    const umber_face face = {.path = font->path, .weight = 400, .index = font->index};
-    pill->graphics = umber_open(pill->backend, &face, font->path[0] ? 1 : 0, why, sizeof(why));
-    if (!pill->graphics && font->path[0])
+    pill->graphics = umber_open(pill->backend, faces, face_count, why, sizeof(why));
+    if (!pill->graphics && face_count) {
         pill->graphics = umber_open(pill->backend, NULL, 0, why, sizeof(why));
+        if (pill->graphics) {
+            umber_face usable[MAX_FACES];
+            int count = 0;
+            for (int i = 0; i < face_count; i++) {
+                usable[count] = faces[i];
+                usable[count].family = count;
+                if (umber_faces(pill->graphics, usable, count + 1))
+                    count++;
+            }
+        }
+    }
     if (!pill->graphics)
         return false;
 
@@ -424,14 +466,91 @@ static bool open_graphics(struct pill *pill, const struct font *font) {
     return umber_prepare(pill->graphics, &commands);
 }
 
-static int run(struct pill *pill, int channel, int parent, struct update *update) {
-    struct pollfd fds[] = {
-        {.fd = wl_display_get_fd(pill->display), .events = POLLIN},
-        {.fd = channel, .events = POLLIN},
-        {.fd = parent, .events = POLLIN},
-    };
+enum wake { WAYLAND_ERROR, STOP, AGAIN, STATUS };
+enum { DISPLAY, CHANNEL, OWNER, WATCH_COUNT };
+
+static int dispatch_pending(struct pill *pill) {
+    int dispatched = wl_display_dispatch_pending(pill->display);
+    // Drain queued surface events while their removed output arguments still have live proxies.
+    free_outputs(&pill->removed_outputs);
+    return dispatched;
+}
+
+static enum wake wait_for_events(struct pill *pill, struct pollfd *fds, int timeout) {
+    if (wl_display_prepare_read(pill->display) != 0)
+        return dispatch_pending(pill) < 0 ? WAYLAND_ERROR : AGAIN;
+    fds[DISPLAY].events = POLLIN;
+    if (wl_display_flush(pill->display) < 0) {
+        if (errno != EAGAIN) {
+            wl_display_cancel_read(pill->display);
+            return WAYLAND_ERROR;
+        }
+        fds[DISPLAY].events |= POLLOUT;
+    }
+    int ready = poll(fds, WATCH_COUNT, timeout);
+    if (ready < 0) {
+        int error = errno;
+        wl_display_cancel_read(pill->display);
+        return error == EINTR ? AGAIN : WAYLAND_ERROR;
+    }
+    if (fds[DISPLAY].revents & POLLIN) {
+        if (wl_display_read_events(pill->display) < 0 || dispatch_pending(pill) < 0)
+            return WAYLAND_ERROR;
+    } else {
+        wl_display_cancel_read(pill->display);
+    }
+    if (pill->closed || fds[OWNER].revents || fds[CHANNEL].revents & (POLLERR | POLLHUP | POLLNVAL))
+        return STOP;
+    if (fds[DISPLAY].revents & (POLLERR | POLLHUP | POLLNVAL))
+        return WAYLAND_ERROR;
+    return fds[CHANNEL].revents & POLLIN ? STATUS : AGAIN;
+}
+
+static int deadline_timeout(double deadline) {
+    return deadline ? (int)ceil(fmax(0, deadline - seconds()) * 1000) : -1;
+}
+
+static void sync_done(void *data, struct wl_callback *callback, uint32_t timestamp) {
+    (void)callback;
+    (void)timestamp;
+    *(bool *)data = true;
+}
+
+static const struct wl_callback_listener sync_events = {sync_done};
+
+static int sync_registry(struct pill *pill, struct pollfd *fds, struct update *update) {
+    struct wl_callback *sync = wl_display_sync(pill->display);
+    if (!sync)
+        return -1;
+    bool synced = false;
+    int result = -1;
+    if (wl_callback_add_listener(sync, &sync_events, &synced) == 0) {
+        for (;;) {
+            int timeout = deadline_timeout(update->hide_at);
+            if (update->status.phase == IDLE || timeout == 0) {
+                result = 0;
+                break;
+            }
+            if (synced) {
+                result = 1;
+                break;
+            }
+            enum wake wake = wait_for_events(pill, fds, timeout);
+            if (wake == STOP) {
+                result = 0;
+                break;
+            }
+            if (wake == WAYLAND_ERROR || (wake == STATUS && receive(fds[CHANNEL].fd, update, 1) < 0))
+                break;
+        }
+    }
+    wl_callback_destroy(sync);
+    return result;
+}
+
+static int run(struct pill *pill, struct pollfd *fds, struct update *update) {
     for (;;) {
-        if (wl_display_dispatch_pending(pill->display) < 0 || pill->closed)
+        if (dispatch_pending(pill) < 0 || pill->closed)
             break;
         double now = seconds();
         if (update->hide_at && now >= update->hide_at) {
@@ -445,32 +564,16 @@ static int run(struct pill *pill, int channel, int parent, struct update *update
         if (!repaint(pill, &update->status, now))
             return pill->target && umber_vulkan_surface_lost(pill->target) ? 0 : 1;
 
-        if (wl_display_prepare_read(pill->display) != 0)
-            continue;
-        fds[0].events = POLLIN;
-        if (wl_display_flush(pill->display) < 0) {
-            if (errno != EAGAIN) {
-                wl_display_cancel_read(pill->display);
-                break;
-            }
-            fds[0].events |= POLLOUT;
-        }
-        double deadline = hide ? hide : update->hide_at;
-        int timeout = deadline ? (int)ceil(fmax(0, deadline - seconds()) * 1000) : -1;
-        int ready = poll(fds, 3, timeout);
-        if (ready > 0 && fds[0].revents & POLLIN) {
-            if (wl_display_read_events(pill->display) < 0)
-                break;
-        } else {
-            wl_display_cancel_read(pill->display);
-        }
-        if (ready < 0 && errno == EINTR)
-            continue;
-        if (ready < 0 || fds[2].revents ||
-            (fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))
+        int timeout = deadline_timeout(hide ? hide : update->hide_at);
+        // A skipped present cannot deliver a frame callback. Retry at a bounded rate.
+        if (pill->configured && pill->dirty && !pill->frame &&
+            (timeout < 0 || timeout > PRESENT_RETRY_MS))
+            timeout = PRESENT_RETRY_MS;
+        enum wake wake = wait_for_events(pill, fds, timeout);
+        if (wake == STOP || wake == WAYLAND_ERROR)
             break;
-        if (fds[1].revents & POLLIN) {
-            int changed = receive(channel, update, 64);
+        if (wake == STATUS) {
+            int changed = receive(fds[CHANNEL].fd, update, 64);
             if (changed < 0)
                 break;
             if (changed) {
@@ -487,26 +590,31 @@ static int run(struct pill *pill, int channel, int parent, struct update *update
     return 0;
 }
 
-int render(int channel, int parent, struct update update, const struct font *font) {
+int render(int channel, int parent, struct update update, const umber_face *faces, int face_count) {
     struct pill pill = {.display = wl_display_connect(NULL)};
     if (!pill.display)
         return 1;
     struct wl_registry *registry = wl_display_get_registry(pill.display);
+    struct pollfd fds[WATCH_COUNT] = {
+        [DISPLAY] = {.fd = wl_display_get_fd(pill.display), .events = POLLIN},
+        [CHANNEL] = {.fd = channel, .events = POLLIN},
+        [OWNER] = {.fd = parent, .events = POLLIN},
+    };
     int result = 1;
-    if (registry && wl_registry_add_listener(registry, &registry_events, &pill) == 0 &&
-        wl_display_roundtrip(pill.display) >= 0 && pill.compositor && pill.shell &&
-        show(&pill) && open_graphics(&pill, font)) {
-        motion_show(&pill.motion, update.status.phase, seconds());
-        result = run(&pill, channel, parent, &update);
+    if (registry && wl_registry_add_listener(registry, &registry_events, &pill) == 0) {
+        int synced = sync_registry(&pill, fds, &update);
+        if (synced == 0)
+            result = 0;
+        else if (synced > 0 && pill.compositor && pill.shell && show(&pill) &&
+                 open_graphics(&pill, faces, face_count)) {
+            motion_show(&pill.motion, update.status.phase, seconds());
+            result = run(&pill, fds, &update);
+        }
     }
     hide(&pill);
     umber_close(pill.graphics);
     umber_backend_close(pill.backend);
-    while (pill.outputs) {
-        struct output *output = pill.outputs;
-        pill.outputs = output->next;
-        free_output(output);
-    }
+    free_outputs(&pill.outputs);
     if (pill.scales)
         wp_fractional_scale_manager_v1_destroy(pill.scales);
     if (pill.viewporter)

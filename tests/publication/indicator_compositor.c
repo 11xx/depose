@@ -13,10 +13,18 @@
 
 enum { WIDTH = 440, HEIGHT = 104, SERIAL = 41 };
 
+struct output {
+    struct wl_global *global;
+    struct wl_resource *resource;
+    int scale;
+};
+
 struct compositor {
     struct wl_display *display;
     struct wl_resource *surface, *layer, *pending, *callback, *buffer, *fractional, *viewport;
     int scale;
+    struct output outputs[2];
+    bool output_mode, skip_first_present;
     bool configured, acked, input_region, destination, fractional_mode, oversized, closing;
 };
 
@@ -88,6 +96,8 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
         zwlr_layer_surface_v1_send_configure(server->layer, SERIAL, WIDTH, HEIGHT);
         if (server->fractional)
             wp_fractional_scale_v1_send_preferred_scale(server->fractional, server->oversized ? UINT32_MAX : 120);
+        else if (server->output_mode)
+            wl_surface_send_enter(resource, server->outputs[0].resource);
         else
             wl_surface_send_preferred_buffer_scale(resource, 2);
         puts("show");
@@ -102,13 +112,26 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
     const unsigned char *pixels = wl_shm_buffer_get_data(buffer);
     unsigned pill = pixels[(h * 70 / HEIGHT) * stride + (w / 2) * 4 + 3];
     unsigned caption = pixels[(h * 22 / HEIGHT) * stride + (w / 2) * 4 + 3];
+    uint32_t caption_hash = 2166136261u;
+    for (int y = 0; y < h * 36 / HEIGHT; y++)
+        for (int x = 0; x < w * 4; x++)
+            caption_hash = (caption_hash ^ pixels[y * stride + x]) * 16777619u;
     assert(pixels[3] == 0 && pixels[(h - 1) * stride + (w - 1) * 4 + 3] == 0);
     wl_shm_buffer_end_access(buffer);
     wl_buffer_send_release(server->buffer);
     server->buffer = NULL;
     server->callback = server->pending;
     server->pending = NULL;
-    printf("present %d %d %d %d %u %u\n", w, h, server->scale, !!server->callback, pill, caption);
+    if (server->skip_first_present) {
+        // The first accepted commit carries the callback requested by the skipped draw.
+        assert(server->callback);
+        wl_callback_send_done(server->callback, 0);
+        wl_resource_destroy(server->callback);
+        server->skip_first_present = false;
+        puts("retried");
+    }
+    printf("present %d %d %d %d %u %u %u\n", w, h, server->scale, !!server->callback,
+           pill, caption, caption_hash);
 }
 
 static void forget_surface(struct wl_resource *resource) {
@@ -159,6 +182,22 @@ static void bind_compositor(struct wl_client *client, void *data, uint32_t versi
     struct wl_resource *resource = wl_resource_create(client, &wl_compositor_interface, version, id);
     assert(resource);
     wl_resource_set_implementation(resource, &implementation, data, NULL);
+}
+
+static void forget_output(struct wl_resource *resource) {
+    struct output *output = wl_resource_get_user_data(resource);
+    output->resource = NULL;
+}
+
+static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    static const struct wl_output_interface implementation = {.release = destroy};
+    struct output *output = data;
+    assert(!output->resource);
+    output->resource = wl_resource_create(client, &wl_output_interface, version, id);
+    assert(output->resource);
+    wl_resource_set_implementation(output->resource, &implementation, output, forget_output);
+    wl_output_send_scale(output->resource, output->scale);
+    wl_output_send_done(output->resource);
 }
 
 static void layer_size(struct wl_client *client, struct wl_resource *resource, uint32_t w, uint32_t h) {
@@ -299,6 +338,28 @@ static int control(int fd, uint32_t mask, void *data) {
     case 'c':
         assert(server->layer);
         zwlr_layer_surface_v1_send_closed(server->layer);
+        wl_display_flush_clients(server->display);
+        puts("closed");
+        break;
+    case 'e':
+        assert(server->surface && server->outputs[1].resource);
+        wl_surface_send_enter(server->surface, server->outputs[1].resource);
+        break;
+    case 'l':
+        assert(server->surface && server->outputs[1].resource);
+        wl_surface_send_leave(server->surface, server->outputs[1].resource);
+        break;
+    case 'u':
+        assert(server->surface && server->outputs[1].resource);
+        wl_global_destroy(server->outputs[1].global);
+        server->outputs[1].global = NULL;
+        // The output object can still appear in events queued with global_remove.
+        wl_surface_send_enter(server->surface, server->outputs[1].resource);
+        wl_surface_send_leave(server->surface, server->outputs[1].resource);
+        break;
+    case 'o':
+        assert(server->surface && server->outputs[0].resource);
+        wl_surface_send_leave(server->surface, server->outputs[0].resource);
         break;
     default:
         assert(false);
@@ -310,12 +371,24 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct compositor server = {
-        .display = wl_display_create(), .scale = 1, .fractional_mode = strcmp(argv[1], "integer") != 0,
+        .display = wl_display_create(), .scale = 1,
+        .fractional_mode = strcmp(argv[1], "integer") != 0 && strcmp(argv[1], "outputs") != 0,
+        .output_mode = strcmp(argv[1], "outputs") == 0,
+        .skip_first_present = strcmp(argv[1], "skip") == 0,
         .oversized = strcmp(argv[1], "oversized") == 0,
     };
     assert(server.display && wl_display_init_shm(server.display) == 0);
-    assert(wl_global_create(server.display, &wl_compositor_interface, 6, &server, bind_compositor));
+    assert(wl_global_create(server.display, &wl_compositor_interface, server.output_mode ? 4 : 6,
+                            &server, bind_compositor));
     assert(wl_global_create(server.display, &zwlr_layer_shell_v1_interface, 1, &server, bind_shell));
+    if (server.output_mode) {
+        for (int i = 0; i < 2; i++) {
+            struct output *output = &server.outputs[i];
+            output->scale = i + 2;
+            output->global = wl_global_create(server.display, &wl_output_interface, 3, output, bind_output);
+            assert(output->global);
+        }
+    }
     if (server.fractional_mode) {
         assert(wl_global_create(server.display, &wp_viewporter_interface, 1, &server, bind_viewporter));
         assert(wl_global_create(server.display, &wp_fractional_scale_manager_v1_interface, 1, &server,

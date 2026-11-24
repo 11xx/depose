@@ -3,10 +3,9 @@
 
 #include "draw.h"
 
-struct font {
-    char path[4096];
-    long index;
-};
+#include <umber.h>
+
+enum { MAX_FACES = 12 };
 
 struct update {
     struct status status;
@@ -15,6 +14,6 @@ struct update {
 
 double seconds(void);
 int receive(int channel, struct update *update, unsigned limit);
-int render(int channel, int parent, struct update update, const struct font *font);
+int render(int channel, int parent, struct update update, const umber_face *faces, int face_count);
 
 #endif

@@ -5,7 +5,9 @@ import os
 import select
 import shlex
 import shutil
+import signal
 import socket
+import struct
 import subprocess
 import time
 from contextlib import contextmanager
@@ -37,22 +39,41 @@ def toolchain():
         pytest.skip("native indicator development libraries required")
 
 
+def protocol_sources(work, side):
+    generated = []
+    for name, path in intake_pill.protocol_bindings(SOURCE).items():
+        code = work / f"{name}.c"
+        subprocess.run(["wayland-scanner", "private-code", path, code], check=True)
+        subprocess.run(["wayland-scanner", f"{side}-header", path, work / f"{name}.h"], check=True)
+        generated.append(code)
+    return generated
+
+
 @pytest.fixture(scope="module")
 def binaries(tmp_path_factory, toolchain):
     work = tmp_path_factory.mktemp("indicator")
     helper, compositor, offscreen = (work / name for name in ("pill", "compositor", "offscreen"))
     intake_pill.build(helper)
-    generated = []
-    for name, path in intake_pill.protocol_bindings(SOURCE).items():
-        code = work / f"{name}.c"
-        subprocess.run(["wayland-scanner", "private-code", path, code], check=True)
-        subprocess.run(["wayland-scanner", "server-header", path, work / f"{name}.h"], check=True)
-        generated.append(code)
+    generated = protocol_sources(work, "server")
     compile_c(compositor, "-I", work, HERE / "indicator_compositor.c", *generated,
               flags=shlex.split(intake_pill.pkg_config("--cflags", "--libs", "wayland-server")))
     compile_c(offscreen, "-I", SOURCE, HERE / "indicator_offscreen.c", SOURCE / "draw.c",
               flags=shlex.split(intake_pill.pkg_config("--static", "--cflags", "--libs", "umber")))
     return helper, compositor, offscreen
+
+
+@pytest.fixture(scope="module")
+def skipping_helper(tmp_path_factory, toolchain):
+    work = tmp_path_factory.mktemp("skip-indicator")
+    generated = protocol_sources(work, "client")
+    helper = work / "pill"
+    compile_c(helper, "-I", work, SOURCE / "main.c", SOURCE / "client.c", SOURCE / "draw.c",
+              HERE / "indicator_skip_present.c", *generated, flags=[
+                  "-Wl,--wrap=umber_draw",
+                  *shlex.split(intake_pill.pkg_config("--cflags", "--libs", "wayland-client", "json-c")),
+                  *shlex.split(intake_pill.pkg_config("--static", "--cflags", "--libs", "umber")),
+              ])
+    return helper
 
 
 @pytest.fixture(scope="module")
@@ -119,11 +140,28 @@ class Session:
             frame = self.present()
         return frame
 
-    def renderer_gone(self):
+    def children(self):
         pid = self.helper.pid
         children = Path(f"/proc/{pid}/task/{pid}/children")
+        return list(map(int, children.read_text().split()))
+
+    @contextmanager
+    def pause_renderer(self):
+        pid, = self.children()
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            deadline = time.monotonic() + 1
+            status = Path(f"/proc/{pid}/status")
+            while not any(line.startswith("State:\tT") for line in status.read_text().splitlines()):
+                assert time.monotonic() < deadline, "renderer did not stop"
+                time.sleep(.001)
+            yield
+        finally:
+            os.kill(pid, signal.SIGCONT)
+
+    def renderer_gone(self):
         deadline = time.monotonic() + 5
-        while children.read_text().strip():
+        while self.children():
             assert time.monotonic() < deadline, "renderer still running after hide"
             time.sleep(.005)
 
@@ -132,38 +170,51 @@ class Session:
         return int(next(line for line in status.splitlines() if line.startswith("VmRSS:")).split()[1])
 
 
-@contextmanager
-def compositor_session(binaries, vulkan, tmp_path, mode):
-    helper, compositor, _ = binaries
+def renderer_environment(vulkan, tmp_path, runtime):
     font, env = vulkan
+    return dict(env, XDG_RUNTIME_DIR=runtime, WAYLAND_DISPLAY="test",
+                XDG_CACHE_HOME=str(tmp_path / "cache"), DEPOSE_INDICATOR_FONT=font,
+                VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation", VK_LAYER_VALIDATE_SYNC="1")
+
+
+@contextmanager
+def helper_process(helper, env, tmp_path):
+    sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with sender, receiver, (tmp_path / "renderer.log").open("w+") as log:
+        if "TEST_FONT_REPORT" in env:
+            env.update(TEST_CONTROL_FD=str(receiver.fileno()),
+                       TEST_CONTROL_SOCKET=os.readlink(f"/proc/self/fd/{receiver.fileno()}"))
+        with subprocess.Popen([helper, str(receiver.fileno()), str(os.getpid())],
+                              pass_fds=(receiver.fileno(),), env=env, stdout=log, stderr=log) as pill:
+            receiver.close()
+            try:
+                yield pill, sender
+            finally:
+                if pill.poll() is None:
+                    pill.terminate()
+                    pill.wait(timeout=5)
+        log.seek(0)
+        contents = log.read()
+        assert "Validation Error" not in contents and "Validation Warning" not in contents, contents
+        assert "runtime error:" not in contents and "Sanitizer" not in contents, contents
+
+
+@contextmanager
+def compositor_session(binaries, vulkan, tmp_path, mode, env_updates=None):
+    helper, compositor, _ = binaries
     with TemporaryDirectory(prefix="depose-wayland-") as runtime:
-        env.update(XDG_RUNTIME_DIR=runtime, WAYLAND_DISPLAY="test",
-                   XDG_CACHE_HOME=str(tmp_path / "cache"), DEPOSE_INDICATOR_FONT=font)
-        env.pop("WAYLAND_SOCKET", None)
-        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-        with sender, receiver, (tmp_path / "renderer.log").open("w+") as log:
-            with subprocess.Popen([compositor, mode], env=env, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, bufsize=0) as server:
-                # Force the layer into the externally launched renderer as well.
-                env["VK_INSTANCE_LAYERS"] = "VK_LAYER_KHRONOS_validation"
-                env["VK_LAYER_VALIDATE_SYNC"] = "1"
-                with subprocess.Popen([helper, str(receiver.fileno()), str(os.getpid())],
-                                      pass_fds=(receiver.fileno(),), env=env, stdout=log, stderr=log) as pill:
-                    receiver.close()
-                    try:
-                        session = Session(server, pill, sender)
-                        assert session.event() == "ready"
-                        yield session
-                    finally:
-                        if pill.poll() is None:
-                            pill.terminate()
-                            pill.wait(timeout=5)
+        env = renderer_environment(vulkan, tmp_path, runtime)
+        env.update(env_updates or {})
+        with subprocess.Popen([compositor, mode], env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, bufsize=0) as server:
+            try:
+                with helper_process(helper, env, tmp_path) as (pill, sender):
+                    session = Session(server, pill, sender)
+                    assert session.event() == "ready"
+                    yield session
+            finally:
                 server.stdin.close()
                 assert server.wait(timeout=5) == 0
-            log.seek(0)
-            contents = log.read()
-            assert "Validation Error" not in contents
-            assert "runtime error:" not in contents and "Sanitizer" not in contents
 
 
 def test_wayland_pacing_resize_auto_hide_and_idle_rss(binaries, vulkan, tmp_path):
@@ -204,7 +255,10 @@ def test_wayland_pacing_resize_auto_hide_and_idle_rss(binaries, vulkan, tmp_path
         client.renderer_gone()
         rss = client.rss()
         print(f"post-hide resident VmRSS {rss} KiB")
-        assert 0 < rss <= 5120
+        assert rss > 0
+        # Instrumentation adds its runtime's memory to the resident process.
+        if not any(flag.startswith("-fsanitize=") for flag in shlex.split(os.environ.get("CC", ""))):
+            assert rss <= 5120
 
 
 def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):
@@ -221,6 +275,7 @@ def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):
         client.socket.send(b'{"state":"failed","level":null,"text":"\xed\xa0\x80"}')
         assert client.present()[5] == 0
         client.control("c")
+        assert client.event() == "closed"
         assert client.event() == "hide"
 
         client.send("starting")
@@ -229,6 +284,122 @@ def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):
         client.send("idle")
         assert client.event() == "hide"
         client.renderer_gone()
+
+
+def test_wayland_output_enter_leave_and_hot_unplug_on_v4(binaries, vulkan, tmp_path):
+    with compositor_session(binaries, vulkan, tmp_path, "outputs") as client:
+        client.send("starting")
+        assert client.event() == "show"
+        assert client.present()[:4] == (880, 208, 2, 1)
+        for command, scale in (("e", 3), ("l", 2), ("e", 3), ("u", 2), ("o", 1)):
+            client.control(command)
+            client.control("f")
+            assert client.present()[:4] == (440 * scale, 104 * scale, scale, 1)
+        client.send("idle")
+        assert client.event() == "hide"
+        client.renderer_gone()
+
+
+def test_wayland_closed_leaves_simultaneous_delivery_for_next_renderer(binaries, vulkan, tmp_path):
+    with compositor_session(binaries, vulkan, tmp_path, "fractional") as client:
+        client.send("starting")
+        assert client.event() == "show"
+        assert client.present()[:4] == (440, 104, 1, 1)
+        with client.pause_renderer():
+            client.control("c")
+            assert client.event() == "closed"
+            client.send("delivered", text="Saved transcript")
+        assert client.event() == "hide"
+        assert client.event() == "show"
+        assert client.settle(client.present())[5] > 200
+
+
+def test_wayland_idle_cancels_stalled_registry_sync(binaries, vulkan, tmp_path):
+    with TemporaryDirectory(prefix="depose-wayland-") as runtime, socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(Path(runtime) / "test"))
+        server.listen()
+        server.settimeout(3)
+        env = renderer_environment(vulkan, tmp_path, runtime)
+        with helper_process(binaries[0], env, tmp_path) as (pill, sender):
+            client = Session(None, pill, sender)
+            client.send("starting")
+            connection, _ = server.accept()
+            with connection, connection.makefile("rb") as wire:
+                connection.settimeout(2)
+                # Read get_registry and sync while withholding every reply.
+                for opcode in (1, 0):
+                    object_id, header, _ = struct.unpack("=III", wire.read(12))
+                    assert (object_id, header) == (1, 12 << 16 | opcode)
+                client.send("idle")
+                assert connection.recv(1) == b""
+            client.renderer_gone()
+            assert pill.poll() is None
+
+
+def test_wayland_skipped_present_retries_without_callback(binaries, skipping_helper, vulkan, tmp_path):
+    with compositor_session((skipping_helper, *binaries[1:]), vulkan, tmp_path, "skip") as client:
+        client.send("starting")
+        assert client.event() == "show"
+        assert client.event(timeout=2) == "retried"
+        assert client.present()[:4] == (440, 104, 1, 0)
+        assert client.present()[:4] == (440, 104, 1, 1)
+        client.control("f")
+        assert client.present()[:4] == (440, 104, 1, 1)
+        client.send("idle")
+        assert client.event() == "hide"
+        client.renderer_gone()
+
+
+def fake_fontconfig(tmp_path, rows):
+    matches = tmp_path / "font-matches"
+    matches.write_text(rows)
+    report = tmp_path / "font-report"
+    command = tmp_path / "fc-match"
+    command.write_text(
+        '#!/bin/sh\n'
+        'if [ "$(readlink "/proc/$$/fd/$TEST_CONTROL_FD")" = "$TEST_CONTROL_SOCKET" ]; then\n'
+        '    echo leaked\n'
+        'else\n'
+        '    echo sealed\n'
+        'fi > "$TEST_FONT_REPORT"\n'
+        'cat "$TEST_FONT_MATCHES"\n'
+    )
+    command.chmod(0o700)
+    return {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "TEST_FONT_MATCHES": str(matches), "TEST_FONT_REPORT": str(report)}, report
+
+
+def test_control_socket_is_closed_on_fontconfig_exec(binaries, vulkan, tmp_path):
+    env, report = fake_fontconfig(tmp_path, f"{vulkan[0]}\t0\n")
+    env["DEPOSE_INDICATOR_FONT"] = ""
+    with compositor_session(binaries, vulkan, tmp_path, "integer", env) as client:
+        client.send("starting")
+        assert client.event() == "show"
+        assert client.present()[:4] == (880, 208, 2, 1)
+        assert report.read_text() == "sealed\n"
+
+
+def test_wayland_caption_uses_deduplicated_cjk_fallback(binaries, vulkan, tmp_path):
+    primary = next((p for p in (Path("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+                               Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")) if p.is_file()), None)
+    fallback = next((p for p in (Path("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+                                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"))
+                     if p.is_file()), None)
+    if not primary or not fallback:
+        pytest.skip("DejaVu Sans and Noto Sans CJK required for the fallback witness")
+    env, _ = fake_fontconfig(tmp_path, f"{primary}\t0\n" * 16 + f"{fallback}\t1\n")
+    env["DEPOSE_INDICATOR_FONT"] = str(primary)
+    with compositor_session(binaries, vulkan, tmp_path, "fractional", env) as client:
+        client.send("starting")
+        assert client.event() == "show"
+        assert client.present()[:4] == (440, 104, 1, 1)
+        client.send("delivered", text="漢")
+        client.control("f")
+        first = client.settle(client.present())
+        client.send("delivered", text="字")
+        second = client.present()
+        assert first[5] > 200 and second[5] > 200
+        assert first[6] != second[6], "both CJK captions rendered the same missing glyph"
 
 
 def test_wayland_churn(binaries, vulkan, tmp_path):
@@ -248,8 +419,7 @@ def test_wayland_churn(binaries, vulkan, tmp_path):
 
 def test_headless_renderer_exits_cleanly(binaries, vulkan, tmp_path):
     font, env = vulkan
-    env.update(XDG_RUNTIME_DIR=str(tmp_path), WAYLAND_DISPLAY="missing", DEPOSE_INDICATOR_FONT=font)
-    env.pop("WAYLAND_SOCKET", None)
+    env = dict(env, XDG_RUNTIME_DIR=str(tmp_path), WAYLAND_DISPLAY="missing", DEPOSE_INDICATOR_FONT=font)
     sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     with sender, receiver:
         with subprocess.Popen([binaries[0], str(receiver.fileno()), str(os.getpid())],
