@@ -12,23 +12,35 @@ def pkg_config(*args):
     return subprocess.check_output(["pkg-config", *args], text=True).strip()
 
 
+def protocol_bindings(source):
+    protocols = Path(pkg_config("--variable=pkgdatadir", "wayland-protocols"))
+    return {
+        "layer-shell": source / "wlr-layer-shell-unstable-v1.xml",
+        "xdg-shell": protocols / "stable/xdg-shell/xdg-shell.xml",
+        "viewporter": protocols / "stable/viewporter/viewporter.xml",
+        "fractional-scale": protocols / "staging/fractional-scale/fractional-scale-v1.xml",
+    }
+
+
 def build(output):
     source = Path(__file__).with_name("indicator")
-    layer = source / "wlr-layer-shell-unstable-v1.xml"
-    protocols = Path(pkg_config("--variable=pkgdatadir", "wayland-protocols"))
-    xdg = protocols / "stable/xdg-shell/xdg-shell.xml"
-    flags = shlex.split(pkg_config("--cflags", "--libs", "wayland-client", "pangocairo", "json-c"))
+    bindings = protocol_bindings(source)
+    flags = shlex.split(pkg_config("--cflags", "--libs", "wayland-client", "json-c"))
+    flags.extend(shlex.split(pkg_config("--static", "--cflags", "--libs", "umber")))
     output = Path(output).absolute()
     with TemporaryDirectory(prefix=".depose-pill-", dir=output.parent) as temporary:
         work = Path(temporary)
-        subprocess.run(["wayland-scanner", "client-header", layer, work / "layer-shell.h"], check=True)
-        for protocol, name in ((layer, "layer-shell.c"), (xdg, "xdg-shell.c")):
-            subprocess.run(["wayland-scanner", "private-code", protocol, work / name], check=True)
+        generated = []
+        for name, protocol in bindings.items():
+            code = work / f"{name}.c"
+            subprocess.run(["wayland-scanner", "client-header", protocol, work / f"{name}.h"], check=True)
+            subprocess.run(["wayland-scanner", "private-code", protocol, code], check=True)
+            generated.append(code)
         binary = work / output.name
         subprocess.run([
-            *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-O2", "-Wall", "-Wextra",
-            "-I", work, source / "client.c", source / "draw.c", work / "layer-shell.c",
-            work / "xdg-shell.c", "-o", binary, *flags, "-lm",
+            *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-I", work, source / "main.c", source / "client.c", source / "draw.c", *generated,
+            "-o", binary, *flags,
         ], check=True)
         binary.replace(output)
 
