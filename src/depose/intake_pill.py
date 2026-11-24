@@ -39,7 +39,7 @@ def build(output):
         binary = work / output.name
         subprocess.run([
             *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-            "-I", work, source / "main.c", source / "client.c", source / "draw.c", *generated,
+            "-I", work, source / "main.c", source / "client.c", source / "draw.c", source / "theme.c", *generated,
             "-o", binary, *flags,
         ], check=True)
         binary.replace(output)

@@ -19,6 +19,8 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from depose import intake_pill
+from depose.indicator_theme import resolve_theme, theme_packet
+from depose.indicator_watch import PortalWatcher
 
 
 HERE = Path(__file__).parent
@@ -59,8 +61,8 @@ def binaries(tmp_path_factory, toolchain):
     generated = protocol_sources(work, "server")
     compile_c(compositor, "-I", work, HERE / "indicator_compositor.c", *generated,
               flags=shlex.split(intake_pill.pkg_config("--cflags", "--libs", "wayland-server")))
-    compile_c(offscreen, "-I", SOURCE, HERE / "indicator_offscreen.c", SOURCE / "draw.c",
-              flags=shlex.split(intake_pill.pkg_config("--static", "--cflags", "--libs", "umber")))
+    compile_c(offscreen, "-I", SOURCE, HERE / "indicator_offscreen.c", SOURCE / "draw.c", SOURCE / "theme.c", SOURCE / "picker.c",
+              flags=shlex.split(intake_pill.pkg_config("--static", "--cflags", "--libs", "umber", "json-c")))
     return helper, compositor, offscreen
 
 
@@ -69,7 +71,7 @@ def skipping_helper(tmp_path_factory, toolchain):
     work = tmp_path_factory.mktemp("skip-indicator")
     generated = protocol_sources(work, "client")
     helper = work / "pill"
-    compile_c(helper, "-I", work, SOURCE / "main.c", SOURCE / "client.c", SOURCE / "draw.c",
+    compile_c(helper, "-I", work, SOURCE / "main.c", SOURCE / "client.c", SOURCE / "draw.c", SOURCE / "theme.c",
               HERE / "indicator_skip_present.c", *generated, flags=[
                   "-Wl,--wrap=umber_draw",
                   *shlex.split(intake_pill.pkg_config("--cflags", "--libs", "wayland-client", "json-c")),
@@ -95,6 +97,53 @@ def vulkan():
            if key in os.environ}
     env["VK_DRIVER_FILES"] = str(icd)
     return str(font), env
+
+
+@pytest.fixture(scope="module")
+def portal_binary(tmp_path_factory):
+    if not shutil.which("dbus-daemon") or subprocess.run(["pkg-config", "--exists", "libsystemd"]).returncode:
+        pytest.skip("Private D-Bus and systemd development files required")
+    binary = tmp_path_factory.mktemp("portal") / "portal"
+    compile_c(binary, HERE / "indicator_portal.c",
+              flags=shlex.split(intake_pill.pkg_config("--cflags", "--libs", "libsystemd")))
+    return binary
+
+
+@pytest.mark.parametrize(("mode", "initial"), [("modern", "light"), ("legacy", "dark")])
+def test_portal_read_fallback_signal_mapping_and_filtering(portal_binary, monkeypatch, mode, initial):
+    with subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+                          stdout=subprocess.PIPE, text=True) as bus:
+        try:
+            assert select.select([bus.stdout], [], [], 3)[0]
+            monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", bus.stdout.readline().strip())
+            with subprocess.Popen([portal_binary, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True, bufsize=1) as server:
+                try:
+                    assert select.select([server.stdout], [], [], 3)[0]
+                    assert server.stdout.readline().strip() == "ready"
+                    portal = PortalWatcher()
+                    try:
+                        assert portal.scheme == initial and portal.fileno() >= 0
+                        portal.process()
+                        for command, expected in (("x", initial), ("9", initial), ("1", "dark"), ("2", "light"),
+                                                  ("0", None)):
+                            previous = portal.scheme
+                            server.stdin.write(command)
+                            server.stdin.flush()
+                            assert select.select([server.stdout], [], [], 3)[0]
+                            assert server.stdout.readline().strip() == "sent"
+                            if command != "x":
+                                assert select.select([portal], [], [], 3)[0]
+                            assert portal.process() == (previous != expected)
+                            assert portal.scheme == expected
+                    finally:
+                        portal.close()
+                finally:
+                    server.stdin.close()
+                    assert server.wait(timeout=5) == 0
+        finally:
+            bus.terminate()
+            bus.wait(timeout=5)
 
 
 def test_animation_convergence(binaries):
@@ -261,6 +310,42 @@ def test_wayland_pacing_resize_auto_hide_and_idle_rss(binaries, vulkan, tmp_path
         # Instrumentation adds its runtime's memory to the resident process.
         if not any(flag.startswith("-fsanitize=") for flag in shlex.split(os.environ.get("CC", ""))):
             assert rss <= 5120
+
+
+def test_wayland_theme_while_idle_visible_and_after_renderer_exit(binaries, vulkan, tmp_path):
+    def theme(client, scheme, margin):
+        packet = theme_packet(resolve_theme({"appearance": scheme, "bottom_margin": margin,
+                                             "shadow_blur": 18, "shadow_opacity": .85,
+                                             "reduced_motion": True}, None))
+        client.socket.send(json.dumps(packet).encode())
+
+    with compositor_session(binaries, vulkan, tmp_path, "theme") as client:
+        theme(client, "dark", 44)
+        client.quiet(.15)
+        assert client.children() == []
+        rss = client.rss()
+        print(f"theme-only idle VmRSS {rss} KiB")
+        if not any(flag.startswith("-fsanitize=") for flag in shlex.split(os.environ.get("CC", ""))):
+            assert 0 < rss <= 5120
+        client.send("recording")
+        assert client.event() == "show"
+        dark = client.present()
+        assert dark[3] == 0 and dark[-2] == 44 and dark[-1] < 65
+        renderer = client.children()
+
+        theme(client, "light", 196)
+        light = client.present()
+        assert light[3] == 0 and light[-2] == 196 and light[-1] > 190
+        assert client.children() == renderer and len(renderer) == 1
+        client.send("idle")
+        assert client.event() == "hide"
+        client.renderer_gone()
+
+        client.send("recording")
+        assert client.event() == "show"
+        assert client.present()[-2:] == light[-2:]
+        client.send("idle")
+        assert client.event() == "hide"
 
 
 def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):

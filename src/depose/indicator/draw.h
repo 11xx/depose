@@ -1,12 +1,13 @@
 #ifndef DEPOSE_INDICATOR_DRAW_H
 #define DEPOSE_INDICATOR_DRAW_H
 
+#include "theme.h"
+
 #include <stdbool.h>
 #include <umber.h>
 
 #define WIDTH 456
 #define HEIGHT 140
-#define BOTTOM_MARGIN 104
 #define LEVELS 13
 #define PACKET_SIZE 4096
 
@@ -48,9 +49,11 @@ void motion_visible(struct motion *motion, bool visible, double now);
 double motion_hide_deadline(const struct motion *motion);
 float motion_appear(const struct motion *motion, double now);
 float motion_caption_appear(const struct motion *motion, double now);
-void motion_step(struct motion *motion, const struct status *status, double now);
-bool motion_animated(const struct motion *motion, const struct status *status, double now);
+void motion_step(struct motion *motion, const struct status *status, double now,
+                 const struct theme *theme);
+bool motion_animated(const struct motion *motion, const struct status *status, double now,
+                 const struct theme *theme);
 umber_frame draw(struct drawing *drawing, umber *g, const struct status *status,
-                 struct motion *motion, float scale, double now);
+                 struct motion *motion, float scale, double now, const struct theme *theme);
 
 #endif

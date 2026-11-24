@@ -44,6 +44,7 @@ def test_warm_starts_one_hidden_helper_and_delivers_status_packets(tmp_path, mon
         [child] = launches
         assert str(child.args[0]) == str(helper)
         assert child.args[2] == str(os.getpid())
+        assert json.loads(child.channel.recv(4096)) == indicator.theme
         with pytest.raises(BlockingIOError):
             child.channel.recv(4096)
 

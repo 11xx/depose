@@ -8,6 +8,25 @@ The optional click-through indicator uses Wayland layer shell and Umber's Vulkan
 
 Build it from an environment with Depose installed using `python -m depose.intake_pill ~/.local/bin/depose-intake-pill`, or prefix the command with `uv run` from the checkout. The destination directory must exist. The daemon looks beside the `depose` launcher first, then on its PATH. Editable installs and wheels carry the build sources. The build needs a C11 compiler, `pkg-config`, `wayland-scanner`, the Wayland protocols, Vulkan headers, and development files for Wayland, json-c and Umber with `umber_ellipsize` and `umber_vulkan_window_presented`. Umber's HarfBuzz dependency must be built with GLib disabled for a GLib-free binary. Set `PKG_CONFIG_PATH` for dependencies installed outside the system prefix. The runtime needs a Vulkan 1.3 driver that supports transparent Wayland surfaces, such as Mesa's software Vulkan driver. Rerun the build command when updating the helper. It generates bindings for the bundled [wlr-layer-shell protocol](https://github.com/swaywm/wlr-protocols/blob/master/unstable/wlr-layer-shell-unstable-v1.xml) and the system xdg-shell, viewporter and fractional scale protocols.
 
+## Indicator appearance
+
+The preferences live in `indicator.toml` beside the selected `config.toml` (normally `~/.config/depose/indicator.toml`). Both `--config` and `DEPOSE_CONFIG` select that directory. The daemon watches for edits and atomic replacements, and retains the last valid preferences when an edit fails validation. With system appearance, it follows the XDG Desktop Portal's light or dark preference and defaults to dark when the portal supplies none. The daemon keeps the desktop preference in memory.
+
+```toml
+appearance = "system"
+preset = "frost"
+bottom_margin = 104
+shadow_blur = 14.0
+shadow_opacity = 0.40
+reduced_motion = false
+
+[light]
+surface = "#f6f7f9"
+surface_alpha = 0.94
+```
+
+Appearance accepts `system`, `dark` and `light`. Presets are `default`, `frost`, `amber`, `emerald`, `rose` and `high-contrast`. Optional `[dark]` and `[light]` tables override the preset's `surface`, `caption_surface`, `text`, `glyph`, `rim_idle`, `rim_processing`, `rim_delivered`, `rim_failed`, `delivered_glyph` and `failed_glyph` as `#RRGGBB` colors. The surface and caption alpha values span 0.2–1, and `sheen_alpha` spans 0–0.5. The bottom margin accepts 0–400 logical pixels; shadow blur accepts 0–18 pixels and shadow opacity accepts 0–0.85. Reduced motion removes transitions and looping phase animations.
+
 ## Set up push-to-talk
 
 From the checkout, run:

@@ -48,6 +48,7 @@ struct pill {
     umber_target *target;
 
     struct motion motion;
+    struct theme theme;
     struct drawing drawing;
     uint32_t fractional_scale;
     int32_t preferred_scale;
@@ -252,7 +253,7 @@ static bool show(struct pill *pill) {
     zwlr_layer_surface_v1_add_listener(pill->layer, &layer_events, pill);
     zwlr_layer_surface_v1_set_size(pill->layer, WIDTH, HEIGHT);
     zwlr_layer_surface_v1_set_anchor(pill->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
-    zwlr_layer_surface_v1_set_margin(pill->layer, 0, 0, BOTTOM_MARGIN, 0);
+    zwlr_layer_surface_v1_set_margin(pill->layer, 0, 0, pill->theme.bottom_margin, 0);
     zwlr_layer_surface_v1_set_keyboard_interactivity(
         pill->layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
 
@@ -373,12 +374,12 @@ static bool repaint(struct pill *pill, const struct status *status, double now) 
         return false;
     }
     pill->drawn_scale = scale;
-    motion_step(&pill->motion, status, now);
+    motion_step(&pill->motion, status, now, &pill->theme);
     umber_frame commands = draw(&pill->drawing, pill->graphics, status, &pill->motion,
-                                (float)scale / SCALE_UNIT, now);
+                                (float)scale / SCALE_UNIT, now, &pill->theme);
 
     // Vulkan WSI attaches the callback to the buffer's commit during present.
-    bool animated = motion_animated(&pill->motion, status, now);
+    bool animated = motion_animated(&pill->motion, status, now, &pill->theme);
     // A canceled callback stays queued at the compositor until the next commit.
     if (animated && !pill->retrying_present) {
         pill->frame = wl_surface_frame(pill->surface);
@@ -510,7 +511,7 @@ static void sync_done(void *data, struct wl_callback *callback, uint32_t timesta
 
 static const struct wl_callback_listener sync_events = {sync_done};
 
-static int sync_registry(struct pill *pill, struct pollfd *fds, struct update *update) {
+static int sync_registry(struct pill *pill, struct pollfd *fds, struct update *update, struct theme *theme) {
     struct wl_callback *sync = wl_display_sync(pill->display);
     if (!sync)
         return -1;
@@ -532,7 +533,7 @@ static int sync_registry(struct pill *pill, struct pollfd *fds, struct update *u
                 result = 0;
                 break;
             }
-            if (wake == WAYLAND_ERROR || (wake == STATUS && receive(fds[CHANNEL].fd, update, 1) < 0))
+            if (wake == WAYLAND_ERROR || (wake == STATUS && receive(fds[CHANNEL].fd, update, theme, 1) < 0))
                 break;
         }
     }
@@ -540,7 +541,7 @@ static int sync_registry(struct pill *pill, struct pollfd *fds, struct update *u
     return result;
 }
 
-static int run(struct pill *pill, struct pollfd *fds, struct update *update) {
+static int run(struct pill *pill, struct pollfd *fds, struct update *update, struct theme *theme) {
     for (;;) {
         if (dispatch_pending(pill) < 0 || pill->closed)
             break;
@@ -551,7 +552,7 @@ static int run(struct pill *pill, struct pollfd *fds, struct update *update) {
             pill->dirty = true;
         }
         double hide = motion_hide_deadline(&pill->motion);
-        if (hide && (now >= hide || !pill->target))
+        if (hide && (pill->theme.reduced_motion || now >= hide || !pill->target))
             break;
         if (!repaint(pill, &update->status, now))
             return pill->target && umber_vulkan_surface_lost(pill->target) ? 0 : 1;
@@ -565,10 +566,16 @@ static int run(struct pill *pill, struct pollfd *fds, struct update *update) {
         if (wake == STOP || wake == WAYLAND_ERROR)
             break;
         if (wake == STATUS) {
-            int changed = receive(fds[CHANNEL].fd, update, 64);
+            int changed = receive(fds[CHANNEL].fd, update, theme, 64);
             if (changed < 0)
                 break;
-            if (changed) {
+            if (changed & THEME_CHANGED) {
+                if (pill->theme.bottom_margin != theme->bottom_margin)
+                    zwlr_layer_surface_v1_set_margin(pill->layer, 0, 0, theme->bottom_margin, 0);
+                pill->theme = *theme;
+                pill->dirty = true;
+            }
+            if (changed & STATUS_CHANGED) {
                 enum phase phase = update->status.phase;
                 now = seconds();
                 if (!pill->frame && !pill->dirty)
@@ -582,7 +589,7 @@ static int run(struct pill *pill, struct pollfd *fds, struct update *update) {
     return 0;
 }
 
-int render(int channel, int parent, struct update update, const umber_face *faces, int face_count) {
+int render(int channel, int parent, struct update update, struct theme *theme, const umber_face *faces, int face_count) {
     struct pill pill = {.display = wl_display_connect(NULL)};
     if (!pill.display)
         return 1;
@@ -594,13 +601,14 @@ int render(int channel, int parent, struct update update, const umber_face *face
     };
     int result = 1;
     if (registry && wl_registry_add_listener(registry, &registry_events, &pill) == 0) {
-        int synced = sync_registry(&pill, fds, &update);
+        int synced = sync_registry(&pill, fds, &update, theme);
+        pill.theme = *theme;
         if (synced == 0)
             result = 0;
         else if (synced > 0 && pill.compositor && pill.shell && show(&pill) &&
                  open_graphics(&pill, faces, face_count)) {
             motion_show(&pill.motion, update.status.phase, seconds());
-            result = run(&pill, fds, &update);
+            result = run(&pill, fds, &update, theme);
         }
     }
     hide(&pill);

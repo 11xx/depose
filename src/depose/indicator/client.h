@@ -12,8 +12,10 @@ struct update {
     double hide_at;
 };
 
+enum { STATUS_CHANGED = 1, THEME_CHANGED = 2 };
+
 double seconds(void);
-int receive(int channel, struct update *update, unsigned limit);
-int render(int channel, int parent, struct update update, const umber_face *faces, int face_count);
+int receive(int channel, struct update *update, struct theme *theme, unsigned limit);
+int render(int channel, int parent, struct update update, struct theme *theme, const umber_face *faces, int face_count);
 
 #endif

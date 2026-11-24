@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -94,9 +95,9 @@ static bool apply(struct update *update, struct json_object *packet) {
     return true;
 }
 
-int receive(int channel, struct update *update, unsigned limit) {
+int receive(int channel, struct update *update, struct theme *theme, unsigned limit) {
     char bytes[PACKET_SIZE];
-    bool changed = false;
+    int changed = 0;
     for (unsigned i = 0; i < limit; i++) {
         ssize_t size = recv(channel, bytes, sizeof(bytes), MSG_DONTWAIT | MSG_TRUNC);
         if (size < 0) {
@@ -110,7 +111,15 @@ int receive(int channel, struct update *update, unsigned limit) {
             continue;
         bytes[size] = '\0';
         struct json_object *packet = json_tokener_parse(bytes);
-        changed |= apply(update, packet);
+        struct json_object *type;
+        if (json_object_object_get_ex(packet, "type", &type) &&
+            json_object_is_type(type, json_type_string) &&
+            strcmp(json_object_get_string(type), "theme") == 0) {
+            if (theme_from_json(theme, packet))
+                changed |= THEME_CHANGED;
+        } else if (apply(update, packet)) {
+            changed |= STATUS_CHANGED;
+        }
         json_object_put(packet);
     }
     return changed;
@@ -271,6 +280,12 @@ static int wait_renderer(pid_t child, int parent) {
 }
 
 static void run(int channel, int parent, const umber_face *faces, int face_count) {
+    // The supervisor and renderer take turns owning the socket and its theme.
+    struct theme *current_theme = mmap(NULL, sizeof(*current_theme), PROT_READ | PROT_WRITE,
+                                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (current_theme == MAP_FAILED)
+        return;
+    *current_theme = theme_default_dark();
     struct pollfd fds[] = {{.fd = parent, .events = POLLIN}, {.fd = channel, .events = POLLIN}};
     pid_t supervisor = getpid();
     for (;;) {
@@ -282,10 +297,10 @@ static void run(int channel, int parent, const umber_face *faces, int face_count
         if (fds[0].revents || fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))
             break;
         struct update update = {0};
-        int changed = receive(channel, &update, 1);
+        int changed = receive(channel, &update, current_theme, 1);
         if (changed < 0)
             break;
-        if (!changed || update.status.phase == IDLE)
+        if (!(changed & STATUS_CHANGED) || update.status.phase == IDLE)
             continue;
 
         // The active renderer owns reads until it exits. Datagrams arriving during
@@ -294,11 +309,12 @@ static void run(int channel, int parent, const umber_face *faces, int face_count
         if (child == 0) {
             if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != supervisor)
                 exit(1);
-            exit(render(channel, parent, update, faces, face_count));
+            exit(render(channel, parent, update, current_theme, faces, face_count));
         }
         if (child < 0 || wait_renderer(child, parent) != 0)
             break;
     }
+    munmap(current_theme, sizeof(*current_theme));
 }
 
 int main(int argc, char **argv) {

@@ -77,7 +77,20 @@ static bool caption_width_animating(const struct motion *motion) {
            fabsf(motion->caption_target_width - motion->caption_width) >= caption_width_epsilon;
 }
 
-void motion_step(struct motion *motion, const struct status *status, double now) {
+void motion_step(struct motion *motion, const struct status *status, double now,
+                 const struct theme *theme) {
+    if (theme && theme->reduced_motion) {
+        motion->last_frame = now;
+        motion->appear_from = motion->visible ? 1 : 0;
+        memset(motion->from, 0, sizeof(motion->from));
+        motion->from[motion->phase] = 1;
+        memcpy(motion->caption, status->caption, strlen(status->caption) + 1);
+        motion->caption_visible = status->caption[0] != '\0';
+        motion->caption_appear_from = motion->caption_visible ? 1 : 0;
+        for (int i = 0; i < LEVELS; i++)
+            motion->bars[i] = sqrtf(status->levels[i]);
+        return;
+    }
     float dt = clamp((float)(now - motion->last_frame), 0, .05f);
     motion->last_frame = now;
 
@@ -123,7 +136,10 @@ void motion_step(struct motion *motion, const struct status *status, double now)
     }
 }
 
-bool motion_animated(const struct motion *motion, const struct status *status, double now) {
+bool motion_animated(const struct motion *motion, const struct status *status, double now,
+                     const struct theme *theme) {
+    if (theme && theme->reduced_motion)
+        return false;
     if (!motion->visible)
         return now < motion_hide_deadline(motion);
     if (now < motion->visibility_at + show_time)
@@ -184,8 +200,9 @@ static void fill(struct paint *p, float x, float y, float w, float h, float r,
 }
 
 static void shadow(struct paint *p, float x, float y, float w, float h, float dy,
-                   float blur, float alpha) {
-    box(p, UMBER_SHADOW, x, y + dy, w, h, h / 2, 0, alpha)->p[0] = blur * p->scale;
+                   float blur, float alpha, bool light) {
+    uint32_t color = light ? 0x74614e : 0;
+    box(p, UMBER_SHADOW, x, y + dy, w, h, h / 2, color, alpha)->p[0] = blur * p->scale;
 }
 
 static void border(struct paint *p, float x, float y, float w, float h, uint32_t rgba) {
@@ -199,41 +216,47 @@ static float recording_energy(const struct motion *motion) {
     return clamp(sum / LEVELS, 0, 1);
 }
 
-static uint32_t rim(const struct motion *motion, double now) {
+static uint32_t rim(const struct motion *motion, double now, const struct theme *theme) {
     const float recording_alpha = .16f + .18f * recording_energy(motion);
-    const float colours[PHASE_COUNT][4] = {
-        [STARTING] = {255, 255, 255, .16f}, [RECORDING] = {255, 255, 255, recording_alpha},
-        [PROCESSING] = {202, 225, 255, .27f},
-        [DELIVERED] = {92, 224, 160, .35f}, [FAILED] = {255, 107, 107, .38f},
+    const uint32_t colours[PHASE_COUNT] = {
+        [STARTING] = theme->rim_idle, [RECORDING] = theme->rim_idle,
+        [PROCESSING] = theme->rim_processing, [DELIVERED] = theme->rim_delivered,
+        [FAILED] = theme->rim_failed,
+    };
+    const float opacity[PHASE_COUNT] = {
+        [STARTING] = .16f, [RECORDING] = recording_alpha, [PROCESSING] = .27f,
+        [DELIVERED] = .35f, [FAILED] = .38f,
     };
     float channels[4] = {0};
     for (enum phase phase = STARTING; phase < PHASE_COUNT; phase++) {
-        float a = phase_alpha(motion, phase, now);
-        for (int i = 0; i < 4; i++)
-            channels[i] += a * colours[phase][i];
+        float a = theme->reduced_motion ? (phase == motion->phase) : phase_alpha(motion, phase, now);
+        for (int i = 0; i < 3; i++)
+            channels[i] += a * ((colours[phase] >> (i * 8)) & 255);
+        channels[3] += a * opacity[phase];
     }
     return rgba(lroundf(channels[0]), lroundf(channels[1]), lroundf(channels[2]), channels[3]);
 }
 
-static void stroke(struct paint *p, float x, float y, float length, float h, float angle) {
+static void stroke(struct paint *p, float x, float y, float length, float h, float angle, uint32_t rgb) {
     umber_command *turn = box(p, UMBER_TURN, x - length / 2, y - h / 2, length, h, 0, 0, 0);
     turn->p[0] = angle;
     turn->ref = 1;
-    fill(p, x - length / 2, y - h / 2, length, h, h / 2, 0xace86c, 1);
+    fill(p, x - length / 2, y - h / 2, length, h, h / 2, rgb, 1);
 }
 
-static void glyph(struct paint p, const struct motion *motion, enum phase phase, double now) {
-    float alpha = phase_alpha(motion, phase, now);
+static void glyph(struct paint p, const struct motion *motion, enum phase phase, double now,
+                  const struct theme *theme) {
+    float alpha = theme->reduced_motion ? (phase == motion->phase) : phase_alpha(motion, phase, now);
     if (alpha <= 0)
         return;
     p.alpha *= alpha;
-    double age = phase == motion->phase ? now - motion->phase_at : 1;
-    const uint32_t light = 0xfaf7f5;
+    double age = !theme->reduced_motion && phase == motion->phase ? now - motion->phase_at : 1;
+    const uint32_t rgb = theme->glyph;
     switch (phase) {
     case STARTING: {
-        umber_command *arc = box(&p, UMBER_ARC, middle - 7.5f, center - 7.5f, 15, 15, 0, light, .88f);
+        umber_command *arc = box(&p, UMBER_ARC, middle - 7.5f, center - 7.5f, 15, 15, 0, rgb, .88f);
         arc->p[0] = 2 * p.scale;
-        arc->p[1] = (float)fmod(now * 1.25, 1);
+        arc->p[1] = theme->reduced_motion ? 0 : (float)fmod(now * 1.25, 1);
         arc->p[2] = .72f;
         break;
     }
@@ -241,28 +264,28 @@ static void glyph(struct paint p, const struct motion *motion, enum phase phase,
         for (int i = 0; i < LEVELS; i++) {
             float bar = motion->bars[i], half = 2 + 11.5f * bar;
             float x = middle + (i - LEVELS / 2) * 6.2f - 1.6f;
-            fill(&p, x, center - half, 3.2f, 2 * half, 1.6f, light, .55f + .45f * bar);
+            fill(&p, x, center - half, 3.2f, 2 * half, 1.6f, rgb, .55f + .45f * bar);
         }
         break;
     case PROCESSING:
         for (int i = 0; i < 3; i++) {
-            float wave = (float)sin(now * 5.5 - i * 1.1);
+            float wave = theme->reduced_motion ? 0 : (float)sin(now * 5.5 - i * 1.1);
             float r = 2.6f + .6f * wave;
             fill(&p, middle + (i - 1) * 11 - r, center - 2 * wave - r, 2 * r, 2 * r, r,
-                 light, .75f + .25f * wave);
+                 rgb, .75f + .25f * wave);
         }
         break;
     case DELIVERED: {
         float pop = 1 - .18f * cube(1 - clamp((float)(age / .140), 0, 1));
-        stroke(&p, middle - 4.4f * pop, center + 2.2f * pop, 8.5f * pop, 2.8f * pop, 45);
-        stroke(&p, middle + 3.4f * pop, center - .8f * pop, 16 * pop, 2.8f * pop, -48);
+        stroke(&p, middle - 4.4f * pop, center + 2.2f * pop, 8.5f * pop, 2.8f * pop, 45, theme->delivered_glyph);
+        stroke(&p, middle + 3.4f * pop, center - .8f * pop, 16 * pop, 2.8f * pop, -48, theme->delivered_glyph);
         break;
     }
     case FAILED: {
         float damping = 1 - clamp((float)(age / .180), 0, 1);
         float x = middle + 3 * damping * damping * (float)sin(age * 96);
-        fill(&p, x - 1.5f, center - 9, 3, 11, 1.5f, 0x7a7aff, 1);
-        fill(&p, x - 1.6f, center + 5, 3.2f, 3.2f, 1.6f, 0x7a7aff, 1);
+        fill(&p, x - 1.5f, center - 9, 3, 11, 1.5f, theme->failed_glyph, 1);
+        fill(&p, x - 1.6f, center + 5, 3.2f, 3.2f, 1.6f, theme->failed_glyph, 1);
         break;
     }
     case IDLE:
@@ -271,8 +294,9 @@ static void glyph(struct paint p, const struct motion *motion, enum phase phase,
     }
 }
 
-static bool caption(struct paint p, umber *g, struct motion *motion, double now) {
-    float appear = motion_caption_appear(motion, now);
+static bool caption(struct paint p, umber *g, struct motion *motion, double now,
+                    const struct theme *theme) {
+    float appear = theme->reduced_motion ? motion->caption_visible : motion_caption_appear(motion, now);
     if (!motion->caption[0] || appear <= 0)
         return false;
     struct drawing *d = p.drawing;
@@ -294,7 +318,7 @@ static bool caption(struct paint p, umber *g, struct motion *motion, double now)
     float text_width = d->extent.width / scale;
     float target = clamp(text_width + 22, 32, caption_max_width);
     motion->caption_target_width = target;
-    if (motion->caption_width <= 0)
+    if (theme->reduced_motion || motion->caption_width <= 0)
         motion->caption_width = target;
 
     float width = motion->caption_width;
@@ -302,14 +326,15 @@ static bool caption(struct paint p, umber *g, struct motion *motion, double now)
     float x = middle - width / 2;
     p.alpha *= appear;
 
-    shadow(&p, x, y, width, caption_h, 3, 9, .34f);
-    fill(&p, x, y, width, caption_h, caption_h / 2, 0x161211, .92f);
-    border(&p, x, y, width, caption_h, rgba(255, 255, 255, .12f));
+    shadow(&p, x, y, width, caption_h, 3, theme->shadow_blur * (9.f / 14),
+           theme->shadow_opacity * .85f, theme->light);
+    fill(&p, x, y, width, caption_h, caption_h / 2, theme->caption_surface, theme->caption_alpha);
+    border(&p, x, y, width, caption_h, theme->rim_idle | (uint32_t)31 << 24);
 
     float line = d->extent.line / scale;
     float text_box = fmaxf(width - 16, text_width) + 2;
     umber_command *c = box(&p, UMBER_TEXT, middle - text_width / 2, y + caption_h / 2 - line / 2,
-                           text_box, line, 0, 0xffffff, 1);
+                           text_box, line, 0, theme->text, 1);
     c->text = d->fitted;
     c->length = strlen(d->fitted);
     c->p[0] = size;
@@ -329,10 +354,13 @@ static bool caption(struct paint p, umber *g, struct motion *motion, double now)
 }
 
 umber_frame draw(struct drawing *drawing, umber *g, const struct status *status,
-                 struct motion *motion, float scale, double now) {
+                 struct motion *motion, float scale, double now, const struct theme *theme) {
+    const struct theme fallback = theme ? (struct theme){0} : theme_default_dark();
+    if (!theme)
+        theme = &fallback;
     (void)status;
     drawing->count = 0;
-    float alpha = motion_appear(motion, now);
+    float alpha = theme->reduced_motion ? motion->visible : motion_appear(motion, now);
     if (motion->phase == IDLE || alpha <= 0)
         return (umber_frame){0};
 
@@ -341,15 +369,16 @@ umber_frame draw(struct drawing *drawing, umber *g, const struct status *status,
         .x_offset = middle * scale, .y_offset = (center + 6 * (1 - alpha)) * scale,
     };
     float x = middle - pill_w / 2;
-    shadow(&p, x, pill_y, pill_w, pill_h, 3, 14, .40f);
-    fill(&p, x, pill_y, pill_w, pill_h, pill_h / 2, 0x161211, .94f);
-    umber_command *sheen = box(&p, UMBER_GRADIENT, x, pill_y, pill_w, pill_h, pill_h / 2, 0xffffff, .07f);
+    shadow(&p, x, pill_y, pill_w, pill_h, 3, theme->shadow_blur, theme->shadow_opacity, theme->light);
+    fill(&p, x, pill_y, pill_w, pill_h, pill_h / 2, theme->surface, theme->surface_alpha);
+    umber_command *sheen = box(&p, UMBER_GRADIENT, x, pill_y, pill_w, pill_h, pill_h / 2,
+                               0xffffff, theme->sheen_alpha);
     sheen->colour2 = 0xffffff;
     sheen->p[0] = 90;
-    border(&p, x, pill_y, pill_w, pill_h, rim(motion, now));
+    border(&p, x, pill_y, pill_w, pill_h, rim(motion, now, theme));
     for (enum phase phase = STARTING; phase < PHASE_COUNT; phase++)
-        glyph(p, motion, phase, now);
-    bool clipped = caption(p, g, motion, now);
+        glyph(p, motion, phase, now, theme);
+    bool clipped = caption(p, g, motion, now, theme);
 
     return (umber_frame){
         .commands = drawing->commands, .count = drawing->count,

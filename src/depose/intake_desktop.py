@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
+from .indicator_theme import resolve_theme, theme_packet
 from .intake_clipboard import paste_selection
 from .intake_rules import Command, Emacs, for_target
 
@@ -134,6 +135,9 @@ class Indicator:
         self.process = None
         self.channel = None
         self.restart_after = 0.
+        self.theme = theme_packet(resolve_theme({}, None))
+        self.preview_until = None
+        self.preview_theme = None
 
     def warm(self):
         import shutil
@@ -162,20 +166,51 @@ class Indicator:
                 return
         sender.setblocking(False)
         self.channel = sender
+        self._send(self.preview_theme or self.theme)
 
-    def update(self, state, *, level=None, text=None):
-        self.warm()
+    def _send(self, packet, *, droppable=False):
         if self.channel is None:
-            return
-        tail = " ".join((text or "").split()[-8:])[-220:]
-        packet = json.dumps({"state": state, "level": level, "text": tail}).encode()
+            return False
         try:
-            self.channel.send(packet)
+            self.channel.send(json.dumps(packet, ensure_ascii=False).encode())
+            return True
         except BlockingIOError:
-            if level is None:
+            if not droppable:
                 self.close()
         except OSError:
             self.close()
+        return False
+
+    def _status(self, state, level, text):
+        tail = " ".join((text or "").split()[-8:])[-220:]
+        return self._send({"state": state, "level": level, "text": tail}, droppable=level is not None)
+
+    def update(self, state, *, level=None, text=None):
+        self.finish_preview(hide=False)
+        self.warm()
+        self._status(state, level, text)
+
+    def set_theme(self, packet):
+        self.theme = packet
+        if self.preview_until is None:
+            self._send(packet)
+
+    def preview(self, phase, text, theme):
+        self.warm()
+        self.preview_theme = theme or self.theme
+        if self._send(self.preview_theme) and self._status(phase, None, text):
+            self.preview_until = time.monotonic() + 2.5
+            return True
+        self.finish_preview()
+        return False
+
+    def finish_preview(self, *, hide=True):
+        if self.preview_theme is None:
+            return
+        if hide:
+            self._status("idle", None, None)
+        self.preview_until = self.preview_theme = None
+        self._send(self.theme)
 
     def close(self):
         if self.channel:

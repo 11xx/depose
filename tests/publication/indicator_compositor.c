@@ -22,9 +22,9 @@ struct output {
 struct compositor {
     struct wl_display *display;
     struct wl_resource *surface, *layer, *pending, *callback, *buffer, *fractional, *viewport;
-    int scale;
+    int scale, margin;
     struct output outputs[2];
-    bool output_mode, skip_first_present;
+    bool output_mode, skip_first_present, theme_mode;
     bool configured, acked, input_region, destination, fractional_mode, oversized, closing;
 };
 
@@ -111,6 +111,7 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
     wl_shm_buffer_begin_access(buffer);
     const unsigned char *pixels = wl_shm_buffer_get_data(buffer);
     unsigned pill = pixels[(h * 80 / HEIGHT) * stride + (w / 2) * 4 + 3];
+    unsigned sample = pixels[(h * 80 / HEIGHT) * stride + (w * 185 / WIDTH) * 4 + 2];
     unsigned caption = pixels[(h * 32 / HEIGHT) * stride + (w / 2) * 4 + 3];
     uint32_t caption_hash = 2166136261u;
     for (int y = 0; y < h * 50 / HEIGHT; y++)
@@ -137,8 +138,11 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
         server->skip_first_present = false;
         puts("retried");
     }
-    printf("present %d %d %d %d %u %u %u\n", w, h, server->scale, !!server->callback,
+    printf("present %d %d %d %d %u %u %u", w, h, server->scale, !!server->callback,
            pill, caption, caption_hash);
+    if (server->theme_mode)
+        printf(" %d %u", server->margin, sample);
+    putchar('\n');
 }
 
 static void forget_surface(struct wl_resource *resource) {
@@ -222,8 +226,10 @@ static void layer_anchor(struct wl_client *client, struct wl_resource *resource,
 static void layer_margin(struct wl_client *client, struct wl_resource *resource,
                          int32_t top, int32_t right, int32_t bottom, int32_t left) {
     (void)client;
-    (void)resource;
-    assert(top == 0 && right == 0 && bottom == BOTTOM_MARGIN && left == 0);
+    struct compositor *server = wl_resource_get_user_data(resource);
+    assert(top == 0 && right == 0 && left == 0);
+    assert(server->theme_mode ? bottom >= 0 && bottom <= 400 : bottom == BOTTOM_MARGIN);
+    server->margin = bottom;
 }
 
 static void layer_keyboard(struct wl_client *client, struct wl_resource *resource, uint32_t keyboard) {
@@ -383,6 +389,7 @@ int main(int argc, char **argv) {
         .output_mode = strcmp(argv[1], "outputs") == 0,
         .skip_first_present = strcmp(argv[1], "skip") == 0,
         .oversized = strcmp(argv[1], "oversized") == 0,
+        .theme_mode = strcmp(argv[1], "theme") == 0,
     };
     assert(server.display && wl_display_init_shm(server.display) == 0);
     assert(wl_global_create(server.display, &wl_compositor_interface, server.output_mode ? 4 : 6,
