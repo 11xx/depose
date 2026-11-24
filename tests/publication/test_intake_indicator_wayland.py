@@ -228,7 +228,7 @@ def test_wayland_pacing_resize_auto_hide_and_idle_rss(binaries, vulkan, tmp_path
         client.send("starting")
         assert client.event() == "show"
         frame = client.present()
-        assert frame[:4] == (440, 104, 1, 1)
+        assert frame[:4] == (456, 140, 1, 1)
         client.quiet()
 
         client.send("recording", .8)
@@ -236,22 +236,22 @@ def test_wayland_pacing_resize_auto_hide_and_idle_rss(binaries, vulkan, tmp_path
         client.quiet()
         client.control("f")
         frame = client.present()
-        assert frame[:4] == (660, 156, 1, 1)
+        assert frame[:4] == (684, 210, 1, 1)
         client.send("processing")
         client.quiet()
         client.control("f")
-        assert client.present()[:4] == (660, 156, 1, 1)
+        assert client.present()[:4] == (684, 210, 1, 1)
 
         delivered_at = time.monotonic()
         client.send("delivered", text="texto café Ω")
         client.control("f")
         frame = client.settle(client.present())
-        assert frame[:4] == (660, 156, 1, 0)
+        assert frame[:4] == (684, 210, 1, 0)
         assert frame[4] > 200 and frame[5] > 200
         client.quiet()
 
         first_hide_frame = client.present()
-        assert first_hide_frame[:4] == (660, 156, 1, 1)
+        assert first_hide_frame[:4] == (684, 210, 1, 1)
         assert time.monotonic() - delivered_at >= 3.45
         assert client.event() == "hide"
         client.renderer_gone()
@@ -267,22 +267,22 @@ def test_wayland_integer_scale_closes_and_reopens(binaries, vulkan, tmp_path):
     with compositor_session(binaries, vulkan, tmp_path, "integer") as client:
         client.send("failed", text="Microphone unavailable")
         assert client.event() == "show"
-        assert client.present()[:4] == (880, 208, 2, 1)
+        assert client.present()[:4] == (912, 280, 2, 1)
         client.control("i")
         client.control("f")
-        assert client.settle(client.present())[:4] == (440, 104, 1, 0)
+        assert client.settle(client.present())[:4] == (456, 140, 1, 0)
 
         client.send("failed", text="Try again")
-        assert client.present()[:4] == (440, 104, 1, 0)
+        assert client.settle(client.present())[:4] == (456, 140, 1, 0)
         client.socket.send(b'{"state":"failed","level":null,"text":"\xed\xa0\x80"}')
-        assert client.present()[5] == 0
+        assert client.settle(client.present())[5] == 0
         client.control("c")
         assert client.event() == "closed"
         assert client.event() == "hide"
 
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (880, 208, 2, 1)
+        assert client.present()[:4] == (912, 280, 2, 1)
         client.send("idle")
         assert client.event() == "hide"
         client.renderer_gone()
@@ -292,11 +292,11 @@ def test_wayland_output_enter_leave_and_hot_unplug_on_v4(binaries, vulkan, tmp_p
     with compositor_session(binaries, vulkan, tmp_path, "outputs") as client:
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (880, 208, 2, 1)
+        assert client.present()[:4] == (912, 280, 2, 1)
         for command, scale in (("e", 3), ("l", 2), ("e", 3), ("u", 2), ("o", 1)):
             client.control(command)
             client.control("f")
-            assert client.present()[:4] == (440 * scale, 104 * scale, scale, 1)
+            assert client.present()[:4] == (456 * scale, 140 * scale, scale, 1)
         client.send("idle")
         assert client.event() == "hide"
         client.renderer_gone()
@@ -306,7 +306,7 @@ def test_wayland_closed_leaves_simultaneous_delivery_for_next_renderer(binaries,
     with compositor_session(binaries, vulkan, tmp_path, "fractional") as client:
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (440, 104, 1, 1)
+        assert client.present()[:4] == (456, 140, 1, 1)
         with client.pause_renderer():
             client.control("c")
             assert client.event() == "closed"
@@ -343,10 +343,10 @@ def test_wayland_skipped_present_retries_without_callback(binaries, skipping_hel
         client.send("starting")
         assert client.event() == "show"
         assert client.event(timeout=2) == "retried"
-        assert client.present()[:4] == (440, 104, 1, 0)
-        assert client.present()[:4] == (440, 104, 1, 1)
+        assert client.present()[:4] == (456, 140, 1, 0)
+        assert client.present()[:4] == (456, 140, 1, 1)
         client.control("f")
-        assert client.present()[:4] == (440, 104, 1, 1)
+        assert client.present()[:4] == (456, 140, 1, 1)
         client.send("idle")
         assert client.event() == "hide"
         client.renderer_gone()
@@ -377,7 +377,7 @@ def test_control_socket_is_closed_on_fontconfig_exec(binaries, vulkan, tmp_path)
     with compositor_session(binaries, vulkan, tmp_path, "integer", env) as client:
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (880, 208, 2, 1)
+        assert client.present()[:4] == (912, 280, 2, 1)
         assert report.read_text() == "sealed\n"
 
 
@@ -477,12 +477,12 @@ def test_wayland_caption_uses_deduplicated_cjk_fallback(binaries, vulkan, tmp_pa
     with compositor_session(binaries, vulkan, tmp_path, "fractional", env) as client:
         client.send("starting")
         assert client.event() == "show"
-        assert client.present()[:4] == (440, 104, 1, 1)
+        assert client.present()[:4] == (456, 140, 1, 1)
         client.send("delivered", text="漢")
         client.control("f")
         first = client.settle(client.present())
         client.send("delivered", text="字")
-        second = client.present()
+        second = client.settle(client.present())
         assert first[5] > 200 and second[5] > 200
         assert first[6] != second[6], "both CJK captions rendered the same missing glyph"
 
@@ -494,7 +494,7 @@ def test_wayland_churn(binaries, vulkan, tmp_path):
         for _ in range(runs):
             client.send("starting")
             assert client.event() == "show"
-            assert client.present()[:4] == (440, 104, 1, 1)
+            assert client.present()[:4] == (456, 140, 1, 1)
             client.send("idle")
             assert client.event() == "hide"
         client.renderer_gone()

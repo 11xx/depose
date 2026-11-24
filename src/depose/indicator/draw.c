@@ -4,7 +4,12 @@
 #include <string.h>
 
 static const double show_time = .140, hide_time = .120, blend_time = .100;
-static const float middle = WIDTH / 2.f, center = 70;
+static const double caption_show_time = .120, caption_hide_time = .100;
+static const float middle = WIDTH / 2.f, center = 80;
+static const float pill_y = 58, pill_w = 132, pill_h = 44;
+static const float caption_y = 18, caption_h = 28;
+static const float caption_max_width = WIDTH - 40, caption_text_max = WIDTH - 60;
+static const float caption_width_tau = .055f, caption_width_epsilon = .25f;
 
 static float clamp(float value, float min, float max) {
     return fminf(max, fmaxf(min, value));
@@ -24,6 +29,14 @@ float motion_appear(const struct motion *motion, double now) {
         return 1 - (1 - motion->appear_from) * cube(t);
     }
     return motion->appear_from * (1 - cube(progress(now, motion->visibility_at, hide_time)));
+}
+
+float motion_caption_appear(const struct motion *motion, double now) {
+    if (motion->caption_visible) {
+        float t = 1 - progress(now, motion->caption_at, caption_show_time);
+        return 1 - (1 - motion->caption_appear_from) * cube(t);
+    }
+    return motion->caption_appear_from * (1 - cube(progress(now, motion->caption_at, caption_hide_time)));
 }
 
 void motion_show(struct motion *motion, enum phase phase, double now) {
@@ -59,9 +72,45 @@ void motion_phase(struct motion *motion, enum phase phase, double now) {
     motion->phase_at = now;
 }
 
+static bool caption_width_animating(const struct motion *motion) {
+    return motion->caption_width > 0 && motion->caption_target_width > 0 &&
+           fabsf(motion->caption_target_width - motion->caption_width) >= caption_width_epsilon;
+}
+
 void motion_step(struct motion *motion, const struct status *status, double now) {
     float dt = clamp((float)(now - motion->last_frame), 0, .05f);
     motion->last_frame = now;
+
+    if (status->caption[0]) {
+        if (strcmp(motion->caption, status->caption) != 0)
+            memcpy(motion->caption, status->caption, strlen(status->caption) + 1);
+        if (!motion->caption_visible) {
+            if (now == motion->visibility_at && motion->visible) {
+                motion->caption_appear_from = 1;
+                motion->caption_at = now;
+            } else {
+                motion->caption_appear_from = motion_caption_appear(motion, now);
+                motion->caption_at = now;
+            }
+            motion->caption_visible = true;
+        }
+    } else if (motion->caption_visible) {
+        motion->caption_appear_from = motion_caption_appear(motion, now);
+        motion->caption_at = now;
+        motion->caption_visible = false;
+    } else if (motion->caption[0] && motion_caption_appear(motion, now) <= 0) {
+        motion->caption[0] = '\0';
+        motion->caption_width = 0;
+        motion->caption_target_width = 0;
+    }
+
+    if (caption_width_animating(motion)) {
+        float delta = motion->caption_target_width - motion->caption_width;
+        motion->caption_width += delta * -expm1f(-dt / caption_width_tau);
+        if (fabsf(motion->caption_target_width - motion->caption_width) < caption_width_epsilon)
+            motion->caption_width = motion->caption_target_width;
+    }
+
     if (status->phase != RECORDING)
         return;
     for (int i = 0; i < LEVELS; i++) {
@@ -78,6 +127,14 @@ bool motion_animated(const struct motion *motion, const struct status *status, d
     if (!motion->visible)
         return now < motion_hide_deadline(motion);
     if (now < motion->visibility_at + show_time)
+        return true;
+    if (motion->caption_visible && motion->caption_appear_from < 1 &&
+        now < motion->caption_at + caption_show_time)
+        return true;
+    if (!motion->caption_visible && motion->caption[0] &&
+        now < motion->caption_at + caption_hide_time)
+        return true;
+    if (caption_width_animating(motion))
         return true;
     switch (motion->phase) {
     case STARTING:
@@ -126,17 +183,26 @@ static void fill(struct paint *p, float x, float y, float w, float h, float r,
     box(p, UMBER_FILL, x, y, w, h, r, rgb, alpha);
 }
 
-static void shadow(struct paint *p, float x, float y, float w, float h, float blur, float alpha) {
-    box(p, UMBER_SHADOW, x, y + 4, w, h, h / 2, 0, alpha)->p[0] = blur * p->scale;
+static void shadow(struct paint *p, float x, float y, float w, float h, float dy,
+                   float blur, float alpha) {
+    box(p, UMBER_SHADOW, x, y + dy, w, h, h / 2, 0, alpha)->p[0] = blur * p->scale;
 }
 
 static void border(struct paint *p, float x, float y, float w, float h, uint32_t rgba) {
     box(p, UMBER_BORDER, x, y, w, h, h / 2, rgba & 0xffffff, (rgba >> 24) / 255.f)->p[0] = p->scale;
 }
 
+static float recording_energy(const struct motion *motion) {
+    float sum = 0;
+    for (int i = 0; i < LEVELS; i++)
+        sum += motion->bars[i];
+    return clamp(sum / LEVELS, 0, 1);
+}
+
 static uint32_t rim(const struct motion *motion, double now) {
-    static const float colours[PHASE_COUNT][4] = {
-        [STARTING] = {255, 255, 255, .16f}, [RECORDING] = {255, 255, 255, .16f},
+    const float recording_alpha = .16f + .18f * recording_energy(motion);
+    const float colours[PHASE_COUNT][4] = {
+        [STARTING] = {255, 255, 255, .16f}, [RECORDING] = {255, 255, 255, recording_alpha},
         [PROCESSING] = {202, 225, 255, .27f},
         [DELIVERED] = {92, 224, 160, .35f}, [FAILED] = {255, 107, 107, .38f},
     };
@@ -205,41 +271,66 @@ static void glyph(struct paint p, const struct motion *motion, enum phase phase,
     }
 }
 
-static void caption(struct paint *p, umber *g, const char *text) {
-    if (!text[0])
-        return;
-    struct drawing *d = p->drawing;
-    const float scale = p->scale, size = 13 * scale;
+static bool caption(struct paint p, umber *g, struct motion *motion, double now) {
+    float appear = motion_caption_appear(motion, now);
+    if (!motion->caption[0] || appear <= 0)
+        return false;
+    struct drawing *d = p.drawing;
+    const char *text = motion->caption;
+    const float scale = p.scale, size = 13 * scale;
     if (d->caption_scale != scale || strcmp(text, d->caption) != 0) {
         size_t length = strlen(text);
         memcpy(d->caption, text, length + 1);
         d->caption_scale = scale;
         d->fitted[0] = '\0';
-        if (!umber_ellipsize(g, text, length, size, 400, 0, (WIDTH - 44) * scale,
-                            UMBER_ELLIPSIZE_START, d->fitted, sizeof(d->fitted), NULL))
-            return;
-        d->extent = umber_measure(g, d->fitted, strlen(d->fitted), size, 400, 0, 0, NULL, 0);
+        d->extent = (umber_extent){0};
+        if (!umber_ellipsize(g, text, length, size, 400, 0, caption_text_max * scale,
+                             UMBER_ELLIPSIZE_START, d->fitted, sizeof(d->fitted), &d->extent))
+            return false;
     }
     if (!d->fitted[0])
-        return;
+        return false;
 
     float text_width = d->extent.width / scale;
-    float width = clamp(text_width + 22, 32, WIDTH - 24);
+    float target = clamp(text_width + 22, 32, caption_max_width);
+    motion->caption_target_width = target;
+    if (motion->caption_width <= 0)
+        motion->caption_width = target;
+
+    float width = motion->caption_width;
+    float y = caption_y + 4 * (1 - appear);
     float x = middle - width / 2;
-    shadow(p, x, 8, width, 28, 10, .40f);
-    fill(p, x, 8, width, 28, 14, 0x161211, .92f);
-    border(p, x, 8, width, 28, rgba(255, 255, 255, .12f));
+    p.alpha *= appear;
+
+    shadow(&p, x, y, width, caption_h, 3, 9, .34f);
+    fill(&p, x, y, width, caption_h, caption_h / 2, 0x161211, .92f);
+    border(&p, x, y, width, caption_h, rgba(255, 255, 255, .12f));
+
     float line = d->extent.line / scale;
-    umber_command *c = box(p, UMBER_TEXT, middle - text_width / 2, 22 - line / 2,
-                           width - 16, line, 0, 0xffffff, 1);
+    float text_box = fmaxf(width - 16, text_width) + 2;
+    umber_command *c = box(&p, UMBER_TEXT, middle - text_width / 2, y + caption_h / 2 - line / 2,
+                           text_box, line, 0, 0xffffff, 1);
     c->text = d->fitted;
     c->length = strlen(d->fitted);
     c->p[0] = size;
     c->p[1] = 400;
+
+    if (width + caption_width_epsilon < target) {
+        float clip_x = (x + 8 - middle) * scale + p.x_offset;
+        float clip_y = (y - center) * scale + p.y_offset;
+        d->clip[0] = (int32_t)floorf(clip_x);
+        d->clip[1] = (int32_t)floorf(clip_y);
+        d->clip[2] = (int32_t)ceilf(fmaxf(0, width - 16) * scale);
+        d->clip[3] = (int32_t)ceilf(caption_h * scale);
+        c->clip = 1;
+        return true;
+    }
+    return false;
 }
 
 umber_frame draw(struct drawing *drawing, umber *g, const struct status *status,
-                 const struct motion *motion, float scale, double now) {
+                 struct motion *motion, float scale, double now) {
+    (void)status;
     drawing->count = 0;
     float alpha = motion_appear(motion, now);
     if (motion->phase == IDLE || alpha <= 0)
@@ -249,16 +340,19 @@ umber_frame draw(struct drawing *drawing, umber *g, const struct status *status,
         .drawing = drawing, .scale = scale * (.94f + .06f * alpha), .alpha = alpha,
         .x_offset = middle * scale, .y_offset = (center + 6 * (1 - alpha)) * scale,
     };
-    float x = middle - 66;
-    shadow(&p, x, 48, 132, 44, 18, .48f);
-    fill(&p, x, 48, 132, 44, 22, 0x161211, .94f);
-    umber_command *sheen = box(&p, UMBER_GRADIENT, x, 48, 132, 44, 22, 0xffffff, .07f);
+    float x = middle - pill_w / 2;
+    shadow(&p, x, pill_y, pill_w, pill_h, 3, 14, .40f);
+    fill(&p, x, pill_y, pill_w, pill_h, pill_h / 2, 0x161211, .94f);
+    umber_command *sheen = box(&p, UMBER_GRADIENT, x, pill_y, pill_w, pill_h, pill_h / 2, 0xffffff, .07f);
     sheen->colour2 = 0xffffff;
     sheen->p[0] = 90;
-    border(&p, x, 48, 132, 44, rim(motion, now));
+    border(&p, x, pill_y, pill_w, pill_h, rim(motion, now));
     for (enum phase phase = STARTING; phase < PHASE_COUNT; phase++)
         glyph(p, motion, phase, now);
-    caption(&p, g, status->caption);
+    bool clipped = caption(p, g, motion, now);
 
-    return (umber_frame){.commands = drawing->commands, .count = drawing->count};
+    return (umber_frame){
+        .commands = drawing->commands, .count = drawing->count,
+        .clips = clipped ? drawing->clip : NULL, .clip_count = clipped ? 1 : 0,
+    };
 }

@@ -11,7 +11,7 @@
 #include "layer-shell.h"
 #include "viewporter.h"
 
-enum { WIDTH = 440, HEIGHT = 104, SERIAL = 41 };
+enum { WIDTH = 456, HEIGHT = 140, BOTTOM_MARGIN = 104, SERIAL = 41 };
 
 struct output {
     struct wl_global *global;
@@ -110,13 +110,20 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
     int stride = wl_shm_buffer_get_stride(buffer);
     wl_shm_buffer_begin_access(buffer);
     const unsigned char *pixels = wl_shm_buffer_get_data(buffer);
-    unsigned pill = pixels[(h * 70 / HEIGHT) * stride + (w / 2) * 4 + 3];
-    unsigned caption = pixels[(h * 22 / HEIGHT) * stride + (w / 2) * 4 + 3];
+    unsigned pill = pixels[(h * 80 / HEIGHT) * stride + (w / 2) * 4 + 3];
+    unsigned caption = pixels[(h * 32 / HEIGHT) * stride + (w / 2) * 4 + 3];
     uint32_t caption_hash = 2166136261u;
-    for (int y = 0; y < h * 36 / HEIGHT; y++)
+    for (int y = 0; y < h * 50 / HEIGHT; y++)
         for (int x = 0; x < w * 4; x++)
             caption_hash = (caption_hash ^ pixels[y * stride + x]) * 16777619u;
-    assert(pixels[3] == 0 && pixels[(h - 1) * stride + (w - 1) * 4 + 3] == 0);
+    for (int x = 0; x < w; x++) {
+        assert(pixels[x * 4 + 3] == 0);
+        assert(pixels[(h - 1) * stride + x * 4 + 3] == 0);
+    }
+    for (int y = 0; y < h; y++) {
+        assert(pixels[y * stride + 3] == 0);
+        assert(pixels[y * stride + (w - 1) * 4 + 3] == 0);
+    }
     wl_shm_buffer_end_access(buffer);
     wl_buffer_send_release(server->buffer);
     server->buffer = NULL;
@@ -216,7 +223,7 @@ static void layer_margin(struct wl_client *client, struct wl_resource *resource,
                          int32_t top, int32_t right, int32_t bottom, int32_t left) {
     (void)client;
     (void)resource;
-    assert(top == 0 && right == 0 && bottom == 130 && left == 0);
+    assert(top == 0 && right == 0 && bottom == BOTTOM_MARGIN && left == 0);
 }
 
 static void layer_keyboard(struct wl_client *client, struct wl_resource *resource, uint32_t keyboard) {

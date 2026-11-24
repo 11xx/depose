@@ -252,7 +252,7 @@ static bool show(struct pill *pill) {
     zwlr_layer_surface_v1_add_listener(pill->layer, &layer_events, pill);
     zwlr_layer_surface_v1_set_size(pill->layer, WIDTH, HEIGHT);
     zwlr_layer_surface_v1_set_anchor(pill->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
-    zwlr_layer_surface_v1_set_margin(pill->layer, 0, 0, 130, 0);
+    zwlr_layer_surface_v1_set_margin(pill->layer, 0, 0, BOTTOM_MARGIN, 0);
     zwlr_layer_surface_v1_set_keyboard_interactivity(
         pill->layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
 

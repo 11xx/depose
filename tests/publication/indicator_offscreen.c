@@ -41,6 +41,45 @@ static void animation(void) {
     motion_visible(&fast, false, 33);
     assert(fabs(motion_hide_deadline(&fast) - 33.12) < .00001);
     assert(motion_appear(&fast, 33.13) == 0);
+
+    // Smooth caption fade-in, width glide, and fade-out.
+    struct motion cap;
+    struct status live = {.phase = RECORDING};
+    motion_show(&cap, RECORDING, 0);
+    motion_step(&cap, &live, .20);
+    assert(motion_caption_appear(&cap, .20) == 0);
+    strcpy(live.caption, "hello");
+    motion_step(&cap, &live, .20);
+    assert(motion_caption_appear(&cap, .20) == 0);
+    assert(motion_caption_appear(&cap, .26) > .8f && motion_caption_appear(&cap, .26) < 1);
+    assert(motion_animated(&cap, &live, .26));
+    assert(motion_caption_appear(&cap, .32) == 1);
+    cap.caption_width = 70;
+    cap.caption_target_width = 180;
+    assert(motion_animated(&cap, &live, .35));
+    for (int i = 1; i <= 40; i++)
+        motion_step(&cap, &live, .32 + i / 60.);
+    assert(fabsf(cap.caption_width - 180) < .001f);
+    live.caption[0] = '\0';
+    motion_step(&cap, &live, 1.0);
+    assert(motion_animated(&cap, &live, 1.05));
+    assert(motion_caption_appear(&cap, 1.05) > 0 && motion_caption_appear(&cap, 1.05) < 1);
+    assert(cap.caption[0] != '\0');
+    motion_step(&cap, &live, 1.11);
+    assert(motion_caption_appear(&cap, 1.11) == 0);
+    assert(cap.caption[0] == '\0');
+    assert(!motion_animated(&cap, &live, 1.11));
+}
+
+static void assert_unclipped_border(const unsigned char *pixels, int width, int height) {
+    for (int x = 0; x < width; x++) {
+        assert(pixels[x * 4 + 3] == 0);
+        assert(pixels[((size_t)(height - 1) * width + x) * 4 + 3] == 0);
+    }
+    for (int y = 0; y < height; y++) {
+        assert(pixels[((size_t)y * width) * 4 + 3] == 0);
+        assert(pixels[((size_t)y * width + (width - 1)) * 4 + 3] == 0);
+    }
 }
 
 static const umber_command *find(umber_frame frame, umber_kind kind) {
@@ -70,19 +109,31 @@ static void phases(umber_backend *backend, umber *g, float scale) {
         struct motion motion;
         motion_show(&motion, phase, 0);
         status.levels[6] = 1;
+        motion_step(&motion, &status, 0);
         motion_step(&motion, &status, .25);
         umber_frame frame = draw(&drawing, g, &status, &motion, scale, .25);
         assert(frame.clear == 0 && frame.count == command_counts[phase]);
         if (phase != IDLE) {
             const umber_command *shadow = find(frame, UMBER_SHADOW);
-            assert(shadow && shadow->w == 132 * scale && shadow->y == 52 * scale && shadow->p[0] == 18 * scale);
+            assert(shadow && shadow->w == 132 * scale && shadow->y == 61 * scale && shadow->p[0] == 14 * scale);
             const umber_command *body = find(frame, UMBER_FILL);
-            assert(body && body->x == 154 * scale && body->y == 48 * scale && body->radii[0] == 22 * scale);
+            assert(body && body->x == 162 * scale && body->y == 58 * scale && body->radii[0] == 22 * scale);
             assert(find(frame, UMBER_GRADIENT) && find(frame, UMBER_BORDER));
         }
         if (phase == STARTING) {
             const umber_command *arc = find(frame, UMBER_ARC);
             assert(arc && arc->w == 15 * scale && arc->p[2] == .72f);
+        }
+        if (phase == RECORDING) {
+            const umber_command *active_rim = find(frame, UMBER_BORDER);
+            struct motion quiet;
+            struct status silent = {.phase = RECORDING};
+            motion_show(&quiet, RECORDING, 0);
+            motion_step(&quiet, &silent, .25);
+            struct drawing silent_drawing = {0};
+            umber_frame quiet_frame = draw(&silent_drawing, g, &silent, &quiet, scale, .25);
+            const umber_command *quiet_rim = find(quiet_frame, UMBER_BORDER);
+            assert(active_rim && quiet_rim && (active_rim->colour >> 24) > (quiet_rim->colour >> 24));
         }
         if (phase == DELIVERED) {
             const umber_command *text = find(frame, UMBER_TEXT);
@@ -91,7 +142,7 @@ static void phases(umber_backend *backend, umber *g, float scale) {
             const char *tail = "café Ω";
             assert(text->length >= strlen(tail));
             assert(strcmp(text->text + text->length - strlen(tail), tail) == 0);
-            assert(drawing.extent.width <= (WIDTH - 44) * scale);
+            assert(drawing.extent.width <= (WIDTH - 60) * scale);
         }
 
         umber_record record;
@@ -100,7 +151,7 @@ static void phases(umber_backend *backend, umber *g, float scale) {
         assert(umber_target_read(target, pixels, bytes));
         assert(record.texts_past_box == 0);
         assert((record.glyphs_drawn > 0) == (phase == DELIVERED));
-        assert(pixels[3] == 0 && pixels[bytes - 1] == 0);
+        assert_unclipped_border(pixels, width, height);
         unsigned covered = 0;
         for (size_t i = 0; i < bytes; i += 4) {
             unsigned char alpha = pixels[i + 3];
@@ -108,6 +159,25 @@ static void phases(umber_backend *backend, umber *g, float scale) {
             covered += alpha > 0;
         }
         assert((covered > 0) == (phase != IDLE));
+
+        if (phase == DELIVERED) {
+            // Verify the shadow stays unclipped during the initial downward slide-in too.
+            umber_frame entrance = draw(&drawing, g, &status, &motion, scale, .03);
+            umber_target_capture(target);
+            assert(umber_draw(g, target, &entrance, &record));
+            assert(umber_target_read(target, pixels, bytes));
+            assert_unclipped_border(pixels, width, height);
+
+            // Verify caption width expansion clips cleanly with zero texts_past_box.
+            motion.caption_width = 72;
+            umber_frame growing = draw(&drawing, g, &status, &motion, scale, .25);
+            assert(growing.clip_count == 1 && growing.clips != NULL);
+            umber_target_capture(target);
+            assert(umber_draw(g, target, &growing, &record));
+            assert(umber_target_read(target, pixels, bytes));
+            assert(record.texts_past_box == 0);
+            assert_unclipped_border(pixels, width, height);
+        }
     }
     free(pixels);
     umber_target_close(target);

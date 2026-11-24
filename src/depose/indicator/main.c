@@ -215,8 +215,11 @@ static void find_matches(int parent, umber_face *faces, int *count) {
     int pipe_fds[2];
     if (pipe2(pipe_fds, O_CLOEXEC) < 0)
         return;
+    pid_t supervisor = getpid();
     pid_t child = fork();
     if (child == 0) {
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != supervisor)
+            _exit(1);
         close(pipe_fds[0]);
         redirect(pipe_fds[1], STDOUT_FILENO);
         redirect(open("/dev/null", O_WRONLY | O_CLOEXEC), STDERR_FILENO);
