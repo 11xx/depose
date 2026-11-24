@@ -1,7 +1,11 @@
 """Build the optional native desktop indicator from its packaged sources."""
 
+import hashlib
+import json
 import os
 import shlex
+import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -9,7 +13,10 @@ from tempfile import TemporaryDirectory
 
 
 def pkg_config(*args):
-    return subprocess.check_output(["pkg-config", *args], text=True).strip()
+    local = str(Path.home() / ".local/lib/pkgconfig")
+    search = os.pathsep.join(filter(None, (os.environ.get("PKG_CONFIG_PATH"), local)))
+    return subprocess.check_output(["pkg-config", *args], text=True,
+                                   env={**os.environ, "PKG_CONFIG_PATH": search}).strip()
 
 
 def protocol_bindings(source):
@@ -22,14 +29,35 @@ def protocol_bindings(source):
     }
 
 
+_SOURCE = Path(__file__).with_name("indicator")
+_CUSTOMIZER = ("customize", "customize_wayland", "picker")
+
+
 def build(output):
-    source = Path(__file__).with_name("indicator")
-    bindings = protocol_bindings(source)
+    _build(output, ("main", "client"), layer_shell=True)
+
+
+def build_customizer(output):
+    _build(output, _CUSTOMIZER, layer_shell=False)
+
+
+def _build(output, sources, *, layer_shell):
+    bindings = protocol_bindings(_SOURCE)
+    if not layer_shell:
+        del bindings["layer-shell"]
     flags = shlex.split(pkg_config("--cflags", "--libs", "wayland-client", "json-c"))
     flags.extend(shlex.split(pkg_config("--static", "--cflags", "--libs", "umber")))
     output = Path(output).absolute()
-    with TemporaryDirectory(prefix=".depose-pill-", dir=output.parent) as temporary:
+    files = [_SOURCE / f"{name}.c" for name in (*sources, "draw", "theme")]
+    with TemporaryDirectory(prefix=".depose-indicator-", dir=output.parent) as temporary:
         work = Path(temporary)
+        if not layer_shell:
+            pairs = _customizer_presets()
+            literals = ",\n".join("    {" + ", ".join(json.dumps(json.dumps(theme)) for theme in pair) + "}"
+                                   for pair in pairs)
+            (work / "studio_presets.h").write_text(
+                "static const char *const studio_presets[][2] = {\n" + literals + "\n};\n",
+                encoding="ascii")
         generated = []
         for name, protocol in bindings.items():
             code = work / f"{name}.c"
@@ -39,10 +67,37 @@ def build(output):
         binary = work / output.name
         subprocess.run([
             *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-            "-I", work, source / "main.c", source / "client.c", source / "draw.c", source / "theme.c", *generated,
+            "-I", work, *files, *generated,
             "-o", binary, *flags,
         ], check=True)
         binary.replace(output)
+
+
+def _customizer_presets():
+    from .indicator_theme import PRESETS, SCHEMES, resolve_theme
+
+    return [[resolve_theme({"preset": preset, "appearance": scheme}, None) for scheme in SCHEMES]
+            for preset in PRESETS]
+
+
+def ensure_customizer():
+    name = "depose-indicator-customize"
+    if binary := shutil.which(Path(sys.argv[0]).absolute().with_name(name)) or shutil.which(name):
+        return Path(binary)
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update(json.dumps(_customizer_presets(), sort_keys=True).encode())
+    for file in sorted(_SOURCE.iterdir()):
+        if file.suffix in (".c", ".h") and file.stem in (*_CUSTOMIZER, "draw", "theme"):
+            digest.update(file.name.encode() + b"\0" + file.read_bytes())
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "depose" / "indicator"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = cache.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError("Indicator helper cache is not private")
+    output = cache / f"{name}-{digest.hexdigest()}"
+    if not output.is_file():
+        build_customizer(output)
+    return output
 
 
 if __name__ == "__main__":

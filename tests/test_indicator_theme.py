@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from depose import indicator_watch, intake_cli, intake_desktop
+from depose import cli, indicator_watch, intake_cli, intake_desktop
 from depose.indicator_theme import (
     DEFAULTS,
     PRESETS,
@@ -122,6 +122,42 @@ def test_missing_user_bus_disables_portal(tmp_path, monkeypatch):
         assert portal.fileno() == -1 and portal.scheme is None
     finally:
         portal.close()
+
+
+def test_cli_show_resolves_selected_sibling(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "indicator.toml"
+    save_config({"preset": "frost", "light": {"glyph": "#121212"}}, path)
+    monkeypatch.setattr(indicator_watch, "PortalWatcher",
+                        lambda: SimpleNamespace(scheme="light", close=lambda: None))
+    (tmp_path / "other.toml").touch()
+    assert cli.main(["dictation", "indicator", "show", "--json", "--config", str(tmp_path / "other.toml")]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["path"] == str(path)
+    assert result["portal_scheme"] == result["scheme"] == "light"
+    assert result["preset"] == "frost" and result["theme"]["glyph"] == "#121212"
+
+
+def test_customizer_actions_preview_over_socket_and_save_preferences(tmp_path, monkeypatch):
+    from depose import intake_pill
+
+    path = tmp_path / "indicator.toml"
+    theme = theme_packet(resolve_theme({"appearance": "light"}, None))
+    preview = {"action": "preview", "phase": "failed", "theme": theme}
+    config = {"preset": "rose", "light": {"surface": "#102030"}}
+    save = {"action": "save", "config": config}
+    commands = []
+    program = tmp_path / "customizer"
+    program.write_text(f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(preview)}' '{json.dumps(save)}'\n")
+    program.chmod(0o700)
+    (tmp_path / "settings.toml").touch()
+    monkeypatch.setenv("DEPOSE_CONFIG", str(tmp_path / "settings.toml"))
+    monkeypatch.setattr(intake_pill, "ensure_customizer", lambda: program)
+    monkeypatch.setattr(intake_cli, "exchange", commands.append)
+    monkeypatch.setattr(indicator_watch, "PortalWatcher",
+                        lambda: SimpleNamespace(scheme=None, close=lambda: None))
+    assert cli.main(["dictation", "indicator"]) == 0
+    assert commands == [preview]
+    assert load_config(path) == DEFAULTS | config
 
 
 def test_daemon_reloads_and_restores_latest_theme_after_preview(tmp_path, monkeypatch, capsys):

@@ -6,9 +6,15 @@ The recorder needs PipeWire-Pulse or PulseAudio, `parec`, FFmpeg with libopus, a
 
 The optional click-through indicator uses Wayland layer shell and Umber's Vulkan renderer on Linux 5.3 or later. The compositor paces animations on the output that displays the pill. The indicator follows fractional or preferred buffer scale when available and otherwise uses the largest integer scale of the outputs it occupies. The small resident helper starts a renderer for each visible interval and releases it when the pill hides. The renderer keeps a pipeline cache under `$XDG_CACHE_HOME/depose/umber` (default `~/.cache/depose/umber`). Captions use up to twelve faces from the system sans-serif fallback list supplied by `fc-match`. A readable font file named by `DEPOSE_INDICATOR_FONT` takes the first slot. If the intake process exits during font discovery, the helper cancels and reaps the lookup before exiting.
 
-Build it from an environment with Depose installed using `python -m depose.intake_pill ~/.local/bin/depose-intake-pill`, or prefix the command with `uv run` from the checkout. The destination directory must exist. The daemon looks beside the `depose` launcher first, then on its PATH. Editable installs and wheels carry the build sources. The build needs a C11 compiler, `pkg-config`, `wayland-scanner`, the Wayland protocols, Vulkan headers, and development files for Wayland, json-c and Umber with `umber_ellipsize` and `umber_vulkan_window_presented`. Umber's HarfBuzz dependency must be built with GLib disabled for a GLib-free binary. Set `PKG_CONFIG_PATH` for dependencies installed outside the system prefix. The runtime needs a Vulkan 1.3 driver that supports transparent Wayland surfaces, such as Mesa's software Vulkan driver. Rerun the build command when updating the helper. It generates bindings for the bundled [wlr-layer-shell protocol](https://github.com/swaywm/wlr-protocols/blob/master/unstable/wlr-layer-shell-unstable-v1.xml) and the system xdg-shell, viewporter and fractional scale protocols.
+## Customize the indicator
 
-## Indicator appearance
+`depose dictation indicator` opens the native Wayland customizer. Choose an appearance, edit either palette, and preview each dictation phase on a light or dark backdrop. **Test on Overlay** shows that sample on the desktop for about 2.5 seconds. Dictation takes precedence over the sample. **Save** applies your preferences to the running daemon. **Cancel** or Escape closes the window.
+
+```sh
+depose dictation indicator show --json
+depose dictation indicator preview delivered --text "Example transcript"
+depose dictation indicator build
+```
 
 The preferences live in `indicator.toml` beside the selected `config.toml` (normally `~/.config/depose/indicator.toml`). Both `--config` and `DEPOSE_CONFIG` select that directory. The daemon watches for edits and atomic replacements, and retains the last valid preferences when an edit fails validation. With system appearance, it follows the XDG Desktop Portal's light or dark preference and defaults to dark when the portal supplies none. The daemon keeps the desktop preference in memory.
 
@@ -25,7 +31,9 @@ surface = "#f6f7f9"
 surface_alpha = 0.94
 ```
 
-Appearance accepts `system`, `dark` and `light`. Presets are `default`, `frost`, `amber`, `emerald`, `rose` and `high-contrast`. Optional `[dark]` and `[light]` tables override the preset's `surface`, `caption_surface`, `text`, `glyph`, `rim_idle`, `rim_processing`, `rim_delivered`, `rim_failed`, `delivered_glyph` and `failed_glyph` as `#RRGGBB` colors. The surface and caption alpha values span 0.2–1, and `sheen_alpha` spans 0–0.5. The bottom margin accepts 0–400 logical pixels; shadow blur accepts 0–18 pixels and shadow opacity accepts 0–0.85. Reduced motion removes transitions and looping phase animations.
+Appearance accepts `system`, `dark` and `light`. Presets are `default`, `frost`, `amber`, `emerald`, `rose` and `high-contrast`. Optional `[dark]` and `[light]` tables override the preset's `surface`, `caption_surface`, `text`, `glyph`, `rim_idle`, `rim_processing`, `rim_delivered`, `rim_failed`, `delivered_glyph` and `failed_glyph` as `#RRGGBB` colors. The surface and caption alpha values span 0.2–1, and `sheen_alpha` spans 0–0.5. The bottom margin accepts 0–400 logical pixels (0–300 on the customizer slider); shadow blur accepts 0–18 pixels and shadow opacity accepts 0–0.85. Reduced motion removes transitions and looping phase animations.
+
+The `build [DIR]` command builds both native programs into `DIR`, which defaults to `~/.local/bin`. Depose looks beside its launcher, then on PATH, and builds the customizer in its private cache if needed. Editable installs and wheels carry the sources. Builds use a C11 compiler, `pkg-config`, `wayland-scanner`, the Wayland protocols, Vulkan headers, and development files for Wayland, json-c and Umber. For a GLib-free binary, supply HarfBuzz built with GLib disabled. Set `PKG_CONFIG_PATH` for dependencies installed outside the system and user prefixes. The overlay needs a Vulkan 1.3 driver that supports transparent Wayland surfaces, such as Mesa's software Vulkan driver. The daemon's optional portal watcher uses the system's `libsystemd.so.0` and a user session bus.
 
 ## Set up push-to-talk
 

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <linux/input-event-codes.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,8 +11,9 @@
 #include "fractional-scale.h"
 #include "layer-shell.h"
 #include "viewporter.h"
+#include "xdg-shell.h"
 
-enum { WIDTH = 456, HEIGHT = 140, BOTTOM_MARGIN = 104, SERIAL = 41 };
+enum { WIDTH = 456, HEIGHT = 140, BOTTOM_MARGIN = 104, SERIAL = 41, STUDIO_W = 760, STUDIO_H = 600 };
 
 struct output {
     struct wl_global *global;
@@ -22,9 +24,10 @@ struct output {
 struct compositor {
     struct wl_display *display;
     struct wl_resource *surface, *layer, *pending, *callback, *buffer, *fractional, *viewport;
+    struct wl_resource *xdg_surface, *toplevel, *pointer, *keyboard;
     int scale, margin;
     struct output outputs[2];
-    bool output_mode, skip_first_present, theme_mode;
+    bool output_mode, skip_first_present, theme_mode, customizer;
     bool configured, acked, input_region, destination, fractional_mode, oversized, closing;
 };
 
@@ -89,6 +92,21 @@ static void set_scale(struct wl_client *client, struct wl_resource *resource, in
 static void commit(struct wl_client *client, struct wl_resource *resource) {
     (void)client;
     struct compositor *server = wl_resource_get_user_data(resource);
+    if (!server->configured && server->customizer) {
+        assert(!server->buffer && !server->pending && server->toplevel && server->xdg_surface);
+        struct wl_array empty;
+        wl_array_init(&empty);
+        xdg_toplevel_send_configure(server->toplevel, STUDIO_W, STUDIO_H, &empty);
+        xdg_surface_send_configure(server->xdg_surface, SERIAL);
+        if (server->fractional)
+            wp_fractional_scale_v1_send_preferred_scale(server->fractional, 150);
+        else
+            wl_surface_send_preferred_buffer_scale(resource, 2);
+        puts("show");
+        server->configured = true;
+        wl_array_release(&empty);
+        return;
+    }
     if (!server->configured) {
         assert(!server->buffer && !server->pending && server->input_region && server->layer);
         assert(server->fractional_mode == server->destination);
@@ -105,9 +123,19 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
     }
     assert(server->buffer && server->acked);
     struct wl_shm_buffer *buffer = wl_shm_buffer_get(server->buffer);
-    assert(buffer && wl_shm_buffer_get_format(buffer) == WL_SHM_FORMAT_ARGB8888);
+    assert(buffer);
+    uint32_t format = wl_shm_buffer_get_format(buffer);
+    assert(format == WL_SHM_FORMAT_ARGB8888 || (server->customizer && format == WL_SHM_FORMAT_XRGB8888));
     int w = wl_shm_buffer_get_width(buffer), h = wl_shm_buffer_get_height(buffer);
     int stride = wl_shm_buffer_get_stride(buffer);
+    if (server->customizer) {
+        wl_buffer_send_release(server->buffer);
+        server->buffer = NULL;
+        server->callback = server->pending;
+        server->pending = NULL;
+        printf("studio %d %d %d %d\n", w, h, server->scale, !!server->callback);
+        return;
+    }
     wl_shm_buffer_begin_access(buffer);
     const unsigned char *pixels = wl_shm_buffer_get_data(buffer);
     unsigned pill = pixels[(h * 80 / HEIGHT) * stride + (w / 2) * 4 + 3];
@@ -162,6 +190,7 @@ static void forget_surface(struct wl_resource *resource) {
 static void destroy_surface(struct wl_client *client, struct wl_resource *resource) {
     struct compositor *server = wl_resource_get_user_data(resource);
     assert(!server->layer && !server->viewport && !server->fractional);
+    assert(!server->toplevel && !server->xdg_surface);
     destroy(client, resource);
 }
 
@@ -298,7 +327,8 @@ static void bind_fractional(struct wl_client *client, void *data, uint32_t versi
 static void set_destination(struct wl_client *client, struct wl_resource *resource, int32_t w, int32_t h) {
     (void)client;
     struct compositor *server = wl_resource_get_user_data(resource);
-    assert(w == WIDTH && h == HEIGHT);
+    assert(w == (server->customizer ? STUDIO_W : WIDTH));
+    assert(h == (server->customizer ? STUDIO_H : HEIGHT));
     server->destination = true;
 }
 
@@ -326,6 +356,123 @@ static void bind_viewporter(struct wl_client *client, void *data, uint32_t versi
     wl_resource_set_implementation(resource, &implementation, data, NULL);
 }
 
+static void forget_toplevel(struct wl_resource *resource) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    server->toplevel = NULL;
+}
+
+static void forget_xdg_surface(struct wl_resource *resource) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    server->xdg_surface = NULL;
+}
+
+static void set_title(struct wl_client *client, struct wl_resource *resource, const char *title) {
+    (void)client;
+    (void)resource;
+    assert(strcmp(title, "Dictation indicator") == 0);
+}
+
+static void set_app_id(struct wl_client *client, struct wl_resource *resource, const char *id) {
+    (void)client;
+    (void)resource;
+    assert(strcmp(id, "depose-indicator-customize") == 0);
+}
+
+static void set_min_size(struct wl_client *client, struct wl_resource *resource, int32_t w, int32_t h) {
+    (void)client;
+    (void)resource;
+    assert(w > 0 && h > 0);
+}
+
+static void get_toplevel(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    static const struct xdg_toplevel_interface implementation = {
+        .destroy = destroy, .set_title = set_title, .set_app_id = set_app_id, .set_min_size = set_min_size,
+    };
+    server->toplevel = wl_resource_create(client, &xdg_toplevel_interface, 1, id);
+    assert(server->toplevel);
+    wl_resource_set_implementation(server->toplevel, &implementation, server, forget_toplevel);
+}
+
+static void geometry(struct wl_client *client, struct wl_resource *resource, int32_t x, int32_t y,
+                     int32_t w, int32_t h) {
+    (void)client;
+    (void)resource;
+    assert(x == 0 && y == 0 && w == STUDIO_W && h == STUDIO_H);
+}
+
+static void get_xdg_surface(struct wl_client *client, struct wl_resource *resource, uint32_t id,
+                            struct wl_resource *surface) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    assert(surface == server->surface);
+    static const struct xdg_surface_interface implementation = {
+        .destroy = destroy, .get_toplevel = get_toplevel, .set_window_geometry = geometry,
+        .ack_configure = layer_ack,
+    };
+    server->xdg_surface = wl_resource_create(client, &xdg_surface_interface, 1, id);
+    assert(server->xdg_surface);
+    wl_resource_set_implementation(server->xdg_surface, &implementation, server, forget_xdg_surface);
+}
+
+static void bind_xdg(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    static const struct xdg_wm_base_interface implementation = {
+        .destroy = destroy, .get_xdg_surface = get_xdg_surface,
+    };
+    struct wl_resource *resource = wl_resource_create(client, &xdg_wm_base_interface, version, id);
+    assert(resource);
+    wl_resource_set_implementation(resource, &implementation, data, NULL);
+}
+
+static void get_pointer(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    server->pointer = wl_resource_create(client, &wl_pointer_interface, 1, id);
+    assert(server->pointer);
+}
+
+static void get_keyboard(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    server->keyboard = wl_resource_create(client, &wl_keyboard_interface, 1, id);
+    assert(server->keyboard);
+}
+
+static void bind_seat(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    static const struct wl_seat_interface implementation = {.get_pointer = get_pointer, .get_keyboard = get_keyboard};
+    struct wl_resource *resource = wl_resource_create(client, &wl_seat_interface, version, id);
+    assert(resource);
+    wl_resource_set_implementation(resource, &implementation, data, NULL);
+    wl_seat_send_capabilities(resource, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+}
+
+static void drag(struct compositor *server, int x, int y, int end_x, int end_y) {
+    assert(server->pointer && server->surface);
+    wl_pointer_send_enter(server->pointer, SERIAL, server->surface, wl_fixed_from_int(x), wl_fixed_from_int(y));
+    wl_pointer_send_button(server->pointer, SERIAL, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    wl_pointer_send_motion(server->pointer, 0, wl_fixed_from_int(end_x), wl_fixed_from_int(end_y));
+    wl_pointer_send_button(server->pointer, SERIAL, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+    wl_pointer_send_leave(server->pointer, SERIAL, server->surface);
+}
+
+static void key(struct compositor *server, uint32_t code) {
+    assert(server->keyboard && server->surface);
+    wl_keyboard_send_key(server->keyboard, SERIAL, 0, code, WL_KEYBOARD_KEY_STATE_PRESSED);
+    wl_keyboard_send_key(server->keyboard, SERIAL, 0, code, WL_KEYBOARD_KEY_STATE_RELEASED);
+}
+
+static void keys(struct compositor *server, bool save) {
+    struct wl_array empty;
+    wl_array_init(&empty);
+    wl_keyboard_send_enter(server->keyboard, SERIAL, server->surface, &empty);
+    if (save) {
+        for (int i = 0; i < 3; i++)
+            key(server, KEY_TAB);
+        key(server, KEY_ENTER);
+    } else {
+        key(server, KEY_ESC);
+    }
+    wl_keyboard_send_leave(server->keyboard, SERIAL, server->surface);
+    wl_array_release(&empty);
+}
+
 static int control(int fd, uint32_t mask, void *data) {
     struct compositor *server = data;
     char command;
@@ -335,6 +482,12 @@ static int control(int fd, uint32_t mask, void *data) {
         return 0;
     }
     switch (command) {
+    case 'L': drag(server, 650, 46, 650, 46); break;
+    case 'P': drag(server, 111, 320, 111, 320); break;
+    case 'D': drag(server, 550, 350, 644, 409); break;
+    case 'T': drag(server, 90, 577, 90, 577); break;
+    case 'S': keys(server, true); break;
+    case 'X': keys(server, false); break;
     case 'f':
         assert(server->callback);
         wl_callback_send_done(server->callback, 0);
@@ -385,7 +538,9 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct compositor server = {
         .display = wl_display_create(), .scale = 1,
-        .fractional_mode = strcmp(argv[1], "integer") != 0 && strcmp(argv[1], "outputs") != 0,
+        .fractional_mode = strcmp(argv[1], "integer") != 0 && strcmp(argv[1], "outputs") != 0 &&
+                           strcmp(argv[1], "studio-integer") != 0,
+        .customizer = strncmp(argv[1], "studio-", 7) == 0,
         .output_mode = strcmp(argv[1], "outputs") == 0,
         .skip_first_present = strcmp(argv[1], "skip") == 0,
         .oversized = strcmp(argv[1], "oversized") == 0,
@@ -394,7 +549,12 @@ int main(int argc, char **argv) {
     assert(server.display && wl_display_init_shm(server.display) == 0);
     assert(wl_global_create(server.display, &wl_compositor_interface, server.output_mode ? 4 : 6,
                             &server, bind_compositor));
-    assert(wl_global_create(server.display, &zwlr_layer_shell_v1_interface, 1, &server, bind_shell));
+    if (server.customizer) {
+        assert(wl_global_create(server.display, &xdg_wm_base_interface, 1, &server, bind_xdg));
+        assert(wl_global_create(server.display, &wl_seat_interface, 1, &server, bind_seat));
+    } else {
+        assert(wl_global_create(server.display, &zwlr_layer_shell_v1_interface, 1, &server, bind_shell));
+    }
     if (server.output_mode) {
         for (int i = 0; i < 2; i++) {
             struct output *output = &server.outputs[i];

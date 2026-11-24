@@ -8,6 +8,7 @@ import selectors
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 from contextlib import ExitStack, contextmanager
@@ -206,6 +207,100 @@ def _shutdown_pair():
         yield read, write
 
 
+def _indicator_commands(subs):
+    from .indicator_theme import PHASES
+
+    group = subs.add_parser("indicator", help="Customize and preview the dictation overlay")
+    actions = group.add_subparsers(dest="indicator_action")
+    actions.add_parser("customize", help="Open the native indicator customizer")
+    actions.add_parser("show", help="Show the configured and resolved palette").add_argument(
+        "--json", action="store_true")
+    preview = actions.add_parser("preview", help="Show a brief overlay sample")
+    preview.add_argument("phase", choices=PHASES, nargs="?", default="delivered")
+    preview.add_argument("--text", help="Sample caption", default=None)
+    build = actions.add_parser("build", help="Build the overlay and customizer")
+    build.add_argument("directory", metavar="DIR", type=Path, nargs="?", default=Path.home() / ".local/bin")
+
+
+def _customize(path, config, scheme):
+    from .indicator_theme import save_config, validate_config
+    from .intake_pill import ensure_customizer
+
+    options = json.dumps({"config": config, "portal_scheme": scheme})
+    with subprocess.Popen([ensure_customizer(), "--options", options],
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8") as window:
+        saved = None
+        try:
+            for line in window.stdout:
+                action = json.loads(line)
+                if action["action"] == "save":
+                    saved = validate_config(action["config"])
+                elif action["action"] == "preview":
+                    try:
+                        exchange(action)
+                    except (OSError, IntakeError) as exc:
+                        print(f"Dictation indicator preview: {exc}", file=sys.stderr)
+                else:
+                    raise ValueError("Unknown indicator customizer action")
+        except (KeyError, TypeError, ValueError) as exc:
+            window.terminate()
+            raise IntakeError("Invalid response from the indicator customizer") from exc
+        if window.wait():
+            raise IntakeError("Indicator customizer failed")
+    if saved is not None:
+        save_config(saved, path)
+
+
+def _indicator_main(args):
+    from .indicator_theme import config_path, load_config, resolve_theme
+    from .indicator_watch import PortalWatcher
+
+    action = args.indicator_action
+    if action == "build":
+        from .intake_pill import build, build_customizer
+
+        directory = args.directory.expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, compile_helper in (("depose-intake-pill", build), ("depose-indicator-customize", build_customizer)):
+            target = directory / name
+            compile_helper(target)
+            print(target)
+        return
+    if action == "preview":
+        text = args.text if args.text is not None else {
+            "processing": "Preparing transcript", "delivered": "Transcript delivered",
+            "failed": "Delivery failed",
+        }.get(args.phase, "")
+        if len(text) > 220:
+            raise ValueError("Preview text must be at most 220 characters")
+        print(json.dumps(exchange({"action": "preview", "phase": args.phase, "text": text})))
+        return
+
+    path = config_path().absolute()
+    config = load_config(path)
+    portal = PortalWatcher()
+    try:
+        scheme = portal.scheme
+    finally:
+        portal.close()
+    if action == "show":
+        theme = resolve_theme(config, scheme)
+        result = {"path": str(path), "appearance": config["appearance"], "preset": config["preset"],
+                  "portal_scheme": scheme, "scheme": theme["scheme"], "theme": theme}
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(path)
+            print(f"Portal {scheme or 'has no preference'}")
+            print(f"{config['appearance'].capitalize()} appearance resolves to {theme['scheme']}")
+            print(f"{config['preset']} preset")
+            for key, value in theme.items():
+                if key != "scheme":
+                    print(f"  {key} = {value}")
+        return
+    _customize(path, config, scheme)
+
+
 def main(argv):
     from . import keys
     from .cli import CONFIG_HELP
@@ -222,11 +317,15 @@ def main(argv):
     retry.add_argument("id")
     retry.add_argument("--accept-possible-charge", action="store_true")
     subs.add_parser("paste", help="Reinsert the latest transcript or a saved take by ID").add_argument("id", nargs="?")
+    _indicator_commands(subs)
     if not argv:
         parser.print_help()
         return 0
     args = parser.parse_args(argv)
     try:
+        if args.action == "indicator":
+            _indicator_main(args)
+            return 0
         if args.action == "units":
             print(Path(__file__).with_name("systemd"))
             return 0
@@ -254,6 +353,9 @@ def main(argv):
     except ProviderFailure as exc:
         print(f"depose dictation: {exc.problem.message}", file=sys.stderr)
         return 2
-    except (OSError, ValueError, IntakeError) as exc:
+    except subprocess.CalledProcessError:
+        print("depose dictation: indicator helper build failed", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RuntimeError, IntakeError) as exc:
         print(f"depose dictation: {exc}", file=sys.stderr)
         return 1

@@ -100,6 +100,30 @@ def vulkan():
 
 
 @pytest.fixture(scope="module")
+def customizer(tmp_path_factory, toolchain):
+    binary = tmp_path_factory.mktemp("customizer") / "customizer"
+    intake_pill.build_customizer(binary)
+    return binary
+
+
+@pytest.mark.parametrize(("scheme", "phase"), [("dark", "recording"), ("light", "delivered")])
+def test_customizer_offscreen_with_sync_validation(customizer, vulkan, tmp_path, scheme, phase):
+    font, env = vulkan
+    output = tmp_path / f"customizer-{scheme}.ppm"
+    result = subprocess.run([customizer, "--offscreen-ppm", output, "--scheme", scheme, "--phase", phase],
+                            env=dict(env, DEPOSE_INDICATOR_FONT=font), capture_output=True, text=True,
+                            check=True, timeout=20)
+    assert "Vulkan errors=0 warnings=0 texts_past_box=0" in result.stderr
+    assert "Validation Error" not in result.stderr and "Sanitizer" not in result.stderr
+    header = b"P6\n760 600\n255\n"
+    contents = output.read_bytes()
+    assert contents.startswith(header)
+    pixels = contents[len(header):]
+    assert len(pixels) == 760 * 600 * 3
+    assert len(set(pixels)) > 100
+
+
+@pytest.fixture(scope="module")
 def portal_binary(tmp_path_factory):
     if not shutil.which("dbus-daemon") or subprocess.run(["pkg-config", "--exists", "libsystemd"]).returncode:
         pytest.skip("Private D-Bus and systemd development files required")
@@ -263,6 +287,60 @@ def compositor_session(binaries, vulkan, tmp_path, mode, env_updates=None):
                     session = Session(server, pill, sender)
                     assert session.event() == "ready"
                     yield session
+            finally:
+                server.stdin.close()
+                assert server.wait(timeout=5) == 0
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("studio-fractional", "studio 950 750 1 1"),
+    ("studio-integer", "studio 1520 1200 2 1"),
+])
+def test_customizer_wayland_scale_pointer_preview_and_keyboard(customizer, binaries, vulkan, tmp_path, mode,
+                                                              expected):
+    with TemporaryDirectory(prefix="depose-wayland-") as runtime:
+        env = renderer_environment(vulkan, tmp_path, runtime)
+        with subprocess.Popen([binaries[1], mode], env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, bufsize=0) as server:
+            try:
+                with subprocess.Popen([customizer], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      bufsize=0) as window:
+                    try:
+                        session = Session(server, window, None)
+                        assert session.event() == "ready"
+                        assert session.event() == "show"
+                        assert session.event() == expected
+                        session.quiet()
+                        if mode == "studio-integer":
+                            session.control("X")
+                            stdout, stderr = window.communicate(timeout=5)
+                            assert not stdout
+                        else:
+                            session.control("s")
+                            session.control("f")
+                            assert session.event() == "studio 1140 900 1 1"
+                            for command in "LPDT":
+                                session.control(command)
+                                session.control("f")
+                                assert session.event() == "studio 1140 900 1 1"
+                            assert select.select([window.stdout], [], [], 3)[0]
+                            preview = json.loads(window.stdout.readline())
+                            assert preview["action"] == "preview" and preview["phase"] == "recording"
+                            theme = preview["theme"]
+                            assert theme["scheme"] == "light"
+                            assert theme["surface"] != resolve_theme({"preset": "frost"}, "light")["surface"]
+                            session.control("S")
+                            stdout, stderr = window.communicate(timeout=5)
+                            save = json.loads(stdout)
+                            assert save == {"action": "save", "config": {
+                                "preset": "frost", "light": {"surface": theme["surface"]}}}
+                        assert window.returncode == 0
+                        assert not any(marker in stderr for marker in (
+                            b"Validation Error", b"Validation Warning", b"runtime error:", b"Sanitizer")), stderr
+                    finally:
+                        if window.poll() is None:
+                            window.kill()
+                            window.wait(timeout=5)
             finally:
                 server.stdin.close()
                 assert server.wait(timeout=5) == 0
