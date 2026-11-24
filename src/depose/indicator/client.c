@@ -455,15 +455,7 @@ static bool open_graphics(struct pill *pill, const umber_face *faces, int face_c
             }
         }
     }
-    if (!pill->graphics)
-        return false;
-
-    struct motion preview;
-    motion_show(&preview, STARTING, 0);
-    motion_phase(&preview, DELIVERED, .15);
-    const struct status sample = {.phase = DELIVERED, .caption = "Dictation"};
-    umber_frame commands = draw(&pill->drawing, pill->graphics, &sample, &preview, 1, .2);
-    return umber_prepare(pill->graphics, &commands);
+    return pill->graphics != NULL;
 }
 
 enum wake { WAYLAND_ERROR, STOP, AGAIN, STATUS };
