@@ -430,7 +430,8 @@ static bool repaint(struct window *w, char *why, size_t size) {
     if (!resize(w, why, size))
         return false;
     double now = studio_now();
-    umber_frame frame = studio_frame(w->studio, w->graphics, w->pixel_width, w->pixel_height, now);
+    umber_frame frame = studio_frame(w->studio, w->graphics, w->pixel_width, w->pixel_height,
+                                     w->applied_scale / (float)SCALE_UNIT, now);
     bool animated = studio_animate(w->studio, now);
     if (animated && !w->retry) {
         w->frame = wl_surface_frame(w->surface);

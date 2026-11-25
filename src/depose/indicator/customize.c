@@ -41,7 +41,8 @@ struct studio {
     struct umber_picker picker;
     struct control_box controls[CONTROL_COUNT];
     umber_command commands[256];
-    int32_t clip[4];
+    int32_t clips[8];
+    uint32_t clip_count;
     uint32_t count;
     char slider_text[4][16];
 };
@@ -360,16 +361,38 @@ static void button(struct studio *s, umber *g, float scale, struct chrome c, enu
           primary ? (s->light ? OPAQUE(0xffffff) : OPAQUE(0x172032)) : c.ink);
 }
 
-static void pill_preview(struct studio *s, umber *g, float scale, double now) {
-    const float origin_x = (STUDIO_WIDTH - WIDTH) / 2, origin_y = 89;
+static void intersect_clip(int32_t out[4], const int32_t a[4], const int32_t b[4]) {
+    int32_t x0 = a[0] > b[0] ? a[0] : b[0];
+    int32_t y0 = a[1] > b[1] ? a[1] : b[1];
+    int32_t x1 = a[0] + a[2] < b[0] + b[2] ? a[0] + a[2] : b[0] + b[2];
+    int32_t y1 = a[1] + a[3] < b[1] + b[3] ? a[1] + a[3] : b[1] + b[3];
+    out[0] = x0;
+    out[1] = y0;
+    out[2] = x1 > x0 ? x1 - x0 : 0;
+    out[3] = y1 > y0 ? y1 - y0 : 0;
+}
+
+static void pill_preview(struct studio *s, umber *g, float ui_scale, float offset_x, float offset_y,
+                         float display_scale, double now, uint32_t *pill_begin, uint32_t *pill_end) {
     uint32_t from = s->backdrop ? OPAQUE(0xf0f4fb) : OPAQUE(0x252e41);
     uint32_t to = s->backdrop ? OPAQUE(0xccdaeb) : OPAQUE(0x111522);
     umber_command *stage = rect(s, UMBER_GRADIENT, 24, 82, 712, 153, 9, from);
     stage->colour2 = to;
     stage->p[0] = 30;
-    const struct chrome backdrop = chrome(s->backdrop);
-    button(s, g, scale, backdrop, BACKDROP_DARK, "Dark", (struct control_box){600, 94, 54, 25}, !s->backdrop, 0);
-    button(s, g, scale, backdrop, BACKDROP_LIGHT, "Light", (struct control_box){660, 94, 64, 25}, s->backdrop, 0);
+
+    float stage_x = 24 * ui_scale + offset_x;
+    float stage_y = 82 * ui_scale + offset_y;
+    float stage_w = 712 * ui_scale;
+    float stage_h = 153 * ui_scale;
+    s->clips[0] = (int32_t)floorf(stage_x);
+    s->clips[1] = (int32_t)floorf(stage_y);
+    s->clips[2] = (int32_t)ceilf(stage_x + stage_w) - s->clips[0];
+    s->clips[3] = (int32_t)ceilf(stage_y + stage_h) - s->clips[1];
+    s->clip_count = 1;
+
+    float pill_scale = display_scale > 0 ? display_scale : 1.f;
+    float pill_x = roundf(stage_x + (stage_w - WIDTH * pill_scale) / 2);
+    float pill_y = roundf(stage_y + (stage_h - HEIGHT * pill_scale) / 2);
 
     if (s->status.phase == RECORDING) {
         double t = s->theme.reduced_motion ? 1 : now - s->motion.phase_at;
@@ -379,18 +402,30 @@ static void pill_preview(struct studio *s, umber *g, float scale, double now) {
         }
     }
     motion_step(&s->motion, &s->status, now, &s->theme);
-    umber_frame frame = draw(&s->drawing, g, &s->status, &s->motion, 1, now, &s->theme);
+    umber_frame frame = draw(&s->drawing, g, &s->status, &s->motion, pill_scale, now, &s->theme);
     if (frame.clip_count) {
-        memcpy(s->clip, frame.clips, sizeof(s->clip));
-        s->clip[0] += (int32_t)origin_x;
-        s->clip[1] += (int32_t)origin_y;
+        int32_t caption_clip[4] = {
+            frame.clips[0] + (int32_t)lroundf(pill_x),
+            frame.clips[1] + (int32_t)lroundf(pill_y),
+            frame.clips[2],
+            frame.clips[3],
+        };
+        intersect_clip(&s->clips[4], &s->clips[0], caption_clip);
+        s->clip_count = 2;
     }
+    *pill_begin = s->count;
     for (uint32_t i = 0; i < frame.count; i++) {
         umber_command c = frame.commands[i];
-        c.x += origin_x;
-        c.y += origin_y;
+        c.x += pill_x;
+        c.y += pill_y;
+        c.clip = c.clip ? 2 : 1;
         s->commands[s->count++] = c;
     }
+    *pill_end = s->count;
+
+    const struct chrome backdrop = chrome(s->backdrop);
+    button(s, g, ui_scale, backdrop, BACKDROP_DARK, "Dark", (struct control_box){600, 94, 54, 25}, !s->backdrop, 0);
+    button(s, g, ui_scale, backdrop, BACKDROP_LIGHT, "Light", (struct control_box){660, 94, 64, 25}, s->backdrop, 0);
 }
 
 static void slider_ui(struct studio *s, struct chrome c, enum control id, const char *title,
@@ -471,11 +506,13 @@ static void editor(struct studio *s, umber *g, float scale, struct chrome c) {
         picker_control(s, c, PICK_ALPHA, s->picker.alpha_bar);
 }
 
-umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, double now) {
+umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, float display_scale, double now) {
     s->count = 0;
+    s->clip_count = 0;
     memset(s->controls, 0, sizeof(s->controls));
-    memset(s->clip, 0, sizeof(s->clip));
+    memset(s->clips, 0, sizeof(s->clips));
     float scale = fminf(w / (float)STUDIO_WIDTH, h / (float)STUDIO_HEIGHT);
+    float x = (w - STUDIO_WIDTH * scale) / 2, y = (h - STUDIO_HEIGHT * scale) / 2;
     struct chrome c = chrome(s->light);
     int appearance = choice(string(s->config, "appearance", "system"), appearance_ids, 3);
     label(s, "Dictation indicator", 24, 24, 240, 22, c.ink);
@@ -488,7 +525,8 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, double
                appearance == i, 0);
     button(s, graphics, scale, c, EDIT_DARK, "Dark Palette", (struct control_box){492, 33, 116, 30}, !s->light, 0);
     button(s, graphics, scale, c, EDIT_LIGHT, "Light Palette", (struct control_box){614, 33, 122, 30}, s->light, 0);
-    pill_preview(s, graphics, scale, now);
+    uint32_t pill_begin = 0, pill_end = 0;
+    pill_preview(s, graphics, scale, x, y, display_scale, now, &pill_begin, &pill_end);
     for (int i = 0; i < 5; i++)
         button(s, graphics, scale, c, PHASE_FIRST + i, phase_names[i],
                (struct control_box){24 + i * 144, 245, 136, 30}, s->status.phase == (enum phase)(STARTING + i), 0);
@@ -500,15 +538,9 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, double
     button(s, graphics, scale, c, CANCEL, "Cancel", (struct control_box){563, 562, 82, 28}, false, 0);
     button(s, graphics, scale, c, SAVE, "Save", (struct control_box){654, 562, 82, 28}, false, 0);
 
-    float x = (w - STUDIO_WIDTH * scale) / 2, y = (h - STUDIO_HEIGHT * scale) / 2;
-    bool clipped = s->clip[2] != 0;
-    if (clipped) {
-        s->clip[0] = lroundf(s->clip[0] * scale + x);
-        s->clip[1] = lroundf(s->clip[1] * scale + y);
-        s->clip[2] = lroundf(s->clip[2] * scale);
-        s->clip[3] = lroundf(s->clip[3] * scale);
-    }
     for (uint32_t i = 0; i < s->count; i++) {
+        if (i >= pill_begin && i < pill_end)
+            continue;
         umber_command *cmd = &s->commands[i];
         cmd->x = cmd->x * scale + x;
         cmd->y = cmd->y * scale + y;
@@ -521,7 +553,7 @@ umber_frame studio_frame(struct studio *s, umber *graphics, int w, int h, double
             cmd->p[0] *= scale;
     }
     return (umber_frame){.commands = s->commands, .count = s->count, .clear = c.background,
-                         .clips = clipped ? s->clip : NULL, .clip_count = clipped};
+                         .clips = s->clip_count ? s->clips : NULL, .clip_count = s->clip_count};
 }
 
 umber *studio_graphics(umber_backend *backend, char *why, size_t capacity) {
@@ -550,8 +582,8 @@ umber *studio_graphics(umber_backend *backend, char *why, size_t capacity) {
     return umber_open(backend, &face, 1, why, capacity);
 }
 
-static bool write_ppm(const char *path, umber_target *target) {
-    size_t size = STUDIO_WIDTH * STUDIO_HEIGHT * 4;
+static bool write_ppm(const char *path, umber_target *target, int width, int height) {
+    size_t size = (size_t)width * (size_t)height * 4;
     uint8_t *rgba = malloc(size);
     if (!rgba)
         return false;
@@ -559,7 +591,7 @@ static bool write_ppm(const char *path, umber_target *target) {
     if (umber_target_read(target, rgba, size)) {
         FILE *file = fopen(path, "wb");
         if (file) {
-            result = fprintf(file, "P6\n%d %d\n255\n", STUDIO_WIDTH, STUDIO_HEIGHT) > 0;
+            result = fprintf(file, "P6\n%d %d\n255\n", width, height) > 0;
             for (size_t i = 0; i < size && result; i += 4)
                 result = fwrite(rgba + i, 1, 3, file) == 3;
             if (fclose(file) != 0)
@@ -570,21 +602,20 @@ static bool write_ppm(const char *path, umber_target *target) {
     return result;
 }
 
-static int offscreen(struct studio *s, const char *path) {
+static int offscreen(struct studio *s, const char *path, int width, int height, float display_scale) {
     int result = 1;
     char why[512] = "";
     const umber_vulkan_options options = {.frames_in_flight = 1, .validation = true, .cpu_retry = true};
     umber_backend *backend = umber_vulkan_open(&options, why, sizeof(why));
     umber *graphics = backend ? studio_graphics(backend, why, sizeof(why)) : NULL;
-    umber_target *target = graphics ? umber_offscreen_target(backend, STUDIO_WIDTH, STUDIO_HEIGHT,
-                                                              why, sizeof(why)) : NULL;
+    umber_target *target = graphics ? umber_offscreen_target(backend, width, height, why, sizeof(why)) : NULL;
     if (target) {
-        studio_frame(s, graphics, STUDIO_WIDTH, STUDIO_HEIGHT, .30);
-        umber_frame frame = studio_frame(s, graphics, STUDIO_WIDTH, STUDIO_HEIGHT, .45);
+        studio_frame(s, graphics, width, height, display_scale, .30);
+        umber_frame frame = studio_frame(s, graphics, width, height, display_scale, .45);
         umber_record record;
         umber_target_capture(target);
         bool drawn = umber_draw(graphics, target, &frame, &record) && umber_finish(graphics, &record);
-        bool written = drawn && write_ppm(path, target);
+        bool written = drawn && write_ppm(path, target, width, height);
         umber_target_close(target);
         target = NULL;
         uint32_t errors = 0, warnings = 0;
@@ -607,6 +638,8 @@ int main(int argc, char **argv) {
     struct json_object *options = NULL;
     const char *output = NULL, *scheme = NULL;
     enum phase phase = RECORDING;
+    int width = STUDIO_WIDTH, height = STUDIO_HEIGHT;
+    float display_scale = 1.f;
     for (int i = 1; i < argc; i++) {
         if (i + 1 == argc)
             goto usage;
@@ -620,6 +653,16 @@ int main(int argc, char **argv) {
             const char *name = argv[++i];
             phase = STARTING + choice(name, phase_ids, 5);
             if (strcmp(name, phase_ids[phase - STARTING]) != 0)
+                goto usage;
+        } else if (strcmp(argv[i], "--size") == 0) {
+            char extra = 0;
+            if (sscanf(argv[++i], "%dx%d%c", &width, &height, &extra) != 2 ||
+                width < 1 || width > 8192 || height < 1 || height > 8192)
+                goto usage;
+        } else if (strcmp(argv[i], "--scale") == 0) {
+            char *end = NULL;
+            display_scale = strtof(argv[++i], &end);
+            if (!end || *end != '\0' || !isfinite(display_scale) || display_scale < .25f || display_scale > 8.f)
                 goto usage;
         } else if (!options && strcmp(argv[i], "--options") == 0) {
             options = json_tokener_parse(argv[++i]);
@@ -648,13 +691,13 @@ int main(int argc, char **argv) {
     double now = output ? 0 : studio_now();
     motion_show(&s.motion, phase, now);
     choose_phase(&s, phase, now);
-    int result = output ? offscreen(&s, output) : studio_window(&s);
+    int result = output ? offscreen(&s, output, width, height, display_scale) : studio_window(&s);
     json_object_put(s.config);
     json_object_put(options);
     return result;
 
 usage:
-    fprintf(stderr, "Usage: depose-indicator-customize [--offscreen-ppm PATH] [--scheme dark|light] [--phase PHASE]\n");
+    fprintf(stderr, "Usage: depose-indicator-customize [--offscreen-ppm PATH] [--scheme dark|light] [--phase PHASE] [--size WxH] [--scale S]\n");
     json_object_put(options);
     return 2;
 }

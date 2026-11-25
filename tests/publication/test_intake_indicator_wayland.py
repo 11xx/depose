@@ -123,6 +123,51 @@ def test_customizer_offscreen_with_sync_validation(customizer, vulkan, tmp_path,
     assert len(set(pixels)) > 100
 
 
+@pytest.mark.parametrize(("width", "height", "scale", "expected_w", "expected_h"), [
+    (760, 600, 1.0, 132, 44),
+    (1520, 1200, 1.0, 132, 44),
+    (640, 505, 1.0, 132, 44),
+    (1520, 1200, 2.0, 264, 88),
+])
+def test_customizer_pill_preview_tracks_display_scale_not_window_resize(
+    customizer, vulkan, tmp_path, width, height, scale, expected_w, expected_h,
+):
+    font, env = vulkan
+    output = tmp_path / f"customizer-{width}x{height}-{scale}.ppm"
+    options = json.dumps({"config": {"dark": {"surface": "#00ff00", "surface_alpha": 1.0, "sheen_alpha": 0.0}}})
+    result = subprocess.run(
+        [
+            customizer, "--offscreen-ppm", output, "--scheme", "dark", "--phase", "delivered",
+            "--size", f"{width}x{height}", "--scale", str(scale), "--options", options,
+        ],
+        env=dict(env, DEPOSE_INDICATOR_FONT=font), capture_output=True, text=True, check=True, timeout=20,
+    )
+    assert "Vulkan errors=0 warnings=0 texts_past_box=0" in result.stderr
+    header = f"P6\n{width} {height}\n255\n".encode()
+    contents = output.read_bytes()
+    assert contents.startswith(header)
+    pixels = contents[len(header):]
+    ui_scale = min(width / 760, height / 600)
+    offset_x = (width - 760 * ui_scale) / 2
+    offset_y = (height - 600 * ui_scale) / 2
+    x0 = max(0, int(24 * ui_scale + offset_x))
+    x1 = min(width, int((24 + 712) * ui_scale + offset_x) + 1)
+    y0 = max(0, int(82 * ui_scale + offset_y))
+    y1 = min(height, int((82 + 153) * ui_scale + offset_y) + 1)
+    min_x, max_x, min_y, max_y = width, -1, height, -1
+    for y in range(y0, y1):
+        row = y * width * 3
+        for x in range(x0, x1):
+            offset = row + x * 3
+            r, g, b = pixels[offset], pixels[offset + 1], pixels[offset + 2]
+            if g > 180 and r < 80 and b < 80:
+                min_x, max_x = min(min_x, x), max(max_x, x)
+                min_y, max_y = min(min_y, y), max(max_y, y)
+    assert max_x >= min_x and max_y >= min_y
+    assert abs((max_x - min_x + 1) - expected_w) <= 2
+    assert abs((max_y - min_y + 1) - expected_h) <= 2
+
+
 @pytest.fixture(scope="module")
 def portal_binary(tmp_path_factory):
     if not shutil.which("dbus-daemon") or subprocess.run(["pkg-config", "--exists", "libsystemd"]).returncode:
