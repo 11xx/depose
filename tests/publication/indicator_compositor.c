@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <wayland-server.h>
 
+#include "cursor-shape.h"
 #include "fractional-scale.h"
 #include "layer-shell.h"
 #include "viewporter.h"
@@ -23,9 +24,10 @@ struct output {
 
 struct compositor {
     struct wl_display *display;
-    struct wl_resource *surface, *layer, *pending, *callback, *buffer, *fractional, *viewport;
-    struct wl_resource *xdg_surface, *toplevel, *pointer, *keyboard;
+    struct wl_resource *surface, *cursor_surface, *cursor_buffer, *layer, *pending, *callback, *buffer;
+    struct wl_resource *fractional, *viewport, *xdg_surface, *toplevel, *pointer, *keyboard, *cursor_shape_device;
     int scale, margin;
+    uint32_t cursor_shape, cursor_set_count;
     struct output outputs[2];
     bool output_mode, skip_first_present, theme_mode, customizer;
     bool configured, acked, input_region, destination, fractional_mode, oversized, closing;
@@ -194,6 +196,35 @@ static void destroy_surface(struct wl_client *client, struct wl_resource *resour
     destroy(client, resource);
 }
 
+static void cursor_attach(struct wl_client *client, struct wl_resource *resource,
+                          struct wl_resource *buffer, int32_t x, int32_t y) {
+    (void)client;
+    assert(x == 0 && y == 0);
+    struct compositor *server = wl_resource_get_user_data(resource);
+    server->cursor_buffer = buffer;
+}
+
+static void cursor_scale(struct wl_client *client, struct wl_resource *resource, int32_t scale) {
+    (void)client; (void)resource;
+    assert(scale > 0);
+}
+
+static void cursor_commit(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    struct compositor *server = wl_resource_get_user_data(resource);
+    if (server->cursor_buffer) {
+        wl_buffer_send_release(server->cursor_buffer);
+        server->cursor_buffer = NULL;
+    }
+}
+
+static void forget_cursor_surface(struct wl_resource *resource) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    if (server->cursor_surface == resource)
+        server->cursor_surface = NULL;
+    server->cursor_buffer = NULL;
+}
+
 static void create_surface(struct wl_client *client, struct wl_resource *parent, uint32_t id) {
     struct compositor *server = wl_resource_get_user_data(parent);
     static const struct wl_surface_interface implementation = {
@@ -201,6 +232,18 @@ static void create_surface(struct wl_client *client, struct wl_resource *parent,
         .set_opaque_region = opaque_region, .set_input_region = input_region, .commit = commit,
         .set_buffer_scale = set_scale, .damage_buffer = damage,
     };
+    static const struct wl_surface_interface cursor_impl = {
+        .destroy = destroy, .attach = cursor_attach, .damage = damage, .frame = frame,
+        .set_opaque_region = opaque_region, .set_input_region = input_region, .commit = cursor_commit,
+        .set_buffer_scale = cursor_scale, .damage_buffer = damage,
+    };
+    if (server->surface && server->customizer && !server->cursor_surface) {
+        server->cursor_surface = wl_resource_create(client, &wl_surface_interface,
+                                                    wl_resource_get_version(parent), id);
+        assert(server->cursor_surface);
+        wl_resource_set_implementation(server->cursor_surface, &cursor_impl, server, forget_cursor_surface);
+        return;
+    }
     assert(!server->surface);
     server->surface = wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(parent), id);
     assert(server->surface);
@@ -423,10 +466,71 @@ static void bind_xdg(struct wl_client *client, void *data, uint32_t version, uin
     wl_resource_set_implementation(resource, &implementation, data, NULL);
 }
 
+static void pointer_set_cursor(struct wl_client *client, struct wl_resource *resource, uint32_t serial,
+                               struct wl_resource *surface, int32_t hotspot_x, int32_t hotspot_y) {
+    (void)client; (void)hotspot_x; (void)hotspot_y;
+    struct compositor *server = wl_resource_get_user_data(resource);
+    assert(serial == SERIAL);
+    assert(!surface || surface == server->cursor_surface);
+    server->cursor_set_count++;
+}
+
+static void forget_pointer(struct wl_resource *resource) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    if (server->pointer == resource)
+        server->pointer = NULL;
+}
+
 static void get_pointer(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
     struct compositor *server = wl_resource_get_user_data(resource);
+    static const struct wl_pointer_interface implementation = {
+        .set_cursor = pointer_set_cursor, .release = destroy,
+    };
     server->pointer = wl_resource_create(client, &wl_pointer_interface, 1, id);
     assert(server->pointer);
+    wl_resource_set_implementation(server->pointer, &implementation, server, forget_pointer);
+}
+
+static void set_cursor_shape(struct wl_client *client, struct wl_resource *resource,
+                             uint32_t serial, uint32_t shape) {
+    (void)client;
+    struct compositor *server = wl_resource_get_user_data(resource);
+    assert(serial == SERIAL);
+    server->cursor_shape = shape;
+}
+
+static void forget_cursor_shape(struct wl_resource *resource) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    if (server->cursor_shape_device == resource)
+        server->cursor_shape_device = NULL;
+}
+
+static void get_cursor_shape_pointer(struct wl_client *client, struct wl_resource *resource,
+                                     uint32_t id, struct wl_resource *pointer) {
+    struct compositor *server = wl_resource_get_user_data(resource);
+    assert(pointer == server->pointer);
+    static const struct wp_cursor_shape_device_v1_interface implementation = {
+        .destroy = destroy, .set_shape = set_cursor_shape,
+    };
+    server->cursor_shape_device = wl_resource_create(client, &wp_cursor_shape_device_v1_interface, 1, id);
+    assert(server->cursor_shape_device);
+    wl_resource_set_implementation(server->cursor_shape_device, &implementation, server, forget_cursor_shape);
+}
+
+static void get_cursor_shape_tablet(struct wl_client *client, struct wl_resource *resource,
+                                    uint32_t id, struct wl_resource *tool) {
+    (void)client; (void)resource; (void)id; (void)tool;
+    assert(false);
+}
+
+static void bind_cursor_shape(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    static const struct wp_cursor_shape_manager_v1_interface implementation = {
+        .destroy = destroy, .get_pointer = get_cursor_shape_pointer, .get_tablet_tool_v2 = get_cursor_shape_tablet,
+    };
+    struct wl_resource *resource = wl_resource_create(client, &wp_cursor_shape_manager_v1_interface,
+                                                      version < 1 ? version : 1, id);
+    assert(resource);
+    wl_resource_set_implementation(resource, &implementation, data, NULL);
 }
 
 static void get_keyboard(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
@@ -486,6 +590,42 @@ static int control(int fd, uint32_t mask, void *data) {
     case 'P': drag(server, 111, 320, 111, 320); break;
     case 'D': drag(server, 550, 350, 644, 409); break;
     case 'T': drag(server, 90, 577, 90, 577); break;
+    case '0':
+        assert(server->pointer && server->surface);
+        wl_pointer_send_enter(server->pointer, SERIAL, server->surface,
+                              wl_fixed_from_int(10), wl_fixed_from_int(10));
+        break;
+    case '1':
+        assert(server->pointer);
+        wl_pointer_send_motion(server->pointer, 0, wl_fixed_from_int(650), wl_fixed_from_int(46));
+        break;
+    case '2':
+        assert(server->pointer);
+        wl_pointer_send_motion(server->pointer, 0, wl_fixed_from_int(550), wl_fixed_from_int(350));
+        break;
+    case '3':
+        assert(server->pointer);
+        wl_pointer_send_motion(server->pointer, 0, wl_fixed_from_int(200), wl_fixed_from_int(443));
+        break;
+    case '4':
+        assert(server->pointer);
+        wl_pointer_send_button(server->pointer, SERIAL, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+        break;
+    case '5':
+        assert(server->pointer);
+        wl_pointer_send_button(server->pointer, SERIAL, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+        break;
+    case '6':
+        assert(server->pointer);
+        wl_pointer_send_axis(server->pointer, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(-15));
+        break;
+    case '7':
+        assert(server->pointer && server->surface);
+        wl_pointer_send_leave(server->pointer, SERIAL, server->surface);
+        break;
+    case 'q':
+        printf("cursor %u %u\n", server->cursor_shape, server->cursor_set_count);
+        break;
     case 'S': keys(server, true); break;
     case 'X': keys(server, false); break;
     case 'f':
@@ -552,6 +692,9 @@ int main(int argc, char **argv) {
     if (server.customizer) {
         assert(wl_global_create(server.display, &xdg_wm_base_interface, 1, &server, bind_xdg));
         assert(wl_global_create(server.display, &wl_seat_interface, 1, &server, bind_seat));
+        if (server.fractional_mode)
+            assert(wl_global_create(server.display, &wp_cursor_shape_manager_v1_interface, 1,
+                                    &server, bind_cursor_shape));
     } else {
         assert(wl_global_create(server.display, &zwlr_layer_shell_v1_interface, 1, &server, bind_shell));
     }

@@ -33,7 +33,7 @@ struct studio {
     struct theme theme;
     int portal_scheme;
     bool light, backdrop, accent_glyph, running;
-    enum control focus, pressed, sliding;
+    enum control focus, hover, pressed, sliding;
     int slot, preset;
     struct status status;
     struct motion motion;
@@ -48,7 +48,7 @@ struct studio {
 };
 
 struct chrome {
-    uint32_t background, ink, quiet, border, button, selected, focus, tint;
+    uint32_t background, ink, quiet, border, button, hover, hover_border, selected, focus, tint, tint_hover;
 };
 
 static const char *const scheme_ids[] = {"dark", "light"};
@@ -220,17 +220,33 @@ static void slider(struct studio *s, enum control id, float position) {
     s->theme = resolve(s, s->light);
 }
 
+static bool is_slider(enum control id) {
+    return id >= BLUR && id <= SHEEN;
+}
+
+static bool is_picker_bar(enum control id) {
+    return id == PICK_HUE || id == PICK_ALPHA;
+}
+
 static enum control hit(const struct studio *s, float x, float y) {
     for (enum control id = SYSTEM; id < CONTROL_COUNT; id++) {
         struct control_box b = s->controls[id];
-        if (b.w && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h)
+        if (!b.w)
+            continue;
+        float pad_x = is_slider(id) || is_picker_bar(id) ? 7.f : 0.f;
+        float pad_y = is_picker_bar(id) ? 3.f : 0.f;
+        if (x >= b.x - pad_x && x <= b.x + b.w + pad_x && y >= b.y - pad_y && y <= b.y + b.h + pad_y)
             return id;
     }
     return NO_CONTROL;
 }
 
+static void arrow(struct studio *s, enum control id, uint32_t key);
+
 bool studio_pointer(struct studio *s, float x, float y, int button) {
     if (button < 0) {
+        enum control prev = s->hover;
+        s->hover = hit(s, x, y);
         if (s->sliding) {
             slider(s, s->sliding, x);
             return true;
@@ -239,19 +255,21 @@ bool studio_pointer(struct studio *s, float x, float y, int button) {
             update_picker(s, s->picker.drag);
             return true;
         }
-        return false;
+        return s->hover != prev;
     } else if (button == 0) {
         enum control id = hit(s, x, y);
+        s->hover = id;
         if (s->pressed && s->pressed == id)
             activate(s, id);
         s->sliding = s->pressed = NO_CONTROL;
         umber_picker_pointer_up(&s->picker);
     } else {
         enum control id = hit(s, x, y);
+        s->hover = id;
         s->focus = id;
         if (umber_picker_pointer_down(&s->picker, x, y)) {
             update_picker(s, s->picker.drag);
-        } else if (id >= BLUR && id <= SHEEN) {
+        } else if (is_slider(id)) {
             s->sliding = id;
             slider(s, id, x);
         } else {
@@ -259,6 +277,41 @@ bool studio_pointer(struct studio *s, float x, float y, int button) {
         }
     }
     return true;
+}
+
+bool studio_pointer_leave(struct studio *s) {
+    bool changed = s->hover != NO_CONTROL || s->pressed != NO_CONTROL ||
+                   s->sliding != NO_CONTROL || s->picker.drag != PICKER_RELEASED;
+    s->hover = NO_CONTROL;
+    s->pressed = NO_CONTROL;
+    s->sliding = NO_CONTROL;
+    umber_picker_pointer_up(&s->picker);
+    return changed;
+}
+
+bool studio_scroll(struct studio *s, float delta) {
+    if (delta == 0 || s->sliding || s->picker.drag != PICKER_RELEASED)
+        return false;
+    if (!is_slider(s->hover) && !is_picker_bar(s->hover))
+        return false;
+    arrow(s, s->hover, delta < 0 ? KEY_RIGHT : KEY_LEFT);
+    return true;
+}
+
+enum studio_cursor studio_cursor(const struct studio *s) {
+    if (s->sliding || s->picker.drag == PICKER_HUE || s->picker.drag == PICKER_ALPHA)
+        return STUDIO_CURSOR_GRABBING;
+    if (s->picker.drag == PICKER_SV)
+        return STUDIO_CURSOR_CROSSHAIR;
+    if (s->pressed)
+        return STUDIO_CURSOR_POINTER;
+    if (s->hover == NO_CONTROL)
+        return STUDIO_CURSOR_DEFAULT;
+    if (s->hover == PICK_SV)
+        return STUDIO_CURSOR_CROSSHAIR;
+    if (is_slider(s->hover) || is_picker_bar(s->hover))
+        return STUDIO_CURSOR_GRAB;
+    return STUDIO_CURSOR_POINTER;
 }
 
 static void arrow(struct studio *s, enum control id, uint32_t key) {
@@ -314,9 +367,11 @@ bool studio_animate(const struct studio *s, double now) {
 
 static struct chrome chrome(bool light) {
     return light ? (struct chrome){OPAQUE(0xf4f5f8), OPAQUE(0x172032), OPAQUE(0x4c5970), OPAQUE(0xc8d0de),
-                                   OPAQUE(0xe9edf4), OPAQUE(0xd5e3f6), OPAQUE(0x285793), OPAQUE(0x244e88)} :
+                                   OPAQUE(0xe9edf4), OPAQUE(0xdfe6f2), OPAQUE(0x98a8c2), OPAQUE(0xd5e3f6),
+                                   OPAQUE(0x285793), OPAQUE(0x244e88), OPAQUE(0x1d4072)} :
                    (struct chrome){OPAQUE(0x151a24), OPAQUE(0xebf0fb), OPAQUE(0xb0bdd3), OPAQUE(0x414b61),
-                                   OPAQUE(0x222a3a), OPAQUE(0x303f57), OPAQUE(0x9bbff6), OPAQUE(0xa2c9ff)};
+                                   OPAQUE(0x222a3a), OPAQUE(0x2a3448), OPAQUE(0x5c6a86), OPAQUE(0x303f57),
+                                   OPAQUE(0x9bbff6), OPAQUE(0xa2c9ff), OPAQUE(0xb8d6ff)};
 }
 
 static umber_command *rect(struct studio *s, umber_kind kind, float x, float y, float w, float h,
@@ -343,9 +398,17 @@ static void button(struct studio *s, umber *g, float scale, struct chrome c, enu
                    struct control_box b, bool active, uint32_t swatch) {
     s->controls[id] = b;
     bool primary = id == SAVE;
-    rect(s, UMBER_FILL, b.x, b.y, b.w, b.h, 5,
-         primary ? c.tint : active || s->pressed == id ? c.selected : c.button);
-    outline(s, b, 5, s->focus == id ? c.focus : active ? c.tint : c.border);
+    bool hovered = s->hover == id && (!s->pressed || s->pressed == id) && !s->sliding &&
+                   s->picker.drag == PICKER_RELEASED;
+    bool down = s->pressed == id && s->hover == id;
+    uint32_t fill = primary ? (hovered || down ? c.tint_hover : c.tint) :
+                    active || down ? c.selected :
+                    hovered ? c.hover : c.button;
+    uint32_t border = s->focus == id ? c.focus :
+                      active || down ? c.tint :
+                      hovered ? c.hover_border : c.border;
+    rect(s, UMBER_FILL, b.x, b.y, b.w, b.h, 5, fill);
+    outline(s, b, 5, border);
     float inset = 9, width = b.w - inset - 3;
     if (swatch) {
         rect(s, UMBER_FILL, b.x + 7, b.y + (b.h - 12) / 2, 12, 12, 3, swatch);
@@ -443,9 +506,12 @@ static void slider_ui(struct studio *s, struct chrome c, enum control id, const 
     float x = 139, w = 262, t = fminf(1, value / max);
     struct control_box b = {x, y, w, 21};
     s->controls[id] = b;
+    bool hot = s->sliding == id || (s->hover == id && !s->sliding && !s->pressed && s->picker.drag == PICKER_RELEASED);
+    float thumb = hot ? 12.f : 10.f;
     rect(s, UMBER_FILL, x, y + 8, w, 4, 2, c.border);
-    rect(s, UMBER_FILL, x, y + 8, w * t, 4, 2, c.tint);
-    rect(s, UMBER_FILL, x + w * t - 5, y + 5, 10, 10, 5, c.tint);
+    rect(s, UMBER_FILL, x, y + 8, w * t, 4, 2, hot ? c.tint_hover : c.tint);
+    rect(s, UMBER_FILL, x + w * t - thumb / 2, y + 10 - thumb / 2, thumb, thumb, thumb / 2,
+         hot ? c.tint_hover : c.tint);
     if (s->focus == id)
         outline(s, (struct control_box){x - 8, y - 1, w + 16, 22}, 5, c.focus);
 }
@@ -484,8 +550,13 @@ static void editor(struct studio *s, umber *g, float scale, struct chrome c) {
         struct control_box b = {225, 515, 174, 24};
         s->controls[SHEEN] = b;
         float t = s->theme.sheen_alpha * 2;
+        bool hot = s->sliding == SHEEN ||
+                   (s->hover == SHEEN && !s->sliding && !s->pressed && s->picker.drag == PICKER_RELEASED);
+        float thumb = hot ? 12.f : 10.f;
         rect(s, UMBER_FILL, b.x, b.y + 11, b.w, 4, 2, c.border);
-        rect(s, UMBER_FILL, b.x + b.w * t - 5, b.y + 8, 10, 10, 5, c.tint);
+        rect(s, UMBER_FILL, b.x, b.y + 11, b.w * t, 4, 2, hot ? c.tint_hover : c.tint);
+        rect(s, UMBER_FILL, b.x + b.w * t - thumb / 2, b.y + 13 - thumb / 2, thumb, thumb, thumb / 2,
+             hot ? c.tint_hover : c.tint);
         snprintf(s->slider_text[3], sizeof(s->slider_text[3]), "%d%%", (int)lroundf(100 * s->theme.sheen_alpha));
         label(s, s->slider_text[3], 416, 518, 66, 13, c.quiet);
         if (s->focus == SHEEN)

@@ -38,7 +38,7 @@ def compile_c(output, *inputs, flags=()):
 def toolchain():
     if not all(shutil.which(tool) for tool in ("cc", "pkg-config", "wayland-scanner")):
         pytest.skip("native indicator compiler and protocol scanner required")
-    packages = ("wayland-client", "wayland-server", "wayland-protocols", "json-c", "umber")
+    packages = ("wayland-client", "wayland-cursor", "wayland-server", "wayland-protocols", "json-c", "umber")
     if subprocess.run(["pkg-config", "--exists", *packages]).returncode:
         pytest.skip("native indicator development libraries required")
 
@@ -379,6 +379,131 @@ def test_customizer_wayland_scale_pointer_preview_and_keyboard(customizer, binar
                             save = json.loads(stdout)
                             assert save == {"action": "save", "config": {
                                 "preset": "frost", "light": {"surface": theme["surface"]}}}
+                        assert window.returncode == 0
+                        assert not any(marker in stderr for marker in (
+                            b"Validation Error", b"Validation Warning", b"runtime error:", b"Sanitizer")), stderr
+                    finally:
+                        if window.poll() is None:
+                            window.kill()
+                            window.wait(timeout=5)
+            finally:
+                server.stdin.close()
+                assert server.wait(timeout=5) == 0
+
+
+def test_customizer_cursor_shapes_scroll_and_fallback(customizer, binaries, vulkan, tmp_path):
+    # Fractional mode advertises wp_cursor_shape_manager_v1; verify every semantic shape + scroll wheel.
+    with TemporaryDirectory(prefix="depose-wayland-") as runtime:
+        env = renderer_environment(vulkan, tmp_path, runtime)
+        with subprocess.Popen([binaries[1], "studio-fractional"], env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, bufsize=0) as server:
+            try:
+                with subprocess.Popen([customizer], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      bufsize=0) as window:
+                    try:
+                        session = Session(server, window, None)
+                        assert session.event() == "ready"
+                        assert session.event() == "show"
+                        assert session.event() == "studio 950 750 1 1"
+                        session.quiet()
+
+                        def query_cursor():
+                            session.control("q")
+                            line = session.event()
+                            assert line.startswith("cursor "), line
+                            _, shape, count = line.split()
+                            return int(shape), int(count)
+
+                        # Enter empty space -> default (1)
+                        session.control("0")
+                        time.sleep(.05)
+                        assert query_cursor() == (1, 0)
+
+                        # Move onto Light Palette button -> pointer (4)
+                        session.control("1")
+                        session.control("f")
+                        assert session.event() == "studio 950 750 1 1"
+                        assert query_cursor() == (4, 0)
+
+                        # Move onto SV picker -> crosshair (8)
+                        session.control("2")
+                        session.control("f")
+                        assert session.event() == "studio 950 750 1 1"
+                        assert query_cursor() == (8, 0)
+
+                        # Move onto Shadow blur slider -> grab (16)
+                        session.control("3")
+                        session.control("f")
+                        assert session.event() == "studio 950 750 1 1"
+                        assert query_cursor() == (16, 0)
+
+                        # Press on slider -> grabbing (17)
+                        session.control("4")
+                        session.control("f")
+                        assert session.event() == "studio 950 750 1 1"
+                        assert query_cursor() == (17, 0)
+
+                        # Release slider -> grab (16), then scroll wheel to nudge shadow_blur
+                        session.control("5")
+                        session.control("f")
+                        assert session.event() == "studio 950 750 1 1"
+                        assert query_cursor() == (16, 0)
+
+                        session.control("6")
+                        session.control("f")
+                        assert session.event() == "studio 950 750 1 1"
+
+                        # Leave and press Tab..Enter via Save flow or ESC -> save via Preview check
+                        session.control("7")
+                        session.control("f")
+                        assert session.event() == "studio 950 750 1 1"
+                        session.control("T")
+                        session.control("f")
+                        assert session.event() == "studio 950 750 1 1"
+                        assert select.select([window.stdout], [], [], 3)[0]
+                        preview = json.loads(window.stdout.readline())
+                        assert preview["action"] == "preview"
+                        # Clicking at x=200 on slider [139, 401] sets blur ~= 4.2, wheel up adds +0.5 -> ~4.7
+                        assert preview["theme"]["shadow_blur"] >= 4.5
+
+                        session.control("X")
+                        _, stderr = window.communicate(timeout=5)
+                        assert window.returncode == 0
+                        assert not any(marker in stderr for marker in (
+                            b"Validation Error", b"Validation Warning", b"runtime error:", b"Sanitizer")), stderr
+                    finally:
+                        if window.poll() is None:
+                            window.kill()
+                            window.wait(timeout=5)
+            finally:
+                server.stdin.close()
+                assert server.wait(timeout=5) == 0
+
+    # Integer mode omits wp_cursor_shape_manager_v1; verify wl_pointer.set_cursor fallback works cleanly.
+    with TemporaryDirectory(prefix="depose-wayland-") as runtime:
+        env = renderer_environment(vulkan, tmp_path, runtime)
+        with subprocess.Popen([binaries[1], "studio-integer"], env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, bufsize=0) as server:
+            try:
+                with subprocess.Popen([customizer], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      bufsize=0) as window:
+                    try:
+                        session = Session(server, window, None)
+                        assert session.event() == "ready"
+                        assert session.event() == "show"
+                        assert session.event() == "studio 1520 1200 2 1"
+                        session.quiet()
+                        session.control("0")
+                        session.control("1")
+                        session.control("f")
+                        assert session.event() == "studio 1520 1200 2 1"
+                        session.control("q")
+                        line = session.event()
+                        assert line.startswith("cursor "), line
+                        _, shape, count = line.split()
+                        assert int(shape) == 0 and int(count) >= 1
+                        session.control("X")
+                        _, stderr = window.communicate(timeout=5)
                         assert window.returncode == 0
                         assert not any(marker in stderr for marker in (
                             b"Validation Error", b"Validation Warning", b"runtime error:", b"Sanitizer")), stderr

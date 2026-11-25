@@ -1,6 +1,7 @@
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include "customize.h"
 
+#include "cursor-shape.h"
 #include "fractional-scale.h"
 #include "viewporter.h"
 #include "xdg-shell.h"
@@ -17,6 +18,7 @@
 #include <umber_vulkan.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <wayland-cursor.h>
 
 enum { SCALE_UNIT = 120 };
 
@@ -33,7 +35,9 @@ struct window {
     struct studio *studio;
     struct wl_display *display;
     struct wl_compositor *compositor;
+    struct wl_shm *shm;
     struct wl_surface *surface;
+    struct wl_surface *cursor_surface;
     struct wl_seat *seat;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
@@ -45,16 +49,20 @@ struct window {
     struct wp_viewport *viewport;
     struct wp_fractional_scale_manager_v1 *scales;
     struct wp_fractional_scale_v1 *fractional;
+    struct wp_cursor_shape_manager_v1 *cursor_shapes;
+    struct wp_cursor_shape_device_v1 *cursor_shape;
+    struct wl_cursor_theme *cursor_theme;
     struct monitor *monitors;
     umber_backend *backend;
     umber *graphics;
     umber_target *target;
     int width, height, pending_width, pending_height, pixel_width, pixel_height;
-    int applied_width, applied_height;
-    uint32_t fractional_scale, applied_scale, seat_name;
+    int applied_width, applied_height, cursor_theme_scale;
+    uint32_t fractional_scale, applied_scale, seat_name, pointer_serial;
     int preferred_scale;
-    float pointer_x, pointer_y;
-    bool configured, closed, dirty, retry, shift_left, shift_right;
+    float pointer_x, pointer_y, scroll_accum;
+    enum studio_cursor applied_cursor;
+    bool configured, closed, dirty, retry, shift_left, shift_right, pointer_inside, cursor_applied;
 };
 
 static void shell_ping(void *data, struct xdg_wm_base *shell, uint32_t serial) {
@@ -177,6 +185,98 @@ static const struct wl_output_listener output_events = {
     .geometry = output_geometry, .mode = output_mode, .done = output_done, .scale = output_scale,
 };
 
+static uint32_t scale_for(const struct window *w);
+
+static void ensure_cursor_shape(struct window *w) {
+    if (w->cursor_shapes && w->pointer && !w->cursor_shape)
+        w->cursor_shape = wp_cursor_shape_manager_v1_get_pointer(w->cursor_shapes, w->pointer);
+}
+
+static uint32_t shape_for(enum studio_cursor cursor) {
+    switch (cursor) {
+    case STUDIO_CURSOR_POINTER: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;
+    case STUDIO_CURSOR_CROSSHAIR: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR;
+    case STUDIO_CURSOR_GRAB: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB;
+    case STUDIO_CURSOR_GRABBING: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING;
+    case STUDIO_CURSOR_DEFAULT: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+    }
+    return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+}
+
+static struct wl_cursor *fallback_cursor(struct wl_cursor_theme *theme, enum studio_cursor cursor) {
+    static const char *const names[][3] = {
+        [STUDIO_CURSOR_DEFAULT] = {"default", "left_ptr", NULL},
+        [STUDIO_CURSOR_POINTER] = {"pointer", "hand2", "left_ptr"},
+        [STUDIO_CURSOR_CROSSHAIR] = {"crosshair", "tcross", "left_ptr"},
+        [STUDIO_CURSOR_GRAB] = {"grab", "openhand", "hand2"},
+        [STUDIO_CURSOR_GRABBING] = {"grabbing", "closedhand", "hand2"},
+    };
+    for (int i = 0; i < 3 && names[cursor][i]; i++) {
+        struct wl_cursor *found = wl_cursor_theme_get_cursor(theme, names[cursor][i]);
+        if (found && found->image_count)
+            return found;
+    }
+    return wl_cursor_theme_get_cursor(theme, "left_ptr");
+}
+
+static int cursor_base_size(void) {
+    const char *env = getenv("XCURSOR_SIZE");
+    if (!env || !*env)
+        return 24;
+    char *end = NULL;
+    long size = strtol(env, &end, 10);
+    return end && *end == '\0' && size >= 8 && size <= 128 ? (int)size : 24;
+}
+
+static void apply_cursor(struct window *w) {
+    if (!w->pointer || !w->pointer_inside)
+        return;
+    ensure_cursor_shape(w);
+    enum studio_cursor want = studio_cursor(w->studio);
+    if (w->cursor_applied && w->applied_cursor == want)
+        return;
+    if (w->cursor_shape) {
+        wp_cursor_shape_device_v1_set_shape(w->cursor_shape, w->pointer_serial, shape_for(want));
+        w->applied_cursor = want;
+        w->cursor_applied = true;
+        return;
+    }
+    if (!w->shm || !w->compositor)
+        return;
+    int scale = (int)((scale_for(w) + SCALE_UNIT - 1) / SCALE_UNIT);
+    if (scale < 1)
+        scale = 1;
+    if (!w->cursor_theme || w->cursor_theme_scale != scale) {
+        if (w->cursor_theme)
+            wl_cursor_theme_destroy(w->cursor_theme);
+        w->cursor_theme = wl_cursor_theme_load(getenv("XCURSOR_THEME"), cursor_base_size() * scale, w->shm);
+        w->cursor_theme_scale = scale;
+    }
+    if (!w->cursor_theme)
+        return;
+    struct wl_cursor *cursor = fallback_cursor(w->cursor_theme, want);
+    if (!cursor || !cursor->image_count)
+        return;
+    struct wl_cursor_image *image = cursor->images[0];
+    struct wl_buffer *buffer = wl_cursor_image_get_buffer(image);
+    if (!buffer)
+        return;
+    if (!w->cursor_surface)
+        w->cursor_surface = wl_compositor_create_surface(w->compositor);
+    if (!w->cursor_surface)
+        return;
+    if (wl_surface_get_version(w->cursor_surface) >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION)
+        wl_surface_set_buffer_scale(w->cursor_surface, scale);
+    wl_surface_attach(w->cursor_surface, buffer, 0, 0);
+    wl_surface_damage(w->cursor_surface, 0, 0, (int32_t)image->width, (int32_t)image->height);
+    wl_surface_commit(w->cursor_surface);
+    wl_pointer_set_cursor(w->pointer, w->pointer_serial, w->cursor_surface,
+                          (int32_t)(image->hotspot_x / (uint32_t)scale),
+                          (int32_t)(image->hotspot_y / (uint32_t)scale));
+    w->applied_cursor = want;
+    w->cursor_applied = true;
+}
+
 static void pointer_at(struct window *w, wl_fixed_t x, wl_fixed_t y) {
     w->pointer_x = (float)wl_fixed_to_double(x);
     w->pointer_y = (float)wl_fixed_to_double(y);
@@ -192,32 +292,56 @@ static void pointer_input(struct window *w, int button) {
 
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
                           struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) {
-    (void)pointer; (void)serial; (void)surface;
-    pointer_at(data, x, y);
+    (void)pointer; (void)surface;
+    struct window *w = data;
+    w->pointer_serial = serial;
+    w->pointer_inside = true;
+    w->cursor_applied = false;
+    w->scroll_accum = 0;
+    pointer_at(w, x, y);
+    pointer_input(w, -1);
+    apply_cursor(w);
 }
 
 static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface) {
     (void)pointer; (void)serial; (void)surface;
     struct window *w = data;
-    studio_pointer(w->studio, -1, -1, 0);
-    w->dirty = true;
+    w->pointer_inside = false;
+    w->cursor_applied = false;
+    w->scroll_accum = 0;
+    w->dirty |= studio_pointer_leave(w->studio);
 }
 
 static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
     (void)pointer; (void)time;
-    pointer_at(data, x, y);
-    pointer_input(data, -1);
+    struct window *w = data;
+    pointer_at(w, x, y);
+    pointer_input(w, -1);
+    apply_cursor(w);
 }
 
 static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t serial, uint32_t time,
                            uint32_t button, uint32_t state) {
     (void)pointer; (void)serial; (void)time;
-    if (button == BTN_LEFT)
-        pointer_input(data, state == WL_POINTER_BUTTON_STATE_PRESSED);
+    struct window *w = data;
+    if (button == BTN_LEFT) {
+        pointer_input(w, state == WL_POINTER_BUTTON_STATE_PRESSED);
+        apply_cursor(w);
+    }
 }
 
 static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis, wl_fixed_t value) {
-    (void)data; (void)pointer; (void)time; (void)axis; (void)value;
+    (void)pointer; (void)time;
+    struct window *w = data;
+    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL || !w->configured)
+        return;
+    w->scroll_accum += (float)wl_fixed_to_double(value);
+    while (fabsf(w->scroll_accum) >= 10.f) {
+        float step = w->scroll_accum > 0 ? 10.f : -10.f;
+        w->scroll_accum -= step;
+        w->dirty |= studio_scroll(w->studio, step);
+    }
+    apply_cursor(w);
 }
 
 static const struct wl_pointer_listener pointer_events = {
@@ -277,9 +401,16 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t capabil
         if (!w->pointer) {
             w->pointer = wl_seat_get_pointer(seat);
             wl_pointer_add_listener(w->pointer, &pointer_events, w);
+            ensure_cursor_shape(w);
         }
     } else if (w->pointer) {
-        studio_pointer(w->studio, -1, -1, 0);
+        w->pointer_inside = false;
+        w->cursor_applied = false;
+        w->dirty |= studio_pointer_leave(w->studio);
+        if (w->cursor_shape) {
+            wp_cursor_shape_device_v1_destroy(w->cursor_shape);
+            w->cursor_shape = NULL;
+        }
         wl_pointer_destroy(w->pointer);
         w->pointer = NULL;
     }
@@ -302,6 +433,8 @@ static void globals(void *data, struct wl_registry *registry, uint32_t name, con
     struct window *w = data;
     if (strcmp(interface, wl_compositor_interface.name) == 0)
         w->compositor = wl_registry_bind(registry, name, &wl_compositor_interface, version < 6 ? version : 6);
+    else if (strcmp(interface, wl_shm_interface.name) == 0)
+        w->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
     else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
         w->shell = wl_registry_bind(registry, name, &xdg_wm_base_interface, 1);
         xdg_wm_base_add_listener(w->shell, &shell_events, w);
@@ -309,7 +442,10 @@ static void globals(void *data, struct wl_registry *registry, uint32_t name, con
         w->viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
     else if (strcmp(interface, wp_fractional_scale_manager_v1_interface.name) == 0)
         w->scales = wl_registry_bind(registry, name, &wp_fractional_scale_manager_v1_interface, 1);
-    else if (strcmp(interface, wl_seat_interface.name) == 0 && !w->seat) {
+    else if (strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0) {
+        w->cursor_shapes = wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 1);
+        ensure_cursor_shape(w);
+    } else if (strcmp(interface, wl_seat_interface.name) == 0 && !w->seat) {
         w->seat_name = name;
         w->seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
         wl_seat_add_listener(w->seat, &seat_events, w);
@@ -432,6 +568,13 @@ static bool repaint(struct window *w, char *why, size_t size) {
     double now = studio_now();
     umber_frame frame = studio_frame(w->studio, w->graphics, w->pixel_width, w->pixel_height,
                                      w->applied_scale / (float)SCALE_UNIT, now);
+    bool hover_changed = false;
+    if (w->pointer_inside) {
+        float scale = fminf(w->width / (float)STUDIO_WIDTH, w->height / (float)STUDIO_HEIGHT);
+        float x = (w->width - STUDIO_WIDTH * scale) / 2, y = (w->height - STUDIO_HEIGHT * scale) / 2;
+        hover_changed = studio_pointer(w->studio, (w->pointer_x - x) / scale, (w->pointer_y - y) / scale, -1);
+        apply_cursor(w);
+    }
     bool animated = studio_animate(w->studio, now);
     if (animated && !w->retry) {
         w->frame = wl_surface_frame(w->surface);
@@ -443,7 +586,7 @@ static bool repaint(struct window *w, char *why, size_t size) {
         return false;
     }
     bool presented = umber_vulkan_window_presented(w->target);
-    w->dirty = !presented || (w->retry && animated);
+    w->dirty = !presented || hover_changed || (w->retry && animated);
     w->retry = !presented;
     if (!presented)
         cancel_frame(w);
@@ -500,6 +643,18 @@ static void close_window(struct window *w) {
     umber_target_close(w->target);
     umber_close(w->graphics);
     umber_backend_close(w->backend);
+    if (w->seat) {
+        seat_capabilities(w, w->seat, 0);
+        wl_seat_destroy(w->seat);
+    }
+    if (w->cursor_shape)
+        wp_cursor_shape_device_v1_destroy(w->cursor_shape);
+    if (w->cursor_shapes)
+        wp_cursor_shape_manager_v1_destroy(w->cursor_shapes);
+    if (w->cursor_surface)
+        wl_surface_destroy(w->cursor_surface);
+    if (w->cursor_theme)
+        wl_cursor_theme_destroy(w->cursor_theme);
     if (w->fractional)
         wp_fractional_scale_v1_destroy(w->fractional);
     if (w->viewport)
@@ -510,10 +665,6 @@ static void close_window(struct window *w) {
         xdg_surface_destroy(w->xdg_surface);
     if (w->surface)
         wl_surface_destroy(w->surface);
-    if (w->seat) {
-        seat_capabilities(w, w->seat, 0);
-        wl_seat_destroy(w->seat);
-    }
     while (w->monitors) {
         struct monitor *m = w->monitors;
         w->monitors = m->next;
@@ -526,6 +677,8 @@ static void close_window(struct window *w) {
         wp_fractional_scale_manager_v1_destroy(w->scales);
     if (w->viewporter)
         wp_viewporter_destroy(w->viewporter);
+    if (w->shm)
+        wl_shm_destroy(w->shm);
     if (w->compositor)
         wl_compositor_destroy(w->compositor);
 }

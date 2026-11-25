@@ -56,6 +56,10 @@ static bool contains(struct umber_picker_box b, float x, float y) {
     return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
 }
 
+static bool contains_bar(struct umber_picker_box b, float x, float y) {
+    return x >= b.x - 7 && x <= b.x + b.w + 7 && y >= b.y - 3 && y <= b.y + b.h + 3;
+}
+
 bool umber_picker_pointer_move(struct umber_picker *p, float x, float y) {
     switch (p->drag) {
     case PICKER_RELEASED:
@@ -77,9 +81,9 @@ bool umber_picker_pointer_move(struct umber_picker *p, float x, float y) {
 bool umber_picker_pointer_down(struct umber_picker *p, float x, float y) {
     if (contains(p->sv, x, y))
         p->drag = PICKER_SV;
-    else if (contains(p->hue_bar, x, y))
+    else if (contains_bar(p->hue_bar, x, y))
         p->drag = PICKER_HUE;
-    else if (p->opacity && contains(p->alpha_bar, x, y))
+    else if (p->opacity && contains_bar(p->alpha_bar, x, y))
         p->drag = PICKER_ALPHA;
     else
         p->drag = PICKER_RELEASED;

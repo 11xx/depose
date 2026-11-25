@@ -26,6 +26,8 @@ def protocol_bindings(source):
         "xdg-shell": protocols / "stable/xdg-shell/xdg-shell.xml",
         "viewporter": protocols / "stable/viewporter/viewporter.xml",
         "fractional-scale": protocols / "staging/fractional-scale/fractional-scale-v1.xml",
+        "cursor-shape": protocols / "staging/cursor-shape/cursor-shape-v1.xml",
+        "tablet": protocols / "stable/tablet/tablet-v2.xml",
     }
 
 
@@ -43,9 +45,14 @@ def build_customizer(output):
 
 def _build(output, sources, *, layer_shell):
     bindings = protocol_bindings(_SOURCE)
-    if not layer_shell:
+    if layer_shell:
+        del bindings["cursor-shape"]
+        del bindings["tablet"]
+        packages = ("wayland-client", "json-c")
+    else:
         del bindings["layer-shell"]
-    flags = shlex.split(pkg_config("--cflags", "--libs", "wayland-client", "json-c"))
+        packages = ("wayland-client", "wayland-cursor", "json-c")
+    flags = shlex.split(pkg_config("--cflags", "--libs", *packages))
     flags.extend(shlex.split(pkg_config("--static", "--cflags", "--libs", "umber")))
     output = Path(output).absolute()
     files = [_SOURCE / f"{name}.c" for name in (*sources, "draw", "theme")]
