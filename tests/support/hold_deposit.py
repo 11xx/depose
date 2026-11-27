@@ -25,6 +25,7 @@ class HoldCLI:
         self.config = {"custodian": "mediahold", "root": str(root), "archive_id": ARCHIVE_ID}
         self.calls = []
         self.receipts = {}
+        self.subjects = {}
         self.shared = False
         self.exit = None
         self.change_receipt = lambda value: value
@@ -40,17 +41,25 @@ class HoldCLI:
         if self.exit and argv[1] == self.exit[0]:
             return subprocess.CompletedProcess(argv, self.exit[1], b"{}", b"fixture failure")
         if argv[1] == "resolve":
-            value = {"schema": "mediahold.resolve/1", "items": [] if not request["subjects"] else [
-                {"subject": request["subjects"][0], "found": False, "captures": []}]}
+            items = []
+            for subj in request["subjects"]:
+                key = f"{subj['platform']}/{subj['kind']}/{subj['native_id']}"
+                captures = self.subjects.get(key, [])
+                items.append({"subject": subj, "found": bool(captures), "captures": captures})
+            value = {"schema": "mediahold.resolve/1", "items": items}
         elif argv[1] == "deposit":
             [entry] = request["deposit"]
             [declared] = entry["artifacts"]
             digest = request_digest(request)
-            key = request["operation_key"]
-            if key in self.receipts:
-                assert self.receipts[key]["request_digest"] == digest, "replay conflicts with historical request"
+            receipt_key = (request["caller_id"], request["operation_key"])
+            if receipt_key in self.receipts:
+                assert self.receipts[receipt_key]["request_digest"] == digest, "replay conflicts with historical request"
             else:
-                locator = f"ai-transcribe/sources/{declared['sha256']}/renditions/self/{declared['format_id'] or 'media'}/{declared['sha256']}{Path(declared['source_path']).suffix}"
+                subj = request["subjects"][0]
+                locator = (
+                    f"{subj['platform']}/{subj['kind']}/{subj['native_id']}/renditions/self/"
+                    f"{declared['format_id'] or 'media'}/{declared['sha256']}{Path(declared['source_path']).suffix}"
+                )
                 held = self.root / locator
                 held.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(declared["source_path"], held)
@@ -59,12 +68,12 @@ class HoldCLI:
                 artifact = {k: v for k, v in declared.items() if k != "source_path"}
                 artifact.update(derived_from=[], holding={"kind": "managed", "locator": locator, "name": None,
                     "verified_at": "2026-01-01T00:00:00Z", **({"shared_with": "example/media/peer.webm"} if self.shared else {})})
-                self.receipts[key] = {"schema": "mediahold.receipt/1", "archive_id": ARCHIVE_ID, "operation_id": "operation-example",
-                    "caller_id": request["caller_id"], "operation_key": key, "request_digest": digest,
+                self.receipts[receipt_key] = {"schema": "mediahold.receipt/1", "archive_id": ARCHIVE_ID, "operation_id": "operation-example",
+                    "caller_id": request["caller_id"], "operation_key": request["operation_key"], "request_digest": digest,
                     "committed_at": "2026-01-01T00:00:00Z", "acquisitions": ["capture-example"], "profile_digest": None,
-                    "outcomes": [{"subject": request["subjects"][0], "status": "satisfied", "failures": [],
+                    "outcomes": [{"subject": subj, "status": "satisfied", "failures": [],
                         "coverage": {"fulfilled": ["media"], "missing": [], "unknown": []}}], "artifacts": [artifact]}
-            value = self.change_receipt(copy.deepcopy(self.receipts[key]))
+            value = self.change_receipt(copy.deepcopy(self.receipts[receipt_key]))
         elif argv[1] == "verify":
             artifacts = [r["artifacts"][0] for r in self.receipts.values()]
             value = self.change_verification({"schema": "mediahold.verify/1", "ok": True, "issues": [], "holdings": [

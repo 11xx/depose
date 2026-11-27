@@ -781,7 +781,7 @@ def test_pipeline_retention_matrix_preserves_custody_compatibility_and_decouples
         assert prep_rec.options["retain_source"] is expect_retain, label
         assert tuple(published_media) == expected_files, label
         if holds:
-            assert [command for command, _ in holds.calls] == ["resolve", "deposit", "verify"], label
+            assert [command for command, _ in holds.calls] == ["resolve", "resolve", "deposit", "verify"], label
 
 
 def test_everyday_directory_does_not_reuse_bundle_without_retained_audio(context, tmp_path):

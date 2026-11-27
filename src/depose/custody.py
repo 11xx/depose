@@ -3,16 +3,34 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import secrets
 import subprocess
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from .domain import ProviderFailure, Reference, SampleClock, json_bytes
 from .stage_tools import ByteObservation, invalid, observe, run, subprocess_runner
 
+_WRITE_CONTEXT: ContextVar[tuple[object, object]] = ContextVar("depose_custody_write_context", default=(None, None))
 
-def subject(content):
-    return {"platform": "ai-transcribe", "kind": "sources", "native_id": str(content.sha256)}
+
+@contextmanager
+def _write_context(*, store=None, write_identity=None):
+    token = _WRITE_CONTEXT.set((store, write_identity))
+    try:
+        yield
+    finally:
+        _WRITE_CONTEXT.reset(token)
+
+
+def subject(content, *, namespace=None):
+    from .mediahold import DEFAULT_SOURCE_NAMESPACE, source_subject
+
+    chosen = DEFAULT_SOURCE_NAMESPACE if namespace is None else namespace
+    return source_subject(content.sha256, namespace=chosen)
 
 
 def configured_custody(custody=None) -> dict:
@@ -43,52 +61,129 @@ def validate_settings(value):
     return dict(value)
 
 
-def _holdings(config, acquisition, expected, invoke):
-    from .mediahold import _run_bounded_command
+def _lookup_subjects(config, acquisition, expected):
+    from .mediahold import SOURCE_NAMESPACES, source_lookup_subjects
 
     hold_source = acquisition.data.get("hold_source")
-    lookup_subject = (hold_source["subject"] if isinstance(hold_source, dict)
-                      and hold_source.get("archive_id") == config["archive_id"] and hold_source.get("subject")
-                      else acquisition.data.get("custody_subject") or subject(expected))
-    request = {"schema": "mediahold.request/1", "expected_archive_id": config["archive_id"],
-        "caller_id": "ai-transcribe", "operation_key": f"resolve:{expected.sha256}",
-        "subjects": [lookup_subject],
-        "profile": None, "requirements": ["media"], "bounds": {}}
+    if (isinstance(hold_source, dict) and hold_source.get("archive_id") == config["archive_id"]
+            and isinstance(hold_source.get("subject"), dict)):
+        held_subj = hold_source["subject"]
+        if ((held_subj.get("platform"), held_subj.get("kind")) in SOURCE_NAMESPACES
+                and held_subj.get("native_id") == str(expected.sha256)):
+            return source_lookup_subjects(expected.sha256)
+        return [held_subj]
+    recorded = acquisition.data.get("custody_subject")
+    if recorded is None or (
+        isinstance(recorded, dict)
+        and (recorded.get("platform"), recorded.get("kind")) in SOURCE_NAMESPACES
+        and recorded.get("native_id") == str(expected.sha256)
+    ):
+        return source_lookup_subjects(expected.sha256)
+    return [recorded]
+
+
+def _resolved_holdings(config, acquisition, expected, invoke):
+    from .mediahold import (
+        DEFAULT_WRITE_CALLER_ID,
+        SOURCE_NAMESPACES,
+        _closed,
+        _json,
+        _run_bounded_command,
+        read_archive,
+        source_lookup_subjects,
+        validate_locator_for_subject,
+    )
+
+    root = Path(config["root"])
+    case_sensitive = True
+    archive_file = root / "archive.json"
+    if archive_file.exists() or archive_file.is_symlink():
+        _, archive = read_archive(root, expected_archive_id=config["archive_id"])
+        case_sensitive = archive["case_sensitive"]
+    lookup_subjects = _lookup_subjects(config, acquisition, expected)
+    is_source_digest_lookup = lookup_subjects == source_lookup_subjects(expected.sha256)
+    request = {
+        "schema": "mediahold.request/1",
+        "expected_archive_id": config["archive_id"],
+        "caller_id": DEFAULT_WRITE_CALLER_ID,
+        "operation_key": f"resolve:{expected.sha256}",
+        "subjects": lookup_subjects,
+        "profile": None,
+        "requirements": ["media"],
+        "bounds": {},
+    }
     result = _run_bounded_command(
         ["mediahold", "resolve", "--root", config["root"], "--request", "-", "--json"],
         input_bytes=json_bytes(request), timeout=30.0, invoke=invoke,
     )
-    envelope = json.loads(result.stdout)
-    if result.returncode or envelope.get("schema") != "mediahold.result/1" or envelope.get("ok") is not True:
+    envelope = _json(result.stdout)
+    if (result.returncode or not isinstance(envelope, dict)
+            or envelope.get("schema") != "mediahold.result/1" or envelope.get("ok") is not True):
         raise ValueError(f"mediahold resolve failed (exit {result.returncode})")
     resolved = envelope["result"]
-    if resolved["schema"] != "mediahold.resolve/1":
+    if not isinstance(resolved, dict) or resolved.get("schema") != "mediahold.resolve/1":
         raise ValueError("unsupported mediahold resolve schema")
     if "archive_id" in resolved and resolved["archive_id"] != config["archive_id"]:
         raise ValueError("mediahold resolve archive_id mismatch")
-    paths = []
-    root = Path(config["root"])
-    for item in resolved["items"]:
-        if item["subject"] != request["subjects"][0]:
+    items = resolved["items"]
+    if not isinstance(items, list):
+        raise ValueError("unsupported mediahold resolve schema")
+    requested_keys = {(s["platform"], s["kind"], s["native_id"]): s for s in lookup_subjects}
+    items_by_key = {}
+    for item in items:
+        _closed(item, {"subject", "captures"}, {"found", "object"})
+        subj = item["subject"]
+        if not isinstance(subj, dict) or set(subj) != {"platform", "kind", "native_id"}:
             raise ValueError("mediahold returned a different subject")
+        key = (subj["platform"], subj["kind"], subj["native_id"])
+        if key not in requested_keys or key in items_by_key:
+            raise ValueError("mediahold returned a different subject")
+        items_by_key[key] = item
+    found = []
+    for subj in lookup_subjects:
+        key = (subj["platform"], subj["kind"], subj["native_id"])
+        item = items_by_key.get(key)
+        if item is None:
+            continue
         for capture in item["captures"]:
+            if not isinstance(capture, dict) or not isinstance(capture.get("artifacts"), list):
+                raise ValueError("invalid mediahold capture document")
+            if "object" in capture and capture["object"] != subj:
+                raise ValueError("mediahold returned a different subject")
             for artifact in capture["artifacts"]:
-                if artifact["sha256"] != str(expected.sha256) or artifact["size"] != expected.bytes:
+                if not isinstance(artifact, dict):
+                    raise ValueError("invalid mediahold artifact")
+                role = artifact.get("role")
+                if role not in (None, "media", "derivative"):
+                    continue
+                if (artifact.get("sha256") != str(expected.sha256)
+                        or type(artifact.get("size")) is not int or artifact["size"] != expected.bytes):
                     continue
                 holding = artifact["holding"]
-                locator = Path(holding["locator"])
+                if not isinstance(holding, dict) or not isinstance(holding.get("locator"), str):
+                    raise ValueError("invalid mediahold holding")
+                locator_text = holding["locator"]
+                locator = Path(locator_text)
                 if holding["kind"] == "managed":
                     if locator.is_absolute() or ".." in locator.parts:
                         raise ValueError("mediahold managed locator escapes its root")
                     path = root / locator
                     if not path.resolve().is_relative_to(root.resolve()):
                         raise ValueError("mediahold managed locator escapes its root")
+                    validate_locator_for_subject(
+                        locator_text, subj, case_sensitive=case_sensitive, role=role or "media",
+                        allowed_namespaces=SOURCE_NAMESPACES if is_source_digest_lookup else None,
+                    )
                 elif holding["kind"] == "external" and locator.is_absolute():
                     path = locator
                 else:
                     raise ValueError("invalid mediahold holding")
-                paths.append(path)
-    return paths
+                found.append((path, subj, holding))
+    return found
+
+
+def _holdings(config, acquisition, expected, invoke):
+    return [path for path, _, _ in _resolved_holdings(config, acquisition, expected, invoke)]
 
 
 def resolve_source(directory, manifest, acquisition, work, *, source_path=None, custody=None,
@@ -147,9 +242,11 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
                         or data.get("acquisition_id") == str(acquisition.id))):
             continue
         root = (config["root"] if config.get("archive_id") == data["archive_id"] else data["root"])
+        recorded_subject = data.get("subject") if isinstance(data.get("subject"), dict) else None
         try:
             return verify_managed_holding_in_archive(
-                root, data["holding"], expected, expected_archive_id=data["archive_id"], strict_fields=False,
+                root, data["holding"], expected, expected_archive_id=data["archive_id"],
+                strict_fields=False, expected_subject=recorded_subject,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             tried.append({"origin": "custody-evidence", "error": str(exc)})
@@ -160,30 +257,36 @@ def resolve_source(directory, manifest, acquisition, work, *, source_path=None, 
         root = (config["root"] if config.get("archive_id") == hold_source["archive_id"] else hold_source["root"])
         try:
             return verify_managed_holding_in_archive(
-                root, hold_source["holding"], expected, expected_archive_id=hold_source["archive_id"], strict_fields=False,
+                root, hold_source["holding"], expected, expected_archive_id=hold_source["archive_id"],
+                strict_fields=False, expected_subject=hold_source.get("subject"),
             )
         except (OSError, RuntimeError, ValueError) as exc:
             tried.append({"origin": "hold-source", "error": str(exc)})
     if config.get("custodian"):
         try:
-            paths = _holdings(config, acquisition, expected, custodian_runner)
-            if not paths:
+            entries = _resolved_holdings(config, acquisition, expected, custodian_runner)
+            if not entries:
                 tried.append({"origin": "mediahold", "error": "no matching holding"})
-            config_root = Path(config["root"])
-            for path in paths:
-                if path.is_relative_to(config_root):
-                    locator = path.relative_to(config_root).as_posix()
-                    try:
-                        return verify_managed_holding_in_archive(
-                            config_root, {"kind": "managed", "locator": locator}, expected,
-                            expected_archive_id=config["archive_id"], strict_fields=False,
-                        )
-                    except (OSError, RuntimeError, ValueError) as exc:
-                        tried.append({"origin": "mediahold", "error": str(exc)})
-                        continue
-                found = candidate(path, "mediahold")
-                if found:
-                    return found
+            else:
+                config_root = Path(config["root"])
+                chosen_subject = entries[0][1]
+                for path, subj, holding in entries:
+                    if subj != chosen_subject:
+                        break
+                    if holding["kind"] == "managed":
+                        try:
+                            return verify_managed_holding_in_archive(
+                                config_root, holding, expected,
+                                expected_archive_id=config["archive_id"], strict_fields=False,
+                                expected_subject=subj,
+                            )
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            tried.append({"origin": "mediahold", "error": str(exc)})
+                            break
+                    found = candidate(path, "mediahold")
+                    if found:
+                        return found
+                    break
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             tried.append({"origin": "mediahold", "error": str(exc)})
     local = acquisition.options.get("local_path")
@@ -298,19 +401,240 @@ def _stream(stream):
             "height": stream.get("height"), "duration": duration}
 
 
-def _deposit_request(client, acquisition, source, captured_at):
+def write_intent_directory(archive_id: str) -> Path:
+    from .mediahold import _canonical_uuid
+    from .xdg import root
+
+    return root("STATE") / "custody-intents" / _canonical_uuid(archive_id)
+
+
+def _read_write_intent_file(archive_id: str, acquisition_id):
+    from . import _durability as disk
+    from .mediahold import SOURCE_NAMESPACES, WriteIdentity, _canonical_uuid, _json
+
+    canonical_archive = _canonical_uuid(archive_id)
+    try:
+        directory = disk.open_directory(write_intent_directory(canonical_archive), create=False)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            body = disk.read_regular(directory, f"{acquisition_id}.json")
+        except FileNotFoundError:
+            return None
+    finally:
+        os.close(directory)
+    document = _json(body)
+    identity = WriteIdentity.from_intent_document(
+        document, expected_acquisition_id=str(acquisition_id), allowed_namespaces=SOURCE_NAMESPACES,
+    )
+    if identity.archive_id != canonical_archive:
+        raise ValueError("Persisted custody write intent belongs to another archive")
+    return identity
+
+
+def _write_intent_file(archive_id: str, acquisition_id, identity):
+    from . import _durability as disk
+    from .mediahold import _canonical_uuid
+
+    canonical_archive = _canonical_uuid(archive_id)
+    existing = _read_write_intent_file(canonical_archive, acquisition_id)
+    if existing is not None:
+        return existing
+    directory = disk.open_directory(write_intent_directory(canonical_archive), create=True)
+    body = json_bytes(identity.intent_document(str(acquisition_id)))
+    name = f"{acquisition_id}.json"
+    temporary = f".write-intent-{secrets.token_hex(16)}.partial"
+    descriptor = None
+    try:
+        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             0o600, dir_fd=directory)
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = None
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        except FileExistsError:
+            pass
+        os.fsync(directory)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary, dir_fd=directory)
+            os.fsync(directory)
+        except FileNotFoundError:
+            pass
+        os.close(directory)
+    stored = _read_write_intent_file(canonical_archive, acquisition_id)
+    if stored is None:
+        raise ValueError("Persisted custody write intent could not be read back")
+    return stored
+
+
+def _identity_from_custody_record(record, acquisition_id, expected_archive_id):
+    from .mediahold import SOURCE_NAMESPACES, WriteIdentity
+
+    acq_str = str(acquisition_id)
+    data = record.data if isinstance(record.data, dict) else {}
+    if record.kind == "custody-write-intent":
+        if data.get("acquisition_id") != acq_str or data.get("archive_id") != expected_archive_id:
+            return None, False
+        return WriteIdentity.from_intent_document(
+            data, expected_acquisition_id=acq_str, allowed_namespaces=SOURCE_NAMESPACES,
+        ), False
+    if record.kind != "source-custody":
+        return None, False
+    if not (Reference(f"records/{acq_str}.json") in record.references or data.get("acquisition_id") == acq_str):
+        return None, False
+    if "write_identity" in data:
+        identity = WriteIdentity.from_dict(data["write_identity"], allowed_namespaces=SOURCE_NAMESPACES)
+        return (identity, False) if identity.archive_id == expected_archive_id else (None, False)
+    request = data.get("request")
+    if isinstance(request, dict) and request.get("expected_archive_id") == expected_archive_id:
+        subjects = request.get("subjects")
+        if isinstance(subjects, list) and len(subjects) == 1:
+            return WriteIdentity(
+                caller_id=request["caller_id"],
+                operation_key=request["operation_key"],
+                subject=subjects[0],
+                archive_id=expected_archive_id,
+            ), False
+    if data.get("hold_state") == "indeterminate" and data.get("archive_id") in (None, expected_archive_id):
+        return None, True
+    if (data.get("disposition") == "held" and data.get("archive_id") == expected_archive_id
+            and not data.get("hold_acquisition_id")):
+        return None, True
+    return None, False
+
+
+def _validate_recorded_source_subject(acquisition, expected):
+    from .mediahold import SOURCE_NAMESPACES, validate_subject
+
+    recorded = acquisition.data.get("custody_subject")
+    if recorded is None:
+        return None
+    try:
+        return validate_subject(recorded, allowed_namespaces=SOURCE_NAMESPACES, expected_native_id=str(expected.sha256))
+    except ValueError as exc:
+        raise invalid("custody_subject", "Deposit requires a declared source custody subject: " + str(exc)) from exc
+
+
+def recover_write_identity(acquisition, expected, *, archive_id: str, store=None,
+                           bundle_records=(), attachments=()):
+    """Recover a persisted or legacy historical mediahold write identity for verbatim replay."""
+    from .mediahold import LEGACY_CALLER_ID, SOURCE_NAMESPACES, WriteIdentity, _canonical_uuid, source_subject
+
+    canonical_archive = _canonical_uuid(archive_id)
+    explicit = []
+    legacy_indeterminate = False
+    if store is not None:
+        stored = store.custody_write_intent(canonical_archive, acquisition.id)
+        if stored is not None:
+            explicit.append(WriteIdentity.from_intent_document(
+                stored, expected_acquisition_id=str(acquisition.id), allowed_namespaces=SOURCE_NAMESPACES,
+            ))
+    file_intent = _read_write_intent_file(canonical_archive, acquisition.id)
+    if file_intent is not None:
+        explicit.append(file_intent)
+    for rec in (*bundle_records, *attachments):
+        found, is_legacy = _identity_from_custody_record(rec, acquisition.id, canonical_archive)
+        if found is not None:
+            explicit.append(found)
+        if is_legacy:
+            legacy_indeterminate = True
+    if explicit:
+        first = explicit[0]
+        if first.subject["native_id"] != str(expected.sha256):
+            raise invalid("custody", "Persisted mediahold write identity disagrees with acquisition digest")
+        for other in explicit[1:]:
+            if other != first:
+                raise invalid("custody", "Conflicting persisted mediahold write identities for acquisition")
+        return first
+    if legacy_indeterminate:
+        _validate_recorded_source_subject(acquisition, expected)
+        return WriteIdentity(
+            caller_id=LEGACY_CALLER_ID,
+            operation_key=f"deposit:2:{acquisition.id}",
+            subject=source_subject(expected.sha256, namespace=("ai-transcribe", "sources")),
+            archive_id=canonical_archive,
+        )
+    return None
+
+
+def fresh_source_write_identity(acquisition, expected, *, archive_id: str,
+                                caller_id: str | None = None, namespace=None):
+    """Build the default write identity for a fresh source deposit."""
+    from .mediahold import DEFAULT_SOURCE_NAMESPACE, DEFAULT_WRITE_CALLER_ID, WriteIdentity, source_subject
+
+    _validate_recorded_source_subject(acquisition, expected)
+    chosen_caller = DEFAULT_WRITE_CALLER_ID if caller_id is None else caller_id
+    chosen_namespace = DEFAULT_SOURCE_NAMESPACE if namespace is None else namespace
+    return WriteIdentity(
+        caller_id=chosen_caller,
+        operation_key=f"deposit:2:{acquisition.id}",
+        subject=source_subject(expected.sha256, namespace=chosen_namespace),
+        archive_id=archive_id,
+    )
+
+
+def resolve_source_write_identity(acquisition, expected, *, archive_id: str, store=None,
+                                  bundle_records=(), attachments=(),
+                                  default_caller_id: str | None = None, default_namespace=None):
+    """Return `(write_identity, is_replay)`: persisted/historical identity verbatim, else fresh default."""
+    recovered = recover_write_identity(
+        acquisition, expected, archive_id=archive_id, store=store,
+        bundle_records=bundle_records, attachments=attachments,
+    )
+    if recovered is not None:
+        return recovered, True
+    return fresh_source_write_identity(
+        acquisition, expected, archive_id=archive_id,
+        caller_id=default_caller_id, namespace=default_namespace,
+    ), False
+
+
+def persist_write_intent(acquisition, identity, *, store=None):
+    """Persist a mediahold write identity durably before dispatch, preserving any prior recorded intent."""
+    from .mediahold import SOURCE_NAMESPACES, WriteIdentity
+
+    if store is not None:
+        stored = store.record_custody_write_intent(
+            identity.archive_id, acquisition.id, identity.intent_document(str(acquisition.id)),
+        )
+        return WriteIdentity.from_intent_document(
+            stored, expected_acquisition_id=str(acquisition.id), allowed_namespaces=SOURCE_NAMESPACES,
+        )
+    return _write_intent_file(identity.archive_id, acquisition.id, identity)
+
+
+def _deposit_request(client, acquisition, source, captured_at, *, write_identity=None):
+    from .mediahold import DEFAULT_SOURCE_NAMESPACE, SOURCE_NAMESPACES, source_subject, validate_subject
+
     facts = acquisition.data["observation"]
     streams = [_stream(s) for s in facts["streams"]]
     expected = ByteObservation.from_dict(facts["content"])
-    identity = acquisition.data.get("custody_subject") or subject(expected)
-    if identity != subject(expected):
-        raise invalid("custody_subject", "Deposit requires the ai-transcribe source subject")
+    if write_identity is not None:
+        if write_identity.archive_id != client.archive_id:
+            raise invalid("custody", "Persisted write identity archive_id differs from custodian")
+        identity = validate_subject(
+            write_identity.subject, allowed_namespaces=SOURCE_NAMESPACES, expected_native_id=str(expected.sha256),
+        )
+        caller_id = write_identity.caller_id
+        operation_key = write_identity.operation_key
+    else:
+        recorded = _validate_recorded_source_subject(acquisition, expected)
+        identity = recorded or source_subject(expected.sha256, namespace=DEFAULT_SOURCE_NAMESPACE)
+        caller_id = client.caller_id
+        operation_key = f"deposit:2:{acquisition.id}"
     web = acquisition.options["source_type"] == "url"
     producer = {"name": acquisition.producer.package, "version": acquisition.producer.version}
     if web:
         downloader = acquisition.data["yt_dlp"]
         producer["downloader"] = {"name": downloader["package"], "version": downloader["version"]}
-    request = client.request(f"deposit:2:{acquisition.id}", [identity])
+    request = client.request(operation_key, [identity], caller_id=caller_id)
     request["deposit"] = [{"subject": identity, "canonical_url": acquisition.data.get("canonical_url") or acquisition.options.get("url"),
         "origin": "web" if web else "local", "captured_at": captured_at, "time_authority": "fetched" if web else "import",
         "producer": producer, "artifacts": [{"artifact_id": "source", "source_path": str(source), "child_id": None,
@@ -331,17 +655,22 @@ def staging_directory(acquisition):
     return root("CACHE") / "custody" / str(acquisition.id)
 
 
-def deposit_source(client, acquisition, path, *, captured_at=None):
+def deposit_source(client, acquisition, path, *, captured_at=None, store=None, write_identity=None):
     client.deposit_started = False
     try:
-        return _deposit_source(client, acquisition, path, captured_at=captured_at)
+        extra = {}
+        if store is not None:
+            extra["store"] = store
+        if write_identity is not None:
+            extra["write_identity"] = write_identity
+        return _deposit_source(client, acquisition, path, captured_at=captured_at, **extra)
     except Exception as exc:
         raise DepositFailure(exc, indeterminate=client.deposit_started) from exc
 
 
 def _verified_same_archive_holding(acquisition, client, *, holding=None):
     """Verify an acquisition's existing holding when `client` targets the same archive UUID."""
-    if client is None:
+    if client is None or not hasattr(client, "archive_id") or not hasattr(client, "root"):
         return None
     hold_source = acquisition.data.get("hold_source")
     if (not isinstance(hold_source, dict) or hold_source.get("custodian") != "mediahold"
@@ -353,7 +682,8 @@ def _verified_same_archive_holding(acquisition, client, *, holding=None):
     target_holding = holding if holding is not None else hold_source.get("holding")
     from .mediahold import verify_managed_holding_in_archive
     verify_managed_holding_in_archive(
-        client.root, target_holding, expected, expected_archive_id=client.archive_id, strict_fields=False,
+        client.root, target_holding, expected, expected_archive_id=client.archive_id,
+        strict_fields=False, expected_subject=hold_source.get("subject"),
     )
     return {
         "disposition": "held",
@@ -370,11 +700,30 @@ def _verified_same_archive_holding(acquisition, client, *, holding=None):
     }
 
 
-def _deposit_source(client, acquisition, path, *, captured_at=None):
+def _verified_cited_source_holding(acquisition, data, client):
+    """Verify a previously cited existing managed holding in `client`'s archive."""
+    from .mediahold import SOURCE_NAMESPACES, validate_subject, verify_managed_holding_in_archive
+
+    if _verified_same_archive_holding(acquisition, client, holding=data.get("holding")) is not None:
+        return True
+    subject_obj = data.get("subject")
+    holding = data.get("holding")
+    if not isinstance(subject_obj, dict) or not isinstance(holding, dict):
+        return False
+    expected = ByteObservation.from_dict(acquisition.data["observation"]["content"])
+    validate_subject(subject_obj, allowed_namespaces=SOURCE_NAMESPACES, expected_native_id=str(expected.sha256))
+    verify_managed_holding_in_archive(
+        client.root, holding, expected, expected_archive_id=client.archive_id,
+        strict_fields=False, expected_subject=subject_obj, allowed_namespaces=SOURCE_NAMESPACES,
+    )
+    return True
+
+
+def _deposit_source(client, acquisition, path, *, captured_at=None, store=None, write_identity=None):
     import fcntl
-    import os
     from . import _durability as disk
     from .acquire import _extension
+    from .mediahold import SOURCE_NAMESPACES
 
     same_archive = _verified_same_archive_holding(acquisition, client)
     if same_archive is not None:
@@ -405,8 +754,16 @@ def _deposit_source(client, acquisition, path, *, captured_at=None):
             disk.publish_chunks(descriptor, descriptor, lambda digest: staged.name, chunks())
         if observe(staged) != expected or observe(path) != expected:
             raise invalid("source", "Source changed during deposit staging")
-        request = _deposit_request(client, acquisition, staged, captured_at)
-        receipt, verification = client.deposit(request)
+        ctx_store, ctx_identity = _WRITE_CONTEXT.get()
+        active_store = store if store is not None else ctx_store
+        active_identity = write_identity if write_identity is not None else ctx_identity
+        if active_identity is None:
+            active_identity, _ = resolve_source_write_identity(
+                acquisition, expected, archive_id=client.archive_id, store=active_store,
+            )
+        active_identity = persist_write_intent(acquisition, active_identity, store=active_store)
+        request = _deposit_request(client, acquisition, staged, captured_at, write_identity=active_identity)
+        receipt, verification = client.deposit(request, allowed_namespaces=SOURCE_NAMESPACES)
         return {"disposition": "held", "hold_state": "verified", "custodian": "mediahold", "archive_id": client.archive_id,
                 "root": str(client.root), "subject": request["subjects"][0], "identity": expected.to_dict(),
                 "request": request, "receipt": receipt, "verification": verification,
@@ -426,10 +783,11 @@ def _deposit_source(client, acquisition, path, *, captured_at=None):
             os.close(descriptor)
 
 
-def keep_acquired_stage(acquired, *, client, keep, only_hold=False, reason=None):
+def keep_acquired_stage(acquired, *, client, keep, only_hold=False, reason=None, store=None):
     from dataclasses import replace
     from .acquire import _extension
     from .domain import EvidenceRecord, IdKind, OpaqueId, Processing, Producer, Status
+    from .mediahold import Client as MediaholdClient
     from .pipeline.effects import publish_file, record_to
 
     acquisition = acquired.observation
@@ -450,10 +808,32 @@ def keep_acquired_stage(acquired, *, client, keep, only_hold=False, reason=None)
         data = {"disposition": "cited", "identity": acquired.facts.content.to_dict()}
     failed = False
     hold_state = "not-deposited"
+    persisted_intent = None
+    intent_ref = None
     if client:
         try:
             same_archive = _verified_same_archive_holding(acquisition, client)
-            data = same_archive if same_archive is not None else deposit_source(client, acquisition, acquired.path)
+            if same_archive is not None:
+                data = same_archive
+            elif isinstance(client, MediaholdClient):
+                candidate_intent, is_replay = resolve_source_write_identity(
+                    acquisition, acquired.facts.content, archive_id=client.archive_id, store=store,
+                )
+                existing = None if is_replay else client.find_source_holding(acquired.facts.content)
+                if existing is not None:
+                    data = existing
+                else:
+                    persisted_intent = persist_write_intent(acquisition, candidate_intent, store=store)
+                    intent_ref = yield from record_to(EvidenceRecord(
+                        OpaqueId.mint(IdKind.RECORD), "custody-write-intent",
+                        Producer("ai-transcribe.custody", "1"), {}, Status(Processing.SUCCEEDED),
+                        (acquired.record,), persisted_intent.intent_document(str(acquisition.id)),
+                    ))
+                    with _write_context(store=store, write_identity=persisted_intent):
+                        data = deposit_source(client, acquisition, acquired.path)
+                    data = {**data, "write_identity": persisted_intent.to_dict()}
+            else:
+                data = deposit_source(client, acquisition, acquired.path)
         except Exception as exc:
             reason = str(exc)
             hold_state = "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited"
@@ -464,7 +844,8 @@ def keep_acquired_stage(acquired, *, client, keep, only_hold=False, reason=None)
                            if isinstance(hold_source, dict) and hold_source.get("root") and hold_source.get("locator")
                            else str(acquired.path))
         data = {"disposition": "not-kept", "identity": acquired.facts.content.to_dict(),
-                "reason": reason, "hold_state": hold_state, "recovery_source": recovery_source}
+                "reason": reason, "hold_state": hold_state, "recovery_source": recovery_source,
+                **({"write_identity": persisted_intent.to_dict()} if persisted_intent is not None else {})}
     if keep and client is None and not only_hold:
         if acquired.source is None:
             saved = yield from publish_file(acquired.path, extension=_extension(acquired.path),
@@ -472,10 +853,11 @@ def keep_acquired_stage(acquired, *, client, keep, only_hold=False, reason=None)
             acquired = replace(acquired, source=saved.reference, path=saved.path)
         source = acquired.source
         data = {"disposition": "retained-locally", "identity": acquired.facts.content.to_dict(),
-                "source": source.to_dict(), "reason": reason, "hold_state": hold_state}
+                "source": source.to_dict(), "reason": reason, "hold_state": hold_state,
+                **({"write_identity": persisted_intent.to_dict()} if persisted_intent is not None else {})}
     ref = yield from record_to(EvidenceRecord(OpaqueId.mint(IdKind.RECORD), "source-custody", Producer("ai-transcribe.custody", "1"),
         {"keep_source": keep, "keep_source_in_hold": only_hold}, Status(Processing.FAILED if failed else Processing.SUCCEEDED),
-        tuple(r for r in (acquired.record, acquired.source) if r), data))
+        tuple(r for r in (acquired.record, intent_ref, acquired.source) if r), data))
     return acquired, data, ref
 
 
@@ -603,7 +985,32 @@ def _retained_identity(manifest, reference, expected, role):
                 and str(a.sha256) == expected["sha256"] and a.bytes == expected["bytes"] for a in manifest.files))
 
 
+def _all_attachment_custody_records(directory, manifest, locations, *, manifest_digest=None):
+    """Load source-custody records from all registered attachments, including failed/indeterminate attempts."""
+    from .domain import Sha256
+    from .evidence import read_bytes
+    from .jobs import CustodyLocation
+
+    locations = [CustodyLocation.from_dict(location) if isinstance(location, dict) else location for location in locations]
+    locations = [location for location in locations if location.source_bundle_id == manifest.id]
+    if not locations:
+        return []
+    digest = Sha256.of(read_bytes(Path(directory) / "manifest.json")) if manifest_digest is None else manifest_digest
+    found = []
+    for location in locations:
+        if location.source_manifest_sha256 != digest:
+            continue
+        try:
+            _, evidence = _custody_attachment(manifest, location, digest)
+            found.append(evidence)
+        except (ProviderFailure, OSError, ValueError, KeyError, TypeError):
+            continue
+    return found
+
+
 def satisfied_attachment(directory, manifest, acquisition, locations, *, client, only_hold, keep_source, keep_pcm, preparation):
+    from .mediahold import SOURCE_NAMESPACES
+
     attachments = load_custody_evidence(directory, manifest, locations, warnings=[])
     for location, thin, evidence in reversed(attachments):
         data = evidence.data
@@ -622,9 +1029,11 @@ def satisfied_attachment(directory, manifest, acquisition, locations, *, client,
                     continue
                 try:
                     if "receipt" in data and "request" in data:
-                        artifact = client.validate_receipt(data["receipt"], data["request"])
-                        verification = client.verify(data["request"], artifact)
-                    elif _verified_same_archive_holding(acquisition, client, holding=data.get("holding")) is None:
+                        artifact = client.validate_receipt(
+                            data["receipt"], data["request"], allowed_namespaces=SOURCE_NAMESPACES,
+                        )
+                        verification = client.verify(data["request"], artifact, allowed_namespaces=SOURCE_NAMESPACES)
+                    elif not _verified_cited_source_holding(acquisition, data, client):
                         continue
                 except (ProviderFailure, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                     continue
@@ -637,6 +1046,7 @@ def satisfied_attachment(directory, manifest, acquisition, locations, *, client,
 
 def _satisfied_in_bundle(manifest, records, acquisition, *, client, only_hold, keep_source, keep_pcm, preparation):
     from .domain import Processing
+    from .mediahold import SOURCE_NAMESPACES
 
     if keep_pcm:
         if preparation is None:
@@ -664,9 +1074,11 @@ def _satisfied_in_bundle(manifest, records, acquisition, *, client, only_hold, k
                     continue
                 try:
                     if "receipt" in data and "request" in data:
-                        artifact = client.validate_receipt(data["receipt"], data["request"])
-                        verification = client.verify(data["request"], artifact)
-                    elif _verified_same_archive_holding(acquisition, client, holding=data.get("holding")) is None:
+                        artifact = client.validate_receipt(
+                            data["receipt"], data["request"], allowed_namespaces=SOURCE_NAMESPACES,
+                        )
+                        verification = client.verify(data["request"], artifact, allowed_namespaces=SOURCE_NAMESPACES)
+                    elif not _verified_cited_source_holding(acquisition, data, client):
                         continue
                 except (ProviderFailure, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                     continue
@@ -742,16 +1154,43 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
         work = Path(tempfile.mkdtemp(prefix="deposit-", dir=recovery))
         path = None
         keep_refs = []
+        expected = ByteObservation.from_dict(acquisition.data["observation"]["content"])
+        all_attachment_records = (
+            _all_attachment_custody_records(
+                directory, manifest, custody_locations(manifest.job_id, store),
+                manifest_digest=Sha256.of(body),
+            ) if client is not None else []
+        )
+        persisted_intent = None
         try:
             data = {"disposition": "cited", "identity": acquisition.data["observation"]["content"]}
-            if keep_source:
-                path = resolve_source(directory, manifest, acquisition, work, source_path=source_path, custody=config,
-                                      runner=runner, custodian_runner=custodian_runner or subprocess.run,
-                                      custody_evidence=custody_locations(manifest.job_id, store))
             indeterminate = False
             if client:
                 try:
-                    data = deposit_source(client, acquisition, path, captured_at=captured_at)
+                    same_archive = _verified_same_archive_holding(acquisition, client)
+                    if same_archive is not None:
+                        data = same_archive
+                        path = client.root / data["holding"]["locator"]
+                    else:
+                        candidate_intent, is_replay = resolve_source_write_identity(
+                            acquisition, expected, archive_id=client.archive_id, store=store,
+                            bundle_records=records, attachments=all_attachment_records,
+                        )
+                        existing = None if is_replay else client.find_source_holding(expected)
+                        if existing is not None:
+                            data = existing
+                            path = client.root / data["holding"]["locator"]
+                        else:
+                            if keep_source:
+                                path = resolve_source(
+                                    directory, manifest, acquisition, work, source_path=source_path, custody=config,
+                                    runner=runner, custodian_runner=custodian_runner or subprocess.run,
+                                    custody_evidence=custody_locations(manifest.job_id, store),
+                                )
+                            persisted_intent = persist_write_intent(acquisition, candidate_intent, store=store)
+                            with _write_context(store=store, write_identity=persisted_intent):
+                                data = deposit_source(client, acquisition, path, captured_at=captured_at)
+                            data = {**data, "write_identity": persisted_intent.to_dict()}
                 except Exception as exc:
                     reason = str(exc)
                     indeterminate = getattr(exc, "indeterminate", False)
@@ -759,11 +1198,17 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
                         raise
                     client = None
             if keep_source and client is None:
-                expected = ByteObservation.from_dict(acquisition.data["observation"]["content"])
+                if path is None:
+                    path = resolve_source(
+                        directory, manifest, acquisition, work, source_path=source_path, custody=config,
+                        runner=runner, custodian_runner=custodian_runner or subprocess.run,
+                        custody_evidence=custody_locations(manifest.job_id, store),
+                    )
                 source_copy = import_file(writer, path, expected, extension=_extension(path), role="acquired-media")
                 keep_refs.append(source_copy)
                 data = {"disposition": "retained-locally", "identity": expected.to_dict(), "reason": reason,
-                        "hold_state": "indeterminate" if indeterminate else "not-deposited", "source": source_copy.to_dict()}
+                        "hold_state": "indeterminate" if indeterminate else "not-deposited", "source": source_copy.to_dict(),
+                        **({"write_identity": persisted_intent.to_dict()} if persisted_intent is not None else {})}
             if keep_source and not only_hold:
                 preparation = next((r for r in records if r.kind == "preparation"), None)
                 if preparation and preparation.data["input"] != acquisition.data["observation"]["content"]:
@@ -780,7 +1225,8 @@ def deposit_bundle(source, *, bundle_dir=None, source_path=None, custody=None, r
             failure = invalid("custody", "Deposit failed: " + str(exc) + "; recovery directory remains at " + str(work)).problem
             data = {"disposition": "not-kept", "identity": acquisition.data["observation"]["content"],
                     "reason": str(exc), "hold_state": "indeterminate" if getattr(exc, "indeterminate", False) else "not-deposited",
-                    "recovery_source": str(path) if path else None, "recovery_directory": str(work)}
+                    "recovery_source": str(path) if path else None, "recovery_directory": str(work),
+                    **({"write_identity": persisted_intent.to_dict()} if persisted_intent is not None else {})}
         if keep_pcm:
             if failure:
                 data["pcm_retention"] = {"status": "not-attempted", "reason": "Source custody failed"}

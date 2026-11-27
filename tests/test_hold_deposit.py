@@ -92,8 +92,8 @@ def test_explicit_deposit_binds_source_and_verifies_before_reporting_held(contex
     result = transcribe(context, cli=cli, custody=cli.config, retain_source=not only_hold,
                         hold_only=only_hold, values=values)
     assert result.status.processing is Processing.SUCCEEDED
-    assert [c[0] for c in cli.calls] == ["resolve", "deposit", "verify"]
-    _, request = cli.calls[1]
+    assert [c[0] for c in cli.calls] == ["resolve", "resolve", "deposit", "verify"]
+    _, request = cli.calls[2]
     [capture] = request["deposit"]
     assert request["caller_id"] == "ai-transcribe"
     assert capture["subject"]["platform"] == "ai-transcribe"
@@ -185,7 +185,7 @@ def test_invalid_receipts_fall_back_without_trusting_custody(context, tmp_path, 
     assert result.status.processing is Processing.SUCCEEDED
     assert result.data["source_custody"]["disposition"] == "retained-locally"
     assert result.data["source_custody"]["hold_state"] == "indeterminate"
-    assert [verb for verb, _ in cli.calls] == ["resolve", "deposit"]
+    assert [verb for verb, _ in cli.calls] == ["resolve", "resolve", "deposit"]
 
 
 def test_custody_cli_deposit_reports_contribution_and_shared_bytes(context, tmp_path, monkeypatch, capsys):
@@ -715,6 +715,7 @@ def test_hold_resolution_filters_identity_and_accepts_only_declared_holding_kind
     from subprocess import CompletedProcess
     from types import SimpleNamespace
     from depose.custody import _holdings, subject
+    from depose.mediahold import source_lookup_subjects
     from depose.stage_tools import ByteObservation
 
     root = tmp_path / "archive"
@@ -724,22 +725,33 @@ def test_hold_resolution_filters_identity_and_accepts_only_declared_holding_kind
     (root / "link").symlink_to(outside, target_is_directory=True)
     expected = ByteObservation(Sha256.of(b"source"), 6)
     config = {"archive_id": ARCHIVE_ID, "root": str(root)}
-    managed = {"sha256": str(expected.sha256), "size": expected.bytes,
-               "holding": {"kind": "managed", "locator": "stored/source.webm"}}
-    external = {**managed, "holding": {"kind": "external", "locator": str(outside / "source.webm")}}
     derived_subject = subject(expected)
+    lookup_subjects = source_lookup_subjects(expected.sha256)
     supplied = {**derived_subject, "native_id": "explicit-bound-subject"}
+
+    def managed_for(subj):
+        return {
+            "sha256": str(expected.sha256), "size": expected.bytes,
+            "holding": {
+                "kind": "managed",
+                "locator": f"{subj['platform']}/{subj['kind']}/{subj['native_id']}/renditions/self/media/source.webm",
+            },
+        }
+
+    managed = managed_for(lookup_subjects[0])
+    external = {**managed, "holding": {"kind": "external", "locator": str(outside / "source.webm")}}
 
     def resolve(*, artifacts=(managed,), requested=None, document_subject=None,
                 schema="mediahold.resolve/1", result_schema="mediahold.result/1", ok=True, exit_code=0):
         acquisition = SimpleNamespace(data={"custody_subject": requested} if requested else {})
+        expected_req_subjects = [requested] if requested else lookup_subjects
         def invoke(argv, *, input, **options):
             assert argv == ["mediahold", "resolve", "--root", str(root), "--request", "-", "--json"]
             request = json.loads(input)
             assert request == {
                 "schema": "mediahold.request/1", "expected_archive_id": ARCHIVE_ID,
                 "caller_id": "ai-transcribe", "operation_key": f"resolve:{expected.sha256}",
-                "subjects": [requested or derived_subject], "profile": None, "requirements": ["media"], "bounds": {},
+                "subjects": expected_req_subjects, "profile": None, "requirements": ["media"], "bounds": {},
             }
             item = {"subject": document_subject or request["subjects"][0], "captures": [{"artifacts": artifacts}]}
             body = {"schema": result_schema, "ok": ok, "result": {"schema": schema, "items": [item]}}
@@ -747,7 +759,8 @@ def test_hold_resolution_filters_identity_and_accepts_only_declared_holding_kind
         return _holdings(config, acquisition, expected, invoke)
 
     assert resolve() == [root / managed["holding"]["locator"]]
-    assert resolve(requested=supplied) == [root / managed["holding"]["locator"]]
+    supplied_managed = managed_for(supplied)
+    assert resolve(artifacts=(supplied_managed,), requested=supplied) == [root / supplied_managed["holding"]["locator"]]
     wrong_digest = {**managed, "sha256": "0" * 64}
     later_digest = {**managed, "sha256": "f" * 64}
     wrong_size = {**external, "size": 1}
@@ -768,6 +781,7 @@ def test_hold_resolution_filters_identity_and_accepts_only_declared_holding_kind
         ("managed", str(root / "contained.webm"), "escapes its root"),
         ("managed", "stored/../contained.webm", "escapes its root"),
         ("managed", "link/contained.webm", "escapes its root"),
+        ("managed", "stored/source.webm", "outside its subject namespace"),
         ("external", "stored/source.webm", "invalid mediahold holding"),
         ("other", str(outside / "source.webm"), "invalid mediahold holding"),
     ):
@@ -1606,10 +1620,11 @@ def test_hold_deposit_keeps_incomplete_and_unavailable_authority_as_distinct_ref
     assert operations == ["resolve", "deposit", "deposit"]
 
     base = {"sha256": str(expected.sha256), "size": expected.bytes}
+    valid_locator = f"ai-transcribe/sources/{expected.sha256}/renditions/self/media/example.bin"
 
     def looked_up(argv, **options):
         assert argv[1] == "resolve"
-        holdings = [{**base, "holding": {"kind": kind, "locator": "valid/example.bin"}}
+        holdings = [{**base, "holding": {"kind": kind, "locator": valid_locator}}
                     for kind in kinds]
         return CompletedProcess(argv, 0, json_bytes({"schema": "mediahold.result/1", "ok": True,
             "result": {"schema": "mediahold.resolve/1", "items": [
@@ -1621,7 +1636,7 @@ def test_hold_deposit_keeps_incomplete_and_unavailable_authority_as_distinct_ref
         found = custody._holdings(hold.config, acquired, expected, looked_up)
     except ValueError as error:
         pytest.fail(f"Qualified managed holding could not be recovered: {error}")
-    assert found == [hold.root / "valid/example.bin"]
+    assert found == [hold.root / valid_locator]
     kinds = ("managed", "undeclared")
     with pytest.raises((ValueError, UnboundLocalError)) as refusal:
         custody._holdings(hold.config, acquired, expected, looked_up)

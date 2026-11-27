@@ -400,6 +400,10 @@ def _verify(root: int, manifest: EvidenceManifest, *, require_manifest: bool, ph
                         _check_pass(record, entries, problems)
                     if record.kind == "layer-selection":
                         _check_selection(record, contents, problems, projection=projection)
+                    if record.kind == "custody-write-intent":
+                        _check_custody_write_intent(record, entries, contents, problems)
+                    if record.kind == "source-custody":
+                        _check_source_custody(record, problems)
                     rows = (record,)
                 else:
                     header, records = projection(path)
@@ -609,3 +613,37 @@ def _check_selection(record, contents, problems, *, projection=None):
                 raise ValueError("Layer suppliers must be closure references")
     except (KeyError, ValueError, TypeError, AttributeError) as exc:
         problems.append(_invalid(f"records/{record.id}.json.selection", str(exc)))
+
+
+def _check_custody_write_intent(record, entries, contents, problems):
+    from .mediahold import SOURCE_NAMESPACES, WriteIdentity
+
+    try:
+        identity = WriteIdentity.from_intent_document(record.data)
+        acquisition_id = OpaqueId.parse(record.data["acquisition_id"])
+        if acquisition_id.kind is not IdKind.ACQUISITION:
+            raise ValueError("Custody write intent requires an acquisition identifier")
+        acq_path = f"records/{acquisition_id}.json"
+        if Reference(acq_path) not in record.references or acq_path not in entries:
+            raise ValueError("Custody write intent must reference its acquisition record")
+        if acq_path in contents:
+            acquisition = EvidenceRecord.from_bytes(contents[acq_path])
+            if acquisition.kind != "acquisition":
+                raise ValueError("Custody write intent reference is not an acquisition")
+            if (identity.subject["platform"], identity.subject["kind"]) in SOURCE_NAMESPACES:
+                expected_sha = acquisition.data["observation"]["content"]["sha256"]
+                if identity.subject["native_id"] != expected_sha:
+                    raise ValueError("Custody write intent subject digest differs from acquisition")
+    except (KeyError, ValueError, TypeError, SchemaError) as exc:
+        problems.append(_invalid(f"records/{record.id}.json.custody_write_intent", str(exc)))
+
+
+def _check_source_custody(record, problems):
+    from .mediahold import WriteIdentity
+
+    if not isinstance(record.data, dict) or "write_identity" not in record.data:
+        return
+    try:
+        WriteIdentity.from_dict(record.data["write_identity"])
+    except (KeyError, ValueError, TypeError) as exc:
+        problems.append(_invalid(f"records/{record.id}.json.write_identity", str(exc)))

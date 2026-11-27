@@ -536,7 +536,7 @@ def _execute(request, bundle_dir, policy, store, attempt, runner, worker, author
               inference_transport(http_transport, HTTPTransport) as transport):
             outcome = pipeline_runner.run(_pipeline(request, policy, attempt.job_id, recovery, runner, worker,
                 pipeline_runner.observations, work, transport, region_adapter, custodian_runner, progress, measurement,
-                hold_pin=hold_pin))
+                hold_pin=hold_pin, store=store))
             if outcome.status.processing is Processing.SUCCEEDED:
                 import shutil
                 shutil.rmtree(recovery, ignore_errors=True)
@@ -585,7 +585,7 @@ def execute_private(request, work, *, authority=None, policy=None, runner=subpro
 
 def _pipeline(request, policy, job_id, recovery, runner, worker, observations, work, http_transport,
               region_adapter, custodian_runner, progress, measurement=None, dispatch_guard=None, pcm_facts=None,
-              check_audio=None, keep_ogg_opus=False, hold_pin=None):
+              check_audio=None, keep_ogg_opus=False, hold_pin=None, store=None):
     acquired = prepared = segmentation = planned = projection = projection_ref = acquisition_ref = inference_ref = None
     fallbacks, problems = [], []
     status = Status(Processing.UNAVAILABLE, context_currency=ContextCurrency.CURRENT)
@@ -659,7 +659,7 @@ def _pipeline(request, policy, job_id, recovery, runner, worker, observations, w
              "supplier_asserted": bool(acquisition_record.data.get("provenance"))}))
         references.append(acquisition_ref)
         acquired, source_custody, custody_ref = yield from keep_acquired_stage(acquired, client=client,
-            keep=retain_source, only_hold=hold_only, reason=retention_reason)
+            keep=retain_source, only_hold=hold_only, reason=retention_reason, store=store)
         references.append(custody_ref)
         if source_custody["disposition"] == "not-kept":
             raise invalid("custody", "Source hold failed: " + source_custody["reason"]

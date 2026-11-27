@@ -52,18 +52,25 @@ def test_mediahold_contract_and_digest_filter_precede_local_path(tmp_path):
     held.write_bytes(b"original")
     with writer(tmp_path / "bundle") as output:
         acquired = acquisition(output, source)
+        digest = str(Sha256.of(b"original"))
+        expected_subjects = [
+            {"platform": "depose", "kind": "sources", "native_id": digest},
+            acquired.data["custody_subject"],
+        ]
         def invoke(argv, **options):
             assert argv == ["mediahold", "resolve", "--root", CONFIG["root"], "--request", "-", "--json"]
             request = json.loads(options["input"])
             assert request == {"schema": "mediahold.request/1", "expected_archive_id": CONFIG["archive_id"],
-                "caller_id": "ai-transcribe", "operation_key": "resolve:" + str(Sha256.of(b"original")),
-                "subjects": [acquired.data["custody_subject"]], "profile": None,
+                "caller_id": "ai-transcribe", "operation_key": "resolve:" + digest,
+                "subjects": expected_subjects, "profile": None,
                 "requirements": ["media"], "bounds": {}}
-            artifacts = [{"sha256": str(Sha256.of(b"original")), "size": 8,
+            artifacts = [{"sha256": digest, "size": 8,
                 "holding": {"kind": "external", "locator": str(held)}}]
             return subprocess.CompletedProcess(argv, 0, json.dumps({"schema": "mediahold.result/1", "ok": True,
-                "result": {"schema": "mediahold.resolve/1", "items": [{"subject": request["subjects"][0],
-                    "found": True, "captures": [{"artifacts": artifacts}]}]}}).encode(), b"")
+                "result": {"schema": "mediahold.resolve/1", "items": [
+                    {"subject": request["subjects"][0], "found": False, "captures": []},
+                    {"subject": request["subjects"][1], "found": True, "captures": [{"artifacts": artifacts}]},
+                ]}}).encode(), b"")
         assert resolve_source(output.directory, output.manifest, acquired, tmp_path,
                               custody=CONFIG, custodian_runner=invoke) == held
         held.write_bytes(b"revision")

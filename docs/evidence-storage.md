@@ -161,21 +161,33 @@ archive_id = "00000000-0000-0000-0000-000000000001"
 ```
 
 Omit `custodian`, `root` and `archive_id` together to disable custodian lookup.
-Ai-transcribe requires no mediahold installation when it is unconfigured.
+Depose requires no mediahold installation when it is unconfigured.
 A configured lookup calls `mediahold resolve --root ROOT --request - --json`,
-with `mediahold.request/1`, the expected archive UUID, caller `depose`,
-the recorded subject, null profile and `media` requirement. It accepts
-`mediahold.result/1` containing `mediahold.resolve/1` captures and hashes
-matching managed or external holdings itself. Resolve does not establish
-availability. An absent executable or unavailable holding allows local/URL
-fallback during source discovery.
+with `mediahold.request/1`, the expected archive UUID, null profile and `media`
+requirement. Read-only source lookup by digest checks both
+`depose/sources/<sha256>` (preferred) and `ai-transcribe/sources/<sha256>`,
+verifying archive UUID, subject and managed locator prefixes, `O_NOFOLLOW`
+containment, byte length and streaming SHA-256. It accepts `mediahold.result/1`
+containing `mediahold.resolve/1` captures and refuses corrupted or wrong-prefix
+holdings rather than masking tampering. Resolve does not establish availability.
+An absent executable or unavailable holding allows local/URL fallback during
+source discovery.
 
 ### Explicit mediahold deposit
 
 Only keep requests and `custody deposit` request a deposit. Neither a cited
 transcription, rendering, enrichment nor request reconstruction deposits media.
-Deposits use caller `depose` and the acquisition's `custody_subject` in
-`ai-transcribe/sources`. Mediahold owns content deduplication; the consumer
+When a source is already held and verified in the target archive under either
+`depose/sources/<sha256>` or `ai-transcribe/sources/<sha256>`, keep and
+`custody deposit` cite that verified holding directly without re-depositing.
+Otherwise, before invoking `mediahold deposit --request -`, depose durably
+persists the write identity `(caller_id, operation_key, subject)` for
+`(archive_id, acquisition_id)` in the job store (or state directory when run
+without a job store) and records a `custody-write-intent` evidence record in
+the bundle so indeterminate, interrupted or historical deposits replay
+verbatim under the exact original `(caller_id, operation_key)` identity.
+Fresh source deposits use `caller_id: "ai-transcribe"` and
+`ai-transcribe/sources/<sha256>`. Mediahold owns content deduplication; the consumer
 copies sources into a temporary staging file and does not link hold files.
 Availability admission validates the configured archive UUID and schema and
 calls the read-only resolve interface before acquisition. Every deposit failure
@@ -205,11 +217,15 @@ Local deposits require mediahold's local-origin capture contract. A local
 supplier's info JSON does not turn its acquisition into a web fetch.
 
 Receipts are matched to the archive, caller, operation key, request digest,
-subject and every declared artifact field. Managed locators must match the
-source's segregated rendition path. Fresh `mediahold verify` results must name
-the receipt's holding as present with the expected identity; failures of unrelated
-holdings under the same subject do not reject the deposited source. The consumer
-hashes the held file before relying on custody. Receipt `shared_with` is retained as
+declared `(platform, kind)` namespace (`ai-transcribe/sources`, `depose/sources`,
+or `depose/transcripts`), subject and every declared artifact field. Managed
+locators must match the subject's segregated rendition or capture path and stay
+symlink-free under the archive root; wrong-prefix receipts and locators are
+refused. Fresh `mediahold verify` results must name the receipt's holding as
+present with the expected identity; failures of unrelated holdings under the
+same subject do not reject the deposited source. The consumer verifies archive
+UUID, byte length and streaming SHA-256 directly on an `O_NOFOLLOW`-opened file
+descriptor before relying on custody. Receipt `shared_with` is retained as
 historical evidence and reported with the artifact's size, not inferred by the
 consumer. Source files remain untouched.
 

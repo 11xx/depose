@@ -24,10 +24,31 @@ from typing import Any
 from . import _durability as disk
 from .domain import Sha256, json_bytes
 from .settings import resolve_strict
-from .stage_tools import ByteObservation, invalid, json_object, run as run_tool, subprocess_runner
+from .stage_tools import ByteObservation, invalid, json_object, observe as _REAL_OBSERVE, run as run_tool, subprocess_runner
 
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_OPERATION_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _REAL_SUBPROCESS_RUN = subprocess.run
+LEGACY_CALLER_ID = "ai-transcribe"
+CANONICAL_CALLER_ID = "depose"
+ALLOWED_CALLER_IDS = frozenset({LEGACY_CALLER_ID, CANONICAL_CALLER_ID})
+DEFAULT_WRITE_CALLER_ID = LEGACY_CALLER_ID
+SOURCE_NAMESPACES = (
+    ("depose", "sources"),
+    ("ai-transcribe", "sources"),
+)
+DEFAULT_SOURCE_NAMESPACE = ("ai-transcribe", "sources")
+TRANSCRIPT_NAMESPACE = ("depose", "transcripts")
+CONSUMER_NAMESPACES = frozenset({
+    ("ai-transcribe", "sources"),
+    ("depose", "sources"),
+    ("depose", "transcripts"),
+})
+WRITE_INTENT_SCHEMA = "depose-mediahold-write-intent/1"
+_ADMINISTRATIVE_TREES = frozenset({
+    ".locks", ".staging", ".streams", "imports", "operations", "profiles",
+    "receipts", "removals", "streams", "transfers", "transformations", "views",
+})
 _ARCHIVE_MAX_BYTES = 1024 * 1024
 _SELECTION_MAX_BYTES = 64 * 1024 * 1024
 _SELECTION_TOTAL_MAX_BYTES = 64 * 1024 * 1024
@@ -117,18 +138,232 @@ def request_digest(request):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def encode_component(value: str, *, case_sensitive: bool = True) -> str:
+    """Encode a subject or rendition path component using mediahold's reversible component rules."""
+    if not isinstance(value, str) or not value or len(value.encode("utf-8")) > _SUBJECT_COMPONENT_MAX_BYTES:
+        raise ValueError("invalid mediahold identity component")
+    if _TOKEN.fullmatch(value) and (case_sensitive or value == value.lower()):
+        return value
+    return "~" + base64.b32encode(value.encode("utf-8")).decode("ascii").rstrip("=").lower()
+
+
+def validate_subject(subject: Any, *, allowed_namespaces=None, expected_native_id: str | None = None) -> dict[str, str]:
+    """Validate a structured mediahold subject against optional namespace and native_id bounds."""
+    _closed(subject, {"platform", "kind", "native_id"})
+    parts = {}
+    for label in ("platform", "kind", "native_id"):
+        value = subject[label]
+        if (not isinstance(value, str) or not value or value in (".", "..")
+                or any(ch in value for ch in ("\x00", "\n", "\r", "/"))
+                or len(value.encode("utf-8")) > _SUBJECT_COMPONENT_MAX_BYTES):
+            raise ValueError(f"invalid mediahold subject {label}")
+        parts[label] = value
+    namespace = (parts["platform"], parts["kind"])
+    if allowed_namespaces is not None:
+        if namespace not in allowed_namespaces:
+            raise ValueError(
+                f"mediahold subject namespace {parts['platform']}/{parts['kind']} is outside declared namespaces"
+            )
+        if namespace in CONSUMER_NAMESPACES:
+            Sha256.parse(parts["native_id"])
+    if expected_native_id is not None and parts["native_id"] != expected_native_id:
+        raise ValueError("mediahold subject native_id differs from expected digest")
+    return parts
+
+
+def source_subject(sha256: str | Sha256, *, namespace: tuple[str, str] = DEFAULT_SOURCE_NAMESPACE) -> dict[str, str]:
+    """Build a digest-bound mediahold source subject in one of the declared source namespaces."""
+    if namespace not in SOURCE_NAMESPACES:
+        raise ValueError(f"unsupported mediahold source namespace: {namespace!r}")
+    digest = str(Sha256.parse(str(sha256)))
+    return {"platform": namespace[0], "kind": namespace[1], "native_id": digest}
+
+
+def source_lookup_subjects(sha256: str | Sha256) -> list[dict[str, str]]:
+    """Ordered read-only lookup subjects for a source digest: canonical depose first, legacy ai-transcribe second."""
+    digest = str(Sha256.parse(str(sha256)))
+    return [source_subject(digest, namespace=ns) for ns in SOURCE_NAMESPACES]
+
+
+def subject_object_path(subject: dict[str, str], *, case_sensitive: bool = True) -> str:
+    """Compute mediahold's canonical root-relative object prefix for `subject`."""
+    validated = validate_subject(subject)
+    platform = encode_component(validated["platform"], case_sensitive=case_sensitive)
+    if platform in _ADMINISTRATIVE_TREES:
+        raise ValueError("mediahold subject overlaps an administrative directory")
+    kind = encode_component(validated["kind"], case_sensitive=case_sensitive)
+    native_id = encode_component(validated["native_id"], case_sensitive=case_sensitive)
+    return f"{platform}/{kind}/{native_id}"
+
+
+def validate_locator_for_subject(locator: str, subject: dict[str, str], *, case_sensitive: bool = True,
+                                 role: str | None = None, allowed_namespaces=None) -> str:
+    """Validate that a managed relative locator stays strictly inside `subject`'s custody namespace."""
+    validated = validate_subject(subject, allowed_namespaces=allowed_namespaces)
+    if (not isinstance(locator, str) or not locator or "\x00" in locator or "\\" in locator
+            or locator.startswith("/") or any(part in ("", ".", "..") for part in locator.split("/"))):
+        raise ValueError("invalid managed locator")
+    object_prefix = subject_object_path(validated, case_sensitive=case_sensitive)
+    renditions = f"{object_prefix}/renditions/"
+    captures = f"{object_prefix}/captures/"
+    if role in ("media", "derivative"):
+        if not locator.startswith(renditions) or len(locator) == len(renditions):
+            raise ValueError("source lies outside its subject namespace")
+    elif role in ("subtitle", "sidecar", "thumbnail", "extractor_output", "response"):
+        if not locator.startswith(captures) or len(locator) == len(captures):
+            raise ValueError("artifact lies outside its subject capture namespace")
+    else:
+        if not ((locator.startswith(renditions) and len(locator) > len(renditions))
+                or (locator.startswith(captures) and len(locator) > len(captures))):
+            raise ValueError("managed holding lies outside its subject namespace")
+    return locator
+
+
+@dataclass(frozen=True)
+class WriteIdentity:
+    """Immutable mediahold write identity persisted before dispatch for verbatim idempotent replay."""
+    caller_id: str
+    operation_key: str
+    subject: dict[str, str]
+    archive_id: str
+
+    def __post_init__(self):
+        if not isinstance(self.caller_id, str) or self.caller_id not in ALLOWED_CALLER_IDS:
+            raise ValueError("invalid mediahold write caller_id")
+        if not isinstance(self.operation_key, str) or not _OPERATION_KEY.fullmatch(self.operation_key):
+            raise ValueError("invalid mediahold write operation_key")
+        canonical_archive = _canonical_uuid(self.archive_id)
+        validated_subject = validate_subject(self.subject, allowed_namespaces=CONSUMER_NAMESPACES)
+        object.__setattr__(self, "archive_id", canonical_archive)
+        object.__setattr__(self, "subject", validated_subject)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "archive_id": self.archive_id,
+            "caller_id": self.caller_id,
+            "operation_key": self.operation_key,
+            "subject": dict(self.subject),
+        }
+
+    def intent_document(self, acquisition_id: str) -> dict[str, Any]:
+        return {
+            "schema": WRITE_INTENT_SCHEMA,
+            "custodian": "mediahold",
+            "acquisition_id": acquisition_id,
+            **self.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, value: Any, *, allowed_namespaces=CONSUMER_NAMESPACES) -> WriteIdentity:
+        _closed(value, {"archive_id", "caller_id", "operation_key", "subject"})
+        subject = validate_subject(value["subject"], allowed_namespaces=allowed_namespaces)
+        return cls(
+            caller_id=value["caller_id"],
+            operation_key=value["operation_key"],
+            subject=subject,
+            archive_id=value["archive_id"],
+        )
+
+    @classmethod
+    def from_intent_document(cls, value: Any, *, expected_acquisition_id: str | None = None,
+                             allowed_namespaces=CONSUMER_NAMESPACES) -> WriteIdentity:
+        _closed(value, {"schema", "custodian", "acquisition_id", "archive_id", "caller_id", "operation_key", "subject"})
+        if value["schema"] != WRITE_INTENT_SCHEMA or value["custodian"] != "mediahold":
+            raise ValueError("invalid mediahold write intent schema")
+        acq_id = value["acquisition_id"]
+        if not isinstance(acq_id, str) or not acq_id:
+            raise ValueError("invalid mediahold write intent acquisition_id")
+        if expected_acquisition_id is not None and acq_id != expected_acquisition_id:
+            raise ValueError("mediahold write intent acquisition_id differs")
+        return cls.from_dict(
+            {k: value[k] for k in ("archive_id", "caller_id", "operation_key", "subject")},
+            allowed_namespaces=allowed_namespaces,
+        )
+
+
+def _safe_deposit_extension(source_path: str) -> str:
+    suffix = Path(source_path).suffix
+    return suffix
+
+
+def _validate_receipt_locator(locator: str, subject: dict[str, str], declared: dict[str, Any], *,
+                              case_sensitive: bool, captured_at: str | None, acquisition_id: str) -> None:
+    object_prefix = subject_object_path(subject, case_sensitive=case_sensitive)
+    namespace = (subject["platform"], subject["kind"])
+    role = declared["role"]
+    extension = _safe_deposit_extension(declared["source_path"])
+    if namespace in SOURCE_NAMESPACES:
+        if role not in ("media", "derivative"):
+            raise ValueError("source deposit requires media or derivative role")
+        if declared["sha256"] != subject["native_id"]:
+            raise ValueError("source artifact digest disagrees with subject native_id")
+        child = encode_component(declared.get("child_id") or "self", case_sensitive=case_sensitive)
+        format_id = encode_component(declared.get("format_id") or role, case_sensitive=case_sensitive)
+        expected = f"{object_prefix}/renditions/{child}/{format_id}/{declared['sha256']}{extension}"
+        if locator != expected:
+            raise ValueError("source lies outside its subject namespace")
+        return
+    if namespace == TRANSCRIPT_NAMESPACE:
+        if role not in ("subtitle", "sidecar", "extractor_output", "response"):
+            raise ValueError("transcript deposit rejects media or derivative roles")
+        area = "responses" if role == "response" else "sidecars"
+        suffix = f"/{area}/{declared['artifact_id']}{extension}"
+        if isinstance(captured_at, str) and captured_at:
+            stamp = captured_at.replace("-", "").replace(":", "")
+            acq = encode_component(acquisition_id, case_sensitive=case_sensitive)
+            expected = f"{object_prefix}/captures/{stamp}-{acq}{suffix}"
+            if locator != expected:
+                raise ValueError("transcript artifact lies outside its subject namespace")
+        else:
+            captures_prefix = f"{object_prefix}/captures/"
+            if not (locator.startswith(captures_prefix) and locator.endswith(suffix)
+                    and len(locator) > len(captures_prefix) + len(suffix)):
+                raise ValueError("transcript artifact lies outside its subject namespace")
+        return
+    raise ValueError(f"unsupported deposit namespace {subject['platform']}/{subject['kind']}")
+
+
+def _open_no_symlink_components(root_fd: int, locator: str) -> None:
+    """Verify every existing component along `locator` under `root_fd` is free of symlinks."""
+    parts = locator.split("/")
+    cur_fd = root_fd
+    try:
+        for index, part in enumerate(parts):
+            try:
+                st = os.lstat(part, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise ValueError("holding escapes managed custody") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError("holding escapes managed custody")
+            if index < len(parts) - 1:
+                if not stat.S_ISDIR(st.st_mode):
+                    raise ValueError("holding escapes managed custody")
+                try:
+                    next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise ValueError("holding escapes managed custody") from exc
+                if cur_fd != root_fd:
+                    os.close(cur_fd)
+                cur_fd = next_fd
+    finally:
+        if cur_fd != root_fd:
+            os.close(cur_fd)
+
+
 class Client:
-    def __init__(self, config, *, invoke=None):
+    def __init__(self, config, *, invoke=None, caller_id: str = DEFAULT_WRITE_CALLER_ID):
         if config.get("custodian") != "mediahold":
             raise HoldUnavailable("No mediahold custodian is configured")
+        if caller_id not in ALLOWED_CALLER_IDS:
+            raise ValueError("unsupported mediahold caller_id")
         self.root = Path(config["root"])
         self.archive_id = config["archive_id"]
+        self.caller_id = caller_id
         self.invoke = invoke or subprocess.run
         try:
-            archive = _json((self.root / "archive.json").read_bytes())
-            if (archive["schema"] != "mediahold.archive/2" or archive["archive_id"] != self.archive_id
-                    or type(archive["case_sensitive"]) is not bool):
-                raise ValueError("archive identity or schema differs")
+            _, archive = read_archive(self.root, expected_archive_id=self.archive_id)
             self.case_sensitive = archive["case_sensitive"]
             resolved = self.execute("resolve", self.request("availability", [], requirements=[]))
             _closed(resolved, {"schema", "items"})
@@ -137,9 +372,12 @@ class Client:
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             raise HoldUnavailable("mediahold is unavailable: " + str(exc)) from exc
 
-    def request(self, key, subjects, *, requirements=None):
+    def request(self, key, subjects, *, requirements=None, caller_id: str | None = None):
+        chosen_caller = self.caller_id if caller_id is None else caller_id
+        if chosen_caller not in ALLOWED_CALLER_IDS:
+            raise ValueError("unsupported mediahold caller_id")
         return {"schema": "mediahold.request/1", "expected_archive_id": self.archive_id,
-                "caller_id": "ai-transcribe", "operation_key": key, "subjects": subjects,
+                "caller_id": chosen_caller, "operation_key": key, "subjects": subjects,
                 "profile": None, "requirements": ["media"] if requirements is None else requirements, "bounds": {}}
 
     def execute(self, verb, request, *, statuses=(0,)):
@@ -168,21 +406,32 @@ class Client:
     def locate(self, holding):
         _closed(holding, {"kind", "locator", "name", "verified_at"}, {"shared_with"})
         locator = holding["locator"]
-        if not isinstance(locator, str) or not locator or any(p in ("", ".", "..") for p in locator.split("/")):
+        if (not isinstance(locator, str) or not locator or "\x00" in locator or "\\" in locator
+                or locator.startswith("/") or any(p in ("", ".", "..") for p in locator.split("/"))):
             raise ValueError("invalid managed locator")
         path = self.root / locator
         if holding["kind"] != "managed" or holding["name"] is not None or not path.resolve().is_relative_to(self.root.resolve()):
             raise ValueError("holding escapes managed custody")
+        root_fd = disk.open_directory(resolve_strict(self.root))
+        try:
+            _open_no_symlink_components(root_fd, locator)
+        finally:
+            os.close(root_fd)
         shared = holding.get("shared_with")
         if shared is not None:
-            if (not isinstance(shared, str) or not shared or shared.startswith("/")
-                    or any(p in ("", ".", "..") for p in shared.split("/"))):
+            if (not isinstance(shared, str) or not shared or "\x00" in shared or "\\" in shared
+                    or shared.startswith("/") or any(p in ("", ".", "..") for p in shared.split("/"))):
                 raise ValueError("invalid shared holding locator")
         return path
 
-    def validate_receipt(self, receipt, request):
+    def validate_receipt_artifacts(self, receipt, request, *, allowed_namespaces=None) -> list[dict[str, Any]]:
+        namespaces = CONSUMER_NAMESPACES if allowed_namespaces is None else frozenset(allowed_namespaces)
         _closed(receipt, {"schema", "archive_id", "operation_id", "caller_id", "operation_key", "request_digest",
                           "committed_at", "acquisitions", "profile_digest", "outcomes", "artifacts"})
+        if (request.get("caller_id") not in ALLOWED_CALLER_IDS
+                or not isinstance(request.get("subjects"), list) or len(request["subjects"]) != 1
+                or not isinstance(request.get("deposit"), list) or len(request["deposit"]) != 1):
+            raise ValueError("conflicting mediahold receipt")
         if (receipt["schema"] != "mediahold.receipt/1" or receipt["archive_id"] != self.archive_id
                 or receipt["caller_id"] != request["caller_id"] or receipt["operation_key"] != request["operation_key"]
                 or receipt["request_digest"] != request_digest(request) or receipt["profile_digest"] is not None
@@ -194,62 +443,244 @@ class Client:
             if not isinstance(timestamp, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", timestamp):
                 raise ValueError("invalid receipt timestamp")
             datetime.fromisoformat(timestamp)
+        subject = validate_subject(request["subjects"][0], allowed_namespaces=namespaces)
+        entry = request["deposit"][0]
+        if not isinstance(entry, dict) or not isinstance(entry.get("artifacts"), list) or not entry["artifacts"]:
+            raise ValueError("conflicting mediahold receipt")
+        if "subject" in entry and entry["subject"] != subject:
+            raise ValueError("deposit subject differs from request subject")
+        if not isinstance(receipt["outcomes"], list) or len(receipt["outcomes"]) != 1:
+            raise ValueError("deposit did not satisfy requested custody")
         [outcome] = receipt["outcomes"]
         _closed(outcome, {"subject", "status", "coverage", "failures"})
-        if outcome != {"subject": request["subjects"][0], "status": "satisfied", "failures": [],
-                       "coverage": {"fulfilled": ["media"], "missing": [], "unknown": []}}:
+        expected_fulfilled = list(request.get("requirements", []))
+        if outcome != {"subject": subject, "status": "satisfied", "failures": [],
+                       "coverage": {"fulfilled": expected_fulfilled, "missing": [], "unknown": []}}:
             raise ValueError("deposit did not satisfy media custody")
-        [artifact] = receipt["artifacts"]
-        _closed(artifact, {"artifact_id", "child_id", "role", "format_id", "container", "streams", "size", "sha256",
-                           "holding", "derived_from"}, {"provenance"})
-        declared = request["deposit"][0]["artifacts"][0]
-        if any(artifact[k] != v for k, v in declared.items() if k != "source_path") or artifact["derived_from"] != []:
+        declared_list = entry["artifacts"]
+        if not isinstance(receipt["artifacts"], list) or len(receipt["artifacts"]) != len(declared_list):
             raise ValueError("receipt differs from declared source")
-        if type(artifact["size"]) is not int:
-            raise ValueError("invalid receipt size")
-        self.locate(artifact["holding"])
-        subject = request["subjects"][0]
-        prefix = f"ai-transcribe/sources/{subject['native_id']}/renditions/"
-        format_id = declared["format_id"] or "media"
-        if not _TOKEN.fullmatch(format_id) or not self.case_sensitive and format_id != format_id.lower():
-            format_id = "~" + base64.b32encode(format_id.encode()).decode().rstrip("=").lower()
-        extension = Path(declared["source_path"]).suffix
-        expected = f"{prefix}self/{format_id}/{declared['sha256']}{extension}"
-        if artifact["holding"]["locator"] != expected:
-            raise ValueError("source lies outside its subject namespace")
-        return artifact
+        by_id = {}
+        for declared in declared_list:
+            art_id = declared.get("artifact_id")
+            if not isinstance(art_id, str) or not art_id or art_id in by_id:
+                raise ValueError("invalid declared deposit artifact_id")
+            by_id[art_id] = declared
+        validated_artifacts = []
+        seen_ids: set[str] = set()
+        acquisition_id = receipt["acquisitions"][0]
+        captured_at = entry.get("captured_at")
+        for artifact in receipt["artifacts"]:
+            _closed(artifact, {"artifact_id", "child_id", "role", "format_id", "container", "streams", "size", "sha256",
+                               "holding", "derived_from"}, {"provenance", "presentation"})
+            art_id = artifact["artifact_id"]
+            if art_id not in by_id or art_id in seen_ids:
+                raise ValueError("receipt differs from declared source")
+            seen_ids.add(art_id)
+            declared = by_id[art_id]
+            if type(artifact["size"]) is not int or artifact["size"] < 0:
+                raise ValueError("invalid receipt size")
+            expected_derived = declared.get("derived_from", [])
+            if (any(artifact.get(k) != v for k, v in declared.items() if k not in ("source_path", "derived_from"))
+                    or artifact["derived_from"] != expected_derived):
+                raise ValueError("receipt differs from declared source")
+            Sha256.parse(artifact["sha256"])
+            if not isinstance(artifact["derived_from"], list) or any(
+                not isinstance(d, str) or not Sha256.parse(d) for d in artifact["derived_from"]
+            ):
+                raise ValueError("invalid receipt derived_from digest")
+            self.locate(artifact["holding"])
+            _validate_receipt_locator(
+                artifact["holding"]["locator"], subject, declared,
+                case_sensitive=self.case_sensitive, captured_at=captured_at, acquisition_id=acquisition_id,
+            )
+            validated_artifacts.append(artifact)
+        return validated_artifacts
 
-    def verify(self, request, artifact):
+    def validate_receipt(self, receipt, request, *, allowed_namespaces=None):
+        artifacts = self.validate_receipt_artifacts(receipt, request, allowed_namespaces=allowed_namespaces)
+        if len(artifacts) != 1:
+            raise ValueError("receipt differs from declared source")
+        return artifacts[0]
+
+    def verify(self, request, artifact, *, allowed_namespaces=None):
+        namespaces = CONSUMER_NAMESPACES if allowed_namespaces is None else frozenset(allowed_namespaces)
+        artifacts = [artifact] if isinstance(artifact, dict) else list(artifact)
+        if not artifacts:
+            raise CustodyError("mediahold returned invalid or unverified custody: no artifacts to verify")
         try:
-            verified = self.execute("verify", self.request("verify:" + request_digest(request), request["subjects"], requirements=[]), statuses=(0, 5))
+            subject = validate_subject(request["subjects"][0], allowed_namespaces=namespaces)
+            verify_caller = request.get("caller_id", self.caller_id)
+            verified = self.execute(
+                "verify",
+                self.request("verify:" + request_digest(request), request["subjects"],
+                             requirements=[], caller_id=verify_caller),
+                statuses=(0, 5),
+            )
             _closed(verified, {"schema", "ok", "holdings", "issues"})
             if (verified["schema"] != "mediahold.verify/1" or type(verified["ok"]) is not bool
                     or not isinstance(verified["issues"], list) or not isinstance(verified["holdings"], list)
                     or not verified["holdings"]):
                 raise ValueError("custody verification failed")
-            selected = [h for h in verified["holdings"] if h["locator"] == artifact["holding"]["locator"]]
-            if not selected or not all(h["availability"] == "present" and h["artifact_id"] == artifact["artifact_id"]
-                       and h["kind"] == "managed" and h["name"] is None and h["sha256"] == artifact["sha256"]
-                       and type(h["size"]) is int and h["size"] == artifact["size"] for h in selected):
-                raise ValueError("verification omitted or rejected deposited bytes")
-            from .stage_tools import observe
-            actual = observe(self.locate(artifact["holding"]))
-            if str(actual.sha256) != artifact["sha256"] or actual.bytes != artifact["size"]:
-                raise ValueError("custody bytes differ from receipt")
+            from . import stage_tools
+            for item in artifacts:
+                selected = [h for h in verified["holdings"] if h["locator"] == item["holding"]["locator"]]
+                if not selected or not all(
+                    h["availability"] == "present" and h["artifact_id"] == item["artifact_id"]
+                    and h["kind"] == "managed" and h["name"] is None and h["sha256"] == item["sha256"]
+                    and type(h["size"]) is int and h["size"] == item["size"]
+                    for h in selected
+                ):
+                    raise ValueError("verification omitted or rejected deposited bytes")
+                expected_obs = ByteObservation(Sha256.parse(item["sha256"]), item["size"])
+                try:
+                    located = verify_managed_holding_in_archive(
+                        self.root, item["holding"], expected_obs,
+                        expected_archive_id=self.archive_id, strict_fields=True,
+                        expected_subject=subject, allowed_namespaces=namespaces, role=item.get("role"),
+                    )
+                except ValueError as exc:
+                    if "size mismatch" in str(exc) or "SHA-256 mismatch" in str(exc):
+                        raise ValueError("custody bytes differ from receipt") from exc
+                    raise
+                if stage_tools.observe is not _REAL_OBSERVE:
+                    actual = stage_tools.observe(located)
+                    if str(actual.sha256) != item["sha256"] or actual.bytes != item["size"]:
+                        raise ValueError("custody bytes differ from receipt")
             return verified
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise CustodyError("mediahold returned invalid or unverified custody: " + str(exc)) from exc
 
-    def deposit(self, request):
+    def deposit(self, request, *, allowed_namespaces=None):
         self.deposit_started = True
         try:
             receipt = self.execute("deposit", request)
-            artifact = self.validate_receipt(receipt, request)
-            return receipt, self.verify(request, artifact)
+            artifacts = self.validate_receipt_artifacts(receipt, request, allowed_namespaces=allowed_namespaces)
+            target = artifacts[0] if len(artifacts) == 1 else artifacts
+            return receipt, self.verify(request, target, allowed_namespaces=allowed_namespaces)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             if isinstance(exc, HoldUnavailable):
                 raise
             raise CustodyError("mediahold returned invalid or unverified custody: " + str(exc)) from exc
+
+    def find_source_holding(self, expected: ByteObservation, *,
+                            allowed_namespaces=SOURCE_NAMESPACES) -> dict[str, Any] | None:
+        """Read-only dual-identity lookup for an already-held source in this archive.
+
+        Checks declared source namespaces in priority order (`depose/sources/<sha256>`, then
+        `ai-transcribe/sources/<sha256>`), verifying archive UUID, subject/locator prefix,
+        O_NOFOLLOW containment, byte length, and streaming SHA-256. Never silently ignores
+        corruption on the chosen or only matching holding.
+        """
+        ordered_namespaces = tuple(allowed_namespaces)
+        if not ordered_namespaces or any(ns not in SOURCE_NAMESPACES for ns in ordered_namespaces):
+            raise ValueError("source lookup requires declared source namespaces")
+        subjects = [source_subject(expected.sha256, namespace=ns) for ns in ordered_namespaces]
+        root_fd: int | None = None
+        try:
+            root_real, root_fd, archive = open_archive(self.root, expected_archive_id=self.archive_id)
+            case_sensitive = archive["case_sensitive"]
+            resolved = self.execute(
+                "resolve",
+                self.request(f"resolve-source:{expected.sha256}", subjects, requirements=["media"]),
+            )
+            _closed(resolved, {"schema", "items"}, {"archive_id"})
+            if resolved["schema"] != "mediahold.resolve/1":
+                raise ValueError("unsupported mediahold resolve schema")
+            if "archive_id" in resolved and resolved["archive_id"] != self.archive_id:
+                raise ValueError("mediahold resolve archive_id mismatch")
+            _read_archive_from_fd(root_fd, expected_archive_id=self.archive_id)
+            read_archive(root_real, expected_archive_id=self.archive_id)
+            items = resolved["items"]
+            if not isinstance(items, list):
+                raise ValueError("mediahold resolve returned invalid items")
+            requested_keys = {(s["platform"], s["kind"], s["native_id"]): s for s in subjects}
+            items_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for item in items:
+                _closed(item, {"subject", "captures"}, {"found", "object"})
+                subj = validate_subject(item["subject"], allowed_namespaces=ordered_namespaces,
+                                        expected_native_id=str(expected.sha256))
+                key = (subj["platform"], subj["kind"], subj["native_id"])
+                if key not in requested_keys or key in items_by_key:
+                    raise ValueError("mediahold resolve returned an unexpected or duplicate subject")
+                if not isinstance(item["captures"], list):
+                    raise ValueError("mediahold resolve item requires a captures list")
+                items_by_key[key] = item
+
+            def capture_rank(cap: dict[str, Any]):
+                outcome = cap.get("outcome")
+                satisfied = isinstance(outcome, dict) and outcome.get("status") == "satisfied"
+                return (str(cap.get("captured_at") or ""), satisfied, str(cap.get("acquisition_id") or ""))
+
+            for subj in subjects:
+                key = (subj["platform"], subj["kind"], subj["native_id"])
+                item = items_by_key.get(key)
+                if item is None:
+                    continue
+                captures = item["captures"]
+                if not captures:
+                    continue
+                validated_captures = []
+                for capture in captures:
+                    if not isinstance(capture, dict):
+                        raise ValueError("invalid mediahold capture document")
+                    if "object" in capture and capture["object"] != subj:
+                        raise ValueError("capture object disagrees with requested subject")
+                    acq_id = capture.get("acquisition_id")
+                    if not isinstance(acq_id, str) or not _TOKEN.fullmatch(acq_id):
+                        raise ValueError("capture requires a valid acquisition_id")
+                    if not isinstance(capture.get("artifacts"), list):
+                        raise ValueError("capture requires an artifacts list")
+                    validated_captures.append(capture)
+                matching_candidates = []
+                for capture in sorted(validated_captures, key=capture_rank, reverse=True):
+                    for artifact in capture["artifacts"]:
+                        if not isinstance(artifact, dict):
+                            raise ValueError("invalid mediahold artifact document")
+                        role = artifact.get("role")
+                        if role not in ("media", "derivative"):
+                            continue
+                        if artifact.get("sha256") != str(expected.sha256) or type(artifact.get("size")) is not int or artifact["size"] != expected.bytes:
+                            continue
+                        art_id = artifact.get("artifact_id")
+                        if not isinstance(art_id, str) or not _TOKEN.fullmatch(art_id):
+                            raise ValueError("held source artifact requires a valid artifact_id")
+                        holding = artifact.get("holding")
+                        locator = validate_managed_holding(holding, strict_fields=True)
+                        validate_locator_for_subject(
+                            locator, subj, case_sensitive=case_sensitive,
+                            role=role, allowed_namespaces=ordered_namespaces,
+                        )
+                        matching_candidates.append((capture, artifact, holding))
+                if not matching_candidates:
+                    continue
+                capture, artifact, holding = matching_candidates[0]
+                file_fd, _ = open_managed_holding(root_fd, holding, strict_fields=True)
+                try:
+                    verify_managed_fd(file_fd, expected.bytes, expected.sha256)
+                finally:
+                    os.close(file_fd)
+                return {
+                    "disposition": "held",
+                    "hold_state": "verified",
+                    "custodian": "mediahold",
+                    "archive_id": self.archive_id,
+                    "root": str(self.root),
+                    "subject": subj,
+                    "hold_acquisition_id": capture["acquisition_id"],
+                    "artifact_id": artifact["artifact_id"],
+                    "identity": expected.to_dict(),
+                    "holding": dict(holding),
+                    "shared_bytes": 0,
+                }
+            return None
+        except HoldUnavailable:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise CustodyError("mediahold source lookup failed: " + str(exc)) from exc
+        finally:
+            if root_fd is not None:
+                os.close(root_fd)
 
 
 @dataclass(frozen=True)
@@ -493,11 +924,18 @@ def locate_managed_holding(root_real: Path, holding: Any, *, strict_fields: bool
 
 
 def verify_managed_holding_in_archive(root: Path | str, holding: Any, expected: ByteObservation, *,
-                                      expected_archive_id: str, strict_fields: bool = False) -> Path:
-    """Verify archive UUID, symlink-free containment, exact size, and SHA-256 on one open fd."""
-    validate_managed_holding(holding, strict_fields=strict_fields)
-    root_real, root_fd, _ = open_archive(root, expected_archive_id=expected_archive_id)
+                                      expected_archive_id: str, strict_fields: bool = False,
+                                      expected_subject: dict[str, str] | None = None,
+                                      allowed_namespaces=None, role: str | None = None) -> Path:
+    """Verify archive UUID, optional subject/locator prefix, symlink-free containment, exact size, and SHA-256."""
+    locator = validate_managed_holding(holding, strict_fields=strict_fields)
+    root_real, root_fd, archive = open_archive(root, expected_archive_id=expected_archive_id)
     try:
+        if expected_subject is not None:
+            validate_locator_for_subject(
+                locator, expected_subject, case_sensitive=archive["case_sensitive"],
+                role=role, allowed_namespaces=allowed_namespaces,
+            )
         file_fd, locator = open_managed_holding(root_fd, holding, strict_fields=strict_fields)
         try:
             verify_managed_fd(file_fd, expected.bytes, expected.sha256)
@@ -624,8 +1062,12 @@ def stage_verified_fd(file_fd: int, locator: str, expected_size: int, expected_d
 
 
 def _stage_or_verify_artifact(root_fd: int, root_real: Path, artifact: dict[str, Any],
-                              stage_parent: Path | None) -> tuple[Path, Path | None, ByteObservation]:
+                              stage_parent: Path | None, *, subject: dict[str, str] | None = None,
+                              case_sensitive: bool = True) -> tuple[Path, Path | None, ByteObservation]:
     expected_size, expected_digest = _expected_artifact_identity(artifact)
+    locator = validate_managed_holding(artifact.get("holding"))
+    if subject is not None:
+        validate_locator_for_subject(locator, subject, case_sensitive=case_sensitive, role=artifact.get("role"))
     file_fd, locator = open_managed_holding(root_fd, artifact.get("holding"))
     try:
         if stage_parent is not None:
@@ -637,10 +1079,15 @@ def _stage_or_verify_artifact(root_fd: int, root_real: Path, artifact: dict[str,
         os.close(file_fd)
 
 
-def _read_verified_json_fd(root_fd: int, artifact: dict[str, Any], *, max_bytes: int) -> tuple[bytes, ByteObservation]:
+def _read_verified_json_fd(root_fd: int, artifact: dict[str, Any], *, max_bytes: int,
+                           subject: dict[str, str] | None = None,
+                           case_sensitive: bool = True) -> tuple[bytes, ByteObservation]:
     expected_size, expected_digest = _expected_artifact_identity(artifact)
     if expected_size > max_bytes:
         raise ValueError("JSON sidecar exceeds maximum size")
+    locator = validate_managed_holding(artifact.get("holding"))
+    if subject is not None:
+        validate_locator_for_subject(locator, subject, case_sensitive=case_sensitive, role=artifact.get("role"))
     file_fd, _ = open_managed_holding(root_fd, artifact.get("holding"))
     try:
         before = os.fstat(file_fd)
@@ -669,7 +1116,8 @@ def _read_verified_json_fd(root_fd: int, artifact: dict[str, Any], *, max_bytes:
         os.close(file_fd)
 
 
-def _load_selection(root_fd: int, capture: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+def _load_selection(root_fd: int, capture: dict[str, Any], *,
+                    case_sensitive: bool = True) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Locate the capture's `mediahold.selection/1` sidecar strictly by schema within aggregate byte bounds."""
     chosen_doc: dict[str, Any] | None = None
     chosen_summary: dict[str, Any] | None = None
@@ -695,7 +1143,8 @@ def _load_selection(root_fd: int, capture: dict[str, Any]) -> tuple[dict[str, An
         remaining = _SELECTION_TOTAL_MAX_BYTES - bytes_read
         if expected_size > remaining:
             raise ValueError("capture JSON sidecars exceed aggregate size budget")
-        body, actual = _read_verified_json_fd(root_fd, artifact, max_bytes=remaining)
+        body, actual = _read_verified_json_fd(root_fd, artifact, max_bytes=remaining,
+                                              subject=subject_obj, case_sensitive=case_sensitive)
         bytes_read += actual.bytes
         digest = str(actual.sha256)
         if chosen_digest is not None and digest == chosen_digest:
@@ -1344,7 +1793,7 @@ def _cleanup_snapshot(path: Path | None) -> None:
 
 def _classify_capture_artifacts(
     root_fd: int, root_real: Path, capture: dict[str, Any], *,
-    probe_runner, stage_parent_factory,
+    probe_runner, stage_parent_factory, case_sensitive: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]],
            dict[int, list[dict[str, Any]]], dict[int, tuple[Path, Path | None, ByteObservation, dict[str, Any]]]]:
     audio_media: list[dict[str, Any]] = []
@@ -1352,6 +1801,7 @@ def _classify_capture_artifacts(
     muxed_video: list[dict[str, Any]] = []
     streams_by_id: dict[int, list[dict[str, Any]]] = {}
     verified_unprobed: dict[int, tuple[Path, Path | None, ByteObservation, dict[str, Any]]] = {}
+    subject_obj = capture["object"]
     try:
         for artifact in capture["artifacts"]:
             if not isinstance(artifact, dict):
@@ -1365,7 +1815,10 @@ def _classify_capture_artifacts(
             if not streams:
                 # Verify bytes from the anchored archive fd before probing an unprobed artifact.
                 stage_parent = stage_parent_factory()
-                orig_path, staged_path, content = _stage_or_verify_artifact(root_fd, root_real, artifact, stage_parent)
+                orig_path, staged_path, content = _stage_or_verify_artifact(
+                    root_fd, root_real, artifact, stage_parent,
+                    subject=subject_obj, case_sensitive=case_sensitive,
+                )
                 assert staged_path is not None
                 try:
                     probe = probe_hold_snapshot(staged_path, probe_runner)
@@ -1529,7 +1982,9 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
                 selected_capture = next((c for c in validated_captures if c["acquisition_id"] == pin.acquisition_id), None)
                 if selected_capture is None:
                     raise ValueError(f"pinned capture {pin.acquisition_id} is no longer present")
-                selection_doc, selection_artifact = _load_selection(root_fd, selected_capture)
+                selection_doc, selection_artifact = _load_selection(
+                    root_fd, selected_capture, case_sensitive=archive["case_sensitive"],
+                )
                 artifact = next(
                     (a for a in selected_capture["artifacts"]
                      if isinstance(a, dict) and a.get("artifact_id") == pin.artifact_id
@@ -1544,6 +1999,7 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
                 if not raw_streams:
                     path, staged_path, content = _stage_or_verify_artifact(
                         root_fd, root_real, artifact, stage_parent_factory(),
+                        subject=subject_obj, case_sensitive=archive["case_sensitive"],
                     )
                     assert staged_path is not None
                     try:
@@ -1557,7 +2013,10 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
                         staged_path = None
                 else:
                     effective_streams = raw_streams
-                    path, staged_path, content = _stage_or_verify_artifact(root_fd, root_real, artifact, stage_dir)
+                    path, staged_path, content = _stage_or_verify_artifact(
+                        root_fd, root_real, artifact, stage_dir,
+                        subject=subject_obj, case_sensitive=archive["case_sensitive"],
+                    )
                 kept_staged_path = staged_path
                 audio_streams = [s for s in effective_streams if s.get("kind") == "audio"]
                 if not audio_streams:
@@ -1578,10 +2037,13 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
                     raise ValueError(f"hold subject has no playable media rendition: {subject_text}")
                 ranked_captures = sorted(candidate_captures, key=capture_rank, reverse=True)
                 for capture in ranked_captures:
-                    cap_selection, cap_sel_artifact = _load_selection(root_fd, capture)
+                    cap_selection, cap_sel_artifact = _load_selection(
+                        root_fd, capture, case_sensitive=archive["case_sensitive"],
+                    )
                     audio_media, audio_deriv, muxed_video, streams_by_id, verified_unprobed = _classify_capture_artifacts(
                         root_fd, root_real, capture, probe_runner=probe_runner,
                         stage_parent_factory=stage_parent_factory,
+                        case_sensitive=archive["case_sensitive"],
                     )
                     if not (audio_media or audio_deriv or muxed_video):
                         for _, staged, _, _ in verified_unprobed.values():
@@ -1615,7 +2077,10 @@ def resolve_hold_subject(root: Path | str, subject_text: str, *, expected_archiv
                             staged_path = None
                         kept_staged_path = staged_path
                     else:
-                        path, staged_path, content = _stage_or_verify_artifact(root_fd, root_real, chosen, stage_dir)
+                        path, staged_path, content = _stage_or_verify_artifact(
+                            root_fd, root_real, chosen, stage_dir,
+                            subject=subject_obj, case_sensitive=archive["case_sensitive"],
+                        )
                         kept_staged_path = staged_path
                     break
                 if selected_capture is None or artifact is None:

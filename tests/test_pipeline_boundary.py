@@ -1358,7 +1358,7 @@ def test_pipeline_retains_only_audio_not_already_held(media):
         digest = Sha256.of(b"derived opus audio") if file_roles == ("retained-audio",) else Sha256.of(source.read_bytes())
         assert files == [(role, digest) for role in file_roles], label
         if holds:
-            assert [command for command, _ in holds.calls] == ["resolve", "deposit", "verify"]
+            assert [command for command, _ in holds.calls] == ["resolve", "resolve", "deposit", "verify"]
 
 
 def test_pipeline_fallback_keeps_typed_cause_and_only_eligible_profiles(media, monkeypatch):

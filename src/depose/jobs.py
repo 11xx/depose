@@ -402,6 +402,55 @@ class JobStore:
             connection.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
                                (f"custody:{job_id}", document.to_bytes()))
 
+    def custody_write_intent(self, archive_id: str, acquisition_id: OpaqueId) -> dict[str, Any] | None:
+        """Read a persisted pre-dispatch mediahold write intent for `(archive_id, acquisition_id)`."""
+        from .mediahold import WriteIdentity, _canonical_uuid
+
+        require_kind(acquisition_id, IdKind.ACQUISITION)
+        canonical_archive = _canonical_uuid(archive_id)
+        key = f"custody-write-intent:{canonical_archive}:{acquisition_id}"
+        with self._connection() as connection:
+            row = connection.execute("SELECT value FROM metadata WHERE name=?", (key,)).fetchone()
+            if row is None:
+                return None
+            document = _request(row["value"])
+            try:
+                WriteIdentity.from_intent_document(document, expected_acquisition_id=str(acquisition_id))
+            except ValueError as exc:
+                raise SchemaError("custody_write_intent", str(exc)) from exc
+            if document["archive_id"] != canonical_archive:
+                raise SchemaError("custody_write_intent.archive_id", "Custody write intent belongs to another archive")
+            return document
+
+    def record_custody_write_intent(self, archive_id: str, acquisition_id: OpaqueId,
+                                    intent: dict[str, Any]) -> dict[str, Any]:
+        """Durably persist a pre-dispatch mediahold write intent once; existing intents replay verbatim."""
+        from .mediahold import WriteIdentity, _canonical_uuid
+
+        require_kind(acquisition_id, IdKind.ACQUISITION)
+        canonical_archive = _canonical_uuid(archive_id)
+        try:
+            WriteIdentity.from_intent_document(intent, expected_acquisition_id=str(acquisition_id))
+            if intent["archive_id"] != canonical_archive:
+                raise ValueError("Custody write intent belongs to another archive")
+        except ValueError as exc:
+            raise ProviderFailure(Problem.make(ErrorCode.INVALID_REQUEST, str(exc), field="custody")) from exc
+        body = _request_body(intent)
+        key = f"custody-write-intent:{canonical_archive}:{acquisition_id}"
+        with self._transaction() as connection:
+            row = connection.execute("SELECT value FROM metadata WHERE name=?", (key,)).fetchone()
+            if row is not None:
+                existing = _request(row["value"])
+                try:
+                    WriteIdentity.from_intent_document(existing, expected_acquisition_id=str(acquisition_id))
+                except ValueError as exc:
+                    raise SchemaError("custody_write_intent", str(exc)) from exc
+                if existing["archive_id"] != canonical_archive:
+                    raise SchemaError("custody_write_intent.archive_id", "Custody write intent belongs to another archive")
+                return existing
+            connection.execute("INSERT INTO metadata VALUES (?, ?)", (key, body))
+            return _request(body)
+
     def unregister_custody(self, job_id: OpaqueId, bundle_dir: str, *, confirm: bool = False) -> int:
         from .custody import valid_attachment
         from .stage_tools import invalid
