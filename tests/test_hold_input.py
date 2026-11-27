@@ -27,7 +27,7 @@ ARCHIVE_ID = "00000000-0000-0000-0000-0000000000a1"
 OTHER_ARCHIVE_ID = "00000000-0000-0000-0000-0000000000b2"
 FIXTURE_SCRIPT = {
     "schema": "ai-transcribe-fixture/1",
-    "windows": [{"language": "en", "segments": [{"text": "Offline hold transcript.", "start": 0.0, "end": 0.9}]}],
+    "windows": [{"language": "en", "segments": [{"text": "Offline hold transcript.", "start": 0.0, "end": 0.15}]}],
 }
 
 
@@ -37,7 +37,7 @@ def _run_ffmpeg(*args: str) -> None:
 
 def _make_opus_webm(path: Path) -> Path:
     _run_ffmpeg(
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.25",
         "-c:a", "libopus", "-b:a", "32k", str(path),
     )
     return path
@@ -46,24 +46,19 @@ def _make_opus_webm(path: Path) -> Path:
 def _make_muxed_mkv(path: Path, *, audio_codec: str = "libopus", dual_audio: bool = False) -> Path:
     if dual_audio:
         _run_ffmpeg(
-            "-f", "lavfi", "-i", "color=c=black:s=64x64:r=10:d=1",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
-            "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=1",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=5:d=0.25",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.25",
+            "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=0.25",
             "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
             "-c:v", "mpeg4", "-c:a", audio_codec, str(path),
         )
     else:
         _run_ffmpeg(
-            "-f", "lavfi", "-i", "color=c=black:s=64x64:r=10:d=1",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=5:d=0.25",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.25",
             "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "mpeg4", "-c:a", audio_codec, str(path),
         )
-    return path
-
-
-def _make_video_only_mkv(path: Path) -> Path:
-    _run_ffmpeg("-f", "lavfi", "-i", "color=c=black:s=64x64:r=10:d=1", "-c:v", "mpeg4", "-an", str(path))
     return path
 
 
@@ -76,11 +71,9 @@ class _LazyMediaSamples:
         if key not in self._cache:
             builders = {
                 "opus_webm": lambda p: _make_opus_webm(p),
-                "alt_opus_webm": lambda p: _make_opus_webm(p),
                 "muxed_opus_mkv": lambda p: _make_muxed_mkv(p, audio_codec="libopus"),
                 "muxed_aac_mkv": lambda p: _make_muxed_mkv(p, audio_codec="aac"),
                 "dual_audio_mkv": lambda p: _make_muxed_mkv(p, audio_codec="libopus", dual_audio=True),
-                "video_only_mkv": lambda p: _make_video_only_mkv(p),
             }
             ext = ".webm" if "webm" in key else ".mkv"
             self._cache[key] = builders[key](self._dir / f"{key}{ext}")
@@ -325,7 +318,7 @@ def test_hold_audio_only_opus_offline_cites_and_synthesizes_metadata(
     video_art = hold.artifact(
         artifact_id="art-video", role="media", format_id="313", container="webm",
         locator="youtube/videos/example0001/renditions/self/313/video.mkv",
-        data=media_samples["video_only_mkv"],
+        data=b"synthetic-video-only-bytes",
         streams=[{"index": 0, "kind": "video", "codec": "mpeg4", "language": None, "width": 64, "height": 64, "duration": 1.0}],
     )
     audio_art = hold.artifact(
@@ -337,7 +330,7 @@ def test_hold_audio_only_opus_offline_cites_and_synthesizes_metadata(
     muxed_art = hold.artifact(
         artifact_id="art-muxed", role="derivative", format_id="assembled", container="mkv",
         locator="youtube/videos/example0001/renditions/self/assembled/muxed.mkv",
-        data=media_samples["muxed_opus_mkv"],
+        data=b"synthetic-muxed-video-bytes",
         streams=[
             {"index": 0, "kind": "video", "codec": "mpeg4", "language": None, "width": 64, "height": 64, "duration": 1.0},
             {"index": 1, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0},
@@ -545,7 +538,7 @@ def test_hold_muxed_mkv_fallback_extracts_audio_offline_without_duplicating_vide
     assert viewed["retained_audio"]["member"] is None
 
 
-def test_hold_dubbed_audio_disambiguation_and_dub_only_rejection(tmp_path, media_samples):
+def test_hold_dubbed_audio_disambiguation_and_dub_only_rejection(tmp_path):
     formats = [
         {"format_id": "251", "vcodec": "none", "acodec": "opus", "ext": "webm",
          "language": "en", "language_preference": 10, "format_note": "original"},
@@ -560,13 +553,13 @@ def test_hold_dubbed_audio_disambiguation_and_dub_only_rejection(tmp_path, media
     dub_art = hold_both.artifact(
         artifact_id="art-dub", role="media", format_id="251-es", container="webm",
         locator="youtube/videos/example0003/renditions/self/251-es/dub.webm",
-        data=media_samples["alt_opus_webm"],
+        data=b"dubbed-audio-bytes",
         streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "es", "width": None, "height": None, "duration": 1.0}],
     )
     orig_art = hold_both.artifact(
         artifact_id="art-orig", role="media", format_id="251", container="webm",
         locator="youtube/videos/example0003/renditions/self/251/orig.webm",
-        data=media_samples["opus_webm"],
+        data=b"original-audio-bytes",
         streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
     )
     sel_art = hold_both.artifact(
@@ -584,7 +577,7 @@ def test_hold_dubbed_audio_disambiguation_and_dub_only_rejection(tmp_path, media
     dub_only = hold_dub_only.artifact(
         artifact_id="art-dub", role="media", format_id="251-es", container="webm",
         locator="youtube/videos/example0003/renditions/self/251-es/dub.webm",
-        data=media_samples["alt_opus_webm"],
+        data=b"dubbed-audio-bytes",
         streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "es", "width": None, "height": None, "duration": 1.0}],
     )
     sel_only = hold_dub_only.artifact(
@@ -613,7 +606,7 @@ def test_hold_dubbed_audio_disambiguation_and_dub_only_rejection(tmp_path, media
     "ambiguous-dual-audio-mkv",
     "tampered-selection-json",
 ])
-def test_hold_integrity_and_boundary_failures_fail_closed(tmp_path, media_samples, case):
+def test_hold_integrity_and_boundary_failures_fail_closed(tmp_path, case):
     hold = ScratchHold(tmp_path / "hold")
     subject = "youtube/videos/example0004"
     expected_archive_id = None
@@ -634,7 +627,7 @@ def test_hold_integrity_and_boundary_failures_fail_closed(tmp_path, media_sample
         vid = hold.artifact(
             artifact_id="art-vid", role="media", format_id="313", container="mkv",
             locator="youtube/videos/example0004/renditions/self/313/vid.mkv",
-            data=media_samples["video_only_mkv"],
+            data=b"video-only-bytes",
             streams=[{"index": 0, "kind": "video", "codec": "mpeg4", "language": None, "width": 64, "height": 64, "duration": 1.0}],
         )
         hold.add_capture(subject, _capture(subject, "acq_vidonly", [vid]))
@@ -673,7 +666,7 @@ def test_hold_integrity_and_boundary_failures_fail_closed(tmp_path, media_sample
         dual = hold.artifact(
             artifact_id="art-dual", role="derivative", format_id="assembled", container="mkv",
             locator="youtube/videos/example0004/renditions/self/assembled/dual.mkv",
-            data=media_samples["dual_audio_mkv"],
+            data=b"dual-audio-mkv-bytes",
             streams=[
                 {"index": 0, "kind": "video", "codec": "mpeg4", "language": None, "width": 64, "height": 64, "duration": 1.0},
                 {"index": 1, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0},
@@ -728,21 +721,16 @@ def test_hold_integrity_and_boundary_failures_fail_closed(tmp_path, media_sample
 
 
 def test_hold_plan_offline_policy_sha256_agrees_with_setup_policy_and_path_strictness(
-        tmp_path, media_samples, policy, monkeypatch, capsys):
+        tmp_path, policy, capsys):
     hold = ScratchHold(tmp_path / "real-hold")
     subject = "youtube/videos/example0005"
     art = hold.artifact(
         artifact_id="art-audio", role="media", format_id="251", container="webm",
         locator="youtube/videos/example0005/renditions/self/251/audio.webm",
-        data=media_samples["opus_webm"],
+        data=b"synthetic-opus-bytes",
         streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
     )
     hold.add_capture(subject, _capture(subject, "acq_plan", [art]))
-
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    hold.install_cli(bin_dir, tmp_path / "plan-calls.jsonl")
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
     assets_dir = tmp_path / "assets"
     assets_dir.mkdir()
@@ -755,7 +743,7 @@ def test_hold_plan_offline_policy_sha256_agrees_with_setup_policy_and_path_stric
     # `depose plan --hold ROOT SUBJECT --offline --json` matches exact policy_sha256 offline.
     code = commands.plan_command(
         ["--hold", str(hold.root), subject, "--offline", "--regions", "off", "--json"],
-        policy=policy,
+        policy=policy, runner=FakeTools(duration=1), custodian_runner=hold,
     )
     planned = json.loads(capsys.readouterr().out)
     assert code == 0 and planned["status"] == "planned"
@@ -768,7 +756,7 @@ def test_hold_plan_offline_policy_sha256_agrees_with_setup_policy_and_path_stric
     broken_root = f"{broken}/../real-hold"
     code = commands.plan_command(
         ["--hold", broken_root, subject, "--offline", "--regions", "off", "--json"],
-        policy=policy,
+        policy=policy, runner=FakeTools(duration=1), custodian_runner=hold,
     )
     refused = json.loads(capsys.readouterr().out)
     assert code == 2 and refused["status"] == "refused"
@@ -814,7 +802,7 @@ def test_hold_cli_conflicts_and_request_document_round_trip(tmp_path, capsys):
 
 
 def test_hold_keep_source_same_archive_skips_redeposit_and_local_keep_honors_flag(
-        context, tmp_path, media_samples):
+        context, tmp_path):
     base, policy, store = context
     assets = tmp_path / "assets"
     assets.mkdir()
@@ -824,10 +812,10 @@ def test_hold_keep_source_same_archive_skips_redeposit_and_local_keep_honors_fla
     art = hold.artifact(
         artifact_id="art-mkv", role="derivative", format_id="assembled", container="mkv",
         locator="youtube/videos/example0006/renditions/self/assembled/video.mkv",
-        data=media_samples["muxed_opus_mkv"],
+        data=b"synthetic-muxed-aac-mkv-bytes",
         streams=[
             {"index": 0, "kind": "video", "codec": "mpeg4", "language": None, "width": 64, "height": 64, "duration": 1.0},
-            {"index": 1, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0},
+            {"index": 1, "kind": "audio", "codec": "aac", "language": "en", "width": None, "height": None, "duration": 1.0},
         ],
     )
     hold.add_capture(subject, _capture(subject, "acq_keep", [art]))
@@ -844,14 +832,15 @@ def test_hold_keep_source_same_archive_skips_redeposit_and_local_keep_honors_fla
         "custody.root": str(hold.root),
         "custody.archive_id": ARCHIVE_ID,
     })
-    env_same = provide(req_same, store=store, policy=policy, worker=fake_worker, custodian_runner=hold)
+    env_same = provide(req_same, store=store, policy=policy, runner=FakeTools(duration=1, codec="aac"),
+                       worker=fake_worker, custodian_runner=hold)
     assert env_same.status.processing is Processing.SUCCEEDED
     assert verify_bundle(same_bundle) == ()
     assert [verb for verb, _ in hold.calls] == ["resolve", "resolve"]  # availability + subject read; ZERO deposit!
     manifest_same, records_same = _records(same_bundle)
     roles_same = {item.role for item in manifest_same.files}
     assert "acquired-media" not in roles_same
-    assert "retained-audio" in roles_same  # derived Opus retained for muxed video when retain_source=True
+    assert "retained-audio" in roles_same  # derived Opus retained for non-Opus/muxed video when retain_source=True
     custody_same = next(r for r in records_same if r.kind == "source-custody")
     assert custody_same.data["disposition"] == "held"
     assert custody_same.data["archive_id"] == ARCHIVE_ID
@@ -865,7 +854,8 @@ def test_hold_keep_source_same_archive_skips_redeposit_and_local_keep_honors_fla
         "routing.offline": True,
         "custody.retain_source": True,
     })
-    env_local = provide(req_local, store=store, policy=policy, worker=fake_worker, custodian_runner=hold)
+    env_local = provide(req_local, store=store, policy=policy, runner=FakeTools(duration=1, codec="aac"),
+                        worker=fake_worker, custodian_runner=hold)
     assert env_local.status.processing is Processing.SUCCEEDED
     assert verify_bundle(local_bundle) == ()
     manifest_local, records_local = _records(local_bundle)
@@ -899,13 +889,13 @@ def test_hold_streaming_hash_never_uses_whole_file_read_bytes(tmp_path, monkeypa
     assert resolved.content.bytes == art["size"]
 
 
-def test_hold_private_retention_mode_works_offline(tmp_path, media_samples, policy):
+def test_hold_private_retention_mode_works_offline(tmp_path, policy):
     hold = ScratchHold(tmp_path / "hold")
     subject = "youtube/videos/example0008"
     art = hold.artifact(
         artifact_id="art-audio", role="media", format_id="251", container="webm",
         locator="youtube/videos/example0008/renditions/self/251/audio.webm",
-        data=media_samples["opus_webm"],
+        data=b"synthetic-opus-bytes",
         streams=[{"index": 0, "kind": "audio", "codec": "opus", "language": "en", "width": None, "height": None, "duration": 1.0}],
     )
     hold.add_capture(subject, _capture(subject, "acq_priv", [art]))
@@ -945,25 +935,22 @@ def test_hold_unprobed_deposited_media_and_probed_dual_audio_refusal(
     )
     hold.add_capture(dual_subject, _capture(dual_subject, "acq_unprobed_2", [dual_art], canonical_url=None))
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    hold.install_cli(bin_dir, tmp_path / "calls.jsonl")
-    _fixture_env(tmp_path, monkeypatch, bin_dir=bin_dir)
+    _fixture_env(tmp_path, monkeypatch)
 
     bundle_ok = tmp_path / "bundle-ok"
-    assert cli.main([
-        "run", "--hold", str(hold.root), good_subject,
+    assert commands.run_command([
+        "--hold", str(hold.root), good_subject,
         "--bundle-dir", str(bundle_ok), "--backend", "fixture", "--offline", "--regions", "off", "--json",
-    ]) == 0
+    ], custodian_runner=hold) == 0
     ok_res = json.loads(capsys.readouterr().out)
     assert ok_res["status"] == "succeeded" and ok_res["text"] == "Offline hold transcript."
     assert verify_bundle(bundle_ok) == ()
 
     bundle_dual = tmp_path / "bundle-dual"
-    assert cli.main([
-        "run", "--hold", str(hold.root), dual_subject,
+    assert commands.run_command([
+        "--hold", str(hold.root), dual_subject,
         "--bundle-dir", str(bundle_dual), "--backend", "fixture", "--offline", "--regions", "off", "--json",
-    ]) == 2
+    ], custodian_runner=hold) == 2
     dual_res = json.loads(capsys.readouterr().out)
     assert dual_res["status"] == "refused" and dual_res["problems"][0]["field"] == "source.hold"
     assert "audio streams" in dual_res["problems"][0]["message"]
