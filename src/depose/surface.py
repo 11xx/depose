@@ -156,13 +156,13 @@ def admit(request: Request) -> Request:
     if backend == fixture.BACKEND or engine == fixture.BACKEND:
         paths["routing.backend"] = fixture.BACKEND
         paths["routing.fixture_sha256"] = fixture.Script.from_environment(request["routing.fixture_sha256"]).digest
-    try:
-        for key in ("source.location", "source.info_json", "source.observations", "output.dir", "output.bundle_dir", "state.jobs_dir"):
-            value = request[key]
-            if value is not None and not (key == "source.location" and urlparse(value).scheme in ("http", "https")):
+    for key in ("source.location", "source.info_json", "source.observations", "output.dir", "output.bundle_dir", "state.jobs_dir"):
+        value = request[key]
+        if value is not None and not (key == "source.location" and urlparse(value).scheme in ("http", "https")):
+            try:
                 paths[key] = str(normalize_path(Path(value).expanduser()))
-    except (OSError, RuntimeError) as exc:
-        raise invalid("request", getattr(exc, "strerror", None) or "Could not resolve request path") from exc
+            except (OSError, RuntimeError) as exc:
+                raise invalid(key, f"{key}: {getattr(exc, 'strerror', None) or 'Could not resolve request path'}") from exc
     return request.with_values(paths)
 
 

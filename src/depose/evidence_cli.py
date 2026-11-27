@@ -37,7 +37,7 @@ def _delegate(operation, argv):
 def _add_store_selector(parser, *, include_setup=True):
     if include_setup:
         parser.add_argument("--setup", metavar="NAME",
-                            help="Named setup whose state.jobs_dir selects the job store")
+                            help="Named setup whose state.jobs_dir selects the job store (default: cli)")
     parser.add_argument("--jobs-dir", metavar="PATH",
                         help="Job-store directory, overriding config and setup state.jobs_dir")
 
@@ -54,7 +54,7 @@ def _contribute(operation, argv, prog):
         rules.add_argument("--rules", type=Path, help="ai-transcribe-correction-rules/1 JSON document")
         rules.add_argument("--dictionary", action="store_true", help="Use the personal dictionary")
         parser.add_argument("--setup", metavar="NAME",
-                            help="Named setup for the job store and, with --dictionary, dictionary rules (default: evidence)")
+                            help="Named setup for the job store (default: cli) and, with --dictionary, dictionary rules (default: evidence)")
         _add_store_selector(parser, include_setup=False)
     else:
         parser.add_argument("--source-path", help="Candidate source media; SHA-256 must match acquisition")

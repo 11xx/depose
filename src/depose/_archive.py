@@ -13,6 +13,7 @@ from pathlib import Path
 import zstandard as zstd
 
 from . import _durability as disk
+from .settings import resolve_strict
 
 LEVEL = 11
 MANIFEST_MAX_BYTES = 64 * 1024 * 1024
@@ -73,7 +74,7 @@ class _LogicalStream(io.RawIOBase):
 @contextmanager
 def open_reader(path: Path, *, limit: int | None = None):
     path = Path(path).absolute()
-    parent = disk.open_directory(path.parent.resolve())
+    parent = disk.open_directory(resolve_strict(path.parent))
     try:
         with os.fdopen(disk.open_regular(parent, path.name), "rb") as source:
             with io.BufferedReader(_LogicalStream(logical_chunks(source, limit=limit))) as reader:
@@ -113,7 +114,7 @@ def read_manifest(parent: int) -> bytes:
 
 def open_bundle(directory: Path) -> int:
     directory = Path(directory).absolute()
-    parent = disk.open_directory(directory.parent.resolve())
+    parent = disk.open_directory(resolve_strict(directory.parent))
     try:
         return os.open(directory.name, disk._DIRECTORY_FLAGS, dir_fd=parent)
     finally:
@@ -122,7 +123,7 @@ def open_bundle(directory: Path) -> int:
 
 def read_bytes(path: Path) -> bytes:
     path = Path(path).absolute()
-    parent = disk.open_directory(path.parent.resolve())
+    parent = disk.open_directory(resolve_strict(path.parent))
     try:
         return read_manifest(parent) if path.name == "manifest.json" else read_regular(parent, path.name)
     finally:
@@ -172,7 +173,7 @@ def compress_bundle(directory: Path) -> None:
     from .domain import EvidenceManifest
 
     directory = Path(directory).absolute()
-    parent = disk.open_directory(directory.parent.resolve())
+    parent = disk.open_directory(resolve_strict(directory.parent))
     try:
         root = os.open(directory.name, disk._DIRECTORY_FLAGS, dir_fd=parent)
         try:

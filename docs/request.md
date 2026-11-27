@@ -24,8 +24,8 @@ resolve against that config file's parent directory rather than the process
 working directory. Relative paths supplied through command-line flags (`--output-dir`,
 `--jobs-dir`), `--set`, or a JSON `--request` document resolve against the process
 working directory. Job-handle evidence commands (`evidence view`, `verify`, `read`,
-`correct`, `enrich`, and `custody`) accept `--setup NAME` and `--jobs-dir PATH` to
-select the matching job store without touching the global store.
+`correct`, `enrich`, and `custody`) accept `--setup NAME` (defaulting to `cli`, like `run`)
+and `--jobs-dir PATH` to select the matching job store without touching the global store.
 `usage.jsonl` and `keys.toml` remain in their global XDG directories unless the
 XDG environment variables are overridden.
 A request document holds its keys as JSON. The setup-only

@@ -770,3 +770,342 @@ def test_plan_uses_single_dictionary_snapshot_for_request_and_policy_digests(
     nosrc_doc = json.loads(capsys.readouterr().out)
     assert read_count == 1
     assert nosrc_doc["policy_sha256"] == snap3_policy
+
+
+def test_broken_symlink_parent_traversal_refuses_media_config_metadata_observations_and_outputs(
+        isolated_process, tmp_path, policy, monkeypatch, capsys):
+    base = tmp_path / "broken-workspace"
+    actual = base / "actual"
+    child = actual / "child"
+    child.mkdir(parents=True)
+
+    clip = actual / "clip.wav"
+    clip.write_bytes(b"ACTUAL_CLIP_DO_NOT_ADMIT_VIA_BROKEN_SYMLINK")
+    info = actual / "clip.info.json"
+    info.write_text('{"id": "actual-clip", "title": "Actual Clip"}\n', encoding="utf-8")
+    actual_cfg = actual / "depose.toml"
+    actual_cfg.write_text(
+        '[output]\ndir = "actual-exports"\n[state]\njobs_dir = "actual-jobs"\n[regions]\nmode = "off"\n',
+        encoding="utf-8",
+    )
+    base_cfg = base / "depose.toml"
+    base_cfg.write_text(
+        '[output]\ndir = "base-exports"\n[state]\njobs_dir = "base-jobs"\n[regions]\nmode = "off"\n',
+        encoding="utf-8",
+    )
+
+    # Broken symlinks whose targets collapse through a missing component or a non-directory file.
+    (base / "broken").symlink_to("missing/../actual/child")
+    (base / "broken_dir").symlink_to("missing/../actual")
+    (base / "broken_file").symlink_to("actual/clip.wav/../child")
+
+    script = tmp_path / "fixture.json"
+    script.write_text(json.dumps({
+        "schema": "ai-transcribe-fixture/1",
+        "windows": [{"segments": [{"text": "Fixture result."}]}],
+    }), encoding="utf-8")
+    monkeypatch.setenv("DEPOSE_FIXTURE", str(script))
+
+    orig_run = commands.run_command
+    monkeypatch.setattr(
+        commands,
+        "run_command",
+        lambda argv, **kwargs: orig_run(argv, runner=FakeTools(duration=2), **kwargs),
+    )
+
+    monkeypatch.chdir(base)
+
+    # Create a real verified observations bundle inside actual/ to test observation path controls.
+    obs_bundle = actual / "obs-bundle"
+    assert cli.main([
+        "--config", str(actual_cfg), "run", str(clip),
+        "--bundle-dir", str(obs_bundle), "--backend", "fixture", "--json",
+    ]) == 0
+    obs_run = json.loads(capsys.readouterr().out)
+    assert obs_run["status"] == "succeeded"
+    obs_manifest_sha = obs_run["bundle"]["manifest_sha256"]
+
+    # 1. Broken symlink media path must refuse with missing-path error and never publish actual/clip.wav.
+    assert cli.main(["run", "broken/../clip.wav", "--backend", "fixture", "--json"]) == 2
+    broken_run = json.loads(capsys.readouterr().out)
+    assert broken_run["status"] == "refused" and broken_run["bundle"] is None
+    assert "No such file or directory" in broken_run["problems"][0]["message"]
+
+    # Non-directory component inside symlink target must also refuse (kernel ENOTDIR).
+    assert cli.main(["run", "broken_file/../clip.wav", "--backend", "fixture", "--json"]) == 2
+    broken_file_run = json.loads(capsys.readouterr().out)
+    assert broken_file_run["status"] == "refused" and broken_file_run["bundle"] is None
+    assert "Not a directory" in broken_file_run["problems"][0]["message"]
+
+    # Direct broken-symlink parent without `..` in caller spelling must also refuse.
+    assert cli.main(["run", "broken_dir/clip.wav", "--backend", "fixture", "--json"]) == 2
+    broken_dir_run = json.loads(capsys.readouterr().out)
+    assert broken_dir_run["status"] == "refused" and broken_dir_run["bundle"] is None
+
+    # 2. Broken symlink --config must refuse and must never silently match ./depose.toml or actual/depose.toml.
+    assert cli.main(["--config", "broken/../depose.toml", "setup", "show", "--json"]) == 2
+    broken_cfg_doc = json.loads(capsys.readouterr().out)
+    assert broken_cfg_doc["status"] == "refused" and broken_cfg_doc["problems"][0]["field"] == "config"
+
+    for repeated in (
+        ["--config", "./depose.toml", "--config", "broken/../depose.toml"],
+        ["--config", "actual/depose.toml", "--config", "broken/../depose.toml"],
+    ):
+        assert cli.main([*repeated, "setup", "list", "--json"]) == 2
+        rep_doc = json.loads(capsys.readouterr().out)
+        assert "different paths" in rep_doc["problems"][0]["message"]
+
+    # 3. Broken symlink source metadata (--info-json) must refuse and never read actual/clip.info.json.
+    assert cli.main(["run", "actual/clip.wav", "--info-json", "broken/../clip.info.json", "--backend", "fixture", "--json"]) == 2
+    broken_info_doc = json.loads(capsys.readouterr().out)
+    assert broken_info_doc["status"] == "refused" and broken_info_doc["bundle"] is None
+    assert broken_info_doc["problems"][0]["field"] == "source.info_json"
+
+    bundle_for_broken_dir_info = tmp_path / "bundle-broken-dir-info"
+    assert cli.main([
+        "run", "actual/clip.wav", "--bundle-dir", str(bundle_for_broken_dir_info),
+        "--info-json", "broken_dir/clip.info.json", "--backend", "fixture", "--json",
+    ]) == 2
+    broken_dir_info_doc = json.loads(capsys.readouterr().out)
+    assert broken_dir_info_doc["status"] == "refused" and broken_dir_info_doc["text"] is None
+    assert broken_dir_info_doc["execution"]["attempted_routes"] == []
+    assert not list((bundle_for_broken_dir_info / "files").glob("*.json"))
+
+    # 4. Broken symlink observation paths must refuse or mark unverifiable without reading actual/obs-bundle.
+    code_obs = commands.plan_command(
+        [
+            "actual/clip.wav",
+            "--observations", "broken/../obs-bundle",
+            "--observations-sha256", obs_manifest_sha,
+            "--layer", "text=require",
+            "--json",
+        ],
+        policy=policy,
+        runner=FakeTools(duration=2),
+    )
+    assert code_obs == 2
+    obs_refused = json.loads(capsys.readouterr().out)
+    assert obs_refused["status"] == "refused" and obs_refused["problems"][0]["field"] == "source.observations"
+    assert obs_refused.get("policy_sha256") is not None
+
+    code_obs_dir = commands.plan_command(
+        [
+            "actual/clip.wav",
+            "--observations", "broken_dir/obs-bundle",
+            "--observations-sha256", obs_manifest_sha,
+            "--layer", "text=require",
+            "--json",
+        ],
+        policy=policy,
+        runner=FakeTools(duration=2),
+    )
+    assert code_obs_dir in (0, 4)
+    obs_dir_doc = json.loads(capsys.readouterr().out)
+    assert obs_dir_doc["plan"]["layer_plan"]["content"]["state"] == "unavailable"
+    assert obs_dir_doc["plan"]["layer_plan"]["content"]["reason"] == "observations-unverifiable"
+
+    # 5. Broken symlink output and job-store paths must refuse without writing into actual/ or base/.
+    bad_out_cfg = base / "bad-output.toml"
+    bad_out_cfg.write_text('[state]\njobs_dir = "broken/../escaped-jobs"\n', encoding="utf-8")
+    assert cli.main(["--config", str(bad_out_cfg), "setup", "show", "--json"]) == 2
+    bad_out_doc = json.loads(capsys.readouterr().out)
+    assert bad_out_doc["problems"][0]["field"] == "state.jobs_dir"
+    assert not (actual / "escaped-jobs").exists() and not (base / "escaped-jobs").exists()
+
+    assert cli.main([
+        "run", "actual/clip.wav", "--output-dir", "broken/../escaped-exports",
+        "--backend", "fixture", "--json",
+    ]) == 2
+    assert json.loads(capsys.readouterr().out)["problems"][0]["field"] == "output.dir"
+    assert not (actual / "escaped-exports").exists() and not (base / "escaped-exports").exists()
+
+    assert cli.main([
+        "run", "actual/clip.wav", "--bundle-dir", "broken/escaped-bundle",
+        "--backend", "fixture", "--json",
+    ]) == 1
+    assert json.loads(capsys.readouterr().out)["bundle"] is None
+    assert not (actual / "child" / "escaped-bundle").exists()
+
+
+def test_unqualified_cli_lookups_follow_implicit_cli_setup_jobs_dir_without_top_or_global_store(
+        isolated_process, tmp_path, monkeypatch, capsys):
+    case_dir = tmp_path / "case-implicit-cli"
+    case_dir.mkdir()
+    config = case_dir / "depose.toml"
+    config.write_text(
+        '[output]\n'
+        'dir = "exports"\n'
+        '[state]\n'
+        'jobs_dir = "top-jobs"\n'
+        '[regions]\n'
+        'mode = "off"\n'
+        '[setups.cli.state]\n'
+        'jobs_dir = "cli-jobs"\n',
+        encoding="utf-8",
+    )
+    media = _source_media(tmp_path / "media", "implicit-cli.wav")
+    script = tmp_path / "fixture.json"
+    script.write_text(json.dumps({
+        "schema": "ai-transcribe-fixture/1",
+        "windows": [{"segments": [{"text": "Implicit cli setup job store."}]}],
+    }), encoding="utf-8")
+    monkeypatch.setenv("DEPOSE_FIXTURE", str(script))
+
+    orig_run = commands.run_command
+    monkeypatch.setattr(
+        commands,
+        "run_command",
+        lambda argv, **kwargs: orig_run(argv, runner=FakeTools(duration=2), **kwargs),
+    )
+
+    # Unqualified run omits --setup, so it uses the implicit cli setup and writes into cli-jobs.
+    assert cli.main(["--config", str(config), "run", str(media), "--backend", "fixture", "--json"]) == 0
+    run_doc = json.loads(capsys.readouterr().out)
+    assert run_doc["status"] == "succeeded"
+    job_id = run_doc["bundle"]["job_id"]
+
+    cli_jobs = case_dir / "cli-jobs"
+    top_jobs = case_dir / "top-jobs"
+    global_jobs = isolated_process.root / "state" / "depose" / "jobs"
+    assert (cli_jobs / "jobs.sqlite3").is_file()
+    assert not top_jobs.exists()
+    assert not global_jobs.exists()
+
+    # Unqualified handle commands resolve the same implicit cli setup job store.
+    assert cli.main(["--config", str(config), "evidence", "view", job_id, "--status"]) == 0
+    status_doc = json.loads(capsys.readouterr().out)
+    assert status_doc["job_id"] == job_id and status_doc["status"]["processing"] == Processing.SUCCEEDED.value
+
+    assert cli.main(["--config", str(config), "evidence", "view", job_id]) == 0
+    assert json.loads(capsys.readouterr().out)["bundle"]["job_id"] == job_id
+
+    assert cli.main(["--config", str(config), "evidence", "verify", job_id, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["job_id"] == job_id
+
+    assert cli.main(["--config", str(config), "evidence", "read", job_id, "manifest.json"]) == 0
+    assert json.loads(capsys.readouterr().out)["job_id"] == job_id
+
+    with settings.use_config(config):
+        assert jobs.default_job_directory() == cli_jobs
+        assert provider.job_status(job_id).status.processing is Processing.SUCCEEDED
+        assert provider.job_result(job_id).data["bundle_id"] == run_doc["bundle"]["bundle_id"]
+        assert provider.run(job_id).status.processing is Processing.SUCCEEDED
+
+    assert not top_jobs.exists()
+    assert not global_jobs.exists()
+
+    # An explicit setup without its own state.jobs_dir still inherits top-level [state] jobs_dir.
+    media2 = _source_media(tmp_path / "media", "explicit-evidence.wav")
+    assert cli.main(["--config", str(config), "run", str(media2), "--setup", "evidence", "--backend", "fixture", "--json"]) == 0
+    run_doc2 = json.loads(capsys.readouterr().out)
+    job_id2 = run_doc2["bundle"]["job_id"]
+    assert (top_jobs / "jobs.sqlite3").is_file()
+    assert cli.main(["--config", str(config), "evidence", "view", job_id2, "--status", "--setup", "evidence"]) == 0
+    assert json.loads(capsys.readouterr().out)["job_id"] == job_id2
+    assert cli.main(["--config", str(config), "evidence", "view", job_id, "--status"]) == 0
+    assert json.loads(capsys.readouterr().out)["job_id"] == job_id
+    assert not global_jobs.exists()
+
+
+def test_plan_source_validation_refusals_preserve_policy_sha256_with_single_dictionary_snapshot(
+        isolated_process, tmp_path, policy, monkeypatch, capsys):
+    media = _source_media(tmp_path / "media", "source-refusal.wav")
+    info = tmp_path / "media" / "source-refusal.info.json"
+    info.write_text('{"id": "refusal"}\n', encoding="utf-8")
+    cfg = settings.settings_path()
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        '[regions]\nmode = "off"\n'
+        '[setups.evidence.dictionary]\nrecipients = ["openai:gpt-transcribe"]\n',
+        encoding="utf-8",
+    )
+    assert cli.main(["dictionary", "add", "RefusalAlpha", "--setup", "evidence", "--unambiguous", "RefAlfa"]) == 0
+    capsys.readouterr()
+
+    # Reference digests from setup policy and sourceless plan.
+    assert commands.setup_command(["policy", "cli", "--offline", "--json"]) == 0
+    cli_offline_policy = json.loads(capsys.readouterr().out)["policy_sha256"]
+
+    assert commands.plan_command(["--offline", "--json"], policy=policy, runner=FakeTools(duration=10)) == 2
+    sourceless_offline = json.loads(capsys.readouterr().out)
+    assert sourceless_offline["policy_sha256"] == cli_offline_policy
+
+    # Offline plan with remote URL must exit 2 with the offline-source refusal AND preserve policy_sha256.
+    assert commands.plan_command(["https://example.invalid/a.wav", "--offline", "--json"],
+                                 policy=policy, runner=FakeTools(duration=10)) == 2
+    remote_offline = json.loads(capsys.readouterr().out)
+    assert remote_offline["status"] == "refused"
+    assert remote_offline["problems"][0]["field"] == "routing.offline"
+    assert remote_offline["policy_sha256"] == cli_offline_policy
+
+    # Unpinned --observations and remote + --info-json must also exit 2 and preserve policy_sha256.
+    assert commands.setup_command(["policy", "cli", "--json"]) == 0
+    cli_policy = json.loads(capsys.readouterr().out)["policy_sha256"]
+
+    assert commands.plan_command([str(media), "--observations", str(tmp_path / "unpinned-obs"), "--json"],
+                                 policy=policy, runner=FakeTools(duration=10)) == 2
+    unpinned_obs = json.loads(capsys.readouterr().out)
+    assert unpinned_obs["status"] == "refused"
+    assert unpinned_obs["problems"][0]["field"] == "source.observations"
+    assert unpinned_obs["policy_sha256"] == cli_policy
+
+    assert commands.plan_command(["https://example.invalid/a.wav", "--info-json", str(info), "--json"],
+                                 policy=policy, runner=FakeTools(duration=10)) == 2
+    remote_info = json.loads(capsys.readouterr().out)
+    assert remote_info["status"] == "refused"
+    assert remote_info["problems"][0]["field"] == "source.info_json"
+    assert remote_info["policy_sha256"] == cli_policy
+
+    # Single dictionary snapshot contract holds for source-validation refusals too.
+    assert commands.setup_command(["policy", "evidence", "--offline", "--json"]) == 0
+    snap1_offline_sha = json.loads(capsys.readouterr().out)["policy_sha256"]
+
+    real_read = dictionary.read
+    read_count = 0
+
+    def read_once_then_mutate_beta():
+        nonlocal read_count
+        read_count += 1
+        loaded = real_read()
+        if read_count == 1:
+            dictionary.update("RefusalBeta", entry=dictionary.Entry("RefusalBeta", setups=("evidence",), unambiguous=("RefBeta",)))
+        return loaded
+
+    monkeypatch.setattr(dictionary, "read", read_once_then_mutate_beta)
+    assert commands.plan_command(["https://example.invalid/a.wav", "--setup", "evidence", "--offline", "--json"],
+                                 policy=policy, runner=FakeTools(duration=10)) == 2
+    snap1_remote_offline = json.loads(capsys.readouterr().out)
+    assert read_count == 1
+    assert snap1_remote_offline["problems"][0]["field"] == "routing.offline"
+    assert snap1_remote_offline["policy_sha256"] == snap1_offline_sha
+
+    monkeypatch.setattr(dictionary, "read", real_read)
+    assert commands.setup_command(["policy", "evidence", "--model", "openai:gpt-transcribe", "--json"]) == 0
+    snap2_model_sha = json.loads(capsys.readouterr().out)["policy_sha256"]
+    read_count = 0
+
+    def read_once_then_mutate_gamma():
+        nonlocal read_count
+        read_count += 1
+        loaded = real_read()
+        if read_count == 1:
+            dictionary.update("RefusalGamma", entry=dictionary.Entry("RefusalGamma", setups=("evidence",), unambiguous=("RefGamma",)))
+        return loaded
+
+    monkeypatch.setattr(dictionary, "read", read_once_then_mutate_gamma)
+    assert commands.plan_command([
+        str(media), "--setup", "evidence", "--model", "openai:gpt-transcribe",
+        "--observations", str(tmp_path / "unpinned-obs"), "--json",
+    ], policy=policy, runner=FakeTools(duration=10)) == 2
+    snap2_unpinned = json.loads(capsys.readouterr().out)
+    assert read_count == 1
+    assert snap2_unpinned["problems"][0]["field"] == "source.observations"
+    assert snap2_unpinned["policy_sha256"] == snap2_model_sha
+
+    # Invalid policy itself (non-source contradiction) still refuses without policy_sha256.
+    monkeypatch.setattr(dictionary, "read", real_read)
+    assert commands.plan_command([str(media), "--speakers", "require", "--timestamps", "word", "--json"],
+                                 policy=policy, runner=FakeTools(duration=10)) == 2
+    bad_policy = json.loads(capsys.readouterr().out)
+    assert bad_policy["status"] == "refused" and bad_policy["problems"][0]["field"] == "features.speakers"
+    assert "policy_sha256" not in bad_policy

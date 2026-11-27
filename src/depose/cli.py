@@ -18,6 +18,22 @@ def options(argv):
     return argv[:argv.index("--")] if "--" in argv else argv
 
 
+def _same_config_path(first: Path, second: Path) -> bool:
+    from .settings import normalize_path, resolve_strict
+
+    try:
+        first_norm = normalize_path(first)
+        second_norm = normalize_path(second)
+    except (OSError, RuntimeError):
+        return first.absolute() == second.absolute()
+    if first_norm == second_norm:
+        return True
+    try:
+        return resolve_strict(first_norm) == resolve_strict(second_norm)
+    except (OSError, RuntimeError):
+        return False
+
+
 def _config_args(argv):
     """Extract the shared option without consuming arguments after '--'."""
     path = None
@@ -44,13 +60,7 @@ def _config_args(argv):
             problem = problem or "--config could not expand the home directory"
             continue
         if path is not None:
-            from .settings import normalize_path
-
-            try:
-                different = normalize_path(path) != normalize_path(candidate)
-            except (OSError, RuntimeError):
-                different = os.path.abspath(path) != os.path.abspath(candidate)
-            if different:
+            if not _same_config_path(path, candidate):
                 problem = problem or "Repeated --config options select different paths"
         else:
             path = candidate

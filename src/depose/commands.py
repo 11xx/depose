@@ -21,6 +21,7 @@ from .stage_tools import invalid
 
 # What a call says beside the request's own fields.
 CALL_OPTIONS = ("--setup", "--request", "--set", "--json")
+_SOURCE_FIELDS = tuple(key for key in TABLE if key.startswith("source."))
 SETUP_VERBS = (
     ("list [--json]", "Name every setup a call can use: the built-in ones, then the settings file's own."),
     ("show [NAME] [--json]", "Print a setup, or the effective settings when NAME is omitted."),
@@ -205,6 +206,37 @@ def run_command(argv, *, stdin=None, audio=None, prog="depose run", **seams) -> 
     return emit(result, as_json)
 
 
+def _resolve_plan_call(arguments: argparse.Namespace, *, default_setup: str, stdin=None):
+    """Resolve a plan call, preserving a source-independent policy request when only source checks refuse."""
+    from . import settings
+
+    flags = flag_values(arguments)
+    overrides = assignments(arguments.set)
+    document = _request_document(arguments.request, stdin=stdin,
+                                 conflict={**flags, **overrides}.get("source.location") == "-")
+    selected_setup = arguments.setup or default_setup
+    call = _merged_call(document, flags, overrides)
+    loaded = settings.read()
+    try:
+        request = setups.resolve(setup=selected_setup, call=call, settings=loaded)
+    except ProviderFailure as exc:
+        if exc.problem.field == "dictionary":
+            raise
+        try:
+            policy_request = setups.resolve(
+                setup=selected_setup,
+                call={**call, **{key: None for key in _SOURCE_FIELDS}},
+                settings=loaded,
+                resolve_dictionary=False,
+            )
+        except ProviderFailure:
+            raise exc from None
+        return None, policy_request, exc
+    if arguments.request == "-" and request["source.location"] == "-":
+        return None, request, _stdin_conflict()
+    return request, request, None
+
+
 def plan_command(argv, *, stdin=None, audio=None, **seams) -> int:
     """`depose plan [SOURCE|-]`: the routes, passes and estimated cost of the request, with nothing dispatched."""
     def action():
@@ -212,7 +244,9 @@ def plan_command(argv, *, stdin=None, audio=None, **seams) -> int:
 
         arguments = parse(request_parser("depose plan", "Plan a request and dispatch nothing."), argv)
         from . import engine
-        request = call_request(arguments, default_setup=setups.DEFAULT, stdin=stdin)
+        request, policy_request, failure = _resolve_plan_call(arguments, default_setup=setups.DEFAULT, stdin=stdin)
+        if failure is not None:
+            return replace(call_failure("plan", failure), policy_sha256=setups.policy_digest(policy_request))
         try:
             with scoped(request), spooled_source(request, audio) as source:
                 result = engine.plan(source, **seams)

@@ -1,9 +1,11 @@
 """The settings file: request fields the user sets for every call, and named setups."""
 from __future__ import annotations
 
+import errno
 import math
 import os
 import re
+import stat
 import tomllib
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -16,8 +18,15 @@ _PLAIN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
 CONFIG_RELATIVE_PATHS = ("output.dir", "state.jobs_dir")
 
 
+def resolve_strict(path: Path) -> Path:
+    """Resolve an existing path using kernel lookup semantics."""
+    absolute = path.absolute()
+    os.stat(absolute)
+    return absolute.resolve(strict=True)
+
+
 def normalize_path(path: Path) -> Path:
-    """Make a path absolute while preserving filesystem symlink semantics across `..`."""
+    """Make a path absolute while preserving kernel symlink traversal across `..`."""
     absolute = path.absolute()
     parts = absolute.parts
     if ".." not in parts:
@@ -25,10 +34,31 @@ def normalize_path(path: Path) -> Path:
     current = Path(parts[0])
     for part in parts[1:]:
         if part == "..":
-            resolved = current.resolve()
-            current = resolved.parent if resolved.is_dir() else resolved / ".."
+            st = os.stat(current)
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(current))
+            os.stat(os.path.join(os.fspath(current), ".."))
+            current = current.resolve(strict=True).parent
         else:
             current = current / part
+    return current
+
+
+def resolve_existing_prefix(path: Path) -> Path:
+    """Resolve the existing traversable prefix strictly while keeping a nonexistent tail."""
+    normalized = normalize_path(path)
+    parts = normalized.parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts[1:], 1):
+        candidate = current / part
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            return current.joinpath(*parts[index:])
+        if stat.S_ISLNK(st.st_mode):
+            current = resolve_strict(candidate)
+        else:
+            current = candidate
     return current
 
 
@@ -193,7 +223,7 @@ def read(path: Path | None = None) -> Settings:
     if not isinstance(named, dict):
         raise refusal("setups", f"{path}: setups: expected a table of named setups")
     try:
-        config_dir = path.resolve().parent
+        config_dir = resolve_strict(path).parent
     except (OSError, RuntimeError) as exc:
         raise refusal("config", f"{path}: config: {getattr(exc, 'strerror', None) or type(exc).__name__}") from None
     setups, allowed, warm_seconds = {}, {}, {}

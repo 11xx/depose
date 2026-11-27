@@ -15,6 +15,7 @@ from pathlib import Path
 from . import _durability as disk
 from . import _archive as archive
 from ._archive import compress_bundle, read_bytes
+from .settings import resolve_existing_prefix, resolve_strict
 from .domain import (
     Artifact, Coverage, ErrorCode, EvidenceManifest, EvidenceRecord, Gap, IdKind,
     OpaqueId, Problem, Producer, ProviderFailure, Reference, ReferenceIntegrity,
@@ -28,7 +29,7 @@ class EvidenceWriter:
         self.directory = Path(directory)
         self.manifest = EvidenceManifest(OpaqueId.mint(IdKind.BUNDLE), job_id, producer, status)
         self._closed = False
-        self._parent = disk.open_directory(self.directory.absolute().parent.resolve(), create=True)
+        self._parent = disk.open_directory(resolve_existing_prefix(self.directory.absolute().parent), create=True)
         self._root = None
         self._folders = {}
         try:
@@ -71,7 +72,7 @@ class EvidenceWriter:
 
     def add_file(self, source: Path, *, extension: str, role: str) -> Reference | None:
         def chunks():
-            path = Path(source).resolve(strict=True)
+            path = resolve_strict(Path(source))
             parent = disk.open_directory(path.parent)
             try:
                 with os.fdopen(disk.open_regular(parent, path.name), "rb") as handle:

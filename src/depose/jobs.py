@@ -203,17 +203,21 @@ def default_job_directory(
         return settings.normalize_user_path(jobs_dir, field="state.jobs_dir")
     if request is not None:
         configured = request.get("state.jobs_dir")
-    elif setup is not None:
+    else:
         from . import setups
         from .request import refusal
 
         loaded = settings.read()
-        if setup not in setups.BUILT_IN and setup not in loaded.setups:
+        selected = setups.DEFAULT if setup is None else setup
+        if setup is not None and setup not in setups.BUILT_IN and setup not in loaded.setups:
             raise refusal("setup", f"setup: unknown setup {settings.shown_name(setup)}; "
                                    "`depose setup list` names them")
-        configured = loaded.setups.get(setup, {}).get("state.jobs_dir", loaded.values.get("state.jobs_dir"))
-    else:
-        configured = settings.read().values.get("state.jobs_dir")
+        setup_values = loaded.setups.get(selected, {})
+        configured = (
+            setup_values["state.jobs_dir"]
+            if "state.jobs_dir" in setup_values
+            else loaded.values.get("state.jobs_dir")
+        )
     if configured is not None:
         return settings.normalize_user_path(configured, field="state.jobs_dir")
     from .xdg import root
